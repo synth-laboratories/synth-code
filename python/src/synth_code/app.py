@@ -5,8 +5,10 @@ import difflib
 import os
 import unicodedata
 from collections import deque
+from enum import Enum
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import NamedTuple
 from uuid import uuid4
 
 from prompt_toolkit import Application
@@ -28,34 +30,59 @@ from prompt_toolkit.mouse_events import MouseEventType, MouseButton
 from .client import Client
 from .presentation import markdown
 from .activity import activity_line, summary, usage
-from .clipboard import ResponseCopy, response_text, write_clipboard
+from .clipboard import COPY_LABEL, ResponseCopy, response_text, write_clipboard
 
 try:
     VERSION = version("synth-code")
 except PackageNotFoundError:
     VERSION = "source"
 
+class DuringTurn(Enum):
+    """What a slash command does while the agent is working."""
+    RUN = "run now"
+    QUEUE = "queued until the turn ends"
+    REFUSE = "refused"
+
+
+class SlashCommand(NamedTuple):
+    syntax: str
+    label: str
+    # Required, so a new command cannot be registered without deciding this;
+    # test_every_command_follows_its_during_turn_policy checks the behaviour.
+    during_turn: DuringTurn
+    why: str
+
+
+RUN, QUEUE, REFUSE = DuringTurn.RUN, DuringTurn.QUEUE, DuringTurn.REFUSE
 COMMANDS = {
-    "/exit": ("", "Detach"), "/quit": ("", "Detach"),
-    "/help": ("", "Commands"), "/clear": ("", "Clear view"),
-    "/status": ("", "Session status"), "/stop": ("", "Interrupt task"),
-    "/details": ("", "Toggle operation pane"),
-    "/host": ("", "Host tools and workspace"), "/containers": ("QUERY", "Find containers"),
-    "/effort": ("LEVEL", "Reasoning effort"), "/provider": ("NAME", "Provider"),
-    "/model": ("NAME", "Model"),
-    "/permissions": ("MODE", "Permissions"),
-    "/settings-apply": ("WHEN", "When queued settings apply: turn-end or compaction"),
-    "/read": ("PATH", "Read file"), "/search": ("QUERY", "Search workspace"),
-    "/edit": ("PATH", "Propose edit"), "/create": ("PATH", "Propose file"),
-    "/output": ("UUID", "Command output"),
-    "/resolve": ("UUID OBSERVATION", "Reconcile unknown outcome"),
+    "/exit": SlashCommand("", "Detach", RUN, "detaching leaves the turn running in the daemon"),
+    "/quit": SlashCommand("", "Detach", RUN, "same as /exit"),
+    "/help": SlashCommand("", "Commands", RUN, "read-only"),
+    "/clear": SlashCommand("", "Clear view", RUN, "view-only; refused while an approval is pending so it cannot be hidden"),
+    "/status": SlashCommand("", "Session status", RUN, "read-only"),
+    "/stop": SlashCommand("", "Interrupt task", RUN, "controls the running turn"),
+    "/details": SlashCommand("", "Toggle operation pane", RUN, "view-only"),
+    "/copy": SlashCommand("", "Copy the last response", RUN, "reads a finished response into the clipboard"),
+    "/host": SlashCommand("", "Host tools and workspace", RUN, "read-only"),
+    "/containers": SlashCommand("QUERY", "Find containers", RUN, "read-only"),
+    "/effort": SlashCommand("LEVEL", "Reasoning effort", QUEUE, "affects the next model request"),
+    "/provider": SlashCommand("NAME", "Provider", QUEUE, "affects the next model request"),
+    "/model": SlashCommand("NAME", "Model", QUEUE, "affects the next model request"),
+    "/permissions": SlashCommand("MODE", "Permissions", RUN,
+                                 "governs the agent's next proposed action; tightening must not wait"),
+    "/settings-apply": SlashCommand("WHEN", "When queued settings apply: turn-end or compaction", RUN, "client preference"),
+    "/read": SlashCommand("PATH", "Read file", RUN, "read-only"),
+    "/search": SlashCommand("QUERY", "Search workspace", RUN, "read-only"),
+    "/edit": SlashCommand("PATH", "Propose edit", REFUSE, "it would race the agent's edits"),
+    "/create": SlashCommand("PATH", "Propose file", REFUSE, "it would race the agent's edits"),
+    "/output": SlashCommand("UUID", "Command output", RUN, "read-only"),
+    "/resolve": SlashCommand("UUID OBSERVATION", "Reconcile unknown outcome", RUN, "the way to unblock an unknown outcome"),
 }
-LOCAL_COMMANDS = {"/exit", "/quit", "/help", "/clear", "/status", "/stop", "/details", "/effort", "/provider", "/model", "/permissions", "/host", "/containers", "/settings-apply"}
+LOCAL_COMMANDS = {"/exit", "/quit", "/help", "/clear", "/status", "/stop", "/details", "/copy", "/effort", "/provider", "/model", "/permissions", "/host", "/containers", "/settings-apply"}
 # When model/effort/provider changes made during a turn take effect. Synth Code has
 # no context compaction yet, so "compaction" currently also applies at turn end.
 SETTINGS_APPLY_CHOICES = ("compaction", "turn-end")
-# Read-only commands that also run while the agent works; /edit and /create are
-# refused then because a hand edit would race the agent's edits.
+# Read commands handled outside the local dispatcher; they run without the busy guard.
 READ_COMMANDS = {"/output", "/read", "/search"}
 COMPLETIONS = list(COMMANDS) + ["/effort " + level for level in ("low", "medium", "high", "xhigh", "max")] + ["/provider reflection", "/model beam"] + ["/permissions " + mode for mode in ("manual", "auto-edit", "yolo")]
 
@@ -139,7 +166,6 @@ class Preview:
         self.copy_targets = {}
         self.copy_actions = {}
         self.copy_ranges = []
-        self.copy_pressed = None
         self.clipboard_writer = clipboard_writer or write_clipboard
         self.entry_chars = 0
         self.pane_enabled = True
@@ -164,7 +190,7 @@ class Preview:
                                  get_line_prefix=lambda line, wrap: "› " if line == 0 and wrap == 0 else "  ",
                                  completer=ConditionalCompleter(
                                      WordCompleter(COMPLETIONS, sentence=True,
-                                                   meta_dict={key: value[1] for key, value in COMMANDS.items()}),
+                                                   meta_dict={key: value.label for key, value in COMMANDS.items()}),
                                      Condition(lambda: self.composer.text.startswith("/"))),
                                  complete_while_typing=True,
                                  input_processors=[AfterInput(lambda: "" if self.composer.text else "Ask Synth Code to do anything",
@@ -367,12 +393,14 @@ class Preview:
             hints += " · ctrl-b details"
         status = self.provider_summary + "  ·  " + self.permissions.upper() + "  ·  "
         room = self.columns() - 4 - len(status) - len(token_text)
-        queued = "".join(f"  ·  {field} → {self.display_choice(value)} queued" for field, value in self.queued_settings.items())
+        line = status + self.workspace_label(max(12, room)) + token_text
+        # Queued items lead the shorter hint line so they are never cut off.
+        queued = [f"{field} → {self.display_choice(value)}" for field, value in self.queued_settings.items()]
         if self.queued_messages:
             count = len(self.queued_messages)
-            queued += f"  ·  {count} message{'s' if count > 1 else ''} queued"
-        room -= len(queued)
-        line = status + self.workspace_label(max(12, room)) + token_text + queued
+            queued.append(f"{count} message{'s' if count > 1 else ''}")
+        if queued:
+            hints = "queued: " + ", ".join(queued) + " · " + hints
         # Short terminals keep the transcript; the hint line returns when there is room.
         if self.rows() < 16:
             return [("", line)]
@@ -413,8 +441,7 @@ class Preview:
             lines = (markdown(text, width=width, max_chars=remaining-reserve) if role == "assistant" else
                      [[("class:muted" if role == "status" else "", line)] for line in text[-remaining:].splitlines()])
             if target:
-                label = target.feedback[:copy_width]
-                lines.append([("class:copy", " " * (copy_width-len(label)) + label)])
+                lines.append([("class:copy", target.feedback[:copy_width])])
             used = sum(len(value) for line in lines for _, value in line) + max(0, len(lines)-1)
             blocks.append((lines, target, copy_width))
             remaining -= used + 2
@@ -428,8 +455,8 @@ class Preview:
             rendered.extend(lines)
             if target:
                 row = len(rendered)-1
-                label = target.feedback[:copy_width]
-                self.copy_actions[row] = (copy_width-len(label), copy_width, target)
+                # The label sits under the response's first column; a press anywhere on it copies.
+                self.copy_actions[row] = (0, min(copy_width, len(target.feedback) + 2), target)
                 self.copy_ranges.append((start, row, target))
         # Lexer fragments and the plain document share exact character positions.
         self.transcript.lexer.rendered_lines = [line if any(style for style, _ in line) else None for line in rendered]
@@ -439,18 +466,13 @@ class Preview:
 
     def copy_mouse(self, event):
         action = self.copy_actions.get(event.position.y)
-        if (action and action[0] <= event.position.x < action[1]
-                and event.button == MouseButton.LEFT):
-            if event.event_type == MouseEventType.MOUSE_DOWN:
-                self.copy_pressed = action[2]
+        if action and action[0] <= event.position.x < action[1]:
+            # Copy on press: a release that drifts a cell, or arrives without a button, still counts.
+            if event.event_type == MouseEventType.MOUSE_DOWN and event.button == MouseButton.LEFT:
+                self.schedule(self.copy_response(action[2]))
                 return None
             if event.event_type == MouseEventType.MOUSE_UP:
-                target, self.copy_pressed = self.copy_pressed, None
-                if target is action[2]:
-                    self.schedule(self.copy_response(target))
                 return None
-        if event.event_type == MouseEventType.MOUSE_UP:
-            self.copy_pressed = None
         return self.transcript_mouse(event)
 
     async def copy_response(self, target):
@@ -462,9 +484,9 @@ class Preview:
             if not any(item is target for item in self.copy_targets.values()):
                 return
             await self.clipboard_writer(display_text(text))
-            target.feedback = "✓ Copied"
+            target.feedback = "✓ copied"
         except Exception:
-            target.feedback = "! Copy unavailable"
+            target.feedback = "! copy unavailable"
         finally:
             target.copying = False
         if not any(item is target for item in self.copy_targets.values()):
@@ -472,7 +494,7 @@ class Preview:
         self.refresh_transcript(follow=False)
         self.application.invalidate()
         await asyncio.sleep(1.5)
-        target.feedback = "⧉"
+        target.feedback = COPY_LABEL
         if any(item is target for item in self.copy_targets.values()):
             self.refresh_transcript(follow=False)
             self.application.invalidate()
@@ -534,16 +556,16 @@ class Preview:
             # Same detach semantics as Ctrl+Q; the daemon retains pending work.
             self.application.exit()
         elif command == "/help":
-            self.append("Commands\n" + "\n".join(
+            self.append("Commands (while the agent works: · queued, × refused)\n" + "\n".join(
                 f"{(name + (' ' + syntax if syntax else '')):28} {label}"
-                for name, (syntax, label) in COMMANDS.items()))
+                + {RUN: "", QUEUE: " · queued", REFUSE: " ×"}[during_turn]
+                for name, (syntax, label, during_turn, _) in COMMANDS.items()))
         elif command == "/clear":
             if self.pending:
                 self.append("Clear unavailable · approval pending")
                 return
             self.entries.clear()
             self.copy_targets.clear()
-            self.copy_pressed = None
             self.entry_chars = 0
             self.streaming.text = ""
             self.details.text = ""
@@ -571,6 +593,13 @@ class Preview:
                 self.append("No running task")
         elif command == "/details":
             self.toggle_details()
+        elif command == "/copy":
+            target = next((self.copy_targets[id(entry)] for entry in reversed(self.entries)
+                           if id(entry) in self.copy_targets), None)
+            if target is None:
+                self.append("Nothing to copy yet")
+            else:
+                self.schedule(self.copy_response(target))
 
     def show_provider(self, status):
         self.credential_configured = status["credentialConfigured"]
@@ -763,23 +792,45 @@ class Preview:
             self.details.buffer.cursor_position = 0
         self.refresh_transcript()
 
+    def command_label(self, command):
+        # Drop a leading cd into the workspace and keep the first line; the side pane has the rest.
+        for prefix in (f"cd {self.workspace_path} && ", f'cd "{self.workspace_path}" && '):
+            if command.startswith(prefix):
+                command = command[len(prefix):]
+        lines = command.strip().splitlines() or [""]
+        first = lines[0]
+        room = max(20, self.columns() - 12)
+        if len(first) > room:
+            first = first[:room - 1] + "…"
+        return first + (f" (+{len(lines) - 1} lines)" if len(lines) > 1 else "")
+
+    def edit_label(self, edit):
+        before, after = (edit.get("before") or "").splitlines(), edit["content"].splitlines()
+        added = removed = 0
+        for line in difflib.unified_diff(before, after, lineterm="", n=0):
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+        return f"{edit['path']} (+{added} −{removed})"
+
     def operation_result(self, operation):
         if operation["status"] == "unknown":
             self.unresolved_operations.add(operation["id"])
         elif operation["status"] == "reconciled":
             self.unresolved_operations.discard(operation["id"])
         outcome = operation.get("outcome") or {}
-        summary = "Action · " + operation["status"]
-        if operation.get("edit"):
-            summary += " · " + operation["edit"]["path"]
-        if "exit_code" in outcome:
-            summary += " · exit " + str(outcome["exit_code"])
-        if operation["status"] == "succeeded":
-            summary = ("✓ Updated " + operation["edit"]["path"] if operation.get("edit")
-                       else "✓ Command completed" + (" · exit " + str(outcome["exit_code"]) if "exit_code" in outcome else ""))
-        for field, label in (("timed_out", "timeout"), ("truncated", "output truncated"), ("gateway_lost", "gateway lost")):
-            if outcome.get(field):
-                summary += " · " + label
+        # One line per finished action so the transcript shows what the agent did.
+        target = (self.edit_label(operation["edit"]) if operation.get("edit")
+                  else self.command_label(operation["shell"]["command"]) if operation.get("shell") else "")
+        flags = [label for field, label in (("timed_out", "timeout"), ("truncated", "output truncated"),
+                                            ("gateway_lost", "gateway lost")) if outcome.get(field)]
+        if operation["status"] == "succeeded" and outcome.get("exit_code") in {None, 0}:
+            summary = ("• Edited " if operation.get("edit") else "• Ran ") + target + "".join(" · " + flag for flag in flags)
+        else:
+            status = "Failed" if operation["status"] == "failed" else operation["status"].title()
+            parts = [status] + (["exit " + str(outcome["exit_code"])] if outcome.get("exit_code") is not None else []) + flags
+            summary = "✗ " + " · ".join(parts) + (" · " + target if target else "")
         detail = "Operation · " + operation["id"]
         if operation.get("shell"):
             detail = operation["shell"]["command"] + "\n\n" + detail
@@ -796,6 +847,8 @@ class Preview:
                            and not any(outcome.get(field) for field in
                                        ("timed_out", "truncated", "gateway_lost", "error", "reason")))
         if routine_success:
+            # Routine success is one line; its output goes to the side pane, not inline.
+            self.append(summary, "tool-result")
             self.detail_title.text = display_text(title)
             self.details.text = display_text(detail)[-100_000:]
             self.details.buffer.cursor_position = 0
@@ -809,6 +862,11 @@ class Preview:
 
     async def admit(self, text):
         command, argument = split_command(text)
+        spec = COMMANDS.get(command)
+        if spec and spec.during_turn is REFUSE and self.turn_running():
+            self.append(f"{command} unavailable while the agent is working · {spec.why} · Esc to interrupt")
+            self.application.invalidate()
+            return
         if command in LOCAL_COMMANDS:
             try:
                 await self.local_command(command, argument)
@@ -824,10 +882,11 @@ class Preview:
             self.application.invalidate()
             return
         if self.turn_running():
-            if command in {"/edit", "/create"}:
-                self.append(command + " unavailable while the agent is working · press Esc to interrupt, then edit")
-            elif command == "/resolve":
-                await self.resolve_command(argument)
+            if command == "/resolve":
+                try:
+                    await self.resolve_command(argument)
+                except Exception as error:
+                    self.append(str(error))
             elif command.startswith("/"):
                 self.append("Unknown command · " + command + " · Commands: /help")
             else:
@@ -1065,7 +1124,9 @@ class Preview:
             self.show_provider({**view["selection"], "credentialConfigured": self.credential_configured})
         seen = self.seen_turn_messages.get(view["id"], 0)
         for message in view["messages"]:
-            if message["index"] >= seen and message["text"]:
+            if message["index"] >= seen and message.get("role") == "continue":
+                self.append("Auto-continue · " + message["text"], "status")
+            elif message["index"] >= seen and message["text"]:
                 if message["truncated"]:
                     after = 0
                     chunks = []
@@ -1236,8 +1297,9 @@ class Preview:
             return
         try:
             await self.client.call("turn/interrupt", {"turnId":self.active_turn})
+            count = len(self.queued_messages)
             self.append("Interrupted · send a message to continue" + (
-                f" · {len(self.queued_messages)} queued message(s) will be sent" if self.queued_messages else ""))
+                f" · sending {count} queued message{'s' if count > 1 else ''} next" if count else ""))
         except Exception as error:
             self.append(str(error))
 
