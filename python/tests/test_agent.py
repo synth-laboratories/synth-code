@@ -157,7 +157,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             task=asyncio.create_task(preview.run())
             try:
                 await asyncio.sleep(0.05)
-                input.send_text("\x1b[Z\r")
+                input.send_text("y")
                 for _ in range(100):
                     if preview.active_operation:break
                     await asyncio.sleep(0.02)
@@ -265,6 +265,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         view=await self.wait_view(turn,lambda v:v["phase"]=="completed")
         self.assertEqual((self.workspace/"one.txt").read_text()+(self.workspace/"two.txt").read_text(),"12")
         self.assertEqual(len(self.checks),2)  # first check resumed work; second was answered without tools
+        check=self.checks[0]["messages"][-1]["content"]
+        self.assertIn("no time, turn or budget limit",check)
+        self.assertIn("name the stopping condition that is met and the evidence",check)
         roles=[m["role"] for m in view["messages"]]
         self.assertEqual(roles.count("continue"),2,roles)
         self.assertIn("stopping rule",next(m["text"] for m in view["messages"] if m["role"]=="continue"))
@@ -641,7 +644,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(copied,[display_text(reply)])
                 self.assertNotIn('PRIVATE_REASONING_SENTINEL',copied[0])
                 self.assertEqual(p.pending['id'],op['id'])
-                self.assertTrue(p.application.layout.has_focus(p.deny))
+                self.assertTrue(p.application.layout.has_focus(p.approval_window))
                 self.assertIn('Awaiting approval',p.status.text)
                 self.assertEqual((await self.client.call('synth/status',{}))['sequence'],before)
                 self.assertFalse((self.workspace/'pending.txt').exists())
@@ -793,7 +796,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.02)
                 self.assertEqual(p.active_turn,turn['id'])
                 self.assertIsNotNone(p.pending)
-                self.assertTrue(p.application.layout.has_focus(p.deny))
+                self.assertTrue(p.application.layout.has_focus(p.approval_window))
                 op=p.pending
                 await peer.call('synth/approval/respond',{'mutationId':str(uuid4()),'operationId':op['id'],'requestDigest':op['request_digest'],'allow':True})
                 for _ in range(100):
@@ -824,7 +827,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(.1)
                 self.assertEqual(p.pending['id'],op['id'])
-                self.assertTrue(p.application.layout.has_focus(p.deny))
+                self.assertTrue(p.application.layout.has_focus(p.approval_window))
                 await peer.call('synth/approval/respond',{'mutationId':str(uuid4()),'operationId':op['id'],'requestDigest':op['request_digest'],'allow':False})
                 self.script=['Peer after denial complete.']
                 turn=await peer.call('turn/start',{'mutationId':str(uuid4()),'threadId':self.session,'prompt':'After external denial'})
