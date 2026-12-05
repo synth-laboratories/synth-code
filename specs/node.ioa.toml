@@ -1,0 +1,15 @@
+[automaton]
+name = "node"
+states = ["open", "closed"]
+initial = "open"
+allow_indefinite_states = ["open"]
+
+[[action]]
+name = "update_status"
+from = ["open"]
+to = "open"
+
+[[action]]
+name = "close"
+from = ["open"]
+to = "closed"

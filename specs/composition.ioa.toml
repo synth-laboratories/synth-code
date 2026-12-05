@@ -1,0 +1,25 @@
+[automaton]
+name = "composition"
+states = ["active", "blocked", "returned"]
+initial = "active"
+allow_indefinite_states = ["active", "blocked"]
+
+[[action]]
+name = "transition"
+from = ["active"]
+to = "active"
+
+[[action]]
+name = "block"
+from = ["active"]
+to = "blocked"
+
+[[action]]
+name = "wake"
+from = ["blocked"]
+to = "active"
+
+[[action]]
+name = "return"
+from = ["active"]
+to = "returned"

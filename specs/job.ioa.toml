@@ -1,0 +1,40 @@
+[automaton]
+name = "job"
+states = ["ready", "claimed", "running", "done", "paused", "failed"]
+initial = "ready"
+allow_indefinite_states = ["ready", "claimed", "running", "paused"]
+
+[[action]]
+name = "claim"
+from = ["ready"]
+to = "claimed"
+
+[[action]]
+name = "start"
+from = ["claimed"]
+to = "running"
+
+[[action]]
+name = "complete"
+from = ["running"]
+to = "done"
+
+[[action]]
+name = "pause"
+from = ["ready", "claimed", "running"]
+to = "paused"
+
+[[action]]
+name = "fail"
+from = ["claimed", "running"]
+to = "failed"
+
+[[action]]
+name = "resume"
+from = ["paused"]
+to = "ready"
+
+[[action]]
+name = "cancel"
+from = ["ready", "paused"]
+to = "failed"

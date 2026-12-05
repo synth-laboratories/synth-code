@@ -1,0 +1,17 @@
+[package]
+name = "engine-core"
+version = "0.0.1"
+edition = "2024"
+build = false
+publish = false
+
+[dependencies]
+# The effect identity hash uses software compression without CPU probing.
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+# Facts and their domain values are encoded by the shell.
+serde = { version = "1", features = ["derive"] }
+# Public typed errors carry their source across the port.
+thiserror = "2"
+
+[lints]
+workspace = true

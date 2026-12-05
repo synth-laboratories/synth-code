@@ -1,0 +1,126 @@
+# Build both v0.0.1 platform wheels from this tree and verify them as one release. Artifacts
+# only: publication stays the manual, owner-approved publish.yml run in the protected `pypi`
+# environment, which downloads this run's `release-v0.0.1` artifact (the step summary names
+# its manifest_sha256 and build_run_id inputs). No secrets. Uses scripts/package.py and
+# scripts/verify_publish.py.
+name: build-wheels
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: build-wheels-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macosx_15_0_arm64
+          - runner: ubuntu-24.04
+            platform: manylinux_2_39_x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - name: Build the public-edition runtime path-clean
+        run: |
+          set -euo pipefail
+          # package.py refuses a runtime that still carries a build-host home path.
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          cargo build --locked --release -p synth-code-runtime --features synth-code-runtime/public-edition
+      - name: Build the pure wheel from the exported Python project
+        run: |
+          set -euo pipefail
+          python -m pip install 'uv==0.9.5'
+          uv build --wheel python --out-dir dist/pure
+      - name: Bundle the platform wheel (export-match, hook, home-path, minos guards)
+        run: |
+          set -euo pipefail
+          PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree .
+          test "$(ls dist/wheel)" = "synth_code-0.0.1-py3-none-${{ matrix.platform }}.whl"
+          python - "${{ matrix.platform }}" > dist/wheel/entry.json <<'PY'
+          import hashlib, json, sys, zipfile
+          from pathlib import Path
+          platform = sys.argv[1]
+          wheel = Path(f"dist/wheel/synth_code-0.0.1-py3-none-{platform}.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              runtime = archive.read("synth_code/native/synth-code-runtime")
+          print(json.dumps({
+              "filename": wheel.name,
+              "platform": platform,
+              "native_platform": platform,
+              "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+              "native_sha256": hashlib.sha256(runtime).hexdigest(),
+              "source_commit": "${{ github.sha }}",
+          }))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/wheel/
+          if-no-files-found: error
+  verify:
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: wheel-*
+          path: artifacts/parts
+      - name: Write the v3 publish manifest and verify both wheels as one release
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/release
+          cp artifacts/parts/*/*.whl artifacts/release/
+          python - "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import verify_publish as vp
+          commit, tree = sys.argv[1:]
+          wheels = sorted(
+              (json.loads(p.read_text()) for p in Path("artifacts/parts").glob("*/entry.json")),
+              key=lambda w: w["platform"],
+          )
+          manifest = {
+              "schema": vp.SCHEMA, "project": vp.PROJECT, "version": vp.VERSION,
+              "repository": vp.REPOSITORY, "public_commit": commit, "public_tree": tree,
+              "wheels": wheels,
+          }
+          raw = json.dumps(manifest, sort_keys=True).encode()
+          Path("artifacts/release/publish-manifest.json").write_bytes(raw)
+          vp.verify(Path("artifacts/release"), vp.TAG, hashlib.sha256(raw).hexdigest(), export_tree=Path("."))
+          digest = hashlib.sha256(raw).hexdigest()
+          print("publish-manifest sha256", digest)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"publish.yml inputs: manifest_sha256={digest} build_run_id={os.environ['GITHUB_RUN_ID']}\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-v0.0.1
+          path: artifacts/release/
+          if-no-files-found: error

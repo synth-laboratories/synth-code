@@ -1,75 +1,106 @@
-#!/usr/bin/env python3
-"""Require the selected signature and the exact protected publisher identity."""
+"""Verify the exact wheel and the new public repository's PyPI signature."""
+
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
+import re
 import urllib.request
+from pathlib import Path
 
-from verify_publish import bounded_file, require, verify
+from pypi_attestations import Attestation, Distribution, Provenance
+from sigstore.verify import policy
+from verify_publish import (
+    PROJECT,
+    REPOSITORY,
+    VERSION,
+    bounded_file,
+    require,
+    verify,
+)
 
-REPOSITORY = "synth-laboratories/synth-code"
-IDENTITY = f"https://github.com/{REPOSITORY}/.github/workflows/publish.yml@refs/heads/main"
-PUBLISHER = {"kind": "GitHub", "repository": REPOSITORY,
-             "workflow": "publish.yml", "environment": "pypi"}
+IDENTITY = (
+    f"https://github.com/{REPOSITORY}/.github/workflows/publish.yml@refs/heads/main"
+)
+PUBLISHER = {
+    "kind": "GitHub",
+    "repository": REPOSITORY,
+    "workflow": "publish.yml",
+    "environment": "pypi",
+}
+LIMIT = 1024 * 1024
 
 
-def selected_attestation(provenance, local):
-    require(provenance.get("version") == 1, "unsupported provenance version")
-    bundles = provenance.get("attestation_bundles")
-    require(isinstance(bundles, list) and len(bundles) == 1, "expected one nonempty publisher bundle")
-    bundle = bundles[0]
-    require(bundle.get("publisher") == PUBLISHER, "unexpected registry publisher")
-    attestations = bundle.get("attestations")
-    require(isinstance(attestations, list) and len(attestations) == 1, "expected one nonempty attestation")
-    require(attestations[0] == local, "registry signature differs from selected attestation")
+def registry_signature(provenance: dict, local: dict) -> dict:
+    Provenance.model_validate(provenance)
+    require(provenance["version"] == 1, "Unexpected provenance API version")
+    bundles = provenance["attestation_bundles"]
+    require(
+        len(bundles) == 1 and bundles[0]["publisher"] == PUBLISHER,
+        "Unexpected PyPI publisher identity",
+    )
+    attestations = bundles[0]["attestations"]
+    require(
+        attestations == [local],
+        "Registry signature differs from the selected attestation",
+    )
     return attestations[0]
 
 
-def identity_policy():
-    from sigstore.verify import policy
-    return policy.AllOf([
-        policy.OIDCIssuerV2("https://token.actions.githubusercontent.com"),
-        policy.Identity(identity=IDENTITY),
-        policy.OIDCSourceRepositoryURI(f"https://github.com/{REPOSITORY}"),
-        policy.OIDCSourceRepositoryIdentifier("1436450053"),
-        policy.OIDCSourceRepositoryRef("refs/heads/main"),
-        policy.OIDCBuildConfigURI(IDENTITY),
-    ])
-
-
-def verify_signature(attestation, wheel):
-    from pypi_attestations import Attestation, Distribution
-    parsed = Attestation.model_validate(attestation)
-    predicate, body = parsed.verify(identity_policy(), Distribution.from_file(wheel))
-    require(predicate == "https://docs.pypi.org/attestations/publish/v1" and body in (None, {}),
-            "unexpected publication predicate")
-
-
-def main():
-    parser = argparse.ArgumentParser()
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--channel", choices=["stable", "nightly"], required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--repository-id", required=True)
     parser.add_argument("--registry", action="store_true")
     args = parser.parse_args()
-    result = verify(args.assets, args.tag, args.channel, args.manifest_sha256, check_git=True)
-    wheel = args.assets / result["filename"]
-    local = json.loads(bounded_file(Path(str(wheel) + ".publish.attestation"), 1024 * 1024))
-    attestation = local
-    if args.registry:
-        url = f"https://pypi.org/integrity/synth-code/{result['version']}/{result['filename']}/provenance"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            raw = response.read(1024 * 1024 + 1)
-        require(len(raw) <= 1024 * 1024, "registry provenance exceeds bound")
-        provenance = json.loads(raw)
-        attestation = selected_attestation(provenance, local)
-        from pypi_attestations import Provenance
-        Provenance.model_validate(provenance)
-        (args.assets / "registry-provenance.json").write_bytes(raw)
-    verify_signature(attestation, wheel)
-    print(json.dumps({"verified": True, "registry": args.registry, "identity": IDENTITY,
-                      "publisher": PUBLISHER, "wheel_sha256": result["wheel_sha256"]}, sort_keys=True))
+    require(
+        re.fullmatch(r"[1-9][0-9]*", args.repository_id), "Invalid GitHub repository ID"
+    )
+    manifest = verify(args.assets, args.tag, args.manifest_sha256, repo=args.repo)
+    identity = policy.AllOf(
+        [
+            policy.OIDCIssuerV2("https://token.actions.githubusercontent.com"),
+            policy.Identity(identity=IDENTITY),
+            policy.OIDCSourceRepositoryURI(f"https://github.com/{REPOSITORY}"),
+            policy.OIDCSourceRepositoryIdentifier(args.repository_id),
+            policy.OIDCSourceRepositoryRef("refs/heads/main"),
+            policy.OIDCBuildConfigURI(IDENTITY),
+        ]
+    )
+    for listed in manifest["wheels"]:
+        filename = listed["filename"]
+        local = json.loads(bounded_file(args.assets / f"{filename}.publish.attestation", LIMIT))
+        attestation = local
+        if args.registry:
+            endpoint = f"https://pypi.org/integrity/{PROJECT}/{VERSION}/{filename}/provenance"
+            with urllib.request.urlopen(endpoint, timeout=30) as response:
+                raw = response.read(LIMIT + 1)
+            require(len(raw) <= LIMIT, "PyPI provenance exceeds its size limit")
+            attestation = registry_signature(json.loads(raw), local)
+            with (args.assets / f"{filename}.registry-provenance.json").open("xb") as stream:
+                stream.write(raw)
+        predicate, body = Attestation.model_validate(attestation).verify(
+            identity, Distribution.from_file(args.assets / filename)
+        )
+        require(
+            predicate == "https://docs.pypi.org/attestations/publish/v1" and body in (None, {}),
+            f"Unexpected attestation predicate for {filename}",
+        )
+    print(
+        json.dumps(
+            {
+                "verified": True,
+                "registry": args.registry,
+                "repository_id": args.repository_id,
+                "publisher": PUBLISHER,
+                "wheel_sha256": {w["filename"]: w["sha256"] for w in manifest["wheels"]},
+            },
+            sort_keys=True,
+        )
+    )
 
 
 if __name__ == "__main__":

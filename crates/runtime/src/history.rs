@@ -1,0 +1,712 @@
+//! Maintain transcript rows in the same transaction as the corresponding durable facts.
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use crate::domain_refusal::DomainRefusalCode;
+use crate::history_contract::{
+    BlobRef, Block, DurableEvent, HistoryChange, HistorySchema, HistorySnapshot, InputPart,
+    MessagePhase, TranscriptRow, WireValue,
+};
+
+const ROWS_MAX: usize = 100;
+const PAGE_BYTES_MAX: usize = 384 * 1024;
+const PAGE_TEXT_BYTES_MAX: u64 = 4 * 1024 * 1024;
+const SNAPSHOT_BYTES_MAX: usize = 2_000_000 - 1024;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS history_events(
+    run TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    change TEXT NOT NULL,
+    PRIMARY KEY(run,seq),
+    FOREIGN KEY(run,seq) REFERENCES events(run,seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS history_latest(
+    run TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY(run,kind),
+    FOREIGN KEY(run,seq) REFERENCES history_events(run,seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_monitor_panel ON events(run,seq DESC)
+    WHERE kind='agent.panel_requested' AND json_extract(payload,'$.panel')='monitor';
+CREATE INDEX IF NOT EXISTS history_fact_turn ON fact_metadata(run,turn,seq) WHERE turn IS NOT NULL;
+CREATE TABLE IF NOT EXISTS history_blocks(
+    run TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    anchor INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    block TEXT NOT NULL,
+    PRIMARY KEY(run,identity,seq),
+    FOREIGN KEY(run,seq) REFERENCES history_events(run,seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_blocks_anchor ON history_blocks(run,anchor DESC,seq DESC);
+CREATE TABLE IF NOT EXISTS history_lifetimes(
+    run TEXT NOT NULL,
+    category TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    opened INTEGER NOT NULL,
+    closed INTEGER,
+    PRIMARY KEY(run,category,identity,opened),
+    FOREIGN KEY(run,opened) REFERENCES history_events(run,seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_open ON history_lifetimes(run,category,opened) WHERE closed IS NULL;";
+
+#[derive(Deserialize)]
+struct Input {
+    id: String,
+    target: String,
+    parts: Vec<InputPart>,
+    from: Option<String>,
+    delivery: Option<InputDelivery>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InputDelivery {
+    TurnOnly,
+}
+
+#[derive(Deserialize)]
+struct Reasoning {
+    item: String,
+    text: Option<String>,
+    text_ref: Option<BlobRef>,
+}
+
+#[derive(Deserialize)]
+struct ToolIdentity {
+    tool_id: String,
+}
+
+#[derive(Deserialize)]
+struct ToolFinish {
+    tool_id: String,
+    #[serde(rename = "outcome")]
+    _outcome: ToolResult,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolResult {
+    Completed,
+    Failed,
+    Declined,
+    Cancelled,
+    Incomplete,
+}
+
+#[derive(Deserialize)]
+struct ApprovalIdentity {
+    id: String,
+    request: u64,
+}
+
+#[derive(Deserialize)]
+struct PanelRequest {
+    panel: Panel,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Panel {
+    Monitor,
+    SideAgent,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    message_id: String,
+    index: u64,
+    phase: MessagePhase,
+    text: Option<String>,
+    text_ref: Option<BlobRef>,
+    role: String,
+    stream_final: bool,
+}
+
+#[derive(Deserialize)]
+struct ToolStart {
+    tool_id: String,
+    kind: String,
+    target: String,
+    actions: Vec<WireValue>,
+    parent_tool_id: Option<String>,
+}
+
+pub(crate) struct Fact<'a> {
+    pub(crate) run: &'a str,
+    pub(crate) seq: u64,
+    pub(crate) kind: &'a str,
+    pub(crate) turn: Option<&'a str>,
+    pub(crate) payload: &'a str,
+}
+
+pub(crate) fn record(tx: &Transaction<'_>, fact: Fact<'_>) -> Result<()> {
+    if !display_kind(fact.kind) {
+        return Ok(());
+    }
+    let block = transcript(tx, &fact)
+        .with_context(|| format!("history_fact_invalid: {} #{}", fact.kind, fact.seq))?;
+    let change = HistoryChange {
+        cursor: fact.seq,
+        upsert: block.as_ref().map(|(_, row)| row.clone()),
+        display: true,
+    };
+    tx.execute(
+        "INSERT INTO history_events(run,seq,change) VALUES(?,?,?)",
+        params![fact.run, fact.seq, serde_json::to_string(&change)?],
+    )?;
+    if fact.kind == "agent.panel_requested"
+        && matches!(
+            serde_json::from_str::<PanelRequest>(fact.payload)?.panel,
+            Panel::Monitor
+        )
+    {
+        tx.execute(
+            "INSERT INTO history_latest(run,kind,seq) VALUES(?,?,?)
+             ON CONFLICT(run,kind) DO UPDATE SET seq=excluded.seq",
+            params![fact.run, fact.kind, fact.seq],
+        )?;
+    }
+    if let Some((identity, row)) = block {
+        tx.execute(
+            "INSERT INTO history_blocks(run,identity,anchor,seq,block) VALUES(?,?,?,?,?)",
+            params![
+                fact.run,
+                identity,
+                row.seq,
+                fact.seq,
+                serde_json::to_string(&row)?
+            ],
+        )?;
+    }
+    lifetime(tx, &fact)?;
+    Ok(())
+}
+
+fn display_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "input.received"
+            | "input.queued"
+            | "input.admitted"
+            | "input.steered"
+            | "input.withdrawn"
+            | "input.not_delivered"
+            | "input.quarantined"
+            | "message.completed"
+            | "tool.started"
+            | "tool.finished"
+            | "reasoning.summary"
+            | "file.changed"
+            | "turn.diff"
+            | "turn.reserved"
+            | "turn.finished"
+            | "turn.started"
+            | "turn.cancel_requested"
+            | "approval.requested"
+            | "approval.resolved"
+            | "approval.refused"
+            | "approval.closed"
+            | "node.opened"
+            | "node.status"
+            | "node.closed"
+            | "agent.panel_requested"
+            | "agent.message"
+            | "agent.message_refused"
+            | "run.started"
+            | "run.finished"
+            | "user.message"
+            | "user.steer"
+            | "core.profile.active"
+            | "core.profile.restored"
+            | "core.model.changed"
+            | "core.service_tier.changed"
+            | crate::settings_boundary::SETTINGS_QUEUED
+            | crate::settings_boundary::SETTINGS_APPLIED
+            | "config.changed"
+            | "context.checkpoint"
+            | "context.compacted"
+            | "notification.requested"
+            | "notification.delivered"
+            | "core.notification.requested"
+            | "side.recommendation"
+            | "effect.proposed"
+            | "effect.approved"
+            | "effect.denied"
+            | "effect.claimed"
+            | "effect.dispatching"
+            | "effect.succeeded"
+            | "effect.refused"
+            | "effect.in_doubt"
+            | "effect.reconciled"
+            | "machine.transition"
+            | "wake.scheduled"
+            | "wake.fired"
+            | "wake.blocked"
+            | "wake.superseded"
+    )
+}
+
+fn transcript(tx: &Transaction<'_>, fact: &Fact<'_>) -> Result<Option<(String, TranscriptRow)>> {
+    let (identity, block) = match fact.kind {
+        "input.received" => {
+            let data = serde_json::from_str::<Input>(fact.payload)?;
+            if matches!(data.delivery, Some(InputDelivery::TurnOnly))
+                && data.from.as_deref() != Some("owner")
+            {
+                return Ok(None);
+            }
+            (
+                format!("input:{}", data.id),
+                Block::Input {
+                    id: data.id,
+                    target: data.target,
+                    parts: data.parts,
+                },
+            )
+        }
+        "message.completed" => {
+            let data = serde_json::from_str::<Message>(fact.payload)?;
+            let turn = required_turn(fact)?;
+            ensure!(
+                data.text.is_some() != data.text_ref.is_some(),
+                "message_requires_one_text_source"
+            );
+            (
+                format!("message:{turn}:{}", data.message_id),
+                Block::Message {
+                    turn: turn.to_owned(),
+                    message_id: data.message_id,
+                    index: data.index,
+                    phase: data.phase,
+                    text: data.text,
+                    text_ref: data.text_ref,
+                    role: data.role,
+                    stream_final: data.stream_final,
+                },
+            )
+        }
+        "tool.started" => {
+            let data = serde_json::from_str::<ToolStart>(fact.payload)?;
+            let turn = required_turn(fact)?;
+            (
+                format!("tool:{turn}:{}", data.tool_id),
+                Block::Tool {
+                    turn: turn.to_owned(),
+                    tool_id: data.tool_id,
+                    tool_kind: data.kind,
+                    target: data.target,
+                    actions: data.actions,
+                    parent_tool_id: data.parent_tool_id,
+                    finish: None,
+                },
+            )
+        }
+        "tool.finished" => return finish_tool(tx, fact).map(Some),
+        "reasoning.summary" => {
+            let turn = required_turn(fact)?;
+            let Reasoning {
+                item,
+                text,
+                text_ref,
+            } = serde_json::from_str::<Reasoning>(fact.payload)?;
+            ensure!(
+                text.is_some() != text_ref.is_some(),
+                "reasoning_requires_one_text_source"
+            );
+            (
+                format!("reasoning:{turn}:{item}"),
+                Block::Reasoning {
+                    turn: turn.to_owned(),
+                    item,
+                    text,
+                    text_ref,
+                },
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((
+        identity,
+        TranscriptRow {
+            seq: fact.seq,
+            block,
+        },
+    )))
+}
+
+fn finish_tool(tx: &Transaction<'_>, fact: &Fact<'_>) -> Result<(String, TranscriptRow)> {
+    let turn = required_turn(fact)?;
+    let ToolFinish { tool_id, .. } = serde_json::from_str::<ToolFinish>(fact.payload)?;
+    let identity = format!("tool:{turn}:{tool_id}");
+    let raw: String = tx
+        .query_row(
+            "SELECT block FROM history_blocks WHERE run=? AND identity=? ORDER BY seq DESC LIMIT 1",
+            params![fact.run, identity],
+            |row| row.get(0),
+        )
+        .context("history_tool_start_required")?;
+    let mut row: TranscriptRow = serde_json::from_str(&raw)?;
+    match &mut row.block {
+        Block::Tool { finish, .. } => {
+            ensure!(finish.is_none(), "history_tool_already_finished");
+            // Keep the original wire receipt. Provider/plugin receipt metadata has
+            // no bearing on the outcome discriminator or transcript identity.
+            *finish = Some(serde_json::from_str(fact.payload)?);
+        }
+        _ => anyhow::bail!("history_tool_block_invalid"),
+    }
+    Ok((identity, row))
+}
+
+fn required_turn<'a>(fact: &Fact<'a>) -> Result<&'a str> {
+    fact.turn.context("history_turn_required")
+}
+
+fn lifetime(tx: &Transaction<'_>, fact: &Fact<'_>) -> Result<()> {
+    let (category, identity, open) = match fact.kind {
+        "tool.started" | "tool.finished" => (
+            "tool",
+            format!(
+                "tool:{}:{}",
+                required_turn(fact)?,
+                serde_json::from_str::<ToolIdentity>(fact.payload)?.tool_id
+            ),
+            fact.kind == "tool.started",
+        ),
+        "turn.reserved" | "turn.finished" => (
+            "turn",
+            required_turn(fact)?.to_owned(),
+            fact.kind == "turn.reserved",
+        ),
+        "approval.requested" | "approval.resolved" | "approval.closed" => {
+            let ApprovalIdentity { id, request } =
+                serde_json::from_str::<ApprovalIdentity>(fact.payload)?;
+            (
+                "approval",
+                format!("{id}:{request}"),
+                fact.kind == "approval.requested",
+            )
+        }
+        _ => return Ok(()),
+    };
+    if open {
+        tx.execute(
+            "INSERT INTO history_lifetimes(run,category,identity,opened) VALUES(?,?,?,?)",
+            params![fact.run, category, identity, fact.seq],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE history_lifetimes SET closed=? WHERE run=? AND category=? AND identity=?
+             AND closed IS NULL",
+            params![fact.seq, fact.run, category, identity],
+        )?;
+        if category == "turn" {
+            tx.execute(
+                "UPDATE history_lifetimes SET closed=? WHERE run=? AND category='approval'
+                 AND closed IS NULL AND substr(identity,1,length(?3)+1)=?3||':'",
+                params![fact.seq, fact.run, identity],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot(
+    db: &Connection,
+    run: &str,
+    at: Option<u64>,
+    before: Option<u64>,
+) -> Result<HistorySnapshot> {
+    let mut snapshot = seed(db, run, at)?;
+    display_page(db, &mut snapshot, before, SNAPSHOT_BYTES_MAX)?;
+    Ok(snapshot)
+}
+
+fn seed(db: &Connection, run: &str, at: Option<u64>) -> Result<HistorySnapshot> {
+    let head: u64 = db.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?",
+        [run],
+        |row| row.get(0),
+    )?;
+    let cursor = at.unwrap_or(head);
+    ensure!(
+        cursor <= head,
+        DomainRefusalCode::CursorAhead.limit(Some(run), "cursor_lte_head", head, cursor)
+    );
+    let at_head = cursor == head;
+    Ok(HistorySnapshot {
+        schema: HistorySchema::V2,
+        run: run.to_owned(),
+        cursor,
+        before: None,
+        rows: Vec::new(),
+        transcript: Vec::new(),
+        active_turns: open_events(db, run, cursor, "turn", at_head)?,
+        open_tools: open_tools(db, run, cursor, at_head)?,
+        approvals: open_events(db, run, cursor, "approval", at_head)?,
+    })
+}
+
+fn display_page(
+    db: &Connection,
+    snapshot: &mut HistorySnapshot,
+    before: Option<u64>,
+    available_wire_bytes: usize,
+) -> Result<()> {
+    let cursor = snapshot.cursor;
+    let run = &snapshot.run;
+    let upper = before.map_or(cursor, |before| before.saturating_sub(1).min(cursor));
+    // A tool's latest outcome can be newer than both its anchor and this page's
+    // upper bound. Only its original anchor owns that transcript row.
+    let mut statement = db.prepare(&format!(
+        "SELECT {},(
+            SELECT block FROM history_blocks b
+            WHERE b.run=h.run AND b.anchor=h.seq AND b.seq<=?4
+            ORDER BY b.seq DESC LIMIT 1
+         ) AS transcript_block
+         FROM history_events h JOIN events e USING(run,seq)
+         {} WHERE h.run=?1 AND h.seq<=?2 ORDER BY h.seq DESC LIMIT ?3",
+        crate::stream::EVENT_COLUMNS,
+        crate::stream::EVENT_JOINS,
+    ))?;
+    let mut query = statement.query(params![run, upper, ROWS_MAX + 1, cursor])?;
+    let mut bytes = 0;
+    let mut text_bytes = 0_u64;
+    while let Some(row) = query.next()? {
+        let event = crate::stream::event(run, row)?;
+        let block: Option<TranscriptRow> = row
+            .get::<_, Option<String>>("transcript_block")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        bytes += serialized_page_bytes(&event, block.as_ref())?;
+        text_bytes = text_bytes.saturating_add(referenced_text_bytes(block.as_ref()));
+        if !snapshot.rows.is_empty()
+            && (snapshot.rows.len() == ROWS_MAX
+                || bytes > PAGE_BYTES_MAX.min(available_wire_bytes)
+                || text_bytes > PAGE_TEXT_BYTES_MAX)
+        {
+            snapshot.before = snapshot.rows.last().map(|oldest| oldest.seq);
+            break;
+        }
+        check_size(run, bytes, available_wire_bytes)?;
+        if let Some(block) = block {
+            ensure!(block.seq == event.seq, "history_transcript_anchor_mismatch");
+            snapshot.transcript.push(block);
+        }
+        snapshot.rows.push(event);
+    }
+    snapshot.rows.reverse();
+    snapshot.transcript.reverse();
+    Ok(())
+}
+
+fn serialized_page_bytes(event: &DurableEvent, anchor: Option<&TranscriptRow>) -> Result<usize> {
+    // Charge the row (including its embedded change), both transcript copies,
+    // and one separator per entry to bound the exact serializer on the wire.
+    let event_bytes = serde_json::to_vec(event)?.len() + 1;
+    let anchor_bytes = match anchor {
+        Some(block) => (serde_json::to_vec(block)?.len() + 1) * 2,
+        None => 0,
+    };
+    Ok(event_bytes + anchor_bytes)
+}
+
+fn referenced_text_bytes(block: Option<&TranscriptRow>) -> u64 {
+    match block.map(|row| &row.block) {
+        Some(
+            Block::Message {
+                text_ref: Some(blob),
+                ..
+            }
+            | Block::Reasoning {
+                text_ref: Some(blob),
+                ..
+            },
+        ) => blob.bytes,
+        _ => 0,
+    }
+}
+
+fn check_size(run: &str, bytes: usize, limit: usize) -> Result<()> {
+    ensure!(
+        bytes <= limit,
+        DomainRefusalCode::HistorySnapshotTooLarge.limit(
+            Some(run),
+            "history_snapshot_bytes",
+            limit as u64,
+            bytes as u64,
+        )
+    );
+    Ok(())
+}
+
+fn open_events(
+    db: &Connection,
+    run: &str,
+    cursor: u64,
+    category: &str,
+    at_head: bool,
+) -> Result<Vec<DurableEvent>> {
+    let closure = if at_head {
+        "l.closed IS NULL"
+    } else {
+        "(l.closed IS NULL OR l.closed>?3)"
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT {} FROM history_lifetimes l JOIN events e ON e.run=l.run AND e.seq=l.opened
+         {} WHERE l.run=? AND l.category=? AND l.opened<=?3 AND {closure}
+         ORDER BY l.opened LIMIT ?4",
+        crate::stream::EVENT_COLUMNS,
+        crate::stream::EVENT_JOINS,
+    ))?;
+    let mut query = statement.query(params![run, category, cursor, ROWS_MAX + 1])?;
+    let mut events = Vec::new();
+    while let Some(row) = query.next()? {
+        ensure!(events.len() < ROWS_MAX, "history_open_{category}_limit");
+        events.push(crate::stream::event(run, row)?);
+    }
+    Ok(events)
+}
+
+fn open_tools(
+    db: &Connection,
+    run: &str,
+    cursor: u64,
+    at_head: bool,
+) -> Result<Vec<TranscriptRow>> {
+    let closure = if at_head {
+        "l.closed IS NULL"
+    } else {
+        "(l.closed IS NULL OR l.closed>?2)"
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT b.block FROM history_lifetimes l JOIN history_blocks b
+           ON b.run=l.run AND b.identity=l.identity AND b.seq=l.opened
+         WHERE l.run=?1 AND l.category='tool' AND l.opened<=?2 AND {closure}
+         ORDER BY l.opened LIMIT ?3",
+    ))?;
+    let mut rows = statement.query(params![run, cursor, ROWS_MAX + 1])?;
+    let mut tools = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(tools.len() < ROWS_MAX, "history_open_tool_limit");
+        tools.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(tools)
+}
+
+fn latest_workflow(db: &Connection, run: &str) -> Result<Option<DurableEvent>> {
+    let mut statement = db.prepare(&format!(
+        "SELECT {} FROM history_latest l JOIN events e USING(run,seq) {}
+         WHERE l.run=? AND l.kind='agent.panel_requested'",
+        crate::stream::EVENT_COLUMNS,
+        crate::stream::EVENT_JOINS,
+    ))?;
+    let mut query = statement.query([run])?;
+    query
+        .next()?
+        .map(|row| crate::stream::event(run, row))
+        .transpose()
+}
+
+#[derive(Serialize)]
+struct SnapshotReply<'a, State> {
+    #[serde(flatten)]
+    state: State,
+    workflow_settled: bool,
+    workflow_event: Option<DurableEvent>,
+    history: &'a HistorySnapshot,
+    transcript: &'a [TranscriptRow],
+}
+
+pub(crate) fn reply(
+    db: &Connection,
+    run: &str,
+    at: Option<u64>,
+    before: Option<u64>,
+) -> Result<crate::journal_reply::CommandReply> {
+    let mut history = seed(db, run, at)?;
+    let state = crate::state_view::snapshot(db, run, history.cursor, at.is_some())?;
+    let workflow_event = latest_workflow(db, run)?;
+    let workflow_settled = match &workflow_event {
+        Some(event) => crate::history_views::monitor_settled(db, run, event)?,
+        None => false,
+    };
+    // Reserve the longest pagination cursor before filling either array. The
+    // command reply ID and framing fit in the reserved headroom.
+    history.before = Some(u64::MAX);
+    let header = SnapshotReply {
+        state,
+        workflow_settled,
+        workflow_event,
+        history: &history,
+        transcript: &[],
+    };
+    let fixed_bytes = serde_json::to_vec(&header)?.len();
+    check_size(run, fixed_bytes, SNAPSHOT_BYTES_MAX)?;
+    let SnapshotReply {
+        state,
+        workflow_settled,
+        workflow_event,
+        ..
+    } = header;
+
+    history.before = None;
+    display_page(db, &mut history, before, SNAPSHOT_BYTES_MAX - fixed_bytes)?;
+    let reply = SnapshotReply {
+        state,
+        workflow_settled,
+        workflow_event,
+        history: &history,
+        transcript: &history.transcript,
+    };
+    check_size(run, serde_json::to_vec(&reply)?.len(), SNAPSHOT_BYTES_MAX)?;
+    crate::journal_reply::CommandReply::encoded(&reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_reasoning_text_is_refused_even_with_a_blob() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        let payload = r#"{"item":"thinking","text":17,"text_ref":{"sha256":"digest","bytes":3}}"#;
+        let fact = Fact {
+            run: "test",
+            seq: 1,
+            kind: "reasoning.summary",
+            turn: Some("turn"),
+            payload,
+        };
+        assert!(transcript(&tx, &fact).is_err());
+        let payload = r#"{"item":"thinking","text_ref":{"sha256":"digest","bytes":3}}"#;
+        assert!(transcript(&tx, &Fact { payload, ..fact })?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tool_finish_requires_a_closed_outcome() -> Result<()> {
+        let unknown = r#"{"tool_id":"t","outcome":"finished"}"#;
+        assert!(serde_json::from_str::<ToolFinish>(unknown).is_err());
+        let success = r#"{"tool_id":"t","outcome":"completed","provider_receipt":{"extra":17}}"#;
+        assert_eq!(serde_json::from_str::<ToolFinish>(success)?.tool_id, "t");
+        Ok(())
+    }
+
+    #[test]
+    fn durable_display_vocabulary_is_exact() {
+        assert!(display_kind("effect.reconciled"));
+        assert!(display_kind("wake.scheduled"));
+        assert!(display_kind("machine.transition"));
+        assert!(!display_kind("effect.unsupported"));
+        assert!(!display_kind("core.wake.synthetic"));
+    }
+}

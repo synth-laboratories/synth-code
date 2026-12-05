@@ -1,29 +1,39 @@
+# Public-edition Python project. Exported to python/pyproject.toml (public/** -> ""); the
+# public pure wheel is built from the exported tree with `uv build --wheel python/`, so it
+# holds exactly the exported modules (docs/engine-v2/PUBLIC_WHEEL_BUILD.md).
 [build-system]
-requires = ["hatchling>=1.27,<2"]
-build-backend = "hatchling.build"
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
 version = "0.0.1"
-description = "Durable local coding agent with a Rust Temper runtime"
+description = "A terminal coding agent: Inkling works in your workspace, and every file change waits for your approval."
 readme = "README.md"
-license = "Apache-2.0"
-requires-python = ">=3.12"
-dependencies = ["prompt-toolkit>=3.0.52,<4", "rich>=14.3,<15", "synth-ai==0.23.9", "pydantic==2.14.1", "certifi>=2026.10.19"]
-
-[dependency-groups]
-dev = ["pyte>=0.8.2,<1"]
-
-[project.urls]
-Source = "https://github.com/synth-laboratories/synth-code"
-Issues = "https://github.com/synth-laboratories/synth-code/issues"
-Documentation = "https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md"
+requires-python = ">=3.11"
+# httpx and pydantic: oauth.py imports them at module scope (versions synth-ai==0.44.2 resolves).
+# synth-ai and mcp are base dependencies: Inkling is the only agent and every turn needs Synth
+# sign-in (a Shoal grant), so an install without them cannot run (TEMPER_TOOL_LOOP.md section 8).
+dependencies = [
+    "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
+    "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0"]
 
 [project.scripts]
 synth-code = "synth_code.cli:main"
+synth-code-daemon = "synth_code.daemon:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/synth_code"]
+[project.entry-points."synth_code.bundled_packs"]
+core = "synth_code_plugins.core:PACK"
 
-[tool.hatch.build.hooks.custom]
-path = "hatch_build.py"
+[project.optional-dependencies]
+# Deprecated empty alias, kept for one release so `synth-code[synth]` still installs; its
+# packages moved into the base dependencies. Remove after v0.0.2.
+synth = []
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["synth_code", "synth_code.views", "synth_code_plugins._sdk", "synth_code_plugins.core"]
+
+[tool.setuptools.package-data]
+synth_code = ["starter.json", "schema/*.json"]
+"synth_code_plugins.core" = ["plugin.toml", "SKILL.md"]

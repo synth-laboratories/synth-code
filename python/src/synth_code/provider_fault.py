@@ -1,0 +1,173 @@
+"""Typed faults at the provider boundary."""
+
+from dataclasses import dataclass
+from enum import StrEnum
+from urllib.error import URLError
+
+from .account_http import AdapterError
+from .shoal import ShoalError
+
+
+class Code(StrEnum):
+    ACCESS_DENIED = "access_denied"
+    API_KEY_SPEND_LIMIT_EXCEEDED = "api_key_spend_limit_exceeded"
+    BAD_REQUEST = "bad_request"
+    BIO_POLICY = "bio_policy"
+    CONTEXT_WINDOW_EXCEEDED = "context_window_exceeded"
+    CYBER_POLICY = "cyber_policy"
+    DEADLINE = "deadline"
+    FLEX_UNAVAILABLE = "flex_unavailable"
+    HTTP_CONNECTION_FAILED = "http_connection_failed"
+    IMAGE_PROVIDER_UNSUPPORTED = "image_provider_unsupported"
+    INCOMPLETE = "incomplete"
+    INFERENCE_HOOK_DENIED = "inference_hook_denied"
+    INTERNAL_SERVER_ERROR = "internal_server_error"
+    INTERRUPTED = "interrupted"
+    MISALIGNMENT_POLICY_VIOLATION = "misalignment_policy_violation"
+    MODEL_NOT_FOUND = "model_not_found"
+    MODEL_PROVIDER_MISMATCH = "model_provider_mismatch"
+    OUTPUT_BUDGET_EXCEEDED = "output_budget_exceeded"
+    ORGANIZATION_SPEND_LIMIT_EXCEEDED = "organization_spend_limit_exceeded"
+    POLICY_CAPACITY_UNAVAILABLE = "policy_capacity_unavailable"
+    PROJECT_SPEND_LIMIT_EXCEEDED = "project_spend_limit_exceeded"
+    PROVIDER_DISCONNECTED = "provider_disconnected"
+    PROVIDER_ERROR = "provider_error"
+    PROVIDER_PROTOCOL = "provider_protocol"
+    PROVIDER_RETIRED = "provider_retired"
+    PROVIDER_START_FAILED = "provider_start_failed"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
+    QUOTA = "quota"
+    RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
+    RESPONSE_STREAM_CONNECTION_FAILED = "response_stream_connection_failed"
+    RESPONSE_STREAM_DISCONNECTED = "response_stream_disconnected"
+    RESPONSE_TOO_MANY_FAILED_ATTEMPTS = "response_too_many_failed_attempts"
+    SANDBOX_ERROR = "sandbox_error"
+    SERVER_OVERLOADED = "server_overloaded"
+    SESSION_BUDGET_EXCEEDED = "session_budget_exceeded"
+    SIGNED_OUT = "signed_out"
+    THREAD_ROLLBACK_FAILED = "thread_rollback_failed"
+    TOO_MANY_DENIALS = "too_many_denials"
+    UNAUTHORIZED = "unauthorized"
+    USAGE_LIMIT_EXCEEDED = "usage_limit_exceeded"
+    ACTIVE_TURN_NOT_STEERABLE = "active_turn_not_steerable"
+
+
+_ENTITLEMENT = {
+    **dict.fromkeys(
+        (
+            "api_key_invalid",
+            "api_key_expired",
+            "api_key_revoked",
+            "interactive_account_grant_required",
+            "shoal_inference_grant_required",
+            "shoal_session_expired",
+            "customer_grant_required",
+            "customer_credential_unavailable",
+            "inference_grant_expired",
+        ),
+        Code.SIGNED_OUT,
+    ),
+    **dict.fromkeys(
+        (
+            "paid_inference_not_authorized",
+            "account_org_mismatch",
+            "inference_principal_changed",
+            "shoal_session_scope_refused",
+            "insufficient_scope",
+            "inkling_unavailable",
+            "inference_grant_scope_mismatch",
+            "inference_grant_organization_mismatch",
+            "inference_grant_origin_mismatch",
+        ),
+        Code.ACCESS_DENIED,
+    ),
+    **dict.fromkeys(
+        (
+            "shoal_allowance_exhausted",
+            "shoal_session_budget_exhausted",
+            "free_allowance_exhausted",
+            "weekly_allowance_exhausted",
+            "run_budget_below_call_bound",
+            "credit_balance_exhausted",
+            "spend_entitlement_exceeded",
+            "insufficient_balance",
+            "budget_exhausted",
+            "budget_exceeded",
+            "insufficient_credits",
+            "insufficient_funds",
+        ),
+        Code.QUOTA,
+    ),
+    "service_unreachable": Code.PROVIDER_UNAVAILABLE,
+    "incomplete_stream": Code.INCOMPLETE,
+    "incomplete_response": Code.INCOMPLETE,
+    "response_too_large": Code.INCOMPLETE,
+}
+
+_HTTP = {
+    400: Code.BAD_REQUEST,
+    401: Code.SIGNED_OUT,
+    402: Code.QUOTA,
+    403: Code.ACCESS_DENIED,
+    429: Code.RATE_LIMIT_EXCEEDED,
+    500: Code.INTERNAL_SERVER_ERROR,
+    502: Code.HTTP_CONNECTION_FAILED,
+    503: Code.PROVIDER_UNAVAILABLE,
+    504: Code.DEADLINE,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Fault:
+    code: Code
+    cause: str
+    upstream_status: int | None = None
+    retryable: bool = False
+
+    def wire(self):
+        return {
+            "code": self.code,
+            "cause": self.cause,
+            "stage": "provider",
+            "upstream_status": self.upstream_status,
+            "retryable": self.retryable,
+        }
+
+
+class ProviderFault(RuntimeError):
+    def __init__(self, fault: Fault | Code):
+        self.fault = fault if isinstance(fault, Fault) else Fault(fault, fault.value)
+        self.partial_receipt = None
+        super().__init__(self.fault.cause)
+
+
+def _http_fault(base: str, status: int | None, cause: str) -> Fault:
+    """Classify by the refusal's base code; fall back to the HTTP status."""
+    classification = _ENTITLEMENT.get(base)
+    if classification is None:
+        classification = _HTTP.get(status, Code.PROVIDER_ERROR)
+    return Fault(classification, cause[:256], status)
+
+
+def exception_fault(error: Exception) -> Fault:
+    if isinstance(error, ProviderFault):
+        return error.fault
+    if isinstance(error, ShoalError):
+        return _http_fault(error.code, error.status, error.code)
+    if isinstance(error, AdapterError):
+        return _http_fault(error.kind.base, error.kind.status, error.code)
+    if isinstance(error, TimeoutError):
+        return Fault(Code.DEADLINE, type(error).__name__)
+    if isinstance(error, (ConnectionError, URLError)):
+        return Fault(Code.PROVIDER_DISCONNECTED, type(error).__name__)
+    if isinstance(error, (KeyError, TypeError, ValueError)):
+        return Fault(Code.PROVIDER_PROTOCOL, type(error).__name__)
+    return Fault(Code.PROVIDER_ERROR, type(error).__name__)
+
+
+def swarms_fault(error):
+    from synth_ai.errors import SwarmsAPIError
+
+    if isinstance(error, SwarmsAPIError):
+        return _http_fault(error.code, error.status, error.code)
+    return _http_fault(error.code, None, error.code)

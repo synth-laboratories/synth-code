@@ -1,114 +1,182 @@
-//! Local durable agent daemon and bounded stdio compatibility endpoint.
-use anyhow::{Context, bail, ensure};
-use std::{
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    path::PathBuf,
-    sync::Arc,
-};
-use synth_code_runtime::{Runtime, host::Host, protocol, provider::ProviderConfig};
+use anyhow::{Context, Result, ensure};
+use std::{env, fs, os::unix::fs::PermissionsExt};
+use tokio::{net::UnixListener, task::JoinSet};
+mod adapter_frames;
+mod adapter_stream;
+mod advice;
+mod agent_tools_legacy;
+mod blobs;
+mod budgets;
+mod child_deadline;
+mod compaction;
+mod composition;
+mod documents;
+mod domain_refusal;
+mod edition;
+mod effect_delivery;
+mod effect_worker;
+mod experiments;
+mod fault;
+mod file_edit_facts;
+mod files;
+mod gateway;
+mod hillclimb;
+mod history;
+mod history_authority;
+mod history_contract;
+mod history_startup;
+mod history_views;
+mod input_queue;
+mod journal;
+mod journal_actor;
+mod journal_reply;
+mod lifecycle;
+mod messaging;
+mod models;
+mod node_actor;
+mod pidfile;
+mod profiles;
+mod protocol;
+mod provider_approval;
+mod provider_receipt;
+mod provider_session;
+mod reader_pool;
+mod receipt_admission;
+mod research;
+mod reservation;
+#[allow(dead_code)] // Wired by the source/view gateway owner.
+mod rex_custody;
+mod role_migration;
+mod roles;
+mod step_receipt;
+mod settings_boundary;
+mod run_facts;
+mod run_supervisor;
+mod state_view;
+mod stream;
+mod surface;
+mod tool_registry;
+mod topology;
+mod turn_actor;
+mod turn_facts;
+mod turn_lifecycle;
+mod turn_live;
+mod turn_settlement;
+mod step_loop;
+mod step_steering;
+mod step_surface;
+mod step_transport;
+mod step_settle;
+mod step_wake;
+mod turn_steps;
+mod worker;
+use journal_actor::{Dispatch, JOURNAL_RETRY, Journal, call, journal_contention};
+use turn_live::LiveRetries;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let mode = args.next().context("mode required: serve or stdio")?;
-    if mode == "supervise-command" {
-        return synth_code_runtime::command::supervisor().await;
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "export-history-schema" {
+        print!("{}", history_contract::schema_json()?);
+        return Ok(());
     }
     ensure!(
-        ["serve", "stdio"].contains(&mode.as_str()),
-        "unsupported mode"
+        args.len() == 2,
+        "usage: synth-code-runtime PRIVATE_STATE TARGET"
     );
-    let store = PathBuf::from(args.next().context("store required")?);
-    let mut socket = None;
-    let mut config = ProviderConfig::default();
-    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
-    let mut fault = protocol::Fault::None;
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
-            "--socket" => socket = Some(PathBuf::from(args.next().context("socket required")?)),
-            "--provider-config" => {
-                let path = PathBuf::from(args.next().context("config path required")?);
-                ensure!(path.metadata()?.len() < 16384, "config too large");
-                config = serde_json::from_slice(&std::fs::read(path)?)?;
-            }
-            "--env-file" => {
-                config.env_file = Some(PathBuf::from(args.next().context("env path required")?))
-            }
-            #[cfg(feature = "test-hooks")]
-            "--test-crash-after-effect" => fault = protocol::Fault::AfterEffect,
-            #[cfg(feature = "test-hooks")]
-            "--test-crash-before-dispatch" => fault = protocol::Fault::BeforeDispatch,
-            _ => bail!("unknown option"),
-        }
-    }
+    gateway::runtime_sha256()?;
+    let directory = fs::canonicalize(&args[0])?;
+    let target = fs::canonicalize(&args[1])?;
     ensure!(
-        mode == "stdio" || fault == protocol::Fault::None,
-        "fault injection is stdio-only"
+        directory.is_dir() && directory.metadata()?.permissions().mode() & 0o077 == 0,
+        "state_directory_must_be_private"
     );
-    config.validate()?;
-    let runtime = Arc::new(Runtime::open(&store).await?);
-    let host = Host::new(runtime.clone(), config, std::env::current_exe()?)?;
-    if mode == "stdio" {
-        let result =
-            protocol::connection(tokio::io::stdin(), tokio::io::stdout(), host.clone(), fault)
-                .await;
-        host.shutdown().await;
-        drop(host);
-        Arc::try_unwrap(runtime)
-            .map_err(|_| anyhow::anyhow!("runtime still owned"))?
-            .close()
-            .await;
-        return result;
-    }
-    let socket = socket.context("serve requires --socket")?;
     ensure!(
-        socket.as_os_str().as_encoded_bytes().len() < 104,
-        "socket path too long"
+        !directory.starts_with(&target) && !target.starts_with(&directory),
+        "overlapping_roots"
     );
-    let parent = socket.parent().context("socket parent required")?;
+    crate::history_startup::open_existing(&directory.join("journal.sqlite"))?;
+    env::set_current_dir(&target)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("writer.lock"))?;
+    lock.try_lock().context("writer_lock_busy")?;
+    let mut db = journal::open(&directory)?;
+    let adapter_directory = pidfile::recover(&directory)?;
+    db.execute(
+        "INSERT OR IGNORE INTO binding VALUES(1,?)",
+        [target.to_str().context("target_utf8")?],
+    )?;
+    let bound: String = db.query_row("SELECT target FROM binding WHERE id=1", [], |r| r.get(0))?;
     ensure!(
-        !std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()),
-        "socket parent symlink"
+        std::path::Path::new(&bound) == target,
+        "workspace_binding_conflict"
     );
-    if parent.exists() {
-        ensure!(
-            parent.metadata()?.permissions().mode() & 0o077 == 0,
-            "socket parent must be private"
-        );
-    } else {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    turn_settlement::recover(&mut db)?;
+    effect_delivery::recover(&mut db)?;
+    rex_custody::delivery::recover(&mut db)?;
+    advice::recover(&mut db)?;
+    // Parked step turns whose approvals all settled while the node was down;
+    // woken once the node waker is installed below.
+    let settled_parked = turn_settlement::sweep_settled_parked_turns(&db)?;
+    let socket = directory.join("agent.sock");
+    match fs::remove_file(&socket) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(&socket) {
-        ensure!(metadata.file_type().is_socket(), "socket path occupied");
-        ensure!(
-            tokio::net::UnixStream::connect(&socket).await.is_err(),
-            "daemon already running"
-        );
-        std::fs::remove_file(&socket)?;
+    // Unix sockaddr paths are bounded even when the workspace path is valid.
+    // Bind relative to state during single-threaded startup, before serving clients.
+    env::set_current_dir(&directory)?;
+    let listener = UnixListener::bind("agent.sock")?;
+    match fs::remove_file("view.sock") {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
     }
-    let listener = tokio::net::UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut connections = tokio::task::JoinSet::new();
+    let view = UnixListener::bind("view.sock")?;
+    env::set_current_dir(&target)?;
+    let hints = journal_actor::CommitHints::default();
+    let (actor, mut writer_task) = Journal::start(db, &directory, hints.clone())?;
+    let mut connections = JoinSet::new();
+    let live = LiveRetries::default();
+    let runs =
+        run_supervisor::RunSupervisors::start(actor.clone(), adapter_directory.clone(), live.clone());
+    step_settle::install_node_waker(actor.clone(), adapter_directory, live.clone())?;
+    for wake in settled_parked {
+        wake.wake();
+    }
     loop {
         tokio::select! {
-         accepted=listener.accept()=>{let (stream,_)=accepted?;if connections.len()>=32 {drop(stream);continue} let host=host.clone();connections.spawn(async move{let(r,w)=stream.into_split();let _=protocol::connection(r,w,host,protocol::Fault::None).await;});},
-         _=host.stop.notified()=>break,
-         _=terminate.recv()=>break,
-         _=tokio::signal::ctrl_c()=>break,
-         _=connections.join_next(),if !connections.is_empty()=>{}
+            exited = &mut writer_task => {
+                exited.context("journal_writer_failed")?;
+                anyhow::bail!("journal_writer_stopped");
+            }
+            accepted = listener.accept(), if connections.len()<48 => {
+                match accepted {
+                    Ok((stream, _)) => { connections.spawn(gateway::serve(stream, actor.clone(), false, runs.clone(), live.clone(), hints.clone())); }
+                    Err(error) => {
+                        eprintln!("agent_socket_accept_failed: {error}");
+                        tokio::time::sleep(JOURNAL_RETRY).await;
+                    }
+                }
+            }
+            incoming = view.accept(), if connections.len()<32 => {
+                match incoming {
+                    Ok((stream, _)) => { connections.spawn(gateway::serve(stream, actor.clone(), true, runs.clone(), live.clone(), hints.clone())); }
+                    Err(error) => {
+                        eprintln!("view_socket_accept_failed: {error}");
+                        tokio::time::sleep(JOURNAL_RETRY).await;
+                    }
+                }
+            }
+            Some(completed) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = completed {
+                    eprintln!("connection_task_failed: {error}");
+                }
+            }
         }
     }
-    drop(listener);
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
-    host.shutdown().await;
-    drop(host);
-    Arc::try_unwrap(runtime)
-        .map_err(|_| anyhow::anyhow!("runtime still owned"))?
-        .close()
-        .await;
-    std::fs::remove_file(socket)?;
-    Ok(())
 }

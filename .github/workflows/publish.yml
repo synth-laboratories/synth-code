@@ -1,15 +1,22 @@
-name: publish-selected-release
+# Publish the two v0.0.1 platform wheels that one successful build-wheels.yml run built and
+# verified. Manual only (workflow_dispatch from main, protected `pypi` environment). The run
+# downloads that run's `release-v0.0.1` artifact (both wheels + the v3 publish manifest),
+# re-verifies it against this checkout, signs each wheel, publishes, then checks PyPI.
+# scripts/check_publisher_environment.py, scripts/bootstrap_tools.py and tools/publish are
+# maintained in this repository; the other scripts come from the release export.
+name: publish-qualified-v001
 on:
   workflow_dispatch:
     inputs:
-      channel:
-        type: choice
-        options: [stable, nightly]
-        required: true
       release_tag:
         type: string
         required: true
       manifest_sha256:
+        description: publish-manifest sha256 printed by the build-wheels verify job
+        type: string
+        required: true
+      build_run_id:
+        description: ID of the successful build-wheels.yml run on this commit
         type: string
         required: true
 permissions:
@@ -22,18 +29,22 @@ jobs:
     if: github.repository == 'synth-laboratories/synth-code' && github.ref == 'refs/heads/main'
     environment: pypi
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
       id-token: write
     env:
       GH_REPO: synth-laboratories/synth-code
+      EXPECTED_REPOSITORY_ID: ${{ github.repository_id }}
       RELEASE_TAG: ${{ inputs.release_tag }}
-      CHANNEL: ${{ inputs.channel }}
       MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
-      UV_CACHE_DIR: ${{ github.workspace }}/.cache/uv
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
       UV_PYTHON_DOWNLOADS: never
+      UV_CACHE_DIR: ${{ github.workspace }}/artifacts/uv-cache
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -43,51 +54,65 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12.16'
-      - name: Require actual protected publisher environment
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check_publisher_environment.py
-      - name: Validate selection and install verified publisher
-        run: |
-          python3 scripts/verify_publish.py --request-only --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256"
-          python3 scripts/bootstrap_tools.py uv
-          echo "$PWD/artifacts/tools/uv-0.13.4" >> "$GITHUB_PATH"
-      - name: Fetch selected immutable assets
+      - name: Verify the request, the public repo, the publishing environment and the build run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p artifacts/publish
-          gh release download --repo "$GH_REPO" --dir artifacts/publish --pattern publish-manifest.json --pattern cohort.json --pattern 'synth_code-*.whl' -- "$RELEASE_TAG"
-      - name: Verify wheel, cohort, source and tag
+          set -euo pipefail
+          python3 scripts/verify_publish.py --request-only --tag "$RELEASE_TAG" --manifest-sha256 "$MANIFEST_SHA256"
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "build_run_id is not a run ID" >&2; exit 1; }
+          gh api "repos/$GH_REPO" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" '.visibility == "public" and (.id|tostring) == $id'
+          python3 scripts/check_publisher_environment.py
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -e --arg sha "$GITHUB_SHA" \
+            '.path == ".github/workflows/build-wheels.yml" and .conclusion == "success" and .head_sha == $sha'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-v0.0.1
+          path: artifacts/publication
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+      - name: Re-verify both wheels against this checkout, the tag and the selected manifest
         id: verify
         run: |
-          python3 scripts/verify_publish.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --check-git --github-output "$GITHUB_OUTPUT"
-      - name: Sign the selected wheel with the workflow identity
+          set -euo pipefail
+          python3 scripts/verify_publish.py --assets artifacts/publication --repo . --export-tree . --tag "$RELEASE_TAG" --manifest-sha256 "$MANIFEST_SHA256" --check-git --github-output "$GITHUB_OUTPUT" > artifacts/selection.json
+      - name: Prepare the pinned publisher
+        run: |
+          set -euo pipefail
+          uv="$(python3 scripts/bootstrap_tools.py uv)"
+          "$uv" sync --project tools/publish --locked --no-build
+          dirname "$uv" >> "$GITHUB_PATH"
+      - name: Sign and verify each selected wheel
         env:
-          WHEEL: ${{ steps.verify.outputs.filename }}
+          WHEELS: ${{ steps.verify.outputs.wheels }}
         run: |
-          python3 scripts/check_security.py
-          uv sync --project tools/publish --locked --no-build
-          tools/publish/.venv/bin/python -m pypi_attestations sign "artifacts/publish/$WHEEL"
-          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256"
-      - name: Publish the verified bytes with PyPI OIDC
+          set -euo pipefail
+          for wheel in $WHEELS; do
+            tools/publish/.venv/bin/python -m pypi_attestations sign "artifacts/publication/$wheel"
+          done
+          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publication --repo . --tag "$RELEASE_TAG" --manifest-sha256 "$MANIFEST_SHA256" --repository-id "$EXPECTED_REPOSITORY_ID"
+      - name: Publish the verified wheels with PyPI OIDC
         env:
-          WHEEL: ${{ steps.verify.outputs.filename }}
+          WHEELS: ${{ steps.verify.outputs.wheels }}
         run: |
-          uv publish --trusted-publishing always --keyring-provider disabled --publish-url https://upload.pypi.org/legacy/ --check-url https://pypi.org/simple/ "artifacts/publish/$WHEEL" "artifacts/publish/$WHEEL.publish.attestation"
-      - name: Verify published registry digest
+          set -euo pipefail
+          files=()
+          for wheel in $WHEELS; do
+            files+=("artifacts/publication/$wheel" "artifacts/publication/$wheel.publish.attestation")
+          done
+          uv publish --trusted-publishing always --keyring-provider disabled --publish-url https://upload.pypi.org/legacy/ --check-url https://pypi.org/simple/ "${files[@]}"
+      - name: Verify PyPI bytes and publisher identity
         run: |
-          python3 scripts/verify_publish.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --check-git --registry
-      - name: Verify the registry attestation identity
-        run: |
-          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --registry
+          set -euo pipefail
+          python3 scripts/verify_publish.py --assets artifacts/publication --repo . --tag "$RELEASE_TAG" --manifest-sha256 "$MANIFEST_SHA256" --check-git --registry
+          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publication --repo . --tag "$RELEASE_TAG" --manifest-sha256 "$MANIFEST_SHA256" --repository-id "$EXPECTED_REPOSITORY_ID" --registry
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: publication-${{ inputs.release_tag }}
+          name: publish-v001-receipts
           path: |
-            artifacts/publish/publish-manifest.json
-            artifacts/publish/cohort.json
-            artifacts/publish/*.publish.attestation
-            artifacts/publish/registry-provenance.json
+            artifacts/selection.json
+            artifacts/publication/publish-manifest.json
+            artifacts/publication/*.publish.attestation
+            artifacts/publication/*.registry-provenance.json
           retention-days: 3

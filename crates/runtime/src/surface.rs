@@ -1,0 +1,115 @@
+//! Engine authority for workspace views and manifest-declared source data.
+
+mod activity;
+mod delegation;
+mod grants;
+pub(crate) mod native;
+mod schema;
+mod source;
+mod view;
+
+pub(crate) use delegation::{committed_tool_pins, delegation_node_changed};
+pub(crate) use grants::{ViewGrant, authorize_view, grant_view};
+pub(crate) use source::index as source_index;
+pub(crate) use grants::GrantReceipt;
+pub(crate) use source::{LiveSource, SourceReceipt, Transport as SourceTransport};
+pub(crate) use source::FrameReceipt;
+pub(crate) use view::ViewReply;
+pub(crate) use source::{
+    Feed, FrameRequest, HealthRequest, Notice, NoticeDelivery, Registration, SourceEvents,
+    SourceFact, SourceLookup, SourceReceiver,
+};
+pub(crate) use view::{committed_revision, observe, require_rex_view, snapshot};
+
+use crate::protocol::Command;
+use anyhow::Result;
+use rusqlite::Connection;
+use serde::Serialize;
+
+pub(crate) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch(source::SCHEMA)?;
+    db.execute_batch(view::SCHEMA)?;
+    db.execute_batch(grants::SCHEMA)?;
+    db.execute_batch(activity::SCHEMA)?;
+    db.execute_batch(delegation::SCHEMA)?;
+    Ok(())
+}
+
+pub(crate) fn write(
+    db: &mut Connection,
+    run: &str,
+    command: Command,
+    feed: &Feed,
+) -> Result<crate::journal_reply::CommandReply> {
+    match command {
+        Command::SourceViewer(grant) => Ok(crate::journal_reply::CommandReply::from(grant_view(db, run, grant)?)),
+        Command::SourceRegister(registration) => source::register(db, run, registration),
+        Command::SourceFact(fact) => source::record(db, run, fact, feed),
+        Command::SourceFrame(frame) => source::frame(db, run, frame, feed),
+        Command::SourceHealth(health) => source::health(db, run, health, feed),
+        Command::UiManage(operation) => {
+            Ok(crate::journal_reply::CommandReply::from(view::manage(db, run, &operation)?))
+        }
+        _ => anyhow::bail!("unexpected_surface_dispatch"),
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SourceSnapshotReply {
+    #[serde(flatten)]
+    source: source::SourceSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<view::SourceView>,
+    /// Live transport state, attached by the gateway for owner snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live: Option<LiveState>,
+}
+
+/// Live state of a source: journal-backed sources are always connected.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum LiveState {
+    Journal {
+        health: &'static str,
+        streams: std::collections::BTreeMap<String, ()>,
+    },
+    Push(LiveSource),
+}
+
+impl SourceSnapshotReply {
+    pub(crate) fn transport(&self) -> SourceTransport {
+        self.source.transport()
+    }
+}
+
+pub(crate) fn source_snapshot(
+    db: &Connection,
+    run: &str,
+    lookup: &SourceLookup,
+) -> Result<crate::journal_reply::CommandReply> {
+    let source = source::snapshot(db, run, lookup)?;
+    let view = lookup
+        .view_id
+        .as_ref()
+        .map(|id| view::source_view(db, run, &lookup.source, id))
+        .transpose()?;
+    Ok(crate::journal_reply::CommandReply::from(SourceSnapshotReply {
+        source,
+        view,
+        live: None,
+    }))
+}
+
+pub(crate) fn is_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SourceRegister(_)
+            | Command::SourceViewer(_)
+            | Command::SourceEvents(_)
+            | Command::SourceFact(_)
+            | Command::SourceFrame(_)
+            | Command::SourceHealth(_)
+            | Command::SourceSnapshot(_)
+            | Command::UiManage(_)
+    )
+}
