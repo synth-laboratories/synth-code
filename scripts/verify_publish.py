@@ -38,7 +38,8 @@ __all__ = [
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
 VERSION = "0.0.1"
-TAG = "v" + VERSION
+# GitHub permanently reserves v0.0.1 from the deleted immutable release.
+TAG = f"{PROJECT}-v{VERSION}"
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
 NATIVE_PREFIX = "synth_code/native/"
