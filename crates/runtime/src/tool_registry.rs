@@ -55,6 +55,8 @@ pub(crate) enum ToolRefusalCode {
     UnknownTool,
     /// The target exists but its bytes are not UTF-8 text.
     TargetNotUtf8,
+    /// Delivery refused the approved operation without a recorded domain code.
+    EffectDeliveryRefused,
     /// A workspace or effect refusal from the file or effect authority.
     #[serde(untagged)]
     Domain(DomainRefusalCode),
@@ -117,9 +119,9 @@ pub(crate) fn effect_output(receipt: &DeliveryReceipt) -> Result<Option<String>>
     Ok(Some(output.encode()))
 }
 
-/// Map a delivery authority refusal (`Finished::Refused`) to its `function_call_output`.
-pub(crate) fn effect_refusal_output(error: &anyhow::Error) -> Option<String> {
-    domain_code(error).map(|code| ToolOutput::Refused { code }.encode())
+/// Keep the authority's typed code while the original error is still available.
+pub(crate) fn effect_refusal_code(error: &anyhow::Error) -> ToolRefusalCode {
+    domain_code(error).unwrap_or(ToolRefusalCode::EffectDeliveryRefused)
 }
 
 /// The step a call belongs to.
@@ -719,8 +721,8 @@ mod tests {
         let refusal: anyhow::Error =
             DomainRefusalCode::TargetRevisionConflict.required(Some(RUN), "target_revision_matches").into();
         assert_eq!(
-            effect_refusal_output(&refusal).as_deref(),
-            Some(r#"{"status":"refused","code":"target_revision_conflict"}"#)
+            ToolOutput::Refused { code: effect_refusal_code(&refusal) }.encode(),
+            r#"{"status":"refused","code":"target_revision_conflict"}"#
         );
         Ok(())
     }

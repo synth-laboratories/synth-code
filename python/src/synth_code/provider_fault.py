@@ -99,6 +99,7 @@ _ENTITLEMENT = {
         Code.QUOTA,
     ),
     "service_unreachable": Code.PROVIDER_UNAVAILABLE,
+    "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
     "incomplete_stream": Code.INCOMPLETE,
     "incomplete_response": Code.INCOMPLETE,
     "response_too_large": Code.INCOMPLETE,
