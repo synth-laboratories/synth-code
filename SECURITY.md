@@ -55,9 +55,11 @@ fixtures. Tool execution waits for complete validated model calls. Partial strea
 and missing outcomes cannot authorize partial tool arguments. Required provider
 reasoning is private continuation, not visible transcript/debug output.
 
-Synth account login reuses `synth-ai==0.23.9` discovery, PKCE/state, origin/resource
-checks, principal verification, refresh and revocation. Synth Code requests
-`offline_access user:org:read account:read` and stores this separate scoped grant
+Synth account login runs Synth Code's own PKCE S256 browser flow or RFC 8628
+device flow over `synth-ai==0.44.2` discovery, origin checks, refresh and
+revocation. It never uses the SDK's default-scope sign-in. Synth Code requests
+exactly `offline_access user:org:read account:limits:read` and stores this
+separate read-only grant
 under `$XDG_CONFIG_HOME/synth-code/account` (default `~/.config/synth-code/account`).
 `SYNTH_CONFIG_DIR` can explicitly select another private directory. Only file
 storage is supported. Logout revokes that stored grant and clears it; inherited

@@ -18,7 +18,7 @@ texts are included. Run `python3 scripts/verify_sources.py` to check these input
 Cargo.lock and python/uv.lock pin registry dependencies. Application source uses Apache-2.0. Generated Rust dependency license metadata
 and texts are in dependencies.json and THIRD_PARTY_NOTICES.txt, including
 platform-specific/development lockfile entries. Python runtime dependencies are
-installed from pinned public packages, including synth-ai==0.23.9; their own
+installed from pinned public packages, including synth-ai==0.44.2; their own
 distributions retain their license metadata/texts. Final independent legal,
 secret, dependency and public-source signoff remains required before publication.
 Candidate preparation happened in a private repository. Publication is a separate

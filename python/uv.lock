@@ -269,7 +269,7 @@ wheels = [
 
 [[package]]
 name = "synth-ai"
-version = "0.23.9"
+version = "0.44.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -277,7 +277,7 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/8e/df3cf2c3d7e9a8c8af77e012576150d9db40eb95c0593ec43fd80b925fb0/synth_ai-0.23.9-py3-none-any.whl", hash = "sha256:c06bd934200b4f317761cb58fcc6147552caf44a9f80abae1867c5b0c9556848", size = 454966, upload-time = "2026-10-26T08:13:30.019Z" },
+    { url = "https://files.pythonhosted.org/packages/74/ad/b8b438588441022d3a2d86b789631436861dd6b4b0581b26a72391c1bc46/synth_ai-0.44.2-py3-none-any.whl", hash = "sha256:52b13939e20348b1fd2e701913b05b89582fc7ef96e43fcbd08da0dca5dbde67", size = 282941, upload-time = "2026-12-04T15:51:00.587Z" },
 ]
 
 [[package]]
@@ -286,6 +286,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
+    { name = "httpx" },
     { name = "prompt-toolkit" },
     { name = "pydantic" },
     { name = "rich" },
@@ -300,10 +301,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "prompt-toolkit", specifier = ">=3.0.52,<4" },
     { name = "pydantic", specifier = "==2.14.1" },
     { name = "rich", specifier = ">=14.3,<15" },
-    { name = "synth-ai", specifier = "==0.23.9" },
+    { name = "synth-ai", specifier = "==0.44.2" },
 ]
 
 [package.metadata.requires-dev]
