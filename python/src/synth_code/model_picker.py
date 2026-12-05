@@ -9,7 +9,7 @@ _AGENT_NAMES = {
     "core": "Core",
     "side": "Advisor",
     "manager": "Manager",
-    "visualizor": "Visualizor",
+    "visualizer": "Visualizer",
 }
 
 

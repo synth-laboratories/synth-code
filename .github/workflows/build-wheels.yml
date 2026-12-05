@@ -73,6 +73,36 @@ jobs:
               "source_commit": "${{ github.sha }}",
           }))
           PY
+      - name: Select the minimum supported Python
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+          architecture: arm64
+      - name: Qualify the packaged and published wheels on macOS 15 with Python 3.11
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP"
+          candidate="$RUNNER_TEMP/sc-candidate"
+          baseline="$RUNNER_TEMP/sc-baseline"
+          registry="$RUNNER_TEMP/sc-registry"
+          mkdir "$registry"
+          python -m pip download --no-deps --only-binary :all: --index-url https://pypi.org/simple \
+            synth-code==0.0.1 -d "$registry"
+          (
+            cd "$registry"
+            echo 'ef71654efbf028b980f0463e45b42793d5a73b903e021509c844489c06bb1506  synth_code-0.0.1-py3-none-macosx_15_0_arm64.whl' | shasum -a 256 -c
+          )
+          for venv in "$candidate" "$baseline"; do
+            python -m venv "$venv"
+          done
+          "$candidate/bin/python" -m pip install --only-binary :all: --index-url https://pypi.org/simple dist/wheel/*.whl
+          "$baseline/bin/python" -m pip install --only-binary :all: --index-url https://pypi.org/simple "$registry"/*.whl
+          for venv in "$candidate" "$baseline"; do
+            "$venv/bin/synth-code" --version
+            "$venv/bin/python" -I scripts/verify_installed_wheel.py --version 0.0.1 --macos-major 15
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: wheel-${{ matrix.platform }}

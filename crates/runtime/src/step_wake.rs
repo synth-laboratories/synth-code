@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
     effect_delivery::DeliveryReceipt,
-    tool_registry::{effect_output, effect_refusal_output},
+    tool_registry::{ToolOutput, ToolRefusalCode, effect_output},
     turn_steps::{StepKey, close_step, record_call_settled},
 };
 
@@ -65,7 +65,7 @@ impl WakeTurn {
 /// The terminal verdict on a step-proposed effect.
 pub(crate) enum StepVerdict<'a> {
     Delivered(&'a DeliveryReceipt),
-    Refused(&'a anyhow::Error),
+    Refused(ToolRefusalCode),
     Denied,
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn settle_step_effect(
     let output = match verdict {
         StepVerdict::Denied => Some(DENIED_OUTPUT.to_owned()),
         StepVerdict::Delivered(receipt) => effect_output(receipt)?,
-        StepVerdict::Refused(error) => effect_refusal_output(error),
+        StepVerdict::Refused(code) => Some(ToolOutput::Refused { code }.encode()),
     };
     let Some(output) = output else {
         return Ok(None);

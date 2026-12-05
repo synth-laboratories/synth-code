@@ -88,6 +88,12 @@ def main(*, launcher=None):
     except RuntimeUnreachable as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(2) from refusal
+    except approvals.ApprovalsUnavailable as refusal:
+        cause = refusal.cause
+        error = (cause.payload() if isinstance(cause, RuntimeUnreachable)
+                 else {"code": refusal.code, "detail": str(refusal)})
+        print(json.dumps({"error": error}), file=sys.stderr)
+        raise SystemExit(2) from refusal
     except SynthExtraMissing as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(2) from refusal

@@ -6,6 +6,8 @@ mod store;
 use self::file_authority::{ApplyFailure, CountReceipt, FileLookup, FileWitness, Prepared};
 use self::store::{FileEffect, append_change};
 use crate::domain_refusal::DomainRefusalCode;
+use crate::tool_registry::{ToolRefusalCode, effect_refusal_code};
+use crate::turn_actor::JobPhase;
 use anyhow::{Context, Result, ensure};
 use engine_core::effect_delivery::{
     Attempt, DispatchOutcome, LookupOutcome, LookupReceipt, claim_change, dispatch_result,
@@ -158,7 +160,18 @@ pub(crate) struct Settlement {
     state: Effect,
     outcome: Outcome,
     output: Option<CountReceipt>,
-    failure: Option<String>,
+    failure: Option<DeliveryFailure>,
+}
+
+struct DeliveryFailure {
+    detail: String,
+    code: ToolRefusalCode,
+}
+
+impl DeliveryFailure {
+    fn from_error(error: &anyhow::Error) -> Self {
+        Self { detail: error.to_string(), code: effect_refusal_code(error) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -265,7 +278,12 @@ impl Pending {
         }
     }
 
-    fn settlement(&self, outcome: Outcome, output: Option<CountReceipt>, failure: Option<String>) -> Box<Settlement> {
+    fn settlement(
+        &self,
+        outcome: Outcome,
+        output: Option<CountReceipt>,
+        failure: Option<DeliveryFailure>,
+    ) -> Box<Settlement> {
         Box::new(Settlement {
             run: self.prior.run.clone(),
             id: self.prior.id.clone(),
@@ -343,10 +361,10 @@ impl Pending {
             Err(ApplyFailure::Refused(error)) => (
                 DispatchOutcome::Refused(UpstreamRefusal::Rejected),
                 None,
-                Some(error.to_string()),
+                Some(DeliveryFailure::from_error(error)),
             ),
             Err(ApplyFailure::InDoubt(error)) => {
-                (DispatchOutcome::InDoubt, None, Some(error.to_string()))
+                (DispatchOutcome::InDoubt, None, Some(DeliveryFailure::from_error(error)))
             }
         };
         let settled = commit(Checkpoint::Dispatched(self.settlement(
@@ -374,7 +392,7 @@ impl Pending {
         let (outcome, failure) = match lookup {
             Ok(FileLookup::Applied) => (LookupOutcome::Succeeded, None),
             Ok(FileLookup::Unknown) => (LookupOutcome::Pending, None),
-            Err(error) => (LookupOutcome::Pending, Some(error.to_string())),
+            Err(error) => (LookupOutcome::Pending, Some(DeliveryFailure::from_error(&error))),
         };
         let settled = commit(Checkpoint::LookedUp(self.settlement(
             Outcome::Lookup(outcome),
@@ -413,7 +431,10 @@ impl Pending {
             let settlement = self.settlement(
                 Outcome::Dispatch(DispatchOutcome::Refused(UpstreamRefusal::Rejected)),
                 None,
-                Some(format!("{cause:#}")),
+                Some(DeliveryFailure {
+                    detail: format!("{cause:#}"),
+                    code: effect_refusal_code(&cause),
+                }),
             );
             Checkpoint::Dispatched(settlement).commit(connection, notify_commit)?;
         }
@@ -494,10 +515,15 @@ impl Settlement {
             &change,
             Some(store::Resolution {
                 output: self.output,
-                failure: self.failure.as_deref(),
+                failure: self.failure.as_ref().map(|failure| failure.detail.as_str()),
             }),
         )?;
-        let wake = settle_step_call(&transaction, &self.run, &self.id)?;
+        let wake = settle_step_call(
+            &transaction,
+            &self.run,
+            &self.id,
+            self.failure.as_ref().map(|failure| failure.code),
+        )?;
         transaction.commit()?;
         notify_commit();
         if let Some(wake) = wake {
@@ -539,7 +565,7 @@ pub fn recover(connection: &mut Connection) -> Result<()> {
             )?
             .collect::<Result<Vec<_>, _>>()?;
         if page.is_empty() {
-            return Ok(());
+            break;
         }
         for (run, id) in page {
             let effect = FileEffect::read(connection, &run, &id)?;
@@ -558,6 +584,37 @@ pub fn recover(connection: &mut Connection) -> Result<()> {
             after = (run, id);
         }
     }
+    repair_refused_parked_calls(connection)
+}
+
+/// Older runtimes committed the refusal without settling the parked call.
+/// The legacy row retains a delivery verdict and prose, so recover with a generic code.
+fn repair_refused_parked_calls(connection: &mut Connection) -> Result<()> {
+    loop {
+        let transaction = connection.transaction()?;
+        let stranded = transaction
+            .prepare(
+                "SELECT c.run,c.effect_id FROM turn_step_calls c
+                 JOIN effects e ON e.run=c.run AND e.id=c.effect_id
+                 JOIN jobs j ON j.run=c.run AND j.id=c.turn
+                 WHERE c.state='awaiting_approval' AND e.phase=?1 AND j.phase=?2
+                 ORDER BY c.run,c.turn,c.step,c.ordinal LIMIT ?3",
+            )?
+            .query_map(
+                params![EffectPhase::Refused.as_str(), JobPhase::AwaitingApproval.as_str(), RECOVERY_PAGE],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if stranded.is_empty() {
+            return Ok(());
+        }
+        for (run, effect) in stranded {
+            let wake = settle_step_call(&transaction, &run, &effect, None)?;
+            ensure!(wake.is_some(), "refused_parked_call_not_settled run={run} effect={effect}");
+        }
+        // The startup sweep resumes these turns once the node waker is installed.
+        transaction.commit()?;
+    }
 }
 
 /// Settle a step-proposed effect's call from its just-committed terminal state,
@@ -566,6 +623,7 @@ fn settle_step_call(
     transaction: &Transaction,
     run: &str,
     id: &str,
+    refusal: Option<ToolRefusalCode>,
 ) -> Result<Option<crate::step_wake::WakeTurn>> {
     use crate::step_wake::{StepVerdict, settle_step_effect};
     let effect = FileEffect::read(transaction, run, id)?;
@@ -574,10 +632,12 @@ fn settle_step_call(
             let receipt = render_result(&effect)?;
             settle_step_effect(transaction, run, id, StepVerdict::Delivered(&receipt))
         }
-        Effect::Refused { .. } => match render_result(&effect) {
-            Err(refusal) => settle_step_effect(transaction, run, id, StepVerdict::Refused(&refusal)),
-            Ok(_) => Ok(None),
-        },
+        Effect::Refused { .. } => settle_step_effect(
+            transaction,
+            run,
+            id,
+            StepVerdict::Refused(refusal.unwrap_or(ToolRefusalCode::EffectDeliveryRefused)),
+        ),
         _ => Ok(None),
     }
 }
