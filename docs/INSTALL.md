@@ -37,10 +37,11 @@ synth-code logout
 
 The browser can sign in to an existing Synth account or open its signup route.
 Account creation/terms and consent remain explicit user actions. The requested
-CLI grant is limited to account read, organization membership and a refreshable
-session. Device login is not advertised. `login --no-browser` retains a private
-login URL file for a browser on the same machine; it does not implement a remote
-headless callback. Model credentials remain separate.
+CLI grant is read-only: account limits, organization membership and a refreshable
+session (see SECURITY.md). `login --no-browser`
+prints the sign-in URL for a browser on the same machine and waits for its loopback
+callback; `login --device` signs in with a code from another device. Model
+credentials remain separate.
 
 Submit a task, inspect the edit diff/command, and choose Allow or Deny. Tab and
 Shift+Tab navigate. Alt+Enter inserts a newline. Ctrl+C interrupts active work or

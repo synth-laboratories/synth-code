@@ -60,8 +60,17 @@ remedy = "Preserve real edit crash, denial and bounded native-terminal gate evid
 id = "private_local_state_and_owned_test_storage"
 description = "Private journal and test-directory boundary remain explicit"
 severity = "error"
-file_contains = [{path="crates/runtime/src/store.rs",pattern="store directory must be private and owned"},{path="crates/runtime/tests/common/mod.rs",pattern="tempfile::tempdir_in(root.canonicalize()?)"},{path="python/src/synth_code/auth.py",pattern="ACCOUNT_SCOPES=(\"offline_access\", \"user:org:read\", \"account:read\")"}]
-remedy = "Preserve private local stores, checkout-owned test fixtures and read-only product account scopes."
+file_contains = [{path="crates/runtime/src/store.rs",pattern="store directory must be private and owned"},{path="crates/runtime/tests/common/mod.rs",pattern="tempfile::tempdir_in(root.canonicalize()?)"},{path="python/src/synth_code/oauth.py",pattern='SYNTH_CODE_OAUTH_SCOPES = ("offline_access", "user:org:read", "account:limits:read")'},{path="python/src/synth_code/auth.py",pattern="oauth.login_pkce("},{path="python/src/synth_code/auth.py",pattern="oauth.login_device("}]
+remedy = "Preserve private local stores, checkout-owned test fixtures and the exact read-only Synth Code OAuth scope list; sign in only through synth_code.oauth, never the SDK's default-scope login."
+
+[[checks]]
+id = "exact_product_oauth_scopes"
+description = "Browser and device sign-in request exactly the read-only Synth Code scopes and never SDK defaults"
+severity = "error"
+require_paths = ["python/src/synth_code/oauth.py", "python/tests/test_auth.py"]
+command = "python/.venv/bin/python -m unittest discover -s python/tests -p test_auth.py"
+command_timeout_seconds = 15
+remedy = "Restore the exact SYNTH_CODE_OAUTH_SCOPES request in both sign-in flows; do not add scopes or fall back to synth_ai.auth.login/login_device."
 
 [[checks]]
 id = "native_package_source_binding"
