@@ -20,8 +20,10 @@ jobs:
         include:
           - runner: macos-15
             platform: macosx_15_0_arm64
+            python: '3.13.17'
           - runner: ubuntu-24.04
             platform: manylinux_2_39_x86_64
+            python: '3.12.16'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -35,7 +37,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: '3.12.16'
+          python-version: ${{ matrix.python }}
+      - name: Set the macOS wheel deployment target
+        if: runner.os == 'macOS'
+        run: echo 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
       - name: Build the public-edition runtime path-clean
         run: |
           set -euo pipefail

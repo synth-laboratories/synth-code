@@ -526,8 +526,8 @@ async fn sigkill_restarts_each_reachable_durable_prefix() -> Result<()> {
         thread::park();
         anyhow::bail!("prefix worker resumed without SIGKILL");
     }
-    let root = PathBuf::from("target").join(format!("restart-prefixes-{}", std::process::id()));
-    fs::create_dir_all(&root)?;
+    let root = std::env::temp_dir().join(format!("restart-prefixes-{}", std::process::id()));
+    fs::create_dir(&root)?;
     let result = (|| {
         let mut verified = 0;
         for (index, cut) in CUTS.into_iter().enumerate() {

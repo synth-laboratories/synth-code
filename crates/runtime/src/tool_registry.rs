@@ -539,6 +539,9 @@ mod tests {
 
     #[test]
     fn read_file_and_count_bytes_complete() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
         let registry = ToolRegistry::new(ToolSurface::Workspace);
         let ToolDispatch::Completed { output_json } =
             dispatch(&registry, "read_file", r#"{"path":"Cargo.toml"}"#)?
@@ -562,6 +565,9 @@ mod tests {
 
     #[test]
     fn workspace_reads_refuse_typed() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
         let registry = ToolRegistry::new(ToolSurface::Workspace);
         let domain = |code| ToolDispatch::Refused { code: ToolRefusalCode::Domain(code) };
         assert_eq!(
@@ -573,7 +579,7 @@ mod tests {
             domain(DomainRefusalCode::TargetNotFound)
         );
         assert_eq!(
-            dispatch(&registry, "count_bytes", r#"{"path":"Cargo.lock"}"#)?,
+            dispatch(&registry, "count_bytes", r#"{"path":"src"}"#)?,
             domain(DomainRefusalCode::BoundedRegularFileRequired)
         );
         assert_eq!(

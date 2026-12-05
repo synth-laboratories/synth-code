@@ -344,6 +344,7 @@ async fn step_park_turn_cancel_denies_and_settles_cancelled() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "public-edition"))]
 #[tokio::test]
 async fn step_park_node_cancel_denies_and_settles_cancelled() -> Result<()> {
     let fixture = fixture_on("close", Some("worker"))?;
@@ -351,6 +352,16 @@ async fn step_park_node_cancel_denies_and_settles_cancelled() -> Result<()> {
     let effect_id = park(&fixture, &sent).await?;
     locked(&fixture.db, |db| crate::topology::close(db, RUN, "worker", true, "cancelled").map(drop))?;
     assert_cancelled_parked(&fixture, &sent, &effect_id).await
+}
+
+#[cfg(feature = "public-edition")]
+#[test]
+fn step_park_subagent_fixture_is_refused_by_public_edition() -> Result<()> {
+    let Err(error) = fixture_on("close", Some("worker")) else {
+        anyhow::bail!("public edition admitted a subagent");
+    };
+    crate::edition::assert_refused(&error, crate::edition::EditionFeature::Subagents);
+    Ok(())
 }
 
 #[tokio::test]
