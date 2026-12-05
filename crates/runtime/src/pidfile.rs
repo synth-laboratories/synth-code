@@ -107,13 +107,21 @@ fn recover_group(path: &Path, expected: Option<i32>) -> Result<()> {
                 "invalid_adapter_pgid"
             );
             // SAFETY: the inherited lock and matching PGID fence stale records.
-            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
+            let signal = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            if signal == -1 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error).context("adapter_group_signal");
+                match error.raw_os_error() {
+                    // The group can exit between the lock check and the signal.
+                    Some(libc::ESRCH) => wait_for_release(&custody)?,
+                    // Hosted macOS can report EPERM in that window. Require the
+                    // lock to become available before accepting cleanup.
+                    Some(libc::EPERM) => wait_for_release(&custody)
+                        .with_context(|| format!("adapter_group_signal: {error}"))?,
+                    _ => return Err(error).context("adapter_group_signal"),
                 }
+            } else {
+                wait_for_release(&custody)?;
             }
-            wait_for_release(&custody)?;
         }
         Err(error) => return Err(error).context("adapter_custody_read"),
     }
