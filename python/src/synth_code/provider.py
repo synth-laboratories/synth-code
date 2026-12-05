@@ -1,0 +1,313 @@
+"""Bounded stdio provider adapter for Shoal-served Inkling and Synth Swarms turns."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+
+from .edition import Edition, EditionUnavailable, Feature, require_feature
+from .image_input import turn_image
+from .provider_fault import (
+    Code,
+    Fault,
+    ProviderFault,
+    exception_fault,
+    swarms_fault,
+)
+from .provider_frames import (
+    AdapterBudgets,
+    MessagePhase,
+    ProviderFrames,
+    frame,
+    protocol,
+    wire_bytes,
+)
+
+__all__ = [
+    "ProviderFault",
+    "adapter",
+    "infer_shoal_step",
+    "main",
+]
+
+RETIRED_PROVIDERS = frozenset({"codex"})
+RETIRED_PROVIDER_MESSAGE = "This run used a retired provider; start a new run."
+
+
+def emit(value):
+    sys.stdout.buffer.write(wire_bytes(value) + b"\n")
+    sys.stdout.buffer.flush()
+
+
+# The single-agent public edition offers only the view tool; Rust refuses every other agent tool.
+PUBLIC_AGENT_TOOLS = frozenset({"ui_manage"})
+
+
+def _public(request) -> bool:
+    """Rust stamps its compiled edition on each turn request; absent means beta."""
+    return request.get("edition") == Edition.PUBLIC
+
+
+def _core_status_context(request):
+    context = request["context"]
+    active_nodes = request.get("active_nodes")
+    if isinstance(active_nodes, dict) and not _public(request):
+        from .agent_panels import subagent_snapshot
+
+        snapshot = subagent_snapshot(active_nodes)
+        if snapshot:
+            context += "\n\nHarness subagent status " + json.dumps(
+                snapshot, ensure_ascii=False
+            )
+    return context
+
+
+def infer_shoal_turn(request, infer_turn):
+    stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
+    turn = None
+
+    def message_id(item, content_index):
+        if (
+            not isinstance(item, str)
+            or type(content_index) is not int
+            or content_index < 0
+        ):
+            raise protocol("Invalid Responses output identity")
+        return f"{item}/{content_index}"
+
+    def on_event(event):
+        nonlocal turn
+        match event.get("type"):
+            case "response.created":
+                turn = event["response"]["id"]
+            case "response.output_text.delta":
+                stream.message_delta(
+                    message_id(event["item_id"], event["content_index"]),
+                    event["delta"],
+                    phase=MessagePhase.FINAL,
+                )
+
+    try:
+        result = infer_turn(request, on_event=on_event)
+        if turn is not None and turn != result["turn"]:
+            raise protocol("Responses changed the turn identity")
+        turn = result["turn"]
+        messages = result.pop("messages")
+        for message in messages:
+            stream.complete_message(
+                message_id(message["item"], message["content_index"]),
+                message["text"],
+                phase=MessagePhase.FINAL,
+            )
+        messages = stream.results()
+        if any(not message["stream_final"] for message in messages):
+            raise ProviderFault(Code.INCOMPLETE)
+        return frame("receipt", **result, messages=messages)
+    except Exception as error:
+        fault = ProviderFault(exception_fault(error))
+        messages = stream.results()
+        if messages and turn is not None:
+            fault.partial_receipt = frame(
+                "receipt",
+                provider="inkling-2-mini",
+                thread=None,
+                turn=turn,
+                messages=messages,
+                usage=None,
+                history_verified=False,
+            )
+        raise fault from error
+
+
+def infer_shoal_step(request, infer_step):
+    """Stateless per-step handler for the version-3 `step` frame (TEMPER_TOOL_LOOP.md section 2).
+
+    Streams message deltas, then returns the single terminal `step.receipt` frame.
+    Function calls are reported, never executed; Rust owns dispatch and the journal.
+    """
+    from .shoal import StepInvalid
+
+    stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
+    turn = None
+    streamed_calls: dict[str, dict[str, str]] = {}
+
+    def message_id(item, content_index):
+        if (
+            not isinstance(item, str)
+            or type(content_index) is not int
+            or content_index < 0
+        ):
+            raise protocol("Invalid Responses output identity")
+        return f"{item}/{content_index}"
+
+    def streamed_call(item):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise protocol("malformed_function_call: streamed item has no id")
+        return streamed_calls.setdefault(item["id"], {"arguments": ""})
+
+    def on_event(event):
+        nonlocal turn
+        match event.get("type"):
+            case "response.created":
+                turn = event["response"]["id"]
+            case "response.output_text.delta" if event.get("delta") != "":
+                # Inkling opens each call step with an empty text delta; reserving a message
+                # for it would surface a blank assistant message. Text starts at its first byte.
+                stream.message_delta(
+                    message_id(event["item_id"], event["content_index"]),
+                    event["delta"],
+                    phase=MessagePhase.FINAL,
+                )
+            case "response.output_item.added" | "response.output_item.done" if (
+                event.get("item", {}).get("type") == "function_call"
+            ):
+                call = streamed_call(event["item"])
+                for field in ("call_id", "name"):
+                    value = event["item"].get(field)
+                    if value is not None:
+                        if call.setdefault(field, value) != value:
+                            raise protocol(
+                                f"function_call_stream_mismatch: {field} changed"
+                            )
+                if event["type"] == "response.output_item.done":
+                    call["done"] = event["item"].get("arguments")
+            case "response.function_call_arguments.delta":
+                if not isinstance(event.get("delta"), str):
+                    raise protocol(
+                        "malformed_function_call: arguments delta is not a string"
+                    )
+                streamed_call({"id": event.get("item_id")})["arguments"] += event[
+                    "delta"
+                ]
+            case "response.function_call_arguments.done":
+                if not isinstance(event.get("arguments"), str):
+                    raise protocol(
+                        "malformed_function_call: arguments are not a string"
+                    )
+                streamed_call({"id": event.get("item_id")})["done"] = event["arguments"]
+
+    try:
+        try:
+            result = infer_step(request, on_event=on_event)
+        except StepInvalid as invalid:
+            raise protocol(f"{invalid.code}: {invalid.cause}") from invalid
+        if turn is not None and turn != result["turn"]:
+            raise protocol("Responses changed the turn identity")
+        turn = result["turn"]
+        calls = result.pop("function_calls")
+        final = {call.item: call for call in calls}
+        if streamed_calls.keys() - final.keys():
+            raise protocol(
+                "function_call_stream_mismatch: streamed call missing from response"
+            )
+        for item, seen in streamed_calls.items():
+            call = final[item]
+            done = seen.get("done", seen["arguments"])
+            if (
+                seen.get("call_id", call.call_id) != call.call_id
+                or seen.get("name", call.name) != call.name
+                or seen["arguments"] not in ("", call.arguments)
+                or done != call.arguments
+            ):
+                raise protocol(
+                    "function_call_stream_mismatch: streamed call differs from response"
+                )
+        for message in result.pop("messages"):
+            stream.complete_message(
+                message_id(message["item"], message["content_index"]),
+                message["text"],
+                phase=MessagePhase.FINAL,
+            )
+        messages = stream.results()
+        if any(not message["stream_final"] for message in messages):
+            raise ProviderFault(Code.INCOMPLETE)
+        return frame(
+            "step.receipt",
+            **result,
+            messages=messages,
+            function_calls=[call.wire() for call in calls],
+        )
+    except Exception as error:
+        fault = ProviderFault(exception_fault(error))
+        messages = stream.results()
+        if messages and turn is not None:
+            # Text only: a partial step never reports function calls, so none can be dispatched.
+            fault.partial_receipt = frame(
+                "step.receipt",
+                provider="inkling-2-mini",
+                turn=turn,
+                step=request.get("step"),
+                messages=messages,
+                function_calls=[],
+                usage=None,
+                history_verified=False,
+            )
+        raise fault from error
+
+
+async def adapter():
+    reader = asyncio.StreamReader(limit=AdapterBudgets.resolve({}).adapter_line_bytes)
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
+    )
+    try:
+        raw = await reader.readline()
+        if not raw:
+            raise ProviderFault(
+                Fault(Code.PROVIDER_DISCONNECTED, "adapter startup request closed")
+            )
+        request = json.loads(raw)
+        if request["provider"] in RETIRED_PROVIDERS:
+            raise ProviderFault(Fault(Code.PROVIDER_RETIRED, RETIRED_PROVIDER_MESSAGE))
+        if turn_image(request):
+            raise ProviderFault(Code.IMAGE_PROVIDER_UNSUPPORTED)
+        if request["provider"] == "synth-swarms":
+            try:
+                if _public(request):
+                    raise EditionUnavailable(Feature.HOSTED_SERVICES)
+                services = require_feature(Feature.HOSTED_SERVICES)
+            except EditionUnavailable as refusal:
+                raise ProviderFault(
+                    Fault(Code.PROVIDER_UNAVAILABLE, f"{refusal.code}:synth-swarms")
+                ) from refusal
+            from synth_ai.errors import SynthError
+
+            try:
+                return frame("receipt", **services.launch_swarm(request))
+            except SynthError as error:
+                raise ProviderFault(swarms_fault(error)) from error
+        if request["provider"] == "inkling-2-mini" and request.get("kind") == "step":
+            from .shoal import infer_step
+
+            return infer_shoal_step(request, infer_step)
+        if request["provider"] == "inkling-2-mini":
+            from .shoal import infer_turn
+
+            request = request | {"context": _core_status_context(request)}
+            return infer_shoal_turn(request, infer_turn)
+        raise ValueError("Unsupported provider")
+    finally:
+        transport.close()
+
+
+def _emit_fault(error: Exception) -> None:
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    fault_frame = frame("fault", fault=exception_fault(error).wire())
+    if isinstance(error, ProviderFault) and error.partial_receipt is not None:
+        fault_frame["partial_receipt"] = error.partial_receipt
+    emit(fault_frame)
+
+
+def main():
+    try:
+        receipt = asyncio.run(adapter())
+        if receipt is not None:
+            emit(receipt)
+    except Exception as exc:  # noqa: BLE001 -- subprocess boundary reports every adapter fault on the wire.
+        _emit_fault(exc)
+
+
+if __name__ == "__main__":
+    main()

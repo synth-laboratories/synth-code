@@ -1,0 +1,291 @@
+"""Run-scoped requests for the owner terminal."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import stat
+import sys
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .client import Client
+
+TOOL = "open_side_agent_panel"
+HIDE_MONITOR = "hide_monitor"
+STATE_ENV = "SYNTH_CODE_PANEL_STATE"
+_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+_FRAME_LIMIT = 16384
+
+
+class PanelUnavailable(ValueError):
+    """The attachment can read history, but cannot host a private view signal."""
+
+
+def _paths(state, run):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", run):
+        raise ValueError("Invalid panel request run")
+    if state.is_symlink() or not state.is_dir() or state.stat().st_mode & 0o077:
+        raise PanelUnavailable("Panel requests require a private state directory")
+    directory = state / "panel-requests"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise PanelUnavailable("Panel requests require a private signal directory")
+    return tuple(
+        directory / f"{run}.{suffix}" for suffix in ("guard", "lease", "pending")
+    )
+
+
+@contextmanager
+def _guard(path):
+    with os.fdopen(
+        os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb"
+    ) as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def _consume(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _signal(path):
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENXIO):
+            return
+        raise
+    with os.fdopen(descriptor, "wb", buffering=0) as signal:
+        if not stat.S_ISFIFO(os.fstat(descriptor).st_mode):
+            raise PanelUnavailable("Panel wakeup must be a FIFO")
+        try:
+            signal.write(b"w")
+        except (BlockingIOError, BrokenPipeError):
+            pass  # A full FIFO is already readable, or the terminal detached.
+
+
+@dataclass(frozen=True, slots=True)
+class PanelRequests:
+    take: Callable[[], bool]
+    wake_fd: int | None = None
+
+    def __call__(self) -> bool:
+        return self.take()
+
+
+@contextmanager
+def panel_requests(client):
+    """Yield the request reader and its selectable owner wakeup descriptor."""
+    if client.viewer is not None:
+        yield PanelRequests(lambda: False)
+        return
+    try:
+        guard, lease, pending = _paths(client.state, client.run)
+        descriptor = os.open(lease, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except (PanelUnavailable, PermissionError):
+        yield PanelRequests(lambda: False)
+        return
+    with os.fdopen(descriptor, "rb") as attachment:
+        with _guard(guard):
+            try:
+                fcntl.flock(attachment, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                active = False
+            else:
+                _consume(pending)
+                wake_path = guard.with_suffix(".wake")
+                try:
+                    os.mkfifo(wake_path, 0o600)
+                except FileExistsError:
+                    pass
+                wake_fd = os.open(wake_path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+                if not stat.S_ISFIFO(os.fstat(wake_fd).st_mode):
+                    os.close(wake_fd)
+                    raise PanelUnavailable("Panel wakeup must be a FIFO")
+                active = True
+        if not active:
+            yield PanelRequests(lambda: False)
+            return
+
+        def poll():
+            with _guard(guard):
+                if not active:
+                    return False
+                try:
+                    while os.read(wake_fd, 256):
+                        pass
+                except BlockingIOError:
+                    pass
+                return _consume(pending)
+
+        try:
+            yield PanelRequests(poll, wake_fd)
+        finally:
+            with _guard(guard):
+                active = False
+                _consume(pending)
+                os.close(wake_fd)
+                fcntl.flock(attachment, fcntl.LOCK_UN)
+
+
+def request_panel(state: Path, run: str) -> bool:
+    """Queue one open request for an already attached owner terminal."""
+    guard, lease, pending = _paths(state, run)
+    with _guard(guard):
+        try:
+            descriptor = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(descriptor, "rb") as attachment:
+            try:
+                fcntl.flock(attachment, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                return False
+        # The empty signal appears atomically. Repeated opens coalesce.
+        try:
+            descriptor = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        _signal(guard.with_suffix(".wake"))
+        return True
+
+
+def hide_completed_monitor(state, run):
+    """Hide the settled monitor in the owner view at its recorded cursor."""
+    guard, _, _ = _paths(state, run)
+    marker = guard.with_suffix(".monitor-hidden")
+    with _guard(guard), Client(state, run) as client:
+        snapshot = client.send("snapshot")
+        event = snapshot["workflow_event"]
+        if event is None or event["payload"]["status"] is None:
+            return "No monitor is pinned.", False
+        if snapshot["workflow_settled"] is not True:
+            return "The monitor is still active.", True
+        with NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                pending.write(str(event["seq"]))
+                pending.close()
+                temporary.replace(marker)
+            finally:
+                temporary.unlink(missing_ok=True)
+        _signal(guard.with_suffix(".wake"))
+    return "Monitor hidden.", False
+
+
+def visible_monitor(client, monitor):
+    if monitor is None or client.viewer is not None:
+        return monitor
+    marker = client.state / "panel-requests" / f"{client.run}.monitor-hidden"
+    try:
+        descriptor = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return monitor
+    with os.fdopen(descriptor, "rb") as record:
+        return None if record.read(32) == str(monitor["seq"]).encode("ascii") else monitor
+
+
+def _mcp_reply(request, state, run, *, hide_monitor=False):
+    method = request["method"]
+    params = request.get("params", {})
+    if method == "initialize":
+        protocol = params.get("protocolVersion")
+        return {
+            "protocolVersion": protocol if protocol in _PROTOCOLS else "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "synth-view", "version": "0.0.1"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        schema = {"type": "object", "properties": {}, "additionalProperties": False}
+        tools = [
+            {
+                "name": TOOL,
+                "description": "Request opening the side-agent panel in the user's attached terminal for this run.",
+                "inputSchema": schema,
+            }
+        ]
+        if hide_monitor:
+            tools.append(
+                {
+                    "name": HIDE_MONITOR,
+                    "description": "Hide the completed monitor above the input in the owner terminal.",
+                    "inputSchema": schema,
+                }
+            )
+        return {"tools": tools}
+    if method == "tools/call":
+        if (
+            hide_monitor
+            and params.get("name") == HIDE_MONITOR
+            and params.get("arguments", {}) == {}
+        ):
+            message, failed = hide_completed_monitor(state, run)
+            return {"content": [{"type": "text", "text": message}], "isError": failed}
+        if params.get("name") != TOOL or params.get("arguments", {}) != {}:
+            raise ValueError("Unknown tool or arguments")
+        queued = request_panel(state, run)
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Side-agent panel requested."
+                    if queued
+                    else "No terminal is attached to this run.",
+                }
+            ],
+            "isError": not queued,
+        }
+    raise LookupError("Method not found")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hide-monitor", action="store_true")
+    parser.add_argument("state", type=Path)
+    parser.add_argument("run")
+    args = parser.parse_args()
+    while raw := sys.stdin.buffer.readline(_FRAME_LIMIT + 1):
+        if len(raw) > _FRAME_LIMIT:
+            raise ValueError("MCP request exceeds frame limit")
+        identity = None
+        try:
+            request = json.loads(raw)
+            if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+                raise ValueError("Invalid JSON-RPC request")
+            if "id" not in request:
+                continue
+            identity = request["id"]
+            reply = {
+                "result": _mcp_reply(
+                    request, args.state, args.run, hide_monitor=args.hide_monitor
+                )
+            }
+        except LookupError as error:
+            reply = {"error": {"code": -32601, "message": str(error)}}
+        except (ValueError, TypeError, AttributeError) as error:
+            reply = {"error": {"code": -32602, "message": str(error)}}
+        except OSError:
+            reply = {"error": {"code": -32603, "message": "Terminal request failed"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": identity, **reply}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

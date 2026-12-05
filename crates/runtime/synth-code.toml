@@ -1,0 +1,15 @@
+# Agent-message permissions. Each target selector is scoped to the current run.
+[temper.permissions.core]
+queue = ["self", "subagents", "sideagents"]
+wake = ["self", "subagents", "sideagents"]
+interrupt = ["subagents"]
+
+[temper.permissions.subagent]
+queue = ["self", "parent"]
+wake = ["self"]
+interrupt = []
+
+[temper.permissions.sideagent]
+queue = ["self", "parent", "core"]
+wake = ["self"]
+interrupt = []

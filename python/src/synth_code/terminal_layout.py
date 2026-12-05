@@ -1,0 +1,643 @@
+"""Geometry and semantic color for the terminal conversation."""
+
+from __future__ import annotations
+
+import curses
+import os
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
+
+from .edition import Edition, side_agents_available
+from .image_preview import IMAGE_LABEL, preview_draft
+from .view import (
+    ComposerView,
+    composer_view,
+    fit_cells,
+    render_char,
+    sanitize_text,
+    wrap_cells,
+)
+
+
+def header_version(*, development):
+    try:
+        release = version("synth-code")
+    except PackageNotFoundError:
+        return "dev" if development else ""
+    return f"dev{release}" if development else release
+
+
+def palette():
+    theme = os.environ.get("SYNTH_CODE_THEME", "auto").casefold()
+    background = os.environ.get("COLORFGBG", "").split(";")[-1]
+    known_background = theme in {"light", "dark"} or background in {"0", "7", "8", "15"}
+    if theme == "auto":
+        theme = "light" if background in {"7", "15"} else "dark"
+    styles = dict.fromkeys(("user", "approval", "error", "brand"), curses.A_BOLD)
+    styles["code"] = curses.A_BOLD
+    styles["selection"] = curses.A_REVERSE | curses.A_BOLD
+    if theme == "high-contrast":
+        styles["muted"] = curses.A_NORMAL
+        styles["side"] = curses.A_BOLD
+        return styles
+    styles["muted"] = curses.A_DIM
+    if os.environ.get("NO_COLOR") or not curses.has_colors() or curses.COLORS < 8:
+        return styles
+    curses.use_default_colors()
+    colors = (
+        {"brand": 124, "user": 25, "side": 28, "approval": 94, "error": 124}
+        if theme == "light"
+        else {"brand": 209, "user": 111, "side": 151, "approval": 222, "error": 203}
+    )
+    if curses.COLORS < 256:
+        colors = {"brand": 3, "user": 4, "side": 2, "approval": 3, "error": 1}
+    colors["code"] = (24 if theme == "light" else 117) if curses.COLORS >= 256 else 6
+    for pair, (key, color) in enumerate(colors.items(), 1):
+        curses.init_pair(pair, color, -1)
+        styles[key] = styles.get(key, 0) | curses.color_pair(pair)
+    user_turn_pair = len(colors) + 1
+    if curses.COLORS >= 256 and user_turn_pair < curses.COLOR_PAIRS:
+        foreground = -1 if known_background else 234
+        tint = 236 if known_background and theme == "dark" else 254
+        curses.init_pair(user_turn_pair, foreground, tint)
+        styles["user-turn"] = curses.color_pair(user_turn_pair)
+    if curses.COLORS < 256 or not known_background:
+        task_colors = (curses.COLOR_GREEN, curses.COLOR_BLUE, curses.COLOR_RED)
+    elif theme == "light":
+        task_colors = (29, 25, 124)
+    else:
+        task_colors = (114, 111, 203)
+    for pair, (key, color) in enumerate(
+        zip(("task-running", "task-done", "task-failed"), task_colors, strict=True),
+        user_turn_pair + 1,
+    ):
+        if pair < curses.COLOR_PAIRS:
+            curses.init_pair(pair, color, -1)
+            styles[key] = curses.color_pair(pair)
+    if curses.COLORS >= 256 and curses.COLOR_PAIRS >= 64:
+        for shade in range(24):
+            curses.init_pair(40 + shade, -1, 232 + shade)
+            styles[f"image-{shade}"] = curses.color_pair(40 + shade)
+        if "user-turn" in styles:
+            curses.init_pair(39, 24 if tint == 254 else 117, tint)
+            styles["image-label"] = curses.color_pair(39)
+    return styles
+
+
+SPLIT_WIDTH = 88
+
+
+@dataclass(frozen=True)
+class Panes:
+    core_end: int
+    side_start: int | None
+    side_width: int
+    capacity: int
+    side_only: bool
+    composer_padding: int
+    composer: ComposerView
+    thumbnail: tuple[tuple[int, ...], ...]
+
+    @property
+    def core_width(self):
+        return max(1, self.core_end - 4)
+
+
+def geometry(height, width, inspector=False, *, mounted=False, draft="", caret=0, state=None):
+    wide = width >= SPLIT_WIDTH
+    visible = inspector or (mounted and width >= 120)
+    split = max(width * 62 // 100, width - 66) if wide and visible else width
+    start = split + 1 if wide and visible else 0 if visible else None
+    padding = int(height >= 14)
+    capacity = max(1, height - 7 - 2 * padding)
+    thumbnail = ()
+    if state is not None:
+        draft, caret, thumbnail = preview_draft(
+            draft, caret, state, min(8, capacity // 3)
+        )
+        capacity -= len(thumbnail)
+    composer = composer_view(
+        draft, caret, max(1, split - 4), max(1, min(6, height // 3, capacity))
+    )
+    return Panes(
+        split,
+        start,
+        max(1, width - (start or 0) - 4),
+        capacity - len(composer.lines) + 1,
+        visible and not wide,
+        padding,
+        composer,
+        thumbnail,
+    )
+
+
+def monitor_status(monitor):
+    state = monitor["state"]
+    progress = ""
+    agents = monitor["agents"]
+    if agents:
+        states = list(agents.values())
+        stopped = states.count("stopped")
+        blocked = states.count("blocked")
+        settled = states.count("done") + stopped
+        progress = f" · {settled}/{len(states)} settled"
+        if blocked:
+            progress += f" · {blocked} blocked"
+        if stopped:
+            progress += f" · {stopped} stopped"
+        if blocked:
+            state = "blocked"
+        elif settled < len(states):
+            state = "running"
+        else:
+            state = "stopped" if stopped else "done"
+    style = {
+        "running": "task-running",
+        "waiting": "muted",
+        "done": "task-done",
+        "blocked": "task-failed",
+        "stopped": "task-failed",
+    }[state]
+    return state.capitalize() + progress, style
+
+
+def draw_workflow(put, row, col, width, workflow):
+    status, style = monitor_status(workflow)
+    label = f"Monitor · {status}"
+    message = " · " + workflow["text"]
+    remaining = width - len(label)
+    if updated_at := workflow.get("updated_at"):
+        clock = datetime.fromisoformat(updated_at).astimezone().strftime("%H:%M:%S")
+        stamp = f"Updated {clock}"
+        if remaining > len(stamp):
+            remaining -= len(stamp) + 1
+            put(row, col + width - len(stamp), stamp, len(stamp), "muted")
+    fitted = fit_cells(message, remaining)
+    if fitted != message and remaining > 3:
+        fitted = fit_cells(message, remaining - 1).rstrip() + "…"
+    put(row, col, label, width, style, curses.A_BOLD)
+    if remaining > 3:
+        put(row, col + len(label), fitted, remaining)
+
+
+def side_footer_summary(summary: str, edition: Edition) -> str:
+    """The footer's side-agent summary and F2 hint; empty where side agents do not exist.
+
+    The single-agent public edition has no side agents or F2 panel, so its footer never
+    names either.
+    """
+    return summary if side_agents_available(edition) else ""
+
+
+def draw(
+    screen,
+    styles,
+    *,
+    agent_binding,
+    active_core_model="",
+    side_binding,
+    status,
+    draft,
+    body,
+    mode,
+    version_label="",
+    panes,
+    side,
+    side_offset,
+    summary,
+    subagents="",
+    recipient="",
+    panel_title="Side agents",
+    panel_group=None,
+    picker=(),
+    workflow=None,
+    choices=(),
+    completion_index=0,
+    cache=None,
+    force=False,
+    mounted_inline=(),
+):
+    height, width = screen.getmaxyx()
+    ops: list[tuple[int, int, str, int]] = []
+
+    def put(y, x, value, span, style="", attributes=0):
+        if 0 <= y < height and 0 <= x < width - 1:
+            row_margin = 2 if (y == height - 1 and width > 3) else 1
+            max_span = max(0, min(span, width - x - row_margin))
+            fitted = fit_cells(value, max_span)
+            if fitted:
+                ops.append((y, x, fitted, styles.get(style, 0) | attributes))
+
+    def put_transcript(y, x, width, style, line):
+        if isinstance(line, str):
+            put(y, x, line, width, style)
+            return
+        end = x + width
+        for text, markup, _ in line:
+            fitted = fit_cells(text, end - x)
+            attributes = 0
+            segment_style = style
+            if markup:
+                if markup.bold:
+                    attributes |= curses.A_BOLD
+                if markup.italic:
+                    attributes |= getattr(curses, "A_ITALIC", curses.A_UNDERLINE)
+                if markup.underline:
+                    attributes |= curses.A_UNDERLINE
+                if markup.meta.get("code"):
+                    segment_style = "code"
+                elif task_state := markup.meta.get("task_state"):
+                    segment_style = task_state
+            put(y, x, fitted, end - x, segment_style, attributes)
+            x += sum(render_char(char)[1] for char in fitted)
+            if x >= end:
+                break
+
+    padding = panes.composer_padding
+    footer_row = height - 2
+    prompt = max(0, footer_row - len(panes.composer.lines) - padding)
+    composer_top = prompt - padding - len(panes.thumbnail)
+    status_row = composer_top - 1 - bool(workflow)
+    left = 2 if panes.core_end >= 20 else 0
+    inset = max(0, left - 1)
+    band_width = panes.core_end - inset - 1
+    shaded = "user-turn" in styles
+    room = max(0, composer_top - 2)
+    room = max(0, room - bool(workflow))
+    menu = list(picker)
+    if choices and room >= 2:
+        count = min(6, len(choices), room - 1)
+        start = max(0, completion_index - count + 1)
+        menu.append(("brand", f"Commands  {completion_index + 1}/{len(choices)}"))
+        for index in range(start, start + count):
+            name, spec = choices[index]
+            active = index == completion_index
+            menu.append(
+                (
+                    "selection" if active else "",
+                    f"{'›' if active else ' '} {name:<16} {spec.description}",
+                )
+            )
+    if len(menu) > room:
+        selected = next(
+            (index for index, (style, _) in enumerate(menu) if style == "selection"), 0
+        )
+        start = min(selected, len(menu) - room)
+        menu = menu[start : start + room]
+    menu_top = composer_top - len(menu) - bool(workflow)
+    if mounted_inline and not (menu or panes.side_only):
+        exclusive_bottom = status_row
+        first_row = exclusive_bottom - len(mounted_inline)
+        if first_row >= 2:
+            for row, (style, line) in enumerate(mounted_inline, first_row):
+                put_transcript(row, left, panes.core_width, style, line)
+    if menu or workflow:
+        body_room = max(0, menu_top - 2)
+        body = body[-body_room:] if body_room else []
+    if not panes.side_only:
+        put(0, left, "◆ synth code", panes.core_width, "brand")
+        put(0, left + 15, version_label, panes.core_width - 15, "muted")
+        mode_start = 15 + (len(version_label) + 3 if version_label else 0)
+        put(0, left + mode_start, mode, panes.core_width - mode_start, "muted")
+        for i, (style, line) in enumerate(body[: panes.capacity]):
+            row = 2 + i
+            if style == "user" and mode in {"", "Conversation"} and shaded:
+                style = "user-turn"
+                put(row, inset, " " * band_width, band_width, style)
+            put_transcript(row, left, panes.core_width, style, line)
+    if panes.side_start is not None:
+        x = panes.side_start + 2
+        put(0, x, panel_title, panes.side_width, "side")
+        for i, (style, line) in enumerate(
+            side[side_offset : side_offset + panes.capacity]
+        ):
+            put_transcript(2 + i, x, panes.side_width, style, line)
+        if not panes.side_only:
+            for y in range(height - 1):
+                put(y, panes.core_end, "│", 1, "muted")
+
+    # The core composer keeps its position through scrolling, resizing and inspector toggles.
+    if recipient and not menu:
+        put(status_row, left, recipient, panes.core_width, "muted")
+    elif not shaded and not menu and not workflow:
+        put(status_row, 0, "─" * panes.core_end, panes.core_end, "muted")
+    for row, (style, text) in enumerate(menu, menu_top):
+        put(row, left, text.ljust(panes.core_width), panes.core_width, style)
+    if workflow and composer_top >= 2:
+        draw_workflow(put, composer_top - 1, left, panes.core_width, workflow)
+    prompt_style = "" if draft else "muted"
+    if shaded:
+        prompt_style = "user-turn"
+        for row in range(composer_top, footer_row):
+            put(row, inset, " " * band_width, band_width, prompt_style)
+    for row, pixels in enumerate(panes.thumbnail, composer_top + padding):
+        for col, shade in enumerate(pixels[: panes.core_width]):
+            style = f"image-{shade}"
+            glyph = " " if style in styles else "█▓▒░ "[shade * 5 // 24]
+            put(row, left + col, glyph, 1, style if style in styles else prompt_style)
+    for row, line in enumerate(panes.composer.lines, prompt):
+        put(row, left, line, panes.core_width, prompt_style)
+        before, label, _ = line.partition(IMAGE_LABEL)
+        if label and "image-label" in styles:
+            indent = sum(render_char(char)[1] for char in before)
+            put(
+                row,
+                left + indent,
+                label,
+                panes.core_width - indent,
+                "image-label",
+                curses.A_BOLD,
+            )
+    action = (
+        "close"
+        if panes.side_start is not None and panel_group != "subagents"
+        else "view"
+    )
+    if panes.side_start and len(summary) + 15 > panes.side_width and " · " in summary:
+        summary = summary.split(" · ", 1)[0] + " · new finding"
+    footer_status = status if status not in recipient.split(" · ") else ""
+    footer = footer_status or agent_binding
+    if active_core_model:
+        footer = active_core_model + (f" · {footer_status}" if footer_status else "")
+
+    right_edge = width - 2
+    footer_min = min(14, right_edge // 2)
+    footer_min = sum(render_char(char)[1] for char in fit_cells(footer, footer_min))
+    summary_room = right_edge - left - footer_min - 1
+    label = fit_cells(summary, summary_room).rstrip(" ·") if summary_room >= 6 else ""
+    label_cells = sum(render_char(char)[1] for char in label)
+    shortcut = f" · F2 to {action}" if width >= 68 else " · F2"
+    if width < 22 or not label or label_cells + len(shortcut) > summary_room:
+        shortcut = ""
+    summary_start = right_edge - label_cells - len(shortcut)
+    footer_end = summary_start - 1 if label else width - 1
+    footer_room = min(panes.core_end, footer_end) - left
+    if active_core_model and footer_status:
+        full_footer_cells = sum(render_char(char)[1] for char in sanitize_text(footer))
+        if full_footer_cells > footer_room:
+            footer = footer_status
+    put(
+        footer_row,
+        left,
+        footer,
+        footer_room,
+        "status" if status or active_core_model else "muted",
+    )
+    if label:
+        put(footer_row, summary_start, label, label_cells, "side")
+        put(footer_row, summary_start + label_cells, shortcut, len(shortcut), "muted")
+
+    if width >= 22:
+        right_room = width // 2 - 2
+        side_detail = fit_cells(side_binding, right_room)
+        if subagents:
+            label = fit_cells(subagents, right_room - 5).rstrip()
+            side_detail = label + " · F3" if label else "F3"
+        side_cells = sum(render_char(char)[1] for char in side_detail)
+        put(
+            height - 1,
+            right_edge - side_cells,
+            side_detail,
+            right_room,
+            "side" if subagents else "muted",
+        )
+    row, column = panes.composer.cursor
+    cursor_pos = (prompt + row, min(width - 2, left + column)) if width > 1 else None
+    if cache is not None:
+        sig = (height, width, tuple(ops), cursor_pos)
+        if not force and cache.get("sig") == sig:
+            return
+        screen.erase()
+        if force or cache.get("size") != (height, width):
+            screen.clearok(True)
+        for y, x, text, attr in ops:
+            screen.addstr(y, x, text, attr)
+        if cursor_pos is not None:
+            screen.move(cursor_pos[0], cursor_pos[1])
+        screen.noutrefresh()
+        _synchronized_update()
+        cache["size"] = (height, width)
+        cache["sig"] = sig
+        return
+    screen.erase()
+    for y, x, text, attr in ops:
+        screen.addstr(y, x, text, attr)
+    if cursor_pos is not None:
+        screen.move(cursor_pos[0], cursor_pos[1])
+    screen.noutrefresh()
+    _synchronized_update()
+
+
+# DEC private mode 2026: the terminal shows the frame only once it is complete,
+# so a repaint (including a resize's full clear) never appears half drawn.
+# Terminals without support ignore the mode.
+SYNC_BEGIN = b"\x1b[?2026h"
+SYNC_END = b"\x1b[?2026l"
+
+
+def _synchronized_update():
+    """Flush the pending curses frame inside one synchronized-output bracket."""
+    output = sys.stdout.fileno()
+    os.write(output, SYNC_BEGIN)
+    try:
+        curses.doupdate()
+    finally:
+        os.write(output, SYNC_END)
+
+
+def scroll(offset, rows, capacity, step):
+    return max(0, min(len(rows) - capacity, offset + step))
+
+
+def move_panel(panels, rows, capacity, step):
+    if panels.detail:
+        panels.offset = scroll(panels.offset, rows, capacity, step)
+    else:
+        panels.move(step)
+
+
+def overlay_rows(text, width):
+    return [
+        ("detail", piece)
+        for line in text.splitlines()
+        for piece in (wrap_cells(line, width) or [""])
+    ]
+
+
+TRANSCRIPT_WIDTH = 108
+# Blocks re-wrapped per frame after a width change while the view follows the bottom.
+# Newest first, so the visible tail is exact on the first frame; the rest catch up.
+REWRAP_BLOCKS_PER_FRAME = 24
+
+
+class TranscriptProjector:
+    """Owns the transcript projection across frames and folds only new journal events.
+
+    The journal is append-only, so new events extend the fold. Local terminal
+    commands are rare and mutable (a picker records its outcome later), so a
+    change to them, or `invalidate()`, rebuilds the projection from the start.
+    """
+
+    def __init__(self, rewrap_blocks: int | None = REWRAP_BLOCKS_PER_FRAME) -> None:
+        self._rewrap_blocks = rewrap_blocks
+        self._timeline: list | None = None
+        self._fed = 0
+        self._commands_fed = -1
+        self._conversation = None
+        self._summary = None
+        self._summary_fed = 0
+        self._trace_rows: list = []
+        self._trace_anchors: dict[int, tuple[int, int]] = {}
+        self._trace = False
+        self.tool_rows: Mapping[tuple[str, str], int] = {}
+        self.activity_group_rows: dict[str, int] = {}
+        self._block_rows: Mapping[int, tuple[int, int]] = {}
+
+    def viewport_anchor(self, offset: int) -> tuple[int, int] | None:
+        if self._conversation is not None and not self._trace:
+            return self._conversation.viewport_anchor(offset)
+        if self._trace and self._trace_rows and offset >= 0:
+            index = min(offset, len(self._trace_rows) - 1)
+            return self._timeline[index]["seq"], 0
+        return None
+
+    def viewport_offset(self, anchor: tuple[int, int]) -> int | None:
+        sequence, relative = anchor
+        span = self._block_rows.get(sequence)
+        if span is None:
+            return None
+        start, stop = span
+        return min(start + relative, stop - 1)
+
+    def invalidate(self) -> None:
+        self._timeline = None
+
+    @property
+    def rewrapping(self) -> bool:
+        """True while a width change is still being applied to older blocks."""
+        return self._conversation is not None and self._conversation.rewrapping
+
+    @property
+    def retained(self) -> bool:
+        """True when the last projection rendered old rows that later frames keep."""
+        return not self._trace and self._conversation is not None and self._conversation.retained
+
+    def project(
+        self, timeline, commands, panels, content_width, trace, follow=True,
+        *, live_transcript=None, activity_groups=(), viewport_anchor=None, viewport_rows=None,
+    ):
+        from heapq import merge
+
+        from .activity_grouping import ActivityGroup
+        from .conversation import ConversationProjection
+        from .side_panel import SideSummary
+        from .transcript_rows import RowPrefix
+        from .view import label
+
+        rebuild = (
+            self._timeline is not timeline
+            or self._commands_fed != len(commands)
+            or len(timeline) < self._fed
+        )
+        if rebuild:
+            self._timeline = timeline
+            self._commands_fed = len(commands)
+            self._conversation = ConversationProjection(
+                core_only=True,
+                stream_anchors=live_transcript.stream_anchors if live_transcript is not None else None,
+            )
+            for event in merge(timeline, commands, key=lambda event: event["seq"]):
+                self._conversation.observe(event)
+            self._fed = len(timeline)
+            self._summary = SideSummary()
+            self._summary_fed = 0
+            self._trace_rows = []
+            self._trace_anchors = {}
+        else:
+            for event in timeline[self._fed :]:
+                self._conversation.observe(event)
+            self._fed = len(timeline)
+        for event in timeline[self._summary_fed :]:
+            self._summary.observe(event)
+        self._summary_fed = len(timeline)
+        self._trace = trace
+        if trace:
+            start = len(self._trace_rows)
+            for index, event in enumerate(timeline[start:], start):
+                sequence, kind = event["seq"], event["kind"]
+                self._trace_rows.append(("detail", f"{sequence:>4}  {kind}  {label(event)}"))
+                self._trace_anchors[sequence] = (index, index + 1)
+            projected = RowPrefix(self._trace_rows)
+            self.tool_rows = {}
+            self.activity_group_rows = {}
+            self._block_rows = self._trace_anchors
+        else:
+            projected = self._conversation.rows(
+                min(content_width, TRANSCRIPT_WIDTH), self._rewrap_blocks, live_transcript=live_transcript,
+                activity_groups=tuple(ActivityGroup.decode(group) for group in activity_groups),
+                rewrap_from=viewport_anchor[0] if viewport_anchor is not None and not follow else None,
+                viewport_rows=viewport_rows,
+            )
+            self.tool_rows = self._conversation.tool_rows
+            self.activity_group_rows = self._conversation.activity_group_rows
+            self._block_rows = self._conversation.block_rows
+        summary = self._summary.text
+        unread = [agent.name for key, agent in panels.agents.items() if panels.unread(key)]
+        if unread:
+            summary += " · " + (
+                unread[0] + " · new finding"
+                if len(unread) == 1
+                else f"{len(unread)} with findings"
+            )
+        return projected, summary
+
+
+def project_transcript(timeline, commands, panels, content_width, trace):
+    """Project once without keeping state; the terminal uses TranscriptProjector."""
+    return TranscriptProjector().project(timeline, commands, panels, content_width, trace)
+
+
+def detail_rows(overlay, shown, overlay_command, content_width):
+    from .view import detail
+
+    visible = (
+        overlay_rows(overlay, content_width)
+        if overlay
+        else [("detail", line) for line in detail(shown, content_width)]
+        if shown
+        else []
+    )
+    if (overlay or shown) and overlay_command:
+        visible[:0] = [
+            ("user", row)
+            for _, row in overlay_rows("You › " + overlay_command, content_width)
+        ] + [("blank", "")]
+    return visible
+
+
+def account_rows(lines, width):
+    return [
+        ("selection" if line.startswith("› ") else "detail", row)
+        for line in lines
+        for _, row in overlay_rows(line, width)
+    ]
+
+
+def permission_rows(profile, selected, modes):
+    current = profile.get("permissions", "manual")
+    return [("brand", "Workspace permissions")] + [
+        (
+            "selection" if index == selected else "detail",
+            label + (" (current)" if mode == current else ""),
+        )
+        for index, (mode, label) in enumerate(modes)
+    ]
+
+
+def approval_rows(queue, width: int, capacity: int) -> list[tuple[str, str]]:
+    """The focused approval card in the protected composer area: header + key hint stay."""
+    rows = queue.render(width, min(capacity, max(4, capacity * 2 // 3)))
+    return [("approval" if index == 0 else "normal", row) for index, row in enumerate(rows)]

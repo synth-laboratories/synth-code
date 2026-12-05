@@ -1,0 +1,35 @@
+[automaton]
+name = "input"
+states = ["received", "queued", "admitted", "steered", "withdrawn", "not_delivered", "quarantined"]
+initial = "received"
+allow_indefinite_states = ["received", "queued"]
+
+[[action]]
+name = "queue"
+from = ["received"]
+to = "queued"
+
+[[action]]
+name = "admit"
+from = ["queued"]
+to = "admitted"
+
+[[action]]
+name = "steer"
+from = ["queued"]
+to = "steered"
+
+[[action]]
+name = "withdraw"
+from = ["queued"]
+to = "withdrawn"
+
+[[action]]
+name = "not_deliver"
+from = ["queued"]
+to = "not_delivered"
+
+[[action]]
+name = "quarantine"
+from = ["queued"]
+to = "quarantined"

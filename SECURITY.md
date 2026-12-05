@@ -1,69 +1,38 @@
-# Security and local authority
+# Security
 
-Do not include credentials, private journals or provider continuation in public
-issues. Report vulnerabilities privately to **josh@usesynth.ai**, with the version,
-platform, reproduction and affected boundary. The initial release is maintained
-on its latest stable patch; there is no older-version support promise.
+## Reporting a vulnerability
 
-Built-in file tools resolve relative paths from the selected workspace and also
-accept absolute and `~/` paths under the current OS user. Relative paths use
-descriptor-relative traversal and reject symlink components. Absolute/home paths
-canonicalize their parent directory, which can follow parent symlinks. Final-file
-symlinks, traversal components and selected credential/generated paths refuse;
-files must be regular single-link text files. Edits bind exact preimage, parent
-identity and replacement to authorization, stage and sync data, recheck, then
-atomically install. This is not an external-writer compare-and-swap guarantee. A crash may leave a hidden staging
-file; inspect it before deleting it. No automatic staging or history deletion runs.
+Report vulnerabilities privately to **josh@usesynth.ai**. Include the Synth Code version, your platform, a minimal reproduction and the boundary you think is affected. Remove credentials, private run history and workspace contents from the report. Do not put any of these in public issues.
 
-By default, commands require approval of the exact command, timeout and output
-bound. `/permissions auto-edit` auto-authorizes file edits, while
-`/permissions yolo` auto-authorizes file edits and commands. Modes are durable
-and session-scoped; changing them requires an idle session with no pending or
-uncertain effect. All modes retain request validation, workspace/file checks,
-command limits and no-repeat recovery. A stale interactive client must refresh
-a changed mode before submitting a new effect or turn.
+## What the agent can do
 
-Commands run `/bin/sh` as the current OS user, with a held workspace directory,
-a fixed Homebrew/system PATH, LANG and the host's allowlisted HOME value. Other
-inherited environment values, including provider/account tokens, are stripped.
-Commands have null input, CPU/file/descriptor limits and an owned process group.
-They are **not sandboxed**: authorized commands can read/write outside the
-workspace or use the network. Outside-workspace indicators are best-effort
-warnings based on literal paths; they do not constrain access or override the
-selected permission mode. Host/container discovery reports executable paths
-and a bounded Docker snapshot pinned to the observed context; it does not read
-container environment values or change lifecycle state. A descendant that creates
-a new session may escape process-group cleanup. Do not authorize commands you do
-not trust.
+Inkling acts only through four workspace tools. There is no shell and no command execution.
 
-One daemon holds a private store lock. Journal commits precede effect dispatch
-acknowledgment and terminal results. Recovery fences workers with a new owner
-epoch; an uncertain write/command blocks overlapping workspace work. Explicit
-reconciliation records a user's observation without claiming success or rerunning
-an effect. This coordinates one store; separate stores and external editors are
-not mutually excluded by an OS workspace lock.
+- `read_file` and `count_bytes` read files inside the workspace.
+- `create_file` and `replace_file` propose a change to a file inside the workspace. The change is written only after you approve it. A denied change leaves the file untouched.
+- Every approved write is journaled before it is applied, so a restart or reattach does not apply it twice or send the turn again.
+- There is no mode that skips approval.
 
-The store, socket and account files must be private and owned. Model history,
-outputs and provider continuation are plaintext local data protected by filesystem
-permissions, not application encryption. Content-addressed artifacts are hash
-verified. Token values are not journaled; provider configuration retains only its
-credential binding. There is no remote sync or automatic telemetry upload.
+What the tools read is sent to Synth with the turn. See [Data and network](docs/NETWORK.md).
 
-Reflection requests use its selected first-party HTTPS origin, no redirects, and
-bounded streaming. Local HTTP endpoints are supported only on loopback for test
-fixtures. Tool execution waits for complete validated model calls. Partial streams
-and missing outcomes cannot authorize partial tool arguments. Required provider
-reasoning is private continuation, not visible transcript/debug output.
+## Sign-in and spending
 
-Synth account login reuses `synth-ai==0.23.9` discovery, PKCE/state, origin/resource
-checks, principal verification, refresh and revocation. Synth Code requests
-`offline_access user:org:read account:read` and stores this separate scoped grant
-under `$XDG_CONFIG_HOME/synth-code/account` (default `~/.config/synth-code/account`).
-`SYNTH_CONFIG_DIR` can explicitly select another private directory. Only file
-storage is supported. Logout revokes that stored grant and clears it; inherited
-API keys are not removed or revoked by logout. No new account terms are accepted
-automatically during qualification.
+Synth sign-in is the only sign-in. `synth-code login --device --with-inkling --ceiling-micros N` grants Inkling use capped at `N` millionths of a dollar. Paid funding is used only when you pass `--allow-paid`. `synth-code logout` removes the sign-in.
 
-Stable and nightly are explicit channels. Publisher credentials must never be
-available to PR jobs. Promotion uses a qualified content-addressed cohort; a build
-or source merge alone is not a shipping signoff.
+## Credentials
+
+The Synth SDK (`synth-ai`) owns the Synth credential file, `~/.config/synth/credentials.json`. The public build always uses this path and ignores `SYNTH_AUTH_FILE`.
+
+- The SDK writes the file atomically: it writes a temporary file with mode 0600 in the same directory, syncs it, then renames it over the old file.
+- The SDK creates the directory with mode 0700 when it does not exist. It does not change the mode of a directory that already exists.
+- The SDK refuses to read the file if its group or other permission bits are set.
+- Synth Code serialises its own credential changes with a lock file next to the credential file. It opens the lock with `O_NOFOLLOW`, so a symlinked lock is refused. It also refuses a lock that is not a regular file, not owned by you, or readable by others (`unsafe_credential_lock`).
+- Errors carry codes, not token values.
+
+## Telemetry
+
+Synth Code has no telemetry and no crash reporting. See [Data and network](docs/NETWORK.md) for every host it contacts and what it sends.
+
+## Local data
+
+Run history and exported transcripts are plaintext local files protected by filesystem permissions. They can contain your input, tool output and file contents. Share only what you mean to share.

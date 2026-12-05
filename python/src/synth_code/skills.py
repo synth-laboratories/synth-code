@@ -1,0 +1,269 @@
+"""Operator-selected, project-local guides and run-scoped skill pins."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+from . import edition
+from .edition import EditionUnavailable, Feature, require_skill_action
+
+# Skills every edition offers, and the edition-gated ones with the feature they belong to.
+SHIPPED_SKILLS = ("synth-code", "rex")
+FEATURE_SKILLS: dict[str, Feature] = {"subagent-delegation": Feature.MULTI_AGENT}
+
+# The built-in guide, one line or section per entry. An entry names the features its
+# commands need; an edition renders only the entries whose features it ships, so the public
+# guide never names a command (CLI verb or slash command) that build does not register.
+_GUIDE: tuple[tuple[frozenset[Feature], str], ...] = (
+    (
+        frozenset(),
+        """---
+name: synth-code
+description: Work with the installed Synth Code runtime and its research evidence.
+---
+
+# Synth Code
+
+Read the installed guide at any time with `synth-code skill show` (or `/skills read synth-code` in the TUI).
+
+## Start, reattach, and inspect runs
+- Start or reattach in the target workspace with `synth-code` or `synth-code --workspace PATH --run RUN attach`.
+- Open a specific saved event directly in the TUI with `synth-code --workspace PATH --run RUN attach --event SEQ`.
+- Inspect a saved run non-interactively (works cold without a running daemon):
+  - `synth-code --workspace PATH --run RUN query` (JSONL events with seq, kind, cause, payload)
+  - `synth-code --workspace PATH --run RUN inspect --after 0`
+""",
+    ),
+    (frozenset({Feature.RESEARCH}), "  - `synth-code --workspace PATH --run RUN explain TURN`\n"),
+    (
+        frozenset(),
+        "- In the TUI, open an event with `/event SEQ` and follow `/cause` to the event that caused it.\n",
+    ),
+    (
+        frozenset({Feature.MULTI_AGENT, Feature.RESEARCH}),
+        """
+## Consult Side and compare paired seeds
+- Ask Side for an advisory turn: `synth-code --workspace PATH --run RUN ask side MESSAGE`.
+- In the TUI, follow `/grade` to paired scores and open a panel revision with `/panel SEQ`.
+- From the CLI, inspect a paired-seed panel (run, source cursor, immutable SHA-256 artifact revision, paired scores, and summary) with `synth-code --workspace PATH --run RUN panel SEQ`.
+- Check the seed, baseline/candidate policy hashes, and any missing measurements.
+""",
+    ),
+    (
+        frozenset(),
+        """
+## Open cited evidence in Rex
+- Open a specific saved event in an explicitly selected Rex session and pane (required for background/non-interactive processes):
+  `synth-code --workspace PATH --run RUN rex SEQ --session SESSION_ID --block BLOCK_ID`
+""",
+    ),
+    (
+        frozenset({Feature.RESEARCH}),
+        """- Serve a single immutable HTML panel over an explicit Rex forward:
+  `synth-code --workspace PATH --run RUN panel-serve SEQ --session SESSION_ID`
+""",
+    ),
+    (
+        frozenset(),
+        """
+## Propose and approve edits
+- Use `/edit FILE REQUEST` to propose an edit and `/review ID` to inspect it.
+- Approve the exact digest and keep uncertain effects for reconciliation.
+""",
+    ),
+)
+
+
+def general_guide() -> str:
+    """The `synth-code` guide for this edition: only the commands its build registers."""
+    return "".join(
+        text
+        for features, text in _GUIDE
+        if all(edition.feature_available(feature) for feature in features)
+    )
+
+
+def _rex_failure_detail(result: subprocess.CompletedProcess[str]) -> str:
+    details: list[str] = []
+    stdout = (result.stdout or "").strip()
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError:
+            details.append(stdout[:300])
+        else:
+            steps = payload.get("steps") if isinstance(payload, dict) else None
+            if isinstance(steps, list):
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    change = step.get("change")
+                    kind = step.get("kind", "item")
+                    path = step.get("path")
+                    reason = step.get("reason")
+                    if change == "conflict":
+                        target = f" ({path})" if path else ""
+                        details.append(
+                            f"existing user-owned rex {kind} conflict{target}"
+                        )
+                    elif reason:
+                        details.append(f"{kind} {change}: {reason}")
+    stderr = (result.stderr or "").strip()
+    if stderr and stderr not in details:
+        details.append(stderr[:300])
+    return "; ".join(details) if details else "no diagnostic output"
+
+
+def _hook_notes(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    notes: list[str] = []
+    for step in payload.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if step.get("kind") == "hook" and step.get("change") in ("skipped", "pending"):
+            reason = step.get("reason") or "hook approval required"
+            notes.append(f"Rex hook {step['change']}: {reason}")
+    return notes
+
+
+class RexUnavailable(ValueError):
+    """The Rex CLI is not on PATH, so the Rex skill cannot be read or set up."""
+
+    code = "rex_unavailable"
+    stage = "rex_skill"
+    failed_check = "rex_cli_on_path"
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"{self.code}: Rex CLI not found on PATH; install Rex to set up the Rex skill"
+        )
+
+
+def rex(args, workspace):
+    try:
+        result = subprocess.run(
+            ["rex", "skill", *args],
+            cwd=workspace,
+            timeout=20,
+            text=True,
+            check=False,
+            capture_output=True,
+        )
+    except FileNotFoundError as error:
+        raise RexUnavailable() from error
+    if result.returncode:
+        raise ValueError(f"Rex skill failed ({result.returncode}): {_rex_failure_detail(result)}")
+    return result.stdout
+
+
+def available_skills() -> tuple[str, ...]:
+    """Skills this edition offers; a gated skill appears only where its feature ships."""
+    return SHIPPED_SKILLS + tuple(
+        name for name, feature in FEATURE_SKILLS.items() if edition.feature_available(feature)
+    )
+
+
+def guide(name):
+    if name in FEATURE_SKILLS and not edition.feature_available(FEATURE_SKILLS[name]):
+        raise EditionUnavailable(FEATURE_SKILLS[name])
+    if name == "synth-code":
+        return general_guide()
+    if name == "rex":
+        return rex(["show"], None)
+    if name == "subagent-delegation":
+        return (Path(__file__).parent / "guides/subagent-delegation/SKILL.md").read_text(
+            encoding="utf-8"
+        )
+    raise ValueError("Unknown skill")
+
+
+def revision(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def setup_one(root, name, *, preview=False):
+    root = Path(root).resolve(strict=True)
+    if name == "rex":
+        flags = ["setup", "--agent", "codex", "--project", "--json"]
+        proposed = json.loads(rex([*flags, "--dry-run"], root))
+        if preview:
+            notes = _hook_notes(proposed)
+            return proposed | ({"notes": notes} if notes else {})
+        applied = json.loads(rex(flags, root))
+        status = json.loads(rex(["status", "--project", "--json"], root))
+        notes = _hook_notes(applied)
+        result = {"apply": applied, "status": status}
+        if notes:
+            result["notes"] = notes
+        return result
+    if name != "synth-code":
+        raise ValueError("Unknown skill")
+    guide_text = general_guide()
+    path = root / ".agents/skills/synth-code/SKILL.md"
+    if any(p.is_symlink() for p in [path, *path.parents] if root in p.parents):
+        raise ValueError("Symlink in skill destination")
+    if path.exists() and path.read_text() != guide_text:
+        raise ValueError("Existing user-owned synth-code guide")
+    if not preview:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x") as out:
+                out.write(guide_text)
+        except FileExistsError:
+            if path.read_text() != guide_text:
+                raise ValueError("Concurrent skill conflict") from None
+    return {
+        "general": str(path.relative_to(root)),
+        "revision": revision(guide_text),
+        "preview": preview,
+    }
+
+
+def setup(workspace: Path, rex: bool):
+    result = setup_one(workspace, "synth-code")
+    if rex:
+        result["rex"] = setup_one(workspace, "rex")["apply"]
+    return result
+
+
+def action(client, verb, name=None, workspace=None, operation=None):
+    from .session import latest, revise
+
+    if verb in ("list", "search"):
+        return [
+            skill
+            for skill in available_skills()
+            if not name or name.lower() in skill
+        ]
+    require_skill_action(verb)
+    name = name or "synth-code"
+    if verb in ("read", "show"):
+        return guide(name)
+    if verb in ("preview", "setup"):
+        return setup_one(workspace, name, preview=verb == "preview")
+    if verb not in ("pin", "unpin") or name not in ("synth-code", "rex"):
+        raise ValueError("Unknown skill operation")
+    key = "skill-" + name
+    prior = latest(client, client.run, key)
+    text = "unpinned"
+    if verb == "pin":
+        content = guide(name)
+        text = json.dumps(
+            {"skill": name, "sha256": revision(content), "excerpt": content[:2100]},
+            ensure_ascii=False,
+        )
+    if prior and prior["text"] == text:
+        return prior
+    return revise(
+        client,
+        "skill.pin",
+        client.run,
+        key,
+        prior["revision"] if prior else 0,
+        text,
+        operation,
+    )

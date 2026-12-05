@@ -1,41 +1,34 @@
 # Synth Code
 
-A local coding agent with a durable Rust/Temper runtime and a Python terminal UI.
-The public v0.01 release uses package version **0.0.1** and Apache-2.0.
+Synth Code is a terminal coding agent. In 0.0.1 one agent, Inkling, works in your workspace: it reads files and proposes changes, and every change waits for your approval. Inkling is served by Synth, and you sign in with your Synth account.
 
-Release quickstart for macOS Apple Silicon, qualified on macOS 15 and 26.
-Python 3.12.16+ (or another security-patched Python) and uv 0.13.4+ are required.
-The wheel bundles the runtime; no Rust compiler is needed.
+## Install
+
+Synth Code needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Wheels are published for macOS 15 or later on Apple Silicon and for Linux x86_64 with glibc 2.39 or later.
 
 ```sh
-uv tool install synth-code==0.0.1
-synth-code --version
-synth-code --workspace /absolute/path/to/project --env-file /absolute/path/to/provider.env
+uv tool install synth-code
 ```
 
-The selected file contains one `REFLECTION_API_KEY` binding. Beam 1.0 runs through
-Reflection's first-party API. Provider access and charges belong to that separate
-account. Optional Synth identity uses `synth-code login`, `auth status --json`,
-`account limits --json` and `logout`; Synth sign-in does not provide model credits.
+## Sign in
 
-In the default manual mode, inspect each edit diff or command and choose Allow
-or Deny. `/permissions` selects `manual`, `auto-edit` (edits allowed; commands
-prompt), or `yolo` (edits and commands allowed). The footer shows the durable
-session mode. `/effort`, `/provider` and `/model` select inference settings.
-Tab/Shift+Tab navigate; Ctrl+C interrupts; Ctrl+Q detaches. Use `--list-sessions`
-and `--resume UUID` to return. `--no-color` enables monochrome presentation.
+```sh
+synth-code login --device --with-inkling --ceiling-micros 50000
+```
 
-Approval authorizes host execution, not an OS sandbox. Interrupted effects can
-remain unknown and require inspection and explicit reconciliation. Context and
-storage are bounded. Long conversations compact automatically, and `/compact`
-summarizes on demand; the journal keeps the full history.
-Linux source tests are qualified; Linux and Windows wheels are not distributed.
-Index remains cloud-only. Horst/Hengist is reserved for v0.03.
+Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. Inside the app, `/login synth` does the same.
 
-[Installation, upgrade and safety](https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md) ·
-[Source](https://github.com/synth-laboratories/synth-code) ·
-[Security](https://github.com/synth-laboratories/synth-code/blob/main/SECURITY.md)
+## Run
 
-These release commands become available at immutable registry publication.
-Candidate wheels can be installed directly before that gate; current release
-status and evidence are tracked in the repository's qualification document.
+```sh
+synth-code --workspace "$PWD"
+```
+
+Inkling works through four workspace tools: `read_file`, `count_bytes`, `create_file` and `replace_file`. It has no shell. When it proposes to create or replace a file, the turn pauses until you approve or deny the change. Approved changes are journaled, so reattaching shows the committed history without sending the turn again.
+
+## More
+
+- [Install](https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md)
+- [Security](https://github.com/synth-laboratories/synth-code/blob/main/SECURITY.md)
+- [Data and network](https://github.com/synth-laboratories/synth-code/blob/main/docs/NETWORK.md)
+- [Changelog](https://github.com/synth-laboratories/synth-code/blob/main/CHANGELOG.md)

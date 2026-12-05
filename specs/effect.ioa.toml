@@ -1,0 +1,80 @@
+[automaton]
+name = "effect"
+states = ["proposed", "approved", "denied", "claimed", "dispatching", "succeeded", "refused", "in_doubt"]
+initial = "proposed"
+allow_indefinite_states = ["proposed", "approved", "claimed", "dispatching", "in_doubt"]
+
+# Observations supplied when evaluating an attempted transition.
+
+[[state]]
+name = "at"
+type = "counter"
+initial = 0
+
+[[state]]
+name = "current_lease"
+type = "counter"
+initial = 0
+
+[[state]]
+name = "requested_lease"
+type = "counter"
+initial = 0
+
+[[action]]
+name = "approve"
+from = ["proposed"]
+to = "approved"
+
+[[action]]
+name = "deny"
+from = ["proposed", "approved", "claimed"]
+to = "denied"
+
+[[action]]
+name = "claim"
+guard = "requested_lease > at"
+from = ["approved"]
+to = "claimed"
+
+[[action]]
+name = "reclaim"
+guard = "at >= current_lease && requested_lease > at"
+from = ["claimed"]
+to = "claimed"
+
+[[action]]
+name = "dispatch"
+guard = "requested_lease == current_lease && at < current_lease"
+from = ["claimed"]
+to = "dispatching"
+
+[[action]]
+name = "succeed"
+from = ["dispatching"]
+to = "succeeded"
+
+[[action]]
+name = "refuse"
+from = ["dispatching"]
+to = "refused"
+
+[[action]]
+name = "mark_in_doubt"
+from = ["dispatching"]
+to = "in_doubt"
+
+[[action]]
+name = "lookup_succeeded"
+from = ["dispatching", "in_doubt"]
+to = "succeeded"
+
+[[action]]
+name = "lookup_refused"
+from = ["dispatching", "in_doubt"]
+to = "refused"
+
+[[action]]
+name = "lookup_definitely_absent"
+from = ["dispatching", "in_doubt"]
+to = "approved"

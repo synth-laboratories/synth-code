@@ -1,0 +1,37 @@
+[automaton]
+name = "plugin"
+states = ["discovered", "validated", "mounted", "active", "degraded", "unmounted"]
+initial = "discovered"
+# Justification: activation and teardown are explicit host decisions.
+# Source health can change while an active or degraded package remains mounted.
+allow_indefinite_states = ["discovered", "validated", "mounted", "active", "degraded", "unmounted"]
+
+[[action]]
+name = "validate"
+from = ["discovered"]
+to = "validated"
+
+[[action]]
+name = "mount"
+from = ["validated", "unmounted"]
+to = "mounted"
+
+[[action]]
+name = "activate"
+from = ["mounted"]
+to = "active"
+
+[[action]]
+name = "degrade"
+from = ["active"]
+to = "degraded"
+
+[[action]]
+name = "recover"
+from = ["degraded"]
+to = "active"
+
+[[action]]
+name = "unmount"
+from = ["validated", "mounted", "active", "degraded", "unmounted"]
+to = "unmounted"

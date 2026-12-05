@@ -1,0 +1,25 @@
+[automaton]
+name = "wake"
+states = ["scheduled", "fired", "blocked", "superseded"]
+initial = "scheduled"
+allow_indefinite_states = ["scheduled", "blocked"]
+
+[[action]]
+name = "fire"
+from = ["scheduled"]
+to = "fired"
+
+[[action]]
+name = "block"
+from = ["scheduled"]
+to = "blocked"
+
+[[action]]
+name = "supersede"
+from = ["scheduled", "blocked"]
+to = "superseded"
+
+[[action]]
+name = "reschedule"
+from = ["blocked"]
+to = "scheduled"

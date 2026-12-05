@@ -1,0 +1,311 @@
+"""Per-agent model selection for the attached run."""
+
+import enum
+import json
+
+from . import slash, subscriptions
+
+_AGENT_NAMES = {
+    "core": "Core",
+    "side": "Advisor",
+    "manager": "Manager",
+    "visualizor": "Visualizor",
+}
+
+
+QUEUED_NOTE = "queued — applies at next compaction"
+
+
+class SettingsOutcome(enum.Enum):
+    """What Core did with a model or effort change (`ModelReceipt.settings`)."""
+
+    QUEUED = "queued"
+    APPLIED = "applied"
+    NO_THREAD = "no_thread"
+
+
+def agent_name(role):
+    return _AGENT_NAMES.get(role, role)
+
+
+def model_binding(role, provider, models, service_tiers, capabilities):
+    selection = models.get((role, provider), {})
+    model = selection.get("model")
+    details = {}
+    if provider == "inkling-2-mini":
+        details = subscriptions.available_models(provider)[model or provider]
+    effort = selection.get("effort") or details.get("default")
+    tier = service_tiers.get((role, provider, model or provider))
+    return slash.binding_detail(
+        provider,
+        model,
+        effort,
+        subscriptions.preview_tier(tier, details),
+        show_provider=False,
+    )
+
+
+class ModelPicker:
+    def __init__(self, client, submit, arguments, workspace=None):
+        if client.viewer is not None:
+            raise ValueError("Changing models requires the owner terminal")
+        snapshot = client.send("snapshot")
+        if "model_targets" not in snapshot:
+            raise ValueError("Restart the run daemon to enable model selection")
+        self.targets = [row for row in snapshot["model_targets"] if row["model"]]
+        self.names = {row["role"]: agent_name(row["role"]) for row in self.targets}
+        kinds = {"side_agent": "Side agent", "subagent": "Subagent", "worker": "Worker"}
+        for node in snapshot.get("nodes", []):
+            if node["id"] in self.names and node["id"] not in _AGENT_NAMES:
+                kind = json.loads(node["assignment"])[1]
+                self.names[node["id"]] = f"{kinds[kind]} · {node['id']}"
+        if not self.targets:
+            raise ValueError("No live agents with selectable models")
+        self.workspace = workspace
+        self.client = client
+        self.submit = submit
+        self.target_index = self.index = 0
+        self.catalog = None
+        self.models = []
+        self.requested = self.requested_effort = None
+        self.selected_model = None
+        self.details = {}
+        parts = arguments.split()
+        if len(parts) > 3:
+            raise ValueError("Usage: /model [AGENT [MODEL [EFFORT]]]")
+        if parts:
+            names = {row["role"]: i for i, row in enumerate(self.targets)}
+            role = names.get(parts[0])
+            if role is None:
+                aliases = {label.casefold(): key for key, label in _AGENT_NAMES.items()}
+                aliases.update({"side": "side", "side-agent": "side"})
+                role = names.get(aliases.get(parts[0].casefold()))
+            if role is None:
+                raise ValueError(f"Unknown live agent {parts[0]}")
+            self.target_index = role
+            self.open_models()
+            self.requested = parts[1] if len(parts) >= 2 else None
+            self.requested_effort = parts[2] if len(parts) == 3 else None
+
+    @property
+    def target(self):
+        return self.targets[self.target_index]
+
+    def open_models(self):
+        self.catalog = self.submit(
+            subscriptions.available_models, self.target["provider"], self.workspace
+        )
+        self.models = []
+        self.index = 0
+
+    def refresh(self):
+        if self.catalog is None or not self.catalog.done() or self.models:
+            return
+        self.details = self.catalog.result()
+        self.models = list(self.details)
+        if not self.models:
+            raise ValueError("Provider returned no selectable models")
+        current = self.target["model"]
+        if current in self.models:
+            self.index = self.models.index(current)
+
+    def rows(self):
+        if self.catalog is None:
+            title = "Choose an agent"
+            names = [
+                f"{self.names[row['role']]} · {row['model']}" for row in self.targets
+            ]
+            selected = self.target_index
+        elif self.selected_model:
+            options = self.details[self.selected_model]
+            title = f"{self.selected_model} · Reasoning effort · {options['tier']}"
+            names = options["efforts"]
+            selected = self.index
+        else:
+            title = f"{self.names[self.target['role']]} · Choose a model"
+            if not self.models:
+                return [("brand", title), ("muted", "Loading models…")]
+            names = [
+                m + ("  (current)" if m == self.target["model"] else "")
+                for m in self.models
+            ]
+            selected = self.index
+        start = max(0, selected - 5)
+        rows = [("brand", f"{title}  {selected + 1}/{len(names)}")]
+        for i in range(start, min(len(names), start + 6)):
+            rows.append(
+                ("selection", "› " + names[i])
+                if i == selected
+                else ("detail", "  " + names[i])
+            )
+        return rows
+
+    def move(self, step):
+        if self.catalog is None:
+            self.target_index = (self.target_index + step) % len(self.targets)
+        elif self.selected_model:
+            self.index = (self.index + step) % len(
+                self.details[self.selected_model]["efforts"]
+            )
+        elif self.models:
+            self.index = (self.index + step) % len(self.models)
+
+    def back(self):
+        if self.catalog is None:
+            return False
+        if self.selected_model:
+            self.index = self.models.index(self.selected_model)
+            self.selected_model = None
+        else:
+            self.catalog = None
+        self.requested = self.requested_effort = None
+        return True
+
+    def select(self):
+        if self.catalog is None:
+            self.open_models()
+        elif self.models:
+            model = self.selected_model or self.requested or self.models[self.index]
+            if model not in self.models:
+                raise ValueError(f"Unknown model {model}")
+            options = self.details[model]
+            efforts = options.get("efforts", [])
+            if self.requested_effort and self.requested_effort not in efforts:
+                raise ValueError(
+                    f"Unsupported effort for {model}: {self.requested_effort}"
+                )
+            if efforts and not self.selected_model and not self.requested_effort:
+                self.selected_model = model
+                self.requested = None
+                current = (
+                    self.target.get("effort") if model == self.target["model"] else None
+                )
+                default = current or options["default"]
+                self.index = efforts.index(default) if default in efforts else 0
+                return None
+            effort = self.requested_effort or (efforts[self.index] if efforts else None)
+            if effort and "effort" not in self.target:
+                raise ValueError("Restart the run daemon to enable effort selection")
+            receipt = self.client.send(
+                "set_model",
+                role=self.target["role"],
+                provider=self.target["provider"],
+                model=model,
+                effort=effort,
+            )
+            outcome = " · ".join(
+                filter(
+                    None,
+                    (
+                        self.names[self.target["role"]],
+                        model,
+                        effort,
+                        options.get("tier"),
+                    ),
+                )
+            )
+            settings = SettingsOutcome(receipt["settings"])
+            if settings is SettingsOutcome.QUEUED:
+                outcome = f"{outcome} · {QUEUED_NOTE}"
+            return {"outcome": outcome, "result_seq": receipt.get("seq"), "settings": settings.value}
+
+        return None
+
+
+class ServiceTierPicker:
+    def __init__(self, client, submit, arguments, workspace=None, *, role="core"):
+        if client.viewer is not None:
+            raise ValueError("Changing service tiers requires the owner terminal")
+        self.requested = arguments.casefold()
+        if self.requested and self.requested not in subscriptions.SERVICE_TIERS:
+            raise ValueError("Usage: /service-tier [standard|fast|ultrafast]")
+        snapshot = client.send("snapshot")
+        self.target = next(
+            (row for row in snapshot.get("model_targets", []) if row["role"] == role),
+            None,
+        )
+        if not self.target or not self.target["model"]:
+            raise ValueError("The active model has no selectable service tiers")
+        if "service_tier" not in self.target:
+            raise ValueError("Restart the run daemon to enable service tier selection")
+        self.model = self.target["model"]
+        self.client = client
+        self.catalog = submit(
+            subscriptions.available_models, self.target["provider"], workspace
+        )
+        self.tiers = {}
+        self.current = None
+        self.index = 0
+
+    def refresh(self):
+        if self.tiers or not self.catalog.done():
+            return
+        details = self.catalog.result().get(self.model, {})
+        self.tiers = details.get("service_tiers", {})
+        if not self.tiers:
+            raise ValueError(f"Service tiers unavailable for {self.model}")
+        self.current = subscriptions.tier_label(self.target["service_tier"], details)
+        if self.current in self.tiers:
+            self.index = list(self.tiers).index(self.current)
+
+    def rows(self):
+        title = ("brand", f"{self.model} · Service tier")
+        if not self.tiers:
+            return [title, ("muted", "Loading service tiers…")]
+        rows = [title]
+        for index, name in enumerate(self.tiers):
+            active = index == self.index
+            label = name.capitalize() + ("  (current)" if name == self.current else "")
+            rows.append(
+                (
+                    "selection" if active else "detail",
+                    ("› " if active else "  ") + label,
+                )
+            )
+        return rows
+
+    def move(self, step):
+        if self.tiers:
+            self.index = (self.index + step) % len(self.tiers)
+
+    def back(self):
+        return False
+
+    def select(self):
+        if not self.tiers:
+            return None
+        name = self.requested or list(self.tiers)[self.index]
+        if name not in self.tiers:
+            raise ValueError(f"{name.capitalize()} is unavailable for {self.model}")
+        receipt = self.client.send(
+            "set_service_tier",
+            role=self.target["role"],
+            provider=self.target["provider"],
+            model=self.model,
+            tier=self.tiers[name],
+        )
+        return {
+            "outcome": f"{self.model} · {name.capitalize()}",
+            "result_seq": receipt.get("seq"),
+        }
+
+
+def refresh_picker(picker, finish, status):
+    """Update an open picker and record a selection when it settles."""
+    if picker is None:
+        return [], None, status
+    try:
+        picker.refresh()
+        if picker.requested and (result := picker.select()):
+            finish(result)
+            # A queued change leaves the footer on the live model, so the status
+            # line carries the pending change until something else replaces it.
+            # The typed daemon outcome decides, never the display text. The value is a
+            # string so the result stays JSON-safe in the stored command payload.
+            queued = result.get("settings") == SettingsOutcome.QUEUED.value
+            return [], None, result["outcome"] if queued else ""
+        return picker.rows(), picker, status
+    except (ValueError, KeyError, OSError) as error:
+        status = str(error) or "Provider model list unavailable"
+        finish({"outcome": status})
+        return [], None, status
