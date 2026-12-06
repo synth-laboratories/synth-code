@@ -229,7 +229,7 @@ def require_wheel_matches_export(
 
 
 def temper_provenance(temper: Path) -> str:
-    """Name the vendored Temper provenance file: beta carries ORIGIN, public SOURCE.json."""
+    """Name the vendored Temper provenance file (SOURCE.json in beta and public; ORIGIN only in old trees)."""
     for filename in TEMPER_PROVENANCE_FILES:
         if (temper / filename).is_file():
             return filename
