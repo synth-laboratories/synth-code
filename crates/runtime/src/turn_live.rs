@@ -8,6 +8,7 @@ use std::{
 use tokio::sync::broadcast;
 
 use crate::{
+    adapter_frames::RetryProgress,
     budgets::LIMITS,
     fault::{FaultIds, Refusal, RefusalCode, Stage},
 };
@@ -119,6 +120,7 @@ pub(crate) enum Update<'a> {
     },
     Retrying {
         fault: &'a crate::fault::EngineFault,
+        progress: RetryProgress,
     },
 }
 
@@ -142,7 +144,10 @@ impl Update<'_> {
                     "offset":offset,"chunk":text}),
             },
             Self::Progress { label } => json!({"kind":"turn.progress","label":label}),
-            Self::Retrying { fault } => json!({"kind":"turn.retrying","fault":fault}),
+            Self::Retrying { fault, progress } => json!({
+                "kind":"turn.retrying","fault":fault,
+                "attempt":progress.attempt,"limit":progress.limit
+            }),
         }
     }
 }
@@ -383,6 +388,35 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_retry_exposes_known_counters_and_keeps_missing_counters_unknown() -> Result<()> {
+        use crate::{adapter_frames::AdapterFrame, fault::EngineFault};
+
+        let live = LiveRetries::default();
+        let mut receiver = live.subscribe();
+        live.begin("run", "turn", 0)?;
+        for (fields, attempt, limit) in [("", None, None), (",\"attempt\":2,\"limit\":4", Some(2), Some(4))] {
+            let wire = format!(
+                r#"{{"version":2,"kind":"retrying","fault":{{"code":"provider_disconnected","stage":"provider","retryable":true,"upstream_status":null,"cause":"stream interrupted"}}{fields}}}"#
+            );
+            let AdapterFrame::Retrying { fault, progress } = AdapterFrame::decode(wire.as_bytes())? else {
+                anyhow::bail!("expected retry frame");
+            };
+            progress.validate()?;
+            let fault = EngineFault::from_provider("fixture", fault, FaultIds::turn("run", "turn"));
+            live.publish("run", "turn", 0, Update::Retrying { fault: &fault, progress })?;
+            let frame = receiver.try_recv()?;
+            assert_eq!(frame.body["attempt"].as_u64(), attempt);
+            assert_eq!(frame.body["limit"].as_u64(), limit);
+        }
+        let invalid = RetryProgress {
+            attempt: std::num::NonZeroU32::new(4),
+            limit: std::num::NonZeroU32::new(2),
+        };
+        assert!(invalid.validate().is_err());
+        Ok(())
+    }
 
     #[test]
     fn live_snapshot_reassembles_utf8_after_retention_eviction() -> Result<()> {

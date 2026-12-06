@@ -1,0 +1,645 @@
+"""Opt-in Rex Lua installation and the scoped JSON CLI used by Rex."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
+from uuid import uuid4
+
+from .client import Client, Rejected
+
+_MODULE = "synth_code.lua"
+_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_KEY = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
+_LINK = re.compile(rf"synth://trial/({_KEY})/({_KEY})@rev=([1-9][0-9]{{0,18}})")
+_REQUEST_BYTES_MAX = 4096
+
+
+class RexLuaRefused(ValueError):
+    def __init__(self, code: str, stage: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.stage = stage
+
+    def payload(self) -> dict:
+        return {
+            "service": "rex",
+            "stage": self.stage,
+            "code": self.code,
+            "detail": str(self),
+        }
+
+
+# `rex` exits 3 when a session or block target is not found; every other non-zero
+# exit is Rex itself failing (server unreachable, socket path, config) and must not
+# be reported as a missing block.
+_REX_TARGET_NOT_FOUND = 3
+
+
+def _lookup_refusal(returncode: int, stderr: bytes | str | None) -> "RexLuaRefused":
+    """Map a failed scoped `rex block call` to a typed refusal carrying Rex's own error."""
+    text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
+    reason = " ".join(text.strip().splitlines()[-1:])[:300] or f"rex exited {returncode}"
+    if returncode == _REX_TARGET_NOT_FOUND:
+        return RexLuaRefused(
+            "block_unavailable",
+            "listen",
+            f"Rex could not resolve the block in this session · {reason}",
+        )
+    return RexLuaRefused(
+        "rex_unavailable", "listen", f"Rex failed (exit {returncode}) · {reason}"
+    )
+
+
+def _mode(value: str) -> int | str:
+    if value in {"setup", "listen", "bridge", "agent-tools"}:
+        return value
+    try:
+        sequence = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "Expected an event sequence, setup or listen"
+        ) from error
+    if sequence < 1:
+        raise argparse.ArgumentTypeError("Expected a positive event sequence")
+    return sequence
+
+
+def register_parser(parser: argparse.ArgumentParser) -> None:
+    help_text = (
+        "Event sequence, setup or listen"
+        if sys.platform == "darwin"
+        else "Event sequence"
+    )
+    parser.add_argument("seq", type=_mode, help=help_text)
+    parser.add_argument("--session")
+    parser.add_argument("--block")
+    if sys.platform == "darwin":
+        parser.add_argument(
+            "--capture-selection",
+            action="store_true",
+            help="Stage copied selections in a private, short-lived buffer (listen only)",
+        )
+
+
+def _config_dir() -> Path:
+    explicit = os.environ.get("REX_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser().absolute().parent
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / "rex"
+
+
+def setup(config_dir: Path) -> dict:
+    """Install a bundled module atomically, preserving any existing customization."""
+    target = config_dir / _MODULE
+    from .rex_selection import ENABLED
+
+    contents = files("synth_code").joinpath(_MODULE).read_bytes()
+    if ENABLED:
+        contents = contents.replace(
+            b"local selection_enabled = false", b"local selection_enabled = true"
+        )
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=config_dir) as staging:
+        staging.write(contents)
+        staging.flush()
+        try:
+            os.link(staging.name, target)
+        except FileExistsError:
+            if (
+                target.is_symlink()
+                or not target.is_file()
+                or target.read_bytes() != contents
+            ):
+                raise RexLuaRefused(
+                    "config_conflict",
+                    "setup",
+                    "Rex module already exists with different contents",
+                )
+    return {"module": str(target), "enable": 'require("synth_code")'}
+
+
+def _scope(session: str | None, block: str | None) -> tuple[str, str]:
+    if not (
+        session
+        and re.fullmatch(rf"session:{_ID}", session)
+        and block
+        and re.fullmatch(rf"block:{_ID}", block)
+    ):
+        raise RexLuaRefused(
+            "scope_required",
+            "scope",
+            "Explicit full Rex session and block IDs are required",
+        )
+    return session, block
+
+
+def _bindings() -> Path:
+    # The directory is local to this user's OS session. The owner-only locked
+    # file exists for the lifetime of the explicitly started listener.
+    # A Rex UI action and a shell may inherit different temporary directories.
+    directory = Path.home() / "Library" / "Caches" / "ai.synth.code" / "rex-bindings"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise RexLuaRefused(
+            "unsafe_binding_dir", "scope", "Rex binding directory must be private"
+        )
+    return directory
+
+
+def _binding_path(session: str, block: str) -> Path:
+    return _bindings() / f"{session}-{block}.json"
+
+
+@contextmanager
+def _bind(path: Path, data: dict):
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "r+") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RexLuaRefused(
+                "already_listening", "listen", "A listener already owns this Rex block"
+            ) from error
+        lease.truncate(0)
+        json.dump(data, lease)
+        lease.flush()
+        try:
+            yield
+        finally:
+            # Keep the inode for racing readers and retryers. Clear data while
+            # still holding the lease, so a stopped listener cannot be reused.
+            lease.seek(0)
+            lease.truncate(0)
+
+
+def _read_binding(path: Path) -> dict:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(descriptor) as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                data = json.loads(lease.read(_REQUEST_BYTES_MAX))
+                if isinstance(data, dict):
+                    return data
+    except (FileNotFoundError, ValueError):
+        pass
+    raise RexLuaRefused(
+        "listener_required",
+        "scope",
+        "Start a scoped Synth Code Rex listener for this block",
+    )
+
+
+_LISTENER_POLL_SECONDS = 0.1
+_LISTENER_STOP_GRACE_SECONDS = 2.0
+
+
+def _raise_interrupt(signum, frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def _run_listener(argv: list[str], environment: dict) -> int:
+    """Run `rex do` and stop it promptly on SIGINT or SIGTERM.
+
+    A blocking waitpid() is not interrupted when the OS delivers the signal to
+    another thread, such as the client's subscription reader. Poll instead, so
+    the main thread runs the Python handler, then forward the stop to `rex do`
+    and bound its exit before the binding is cleared.
+    """
+    child = subprocess.Popen(argv, env=environment)
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous[signal.SIGTERM] = signal.signal(signal.SIGTERM, _raise_interrupt)
+    try:
+        while True:
+            try:
+                return child.wait(timeout=_LISTENER_POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if child.poll() is None:
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=_LISTENER_STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        raise
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def listen(
+    client: Client,
+    session: str,
+    block: str,
+    *,
+    launcher=None,
+    capture_selection: bool = False,
+) -> dict:
+    module = _config_dir() / _MODULE
+    if not module.is_file():
+        raise RexLuaRefused(
+            "module_missing",
+            "listen",
+            "Install the Synth Code Rex module with synth-code rex setup",
+        )
+    # Check both IDs using the scoped Rex terminal API before creating a binding.
+    environment = os.environ.copy()
+    environment.pop("REX_SERVER", None)
+    environment.pop("REX_BLOCK", None)
+    try:
+        verified = subprocess.run(
+            [
+                "rex",
+                "--autostart=false",
+                "block",
+                "call",
+                "-s",
+                session,
+                "-b",
+                block,
+                "process",
+                "{}",
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RexLuaRefused(
+            "block_lookup_timeout", "listen", "Rex block lookup timed out"
+        ) from error
+    if verified.returncode:
+        raise _lookup_refusal(verified.returncode, verified.stderr)
+    from .client import bound_workspace
+    from .rex_selection import selection_path
+
+    workspace = bound_workspace(client)
+    token = uuid4().hex
+    data = {
+        "state": str(client.state),
+        "run": client.run,
+        "version": client.version,
+        "workspace": str(workspace),
+        "token": token,
+        "selection_capture": capture_selection,
+    }
+    # Keep command and arguments separate. The token binds listener events to
+    # this exact invocation when a listener is replaced for the same pane.
+    script_args = {
+        "listen": True,
+        "token": token,
+        "selection_capture": capture_selection,
+        "launcher": list(launcher or [str(Path(sys.argv[0]).absolute())]),
+    }
+    path = _binding_path(session, block)
+    with _bind(path, data):
+        try:
+            returncode = _run_listener(
+                [
+                    "rex",
+                    "--autostart=false",
+                    "do",
+                    "-s",
+                    session,
+                    "-b",
+                    block,
+                    str(module),
+                    "--args",
+                    json.dumps(script_args),
+                    "--fail-fast",
+                ],
+                environment,
+            )
+        finally:
+            if capture_selection:
+                selection_path(path, token).unlink(missing_ok=True)
+    if returncode:
+        raise RexLuaRefused(
+            "listener_exited",
+            "listen",
+            f"Rex listener exited with status {returncode}",
+        )
+    return {"session": session, "block": block, "stopped": True}
+
+
+def _select_trial(client: Client, session: str, block: str, url: str) -> dict:
+    match = _LINK.fullmatch(url)
+    if match is None:
+        raise RexLuaRefused(
+            "malformed_trial_uri", "link", "Expected a revision-pinned Synth trial URI"
+        )
+    run, trial, revision = match.groups()
+    if run != client.run:
+        raise RexLuaRefused(
+            "foreign_run", "link", "Trial URI targets a different Synth Code run"
+        )
+    sequence = int(revision)
+    if sequence > 2**63 - 1:
+        raise RexLuaRefused(
+            "malformed_trial_uri", "link", "Trial revision is out of range"
+        )
+    try:
+        event = client.event(sequence)
+    except Rejected:
+        raise
+    except ValueError as error:
+        raise RexLuaRefused(
+            "unknown_revision", "link", "Trial revision was not found"
+        ) from error
+    envelope = event["payload"]
+    source = envelope.get("source")
+    body = envelope.get("payload")
+    if (
+        event["kind"] != "source.fact"
+        or not isinstance(source, str)
+        or not isinstance(body, dict)
+    ):
+        raise RexLuaRefused(
+            "trial_revision_mismatch", "link", "Revision is not a retained source fact"
+        )
+    trials = body.get("trials")
+    if body.get("trial_id") != trial and not (
+        isinstance(trials, list)
+        and any(isinstance(row, dict) and row.get("id") == trial for row in trials)
+    ):
+        raise RexLuaRefused(
+            "trial_revision_mismatch",
+            "link",
+            "Revision does not belong to the linked trial",
+        )
+
+    layout = client.send("ui_manage", action="observe", args={})
+    view = _evidence_view(layout["layout"], run, source)
+    if view is None:
+        raise RexLuaRefused(
+            "source_view_unbound",
+            "evidence",
+            "Mount or pin a view of the linked trial source",
+        )
+
+    client.send(
+        "ui_manage",
+        action="apply",
+        args={
+            "expected_revision": layout["revision"],
+            "changes": [{"change": "select_cursor", "channel": "trial", "key": trial}],
+        },
+    )
+    key = json.dumps(
+        [session, block, run, source, view, trial, sequence], separators=(",", ":")
+    )
+    effect = "rex-trial-" + hashlib.sha256(key.encode()).hexdigest()[:48]
+    evidence = client.send(
+        "rex_open_view",
+        effect_id=effect,
+        source_id=source,
+        view_id=view,
+        session_id=session,
+        parent_block_id=block,
+        expected_label=f"Trial Evidence #{sequence}",
+        trial=trial,
+        revision=sequence,
+    )
+    if evidence.get("phase") == "succeeded":
+        _float_evidence(client, session, effect, evidence["block_id"])
+    return {"run": run, "trial": trial, "revision": sequence, "evidence": evidence}
+
+
+def _float_evidence(client, session, effect, block):
+    owned = client.send("rex_lookup_view", effect_id=effect)
+    if owned.get("phase") != "succeeded" or owned.get("block_id") != block:
+        raise RexLuaRefused(
+            "foreign_block", "float_evidence", "Evidence pane ownership changed"
+        )
+    env = {k: v for k, v in os.environ.items() if k not in {"REX_SERVER", "REX_BLOCK"}}
+    command = ["rex", "--autostart=false", "api", "call", "-s", session]
+
+    def call(method, args):
+        result = subprocess.run(
+            [*command, method, json.dumps(args)],
+            env=env,
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if result.returncode:
+            raise RexLuaRefused(
+                "evidence_layout_unavailable",
+                "float_evidence",
+                "Could not inspect or float the evidence pane",
+            )
+        return json.loads(result.stdout)
+
+    view = call("session.view", {})
+    for window in view["windows"]:
+        for layer in window["layers"]:
+            if any(item["block_id"] == block for item in layer["blocks"]):
+                if layer["kind"] != "floating":
+                    call(
+                        "session.float_block",
+                        {"block_id": block, "bounds": [0.1, 0.1, 0.8, 0.8]},
+                    )
+                return
+    raise RexLuaRefused(
+        "evidence_block_missing", "float_evidence", "Evidence pane left this session"
+    )
+
+
+def _evidence_view(layout: dict, run: str, source: str) -> str | None:
+    mounts = [mount for mount in layout["mounts"] if mount["source_id"] == source]
+    for mount in mounts:
+        if mount.get("consumes") == {"channel": "trial"}:
+            return mount["view_id"]
+    for pin in layout["pins"]:
+        if pin["run"] == run and pin["source_id"] == source:
+            return pin["view_id"]
+    return mounts[0]["view_id"] if mounts else None
+
+
+def _request() -> dict:
+    from .rex_selection import ACTIONS, REQUEST_BYTES_MAX
+
+    data = sys.stdin.buffer.read(REQUEST_BYTES_MAX + 1)
+    try:
+        if len(data) > REQUEST_BYTES_MAX:
+            raise ValueError("Rex request exceeds byte limit")
+        request = json.loads(data)
+        if not isinstance(request, dict):
+            raise TypeError("Rex request must be an object")
+        if len(data) > _REQUEST_BYTES_MAX and request.get("action") not in tuple(
+            ACTIONS
+        ):
+            raise ValueError("Rex request exceeds byte limit")
+        return request
+    except (ValueError, TypeError) as error:
+        raise RexLuaRefused("invalid_request", "decode", str(error)) from error
+
+
+def _blocked_blocks(session: str) -> dict:
+    from .approvals import listing
+
+    blocks = []
+    prefix = session + "-"
+    for path in _bindings().glob(prefix + "block:*.json"):
+        block = path.stem.removeprefix(prefix)
+        if not re.fullmatch(rf"block:{_ID}", block):
+            continue
+        try:
+            binding = _read_binding(path)
+        except RexLuaRefused:
+            continue
+        with Client(
+            Path(binding["state"]), binding["run"], binding["version"]
+        ) as client:
+            if listing(client)["pending"]:
+                blocks.append(block)
+    return {"blocks": blocks}
+
+
+def bridge(session: str, block: str, request: dict) -> dict:
+    if request == {"action": "blocked_blocks"}:
+        return _blocked_blocks(session)
+    from .rex_selection import ACTIONS, dispatch, selection_path
+
+    path = _binding_path(session, block)
+    binding = _read_binding(path)
+    if request.get("action") == "select_tool":
+        from .rex_tool_selection import stage_tool_click
+
+        return stage_tool_click(path, block, binding, request)
+    with Client(Path(binding["state"]), binding["run"], binding["version"]) as client:
+        action = request.get("action")
+        if isinstance(action, str) and action in ACTIONS:
+            return dispatch(
+                client,
+                selection_path(path, binding["token"]),
+                session,
+                block,
+                binding,
+                request,
+            )
+        if action == "interaction":
+            from .rex_provenance import observe
+
+            return observe(client, session, block, binding, request)
+        if action == "open_trial" and request.keys() == {"action", "token", "url"}:
+            if request["token"] != binding["token"]:
+                raise RexLuaRefused(
+                    "stale_listener", "scope", "Stale Rex listener binding"
+                )
+            if not isinstance(request["url"], str):
+                raise RexLuaRefused(
+                    "invalid_request", "link", "Trial URI must be a string"
+                )
+            return _select_trial(client, session, block, request["url"])
+        if action in ("jobs", "float_job"):
+            return _jobs(client, Path(binding["workspace"]), session, block, request)
+    raise RexLuaRefused("invalid_request", "decode", "Unsupported Rex action or fields")
+
+
+def _jobs(
+    client: Client, workspace: Path, session: str, block: str, request: dict
+) -> dict:
+    from .rex_view import job_action
+
+    scope = {"anchor_block": block}
+    if request == {"action": "jobs"}:
+        result = job_action(client, workspace, action="list", **scope)
+        return {
+            "jobs": [
+                job
+                for job in result["jobs"]
+                if job["session_id"] == session and job["state"] == "running"
+            ]
+        }
+    operation = request.get("operation")
+    if (
+        request.keys() != {"action", "operation"}
+        or not isinstance(operation, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", operation)
+    ):
+        raise RexLuaRefused(
+            "invalid_request", "job", "Expected a registered Rex job operation"
+        )
+    result = job_action(client, workspace, action="list", **scope)
+    if not any(
+        job["session_id"] == session
+        and job["operation"] == operation
+        and job["state"] == "running"
+        for job in result["jobs"]
+    ):
+        raise RexLuaRefused(
+            "foreign_job", "job", "Job is not active in this Rex session"
+        )
+    return job_action(client, workspace, action="float", operation=operation, **scope)
+
+
+def run(
+    client: Client,
+    seq: int | str,
+    session: str | None,
+    block: str | None,
+    *,
+    launcher=None,
+    capture_selection: bool = False,
+):
+    if capture_selection and seq != "listen":
+        raise RexLuaRefused(
+            "invalid_request", "scope", "Selection capture requires rex listen"
+        )
+    if isinstance(seq, int):
+        if not session or not block:
+            raise RexLuaRefused(
+                "scope_required",
+                "scope",
+                "Explicit Rex session and block IDs are required",
+            )
+        from .rex_view import show
+
+        return show(client, seq, session, block)
+    if sys.platform != "darwin":
+        raise RexLuaRefused(
+            "unsupported_platform", "platform", "Rex integration is available on macOS"
+        )
+    if seq == "setup":
+        return setup(_config_dir())
+    session, block = _scope(session, block)
+    if seq == "agent-tools":
+        from .rex_agent_tools import server
+
+        server(client, session, block).run(transport="stdio")
+        return None
+    if seq == "listen":
+        return listen(
+            client,
+            session,
+            block,
+            launcher=launcher,
+            capture_selection=capture_selection,
+        )
+    return bridge(session, block, _request())

@@ -155,9 +155,16 @@ impl StagedWrite {
             }
         } else {
             // linkat creates the target atomically and refuses a pre-existing path.
-            link(&self.directory, &self.names.witness, &self.leaf)
-                .context("file_create")
-                .map_err(ApplyFailure::Refused)?;
+            // SYN-6407: an existing target is a typed refusal, not a generic command failure.
+            link(&self.directory, &self.names.witness, &self.leaf).map_err(|error| {
+                ApplyFailure::Refused(if error.kind() == io::ErrorKind::AlreadyExists {
+                    DomainRefusalCode::TargetAlreadyExists
+                        .required(None, "target_absent")
+                        .into()
+                } else {
+                    anyhow::Error::new(error).context("file_create")
+                })
+            })?;
         }
         let published = same_file(&self.directory, &self.leaf, &witness)
             .context("verify_published_inode")

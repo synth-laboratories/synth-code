@@ -1,0 +1,26 @@
+# Approval UI projection. The journal's effect lifecycle is separately specified by effect.ioa.toml.
+version = 1
+initial = "empty"
+
+[transitions.empty]
+sync = ["empty", "card"]
+
+[transitions.card]
+sync = ["empty", "card"]
+view = ["diff"]
+approve = ["empty", "card"]
+deny = ["empty", "card"]
+stale = ["card"]
+
+[transitions.diff]
+sync = ["empty", "card"]
+view = ["card"]
+approve = ["empty", "card"]
+deny = ["empty", "card"]
+stale = ["card"]
+
+[guards]
+painted_binding_required = ["view", "approve", "deny", "stale"]
+approve_key = "a"
+deny_key = "d"
+view_key = "v"

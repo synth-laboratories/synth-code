@@ -41,7 +41,25 @@ def packs(
         if include is not None and entry.name not in include:
             continue
         try:
-            pack = _load(entry)
+            from synth_code.edition import BUILD_EDITION, Edition
+
+            if BUILD_EDITION is Edition.PUBLIC and entry.name not in {"jobs", "core"}:
+                from .backend_environment import PUBLIC_PACKS
+                from .backend_process import BackendRefused
+                from .public_adapter import load_public
+
+                if entry.name not in PUBLIC_PACKS:
+                    continue
+                try:
+                    pack = load_public(entry.name)
+                except BackendRefused as error:
+                    raise PackLoadError(entry.name, entry.value, error.code) from error
+                if pack is None:
+                    continue
+            else:
+                if BUILD_EDITION is Edition.PUBLIC and entry.value != f"synth_code_plugins.{entry.name}:PACK":
+                    raise PackLoadError(entry.name, entry.value, "unexpected bundled target")
+                pack = _load(entry)
         except PackLoadError as error:
             if failed is None:
                 raise

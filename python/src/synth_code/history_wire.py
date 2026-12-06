@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from functools import cache
 from importlib.resources import files
 from typing import cast
@@ -13,7 +14,29 @@ from jsonschema import Draft7Validator, ValidationError
 from .blobs import read_blob
 from .history_generated import SCHEMA_SHA256, DurableEvent, HistorySnapshot, InputPart
 
-__all__ = ["input_text", "message_text", "read_event", "read_history", "read_scoped_event"]
+__all__ = [
+    "StepReceiptInvalid",
+    "input_text",
+    "message_text",
+    "read_event",
+    "read_history",
+    "read_scoped_event",
+    "turn_steps",
+]
+
+
+class StepReceiptInvalid(ValueError):
+    """A persisted turn receipt's `steps` is not a shape this client wrote."""
+
+
+def turn_steps(receipt: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """The step receipts of one turn. A legacy single-turn receipt reads as its only step."""
+    if "steps" not in receipt:
+        return [receipt]
+    steps = receipt["steps"]
+    if not isinstance(steps, list) or not steps or not all(isinstance(step, Mapping) for step in steps):
+        raise StepReceiptInvalid("steps is not a non-empty list of step receipts")
+    return steps
 
 
 def input_text(parts: list[InputPart]) -> str:

@@ -30,6 +30,8 @@ pub enum GatewayCommand {
     },
     Subscribe {
         after: u64,
+        #[serde(default)]
+        agent_ui: Option<crate::surface::agent_ui::Policy>,
     },
     #[serde(rename = "source.subscribe")]
     SourceSubscribe {
@@ -67,6 +69,7 @@ pub enum Command {
     #[serde(rename = "source.snapshot")]
     SourceSnapshot(crate::surface::SourceLookup),
     UiManage(engine_core::view_state::Manage),
+    AgentUiOwner(crate::surface::agent_ui::OwnerAction),
     RexOpenView {
         effect_id: String,
         source_id: engine_core::view_state::SourceId,
@@ -74,6 +77,10 @@ pub enum Command {
         session_id: String,
         parent_block_id: String,
         expected_label: String,
+        #[serde(default)]
+        revision: Option<u64>,
+        #[serde(default)]
+        trial: Option<String>,
     },
     RexLookupView {
         effect_id: String,

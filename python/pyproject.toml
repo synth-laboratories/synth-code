@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.1"
+version = "0.0.2"
 description = "A terminal coding agent: Inkling works in your workspace, and every file change waits for your approval."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,24 +16,52 @@ requires-python = ">=3.11"
 # sign-in (a Shoal grant), so an install without them cannot run (TEMPER_TOOL_LOOP.md section 8).
 dependencies = [
     "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
-    "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0"]
+    "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
+    "synth-glyph>=0.0.1,<0.1"]
 
 [project.scripts]
 synth-code = "synth_code.cli:main"
 synth-code-daemon = "synth_code.daemon:main"
 
 [project.entry-points."synth_code.bundled_packs"]
+containers = "synth_code_plugins.containers:PACK"
 core = "synth_code_plugins.core:PACK"
+glyph = "synth_code_plugins.glyph:PACK"
+harbor = "synth_code_plugins.harbor:PACK"
+hillclimb = "synth_code_plugins.hillclimb:PACK"
+jobs = "synth_code_plugins.jobs:PACK"
 
 [project.optional-dependencies]
 # Deprecated empty alias, kept for one release so `synth-code[synth]` still installs; its
 # packages moved into the base dependencies. Remove after v0.0.2.
 synth = []
+glyph = []
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-packages = ["synth_code", "synth_code.views", "synth_code_plugins._sdk", "synth_code_plugins.core"]
+packages = [
+    "synth_code",
+    "synth_code.views",
+    "synth_code_plugins._sdk",
+    "synth_code_plugins.containers",
+    "synth_code_plugins.core",
+    "synth_code_plugins.glyph",
+    "synth_code_plugins.harbor",
+    "synth_code_plugins.hillclimb",
+    "synth_code_plugins.jobs",
+]
 
 [tool.setuptools.package-data]
-synth_code = ["starter.json", "schema/*.json"]
+synth_code = ["starter.json", "schema/*.json", "synth_code.lua"]
+"synth_code_plugins.containers" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_containers_backend.py"]
 "synth_code_plugins.core" = ["plugin.toml", "SKILL.md"]
+"synth_code_plugins.glyph" = ["plugin.toml", "SKILL.md", "views.toml", "skills/*/SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_glyph_backend.py"]
+"synth_code_plugins.harbor" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_harbor_backend.py"]
+"synth_code_plugins.hillclimb" = [
+    "plugin.toml",
+    "SKILL.md",
+    "backend/pyproject.toml",
+    "backend/uv.lock",
+    "backend/synth_hillclimb_backend.py",
+]
+"synth_code_plugins.jobs" = ["plugin.toml", "SKILL.md"]

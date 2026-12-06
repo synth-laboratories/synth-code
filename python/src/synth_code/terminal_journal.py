@@ -14,6 +14,8 @@ from .history_wire import steering_receipt
 from .live_turns import LiveTurns
 from .model_picker import model_binding
 from .protocol import Event
+from .render_types import PanelState
+from .renderer_events import EventKind, RenderEvent, render_event
 from .research_events import research_event
 from .view import InputHistory
 
@@ -44,7 +46,7 @@ class TerminalJournal:
         self.inspected_event: Event | None = None
         self.earlier_history: Future | None = None
         self.event_request: tuple[int, Future] | None = None
-        self.timeline: list[Event] = []
+        self.timeline: list[RenderEvent] = []
         self.workflow: dict[str, Any] | None = None
         self.profile: dict[str, Any] = {}
         self.profile_revision: str | None = None
@@ -111,7 +113,7 @@ class TerminalJournal:
                     "payload": payload, "run": history["run"], "cause": 0,
                     "history_change": {"cursor": sequence, "display": True, "upsert": block},
                 }
-                self.timeline.append(event)
+                self.timeline.append(render_event(event))
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
@@ -123,10 +125,11 @@ class TerminalJournal:
         return status
 
     def _observe(self, event: Event, status: str, steering_operation: str | None) -> str:
-        self.cursor = event["seq"]
-        kind, payload = event["kind"], event["payload"]
+        typed = render_event(event)
+        self.cursor = typed.sequence
+        kind, payload = typed.kind, event["payload"]
         if (
-            kind in {"notification.requested", "core.notification.requested"}
+            kind in {EventKind.NOTIFICATION_REQUESTED, EventKind.CORE_NOTIFICATION_REQUESTED}
             and self.notification_floor is not None
             and self.cursor > self.notification_floor
         ):
@@ -137,9 +140,9 @@ class TerminalJournal:
             else:
                 if receipt["first"] and payload.get("summary") is not None:
                     status = payload["summary"]
-        self.timeline.append(event)
+        self.timeline.append(typed)
         self.input_history.observe(event)
-        typed_monitor = kind == "agent.panel_requested" and payload["panel"] == "monitor"
+        typed_monitor = kind == EventKind.AGENT_PANEL_REQUESTED and payload["panel"] == "monitor"
         if typed_monitor:
             workflow = payload["status"]
             self.workflow = (
@@ -147,49 +150,48 @@ class TerminalJournal:
                 if workflow is not None
                 else None
             )
-        self.live.observe(event)
+        self.live.observe(typed)
         self.panels.observe(event)
         if self.workflow is not None and "watch" in self.workflow:
             if typed_monitor:
                 durable_states = {
-                    "Queued": "queued", "Running": "running", "Done": "done",
-                    "Failed": "blocked", "Cancelled": "stopped", "Blocked": "blocked",
+                    "Queued": PanelState.QUEUED,
+                    "Running": PanelState.RUNNING,
+                    "Done": PanelState.DONE,
+                    "Failed": PanelState.BLOCKED,
+                    "Cancelled": PanelState.STOPPED,
+                    "Blocked": PanelState.BLOCKED,
                 }
                 agents = {}
                 for node in self.workflow["watch"]:
                     agent = self.panels.agents.get(node)
-                    agents[node] = durable_states.get(agent.state, "queued") if agent else "queued"
+                    agents[node] = (
+                        durable_states.get(agent.state, PanelState.UNKNOWN)
+                        if agent else PanelState.QUEUED
+                    )
                 self.workflow["agents"] = agents
             else:
-                self._observe_monitor_node(event)
+                self._observe_monitor_node(typed)
         if steering_receipt(event) and payload.get("operation") == steering_operation:
             status = "Steering · " + payload["outcome"]
-        if kind == "core.profile.active":
+        if kind == EventKind.CORE_PROFILE_ACTIVE:
             self.profile = payload["config"]
             self.profile_revision = payload["revision"]
-        elif kind == "core.model.changed":
+        elif kind == EventKind.CORE_MODEL_CHANGED:
             self.models[payload["role"], payload["provider"]] = payload
-        elif kind == "core.service_tier.changed":
+        elif kind == EventKind.CORE_SERVICE_TIER_CHANGED:
             binding = payload["role"], payload["provider"], payload["model"]
             self.service_tiers[binding] = payload["service_tier"]
-        elif kind == "config.changed":
+        elif kind == EventKind.CONFIG_CHANGED:
             self._configuration_changed(payload)
         return status
 
-    def _observe_monitor_node(self, event: Event) -> None:
-        if event["kind"] not in {"node.status", "node.closed"}:
+    def _observe_monitor_node(self, event: RenderEvent) -> None:
+        if event.kind not in {EventKind.NODE_STATUS, EventKind.NODE_CLOSED} or event.node is None:
             return
         agents = self.workflow["agents"]
-        payload = event["payload"]
-        if payload["node"] in agents:
-            agents[payload["node"]] = {
-                "pending_init": "queued",
-                "running": "running",
-                "interrupted": "stopped",
-                "completed": "done",
-                "errored": "blocked",
-                "shutdown": "stopped",
-            }[payload["status"]]
+        if event.node.name in agents:
+            agents[event.node.name] = event.node.phase.monitor
 
     def model_bindings(self, capabilities) -> tuple[str, str]:
         if not self.profile:
@@ -220,13 +222,13 @@ class TerminalJournal:
             )
 
     @staticmethod
-    def research_link(event: Event, link: str) -> int:
+    def research_link(event: Event | RenderEvent, link: str) -> int:
         target = research_event(event)["payload"].get(link)
         if type(target) is not int or not 0 < target < event["seq"]:
             raise ValueError(f"Event #{event['seq']} has no {link} link")
         return target
 
-    def inspect(self, sequence: int, submit) -> Event | None:
+    def inspect(self, sequence: int, submit) -> Event | RenderEvent | None:
         if not 0 < sequence <= self.cursor:
             return None
         event = self.event(sequence)
@@ -259,7 +261,7 @@ class TerminalJournal:
         if history["cursor"] != self.history_at:
             raise ValueError("Earlier transcript page changed history cursor")
         self.history_before = history.get("before")
-        existing = {event["seq"] for event in self.timeline}
+        existing = {event.sequence for event in self.timeline}
         blocks = {block["seq"]: block for block in history["transcript"]}
         older = []
         for event in history["rows"]:
@@ -270,15 +272,15 @@ class TerminalJournal:
                 event = {**event, "history_change": {
                     "cursor": sequence, "display": True, "upsert": block,
                 }}
-            older.append(event)
+            older.append(render_event(event))
         if older:
-            self.timeline[:] = sorted((*older, *self.timeline), key=lambda event: event["seq"])
+            self.timeline[:] = sorted((*older, *self.timeline), key=lambda event: event.sequence)
             self.input_history.prepend(older)
 
-    def event(self, sequence: int) -> Event | None:
+    def event(self, sequence: int) -> Event | RenderEvent | None:
         if self.inspected_event is not None and self.inspected_event["seq"] == sequence:
             return self.inspected_event
-        index = bisect_left(self.timeline, sequence, key=lambda event: event["seq"])
-        if index < len(self.timeline) and self.timeline[index]["seq"] == sequence:
+        index = bisect_left(self.timeline, sequence, key=lambda event: event.sequence)
+        if index < len(self.timeline) and self.timeline[index].sequence == sequence:
             return self.timeline[index]
         return None

@@ -1,5 +1,7 @@
 """Per-agent model selection for the attached run."""
 
+from __future__ import annotations
+
 import enum
 import json
 
@@ -45,6 +47,12 @@ def model_binding(role, provider, models, service_tiers, capabilities):
     )
 
 
+class PickerStep(enum.StrEnum):
+    AGENT = "agent"
+    MODEL = "model"
+    EFFORT = "effort"
+
+
 class ModelPicker:
     def __init__(self, client, submit, arguments, workspace=None):
         if client.viewer is not None:
@@ -54,17 +62,19 @@ class ModelPicker:
             raise ValueError("Restart the run daemon to enable model selection")
         self.targets = [row for row in snapshot["model_targets"] if row["model"]]
         self.names = {row["role"]: agent_name(row["role"]) for row in self.targets}
-        kinds = {"side_agent": "Side agent", "subagent": "Subagent", "worker": "Worker"}
+        kinds = {"side_agent": "Side agent", "subagent": "Subagent", "worker": "Worker",
+                 "swarm": "Swarm", "workflow": "Workflow"}
         for node in snapshot.get("nodes", []):
             if node["id"] in self.names and node["id"] not in _AGENT_NAMES:
                 kind = json.loads(node["assignment"])[1]
-                self.names[node["id"]] = f"{kinds[kind]} · {node['id']}"
+                self.names[node["id"]] = f"{kinds.get(kind, '?')} · {node['id']}"
         if not self.targets:
             raise ValueError("No live agents with selectable models")
         self.workspace = workspace
         self.client = client
         self.submit = submit
         self.target_index = self.index = 0
+        self.step = PickerStep.AGENT
         self.catalog = None
         self.models = []
         self.requested = self.requested_effort = None
@@ -95,6 +105,7 @@ class ModelPicker:
         self.catalog = self.submit(
             subscriptions.available_models, self.target["provider"], self.workspace
         )
+        self.step = PickerStep.MODEL
         self.models = []
         self.index = 0
 
@@ -110,13 +121,13 @@ class ModelPicker:
             self.index = self.models.index(current)
 
     def rows(self):
-        if self.catalog is None:
+        if self.step is PickerStep.AGENT:
             title = "Choose an agent"
             names = [
                 f"{self.names[row['role']]} · {row['model']}" for row in self.targets
             ]
             selected = self.target_index
-        elif self.selected_model:
+        elif self.step is PickerStep.EFFORT:
             options = self.details[self.selected_model]
             title = f"{self.selected_model} · Reasoning effort · {options['tier']}"
             names = options["efforts"]
@@ -141,9 +152,9 @@ class ModelPicker:
         return rows
 
     def move(self, step):
-        if self.catalog is None:
+        if self.step is PickerStep.AGENT:
             self.target_index = (self.target_index + step) % len(self.targets)
-        elif self.selected_model:
+        elif self.step is PickerStep.EFFORT:
             self.index = (self.index + step) % len(
                 self.details[self.selected_model]["efforts"]
             )
@@ -151,18 +162,20 @@ class ModelPicker:
             self.index = (self.index + step) % len(self.models)
 
     def back(self):
-        if self.catalog is None:
+        if self.step is PickerStep.AGENT:
             return False
-        if self.selected_model:
+        if self.step is PickerStep.EFFORT:
             self.index = self.models.index(self.selected_model)
             self.selected_model = None
+            self.step = PickerStep.MODEL
         else:
             self.catalog = None
+            self.step = PickerStep.AGENT
         self.requested = self.requested_effort = None
         return True
 
     def select(self):
-        if self.catalog is None:
+        if self.step is PickerStep.AGENT:
             self.open_models()
         elif self.models:
             model = self.selected_model or self.requested or self.models[self.index]
@@ -174,8 +187,9 @@ class ModelPicker:
                 raise ValueError(
                     f"Unsupported effort for {model}: {self.requested_effort}"
                 )
-            if efforts and not self.selected_model and not self.requested_effort:
+            if efforts and self.step is PickerStep.MODEL and not self.requested_effort:
                 self.selected_model = model
+                self.step = PickerStep.EFFORT
                 self.requested = None
                 current = (
                     self.target.get("effort") if model == self.target["model"] else None

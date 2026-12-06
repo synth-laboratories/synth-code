@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 from .history import events
 
@@ -51,8 +53,388 @@ def show(client, seq, session, block):
     }
 
 
+def float_tool(client, sequence: int, block: str) -> str:
+    """Open a read-only tool stream beside its validated Rex anchor and float it."""
+    from .rex_lua import _scope
+
+    if client.viewer is not None:
+        raise RexJobRefused("rex_tool_output_not_owned", "float_tool")
+    _tool_start(client, sequence)
+    anchor = _native_job_runner(block)("anchor", client.state)
+    session, block = _scope(anchor["session_id"], block)
+    if anchor["block_id"] != block:
+        raise RexJobRefused("rex_tool_anchor_mismatch", "float_tool")
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"REX_SERVER", "REX_BLOCK"}
+    }
+    reply = _rex_output(
+        [
+            "split",
+            "-s",
+            session,
+            "-b",
+            block,
+            "--json",
+            "--focus=false",
+            "--keep-open",
+            "--label",
+            "Tool output",
+            "--shell",
+            "none",
+            "--",
+            sys.executable,
+            "-m",
+            "synth_code.rex_view",
+            str(client.state.resolve()),
+            client.run,
+            str(client.version),
+            str(sequence),
+        ],
+        environment,
+        stage="split_tool",
+    )
+    blocks = reply.get("block_ids")
+    if not isinstance(blocks, list) or len(blocks) != 1:
+        raise RexJobRefused("rex_tool_split_in_doubt", "split_tool")
+    _, viewer_block = _scope(session, blocks[0])
+    _rex_output(
+        [
+            "api",
+            "call",
+            "-s",
+            session,
+            "session.float_block",
+            json.dumps({"block_id": viewer_block, "bounds": [0.1, 0.1, 0.8, 0.8]}),
+        ],
+        environment,
+        stage="float_tool",
+    )
+    return viewer_block
+
+
+def _rex_output(argv, environment, *, stage):
+    try:
+        result = subprocess.run(
+            ["rex", "--autostart=false", *argv],
+            env=environment,
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RexJobRefused("rex_tool_outcome_in_doubt", stage) from error
+    except OSError as error:
+        raise RexJobRefused("rex_tool_rex_unavailable", stage) from error
+    if result.returncode:
+        raise RexJobRefused("rex_tool_request_refused", stage)
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError as error:
+        raise RexJobRefused("rex_tool_reply_in_doubt", stage) from error
+    if not isinstance(reply, dict):
+        raise RexJobRefused("rex_tool_reply_in_doubt", stage)
+    return reply
+
+
+def _tool_start(client, sequence: int):
+    event = client.event(sequence)
+    if event["kind"] != "tool.started" or not event["turn"]:
+        raise RexJobRefused("rex_tool_start_required", "follow_tool")
+    return event
+
+
+def follow_tool(client, sequence: int, stream) -> None:
+    """Read one recorded tool's live tail and settle on its durable receipt."""
+    from .tool_follow import ToolRecords
+    from .transcript_frames import LiveTranscript
+    from .view import sanitize_text
+
+    start = _tool_start(client, sequence)
+    key = start["turn"], start["payload"]["tool_id"]
+    transcript = LiveTranscript()
+    journal = [start]
+    cursor = sequence
+    previous = ""
+    notice = ""
+    finished = False
+    wake = Event()
+    with client.subscribe(sequence, wake=wake.set) as subscription:
+        while not finished:
+            wake.clear()
+            for frame in subscription.drain():
+                kind = frame["type"]
+                if kind == "refused":
+                    raise RexJobRefused(
+                        "rex_tool_follow_refused", "follow_tool"
+                    ) from frame["error"]
+                if kind in {"disconnected", "resyncing"}:
+                    transcript.reset()
+                    notice = "Reconnecting to journal"
+                if kind == "caught_up":
+                    notice = ""
+                if kind == "event":
+                    event = frame["event"]
+                    cursor = event["seq"]
+                    if event["turn"] == key[0] and (
+                        event["kind"] == "turn.finished"
+                        or (
+                            event["kind"] == "tool.finished"
+                            and event["payload"]["tool_id"] == key[1]
+                        )
+                    ):
+                        journal.append(event)
+                        transcript.commit(event)
+                        finished = True
+                        break
+                if kind == "live":
+                    live = frame["frame"]
+                    if live.get("turn") == key[0]:
+                        transcript.observe(live, cursor)
+            text = ToolRecords(journal, (key,)).text(transcript.tools, details=False)
+            if finished and journal[-1]["kind"] == "turn.finished":
+                notice = "Tool receipt unavailable"
+            if notice:
+                text += "\n" + notice
+            text = "".join(
+                c for c in sanitize_text(text) if c.isprintable() or c == "\n"
+            )
+            if text != previous:
+                previous = text
+                stream.write(("\x1b[2J\x1b[H" if stream.isatty() else "") + text + "\n")
+                stream.flush()
+            if not finished:
+                # The pane emits at most one observational repaint per quarter second.
+                # Waiting on the event preserves idle sleep while the next batch coalesces.
+                wake.wait()
+                wake.clear()
+                from time import sleep
+
+                sleep(0.25)
+
+
 def custody(client, action, effect_id, **binding):
     """Route every managed source-view split through native effect custody."""
     if action not in {"open", "lookup", "close"}:
         raise ValueError("Unknown Rex view action")
     return client.send(f"rex_{action}_view", effect_id=effect_id, **binding)
+
+
+class RexJobRefused(ValueError):
+    """A typed refusal from the Rex research job custody boundary."""
+
+    def __init__(self, code: str, stage: str, *, cause: str | None = None):
+        super().__init__(f"{stage}: {code}")
+        self.cause = cause
+        self.code = code
+        self.stage = stage
+
+    def payload(self) -> dict:
+        payload = {"service": "rex", "stage": self.stage, "code": self.code}
+        if self.cause is not None:
+            payload["cause"] = self.cause
+        return payload
+
+
+def job_action(
+    client,
+    workspace: Path,
+    *,
+    action: str,
+    operation: str | None = None,
+    anchor_block: str | None = None,
+    session_id: str | None = None,
+    **arguments,
+):
+    from uuid import uuid4
+
+    from .research_job_cli import _require_workspace
+    from .research_jobs import Job, Runner
+
+    if client.viewer is not None:
+        raise RexJobRefused("rex_job_not_owned", action)
+    if sys.platform != "darwin":
+        raise RexJobRefused("rex_job_unavailable", action)
+    _require_workspace(client, workspace)
+    native = _native_job_runner(anchor_block)
+    anchor = native("anchor", client.state)
+    if session_id is not None and (
+        anchor_block is None or anchor["session_id"] != session_id
+    ):
+        raise RexJobRefused("rex_job_not_owned", action)
+    if action == "list":
+        return _list_jobs(client, workspace, anchor)
+    job = Job(client.state, client.run, workspace, operation)
+    if action in {"launch", "harbor", "modal-logs"}:
+        turn, tool = arguments.get("turn"), arguments.get("tool_id")
+        if (turn is None) != (tool is None):
+            raise ValueError("Job pins require both --turn and --tool-id")
+
+        def dispatch(owned: Job):
+            intent = owned.read("rex-intent")
+            if intent is not None and (
+                intent["anchor"]["session_id"] != anchor["session_id"]
+                or intent["anchor"]["host_id"] != anchor["host_id"]
+            ):
+                raise RexJobRefused("rex_job_not_owned", action)
+            if owned.read("rex-block") is not None:
+                return
+            if intent is None:
+                owned.write(
+                    "rex-intent",
+                    {"anchor": anchor, "label": f"synth-job-{uuid4().hex}"},
+                )
+                receipt = native("launch", owned.directory, sys.executable)
+            else:
+                # A retained intent without a receipt may already have created a
+                # terminal. Never resend creation after an ambiguous transport.
+                try:
+                    receipt = native("lookup", owned.directory)
+                except RexJobRefused as error:
+                    if error.code != "rex_job_not_owned":
+                        raise
+                    raise RexJobRefused("rex_job_in_doubt", action) from error
+            owned.write("rex-block", receipt)
+
+        match action:
+            case "launch":
+                runner, argv = Runner.LOCAL, arguments["argv"]
+            case "harbor":
+                runner, argv = Runner.HARBOR, (arguments["task"], arguments["agent"])
+            case "modal-logs":
+                tail = arguments.get("tail")
+                mode = (
+                    "follow"
+                    if arguments.get("follow")
+                    else str(100 if tail is None else tail)
+                )
+                runner, argv = Runner.MODAL_LOGS, (mode,)
+        from .research_job_feed import start
+
+        status = job.launch(
+            runner,
+            tuple(argv),
+            timeout_seconds=arguments["timeout_seconds"],
+            rex_dispatch=dispatch,
+        )
+        start(client, job, turn, tool)
+        return status
+    job.read_request()
+    if job.read("rex-block") is None:
+        raise RexJobRefused("rex_job_binding_invalid", action)
+    if action in {"pull", "events"}:
+        from .rex_events import follow
+
+        retained = job.read("rex-block")
+        located = native("lookup", job.directory)
+        if retained != located or located["session_id"] != anchor["session_id"]:
+            raise RexJobRefused("rex_job_not_owned", action)
+        if action == "pull":
+            from .rex_artifacts import pull
+
+            return pull(
+                job,
+                located["session_id"],
+                arguments["artifact"],
+                arguments["destination"],
+            )
+        for row in follow(job, located["session_id"], located["block_id"]):
+            print(json.dumps(row), flush=True)
+        return None
+    return native(action, job.directory)
+
+
+def _list_jobs(client, workspace: Path, anchor: dict) -> dict:
+    from .research_jobs import Job
+
+    jobs = []
+    for directory in (client.state / "research-jobs").glob("*"):
+        if not (directory / "rex-block.json").is_file():
+            continue
+        request = json.loads((directory / "request.json").read_bytes())
+        if (
+            request["run"] != client.run
+            or Path(request["workspace"]) != workspace.resolve()
+        ):
+            continue
+        job = Job(client.state, client.run, workspace, request["operation"])
+        if directory.resolve() != job.directory:
+            raise RexJobRefused("rex_job_binding_invalid", "list")
+        block = job.read("rex-block")
+        if block["session_id"] != anchor["session_id"]:
+            continue
+        status = job.status()
+        jobs.append(
+            {
+                "operation": status["operation"],
+                "job": status["job"],
+                "state": status["state"],
+                **block,
+            }
+        )
+    return {"jobs": sorted(jobs, key=lambda job: job["operation"])}
+
+
+def _native_job_runner(anchor_block: str | None):
+    import os
+
+    from .native import NativeRuntimeRefused, installed_runtime
+
+    environment = os.environ.copy()
+    if anchor_block is not None:
+        environment["REX_BLOCK"] = anchor_block
+    try:
+        runtime = installed_runtime()
+    except NativeRuntimeRefused as error:
+        raise RexJobRefused(error.code, "runtime") from error
+
+    def run(action: str, directory: Path, *arguments: str):
+        command = [runtime.path, "rex-job", action, directory, *arguments]
+        try:
+            if action in {"tunnel", "remote-tunnel"}:
+                result = subprocess.run(command, env=environment, check=False)
+                if result.returncode:
+                    raise SystemExit(result.returncode)
+                return None
+            result = subprocess.run(
+                command, capture_output=True, env=environment, check=False, timeout=12
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RexJobRefused("rex_job_in_doubt", action) from error
+        except OSError as error:
+            raise RexJobRefused("rex_job_unavailable", action) from error
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as error:
+            raise RexJobRefused("rex_job_reply_invalid", action) from error
+        if result.returncode:
+            raise RexJobRefused(receipt["error"]["code"], action)
+        return receipt
+
+    return run
+
+
+def _follow_main() -> int:
+    import argparse
+
+    from .client import Client
+
+    parser = argparse.ArgumentParser(prog="Synth Code tool output")
+    parser.add_argument("state", type=Path)
+    parser.add_argument("run")
+    parser.add_argument("version", type=int)
+    parser.add_argument("sequence", type=int)
+    args = parser.parse_args()
+    try:
+        with Client(args.state, args.run, args.version) as client:
+            follow_tool(client, args.sequence, sys.stdout)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Tool output unavailable: {error}\n")
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_follow_main())

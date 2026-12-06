@@ -104,6 +104,30 @@ pub(crate) const fn offers(feature: EditionFeature) -> bool {
     matches!(EDITION, Edition::Beta)
 }
 
+/// Bundled packs admitted by the public runtime. Keep this list in step with the
+/// exported wheel's synth_code.bundled_packs entry points.
+pub(crate) const PUBLIC_BUNDLED_PACKS: &[&str] = &["containers", "core", "glyph", "harbor", "hillclimb", "jobs"];
+
+/// First-party integrations that ship in the public wheel and journal their own sources
+/// without being plugin packs (the Rex listener's `rex-interactions` provenance).
+pub(crate) const PUBLIC_FIRST_PARTY_SOURCES: &[&str] = &["rex"];
+
+/// Admit a source registration owned by `plugin`: a shipped first-party integration or
+/// a reviewed bundled pack; any other pack needs the `plugins` feature.
+pub(crate) fn require_source_plugin(run: &str, plugin: &str) -> anyhow::Result<()> {
+    if PUBLIC_FIRST_PARTY_SOURCES.contains(&plugin) {
+        return Ok(());
+    }
+    require_bundled_pack(run, plugin)
+}
+
+pub(crate) fn require_bundled_pack(run: &str, pack: &str) -> anyhow::Result<()> {
+    if PUBLIC_BUNDLED_PACKS.contains(&pack) {
+        return Ok(());
+    }
+    require(Some(run), EditionFeature::Plugins)
+}
+
 /// Admit `feature` in the compiled edition, or refuse with `edition_unavailable`.
 pub(crate) fn require(run: Option<&str>, feature: EditionFeature) -> anyhow::Result<()> {
     if offers(feature) {
@@ -149,7 +173,10 @@ mod tests {
         let wire = serde_json::to_string(&refusal)?;
         assert!(wire.contains(r#""code":"edition_unavailable""#), "{wire}");
         assert!(wire.contains(r#""stage":"admission""#), "{wire}");
-        assert!(wire.contains(r#""failed_check":"edition_offers_feature""#), "{wire}");
+        assert!(
+            wire.contains(r#""failed_check":"edition_offers_feature""#),
+            "{wire}"
+        );
         assert!(wire.contains(r#""expected":"swarms""#), "{wire}");
         Ok(())
     }
@@ -183,6 +210,19 @@ mod gate_tests {
         refused(
             crate::topology::spawn(&mut db, RUN, "node-a", "core", kind, "goal"),
             EditionFeature::Subagents,
+        );
+        Ok(())
+    }
+
+    /// The shipped Rex listener journals `rex-interactions` under plugin `rex`; the
+    /// public daemon must admit it while still refusing unreviewed packs.
+    #[test]
+    fn first_party_rex_source_is_admitted() -> Result<()> {
+        super::require_source_plugin(RUN, "rex")?;
+        super::require_source_plugin(RUN, "harbor")?;
+        refused(
+            super::require_source_plugin(RUN, "external"),
+            EditionFeature::Plugins,
         );
         Ok(())
     }
@@ -223,6 +263,33 @@ mod gate_tests {
         );
         assert!(!profile("")?.plugin_enabled("memory"));
         assert!(!profile("")?.plugin_enabled("research"));
+        Ok(())
+    }
+
+    #[test]
+    fn public_bundle_admits_only_reviewed_packs() -> Result<()> {
+        let mut db = db()?;
+        for pack in ["containers", "glyph", "harbor", "hillclimb", "jobs"] {
+            super::require_bundled_pack(RUN, pack)?;
+            let enabled = profile(&format!(r#","plugins":["{pack}"]"#))?;
+            assert!(enabled.plugin_enabled(pack));
+            assert!(!profile("")?.plugin_enabled(pack));
+        }
+        for pack in ["docker", "subagents", "memory", "external"] {
+            refused(
+                super::require_bundled_pack(RUN, pack),
+                EditionFeature::Plugins,
+            );
+            refused(
+                crate::profiles::configure(
+                    &mut db,
+                    RUN,
+                    profile(&format!(r#","plugins":["{pack}"]"#))?,
+                    None,
+                ),
+                EditionFeature::Plugins,
+            );
+        }
         Ok(())
     }
 

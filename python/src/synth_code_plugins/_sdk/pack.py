@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib.resources import files
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from synth_code.views import RenderContext, StyledLine
 
 from .contracts import (
     ApprovalTier,
@@ -25,6 +29,9 @@ from .schemas import SchemaCatalog
 from .surfaces import display_line
 
 Adapter = Callable[[str, JsonObject, JsonObject, str | None], object]
+ResponsiveAdapter = Callable[
+    [str, JsonObject, JsonObject, "RenderContext"], "Iterable[StyledLine]"
+]
 
 
 class Gateway(Protocol):
@@ -40,6 +47,8 @@ class Pack:
     default_tiling: str
     follow: Callable[[SourcePublisher, str | None], None]
     launch_receipts: bool
+    responsive: ResponsiveAdapter | None = None
+    source_wire_schemas: Mapping[str, JsonObject] = field(default_factory=dict)
 
     def manage(self, gateway: Gateway, operation: str, source: str) -> ToolReceipt:
         if operation != "status":
@@ -95,20 +104,28 @@ def load_pack(
     *,
     tiling: str = "balanced",
     launch_receipts: bool = False,
+    responsive: ResponsiveAdapter | None = None,
+    source_wire_schemas: Mapping[str, JsonObject] | None = None,
 ) -> Pack:
     root = files(package)
     manifest = load_manifest(root.joinpath("plugin.toml").read_text(encoding="utf-8"))
     schemas = dict(schemas)
     if manifest.tool is not None:
         for verb in manifest.tool.verbs:
-            schemas[verb.input_schema_ref] = record()
-            schemas[verb.output_schema_ref] = record(
-                ("source", "state", "data"),
-                source=text(128),
-                state=text(32),
-                data={"type": "object"},
+            schemas.setdefault(verb.input_schema_ref, record())
+            schemas.setdefault(
+                verb.output_schema_ref,
+                record(
+                    ("source", "state", "data"),
+                    source=text(128),
+                    state=text(32),
+                    data={"type": "object"},
+                ),
             )
     catalog = SchemaCatalog(manifest.id, schemas)
+    wire_schemas = dict(source_wire_schemas or {})
+    if not wire_schemas.keys() <= {source.schema_ref for source in manifest.sources}:
+        raise ValueError("Wire schema override must reference a declared source schema")
     for source in manifest.sources:
         catalog.require(source.schema_ref, source.id)
     for cursor in manifest.cursors:
@@ -121,6 +138,8 @@ def load_pack(
         tiling,
         follow,
         launch_receipts,
+        responsive,
+        wire_schemas,
     )
 
 
@@ -172,7 +191,12 @@ class SourcePublisher:
     def register(self) -> int:
         if self._lifecycle.permits(Action.MOUNT):
             self._lifecycle.advance(Action.MOUNT)
-        schema = self.pack.schemas[self.spec.schema_ref]
+        schema_ref = self.spec.schema_ref
+        # The gateway accepts a closed subset of JSON Schema. Publishers and
+        # consumers still validate the pack's stricter application schema.
+        schema = self.pack.source_wire_schemas.get(
+            schema_ref, self.pack.schemas[schema_ref]
+        )
         streams = {"status": {"mode": "latest_value", "schema": schema}}
         bounds = {"max_payload_bytes": self.spec.bounds.max_payload_bytes}
         if self.spec.bounds.max_tail_bytes is not None:
@@ -202,6 +226,14 @@ class SourcePublisher:
             schema_ref=self.spec.schema_ref,
             transport="push",
             bounds=bounds,
+            views=[
+                view.id
+                for view in self.pack.manifest.views
+                if any(
+                    panel.id == view.panel and self.spec.id in panel.sources
+                    for panel in self.pack.manifest.panels
+                )
+            ],
             facts={"state": schema},
             streams=streams,
         )

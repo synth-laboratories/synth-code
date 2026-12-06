@@ -296,7 +296,27 @@ def _context_rows(run, view) -> tuple[list[str], list[str], list[str]]:
         if checkpoint is not None
         else ["No checkpoint"]
     )
+    status.extend(_context_usage_rows(view.get("context_usage")))
     return status, models, checkpoint_lines
+
+
+def _context_usage_rows(usage: dict | None) -> list[str]:
+    def number(value: int | None) -> str:
+        return f"{value:,}" if type(value) is int and value >= 0 else "?"
+
+    usage = usage or {}
+    report = usage.get("last_report") or {}
+    total, cached = report.get("input_tokens"), report.get("cached_tokens")
+    uncached = total - cached if type(total) is int and type(cached) is int else None
+    sequence = report.get("seq")
+    source = f" · #{sequence}" if type(sequence) is int else ""
+    return [
+        "Core context usage",
+        f"Latest reserved context · {number(usage.get('reserved_context_bytes'))} bytes",
+        f"Last provider usage{source} · tokens",
+        f"Input {number(total)} · cached {number(cached)} · uncached {number(uncached)}",
+        f"Output {number(report.get('output_tokens'))} · reasoning {number(report.get('reasoning_tokens'))}",
+    ]
 
 
 _NODE_LABELS = {"core": "Core", "side": "Side agent", "subagent": "Subagent"}

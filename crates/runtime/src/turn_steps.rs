@@ -6,11 +6,13 @@
 //! functions; the step loop in `turn_actor.rs` (lane L1b) is the caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::adapter_frames::{Tool, ToolOutcome};
 use crate::journal::append_explicit;
+use crate::turn_facts::{AdapterFact, TurnFacts};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -180,6 +182,81 @@ pub(crate) struct Answered {
     /// identical on replay so `propose` recognizes a replayed effect.
     pub(crate) cause: i64,
     pub(crate) replayed: bool,
+}
+
+/// Project real workspace calls through the same durable tool history used by the terminal.
+pub(crate) fn record_workspace_tools_started(
+    tx: &Transaction, key: &StepKey<'_>, role: &str, reservation: i64, calls: &[StepCall],
+) -> Result<()> {
+    let facts = TurnFacts {
+        tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role,
+    };
+    for call in calls {
+        let kind = match call.name.as_str() {
+            "read_file" | "count_bytes" => "read",
+            "create_file" | "replace_file" => "patch",
+            _ => continue,
+        };
+        // Older providers may use a call identity the transcript cannot display.
+        // Leave the step receipt and dispatch unchanged in that case.
+        if !crate::adapter_frames::identity(&call.call_id) {
+            continue;
+        }
+        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, &call.name)))?;
+    }
+    Ok(())
+}
+
+fn workspace_tool(call_id: &str, kind: &str, target: &str) -> Tool {
+    Tool {
+        tool_id: call_id.to_owned(), tool_kind: kind.to_owned(), target: target.to_owned(),
+        actions: Vec::new(), parent_tool_id: None, outcome: None, exit_code: None,
+        duration_ms: None, preview: Vec::new(), omitted_lines: 0, touched: Vec::new(), inferred: false,
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceToolStart {
+    kind: String,
+    target: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WorkspaceToolResult {
+    Complete,
+    Denied,
+    Refused,
+    Unknown,
+}
+
+fn finish_workspace_tool(
+    tx: &Transaction, key: &StepKey<'_>, call_id: &str, output_json: &str,
+) -> Result<()> {
+    let start = tx.query_row(
+        "SELECT e.cause, e.payload FROM fact_metadata f JOIN events e USING(run,seq)
+         WHERE f.run=?1 AND f.turn=?2 AND e.kind='tool.started'
+         AND json_extract(e.payload,'$.tool_id')=?3
+         AND json_extract(f.actor,'$.id')='inkling-2-mini'",
+        params![key.run, key.turn, call_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    // Journals written before tool history was added have no anchor for pending effects.
+    let Some((reservation, start)) = start else { return Ok(()) };
+    let start: WorkspaceToolStart = serde_json::from_str(&start)?;
+    let mut tool = workspace_tool(call_id, &start.kind, &start.target);
+    let (outcome, preview) = match serde_json::from_str(output_json)? {
+        WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed"),
+        WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change"),
+        WorkspaceToolResult::Refused => (ToolOutcome::Declined, "Engine refused workspace call"),
+        WorkspaceToolResult::Unknown => (ToolOutcome::Failed, "Workspace change outcome unknown"),
+    };
+    tool.outcome = Some(outcome);
+    tool.preview.push(preview.to_owned());
+    TurnFacts {
+        tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role: &start.role,
+    }.adapter_update(AdapterFact::ToolFinished(tool))
 }
 
 /// What the loop (or restart resume) does next for a turn.
@@ -393,6 +470,7 @@ pub(crate) fn record_call_settled(
          WHERE run=? AND turn=? AND step=? AND call_id=?",
         params![output_json, key.run, key.turn, key.step, call_id],
     )?;
+    finish_workspace_tool(tx, key, call_id, output_json)?;
     Ok(())
 }
 

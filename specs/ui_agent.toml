@@ -1,0 +1,28 @@
+# Agent UI receipt and paint constraints. Counts are platform-independent.
+version = 1
+initial = "unavailable"
+actions = ["observe", "notice", "checklist", "pill", "panel", "layout", "expand", "follow", "focus", "group"]
+owner_actions = ["observe", "panel", "layout"]
+confirm_actions = ["panel", "layout"]
+limits = {panels = 4, pills = 8, actions_per_turn = 10}
+protected = ["approvals", "footer", "composer", "failure_and_quota_notices"]
+
+[transitions.unavailable]
+snapshot = ["ready", "pending"]
+agent_commit = ["ready", "pending"]
+
+[transitions.ready]
+snapshot = ["ready", "pending"]
+agent_commit = ["ready", "pending"]
+owner_commit = ["ready"]
+
+[transitions.pending]
+snapshot = ["ready", "pending"]
+owner_commit = ["ready"]
+
+# Refusal observations from the native tool response, paired with state receipts.
+[refusals]
+codes = ["ui_unavailable", "ui_control_disabled", "ui_revision_conflict", "ui_panel_closed",
+         "ui_panel_limit", "ui_pill_limit", "ui_turn_limit", "ui_target_unknown",
+         "ui_undo_empty", "ui_group_invalid", "ui_confirmation_pending",
+         "tool_arguments_invalid"]

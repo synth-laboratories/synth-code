@@ -107,6 +107,8 @@ pub struct Mount {
     pub slot: Slot,
     #[serde(default)]
     pub density: Density,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_rows: Option<std::num::NonZeroU32>,
     pub emits: Option<CursorBinding>,
     pub consumes: Option<CursorBinding>,
 }

@@ -54,6 +54,8 @@ fn fake_cli_refuses_ambiguous_split_receipts() {
 #[test]
 fn viewer_scope_cannot_be_replaced_after_grant() -> Result<()> {
     let target = SourceView {
+        revision: None,
+        trial: None,
         source_id: "poster".into(),
         view_id: "panel".into(),
         session_id: "session:session-1".into(),

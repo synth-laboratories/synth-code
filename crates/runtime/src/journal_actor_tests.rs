@@ -583,3 +583,58 @@ fn approvals_list_wire_parses_from_op_json() -> Result<()> {
     assert!(bad.is_err());
     Ok(())
 }
+
+#[test]
+fn owner_view_context_usage_preserves_report_source_and_unknown_counts() -> Result<()> {
+    let directory = seeded_approvals()?;
+    let db = Connection::open(directory.0.join("journal.sqlite"))?;
+    let view = || -> Result<_> {
+        journal::read(&db, request(Command::OwnerView { checkpoint_id: None }))?
+            .into_wire()
+    };
+    let initial = view()?;
+    assert!(initial["context_usage"]["last_report"].is_null());
+    assert!(initial["context_usage"]["reserved_context_bytes"].is_null());
+
+    let seq = initial["cursor"].as_i64().context("owner view cursor")?;
+    for (offset, kind, payload) in [
+        (1, "turn.reserved", r#"{"role":"core","context_ref":{"bytes":555}}"#),
+        (2, "turn.finished", r#"{"role":"core","usage":{"input_tokens":15,"output_tokens":4}}"#),
+        (3, "turn.finished", r#"{"role":"side","usage":{"input_tokens":900}}"#),
+    ] {
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,?2,?3,0,?4)",
+            rusqlite::params![RUN, seq + offset, kind, payload],
+        )?;
+    }
+    let legacy = view()?;
+    assert_eq!(legacy["context_usage"]["reserved_context_bytes"], 555);
+    assert_eq!(legacy["context_usage"]["last_report"]["seq"], seq + 2);
+    assert_eq!(legacy["context_usage"]["last_report"]["input_tokens"], 15);
+
+    db.execute(
+        "INSERT INTO turns(run,id,role,cause) VALUES(?1,'context-core','core',?2)",
+        rusqlite::params![RUN, seq + 1],
+    )?;
+    db.execute(
+        "INSERT INTO turn_steps
+         (run,turn,step,request_digest,idempotency_key,state,requested_seq,answered_seq,receipt)
+         VALUES(?1,'context-core',0,'d','k','answered',?2,?3,?4)",
+        rusqlite::params![
+            RUN, seq + 3, seq + 4,
+            r#"{"usage":{"input_tokens":70,"input_tokens_details":{"cached_tokens":0},"output_tokens":9,"output_tokens_details":{"reasoning_tokens":false}}}"#,
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,?2,'step.answered',?3,'{}')",
+        rusqlite::params![RUN, seq + 4, seq + 3],
+    )?;
+    let stepped = view()?;
+    let report = &stepped["context_usage"]["last_report"];
+    assert_eq!(report["seq"], seq + 4);
+    assert_eq!(report["input_tokens"], 70);
+    assert_eq!(report["cached_tokens"], 0);
+    assert_eq!(report["output_tokens"], 9);
+    assert!(report["reasoning_tokens"].is_null());
+    Ok(())
+}

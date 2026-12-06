@@ -13,12 +13,17 @@ from .agent_panels import agent_panels
 from .client import Client
 from .composer_delivery import RETRY_STATUS, ComposerDelivery, DraftRevision
 from .edition import EditionUnavailable, Feature, require_feature, side_agents_available
+from .image_preview import PreviewWorker
 from .image_input import is_slash_command
+from .job_tray import job_rows, project_tray, stop_owned_job
 from .live_turns import LiveTurns, submit, wake_after
-from .model_picker import ModelPicker, ServiceTierPicker, refresh_picker
-from .operator import operator, preview
+from .model_picker import ModelPicker, ServiceTierPicker
+from .operator import operator
 from .panel_request import panel_requests, visible_monitor
-from .session import starter
+from .terminal_clipboard import TranscriptSelection, copy_last_reply, copy_text
+from . import terminal_commands, terminal_modes
+from .terminal_modes import Accounts, Permissions, UiMode
+from .terminal_footer import Footer, FooterAccounting, accounting_enabled
 from .terminal_journal import JOURNAL_ERRORS, TerminalJournal
 from .terminal_surfaces import TerminalExit, TerminalSurfaces
 from .terminal_viewport import TerminalViewport
@@ -33,37 +38,54 @@ from .view import (
 
 __all__ = ["terminal"]
 
-def terminal(screen, client, saved, save, workspace=None, *, prompt=None, development=False):
+
+def terminal(
+    screen, client, saved, save, workspace=None, *,
+    prompt=None, development=False, scrollback=None, after_first_paint=None,
+):
     inp = TerminalInput(sys.stdin.fileno())
+    if client.viewer is None:
+        client.terminal_policy = saved.get("agent_ui", "on")
     try:
         with panel_requests(client) as take_panel_request:
             if (fd := take_panel_request.wake_fd) is not None:
                 inp.external_wake = (fd,)
             return _terminal(
                 screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-                terminal_layout.header_version(development=development),
+                terminal_layout.header_version(development=development), scrollback, after_first_paint,
             )
     finally:
+        client.terminal_policy = None
         inp.close()
 
 
-def _terminal(screen, client, saved, save, workspace, take_panel_request, inp, prompt, version_label):
+def _terminal(
+    screen, client, saved, save, workspace, take_panel_request, inp, prompt,
+    version_label, scrollback=None, after_first_paint=None,
+):
     wake = inp.wake
     with client.subscribe(wake=wake, with_history=True) as subscription:
         return _run_terminal(
             screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-            version_label, subscription, wake,
+            version_label, subscription, wake, scrollback, after_first_paint,
         )
 
 
 def _run_terminal(
     screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-    version_label, subscription, wake,
+    version_label, subscription, wake, scrollback=None, after_first_paint=None,
 ):
     def submit_waking(*args, **kwargs):
         return wake_after(submit(*args, **kwargs), wake)
 
+    transcript_painted = False
+    footer_accounting = FooterAccounting()
+    preview_worker = PreviewWorker(submit_waking)
     deliveries = ComposerDelivery(saved.get("pending_inputs", []), submit_waking)
+    tray_selection = None
+    stop_candidate = None
+    followed_job = None
+    agent_ui = saved.get("agent_ui", "on")
     frame_cache: dict[str, object] = {}
     force_redraw = True
     input_history = InputHistory()
@@ -78,6 +100,7 @@ def _run_terminal(
     journal = TerminalJournal(client, input_history, live, panels, subscription)
     surfaces = TerminalSurfaces(client, wake)
     viewport = TerminalViewport(journal, commands, surfaces)
+    selection = TranscriptSelection()
     status = saved.get("view_warning", "")
     offset = saved.get("offset", 0)
     follow = saved.get("follow", True)
@@ -86,20 +109,18 @@ def _run_terminal(
     selected = saved.get("event", 0)
     detail_offset = saved.get("detail_offset", 0)
     overlay = ""
+    tool_overlay = False
     operation = saved.get("operation") or uuid4().hex
     # The undelivered input last put back into the draft; while the draft still holds its
     # exact text, sending it reuses the input's id (`DraftRevision.RESEND`).
     restored_input = None
     pending = None
-    accounts = model_picker = permission_index = None
-    account_index = action_index = 0
+    active_mode: UiMode = None
     completion_draft = None
     completion_index = 0
     dismissed = False
     reviewed = None
     paste_origin = None
-    catalog = None
-    capabilities = {}
     if prompt is not None:
         submitted_turn = uuid4().hex
         try:
@@ -108,6 +129,10 @@ def _run_terminal(
             draft, caret = prompt, len(prompt)
             status = f"Pending draft · {error}"
         selected, trace, follow = 0, False, True
+
+    def detach():
+        if scrollback is not None:
+            scrollback.capture(journal, commands, panes.core_width)
 
     def remember_command():
         payload = {"summary": draft, "operation": operation}
@@ -119,6 +144,7 @@ def _run_terminal(
                 "commands": commands,
                 "pending_inputs": deliveries.snapshot(),
                 "seen_findings": panels.seen,
+                "agent_ui": agent_ui,
                 "draft": draft,
                 "caret": caret,
                 "event": selected,
@@ -142,37 +168,14 @@ def _run_terminal(
             restored_input = restored
         if error_status:
             status = error_status
-        elif status == RETRY_STATUS:
+        elif status.startswith(RETRY_STATUS + " "):
             status = ""
         if changed:
             store_view()
         if pending is not None and pending.done():
-            try:
-                value = pending.result()
-                command_name = pending_command.split(maxsplit=1)[0] if pending_command else ""
-                if isinstance(value, dict):
-                    if command_name == "/composition":
-                        value = slash.composition_result(value)
-                    elif command_name == "/study" and "effect" not in value:
-                        value = slash.study_result(value)
-                if isinstance(value, str):
-                    overlay_command = pending_command
-                    overlay = value
-                    detail_offset = 0
-                    status = ""
-                elif (
-                    isinstance(value, dict)
-                    and value.get("digest")
-                    and value.get("effect")
-                ):
-                    overlay_command = pending_command
-                    overlay = preview(client, value["effect"])
-                    detail_offset = 0
-                    status = f"Approval {value['effect']} {value['digest']}"
-                else:
-                    status = "" if isinstance(value, dict) else str(value)
-            except Exception as error:  # noqa: BLE001 -- keep the composer usable after a provider failure.
-                status = str(error)
+            result_overlay, status = terminal_commands.command_result(client, pending, pending_command)
+            if result_overlay is not None:
+                overlay, overlay_command, detail_offset = result_overlay, pending_command, 0
             pending = None
             pending_command = ""
         win_size = inp.window_size()
@@ -190,9 +193,25 @@ def _run_terminal(
                 panels.open("side")
         panes = terminal_layout.geometry(
             height, width, panels.group is not None, mounted=surfaces.side,
-            draft=draft, caret=caret, state=client.state
+            draft=draft, caret=caret, state=client.state, preview_worker=preview_worker
         )
         content_width, view = panes.core_width, panes.capacity
+        retained_jobs = job_rows(surfaces.host.sources)
+        jobs = [job for job in retained_jobs if job.active]
+        if followed_job is not None:
+            current = next((job for job in retained_jobs if job.selection_key == followed_job), None)
+            if surfaces.approval_pending or current is None:
+                followed_job, overlay, overlay_command = None, "", ""
+            else:
+                overlay = current.summary + "\n" + current.tail
+                if not current.active:
+                    followed_job = None
+        job_ids = [job.selection_key for job in jobs]
+        tray, tray_selection, stop_candidate, painted_stop = project_tray(
+            jobs, job_ids, tray_selection, stop_candidate, client, view, content_width,
+            blocked=surfaces.approval_pending,
+        )
+        view -= len(tray)
         history_inserted, status, selected = journal.apply_history_requests(status, selected)
         if history_inserted:
             viewport.invalidate()
@@ -200,69 +219,82 @@ def _run_terminal(
         shown_monitor = visible_monitor(client, journal.workflow)
         view = max(1, view - bool(shown_monitor))
         current_turn = live.current(submitted_turn)
-        if catalog and catalog.done() and not catalog.exception():
-            capabilities = catalog.result()
-        agent_binding, side_binding = journal.model_bindings(capabilities)
+        agent_binding, side_binding = journal.model_bindings({})
         shown = journal.inspect(selected, submit_waking)
         offset = viewport.update(panes, view, offset, follow=follow, trace=trace, side_binding=side_binding)
         projected, side = viewport.projected, viewport.side_rows
-        mounted_side, mounted_inline = surfaces.compose(
-            width, panes, view, legacy=panels.group is not None,
-            protected=bool(overlay or shown or surfaces.approval_pending or
-                           accounts is not None or model_picker is not None or
-                           permission_index is not None or slash.completions(draft, client.edition)),
+        if draft or shown or panels.group or active_mode is not None or (overlay and not tool_overlay):
+            surfaces.close_tool()
+        tool_detail = surfaces.tool_detail(journal, viewport, content_width)
+        if tool_detail is not None:
+            overlay, overlay_command = tool_detail
+            tool_overlay = True
+        elif tool_overlay:
+            overlay, overlay_command, tool_overlay = "", "", False
+        ui_clear = not (overlay or shown or surfaces.approval_pending or active_mode or
+                        slash.completions(draft, client.edition))
+        mounted_side, mounted_inline, agent_prompt, shown_card = surfaces.compose_frame(
+            width, panes, view, legacy=panels.group is not None, protected=not ui_clear,
+            inspecting=bool(overlay or shown), allow_agent=ui_clear and agent_ui != "off",
+            stop_pending=stop_candidate is not None, timeline=journal.timeline,
+            current_turn=current_turn, live=live,
         )
-        if surfaces.approvals.cards and not (overlay or shown):
-            mounted_inline = terminal_layout.approval_rows(
-                surfaces.approvals, content_width, view
-            )
         view = max(1, view - len(mounted_inline))
         panels.offset = min(panels.offset, max(0, len(side) - view))
         end_offset = max(0, len(projected) - view)
         offset = end_offset if follow else min(max(0, offset), end_offset)
-        visible = terminal_layout.detail_rows(
-            overlay, shown, overlay_command, content_width
+        if ui_clear and agent_ui != "off":
+            agent_row = surfaces.agent_ui.position(viewport)
+            if agent_row is not None:
+                follow, offset = False, min(agent_row, end_offset)
+        tool_selection_permitted = not (
+            draft or shown or overlay or panels.group or active_mode is not None or surfaces.approval_pending
         )
-        detail_offset = min(max(0, detail_offset), max(0, len(visible) - view))
-        body = (
-            visible[detail_offset : detail_offset + view]
-            if overlay or shown
-            else projected[offset : offset + view]
+        visible = viewport.visible_transcript(
+            overlay=overlay, shown=shown, overlay_command=overlay_command, detail_offset=detail_offset,
+            offset=offset, capacity=view, width=content_width, panel_open=bool(panels.group),
+            tool_selection_permitted=tool_selection_permitted,
         )
-        visible_groups = (
-            viewport.highlight_groups(body, offset) if not (shown or overlay or panels.group) else {}
-        )
+        body, visible_groups, visible_tools = visible.rows, visible.groups, visible.tools
+        detail_offset = visible.detail_offset
         mode = "Event detail" if shown else "Journal" if trace else ""
         if completion_draft != draft:
             completion_draft, completion_index, dismissed = draft, 0, False
         choices = (
             slash.completions(draft, client.edition)
             if not dismissed
-            and accounts is None
-            and model_picker is None
-            and permission_index is None
+            and active_mode is None
             and not panels.focused
             else []
         )
-        picker, model_picker, status = refresh_picker(
-            model_picker, finish_picker, status
+        picker, active_mode, status = terminal_modes.rows(
+            active_mode, client, profile, content_width, finish_picker, status
         )
-        if accounts is not None:
-            lines = subscriptions.picker_lines(
-                accounts, account_index, profile, subscriptions.ACTIONS[action_index]
-            )
-            picker.extend(terminal_layout.account_rows(lines, content_width))
-        if permission_index is not None:
-            picker = terminal_layout.permission_rows(profile, permission_index, slash.permission_modes(client.edition))
+        selection_frame = (offset, content_width)
+        selectable = not (
+            panes.side_only or overlay or shown or trace or panels.group or
+            surfaces.approval_pending or active_mode is not None or picker or choices or draft
+        )
+        if selectable:
+            selection.paint(body, selection_frame)
+        else:
+            selection.clear()
         live_status = (
             live.status_line(current_turn) if current_turn and not (picker or choices) else ""
         )
+        if live_status and not follow and offset < end_offset:
+            live_status += " · Output below"
         if inp.window_size() not in (None, (height, width)):
             # The terminal resized while this frame was being composed. Painting it
             # would lay out the old geometry on the new screen (a torn frame), so
             # compose again at the new size instead.
             continue
-        terminal_layout.draw(
+        read_accounting = transcript_painted and accounting_enabled(
+            client.viewer, profile, journal_status,
+        )
+        accounting = footer_accounting.update(submit_waking, time.monotonic(), read_accounting)
+        footer = Footer.project(profile, journal.models, live.active.get(current_turn), workspace, accounting)
+        inline_visible = terminal_layout.draw(
             screen,
             styles,
             version_label=version_label,
@@ -284,15 +316,27 @@ def _run_terminal(
             summary=terminal_layout.side_footer_summary(viewport.summary, client.edition),
             picker=picker,
             workflow=shown_monitor,
-            recipient=live_status,
+            recipient=live_status, tray=tray, footer=footer,
             choices=choices,
             completion_index=completion_index,
             cache=frame_cache,
             force=force_redraw,
+            rex_tools=surfaces.rex_tools,
+            visible_tools=visible_tools,
         )
+        if not transcript_painted and journal.history_at is not None:
+            transcript_painted = True
+            if after_first_paint is not None:
+                after_first_paint()
+            wake()
         force_redraw = False
         now = time.monotonic()
-        deadlines = (decoder.timeout_ms(now), deliveries.timeout_ms(now))
+        deadlines = (
+            decoder.timeout_ms(now), deliveries.timeout_ms(now),
+            footer_accounting.wait_ms(now, read_accounting),
+            1000 if tray and any(job.started_at_ns is not None for job in jobs) else None,
+            surfaces.live_timeout_ms(now),
+        )
         wait_ms = min((timeout for timeout in deadlines if timeout is not None), default=None)
         did_resize = inp.poll(0 if viewport.rewrapping else wait_ms)
         prior = (draft, caret, selected, offset, follow, detail_offset, panels.group)
@@ -309,7 +353,7 @@ def _run_terminal(
                 if paste_origin is not None:
                     draft, caret, operation = paste_origin
                 store_view()
-                return
+                return detach()
             if kind == "resize":
                 sz = inp.window_size()
                 if sz is not None:
@@ -317,13 +361,14 @@ def _run_terminal(
                 else:
                     curses.update_lines_cols()
                 force_redraw = True
+                shown_card = painted_stop = agent_prompt = None
                 continue
             if kind in ("wheel_up", "wheel_down"):
                 step = -3 if kind == "wheel_up" else 3
                 if panes.side_start is not None and stroke >= panes.side_start:
                     terminal_layout.move_panel(panels, side, view, step)
                 elif shown or overlay:
-                    detail_offset = terminal_layout.scroll(detail_offset, visible, view, step)
+                    detail_offset = terminal_layout.scroll(detail_offset, visible.details, view, step)
                 else:
                     offset = terminal_layout.scroll(offset, projected, view, step)
                     follow = offset >= len(projected) - view
@@ -346,14 +391,8 @@ def _run_terminal(
                         status = live.control(client, "cancel", "", operation, current_turn)
                     except JOURNAL_ERRORS as error:
                         status = f"Cancel turn {current_turn} · {error}"
-                elif model_picker is not None:
-                    finish_picker({"outcome": "Unchanged"})
-                    model_picker = None
-                elif permission_index is not None:
-                    permission_index = None
-                elif accounts is not None:
-                    finish_picker({"outcome": "Viewed accounts"})
-                    accounts = None
+                elif active_mode is not None:
+                    active_mode = terminal_modes.back(active_mode, finish_picker, cancel=True)
                 elif choices:
                     dismissed = True
                 elif draft:
@@ -361,47 +400,45 @@ def _run_terminal(
                     input_history.reset()
                 continue
             if kind == "detach":
+                if selection.rows and not stroke:
+                    selection.clear()
+                    continue
+                if surfaces.close_tool():
+                    if tool_overlay:
+                        overlay, overlay_command, tool_overlay = "", "", False
+                    continue
+                if followed_job is not None or overlay_command == "Job":
+                    followed_job, overlay, overlay_command = None, "", ""
+                    continue
+                if tray_selection is not None:
+                    tray_selection, stop_candidate = None, None
+                    continue
                 if surfaces.group_focus is not None:
                     surfaces.group_focus = None
                     continue
-                if permission_index is not None:
-                    permission_index = None
+                if active_mode is not None:
+                    active_mode = terminal_modes.back(active_mode, finish_picker)
                     continue
                 if choices and not stroke:
                     dismissed = True
                     continue
-                if model_picker is not None:
-                    if not model_picker.back():
-                        finish_picker({"outcome": "Unchanged"})
-                        model_picker = None
-                    continue
-                if accounts is None and panels.group:
+                if panels.group:
                     panels.back()
                     continue
-                if accounts is None:
-                    if (
-                        draft,
-                        caret,
-                        selected,
-                        offset,
-                        follow,
-                        detail_offset,
-                        panels.group,
-                    ) != prior or len(commands) != command_count:
-                        store_view()
-                    return
-                finish_picker({"outcome": "Viewed accounts"})
-                accounts = None
-                continue
+                if (
+                    draft, caret, selected, offset, follow, detail_offset, panels.group
+                ) != prior or len(commands) != command_count:
+                    store_view()
+                return detach()
             if kind == "paste_text":
-                if permission_index is None and model_picker is None and accounts is None:
+                if active_mode is None:
                     panels.focused = False
                     if len(draft) < 2048:
                         draft = draft[:caret] + stroke + draft[caret:]
                         caret += 1
                 continue
             if kind == "edit":
-                if permission_index is None and model_picker is None and accounts is None:
+                if active_mode is None:
                     draft, caret, _ = apply_composer_edit(draft, caret, stroke)
                 continue
             if kind != "key":
@@ -413,27 +450,16 @@ def _run_terminal(
                 if not stroke.isascii():
                     continue
                 key = ord(stroke)
-            if permission_index is not None:
-                if key in (curses.KEY_UP, curses.KEY_DOWN, 9):
-                    step = -1 if key == curses.KEY_UP else 1
-                    permission_index = (permission_index + step) % len(
-                        slash.permission_modes(client.edition)
-                    )
-                elif key in (10, 13):
-                    mode = slash.permission_modes(client.edition)[permission_index][0]
-                    try:
-                        status = slash.permissions(
-                            client, profile, profile_revision, mode
-                        )
-                    except (ValueError, OSError) as error:
-                        status = str(error)
-                    permission_index = None
+            if isinstance(active_mode, Permissions):
+                active_mode, status = terminal_modes.permission_key(
+                    active_mode, key, client, profile, profile_revision, status
+                )
                 continue
             if completion_draft != draft:
                 completion_draft, completion_index, dismissed = draft, 0, False
                 choices = (
                     slash.completions(draft, client.edition)
-                    if accounts is None and model_picker is None and not panels.focused
+                    if active_mode is None and not panels.focused
                     else []
                 )
             if key == 12:
@@ -442,69 +468,78 @@ def _run_terminal(
             if key == 18:
                 store_view()
                 return TerminalExit.RELOAD
-            if model_picker is not None:
-                if key in (curses.KEY_UP, curses.KEY_DOWN, 9):
-                    model_picker.move(-1 if key == curses.KEY_UP else 1)
-                elif key in (10, 13):
-                    try:
-                        if result := model_picker.select():
-                            finish_picker(result)
-                            status = ""
-                            model_picker = None
-                    except (ValueError, OSError) as error:
-                        status = str(error)
-                        finish_picker({"outcome": status})
-                        model_picker = None
+            if isinstance(active_mode, (ModelPicker, ServiceTierPicker)):
+                active_mode, status = terminal_modes.model_key(active_mode, key, finish_picker, status)
                 continue
-            if accounts is not None:
-                if key in (curses.KEY_UP, curses.KEY_DOWN, 9):
-                    account_index = 1 - account_index
-                    continue
-                if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                    direction = -1 if key == curses.KEY_LEFT else 1
-                    action_index = (action_index + direction) % len(
-                        subscriptions.ACTIONS
-                    )
-                    continue
-                if key in (10, 13):
-                    provider = subscriptions.OPTIONS[account_index][1]
-                    action = subscriptions.ACTIONS[action_index]
-                    draft = (
-                        "/login " + provider
-                        if action == "login"
-                        else f"/providers set {provider} {action}"
-                    )
-                    caret = len(draft)
-                    accounts = None
-                    if action == "login":
-                        finish_picker(
-                            {
-                                "outcome": "Selected "
-                                + subscriptions.OPTIONS[account_index][0]
-                            }
-                        )
-                        continue
-                    try:
-                        outcome = subscriptions.assign(
-                            client, draft.partition(" ")[2], profile, profile_revision
-                        )
-                        draft, caret = "", 0
-                        finish_picker({"outcome": outcome})
-                        status = ""
-                    except JOURNAL_ERRORS as error:
-                        status = str(error)
-                        finish_picker({"outcome": status})
-                    continue
+            if isinstance(active_mode, Accounts):
+                active_mode, status, replacement = terminal_modes.account_key(
+                    active_mode, key, client, profile, profile_revision, finish_picker, status
+                )
+                if replacement is not None:
+                    draft, caret = replacement, len(replacement)
                 continue
             if (
                 not draft
                 and surfaces.approvals.cards
                 and isinstance(stroke, str)
-                and (message := surfaces.approval_key(stroke)) is not None
+                and stroke in ("a", "d", "v")
+                and inline_visible
+                and shown_card == (surfaces.approvals.focused.effect, surfaces.approvals.focused.digest)
+                and (message := surfaces.approval_key(stroke, painted=shown_card, input_kind=kind)) is not None
             ):
                 status = message
+                shown_card = None
                 continue
-            if not draft and isinstance(stroke, str) and stroke == "v" and surfaces.approvals.cards:
+            if not draft and isinstance(stroke, str) and stroke in ("a", "d", "v") and surfaces.approvals.cards:
+                continue
+            if (tool_selection_permitted and not tray_selection
+                    and surfaces.select_tool(key, visible_tools, journal=journal)):
+                detail_offset = 0
+                continue
+            if (
+                not draft and key in ("y", "n") and inline_visible and agent_prompt is not None
+                and agent_prompt == surfaces.agent_ui.revision
+            ):
+                surfaces.agent_command("accept" if key == "y" else "reject")
+                agent_prompt = None
+                continue
+            if tray and not (draft or overlay or shown or panels.group or surfaces.approval_pending):
+                selected_job = jobs[job_ids.index(tray_selection)] if tray_selection in job_ids else None
+                can_stop_job = selected_job is not None and selected_job.can_stop(client)
+                if stop_candidate is not None:
+                    if (
+                        key == "y" and stop_candidate == painted_stop == tray_selection
+                        and pending is None and can_stop_job
+                    ):
+                        pending = submit_waking(stop_owned_job, client, selected_job)
+                        pending_command = "Stop job"
+                    stop_candidate = None
+                    continue
+                if key == "x" and selected_job is not None:
+                    if can_stop_job:
+                        stop_candidate = tray_selection
+                    else:
+                        status = "Job source is read-only"
+                    continue
+                if key == curses.KEY_DOWN or (tray_selection is not None and key == curses.KEY_UP):
+                    index = job_ids.index(tray_selection) if tray_selection in job_ids else -1
+                    tray_selection = job_ids[(index + (1 if key == curses.KEY_DOWN else -1)) % len(jobs)]
+                    continue
+                if selected_job is not None and key in (10, 13, "f"):
+                    followed_job = selected_job.selection_key
+                    overlay, overlay_command = selected_job.summary + "\n" + selected_job.tail, "Job"
+                    tray_selection, detail_offset = None, 0
+                    continue
+            if key in (curses.KEY_SR, curses.KEY_SF) and selectable and not draft:
+                surfaces.group_focus = None
+                selection.move(body, -1 if key == curses.KEY_SR else 1, selection_frame)
+                continue
+            if key == 25 and not (overlay or shown or panels.group or surfaces.approval_pending):
+                status = (
+                    copy_text("\n".join(selection.rows), label="Selection")
+                    if selection.rows
+                    else copy_last_reply(journal.timeline, client)
+                )
                 continue
             if not draft and surfaces.select_group(key, visible_groups):
                 continue
@@ -528,17 +563,9 @@ def _run_terminal(
                     completion_index = (completion_index + step) % len(choices)
                     continue
                 if key in (9, 10, 13):
-                    spelling, spec = choices[completion_index]
-                    completing = spelling != draft
-                    draft, caret = spelling, len(spelling)
-                    if key == 9 or (
-                        completing
-                        and spec.arguments
-                        and not spec.arguments.startswith("[")
-                    ):
-                        if spec.arguments:
-                            draft += " "
-                            caret += 1
+                    draft, consumed = terminal_modes.complete(draft, key, choices[completion_index])
+                    caret = len(draft)
+                    if consumed:
                         completion_draft, dismissed = draft, True
                         continue
             if key in (2, curses.KEY_F2, curses.KEY_F3) and side_agents_available(client.edition):
@@ -563,10 +590,10 @@ def _run_terminal(
                 direction = 1 if key == curses.KEY_NPAGE else -1
                 terminal_layout.move_panel(panels, side, view, direction * view)
             elif key in (4, 27):
-                return
+                return detach()
             elif (shown or overlay) and key in (curses.KEY_DOWN, curses.KEY_UP):
                 step = 1 if key == curses.KEY_DOWN else -1
-                detail_offset = terminal_layout.scroll(detail_offset, visible, view, step)
+                detail_offset = terminal_layout.scroll(detail_offset, visible.details, view, step)
             elif key in (curses.KEY_UP, curses.KEY_DOWN):
                 direction = -1 if key == curses.KEY_UP else 1
                 if recalled := input_history.move(direction, draft, caret):
@@ -596,7 +623,7 @@ def _run_terminal(
                         draft, caret = "", 0
                         operation = uuid4().hex
                         store_view()
-                        return
+                        return detach()
                     outcome = None
                     old_pending = pending
                     if (
@@ -606,6 +633,14 @@ def _run_terminal(
                     ):
                         overlay, selected = "", 0
                     if command and command.name == "layout":
+                        if command.rest.startswith("agent-ui "):
+                            policy = command.rest.removeprefix("agent-ui ").strip()
+                            if policy not in {"on", "ask", "off"}:
+                                raise ValueError("Expected agent-ui on, ask or off")
+                            agent_ui = policy
+                            draft, caret = "", 0
+                            store_view()
+                            return TerminalExit.RELOAD
                         if command.rest == "reload":
                             draft, caret = "", 0
                             store_view()
@@ -615,41 +650,12 @@ def _run_terminal(
                     elif info is not None:
                         overlay, selected, detail_offset = info, 0, 0
                         status = ""
-                    elif command and command.name == "model":
-                        model_picker = ModelPicker(
-                            client, submit_waking, command.rest, workspace
+                    elif command and command.name in terminal_modes.PICKER_COMMANDS:
+                        active_mode, status, outcome = terminal_modes.open_picker(
+                            command, client, submit_waking, workspace, profile, profile_revision, status
                         )
-                        trace, follow, status = False, True, ""
-                    elif command and command.name == "service-tier":
-                        model_picker = ServiceTierPicker(
-                            client, submit_waking, command.rest, workspace
-                        )
-                        trace, follow, status = False, True, ""
-                    elif command and command.name in ("permissions", "yolo"):
-                        mode = "yolo" if command.name == "yolo" else command.rest
-                        if mode:
-                            status = slash.permissions(
-                                client, profile, profile_revision, mode
-                            )
-                        else:
-                            modes = [m for m, _ in slash.permission_modes(client.edition)]
-                            current = profile.get("permissions", "manual")
-                            permission_index = modes.index(current) if current in modes else 0
-                            trace, follow, status = False, True, ""
-                    elif command and command.name == "providers":
-                        if client.viewer is not None:
-                            raise ValueError("Providers requires the owner terminal")
-                        if command.rest:
-                            outcome = subscriptions.assign(
-                                client, command.rest, profile, profile_revision
-                            )
-                        else:
-                            accounts = [
-                                submit_waking(check) for _, _, check in subscriptions.OPTIONS
-                            ]
-                            account_index = action_index = 0
+                        if active_mode is not None:
                             trace, follow = False, True
-                            status = ""
                     elif command and command.name == "login":
                         if client.viewer is not None:
                             raise ValueError("Login requires the owner terminal")
@@ -657,19 +663,7 @@ def _run_terminal(
                     elif command and command.name == "compact":
                         overlay, detail_offset = slash.compact(client, operation), 0
                     elif command and command.name in ("sideagents", "mcp", "subagents"):
-                        if command.name == "mcp" and command.rest not in ("", "side"):
-                            raise ValueError("Usage: /mcp side")
-                        if command.name != "mcp" and command.rest not in (
-                            "",
-                            "open",
-                            "close",
-                        ):
-                            raise ValueError(f"Usage: /{command.name} [open|close]")
-                        group = "subagents" if command.name == "subagents" else "side"
-                        if command.rest != "close":
-                            panels.open(group)
-                        elif panels.group == group:
-                            panels.open(None)
+                        terminal_commands.side_command(command, panels)
                         status = ""
                     elif command and command.name == "sidebar":
                         panels.open(None if panels.group == "side" else "side")
@@ -683,16 +677,7 @@ def _run_terminal(
                                 0,
                             )
                         else:
-                            requested = command.rest or ("run-" + uuid4().hex[:12])
-                            names = slash.run_names(client)
-                            if command.name == "resume" and requested not in names:
-                                raise ValueError("Unknown run")
-                            if command.name == "new":
-                                if requested in names:
-                                    raise ValueError("Run already exists")
-                                with Client(client.state, requested, client.version) as fresh:
-                                    fresh.send("start")
-                                    fresh.send("configure", profile=starter())
+                            requested = terminal_commands.switch_run(command, client, Client)
                             remember_command()
                             draft, caret = "", 0
                             operation = uuid4().hex
@@ -750,30 +735,15 @@ def _run_terminal(
                         submitted_turn = operation
                         status = ""
                     elif pending is None:
-                        if slash_command:
-                            # Long operations use the same client entry points as headless requests.
-                            command = draft[1:]
-                            if command == "skills" or command.startswith("skills "):
-                                overlay = str(
-                                    operator(client, workspace, command, operation)
-                                )
-                                detail_offset = 0
-                            elif command.startswith("review "):
-                                overlay = operator(
-                                    client, workspace, command, operation
-                                )
-                                detail_offset = 0
-                            else:
-                                if command.partition(" ")[0] in (
-                                    "ask",
-                                    "edit",
-                                    "create",
-                                ):
-                                    submitted_turn = operation
-                                pending = submit_waking(
-                                    operator, client, workspace, command, operation
-                                )
-                                status = "Working…"
+                        answer, pending, submits_turn = terminal_commands.execute(
+                            draft[1:], client, workspace, operation, operator, submit_waking
+                        )
+                        if pending is None:
+                            overlay, detail_offset = answer, 0
+                        else:
+                            status = "Working…"
+                        if submits_turn:
+                            submitted_turn = operation
                     else:
                         status = "Waiting for the active turn…"
                         continue

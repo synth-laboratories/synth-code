@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 
-from ..view import fit_cells
+from ..cells import cell_width, fit_cells, sanitize_text
 from .model import (
     Capture,
+    CellLine,
+    Density,
     Extent,
     Health,
     Layout,
@@ -24,6 +26,7 @@ from .model import (
 from .primitives import (
     TEXT_SCAN_LIMIT,
     Content,
+    LogTail,
     RenderContext,
     SourceSnapshot,
     render_content,
@@ -35,6 +38,7 @@ __all__ = ["Renderer", "ViewEngine"]
 Renderer = Callable[[Content, RenderContext], Iterable[StyledLine]]
 
 MAX_LINE_CHARS = 512
+_MAX_LINE_SPANS = 128
 _MAX_CHARS_PER_COLUMN = 4
 _NO_DATA = StyledLine("No data", Style.MUTED)
 _HEALTH_STYLE = {
@@ -54,6 +58,26 @@ def _fit(line: StyledLine, columns: int) -> StyledLine:
     if not isinstance(line.text, str):
         raise TypeError("renderer line text must be text")
     chars = min(MAX_LINE_CHARS, columns * _MAX_CHARS_PER_COLUMN)
+    if isinstance(line, CellLine):
+        if len(line.spans) > _MAX_LINE_SPANS or line.key is not None:
+            raise TypeError("invalid segmented renderer line")
+        spans = []
+        for span in line.spans:
+            if not isinstance(span, StyledLine) or not isinstance(span.style, Style):
+                raise TypeError("invalid renderer segment")
+            if span.key is not None or not isinstance(span.text, str):
+                raise TypeError("invalid renderer segment text")
+            clean = sanitize_text(span.text[:TEXT_SCAN_LIMIT])
+            fitted = fit_cells(clean, columns)
+            text = fitted[:chars]
+            clipped = cell_width(clean) > columns or len(fitted) > chars
+            if text:
+                spans.append(StyledLine(text, span.style))
+                columns -= cell_width(text)
+                chars -= len(text)
+            if clipped or not columns or not chars:
+                break
+        return CellLine.compose(*spans)
     text = fit_cells(line.text[:TEXT_SCAN_LIMIT], columns)[:chars]
     return StyledLine(text, line.style, line.key)
 
@@ -126,7 +150,7 @@ class ViewEngine:
                 mount, placement, capture, (line,), Health.ERROR, SlotFault.SOURCE_INVALID
             )
         try:
-            lines = self._render_source(mount.view_id, placement, source, selected)
+            lines = self._render_source(mount, placement, source, selected)
         except Exception as error:  # noqa: BLE001 - isolate arbitrary plugin renderers
             # The fault belongs to this renderer invocation. Exception text can
             # contain unbounded input or private source data.
@@ -141,7 +165,7 @@ class ViewEngine:
         return RenderedSlot(mount, placement, capture, lines, source.health, selectable_keys=keys)
 
     def _render_source(
-        self, view_id: str, placement: Placement, source: SourceSnapshot, selected: str | None
+        self, mount: ViewMount, placement: Placement, source: SourceSnapshot, selected: str | None
     ) -> tuple[StyledLine, ...]:
         badge = f"[{source.health.value}]"
         style = _HEALTH_STYLE[source.health]
@@ -152,9 +176,21 @@ class ViewEngine:
         own_badge_row = degraded and placement.rows > 1
         rows = placement.rows - own_badge_row
         context = RenderContext(placement.density, placement.columns, rows, selected)
-        renderer = self._renderers.get(view_id, render_content)
+        renderer = self._renderers.get(mount.view_id, render_content)
         if source.content is None:
             body = (_fit(_NO_DATA, placement.columns),)
+        elif (
+            mount.full_rows is not None
+            and placement.density is not Density.COMPACT
+            and renderer is render_content
+            and isinstance(source.content, LogTail)
+            and len(source.content.lines) > rows
+        ):
+            visible = rows - 1
+            omitted = len(source.content.lines) - visible
+            body = tuple(
+                _fit(StyledLine(line), placement.columns) for line in source.content.lines[:visible]
+            ) + (_fit(StyledLine(f"… {omitted} more rows", Style.MUTED), placement.columns),)
         else:
             body = tuple(
                 _fit(line, placement.columns)

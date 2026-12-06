@@ -15,7 +15,7 @@ Synth Code 0.0.1 runs one agent in your workspace. The agent is Inkling, served 
 
 The agent works through four workspace tools: `read_file`, `count_bytes`, `create_file` and `replace_file`. It has no shell and cannot run commands. Every file change waits for your approval.
 
-Multi-agent work is not in 0.0.1. Hosted artifacts are planned for 0.0.2 and Index for 0.0.4; this build refuses those commands with `edition_unavailable`. See the [changelog](../CHANGELOG.md).
+Multi-agent work is not in 0.0.1. Hosted artifacts are planned for 0.0.3 and Index for 0.0.4; this build refuses those commands with `edition_unavailable`. See the [changelog](../CHANGELOG.md).
 
 ## Install
 

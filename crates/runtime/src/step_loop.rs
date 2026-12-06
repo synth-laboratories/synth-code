@@ -18,7 +18,7 @@ use crate::{
     turn_steps::{
         InputItem, NextAction, StepCall, StepFault, StepFaultCode, StepKey, close_step, next_action,
         rebuild_input, record_answered, record_awaiting_approval, record_call_settled,
-        record_requested,
+        record_requested, record_workspace_tools_started,
     },
 };
 
@@ -283,7 +283,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             step,
             instructions: turn.instructions,
             input,
-            tools: registry.definitions()?,
+            tools: registry.step_definitions(&tx, &key)?,
             tool_choice: "auto",
             parallel_tool_calls: false,
             max_output_tokens: TOOL_STEP_MAX_OUTPUT_TOKENS,
@@ -323,7 +323,10 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             let turn = shared.turn.view();
             let key = StepKey { run: turn.run, turn: turn.turn, step };
             let tx = db.transaction()?;
-            record_answered(&tx, &key, &admitted.canonical, &messages, &calls)?;
+            let answered = record_answered(&tx, &key, &admitted.canonical, &messages, &calls)?;
+            if !answered.replayed {
+                record_workspace_tools_started(&tx, &key, turn.actor, turn.cause, &calls)?;
+            }
             tx.commit()?;
             Ok(())
         })

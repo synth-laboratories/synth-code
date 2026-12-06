@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .image_input import IMAGE_PATH, MAX_IMAGE_BYTES, image_draft, is_slash_command
 
-__all__ = ["IMAGE_LABEL", "draft_image_span", "preview_draft"]
+__all__ = ["IMAGE_LABEL", "PreviewWorker", "draft_image_span", "preview_draft"]
 
 IMAGE_LABEL = "[Image #1]"
 PREVIEW_WIDTH = 24
@@ -25,7 +25,7 @@ def draft_image_span(draft: str) -> tuple[int, int] | None:
 
 
 def preview_draft(
-    draft: str, caret: int, state: Path, rows: int
+    draft: str, caret: int, state: Path, rows: int, *, worker=None
 ) -> tuple[str, int, tuple[tuple[int, ...], ...]]:
     span = draft_image_span(draft)
     if span is None:
@@ -41,10 +41,29 @@ def preview_draft(
     elif caret > start:
         caret = start + len(label)
     display = draft[:start] + label + draft[end:]
-    return display, caret, _preview(source, state)[:rows] if rows else ()
+    return display, caret, _preview(source, state, worker)[:rows] if rows else ()
 
 
-def _preview(source: Path, state: Path) -> tuple[tuple[int, ...], ...]:
+class PreviewWorker:
+    """Keep one raster conversion in flight per terminal, even across draft edits."""
+
+    def __init__(self, submit):
+        self.submit = submit
+        self.key = None
+        self.future = None
+
+    def read(self, key):
+        if self.future is not None:
+            if not self.future.done():
+                return ()
+            if self.key == key:
+                return self.future.result()
+        self.key = key
+        self.future = self.submit(_raster, *key)
+        return ()
+
+
+def _preview(source: Path, state: Path, worker) -> tuple[tuple[int, ...], ...]:
     if not SIPS.is_file():
         return ()
     try:
@@ -53,7 +72,8 @@ def _preview(source: Path, state: Path) -> tuple[tuple[int, ...], ...]:
         return ()
     if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_IMAGE_BYTES:
         return ()
-    return _raster(source.absolute(), state, info.st_mtime_ns, info.st_size)
+    key = (source.absolute(), state, info.st_mtime_ns, info.st_size)
+    return worker.read(key) if worker is not None else _raster(*key)
 
 
 @lru_cache(maxsize=16)

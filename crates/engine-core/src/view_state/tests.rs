@@ -230,6 +230,7 @@ fn p13_cursor_only_accepts_a_mounted_emitter() -> Result<(), Box<dyn std::error:
         view_id: "dock".to_owned().try_into()?,
         slot: Slot::RightBottom,
         density: Density::Standard,
+        full_rows: None,
         emits: Some(CursorBinding {
             channel: channel.clone(),
         }),

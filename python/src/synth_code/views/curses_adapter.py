@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from itertools import combinations
 from types import MappingProxyType
 
+from ..cells import cell_width
 from .engine import ViewEngine
-from .model import Capture, Extent, Layout, RenderedSlot, Slot, ViewFrame
+from .model import Capture, Extent, Layout, RenderedSlot, Slot, ViewFrame, line_spans
 from .primitives import SourceSnapshot
 
 __all__ = ["CaptureRefused", "CursesGeometry", "Rect", "capture_slot", "paint_views"]
@@ -112,5 +113,8 @@ def paint_views(
         placement = item.placement
         rect = geometry.regions[placement.slot]
         for offset, line in enumerate(item.lines, start=placement.row):
-            put(rect.row + offset, rect.col, line.text, placement.columns, line.style.value)
+            col = rect.col
+            for span in line_spans(line):
+                put(rect.row + offset, col, span.text, placement.columns - (col - rect.col), span.style.value)
+                col += cell_width(span.text)
     return frame

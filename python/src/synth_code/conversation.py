@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import repeat
+from operator import itemgetter
 from time import perf_counter
 from unicodedata import category
 
@@ -19,13 +20,19 @@ from rich.style import Style
 from rich.theme import Theme
 
 from . import approvals
-from .activity_grouping import ToolAnchor, ToolRows
+from .activity_grouping import ToolAnchor, ToolRows, group_members
 from .file_edit_facts import is_file_edit
 from .tool_render import tool_rows, width_cells
-from .transcript_frames import MessageCompleted, ToolKind, ToolOutcome
+from .job_tray import job_notice
+from .render_types import Row, Span
+from .renderer_events import (
+    EventKind, FileChanged, ReasoningSummary, RenderEvent, TaskPhase, ToolFinished,
+    ToolStarted, TurnFinished, TurnOutcome, render_event,
+)
+from .transcript_frames import MessageCompleted, ToolOutcome
 from .transcript_placement import StreamAnchors, committed_key, live_key, message_key
 from .transcript_rows import Frame, RowPrefix, grouped_frame
-from .view import render_char, sanitize_text
+from .cells import cell_width, render_char, sanitize_text
 
 
 def turn_failure_label(data):
@@ -55,7 +62,7 @@ _MARKDOWN_CONSOLE = Console(
 
 
 @lru_cache(maxsize=128)
-def _markdown_rows(text: str, width: int) -> tuple[tuple[Segment, ...], ...]:
+def _markdown_rows(text: str, width: int) -> tuple[tuple[Span, ...], ...]:
     """Render styled Markdown and fit every row to the curses cell budget."""
     reply = Markdown(sanitize_text(text), hyperlinks=False)
     options = _MARKDOWN_CONSOLE.options.update(width=width)
@@ -66,12 +73,12 @@ def _markdown_rows(text: str, width: int) -> tuple[tuple[Segment, ...], ...]:
     )
 
 
-def _fit_markdown_line(line: list[Segment], width: int) -> Iterator[tuple[Segment, ...]]:
+def _fit_markdown_line(line: list[Segment], width: int) -> Iterator[tuple[Span, ...]]:
     # Rich measures grapheme clusters, while curses lays out scalar cells.
     # Reflow any overflow without dropping characters or styles at the edge.
     visible = tuple(segment for segment in line if not segment.control and segment.text)
     if sum(width_cells(segment.text) for segment in visible) <= width:
-        yield visible
+        yield tuple(Span(segment.text, segment.style) for segment in visible)
         return
     row = []
     used = 0
@@ -83,13 +90,13 @@ def _fit_markdown_line(line: list[Segment], width: int) -> Iterator[tuple[Segmen
                 char, cells = "\N{REPLACEMENT CHARACTER}", 1
             if used + cells > width:
                 if chunk:
-                    row.append(Segment("".join(chunk), style))
+                    row.append(Span("".join(chunk), style))
                 yield tuple(row)
                 row, chunk, used = [], [], 0
             chunk.append(char)
             used += cells
         if chunk:
-            row.append(Segment("".join(chunk), style))
+            row.append(Span("".join(chunk), style))
     yield tuple(row)
 
 
@@ -99,7 +106,7 @@ def _cells(char):
 
 
 def _cells_of(text):
-    return sum(_cells(char) for char in text)
+    return cell_width(text)
 
 
 def _wrapped(text, width):
@@ -200,6 +207,8 @@ class ConversationProjection:
         self.tools_by_block = {}
         self.tool_files = {}
         self.protected_tools = set()
+        self.checklists = {}
+        self._job_states = {}
         self.nodes: dict[str, NodePresentation] = {}
         self.turns: dict[str, TurnPresentation] = {}
         self.effect_targets = {}
@@ -210,6 +219,7 @@ class ConversationProjection:
         self._retained = False
         # Every block on stand-in rows or none; old ones wait until the viewport nears.
         self._pending = 0
+        self._viewport = None
         self._dirty = 0
         self._live_start = None
         # First block whose frame rows are final at the frame's width (None: unknown).
@@ -232,13 +242,14 @@ class ConversationProjection:
         sequence = event.get("seq")
         if not isinstance(sequence, int) or isinstance(sequence, bool):
             raise UnsequencedEvent(event.get("kind"))
+        event = render_event(event)
         before = len(self.blocks)
         self._observe(event)
         if added := len(self.blocks) - before:
             self._block_sequences.extend([sequence] * added)
             self._block_keys.extend([committed_key(sequence)] * added)
-            if event["kind"] == "message.completed":
-                anchor = self.stream_anchors.anchor(event["turn"], event["payload"]["message_id"])
+            if isinstance(event.transcript, MessageCompleted):
+                anchor = self.stream_anchors.anchor(event.turn, event.transcript.message_id)
                 self._place_last(message_key(anchor, sequence))
 
     def _place_last(self, key: int) -> None:
@@ -265,30 +276,30 @@ class ConversationProjection:
         self.protected_tools = {moved(block) for block in self.protected_tools}
         self._dirty = min(self._dirty, position)
 
-    def _observe(self, event) -> None:
-        kind = event["kind"]
+    def _observe(self, event: RenderEvent) -> None:
+        kind = event.kind
         data = event["payload"]
         identity = event.get("turn") or data.get("id")
         turn = self.turns.get(identity)
         role = data.get("role") or (turn.role if turn is not None else event.get("actor"))
-        if kind in {"message.completed", "reasoning.summary", "tool.started", "tool.finished", "file.changed", "turn.finished"}:
+        if event.transcript is not None:
             self._observe_transcript(event)
-        elif kind == "node.opened":
+        elif kind == EventKind.NODE_OPENED:
             node = data["node"]
             opened_by = None
             if data.get("opened_by_turn") and data.get("tool_id"):
                 opened_by = ToolAnchor(event["run"], data["opened_by_turn"], data["tool_id"])
             self.nodes[node] = NodePresentation(data["class"], opened_by)
-        elif kind == "turn.reserved":
+        elif kind == EventKind.TURN_RESERVED:
             cause = event.get("cause_ref") or {}
             self.turns[identity] = TurnPresentation(
                 role,
                 data.get("output_contract") in {"advice_json", "file_json"},
                 cause.get("kind") == "input",
             )
-        elif self.core_only and kind == "terminal.command":
+        elif self.core_only and kind == EventKind.TERMINAL_COMMAND:
             return
-        elif kind == "terminal.command" and data.get("summary", "").split(" ", 1)[
+        elif kind == EventKind.TERMINAL_COMMAND and data.get("summary", "").split(" ", 1)[
             0
         ] in ("/model", "/providers"):
             text = data["summary"] + (
@@ -296,12 +307,12 @@ class ConversationProjection:
             )
             self._add("setting", "", text)
         elif (
-            kind == "core.steer.requested"
+            kind == EventKind.CORE_STEER_REQUESTED
             and not data.get("source")
             and data.get("operation") not in self.slash_steers
         ):
             self._add("user", "You", data.get("summary"))
-        elif kind == "input.received":
+        elif kind == EventKind.INPUT_RECEIVED:
             if data.get("delivery") == "turn_only" and (
                 data.get("from") != "owner" or data.get("operation") in self.slash_steers
             ):
@@ -311,18 +322,29 @@ class ConversationProjection:
             text = "\n".join(part["text"] for part in block["parts"] if part["type"] == "text")
             self._add("user", "You", text)
         elif kind in {
-            "terminal.command",
-            "user.message",
-            "user.steer",
+            EventKind.TERMINAL_COMMAND,
+            EventKind.USER_MESSAGE,
+            EventKind.USER_STEER,
         }:
-            if kind == "terminal.command" and data.get("summary", "").startswith(
+            if kind == EventKind.TERMINAL_COMMAND and data.get("summary", "").startswith(
                 "/steer "
             ):
                 self.slash_steers.add(data.get("operation"))
             self._add("user", "You", data.get("summary"))
-        elif kind == "side.recommendation" and not self.core_only:
+        elif kind == EventKind.SIDE_RECOMMENDATION and not self.core_only:
             self._add("side", "Side agent", data.get("summary"))
-        elif kind == "agent.message":
+        elif kind == EventKind.AGENT_UI_CHANGED and (event.get("actor_ref") or {}).get("kind") == "agent":
+            if data["action"] == "notice":
+                self._add("status", "Agent notice", data["text"])
+            elif data["action"] == "checklist":
+                self.checklists[event.turn] = tuple(TaskPhase(item["state"]) for item in data["items"])
+        elif kind == EventKind.SOURCE_FACT and (job := job_notice(event)) is not None:
+            source = (data["plugin"], job.identity)
+            if self._job_states.get(source) != job.state:
+                self._job_states[source] = job.state
+                self._add("error" if job.state in {"failed", "timed_out", "launch_failed"} else "status",
+                          "Job", job.notice)
+        elif kind == EventKind.AGENT_MESSAGE:
             style, sender = self._actor_for(data.get("from"))
             recipient = data.get("to")
             addressed_to_you = recipient in {"owner", "user"}
@@ -330,50 +352,50 @@ class ConversationProjection:
                 destination = "You" if addressed_to_you else self._actor_for(recipient)[1]
                 self._add(style, f"{sender} → {destination}", data.get("summary"))
         elif self.core_only and kind in {
-            "core.notification.requested", "notification.requested",
-            "core.user.notified",
+            EventKind.CORE_NOTIFICATION_REQUESTED, EventKind.NOTIFICATION_REQUESTED,
+            EventKind.CORE_USER_NOTIFIED,
         }:
             self._add("side", "Side agent → You", data.get("summary"))
-        elif kind == "config.changed" and data["field"] == "model" and not self.core_only:
+        elif kind == EventKind.CONFIG_CHANGED and data["field"] == "model" and not self.core_only:
             scope, model = data["scope"], data["to"]
             self._add(
                 "status",
                 self._actor_for(scope["role"])[1],
                 "Model · " + " ".join(filter(None, (model["model"] or "provider default", model["effort"]))),
             )
-        elif kind == "context.compacted" and (
+        elif kind == EventKind.CONTEXT_COMPACTED and (
             not self.core_only or self._actor_for(role)[0] == "core"
         ):
             before, after = data["estimated_tokens_before"], data["estimated_tokens_after"]
             self._add("divider", "", f"Context compacted · {before:,}→{after:,} tokens")
         elif is_file_edit(event):
-            if kind == "effect.proposed":
+            if kind == EventKind.EFFECT_PROPOSED:
                 self._add("user", "You", data.get("summary"))
             elif self._show_turn(identity, role):
                 self._add("error", "Edit rejected", data.get("fault"))
-        elif kind == "effect.proposed":
+        elif kind == EventKind.EFFECT_PROPOSED:
             effect = data.get("effect")
             target = data.get("target")
             if effect and target:
                 self.effect_targets[effect] = target
             self._add("approval", "Approval required", target or effect)
-        elif kind in {"effect.approved", "effect.denied"} or (
+        elif kind in {EventKind.EFFECT_APPROVED, EventKind.EFFECT_DENIED} or (
             kind in approvals.DECISION_EVENT_KINDS and self._show_turn(identity, role)
         ):
             decision = approvals.decision(event, self.effect_targets)
             self._add("status", decision.verdict, decision.detail())
         elif kind in {
-            "effect.succeeded",
-            "effect.refused",
-            "effect.in_doubt",
-            "effect.reconciled",
+            EventKind.EFFECT_SUCCEEDED,
+            EventKind.EFFECT_REFUSED,
+            EventKind.EFFECT_IN_DOUBT,
+            EventKind.EFFECT_RECONCILED,
         }:
             effect = data.get("effect")
             status = {
-                "effect.succeeded": "Effect completed",
-                "effect.refused": "Effect refused",
-                "effect.in_doubt": "Effect unresolved",
-                "effect.reconciled": {
+                EventKind.EFFECT_SUCCEEDED: "Effect completed",
+                EventKind.EFFECT_REFUSED: "Effect refused",
+                EventKind.EFFECT_IN_DOUBT: "Effect unresolved",
+                EventKind.EFFECT_RECONCILED: {
                     "succeeded": "Effect completed",
                     "refused": "Effect refused",
                     "definitely_absent": "Approved",
@@ -381,7 +403,7 @@ class ConversationProjection:
             }[kind]
             self._add("status", status, self.effect_targets.get(effect, effect))
         elif (
-            kind == "side.intervention.unresolved"
+            kind == EventKind.SIDE_INTERVENTION_UNRESOLVED
             and not self.core_only
             and self._show_turn(identity, role)
         ):
@@ -389,73 +411,74 @@ class ConversationProjection:
             self._add("error", "Side agent intervention unresolved", reason)
 
 
-    def _observe_transcript(self, event) -> None:
-        kind, identity, data = event["kind"], event["turn"], event["payload"]
-        change = event.get("history_change")
-        row = change["upsert"] if change else None
+    def _observe_transcript(self, event: RenderEvent) -> None:
+        identity, payload = event.turn, event.transcript
         turn = self.turns.get(identity)
-        role = data.get("role") or (turn.role if turn is not None else event.get("actor"))
-        if kind == "turn.finished":
+        role = event["payload"].get("role") or (turn.role if turn is not None else event.get("actor"))
+        if isinstance(payload, TurnFinished):
             self._next_message_index.pop(identity, None)
         if not self._show_turn(identity, role):
             return
-        if kind == "message.completed":
-            message = MessageCompleted.decode(row if row is not None else data)
-            expected = self._next_message_index.get(identity, message.index)
-            key = (identity, message.message_id)
-            if message.index != expected or key in self.completed_messages:
-                raise ValueError(f"Out-of-order completed message {message.message_id} in turn {identity}")
-            self._next_message_index[identity] = expected + 1
-            self.completed_messages.add(key)
-            if turn is None or not turn.structured_output:
-                self._add(*self._actor_for(role), message.text)
-        elif kind == "reasoning.summary":
-            self._add("activity", "", (row if row is not None else data)["text"])
-        elif kind == "tool.started":
-            start = row if row is not None else data
-            tool_id = start["tool_id"]
-            kind = ToolKind(start["tool_kind"] if row is not None else start["kind"])
-            block = self._start_tool(identity, tool_id, start["target"], event["seq"])
-            run = event.get("run")
-            if run is not None:
-                anchor = ToolAnchor(run, identity, tool_id)
-                parent_tool_id = start.get("parent_tool_id")
-                node = self.nodes.get(role)
-                parent = (
-                    ToolAnchor(run, identity, parent_tool_id)
-                    if parent_tool_id else (node.opened_by if node is not None else None)
-                )
-                self.tool_links[block] = (anchor, kind, parent)
-            if data.get("pin"):
-                self.protected_tools.add(block)
-            if row is not None and row["finish"] is not None:
-                self._finish_tool(block, row["finish"], event["seq"])
-        elif kind == "tool.finished":
-            key = (identity, data["tool_id"])
-            block = self.tool_indices.get(key)
-            if block is None:
-                # A settled tool can start before the display page.
-                if row is None:
-                    raise ValueError(f"Tool {key[1]} finished without a start in turn {identity}")
-                return
-            self._finish_tool(block, row["finish"] if row is not None else data, event["seq"])
-        elif kind == "file.changed":
-            block = self.tool_indices.get((identity, data.get("tool_id")))
-            if block is not None:
-                paths = self.tool_files.get(block, ())
-                path = data["path"]
-                if data.get("rename_to"):
-                    path = f"{path} → {data['rename_to']}"
-                if len(paths) < 8 and path not in paths:
-                    self.tool_files[block] = (*paths, path)
-                    self._dirty = min(self._dirty, block)
-        elif kind == "turn.finished":
-            outcome = data["outcome"]
-            match outcome["kind"]:
-                case "cancelled":
-                    self._add("status", self._actor_for(role)[1], (data.get("fault") or {}).get("label", "Turn stopped"))
-                case "failed":
-                    self._add("error", self._actor_for(role)[1], turn_failure_label(data))
+        match payload:
+            case MessageCompleted():
+                expected = self._next_message_index.get(identity, payload.index)
+                key = (identity, payload.message_id)
+                if payload.index != expected or key in self.completed_messages:
+                    raise ValueError(
+                        f"Out-of-order completed message {payload.message_id} in turn {identity}"
+                    )
+                self._next_message_index[identity] = expected + 1
+                self.completed_messages.add(key)
+                if turn is None or not turn.structured_output:
+                    self._add(*self._actor_for(role), payload.text)
+            case ReasoningSummary():
+                self._add("activity", "", payload.text)
+            case ToolStarted():
+                self._observe_tool_start(event, payload, role)
+            case ToolFinished():
+                block = self.tool_indices.get((identity, payload.tool_id))
+                if block is not None:
+                    self._finish_tool(block, payload, event.sequence)
+                elif not payload.projected:
+                    # With a projected row, the tool can start before the display page.
+                    raise ValueError(f"Tool {payload.tool_id} finished without a start in turn {identity}")
+            case FileChanged():
+                block = self.tool_indices.get((identity, payload.tool_id))
+                if block is not None:
+                    paths = self.tool_files.get(block, ())
+                    path = payload.path
+                    if payload.rename_to:
+                        path = f"{path} → {payload.rename_to}"
+                    if len(paths) < 8 and path not in paths:
+                        self.tool_files[block] = (*paths, path)
+                        self._dirty = min(self._dirty, block)
+            case TurnFinished():
+                if items := self.checklists.pop(identity, None):
+                    done = sum(state is TaskPhase.DONE for state in items)
+                    self._add("status", "Agent checklist", f"{done} of {len(items)} done")
+                match payload.outcome:
+                    case TurnOutcome.CANCELLED:
+                        self._add("status", self._actor_for(role)[1], payload.cancelled_label)
+                    case TurnOutcome.FAILED:
+                        self._add("error", self._actor_for(role)[1], turn_failure_label(event["payload"]))
+                    case TurnOutcome.UNKNOWN:
+                        self._add("status", self._actor_for(role)[1], "Turn outcome · ?")
+
+    def _observe_tool_start(self, event: RenderEvent, start: ToolStarted, role) -> None:
+        identity = event.turn
+        block = self._start_tool(identity, start.tool_id, start.target, event.sequence)
+        if (run := event.get("run")) is not None:
+            anchor = ToolAnchor(run, identity, start.tool_id)
+            node = self.nodes.get(role)
+            parent = (
+                ToolAnchor(run, identity, start.parent_tool_id)
+                if start.parent_tool_id else (node.opened_by if node is not None else None)
+            )
+            self.tool_links[block] = (anchor, start.tool_kind, parent)
+        if start.pinned:
+            self.protected_tools.add(block)
+        if start.finish is not None:
+            self._finish_tool(block, start.finish, event.sequence)
 
     def _start_tool(self, identity, tool_id, target, sequence):
         key = (identity, tool_id)
@@ -471,16 +494,15 @@ class ConversationProjection:
         }, sequence
         return block
 
-    def _finish_tool(self, block, finish, sequence) -> None:
+    def _finish_tool(self, block, finish: ToolFinished, sequence) -> None:
         self._dirty = min(self._dirty, block)
         identity, tool, _ = self.tools_by_block[block]
-        state = ToolOutcome(finish["outcome"])
-        if finish.get("pin") or finish.get("touched"):
+        if finish.retained:
             self.protected_tools.add(block)
         self.tools_by_block[block] = identity, {
-            "target": tool["target"], "state": state,
-            "exit_code": finish.get("exit_code"), "duration_ms": finish.get("duration_ms"),
-            "preview": finish["preview"], "omitted_lines": finish["omitted_lines"],
+            "target": tool["target"], "state": finish.outcome,
+            "exit_code": finish.exit_code, "duration_ms": finish.duration_ms,
+            "preview": finish.preview, "omitted_lines": finish.omitted_lines,
         }, sequence
 
     def _live_rows(self, live_transcript, width):
@@ -565,7 +587,15 @@ class ConversationProjection:
         if self._live_start is not None:
             start = min(start, self._live_start)
         reusable = start
-        resizing = frame.width != width or self._pending
+        # Stand-ins outside the settled viewport stay deferred on a tail append.
+        # Revisiting them on every keystroke makes a chat slower as history grows.
+        viewport = (rewrap_from, screen)
+        retain_deferred = (
+            self._pending and not self._stale and rewrap_limit is not None
+            and frame.width == width and viewport == self._viewport and start >= frame.count
+        )
+        self._viewport = viewport
+        resizing = frame.width != width or (self._pending and not retain_deferred)
         if resizing:
             start = 0
         anchor = (
@@ -598,7 +628,8 @@ class ConversationProjection:
             and self._block_sequences[splice - 1] != self._block_sequences[splice]
         ):
             splice = None
-        self._seam = seam
+        if not retain_deferred:
+            self._seam = seam
         if splice is not None:
             earlier = frame.detach()
             previous_style = frame.checkpoints[0][1]
@@ -637,7 +668,8 @@ class ConversationProjection:
         for style, live_rows in overlays.get(len(self.blocks), ()):
             previous_style = _extend_rows(rows, previous_style, style, live_rows)
         self._dirty = len(self.blocks)
-        self._pending = cold + len(deferred)
+        if not retain_deferred:
+            self._pending = cold + len(deferred)
         low, high = self._demand(frame, anchor, screen)
         self._stale = sum(low <= index < high for index in deferred) + max(0, min(cold, high) - low)
         self._retained = bool(cold or self._caught_up)
@@ -681,7 +713,7 @@ class ConversationProjection:
                 {**tool, "preview": "".join(active.parts).splitlines()},
                 width, sequence, self.tool_files.get(index, ()),
             )
-            previous_style = _extend_rows(rows, previous_style, "tool", preview_rows, lead)
+            previous_style = _extend_rows(rows, previous_style, "tool", tuple(Row(*row) for row in preview_rows), lead)
         else:
             previous_style = _extend_rows(rows, previous_style, rendered.style, rendered.rows, lead)
         lead = lead and start_row == len(rows)
@@ -690,7 +722,7 @@ class ConversationProjection:
         if start_row < len(rows):
             frame.set_block(sequence, start_row, len(rows))
             if key is not None:
-                if rows[start_row][0] == "blank":
+                if rows[start_row].style == "blank":
                     start_row += 1
                 frame.tool_rows[key] = start_row
                 if link := self.tool_links.get(index):
@@ -704,6 +736,25 @@ class ConversationProjection:
         frame.blocks.append((sequence, key))
         frame.checkpoints.append((len(rows), previous_style))
         return previous_style, lead
+
+    def tool_at(self, row):
+        anchor = self.viewport_anchor(row)
+        if anchor is None:
+            return None
+        index = bisect_left(self._block_keys, committed_key(anchor[0]))
+        if index >= len(self._block_sequences) or self._block_sequences[index] != anchor[0]:
+            return None
+        key = self._tool_keys.get(index)
+        return key if self.tool_rows.get(key) == row else None
+
+    def follow_group(self, key, groups):
+        tools = self._frame.group_tools(groups)
+        for group, _, _, members in group_members(tools, groups):
+            anchor = group.anchor or min(members, key=lambda tool: tool.start).anchor
+            if (anchor.turn, anchor.tool_id) == key:
+                return (key, *((tool.anchor.turn, tool.anchor.tool_id) for tool in members
+                               if tool.anchor != anchor))
+        return (key,)
 
     def viewport_anchor(self, offset):
         index = self._overlay.base_index(offset) if self._overlay is not None else offset
@@ -730,9 +781,9 @@ class ConversationProjection:
         total = marks[known][0]
         top = marks[anchor][0] if anchor is not None and anchor < known else max(0, total - screen)
         reach = _DEMAND_SCREENS * screen
-        ends = [mark[0] for mark in marks[1 : known + 1]]
-        low = bisect_right(ends, top - reach)
-        high = bisect_left([mark[0] for mark in marks[:known]], top + screen + reach)
+        row_offset = itemgetter(0)
+        low = bisect_right(marks, top - reach, 1, known + 1, key=row_offset) - 1
+        high = bisect_left(marks, top + screen + reach, 0, known, key=row_offset)
         return low, count if high >= known else high
 
     def _deferred(self, width, budget, anchor, demand):
@@ -817,12 +868,12 @@ class ConversationProjection:
             return style, ()
         if style == "tool":
             _, tool, sequence = self.tools_by_block[index]
-            return style, tuple(tool_rows(tool, width, sequence, self.tool_files.get(index, ())))
+            return style, tuple(Row(*row) for row in tool_rows(tool, width, sequence, self.tool_files.get(index, ())))
         if style == "divider":
             label = f"── {text} "
             if _cells_of(label) >= width:
-                return style, tuple(("muted", line) for line in _wrapped(text, width))
-            return style, (("muted", label + "─" * (width - _cells_of(label))),)
+                return style, tuple(Row("muted", line) for line in _wrapped(text, width))
+            return style, (Row("muted", label + "─" * (width - _cells_of(label))),)
         if style == "activity":
             prefix = "· "
         elif self.core_only:
@@ -832,14 +883,17 @@ class ConversationProjection:
         plain = "muted" if style in {"setting", "activity"} else style
         if self.core_only and style in {"core", "side", "agent"}:
             settled, tail = _settled_markdown(text) if live else (text, "")
+            if live:
+                tail = _visible_table_tail(tail)
+                text = settled + tail
             if _MARKDOWN_SYNTAX.search(settled):
-                rows = [(style, line) for line in _markdown_rows(settled, width)]
+                rows = [Row(style, line) for line in _markdown_rows(settled, width)]
                 if tail.strip():
                     if rows:
-                        rows.append((style, ""))
-                    rows.extend((plain, line) for line in _wrapped(prefix + tail, width))
+                        rows.append(Row(style, ""))
+                    rows.extend(Row(plain, line) for line in _wrapped(prefix + tail, width))
                 return style, tuple(rows)
-        return style, tuple((plain, line) for line in _wrapped(prefix + text, width))
+        return style, tuple(Row(plain, line) for line in _wrapped(prefix + text, width))
 
 
 # Never-rendered blocks below the frame budget that still get a one-row draft, so a
@@ -864,14 +918,14 @@ def _draft_block(block):
     if not text:
         return style, ()
     plain = "muted" if style in {"setting", "activity", "divider"} else style
-    return style, ((plain, sanitize_text(text[:512].split("\n", 1)[0], expand_tabs=False)),)
+    return style, (Row(plain, sanitize_text(text[:512].split("\n", 1)[0], expand_tabs=False)),)
 
 
 def _extend_rows(rows, previous_style, style, block_rows, lead=False):
     if not block_rows:
         return previous_style
     if (rows or lead) and not (style == previous_style and style in {"setting", "activity", "tool"}):
-        rows.append(("blank", ""))
+        rows.append(Row("blank", ""))
     rows.extend(block_rows)
     return style
 
@@ -905,6 +959,20 @@ class _RenderedBlock:
 
 _BLANK_LINE = re.compile(r"^[ \t]*\n", re.MULTILINE)
 _MARKDOWN_PARSER = MarkdownIt().enable("strikethrough").enable("table")
+
+
+def _visible_table_tail(tail: str) -> str:
+    """Hold the unfinished data row of a recognized streaming Markdown table."""
+    complete, newline, last = tail.rpartition("\n")
+    if not newline or not last or "|" not in complete or "-" not in complete:
+        return tail
+    last_line = complete.count("\n") + 1
+    for token in _MARKDOWN_PARSER.parse(tail):
+        if token.type == "table_open" and token.map:
+            start, end = token.map
+            if start + 2 <= last_line < end:
+                return complete + newline
+    return tail
 
 
 def _settled_markdown(text: str) -> tuple[str, str]:

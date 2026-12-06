@@ -28,10 +28,25 @@ pub(crate) struct SourceView {
     pub(crate) session_id: String,
     pub(crate) parent_block_id: String,
     pub(crate) expected_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trial: Option<String>,
 }
 
 impl SourceView {
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(self.revision.is_none_or(|seq| seq > 0 && seq <= i64::MAX as u64), "invalid_rex_revision");
+        if let Some(trial) = &self.trial {
+            ensure!(
+                self.revision.is_some()
+                    && !trial.is_empty()
+                    && trial.len() <= 95
+                    && trial.as_bytes()[0].is_ascii_alphanumeric()
+                    && trial.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
+                "invalid_rex_trial"
+            );
+        }
         ensure!(
             identifier(&self.source_id) && identifier(&self.view_id),
             "invalid_rex_source_view"
@@ -222,6 +237,12 @@ pub(crate) fn open(
             "--view",
             &viewer.view_id,
         ]);
+    if let Some(revision) = target.revision {
+        command.arg("--revision").arg(revision.to_string());
+    }
+    if let Some(trial) = &target.trial {
+        command.arg("--trial").arg(trial);
+    }
     let observed = match read_reply(&mut command) {
         Reply::LocalSpawnFailed => Observation::Refused {
             fault: Refusal::RexLaunchFailed,
@@ -464,6 +485,7 @@ fn read_reply(command: &mut Command) -> Reply {
 }
 
 pub(crate) mod delivery;
+pub(crate) mod job;
 
 #[cfg(test)]
 mod tests;

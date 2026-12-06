@@ -53,6 +53,17 @@ pub(crate) enum ToolRefusalCode {
     ToolUnavailable,
     /// The tool is not advertised by this registry.
     UnknownTool,
+    UiUnavailable,
+    UiControlDisabled,
+    UiRevisionConflict,
+    UiTurnLimit,
+    UiPanelLimit,
+    UiPillLimit,
+    UiPanelClosed,
+    UiTargetUnknown,
+    UiUndoEmpty,
+    UiGroupInvalid,
+    UiConfirmationPending,
     /// The target exists but its bytes are not UTF-8 text.
     TargetNotUtf8,
     /// Delivery refused the approved operation without a recorded domain code.
@@ -190,6 +201,7 @@ pub(crate) struct FunctionTool {
 #[derive(Clone)]
 pub(crate) struct ToolRegistry {
     tools: Vec<&'static ToolSpec>,
+    terminals: Option<crate::surface::agent_ui::Terminals>,
 }
 
 impl ToolRegistry {
@@ -203,7 +215,32 @@ impl ToolRegistry {
             .iter()
             .filter(|tool| tool.kind == ToolKind::Workspace || surface == ToolSurface::WorkspaceAndAgent)
             .collect();
-        Self { tools }
+        Self { tools, terminals: None }
+    }
+
+    pub(crate) fn with_terminals(terminals: crate::surface::agent_ui::Terminals) -> Self {
+        Self { terminals: Some(terminals), ..Self::for_edition() }
+    }
+
+    pub(crate) fn step_definitions(&self, tx: &Transaction, key: &crate::turn_steps::StepKey<'_>) -> Result<Vec<FunctionTool>> {
+        let mut tools = self.definitions()?;
+        if let Some(terminals) = &self.terminals
+            && let Some(full) = terminals.tools_for(tx, key)?
+        {
+            let (description, schema) = if full {
+                ("Observe or change attached terminal presentation: notice, checklist, pill, panel, layout, expand, follow, focus or group. Observe before mutating. A null pill text or panel view clears it; a null tiling undoes the last presentation change.",
+                 include_str!("surface/agent_ui.schema.json"))
+            } else {
+                ("Observe the agent UI revision, post an agent notice, or update your task checklist. Observe before changing state.",
+                 include_str!("surface/agent_ui_legacy.schema.json"))
+            };
+            tools.push(FunctionTool {
+                kind: "function", name: "ui", strict: true,
+                description,
+                parameters: serde_json::from_str(schema)?,
+            });
+        }
+        Ok(tools)
     }
 
     /// The Responses `tools[]` array.
@@ -230,6 +267,12 @@ impl ToolRegistry {
         step: &StepContext<'_>,
         call: &ToolCall<'_>,
     ) -> Result<ToolDispatch> {
+        if call.name == "ui" {
+            if let Some(terminals) = &self.terminals {
+                return crate::surface::agent_ui::dispatch(terminals, transaction, step, call);
+            }
+            return Ok(refused(ToolRefusalCode::UiUnavailable));
+        }
         let Some(tool) = self.tools.iter().find(|tool| tool.name == call.name) else {
             return Ok(refused(ToolRefusalCode::UnknownTool));
         };
@@ -255,7 +298,7 @@ impl ToolRegistry {
     }
 }
 
-fn refused(code: ToolRefusalCode) -> ToolDispatch {
+pub(crate) fn refused(code: ToolRefusalCode) -> ToolDispatch {
     ToolDispatch::Refused { code }
 }
 
@@ -292,7 +335,7 @@ struct CountOutput<'a> {
     sha256: String,
 }
 
-fn complete(output: &impl Serialize) -> Result<ToolDispatch> {
+pub(crate) fn complete(output: &impl Serialize) -> Result<ToolDispatch> {
     Ok(ToolDispatch::Completed {
         output_json: ToolOutput::Complete {
             output: Some(to_raw_value(output)?),
@@ -487,6 +530,152 @@ mod tests {
 
     fn names(registry: &ToolRegistry) -> Result<Vec<&'static str>> {
         Ok(registry.definitions()?.iter().map(|tool| tool.name).collect())
+    }
+
+    #[test]
+    fn ui_actions_require_an_attached_owner_and_current_revision() -> Result<()> {
+        use crate::surface::agent_ui::{Policy, Terminals};
+        use crate::turn_steps::StepKey;
+
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let mut journal = journal("ui")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let key = StepKey { run: RUN, turn: context.turn, step: 0 };
+        let notice = call("ui", r#"{"request":{"action":"notice","expected_revision":0,"text":"Ready"}}"#);
+        assert_eq!(registry.step_definitions(&tx, &key)?.len(), 4);
+        assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiUnavailable));
+        let owner = terminals.attach(RUN, Policy::On)?;
+        assert_eq!(registry.step_definitions(&tx, &key)?.last().map(|tool| tool.name), Some("ui"));
+        let veto = terminals.attach(RUN, Policy::Off)?;
+        assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiControlDisabled));
+        drop(veto);
+        assert!(matches!(registry.dispatch(&tx, &context, &notice)?, ToolDispatch::Completed { .. }));
+        assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiRevisionConflict));
+        let bad = call("ui", r#"{"request":{"action":"notice","text":"bad","expected_revision":0,"clipboard":true}}"#);
+        assert_eq!(registry.dispatch(&tx, &context, &bad)?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+        for _ in 1..10 {
+            let revision: i64 = tx.query_row("SELECT max(seq) FROM events WHERE kind='agent.ui.changed'", [], |r| r.get(0))?;
+            let args = format!(r#"{{"request":{{"action":"checklist","expected_revision":{revision},"items":[{{"text":"test","state":"done"}}]}}}}"#);
+            assert!(matches!(registry.dispatch(&tx, &context, &call("ui", &args))?, ToolDispatch::Completed { .. }));
+        }
+        let revision: i64 = tx.query_row("SELECT max(seq) FROM events WHERE kind='agent.ui.changed'", [], |r| r.get(0))?;
+        let args = format!(r#"{{"request":{{"action":"notice","text":"one more","expected_revision":{revision}}}}}"#);
+        assert_eq!(registry.dispatch(&tx, &context, &call("ui", &args))?, refused(ToolRefusalCode::UiTurnLimit));
+        drop(owner);
+        assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn native_ui_actions_are_journaled_and_revision_checked() -> Result<()> {
+        use crate::surface::agent_ui::{Policy, Terminals};
+        use crate::turn_steps::StepKey;
+
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let _owner = terminals.attach(RUN, Policy::On)?;
+        let mut journal = journal("ui-native")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let key = StepKey { run: RUN, turn: context.turn, step: 0 };
+        registry.step_definitions(&tx, &key)?;
+        tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
+            rusqlite::params![RUN, "jobs", r#"{"views":["jobs"]}"#, journal.cause])?;
+        let target = serde_json::json!({"turn":"turn-1","tool":"t1"});
+        crate::journal::append_explicit(
+            &tx, RUN, "tool.started", journal.cause, serde_json::json!({"tool_id":"t1","kind":"command","target":"Test",
+                "preview":[],"actions":[],"touched":[],"inferred":false,"omitted_lines":0,"role":"core"}),
+            crate::run_facts::FactMetadata {
+                actor: crate::run_facts::ActorRef::Agent("core"),
+                cause: crate::run_facts::CauseRef::Turn(context.turn),
+                subject: crate::run_facts::SubjectId::Tool("t1"),
+                turn: Some(context.turn),
+                kind_version: 1,
+            },
+        )?;
+        let actions = [
+            (serde_json::json!({"action":"pill","id":"job","text":"Working"}), "pills"),
+            (serde_json::json!({"action":"panel","id":"job","view":{"source":"jobs","view":"jobs"}}), "panels"),
+            (serde_json::json!({"action":"layout","tiling":"compact"}), "tiling"),
+            (serde_json::json!({"action":"expand","target":target,"expanded":true}), "expand"),
+            (serde_json::json!({"action":"follow","target":{"kind":"tool","target":target}}), "follow"),
+            (serde_json::json!({"action":"focus","target":target}), "focus"),
+            (serde_json::json!({"action":"focus","target":{"sequence":2}}), "focus"),
+        ];
+        let mut revision = 0;
+        for (mut action, changed) in actions {
+            let previous = serde_json::to_value(crate::surface::agent_ui::snapshot(&tx, RUN, i64::MAX)?)?;
+            action["expected_revision"] = serde_json::json!(revision);
+            let argument = serde_json::json!({"request":action}).to_string();
+            let request = call("ui", &argument);
+            assert!(matches!(registry.dispatch(&tx, &context, &request)?, ToolDispatch::Completed { .. }));
+            let state = serde_json::to_value(crate::surface::agent_ui::snapshot(&tx, RUN, i64::MAX)?)?;
+            revision = state["revision"].as_i64().context("UI revision")?;
+            assert_ne!(previous["presentation"][changed], state["presentation"][changed]);
+            assert_eq!(registry.dispatch(&tx, &context, &request)?, refused(ToolRefusalCode::UiRevisionConflict));
+        }
+        let planted = format!(r#"{{"request":{{"action":"layout","expected_revision":{revision},"tiling":"compact","approvals_visible":false,"spend_visible":false}}}}"#);
+        assert_eq!(registry.dispatch(&tx, &context, &call("ui", &planted))?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+        Ok(())
+    }
+
+    #[test]
+    fn native_ui_confirmation_and_owner_close_are_replayable() -> Result<()> {
+        use crate::surface::agent_ui::{self, OwnerAction, Policy, Terminals};
+        use crate::turn_steps::StepKey;
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let owner = terminals.attach(RUN, Policy::Ask)?;
+        let mut journal = journal("ui-owner")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        registry.step_definitions(&tx, &StepKey { run: RUN, turn: context.turn, step: 0 })?;
+        tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
+            rusqlite::params![RUN, "jobs", r#"{"views":["jobs"]}"#, journal.cause])?;
+        crate::journal::append_explicit(
+            &tx, RUN, "turn.reserved", journal.cause, Empty {},
+            crate::run_facts::FactMetadata {
+                actor: crate::run_facts::ActorRef::Engine,
+                cause: crate::run_facts::CauseRef::Turn(context.turn),
+                subject: crate::run_facts::SubjectId::Turn(context.turn),
+                turn: Some(context.turn),
+                kind_version: 1,
+            },
+        )?;
+        let args = r#"{"request":{"action":"panel","expected_revision":0,"id":"job","view":{"source":"jobs","view":"jobs"}}}"#;
+        let ToolDispatch::Completed { output_json } = registry.dispatch(&tx, &context, &call("ui", args))? else {
+            anyhow::bail!("mount did not enter confirmation");
+        };
+        let result: serde_json::Value = serde_json::from_str(&output_json)?;
+        let revision = result["output"]["revision"].as_i64().context("UI revision")?;
+        assert_eq!(result["output"]["pending"], true);
+        let state = serde_json::to_value(agent_ui::snapshot(&tx, RUN, revision)?)?;
+        assert_eq!(state["presentation"]["panels"], serde_json::json!({}));
+        tx.commit()?;
+        assert!(agent_ui::owner(&mut journal.db, RUN, OwnerAction::Accept { expected_revision: 0 }).is_err());
+        let accepted = agent_ui::owner(&mut journal.db, RUN, OwnerAction::Accept { expected_revision: revision })?.into_wire()?;
+        let revision = accepted["revision"].as_i64().context("owner revision")?;
+        let state = serde_json::to_value(agent_ui::snapshot(&journal.db, RUN, revision)?)?;
+        assert_eq!(state["presentation"]["panels"]["job"]["view"], "jobs");
+        let closed = agent_ui::owner(
+            &mut journal.db, RUN, OwnerAction::Close { expected_revision: revision, id: "job".into() },
+        )?.into_wire()?;
+        let revision = closed["revision"].as_i64().context("close revision")?;
+        drop(owner);
+        let _owner = terminals.attach(RUN, Policy::On)?;
+        let tx = journal.db.transaction()?;
+        let args = format!(r#"{{"request":{{"action":"panel","expected_revision":{revision},"id":"alias","view":{{"source":"jobs","view":"jobs"}}}}}}"#);
+        assert_eq!(registry.dispatch(&tx, &context, &call("ui", &args))?, refused(ToolRefusalCode::UiPanelClosed));
+        tx.commit()?;
+        let undone = agent_ui::owner(
+            &mut journal.db, RUN, OwnerAction::Undo { expected_revision: revision },
+        )?.into_wire()?;
+        let revision = undone["revision"].as_i64().context("undo revision")?;
+        let state = serde_json::to_value(agent_ui::snapshot(&journal.db, RUN, revision)?)?;
+        assert_eq!(state["presentation"]["panels"], serde_json::json!({}));
+        Ok(())
     }
 
     #[test]

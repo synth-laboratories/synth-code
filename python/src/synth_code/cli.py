@@ -5,33 +5,38 @@ import json
 import os
 import shlex
 import sys
+import tempfile
+import traceback
 from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 from uuid import uuid4
 
-from .client import Client, bound_workspace
+from .client import Client, Rejected, bound_workspace
 from .edition import (
     FEATURE_COMMANDS,
+    FEATURE_JOB_ACTIONS,
     FEATURE_SKILL_ACTIONS,
     EditionUnavailable,
     Feature,
     feature_available,
     require_feature,
+    require_job_action,
     require_skill_action,
 )
-from . import approvals, history
+from . import approvals, history, installer
 from .operator import preview
 from .runtime_refusal import RuntimeUnreachable
 from .synth_extra import SynthExtraMissing
 from .session import connect, edit, message, starter, state_for, validate_message
 from .terminal import terminal
-from .view import WorkspaceViewBusy, run_curses, workspace_view
+from .view import TerminalRequiredError, WorkspaceViewBusy, run_curses, workspace_view
 
 
 # CLI commands that need the optional ``synth`` extra, keyed to the module it provides.
 _SYNTH_EXTRA_MODULES = {
     "account": "synth_ai",
+    "index": "synth_ai",
     "login": "synth_ai",
     "logout": "synth_ai",
 }
@@ -78,9 +83,265 @@ class _ProductVersion(argparse.Action):
         parser.exit(0)
 
 
+class CliInputError(Exception):
+    """Typed refusal for invalid CLI boundary inputs (missing paths, bad flags, etc.)."""
+
+    def __init__(
+        self,
+        code: str,
+        detail: str,
+        *,
+        hint: str | None = None,
+        ids: dict[str, object] | None = None,
+        exit_code: int = 2,
+    ):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.hint = hint
+        self.ids = ids
+        self.exit_code = exit_code
+
+    def payload(self) -> dict[str, object]:
+        body: dict[str, object] = {
+            "code": self.code,
+            "service": "synth-code-cli",
+            "stage": "cli",
+            "detail": self.detail,
+        }
+        if self.hint:
+            body["hint"] = self.hint
+        if self.ids:
+            body["ids"] = self.ids
+        return body
+
+
+def _resolve_workspace(raw: Path) -> Path:
+    """Validate and resolve a --workspace path, raising a typed CliInputError on failure."""
+    raw_str = str(raw)
+    if not raw_str or "\x00" in raw_str:
+        raise CliInputError(
+            "workspace_invalid",
+            f"Invalid workspace path: {raw_str!r}",
+            hint="Pass a valid existing directory path to --workspace.",
+            ids={"workspace": raw_str},
+        )
+    try:
+        resolved = raw.resolve()
+        exists = resolved.exists()
+    except (OSError, ValueError) as exc:
+        raise CliInputError(
+            "workspace_invalid",
+            f"Workspace path cannot be resolved ({type(exc).__name__}): {raw_str}",
+            hint="Pass a valid existing directory path to --workspace.",
+            ids={"workspace": raw_str},
+        ) from exc
+    if not exists:
+        raise CliInputError(
+            "workspace_not_found",
+            f"Workspace path does not exist: {resolved}",
+            hint="Pass an existing directory with --workspace or create it first.",
+            ids={"workspace": str(resolved)},
+        )
+    try:
+        is_dir = resolved.is_dir()
+    except OSError as exc:
+        raise CliInputError(
+            "workspace_not_readable",
+            f"Workspace path cannot be inspected ({type(exc).__name__}): {resolved}",
+            ids={"workspace": str(resolved)},
+        ) from exc
+    if not is_dir:
+        raise CliInputError(
+            "workspace_not_directory",
+            f"Workspace path is not a directory: {resolved}",
+            hint="Pass a directory path to --workspace.",
+            ids={"workspace": str(resolved)},
+        )
+    if not os.access(resolved, os.R_OK):
+        raise CliInputError(
+            "workspace_not_readable",
+            f"Workspace directory is not readable: {resolved}",
+            hint="Check directory permissions on the workspace path.",
+            ids={"workspace": str(resolved)},
+        )
+    return resolved
+
+
+def _read_viewer_key(path: Path) -> str:
+    """Read a --viewer-key file or raise a typed CliInputError."""
+    raw_str = str(path)
+    if not raw_str or "\x00" in raw_str:
+        raise CliInputError(
+            "viewer_key_invalid",
+            f"Invalid viewer key path: {raw_str!r}",
+            ids={"viewer_key": raw_str},
+        )
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise CliInputError(
+            "viewer_key_unreadable",
+            f"Viewer key file cannot be read ({type(exc).__name__}): {raw_str}",
+            hint="Pass a readable UTF-8 file to --viewer-key.",
+            ids={"viewer_key": raw_str},
+        ) from exc
+
+
+def _read_json_file(path: Path, field_name: str) -> object:
+    """Read and parse a JSON file argument, raising a typed CliInputError on failure."""
+    raw_str = str(path)
+    if not raw_str or "\x00" in raw_str:
+        raise CliInputError(
+            "input_file_invalid",
+            f"Invalid {field_name} path: {raw_str!r}",
+            ids={field_name: raw_str},
+        )
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise CliInputError(
+            "input_file_not_found",
+            f"{field_name} file does not exist: {raw_str}",
+            ids={field_name: raw_str},
+        ) from exc
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise CliInputError(
+            "input_file_unreadable",
+            f"{field_name} file cannot be read ({type(exc).__name__}): {raw_str}",
+            ids={field_name: raw_str},
+        ) from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CliInputError(
+            "input_json_invalid",
+            f"{field_name} is not valid JSON: {exc}",
+            ids={field_name: raw_str},
+        ) from exc
+
+
+def _read_bytes_file(path: Path, field_name: str) -> bytes:
+    """Read a binary file argument, raising a typed CliInputError on failure."""
+    raw_str = str(path)
+    if not raw_str or "\x00" in raw_str:
+        raise CliInputError(
+            "input_file_invalid",
+            f"Invalid {field_name} path: {raw_str!r}",
+            ids={field_name: raw_str},
+        )
+    try:
+        return path.read_bytes()
+    except FileNotFoundError as exc:
+        raise CliInputError(
+            "input_file_not_found",
+            f"{field_name} file does not exist: {raw_str}",
+            ids={field_name: raw_str},
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise CliInputError(
+            "input_file_unreadable",
+            f"{field_name} file cannot be read ({type(exc).__name__}): {raw_str}",
+            ids={field_name: raw_str},
+        ) from exc
+
+
+def _replace_command(effect: str, name: str) -> str:
+    def quote(value: str) -> str:
+        return value if value.startswith("<") else shlex.quote(value)
+
+    return (
+        f"synth-code read {quote(name)}  # copy its sha256, then\n"
+        f"synth-code propose {quote(effect)} {quote(name)} <content> "
+        "--action replace --before <sha256>"
+    )
+
+
+def _refuse_create_on_existing(client: Client, effect: str, name: str) -> None:
+    """Refuse `propose --action create` before approval when the target already exists (SYN-6407).
+
+    The daemon resolves names against its bound workspace, so check there; `lexists` also
+    catches a dangling symlink, which the daemon's create refuses too.
+    """
+    target = bound_workspace(client) / name
+    if not os.path.lexists(target):
+        return
+    raise CliInputError(
+        "target_already_exists",
+        f"Cannot propose --action create for {name}: the file already exists. "
+        "Nothing was proposed.",
+        hint="To change the existing file, use --action replace with its current sha256:\n"
+        + _replace_command(effect, name),
+        ids={"op": "propose", "effect": effect, "name": name, "path": str(target),
+             "failed_check": "target_absent"},
+    )
+
+
+def _execute(client: Client, effect: str) -> None:
+    """Execute an approved effect; a refusal names its cause, the decision's state and the next step."""
+    try:
+        result = client.send("execute", effect=effect)
+    except Rejected as refusal:
+        detail = refusal.refusal or refusal.fault
+        if not isinstance(detail, dict):
+            raise
+        code = detail.get("code")
+        if code == "target_already_exists":
+            hint = (
+                f"Effect {effect} was refused and its approval is used up; executing it again "
+                "returns the same refusal. Propose the change under a new effect ID:\n"
+                + _replace_command(f"{effect}-replace", "<name>")
+            )
+        elif code == "target_revision_conflict":
+            hint = (
+                f"The file changed after {effect} was proposed; its approval is used up. "
+                "Read the current sha256 and propose again under a new effect ID:\n"
+                + _replace_command(f"{effect}-retry", "<name>")
+            )
+        else:
+            hint = (
+                f"Run `synth-code approvals --json` to see whether {effect} is still pending, "
+                f"and `synth-code trace` for the execute record."
+            )
+        detail.setdefault("hint", hint)
+        detail.setdefault("ids", {})
+        if isinstance(detail["ids"], dict):
+            detail["ids"].setdefault("effect", effect)
+        detail.setdefault("op", "execute")
+        raise
+    print(json.dumps(result, ensure_ascii=True))
+
+
+def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
+    """Persist an unexpected CLI traceback to a log file and return (report_id, log_path)."""
+    report_id = f"sc-{uuid4().hex[:12]}"
+    formatted = "".join(traceback.format_exception(type(failure), failure, failure.__traceback__))
+    candidates = [
+        Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        / "synth-code"
+        / "crash-reports",
+        Path(tempfile.gettempdir()) / "synth-code-crash-reports",
+    ]
+    for directory in candidates:
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log_path = directory / f"{report_id}.log"
+            log_path.write_text(formatted, encoding="utf-8")
+            return report_id, log_path
+        except OSError:
+            continue
+    return report_id, Path(f"<unwritable:{report_id}.log>")
+
+
 def main(*, launcher=None):
     try:
         return _main(launcher=launcher)
+    except CliInputError as refusal:
+        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        raise SystemExit(refusal.exit_code) from refusal
+    except installer.InstallRefused as refusal:
+        installer.print_refusal(refusal)
+        raise SystemExit(2) from refusal
     except EditionUnavailable as refusal:
         error = {"code": refusal.code, "feature": refusal.feature.value, "detail": str(refusal)}
         print(json.dumps({"error": error}), file=sys.stderr)
@@ -94,17 +355,77 @@ def main(*, launcher=None):
                  else {"code": refusal.code, "detail": str(refusal)})
         print(json.dumps({"error": error}), file=sys.stderr)
         raise SystemExit(2) from refusal
+    except TerminalRequiredError as refusal:
+        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        raise SystemExit(2) from refusal
+    except Rejected as refusal:
+        detail = refusal.refusal or refusal.fault
+        if isinstance(detail, dict):
+            error = {
+                "service": "synth-code-runtime",
+                "stage": "cli",
+                **detail,
+                "code": str(detail.get("code") or str(refusal) or "engine_refused"),
+            }
+        else:
+            error = {
+                "code": str(refusal) or "engine_refused",
+                "service": "synth-code-runtime",
+                "stage": "cli",
+                "detail": str(refusal),
+            }
+        if error["code"] in {"open_delegated_node_required", "invalid_request"}:
+            error.setdefault("supported_models", ["inkling-2-mini"])
+            error.setdefault(
+                "hint",
+                "Use a supported role/model (for example `synth-code ask core ...` with `inkling-2-mini`).",
+            )
+        print(json.dumps({"error": error}), file=sys.stderr)
+        raise SystemExit(2) from refusal
     except SynthExtraMissing as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(2) from refusal
     except Exception as failure:
+        from .native import NativeRuntimeRefused
+
+        if isinstance(failure, NativeRuntimeRefused):
+            error = {
+                "code": "native_runtime_refused",
+                "service": "synth-code-runtime",
+                "stage": "cli",
+                "detail": str(failure),
+            }
+            print(json.dumps({"error": error}), file=sys.stderr)
+            raise SystemExit(2) from failure
         from .account_refusal import account_refusal
 
         refusal = account_refusal(failure)
-        if refusal is None:
-            raise
-        print(json.dumps({"error": refusal}), file=sys.stderr)
-        raise SystemExit(2) from failure
+        if refusal is not None:
+            print(json.dumps({"error": refusal}), file=sys.stderr)
+            raise SystemExit(2) from failure
+        report_id, log_path = _write_crash_report(failure)
+        error = {
+            "code": "internal_error",
+            "service": "synth-code-cli",
+            "stage": "cli",
+            "report_id": report_id,
+            "log_path": str(log_path),
+            "exception_type": type(failure).__name__,
+            "detail": f"Unexpected CLI error ({type(failure).__name__}); see {log_path}",
+        }
+        print(json.dumps({"error": error}), file=sys.stderr)
+        raise SystemExit(1) from failure
+
+
+class _RexResumeRun(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        from .rex_protocol import decode_resume_run
+
+        try:
+            run = decode_resume_run(values)
+        except ValueError as error:
+            raise argparse.ArgumentError(self, "invalid encoded run label") from error
+        setattr(namespace, self.dest, run)
 
 
 def _global_options() -> argparse.ArgumentParser:
@@ -112,10 +433,14 @@ def _global_options() -> argparse.ArgumentParser:
     options = argparse.ArgumentParser(add_help=False)
     options.add_argument("--state", type=Path)
     options.add_argument("--workspace", type=Path, default=Path.cwd())
-    options.add_argument("--run", default="main")
+    runs = options.add_mutually_exclusive_group()
+    runs.add_argument("--run", default="main")
+    runs.add_argument("--rex-run-hex", dest="run", nargs=2, action=_RexResumeRun,
+                      default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     options.add_argument("--wire-version", dest="version", type=int, default=2)
     options.add_argument("--resume", dest="resume_view", metavar="VIEW")
     options.add_argument("--viewer-key", type=Path)
+    options.add_argument("--offline", action="store_true", help="Disable release network checks")
     return options
 
 
@@ -139,6 +464,8 @@ def _refuse_omitted_command(argv, omitted) -> None:
         raise EditionUnavailable(FEATURE_COMMANDS[parsed.op])
     if parsed.op == "skill":
         require_skill_action(parsed.verb)
+    if parsed.op == "job":
+        require_job_action(parsed.verb)
 
 
 def _main(*, launcher):
@@ -147,6 +474,13 @@ def _main(*, launcher):
     parser = argparse.ArgumentParser(parents=[_global_options()])
     parser.add_argument("--version", action=_ProductVersion)
     subs = parser.add_subparsers(dest="op")
+    update = subs.add_parser("update", help="Install a release or restore the previous one")
+    release = update.add_mutually_exclusive_group()
+    release.add_argument("--version")
+    release.add_argument("--rollback", action="store_true")
+    from . import plugin_commands
+
+    plugin_commands.parsers(subs.add_parser("plugins"))
     opened = subs.add_parser("open")
     opened.add_argument("--view", default="main")
     opened.add_argument("--prompt", help="Send an initial message to Core")
@@ -156,10 +490,16 @@ def _main(*, launcher):
     source_feed = subs.add_parser("source-feed")
     source_feed.add_argument("plugin")
     source_feed.add_argument("source")
-    source_feed.add_argument("--endpoint")
+    source_feed.add_argument("--source-spec", help="Use a source specification declared by the pack")
+    source_endpoint = source_feed.add_mutually_exclusive_group()
+    source_endpoint.add_argument("--endpoint")
+    source_endpoint.add_argument("--journal", action="store_true")
+    source_endpoint.add_argument("--results-file", type=Path, help="Read a retained Hillclimb results JSON document")
     source_feed.add_argument("--turn")
     source_feed.add_argument("--tool-id")
     source_view = subs.add_parser("source-view")
+    source_view.add_argument("--revision", type=int)
+    source_view.add_argument("--trial")
     source_view.add_argument("--source", required=True)
     source_view.add_argument("--view", required=True)
     for op in ("start", "describe"):
@@ -174,12 +514,36 @@ def _main(*, launcher):
     )
     public_archive.add_argument("store", type=Path)
     public_archive.add_argument("destination", type=Path)
-    sub = subs.add_parser("propose")
-    for key in ("effect", "name", "content"):
-        sub.add_argument(key)
-    sub.add_argument("--before")
+    sub = subs.add_parser(
+        "propose",
+        help="Propose a file effect for approval",
+        description=(
+            "Propose a file effect that runs only after `synth-code approve`. "
+            "Create a new file with the default --action create. To change an existing file, "
+            "run `synth-code read <name>` and pass its sha256 as "
+            "`--action replace --before <sha256>`."
+        ),
+    )
+    sub.add_argument("effect", help="New effect ID; approve and execute refer to it")
+    sub.add_argument("name", help="Workspace-relative target path")
+    sub.add_argument("content", help="Full new file content (empty for count_bytes)")
     sub.add_argument(
-        "--action", choices=["create", "replace", "count_bytes"], default="create"
+        "--before",
+        metavar="SHA256",
+        help=(
+            "sha256 of the file's current content, from `synth-code read <name>`; "
+            "required by replace and count_bytes, refused for create"
+        ),
+    )
+    sub.add_argument(
+        "--action",
+        choices=["create", "replace", "count_bytes"],
+        default="create",
+        help=(
+            "create: write a file that does not exist yet (default; refused if the path exists). "
+            "replace: overwrite an existing file whose sha256 matches --before. "
+            "count_bytes: count an existing file's bytes; content must be empty"
+        ),
     )
     subs.add_parser("read").add_argument("name")
     sub = subs.add_parser("search")
@@ -187,8 +551,8 @@ def _main(*, launcher):
     sub.add_argument("query")
     subs.add_parser("approvals").add_argument("--json", action="store_true")
     sub = subs.add_parser("approve")
-    sub.add_argument("effect")
-    sub.add_argument("digest")
+    sub.add_argument("effect", help="Pending effect ID from synth-code approvals")
+    sub.add_argument("digest", help="Full digest from synth-code approvals")
     subs.add_parser("execute").add_argument("effect")
     sub = subs.add_parser("record")
     for key in ("id", "kind", "summary"):
@@ -244,7 +608,10 @@ def _main(*, launcher):
         help="Renew OAuth consent and inference lease",
     )
     subs.add_parser("html")
-    for verb in ("logout", "snapshot", "export", "rpc"):
+    export_parser = subs.add_parser("export")
+    export_parser.add_argument("--format", choices=("metadata", "atif", "glyph"), default="metadata")
+    export_parser.add_argument("--output", type=Path, help="New producer file for Glyph export")
+    for verb in ("logout", "snapshot", "rpc"):
         subs.add_parser(verb)
     for verb in ("ask", "edit", "create"):
         sub = subs.add_parser(verb)
@@ -290,23 +657,64 @@ def _main(*, launcher):
     sub = subs.add_parser("end")
     sub.add_argument("id")
     sub.add_argument("--cancel", action="store_true")
-    sub = subs.add_parser("rex")
-    sub.add_argument("seq", type=int)
-    sub.add_argument("--session", required=True)
-    sub.add_argument("--block", required=True)
-    rex_view = subs.add_parser("rex-view").add_subparsers(dest="action", required=True)
-    rex_open = rex_view.add_parser("open")
-    for field in ("effect_id", "source_id", "view_id", "session_id", "parent_block_id", "expected_label"):
-        rex_open.add_argument(field)
-    for action in ("lookup", "close"):
-        rex_view.add_parser(action).add_argument("effect_id")
+    if sys.platform == "darwin":
+        from .rex_lua import register_parser as parse_rex
+
+        parse_rex(subs.add_parser("rex"))
+        rex_view = subs.add_parser("rex-view").add_subparsers(dest="action", required=True)
+        rex_open = rex_view.add_parser("open")
+        for field in ("effect_id", "source_id", "view_id", "session_id", "parent_block_id", "expected_label"):
+            rex_open.add_argument(field)
+        for action in ("lookup", "close"):
+            rex_view.add_parser(action).add_argument("effect_id")
+        jobs_parsers = [rex_view.add_parser("list")]
+        for action in ("float", "minimize", "ports", "tunnel", "events"):
+            command = rex_view.add_parser(action)
+            command.add_argument("operation")
+            jobs_parsers.append(command)
+        for action in ("launch", "harbor", "modal-logs"):
+            rex_job = rex_view.add_parser(action)
+            jobs_parsers.append(rex_job)
+            rex_job.add_argument("operation")
+            rex_job.add_argument("--turn")
+            rex_job.add_argument("--tool-id")
+            if action == "modal-logs":
+                from .research_job_modal import TIMEOUT_SECONDS
+
+                rex_job.add_argument("--timeout-seconds", type=int, default=TIMEOUT_SECONDS)
+                log_mode = rex_job.add_mutually_exclusive_group()
+                log_mode.add_argument("--tail", type=int)
+                log_mode.add_argument("--follow", action="store_true")
+            else:
+                rex_job.add_argument("--timeout-seconds", type=int, required=True)
+                if action == "launch":
+                    rex_job.add_argument("argv", nargs="+")
+                else:
+                    rex_job.add_argument("--task", required=True)
+                    rex_job.add_argument("--agent", required=True)
+        pull = rex_view.add_parser("pull")
+        pull.add_argument("operation")
+        pull.add_argument("artifact", choices=("output", "harbor-result"))
+        pull.add_argument("destination", type=Path)
+        jobs_parsers.append(pull)
+        for command in jobs_parsers:
+            command.add_argument("--session", dest="session_id")
+            command.add_argument("--block", dest="anchor_block")
+        canvas = rex_view.add_parser("remote-canvas")
+        for field in ("server", "session", "block"):
+            canvas.add_argument("--" + field, required=True)
+        canvas.add_argument("--url-only", action="store_true")
+        remote_tunnel = rex_view.add_parser("remote-tunnel")
+        remote_tunnel.add_argument("operation")
+        for field in ("server", "session", "block", "remote-state", "remote-workspace"):
+            remote_tunnel.add_argument(f"--{field}", required=True)
     sub = subs.add_parser("steer")
     sub.add_argument("id")
     sub.add_argument("message")
     sub.add_argument("--operation", default=None)
     sub = subs.add_parser("deny")
-    sub.add_argument("effect")
-    sub.add_argument("digest")
+    sub.add_argument("effect", help="Pending effect ID from synth-code approvals")
+    sub.add_argument("digest", help="Full digest from synth-code approvals")
     sub = subs.add_parser("spawn")
     for field in ("id", "parent", "kind", "goal"):
         sub.add_argument(field)
@@ -324,6 +732,17 @@ def _main(*, launcher):
     research = require_feature(Feature.RESEARCH) if feature_available(Feature.RESEARCH) else None
     if research is not None:
         research.parsers(subs)
+    # Detached jobs are public (SYN-6289); research-only actions are omitted here and
+    # were already refused typed by _refuse_omitted_command.
+    from .research_job_cli import parse_jobs
+
+    parse_jobs(
+        subs.add_parser("job", help="Manage detached jobs"),
+        omit=frozenset(
+            name for name, feature in FEATURE_JOB_ACTIONS.items()
+            if not feature_available(feature)
+        ),
+    )
     for verb in ("composition", "resume"):
         subs.add_parser(verb)
     sub = subs.add_parser("follow")
@@ -348,6 +767,24 @@ def _main(*, launcher):
     for name in omitted:
         del subs.choices[name]
     args = vars(parser.parse_args())
+    offline = args.pop("offline")
+    if args["op"] == "update":
+        if args["viewer_key"] is not None:
+            parser.error("update requires owner scope")
+        workspace = _resolve_workspace(args["workspace"])
+        state = args["state"] or state_for(workspace)
+        installer.update(
+            version=args["version"], rollback=args["rollback"],
+            state=state, workspace=workspace, offline=offline,
+        )
+        return
+    if args["op"] in (None, "open", "attach"):
+        return _dispatch(args, launcher=launcher, offline=offline, parser=parser, research=research)
+    with installer.command_guard():
+        return _dispatch(args, launcher=launcher, offline=offline, parser=parser, research=research)
+
+
+def _dispatch(args, *, launcher, offline, parser, research):
     prompt = args.pop("prompt", None)
     if prompt is not None:
         try:
@@ -355,19 +792,33 @@ def _main(*, launcher):
         except ValueError as error:
             parser.error(f"--prompt: {error}")
     viewer_key = args.pop("viewer_key")
-    workspace = args.pop("workspace").resolve()
+    workspace = _resolve_workspace(args.pop("workspace"))
     state = args.pop("state")
     client = Client(
         state.resolve() if state else state_for(workspace),
         args.pop("run"),
         args.pop("version"),
-        viewer_key.read_text().strip() if viewer_key else None,
+        _read_viewer_key(viewer_key) if viewer_key else None,
     )
+    from synth_code_plugins._sdk.public_adapter import owner
+
+    scope = owner.set((client, workspace.resolve()))
+    try:
+        return _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, parser, research)
+    finally:
+        owner.reset(scope)
+
+
+def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, parser, research):
     resume_view = args.pop("resume_view")
     op = args.pop("op")
     if resume_view is not None:
         if op is not None:
-            raise ValueError("--resume requires no subcommand")
+            raise CliInputError(
+                "resume_subcommand_conflict",
+                "--resume requires no subcommand",
+                hint="Remove the subcommand when passing --resume.",
+            )
         args["view"] = resume_view
         op = "attach"
     op = op or "open"
@@ -380,24 +831,99 @@ def _main(*, launcher):
         "panel",
         "source-view",
     ):
-        raise ValueError("Viewer scope is read-only")
+        raise CliInputError(
+            "viewer_read_only",
+            f"Viewer scope is read-only; '{op}' is not permitted.",
+            hint="Remove --viewer-key or use a read-only subcommand.",
+            ids={"op": op},
+        )
     require_synth_extra(op)
-    if op == "source-feed":
-        from .pack_source import attach_source
+    if op == "plugins":
+        from synth_code_plugins._sdk.backend_process import BackendRefused
+        from .plugin_commands import run
+
+        if not state:
+            connect(client, workspace, starter())
+        try:
+            with client:
+                result = run(client, workspace, **args)
+        except BackendRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        print(json.dumps(result, ensure_ascii=True))
+        return
+    if op == "job":
+        from .research_job_cli import run_jobs
 
         with client:
-            attach_source(client, **args)
+            result = run_jobs(client, workspace, **args)
+        if result is not None:
+            print(json.dumps(result))
+        return
+    if op == "source-feed":
+        from synth_code_plugins._sdk.backend_process import BackendRefused
+        from synth_code_plugins._sdk.contracts import ContractError
+
+        from .pack_source import attach_source
+
+        results_file = args.pop("results_file")
+        if results_file is not None:
+            if args["plugin"] != "hillclimb":
+                raise ValueError("--results-file requires the Hillclimb pack")
+            if args["source_spec"] not in (None, "hillclimb"):
+                raise CliInputError(
+                    "invalid_results_source_spec",
+                    "Retained Hillclimb results require the hillclimb source specification",
+                    ids={"plugin": args["plugin"], "subject": args["source_spec"]},
+                )
+            args["endpoint"] = results_file.absolute().as_uri()
+        if args.pop("journal"):
+            if args["plugin"] != "glyph":
+                raise CliInputError(
+                    "invalid_source_feed_plugin",
+                    "Journal projection can only be followed by the Glyph pack",
+                    ids={"plugin": args["plugin"]},
+                )
+            from .journal_glyph import journal_producer_path
+
+            args["endpoint"] = str(journal_producer_path(client))
+        try:
+            with client:
+                attach_source(client, **args)
+        except BackendRefused as error:
+            raise CliInputError(error.code, error.cause, ids={"stage": error.stage}) from error
+        except ContractError as error:
+            refusal = error.refusal
+            raise CliInputError(
+                refusal.code.value,
+                refusal.detail,
+                ids={"plugin": refusal.plugin, "subject": refusal.subject},
+            ) from error
         return
     if op == "source-view":
         from .source_view import open_source_view
 
         with client:
-            open_source_view(client, args["source"], args["view"])
+            open_source_view(client, args["source"], args["view"], revision=args["revision"], trial=args["trial"])
         return
     if op == "convert-v1-history":
         from .legacy_history import convert
 
-        archive = convert(client.state / "journal.sqlite", client.run, args["destination"])
+        journal_path = client.state / "journal.sqlite"
+        if not journal_path.is_file():
+            raise CliInputError(
+                "history_source_not_found",
+                f"Legacy journal does not exist: {journal_path}",
+                ids={"journal": str(journal_path)},
+            )
+        destination = args["destination"]
+        if not destination.parent.exists():
+            raise CliInputError(
+                "destination_parent_not_found",
+                f"Destination parent directory does not exist: {destination.parent}",
+                ids={"destination": str(destination)},
+            )
+        archive = convert(journal_path, client.run, destination)
         print(json.dumps({"rows": archive.rows, "unreadable": archive.unreadable}))
         return
     if op == "convert-v0.01-history":
@@ -422,6 +948,17 @@ def _main(*, launcher):
         print(result if isinstance(result, str) else json.dumps(result))
         return
     if op == "follow":
+        if (
+            args.get("until") is None
+            and not sys.stdin.isatty()
+            and os.environ.get("SYNTH_CODE_ALLOW_UNBOUNDED_FOLLOW") != "1"
+        ):
+            raise CliInputError(
+                "unbounded_follow_requires_tty_or_until",
+                "`synth-code follow` without --until streams indefinitely and requires an interactive terminal.",
+                hint="Pass `--until <seq>` for bounded non-interactive output, or use `synth-code trace --after <seq>`.",
+                ids={"op": "follow"},
+            )
         from .stream import follow
 
         for row in follow(client, **args):
@@ -430,7 +967,24 @@ def _main(*, launcher):
     if op == "viewer":
         from .stream import viewer
 
-        print(json.dumps(viewer(client, args["id"], args["file"], args["revoke"])))
+        viewer_file = args["file"]
+        if viewer_file.is_dir():
+            raise CliInputError(
+                "viewer_file_invalid",
+                f"Viewer file path is a directory: {viewer_file}",
+                ids={"file": str(viewer_file)},
+            )
+        try:
+            print(json.dumps(viewer(client, args["id"], viewer_file, args["revoke"])))
+        except RuntimeUnreachable:
+            # Runtime refusals are already typed; never relabel them as a file error.
+            raise
+        except OSError as exc:
+            raise CliInputError(
+                "viewer_file_unreadable",
+                f"Viewer operation failed ({type(exc).__name__}): {exc}",
+                ids={"file": str(viewer_file)},
+            ) from exc
         return
     if op == "diagnostics":
         from .stream import diagnostic
@@ -447,23 +1001,44 @@ def _main(*, launcher):
         print(json.dumps({"removed": purge(args["directory"])}))
         return
     opened_workspace = op == "open"
+    if opened_workspace and sys.stdout.isatty():
+        from .native import NativeRuntimeRefused, product_version
+
+        try:
+            installer.startup(product_version(), offline=offline)
+        except NativeRuntimeRefused:
+            pass  # Explicit source-tree launchers can lack distribution metadata.
     if op == "open" or (op in ("ask", "edit", "create", "start") and not state):
-        connect(client, workspace, starter())
+        with installer.command_guard():
+            connect(client, workspace, starter())
         if op == "open":
             op = "attach"
             args.setdefault("view", "main")
     if op in ("ask", "edit", "create"):
-        result = (
-            message(client, args["subject"], args["text"], args["id"])
-            if op == "ask"
-            else edit(
+        try:
+            validate_message(args["text"])
+        except ValueError as error:
+            raise CliInputError(
+                "invalid_message",
+                str(error),
+                hint="Pass a non-empty message within the allowed length.",
+                ids={"op": op},
+            ) from error
+        if op == "ask":
+            try:
+                result = message(client, args["subject"], args["text"], args["id"])
+            except Rejected as refusal:
+                if isinstance(refusal.refusal, dict) and refusal.refusal.get("code") == "open_delegated_node_required":
+                    refusal.refusal = {**refusal.refusal, "target": args["subject"]}
+                raise
+        else:
+            result = edit(
                 client,
                 args["id"] or uuid4().hex,
                 args["subject"],
                 args["text"],
                 create=op == "create",
             )
-        )
         print(json.dumps(result))
         return
     if op == "note":
@@ -492,6 +1067,12 @@ def _main(*, launcher):
             error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
             print(json.dumps({"error": error}), file=sys.stderr)
             raise SystemExit(2) from refusal
+        except ValueError as refusal:
+            raise CliInputError(
+                "skill_not_found",
+                str(refusal),
+                ids={"verb": args["verb"], "name": args["name"]},
+            ) from refusal
         print(result if isinstance(result, str) else json.dumps(result))
         return
     if op == "rpc":
@@ -499,14 +1080,31 @@ def _main(*, launcher):
 
         serve(client, sys.stdin.buffer, sys.stdout)
         return
-    if op in ("query", "export"):
-        from .history import export, query
-
-        for row in query(client, **args) if op == "query" else export(client):
+    if op == "query":
+        for row in history.query(client, **args):
             print(json.dumps(row))
+        return
+    if op == "export":
+        format_name, destination = args["format"], args["output"]
+        if (format_name == "glyph") != (destination is not None):
+            raise CliInputError(
+                "invalid_export_options",
+                "Only Glyph export requires --output",
+                hint="Pass --output <path> with --format glyph, or omit --output for other formats.",
+                ids={"format": format_name},
+            )
+        if format_name == "metadata":
+            for row in history.export(client):
+                print(json.dumps(row))
+            return
+        from .trajectory_export import export_atif, export_glyph
+
+        result = export_atif(client) if format_name == "atif" else export_glyph(client, destination)
+        print(json.dumps(result, allow_nan=False))
         return
     if op == "iterate":
         iteration = require_feature(Feature.ITERATION).iteration
+        summary_bytes = _read_bytes_file(args["public_summary"], "public_summary")
         print(
             json.dumps(
                 iteration(
@@ -516,20 +1114,55 @@ def _main(*, launcher):
                     args["id"],
                     args["filename"],
                     args["policy_sha"],
-                    args["public_summary"].read_bytes(),
+                    summary_bytes,
                 )
             )
         )
         return
     if op == "rex-view":
-        from .rex_view import custody
+        from .rex_view import RexJobRefused, custody, job_action
 
-        print(json.dumps(custody(client, **args)))
+        try:
+            if args["action"] in {"open", "lookup", "close"}:
+                result = custody(client, **args)
+            elif args["action"] == "remote-canvas":
+                from .rex_remote_canvas import forward
+
+                args.pop("action")
+                result = forward(client.run, **args)
+            elif args["action"] == "remote-tunnel":
+                from .rex_remote import remote_tunnel
+
+                args.pop("action")
+                result = remote_tunnel(client.run, **args)
+            else:
+                result = job_action(client, workspace, **args)
+        except RexJobRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        if result is not None:
+            print(json.dumps(result))
         return
     if op == "rex":
-        from .rex_view import show
+        from .rex_lua import RexLuaRefused, run as run_rex
+        from .rex_view import RexJobRefused
 
-        print(json.dumps(show(client, **args)))
+        try:
+            result = run_rex(client, **args, launcher=launcher)
+            if result is not None:
+                print(json.dumps(result))
+        except (RexLuaRefused, RexJobRefused) as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        except Rejected as refusal:
+            detail = refusal.refusal or refusal.fault or {"code": "engine_refused"}
+            print(json.dumps({"error": detail}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        except OSError as error:
+            print(json.dumps({"error": {
+                "service": "rex", "stage": "local_io", "code": "io_error", "detail": str(error),
+            }}), file=sys.stderr)
+            raise SystemExit(2) from error
         return
     if op == "publish":
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
@@ -548,9 +1181,14 @@ def _main(*, launcher):
     if op == "preview":
         print(preview(client, args["subject"]))
         return
+    if op == "propose" and args["action"] == "create":
+        _refuse_create_on_existing(client, args["effect"], args["name"])
+    if op == "execute":
+        _execute(client, args["effect"])
+        return
     if op == "approvals":
         data = approvals.listing(client, history.events(client))
-        print(json.dumps(data) if args["json"] else approvals.format_listing(data))
+        print(json.dumps(data) if args["json"] else approvals.format_listing(data, full_digest=True))
         return
     if op == "cancel":
         args = {"id": args["subject"]}
@@ -584,17 +1222,18 @@ def _main(*, launcher):
 
         index = require_feature(Feature.INDEX)
         lookup, remember = index.lookup, index.remember
+        payload = _read_json_file(args["arguments"], "arguments")
         print(
             json.dumps(
                 asyncio.run(
                     remember(
                         client,
-                        json.loads(args["arguments"].read_text()),
+                        payload,
                         args["id"],
                         args["cause"],
                     )
                     if args["id"]
-                    else lookup(json.loads(args["arguments"].read_text()))
+                    else lookup(payload)
                 )
             )
         )
@@ -609,21 +1248,38 @@ def _main(*, launcher):
         print(json.dumps(status))
         return
     if op == "login":
-        from .account import lifecycle
-
-        print(
-            json.dumps(
-                lifecycle(
-                    "login",
-                    device=args["device"],
-                    account_only=not args["with_inkling"],
-                    ceiling_micros=args["ceiling_micros"],
-                    allow_paid=args["allow_paid"],
-                    renew=args["renew"],
-                    with_index=args.get("with_index", False),
-                )
+        if (
+            args["device"]
+            and not (sys.stdin.isatty() and sys.stdout.isatty())
+            and os.environ.get("SYNTH_CODE_ALLOW_HEADLESS_DEVICE_LOGIN") != "1"
+        ):
+            raise CliInputError(
+                "tty_required_for_device_login",
+                "Interactive device sign-in (`synth-code login --device`) requires an interactive terminal (TTY).",
+                hint="Run `synth-code login --device` in an interactive terminal, or set SYNTH_CODE_ALLOW_HEADLESS_DEVICE_LOGIN=1 for an automated browser harness.",
+                ids={"op": "login"},
             )
-        )
+        from .account import BrowserLoginRequiresTTY, lifecycle
+
+        try:
+            result = lifecycle(
+                "login",
+                device=args["device"],
+                account_only=not args["with_inkling"],
+                ceiling_micros=args["ceiling_micros"],
+                allow_paid=args["allow_paid"],
+                renew=args["renew"],
+                with_index=args.get("with_index", False),
+                allow_browser_login=sys.stdin.isatty() and sys.stderr.isatty(),
+            )
+        except BrowserLoginRequiresTTY as error:
+            raise CliInputError(
+                "tty_required_for_browser_login",
+                str(error),
+                hint="Run `synth-code login` in an interactive terminal to complete browser sign-in.",
+                ids={"op": "login"},
+            ) from error
+        print(json.dumps(result))
         return
     if op == "swarm-start":
         identity = args.pop("id")
@@ -649,7 +1305,22 @@ def _main(*, launcher):
     if op == "skills":
         from .skills import setup
 
-        print(json.dumps(setup(args["skill_workspace"], args["rex"])))
+        skill_workspace = args["skill_workspace"]
+        if not skill_workspace.exists():
+            raise CliInputError(
+                "skills_dir_not_found",
+                f"Skills workspace directory does not exist: {skill_workspace}",
+                hint="Pass an existing project directory, e.g. `synth-code skills .`",
+                ids={"path": str(skill_workspace)},
+            )
+        if not skill_workspace.is_dir():
+            raise CliInputError(
+                "skills_dir_invalid",
+                f"Skills workspace path is not a directory: {skill_workspace}",
+                hint="Pass the project directory, not a file inside it",
+                ids={"path": str(skill_workspace)},
+            )
+        print(json.dumps(setup(skill_workspace, args["rex"])))
         return
     if op == "html":
         from .report import report
@@ -661,16 +1332,21 @@ def _main(*, launcher):
         return
     for field in ("profile", "pair"):
         if field in args:
-            args[field] = json.loads(args[field].read_text())
+            args[field] = _read_json_file(args[field], field)
     if op == "attach":
+        from .journal_glyph import journal_projection
+
         workspace = bound_workspace(client)
         os.environ.setdefault("ESCDELAY", "25")
         while True:
+            from .scrollback import Scrollback
+
+            scrollback = Scrollback()
             reload_state = {}
             try:
-                with workspace_view(client.state, client.run, args["view"]) as (
-                    saved,
-                    save,
+                with (
+                    workspace_view(client.state, client.run, args["view"]) as (saved, save),
+                    journal_projection(client, defer=True) as start_projection,
                 ):
                     if args.get("event") is not None:
                         at = args["event"]
@@ -682,7 +1358,10 @@ def _main(*, launcher):
                         save(fields)
 
                     next_run = run_curses(
-                        partial(terminal, prompt=prompt, development=launcher is not None),
+                        partial(
+                            terminal, prompt=prompt, development=launcher is not None,
+                            scrollback=scrollback, after_first_paint=start_projection,
+                        ),
                         client, saved, save_for_reload, workspace,
                         mouse=True,
                         state_dir=client.state,
@@ -719,6 +1398,7 @@ def _main(*, launcher):
                 ])
                 os.execvp(command[0], command)
             if next_run is None:
+                scrollback.write(sys.stdout)
                 command = _view_command(
                     launcher,
                     workspace,

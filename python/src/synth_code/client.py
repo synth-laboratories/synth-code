@@ -32,6 +32,8 @@ class Client:
         self._closed = False
         self._subscription = None
         self.edition = Edition.BETA
+        self.terminal_policy = None
+        self.capabilities = frozenset()
 
     def __enter__(self):
         return self
@@ -84,7 +86,7 @@ class Client:
                         transport.request(
                             "initialize",
                             {
-                                "client_version": "0.0.1",
+                                "client_version": "0.0.2",
                                 "capabilities": [
                                     "subscribe",
                                     "live_frames",
@@ -102,6 +104,7 @@ class Client:
                     ):
                         raise ConnectionError("Local engine does not support v2 subscriptions")
                     self.edition = edition_from_initialize(metadata)
+                    self.capabilities = frozenset(metadata["capabilities"])
                     limits = metadata.get("limits")
                     limit = limits.get("in_flight") if isinstance(limits, dict) else None
                     if type(limit) is int and limit > 0:
@@ -115,6 +118,8 @@ class Client:
     def send(self, op, **fields):
         timeout = 910 if op == "turn" else 12
         connection = self._connection()
+        if op == "source.register" and "agent_ui_views" not in self.capabilities:
+            fields.pop("views", None)
         try:
             return _result(connection.request(op, fields, timeout))
         except CommandCapacity as error:
@@ -171,6 +176,7 @@ class Client:
             "model_targets": snapshot.get("model_targets", ()),
             "workflow_event": snapshot.get("workflow_event"),
             "view_state": snapshot.get("view_state"),
+            "agent_ui": snapshot.get("agent_ui"),
             "sources": snapshot.get("sources", ()),
             "tool_pins": snapshot.get("tool_pins", ()),
         }
@@ -319,7 +325,10 @@ class Subscription:
                     self._cursor = history["cursor"]
                     self._seed_history = False
                 if self._source is None:
-                    _result(transport.request("subscribe", {"after": self._cursor}, timeout=12))
+                    fields = {"after": self._cursor}
+                    if self._client.terminal_policy is not None and "agent_ui" in self._client.capabilities:
+                        fields["agent_ui"] = self._client.terminal_policy
+                    _result(transport.request("subscribe", fields, timeout=12))
                 else:
                     source, view = self._source
                     _result(

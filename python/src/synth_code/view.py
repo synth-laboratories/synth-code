@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import codecs
-import ctypes
 import curses
 import errno
 import fcntl
@@ -28,6 +27,7 @@ from enum import Enum, auto
 from pathlib import Path
 from uuid import uuid4
 
+from .cells import fit_cells, render_char, sanitize_text, wrap_cells
 from .history_wire import input_text
 from .image_preview import draft_image_span
 
@@ -37,6 +37,7 @@ __all__ = [
     "InputHistory",
     "InputSignal",
     "TerminalInput",
+    "TerminalRequiredError",
     "WorkspaceViewBusy",
     "apply_composer_edit",
     "composer_view",
@@ -61,9 +62,6 @@ _COMPOSER_FORMAT_CHARS = frozenset(("\u00a0", "\u200c", "\u200d"))
 _WHEEL_REPORT = re.compile(r"\x1b\[<(64|65);([1-9][0-9]*);[1-9][0-9]*M")
 _MOUSE_ENABLE = b"\x1b[?1000h\x1b[?1006h"
 _MOUSE_DISABLE = b"\x1b[?1000l\x1b[?1006l"
-_ANSI_STRIP_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]"
-)
 _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[A": curses.KEY_UP,
     "\x1b[B": curses.KEY_DOWN,
@@ -83,6 +81,8 @@ _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[[B": curses.KEY_F2,
     "\x1b[[C": curses.KEY_F3,
     "\x1b[Z": curses.KEY_BTAB,
+    "\x1b[1;2A": curses.KEY_SR,
+    "\x1b[1;2B": curses.KEY_SF,
     "\x1bOA": curses.KEY_UP,
     "\x1bOB": curses.KEY_DOWN,
     "\x1bOC": curses.KEY_RIGHT,
@@ -512,7 +512,30 @@ def tty_diagnostics(log_path: Path):
             log_path.unlink(missing_ok=True)
 
 
+class TerminalRequiredError(RuntimeError):
+    """Typed refusal when an interactive curses surface is invoked without a TTY (SYN-6369)."""
+
+    code = "tty_required"
+    service = "synth-code-tui"
+    stage = "run_curses"
+    hint = (
+        "Open the UI in an interactive terminal. For an existing run, use "
+        "`synth-code describe` for status or `synth-code approvals --json` for pending approvals."
+    )
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "service": self.service,
+            "stage": self.stage,
+            "detail": str(self),
+            "hint": self.hint,
+        }
+
+
 def run_curses(fn, *args, mouse=False, state_dir: Path | None = None):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise TerminalRequiredError("Interactive terminal UI requires a TTY on stdin and stdout")
     with tty_diagnostics(terminal_log_path(state_dir)):
         return _run_curses(fn, *args, mouse=mouse)
 
@@ -565,74 +588,6 @@ def _run_curses(fn, *args, mouse=False):
         if saved_out is not None:
             termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
         os.write(tty_fd, b"\x1b[?2004l")
-
-
-_LIBC = ctypes.CDLL(None)
-_LIBC.wcwidth.argtypes = [ctypes.c_wchar]
-_LIBC.wcwidth.restype = ctypes.c_int
-
-
-def sanitize_text(text: str, *, expand_tabs: bool = True) -> str:
-    cleaned = _ANSI_STRIP_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
-    return cleaned.replace("\t", "  ") if expand_tabs else cleaned
-
-
-def render_char(ch: str) -> tuple[str, int]:
-    if (
-        not ch.isprintable()
-        or (0x202A <= ord(ch) <= 0x202E)
-        or (0x2066 <= ord(ch) <= 0x2069)
-    ):
-        return " ", 1
-    width = _LIBC.wcwidth(ch)
-    if width < 0:
-        return " ", 1
-    return ch, width
-
-
-def fit_cells(text: str, limit: int) -> str:
-    if limit <= 0:
-        return ""
-    out: list[str] = []
-    used = 0
-    for ch in sanitize_text(text):
-        rendered, width = render_char(ch)
-        if width == 0:
-            if not out or used >= limit:
-                continue
-            out.append(rendered)
-            continue
-        if used + width > limit:
-            break
-        out.append(rendered)
-        used += width
-    return "".join(out)
-
-
-def wrap_cells(line: str, limit: int) -> list[str]:
-    cap = max(8, limit)
-    cleaned = sanitize_text(line)
-    if not cleaned:
-        return []
-    pieces: list[str] = []
-    current: list[str] = []
-    used = 0
-    for ch in cleaned:
-        rendered, width = render_char(ch)
-        if width == 0:
-            if current:
-                current.append(rendered)
-            continue
-        if used + width > cap and current:
-            pieces.append("".join(current))
-            current = [rendered]
-            used = width
-        else:
-            current.append(rendered)
-            used += width
-    if current:
-        pieces.append("".join(current))
-    return pieces
 
 
 class InputHistory:
@@ -696,7 +651,8 @@ class ComposerView:
 
 def composer_view(draft: str, caret: int, width: int, max_rows: int) -> ComposerView:
     """Soft-wrap the draft in terminal cells without changing the text or caret."""
-    indent = 2 if width >= 3 else 0
+    # Keep two cells for a wide glyph whenever the pane can display one.
+    indent = max(0, min(2, width - 2))
     budget = max(1, width - indent)
     pos = max(0, min(len(draft), caret))
     rows = [""]
@@ -730,7 +686,7 @@ def composer_view(draft: str, caret: int, width: int, max_rows: int) -> Composer
     start = max(0, row - max_rows + 1)
     visible = tuple(
         ("› " if index == 0 else "  ")[:indent] + line
-        for index, line in enumerate(rows[start : start + max_rows], start)
+        for index, line in enumerate(rows[start : start + max_rows])
     )
     return ComposerView(visible, (row - start, column + indent))
 
@@ -750,6 +706,7 @@ _VIEW_FIELDS = {
     "commands": list,
     "pending_inputs": list,
     "seen_findings": dict,
+    "agent_ui": str,
     "operation": (str, type(None)),
 }
 
@@ -761,6 +718,8 @@ def _read_saved_view(path: Path) -> dict:
     for name, field_type in _VIEW_FIELDS.items():
         if name in saved and not isinstance(saved[name], field_type):
             raise TypeError(f"invalid saved view field {name}")
+    if saved.get("agent_ui", "on") not in {"on", "ask", "off"}:
+        raise ValueError("Invalid agent UI policy")
     for command in saved.get("commands", ()):
         if (
             not isinstance(command, dict)

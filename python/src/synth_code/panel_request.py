@@ -209,7 +209,7 @@ def _mcp_reply(request, state, run, *, hide_monitor=False):
         return {
             "protocolVersion": protocol if protocol in _PROTOCOLS else "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "synth-view", "version": "0.0.1"},
+            "serverInfo": {"name": "synth-view", "version": "0.0.2"},
         }
     if method == "ping":
         return {}
@@ -256,35 +256,55 @@ def _mcp_reply(request, state, run, *, hide_monitor=False):
     raise LookupError("Method not found")
 
 
+def _error(identity, code, message):
+    return {"jsonrpc": "2.0", "id": identity, "error": {"code": code, "message": message}}
+
+
+def _response(raw, state, run, hide_monitor):
+    try:
+        request = json.loads(raw)
+    except (ValueError, RecursionError):
+        return _error(None, -32700, "Parse error")
+    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+        return _error(None, -32600, "Invalid Request")
+    identity = request.get("id")
+    if not isinstance(request.get("method"), str) or type(identity) not in (str, int, float, type(None)):
+        return _error(None, -32600, "Invalid Request")
+    if "id" not in request:
+        return None
+    if not isinstance(request.get("params", {}), dict):
+        return _error(identity, -32602, "Invalid params")
+    try:
+        result = _mcp_reply(request, state, run, hide_monitor=hide_monitor)
+    except LookupError:
+        return _error(identity, -32601, "Method not found")
+    except (ValueError, TypeError):
+        return _error(identity, -32602, "Invalid params")
+    except OSError:
+        return _error(identity, -32603, "Terminal request failed")
+    return {"jsonrpc": "2.0", "id": identity, "result": result}
+
+
+def _responses(stream, state, run, hide_monitor):
+    while raw := stream.readline(_FRAME_LIMIT + 1):
+        if len(raw) > _FRAME_LIMIT:
+            while raw and not raw.endswith(b"\n"):
+                raw = stream.readline(_FRAME_LIMIT + 1)
+            yield _error(None, -32600, "MCP request exceeds frame limit")
+            continue
+        reply = _response(raw, state, run, hide_monitor)
+        if reply is not None:
+            yield reply
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--hide-monitor", action="store_true")
     parser.add_argument("state", type=Path)
     parser.add_argument("run")
     args = parser.parse_args()
-    while raw := sys.stdin.buffer.readline(_FRAME_LIMIT + 1):
-        if len(raw) > _FRAME_LIMIT:
-            raise ValueError("MCP request exceeds frame limit")
-        identity = None
-        try:
-            request = json.loads(raw)
-            if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
-                raise ValueError("Invalid JSON-RPC request")
-            if "id" not in request:
-                continue
-            identity = request["id"]
-            reply = {
-                "result": _mcp_reply(
-                    request, args.state, args.run, hide_monitor=args.hide_monitor
-                )
-            }
-        except LookupError as error:
-            reply = {"error": {"code": -32601, "message": str(error)}}
-        except (ValueError, TypeError, AttributeError) as error:
-            reply = {"error": {"code": -32602, "message": str(error)}}
-        except OSError:
-            reply = {"error": {"code": -32603, "message": "Terminal request failed"}}
-        print(json.dumps({"jsonrpc": "2.0", "id": identity, **reply}), flush=True)
+    for reply in _responses(sys.stdin.buffer, args.state, args.run, args.hide_monitor):
+        print(json.dumps(reply), flush=True)
 
 
 if __name__ == "__main__":

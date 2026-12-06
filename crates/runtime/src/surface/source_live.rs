@@ -229,6 +229,7 @@ type Notifications = BTreeMap<Scope, Weak<Sender<Notice>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Feed {
+    pub(crate) terminals: crate::surface::agent_ui::Terminals,
     live: Arc<Mutex<SourceStates>>,
     notifications: Arc<Mutex<Notifications>>,
 }

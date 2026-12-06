@@ -107,11 +107,15 @@ impl Profile {
         if self.advisor == Some(true) {
             require(Some(run), EditionFeature::Advisor)?;
         }
-        if self.machines.as_ref().is_some_and(|machines| !machines.is_empty()) {
+        if self
+            .machines
+            .as_ref()
+            .is_some_and(|machines| !machines.is_empty())
+        {
             require(Some(run), EditionFeature::Machines)?;
         }
-        if self.plugins.as_ref().is_some_and(|plugins| !plugins.is_empty()) {
-            require(Some(run), EditionFeature::Plugins)?;
+        for pack in self.plugins.iter().flatten() {
+            crate::edition::require_bundled_pack(run, pack)?;
         }
         if self.hillclimb_wake == Some(true) {
             require(Some(run), EditionFeature::Hillclimb)?;
@@ -124,9 +128,12 @@ impl Profile {
     }
 
     pub fn plugin_enabled(&self, plugin: &str) -> bool {
-        if !crate::edition::offers(crate::edition::EditionFeature::Plugins) {
-            false
-        } else if plugin == crate::hillclimb::PLUGIN {
+        if crate::edition::EDITION == crate::edition::Edition::Public
+            && !crate::edition::PUBLIC_BUNDLED_PACKS.contains(&plugin)
+        {
+            return false;
+        }
+        if crate::edition::PUBLIC_BUNDLED_PACKS.contains(&plugin) {
             self.plugins
                 .as_ref()
                 .is_some_and(|plugins| plugins.iter().any(|name| name == plugin))
@@ -178,8 +185,10 @@ pub fn enabled(db: &Connection, run: &str, plugin: &str) -> Result<bool> {
         )
         .optional()?;
     let Some(raw) = raw else {
-        return Ok(crate::edition::offers(crate::edition::EditionFeature::Plugins)
-            && plugin != crate::hillclimb::PLUGIN);
+        return Ok(
+            crate::edition::offers(crate::edition::EditionFeature::Plugins)
+                && !crate::edition::PUBLIC_BUNDLED_PACKS.contains(&plugin),
+        );
     };
     let profile: Profile =
         crate::role_migration::profile(&raw).context("invalid_stored_profile")?;
@@ -237,10 +246,11 @@ pub fn configure(
     if let Some(plugins) = &profile.plugins {
         let mut seen = HashSet::new();
         ensure!(
-            plugins.iter().all(|name| matches!(
-                name.as_str(),
-                "research" | "memory" | "skills" | "swarms" | crate::hillclimb::PLUGIN
-            ) && seen.insert(name.as_str())),
+            plugins.iter().all(|name| {
+                let supported = crate::edition::PUBLIC_BUNDLED_PACKS.contains(&name.as_str())
+                    || matches!(name.as_str(), "research" | "memory" | "skills" | "swarms");
+                supported && seen.insert(name.as_str())
+            }),
             DomainRefusalCode::InvalidPluginComposition
                 .required(Some(run), "supported_unique_plugins")
         );

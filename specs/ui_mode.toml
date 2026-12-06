@@ -1,0 +1,109 @@
+# SYN-6358. Observable owner terminal picker transitions.
+# Empty outcome means no command completion is recorded.
+# This table describes UiMode after the terminal's higher-priority key routing.
+# Escape reaches UiMode after selection, tool follow, job follow, tray and
+# activity-group focus. Interrupt reaches UiMode only when no turn is eligible
+# for cancellation. Paste data never supplies an Enter action.
+version = 1
+initial = "composer"
+
+[back_escape.composer]
+destination = "composer"
+outcome = ""
+
+[back_escape.permissions]
+destination = "composer"
+outcome = ""
+
+[back_escape.accounts]
+destination = "composer"
+outcome = "Viewed accounts"
+
+[back_escape.model_agent]
+destination = "composer"
+outcome = "Unchanged"
+
+[back_escape.model_model]
+destination = "model_agent"
+outcome = ""
+
+[back_escape.model_effort]
+destination = "model_model"
+outcome = ""
+
+[back_escape.service_tier]
+destination = "composer"
+outcome = "Unchanged"
+
+[back_interrupt.composer]
+destination = "composer"
+outcome = ""
+
+[back_interrupt.permissions]
+destination = "composer"
+outcome = ""
+
+[back_interrupt.accounts]
+destination = "composer"
+outcome = "Viewed accounts"
+
+[back_interrupt.model_agent]
+destination = "composer"
+outcome = "Unchanged"
+
+[back_interrupt.model_model]
+destination = "composer"
+outcome = "Unchanged"
+
+[back_interrupt.model_effort]
+destination = "composer"
+outcome = "Unchanged"
+
+[back_interrupt.service_tier]
+destination = "composer"
+outcome = "Unchanged"
+
+# All observable UiMode entries, key actions and asynchronous catalogue refreshes.
+# A transition includes the decision to stay in the current mode.
+[transitions.composer]
+open_model = ["composer", "model_agent", "model_model"]
+open_service_tier = ["composer", "service_tier"]
+open_permissions = ["composer", "permissions"]
+open_yolo = ["composer"]
+open_providers = ["composer", "accounts"]
+
+[transitions.permissions]
+navigate = ["permissions"]
+confirm = ["composer"]
+ignored = ["permissions"]
+refresh = ["permissions"]
+
+[transitions.accounts]
+navigate = ["accounts"]
+confirm = ["composer"]
+ignored = ["accounts"]
+refresh = ["accounts"]
+
+[transitions.model_agent]
+navigate = ["model_agent"]
+confirm = ["model_model", "composer"]
+ignored = ["model_agent"]
+refresh = ["model_agent", "composer"]
+
+[transitions.model_model]
+navigate = ["model_model"]
+confirm = ["model_model", "model_effort", "composer"]
+ignored = ["model_model"]
+refresh = ["model_model", "model_effort", "composer"]
+
+[transitions.model_effort]
+navigate = ["model_effort"]
+confirm = ["composer"]
+ignored = ["model_effort"]
+refresh = ["model_effort", "composer"]
+
+[transitions.service_tier]
+navigate = ["service_tier"]
+confirm = ["service_tier", "composer"]
+ignored = ["service_tier"]
+refresh = ["service_tier", "composer"]

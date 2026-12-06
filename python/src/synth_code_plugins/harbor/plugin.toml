@@ -1,0 +1,85 @@
+id = "harbor"
+version = "1.0.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "subprocess"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "harbor"
+dialect = "harbor-state"
+dialect_version = 1
+schema_ref = "harbor-state"
+transport = "offset_append"
+bounds = {max_payload_bytes = 32768, max_tail_bytes = 4096}
+
+[[panels]]
+id = "harbor-panel"
+sources = ["harbor"]
+
+[[cursors]]
+id = "trial"
+schema_ref = "trial-key"
+
+[[views]]
+id = "harbor-pill"
+panel = "harbor-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "harbor-progress"
+panel = "harbor-panel"
+density = "full"
+primitive = "progress"
+
+[[views]]
+id = "harbor-matrix"
+emits = ["trial"]
+panel = "harbor-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "harbor-logs"
+panel = "harbor-panel"
+density = "full"
+primitive = "log_tail"
+
+[tool]
+name = "harbor_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "harbor-status-input"
+output_schema_ref = "harbor-status-output"
+
+[[tool.verbs]]
+id = "launch"
+approval = "mutate"
+input_schema_ref = "harbor-launch-input"
+output_schema_ref = "harbor-job-output"
+
+[[tool.verbs]]
+id = "follow"
+approval = "read"
+input_schema_ref = "harbor-job-input"
+output_schema_ref = "harbor-rollouts-output"
+
+[[tool.verbs]]
+id = "cancel"
+approval = "mutate"
+input_schema_ref = "harbor-job-input"
+output_schema_ref = "harbor-job-output"
+
+[[tool.verbs]]
+id = "reattach"
+approval = "read"
+input_schema_ref = "harbor-job-input"
+output_schema_ref = "harbor-job-output"

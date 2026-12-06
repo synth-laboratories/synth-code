@@ -19,7 +19,7 @@ The device flow opens a bounded Inkling session. The example limits inference
 spend to $0.05. See the [install guide](docs/INSTALL.md) for account and platform
 details.
 
-The v0.0.1 agent can read files, count bytes, and propose file creation or
+The agent can read files, count bytes, and propose file creation or
 replacement. You approve each write. Use `/exit` to detach, then run
 `synth-code --workspace "$PWD" attach` to reopen the same workspace.
 

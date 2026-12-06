@@ -46,6 +46,8 @@ domain_refusal_codes! {
     SourceOffsetExhausted => ("source_offset_exhausted", Admission),
     SourceLiveLimit => ("source_live_limit", Admission),
     ViewGrantRequired => ("view_grant_required", Admission),
+    UiConfirmationMissing => ("ui_confirmation_missing", Admission),
+    UiRevisionConflict => ("ui_revision_conflict", Admission),
     ViewRevisionConflict => ("view_revision_conflict", Admission),
     ViewRevisionExhausted => ("view_revision_exhausted", Admission),
     ViewUndoEmpty => ("view_undo_empty", Admission),

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Create the canonical publish manifest from verified wheels and a public Git checkout."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+if __package__:
+    from . import verify_publish as verifier
+else:
+    import verify_publish as verifier
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(repo), *args], text=True, timeout=15,
+    ).strip()
+
+
+def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict[str, Path]) -> dict:
+    """Bind both wheels to the clean public source and independently fetched runtimes."""
+    verifier.require(not assets.resolve().is_relative_to(public_source.resolve()), "Assets must stay outside public source")
+    head, tree = git(public_source, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    verifier.require(head == public_commit, "Public checkout differs from the pinned commit")
+    verifier.require(not git(public_source, "status", "--porcelain"), "Public checkout contains changes")
+    git(public_source, "cat-file", "-e", f"{head}:{verifier.EXPORT_PYPROJECT}")
+    verifier.require(runtimes.keys() == verifier.RELEASE_PLATFORMS.keys(), "Runtime platform set differs from release")
+
+    wheels = []
+    for platform, native_platform in sorted(verifier.RELEASE_PLATFORMS.items()):
+        filename = verifier.wheel_filename(platform)
+        wheels.append({
+            "filename": filename,
+            "native_platform": native_platform,
+            "native_sha256": verifier.sha(verifier.bounded_file(runtimes[platform], verifier.MAX_BYTES)),
+            "platform": platform,
+            "sha256": verifier.sha(verifier.bounded_file(assets / filename, verifier.MAX_BYTES)),
+            "source_commit": head,
+        })
+    manifest = {
+        "schema": verifier.SCHEMA,
+        "project": verifier.PROJECT,
+        "version": verifier.VERSION,
+        "repository": verifier.REPOSITORY,
+        "public_commit": head,
+        "public_tree": tree,
+        "wheels": wheels,
+    }
+    raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+    verifier.verify_assets(assets, raw, export_tree=public_source)
+    verifier.verify_checked_out(public_source, manifest)
+    # Link the verified document into place without overwriting an existing manifest.
+    destination = assets / "publish-manifest.json"
+    with tempfile.TemporaryDirectory(prefix="manifest-", dir=assets) as staging:
+        temporary = Path(staging) / destination.name
+        temporary.write_bytes(raw)
+        try:
+            destination.hardlink_to(temporary)
+        except FileExistsError:
+            verifier.require(verifier.bounded_file(destination, 16_384) == raw, "Existing manifest differs")
+    return {"manifest_sha256": hashlib.sha256(raw).hexdigest(), **manifest}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--public-source", type=Path, required=True)
+    parser.add_argument("--public-commit", required=True)
+    parser.add_argument("--macos-runtime", type=Path, required=True)
+    parser.add_argument("--linux-runtime", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        receipt = create(args.assets, args.public_source, args.public_commit, {
+            "macosx_15_0_arm64": args.macos_runtime,
+            "manylinux_2_39_x86_64": args.linux_runtime,
+        })
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(2, f"Manifest refused: {error}\n")
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

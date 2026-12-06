@@ -20,6 +20,7 @@ __all__ = [
     "AccountPayloadError",
     "AccountPrincipal",
     "AccountReceipt",
+    "BrowserLoginRequiresTTY",
     "account_receipt",
     "account_status",
     "authority",
@@ -41,6 +42,10 @@ CREDENTIAL_UNAVAILABLE = "customer_credential_unavailable"
 
 def _credential_unavailable(detail: str) -> AdapterError:
     return AdapterError(AdapterCode(CREDENTIAL_UNAVAILABLE, detail), uncertain=False)
+
+
+class BrowserLoginRequiresTTY(ValueError):
+    """Browser sign-in needs an interactive caller to complete OAuth consent."""
 
 
 class AccountPayloadError(AdapterError):
@@ -416,6 +421,7 @@ def lifecycle(
     allow_paid: bool = False,
     renew: bool = False,
     with_index: bool = False,
+    allow_browser_login: bool = True,
 ) -> dict[str, Any]:
     if action not in _VALID_ACTIONS:
         raise ValueError(f"unknown_account_action:{action}")
@@ -430,7 +436,8 @@ def lifecycle(
 
         with changing_credentials(create=action == "login"):
             return _lifecycle(
-                action, device, account_only, ceiling_micros, allow_paid, renew, with_index
+                action, device, account_only, ceiling_micros, allow_paid, renew, with_index,
+                allow_browser_login=allow_browser_login,
             )
     except (SynthError, AuthorityRefused) as error:
         raise RuntimeError(f"Synth account request failed: {_refusal_code(error)}") from error
@@ -444,6 +451,8 @@ def _lifecycle(
     allow_paid: bool,
     renew: bool,
     with_index: bool,
+    *,
+    allow_browser_login: bool,
 ) -> dict[str, Any]:
     from . import enrollment
 
@@ -458,6 +467,8 @@ def _lifecycle(
     if action == "login" and with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         raise ValueError("index_consent_requires_interactive_signin")
     if action == "login" and (renew or with_index or sdk.status().source != "oauth"):
+        if not device and not allow_browser_login:
+            raise BrowserLoginRequiresTTY("Browser sign-in requires an interactive terminal (TTY).")
         from . import oauth
 
         # Index permissions are requested only on explicit opt-in, never by default.

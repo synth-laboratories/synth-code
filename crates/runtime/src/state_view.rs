@@ -13,6 +13,7 @@ use crate::turn_actor::JobPhase;
 pub(crate) struct StateView<'run, Views, Source, Pin> {
     run: &'run str,
     view_state: Views,
+    agent_ui: crate::surface::agent_ui::State,
     sources: Vec<Source>,
     tool_pins: Vec<Pin>,
     phase: String,
@@ -106,6 +107,7 @@ pub(crate) fn snapshot<'run>(
     Ok(StateView {
         run,
         view_state: crate::surface::snapshot(db, run)?,
+        agent_ui: crate::surface::agent_ui::snapshot(db, run, i64::try_from(cursor)?)?,
         sources: crate::surface::source_index(db, run)?,
         tool_pins: crate::surface::committed_tool_pins(db, run, historical.then_some(cursor))?,
         phase,

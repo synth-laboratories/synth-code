@@ -145,7 +145,7 @@ impl AdapterStream {
                     self.latest_progress = Some(label);
                 }
             }
-            AdapterFrame::Retrying { fault } => {
+            AdapterFrame::Retrying { fault, progress } => {
                 ensure!(
                     fault.retryable,
                     "retry_notification_without_retry_authority"
@@ -155,7 +155,8 @@ impl AdapterStream {
                     fault,
                     FaultIds::turn(turn.run, turn.id),
                 );
-                self.publish(turn, Update::Retrying { fault: &fault })?;
+                progress.validate()?;
+                self.publish(turn, Update::Retrying { fault: &fault, progress })?;
             }
             AdapterFrame::Approval(approval) => {
                 self.after = turn

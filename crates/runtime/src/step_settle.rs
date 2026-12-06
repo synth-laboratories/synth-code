@@ -414,7 +414,7 @@ pub(crate) fn install_node_waker(
 ) -> Result<()> {
     let resume = std::sync::Arc::new(StepResume {
         rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
-        registry: ToolRegistry::new(crate::tool_registry::ToolSurface::Workspace),
+        registry: ToolRegistry::with_terminals(journal.surfaces().terminals.clone()),
         transport: Box::new(move |owned: &OwnedStepTurn, sink: ChannelSink| {
             let program = std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON")
                 .ok_or(ProviderInterpreterRequired)?;
