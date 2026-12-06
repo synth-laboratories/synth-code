@@ -123,6 +123,8 @@ pub(crate) struct Registration {
     status_tool: Option<StatusTool>,
     facts: BTreeMap<String, Schema>,
     streams: BTreeMap<String, Stream>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    views: Vec<engine_core::view_state::ViewId>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,6 +185,7 @@ impl Registration {
             status_tool: None,
             facts,
             streams: BTreeMap::new(),
+            views: Vec::new(),
         })
     }
 
@@ -213,6 +216,10 @@ impl Registration {
                 invalid.required(Some(run), "source_tool_status_object")
             );
         }
+        ensure!(
+            self.views.len() <= 8,
+            invalid.limit(Some(run), "source_views_lte", 8, self.views.len() as u64)
+        );
         let count = self.facts.len() + self.streams.len();
         ensure!(
             (1..=SCHEMA_COUNT_MAX).contains(&count),
@@ -314,6 +321,7 @@ pub(super) fn register(
             && registration.transport == Transport::Push,
         Code::InvalidSourceRegistration.required(Some(run), "external_source_namespace")
     );
+    crate::edition::require_source_plugin(run, &registration.plugin)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let seq = register_source(&tx, run, &registration, 1)?;
     tx.commit()?;
@@ -343,12 +351,30 @@ fn register_source(
         )
     );
     if let Some((old, seq)) = raw(tx, run, &registration.source)? {
-        let previous: Registration = serde_json::from_str(&old)?;
+        let mut previous: Registration = serde_json::from_str(&old)?;
+        let upgrade = previous.views.is_empty() && !registration.views.is_empty();
+        if upgrade {
+            previous.views.clone_from(&registration.views);
+        }
+        let mut incoming = registration.clone();
+        if incoming.views.is_empty() {
+            incoming.views.clone_from(&previous.views);
+        }
         ensure!(
-            *registration == previous,
+            incoming == previous,
             Code::SourceIdentityConflict.required(Some(run), "source_registration_immutable")
         );
-        return Ok(seq);
+        if !upgrade {
+            return Ok(seq);
+        }
+        let declared = append_explicit(
+            tx, run, "source.registered", cause, registration, registration.metadata(),
+        )?;
+        tx.execute(
+            "UPDATE surface_sources SET registration=?1,seq=?2 WHERE run=?3 AND source=?4",
+            params![body, declared, run, registration.source.as_str()],
+        )?;
+        return Ok(declared);
     }
     let count: u64 = tx.query_row(
         "SELECT count(*) FROM surface_sources WHERE run=? AND source NOT GLOB 'native-*'",
@@ -688,6 +714,10 @@ pub(super) struct SourceSnapshot {
 }
 
 impl SourceSnapshot {
+    pub(super) fn plugin(&self) -> &str {
+        &self.registration.plugin
+    }
+
     pub(crate) fn transport(&self) -> Transport {
         self.registration.transport
     }

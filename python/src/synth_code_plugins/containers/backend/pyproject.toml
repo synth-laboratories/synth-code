@@ -1,0 +1,23 @@
+[project]
+name = "synth-code-containers-backend"
+version = "0.0.2"
+requires-python = ">=3.12,<3.13"
+dependencies = ["synth-containers==0.5.0", "packaging>=24"]
+
+[tool.uv]
+package = false
+find-links = ["wheelhouse"]
+environments = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+required-environments = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+
+[tool.synth-code.backend]
+module = "synth_containers_backend"
+
+[tool.uv.sources]
+synth-containers = {path = "wheelhouse/synth_containers-0.5.0-py3-none-any.whl"}

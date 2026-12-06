@@ -272,6 +272,20 @@ def enroll(cap, paid, *, renew=False):
     return active()[1]
 
 
+def session_budget(record, meta):
+    """Read and verify the leased budget, including an exhausted lease."""
+    cap = meta["ceiling_micros"]
+    budget, _ = api(SHOAL + "/v1/session-budget", record.access_token)
+    if (
+        budget.get("currency") != "USD"
+        or budget.get("root_budget_scope_id") != meta["budget_scope_id"]
+        or budget.get("ceiling_micros") != cap
+        or type(budget.get("remaining_micros")) is not int
+    ):
+        refuse("shoal_session_budget_mismatch")
+    return budget
+
+
 def active():
     record, meta = own_record()
     if record is None:
@@ -283,14 +297,7 @@ def active():
         refuse("inference_principal_changed")
     cap = meta["ceiling_micros"]
     check_funding(base, bearer, binding, cap, meta["paid_opt_in"], reserved=True)
-    budget, _ = api(SHOAL + "/v1/session-budget", record.access_token)
-    if (
-        budget.get("currency") != "USD"
-        or budget.get("root_budget_scope_id") != meta["budget_scope_id"]
-        or budget.get("ceiling_micros") != cap
-        or type(budget.get("remaining_micros")) is not int
-    ):
-        refuse("shoal_session_budget_mismatch")
+    budget = session_budget(record, meta)
     if not 0 < budget["remaining_micros"] <= cap:
         refuse("shoal_allowance_exhausted")
     models, _ = api(SHOAL + "/v1/models", record.access_token)

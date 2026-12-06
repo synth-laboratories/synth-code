@@ -2,20 +2,18 @@
 
 The subagents pack supplies the side-agent and subagent panels through the
 ``synth_code.agent_panel`` entry-point group. The public edition is single-agent and
-ships without that pack, so the panel is resolved lazily: when the pack is absent, or
-the runtime announces the public edition, the terminal gets ``SingleAgentPanels``.
-The pack's presence is read with ``find_spec`` so a real failure inside a shipped pack
-(or stale entry-point metadata) still raises instead of silently degrading.
+ships without that pack. The build and the runtime must both allow side agents
+before the panel looks for a provider. Beta resolves its pack lazily so failures
+inside a shipped pack or stale entry-point metadata still surface.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from functools import cache
-from importlib.util import find_spec
 from typing import Any, Protocol
 
-from .edition import Edition, side_agents_available
+from .edition import Edition, Feature, feature_available, side_agents_available
 
 __all__ = [
     "SUBAGENTS_PACK",
@@ -103,7 +101,7 @@ class SingleAgentPanels:
 
 
 def subagents_shipped() -> bool:
-    return find_spec(SUBAGENTS_PACK) is not None
+    return feature_available(Feature.MULTI_AGENT)
 
 
 @cache

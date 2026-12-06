@@ -5,7 +5,7 @@ use crate::profiles::Profile;
 use crate::topology::NodePhase;
 use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::{EffectPhase, Input};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 const ITEMS_MAX: usize = 1000;
@@ -18,6 +18,7 @@ pub(crate) struct OwnerView {
     profile_revision: Option<String>,
     profile: Option<Profile>,
     checkpoint: Option<Checkpoint>,
+    context_usage: ContextUsage,
     nodes: Vec<Node>,
     pending_effects: Vec<PendingEffect>,
 }
@@ -36,6 +37,78 @@ struct Node {
     parent: String,
     class: String,
     state: String,
+}
+
+#[derive(Serialize)]
+struct ContextUsage {
+    reserved_context_bytes: Option<u64>,
+    last_report: Option<ContextReport>,
+}
+
+#[derive(Serialize)]
+struct ContextReport {
+    seq: u64,
+    input_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+fn reported_tokens(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .and_then(|encoded| encoded.parse().ok()))
+}
+
+fn context_usage(db: &Connection, run: &str) -> Result<ContextUsage> {
+    let reserved_context_bytes = db
+        .query_row(
+            "SELECT json_extract(payload,'$.context_ref.bytes') FROM events
+             WHERE run=?1 AND kind='turn.reserved' AND json_extract(payload,'$.role')='core'
+             ORDER BY seq DESC LIMIT 1",
+            [run],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let last_report = db
+        .query_row(
+            "WITH turns_report AS (
+                SELECT seq,json_extract(payload,'$.usage') AS usage FROM events
+                WHERE run=?1 AND kind='turn.finished'
+                  AND json_extract(payload,'$.role')='core'
+                  AND json_type(payload,'$.usage')='object'
+                ORDER BY seq DESC LIMIT 1
+             ), steps_report AS (
+                SELECT s.answered_seq AS seq,json_extract(s.receipt,'$.usage') AS usage
+                FROM turn_steps s JOIN turns t ON t.run=s.run AND t.id=s.turn
+                WHERE s.run=?1 AND t.role='core' AND s.answered_seq IS NOT NULL
+                  AND json_type(s.receipt,'$.usage')='object'
+                ORDER BY s.answered_seq DESC LIMIT 1
+             )
+             SELECT seq,
+                    usage -> '$.input_tokens',
+                    usage -> '$.input_tokens_details.cached_tokens',
+                    usage -> '$.output_tokens',
+                    usage -> '$.output_tokens_details.reasoning_tokens'
+             FROM (SELECT * FROM turns_report UNION ALL SELECT * FROM steps_report)
+             ORDER BY seq DESC LIMIT 1",
+            [run],
+            |row| {
+                Ok(ContextReport {
+                    seq: row.get(0)?,
+                    input_tokens: reported_tokens(row, 1)?,
+                    cached_tokens: reported_tokens(row, 2)?,
+                    output_tokens: reported_tokens(row, 3)?,
+                    reasoning_tokens: reported_tokens(row, 4)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(ContextUsage {
+        reserved_context_bytes,
+        last_report,
+    })
 }
 
 pub(crate) fn read(
@@ -108,6 +181,7 @@ pub(crate) fn read(
         profile_revision,
         profile,
         checkpoint,
+        context_usage: context_usage(db, run)?,
         nodes,
         pending_effects,
     }))

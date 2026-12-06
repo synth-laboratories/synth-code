@@ -1,0 +1,199 @@
+"""Project agent presentation receipts without changing transcript rows."""
+
+from __future__ import annotations
+
+import os
+from hashlib import blake2s
+from uuid import uuid4
+
+from . import ui_trace
+from .job_tray import JobRow
+from .view import fit_cells, sanitize_text
+
+
+class AgentUi:
+    def __init__(self) -> None:
+        self.revision = 0
+        self.presentation: dict = {}
+        self.pending: dict | None = None
+        self.positioned = None
+        self.can_undo = False
+        self._trace_scope: str | None = None
+
+    def observe(self, frame) -> None:
+        if frame["type"] == "history":
+            metadata = frame.get("state") or frame["history"]
+            if state := metadata.get("agent_ui"):
+                self._apply(state["revision"], state)
+        elif frame["type"] == "event":
+            event = frame["event"]
+            if event["kind"] == "agent.ui.changed" and (state := event["payload"].get("state")):
+                self._apply(event["seq"], state, event)
+
+    def _apply(self, revision: int, state: dict, event: dict | None = None) -> None:
+        if revision >= self.revision:
+            previous, presentation, pending = self.revision, self.presentation, self.pending
+            self.revision = revision
+            self.presentation = state["presentation"]
+            self.pending = state["pending"]
+            self.can_undo = state.get("undo_from", 0) > 0
+            if ui_trace.enabled():
+                self._trace_apply(previous, presentation, pending, state, event)
+
+    def _trace_apply(self, previous, presentation, pending, state, event):
+        actor = (event.get("actor_ref") or {}).get("kind") if event is not None else None
+        source = "pending" if pending else "ready" if previous else "unavailable"
+        target = "pending" if self.pending else "ready"
+        counts = {"panels": len(self.panels), "pills": len(self.presentation.get("pills", {}))}
+        fields = dict(source=source, target=target, revision=self.revision,
+                      previous_revision=previous, **counts)
+        if actor not in ("agent", "owner"):
+            ui_trace.emit("agent", "snapshot", **fields)
+            return
+        payload = event["payload"]
+        kind = actor + "_commit"
+        intent = self.pending["action"] if actor == "agent" and self.pending else payload
+        turn = event.get("turn")
+        if turn is not None:
+            if self._trace_scope is None:
+                # All attaches in a recorded session share its trace file.
+                # Independent test cases use different files even if their fixture IDs match.
+                self._trace_scope = os.environ.get(ui_trace.TRACE_PATH) or uuid4().hex
+            identity = f"{self._trace_scope}\x1f{event.get('run', '')}\x1f{turn}".encode()
+            turn_key = blake2s(identity, digest_size=16).hexdigest()
+        else:
+            turn_key = None
+        closed = state.get("closed", {})
+        view = intent.get("view") if intent["action"] == "panel" else None
+        reopened = view is not None and turn is not None and any(
+            closed.get(key) == turn for key in (intent["id"], f"{view['source']}:{view['view']}")
+        )
+        accepted = actor == "owner" and pending is not None and (
+            view is not None or intent["action"] == "layout" and intent.get("tiling") is not None
+        )
+        ui_trace.emit(
+            "agent", kind, **fields, intent=intent["action"], turn=turn_key,
+            expected_revision=intent.get("expected_revision"), reopened_closed=reopened,
+            presentation_changed=presentation != self.presentation,
+            accepted=accepted,
+            intent_matches_pending=accepted and all(
+                payload.get(key) == value for key, value in pending["action"].items()
+            ),
+        )
+
+    @property
+    def panels(self) -> dict:
+        return self.presentation.get("panels", {})
+
+    @property
+    def wide(self) -> bool:
+        return bool(self.panels) and self.presentation["tiling"] == "balanced"
+
+    def source_ids(self):
+        for panel in self.panels.values():
+            yield panel["source"]
+        follow = self.presentation.get("follow")
+        if follow and follow["kind"] == "job":
+            yield follow["id"]
+
+    def confirmation(self, width: int) -> str | None:
+        if self.pending is None:
+            return None
+        action = self.pending["action"]
+        detail = (
+            f"mount {action['view']['view']}"
+            if action["action"] == "panel"
+            else f"layout {action['tiling'] or 'undo'}"
+        )
+        prompt = f"Agent {detail}? [y/n] #{self.revision}"
+        return prompt if fit_cells(prompt, width) == prompt else None
+
+    def checklist(self, turn):
+        state = self.presentation.get("checklist")
+        if state is not None and state[0] == turn:
+            return state[1]
+        return None
+
+    def _tool_target(self, key):
+        target = self.presentation.get(key)
+        return (target["turn"], target["tool"]) if target else None
+
+    def _follow_tool(self):
+        follow = self.presentation.get("follow")
+        if follow and follow["kind"] == "tool":
+            target = follow["target"]
+            return target["turn"], target["tool"]
+        return None
+
+    def position(self, viewport) -> int | None:
+        """Apply the newest scroll intent once, after its row has been projected."""
+        focus = self.presentation.get("focus")
+        target = focus.get("sequence") if focus and "sequence" in focus else (
+            self._tool_target("focus") or self._follow_tool()
+        )
+        if target is None:
+            self.positioned = None
+            return None
+        intent = (target, self.presentation.get("focus"), self.presentation.get("follow"))
+        if self.positioned == intent:
+            return None
+        row = (
+            viewport.transcript.viewport_offset((target, 0)) if isinstance(target, int)
+            else viewport.transcript.tool_rows.get(target)
+        )
+        if row is None:
+            return None
+        self.positioned = intent
+        return viewport.visible_row(row)
+
+    def inline(self, host, timeline, width: int, limit: int, *, compact: bool) -> list:
+        if limit <= 0:
+            return []
+        if prompt := self.confirmation(width):
+            return [("status", prompt)]
+        rows = [
+            ("status", f"◆ Agent · {text}")
+            for text in self.presentation.get("pills", {}).values()
+        ]
+        if len(rows) >= limit:
+            return rows[:limit]
+        target = self._tool_target("expand") or self._follow_tool()
+        if target:
+            preview = ()
+            for event in reversed(timeline):
+                if event["kind"] not in {"tool.started", "tool.finished"}:
+                    continue
+                payload = event["payload"]
+                if (event.get("turn"), payload.get("tool_id")) != target:
+                    continue
+                block = (event.get("history_change") or {}).get("upsert") or {}
+                if event["kind"] == "tool.finished":
+                    preview = payload.get("preview", ())
+                if label := block.get("target") or payload.get("target"):
+                    rows.append(("status", f"Agent · {label}"))
+                    rows.extend(("muted", sanitize_text(line)) for line in preview[:limit])
+                    break
+        follow = self.presentation.get("follow")
+        if follow and follow["kind"] == "job" and (source := host.sources.get(follow["id"])):
+            if source.pack.manifest.id == "jobs":
+                job = JobRow.project(source.fact, source.live)
+                rows.append(("status", f"Agent · {job.summary}"))
+                rows.extend(("muted", sanitize_text(line)) for line in job.tail.splitlines()[-3:])
+        if compact:
+            rows.extend(self.panels_rows(host, width, limit - len(rows), compact=True))
+        return rows[:limit]
+
+    def panels_rows(self, host, width: int, limit: int, *, compact: bool = False) -> list:
+        if limit <= 0 or not self.panels:
+            return []
+        rows = []
+        size = max(1, limit // len(self.panels))
+        for panel in self.panels.values():
+            if len(rows) >= limit:
+                break
+            rows.append(("status", f"Agent · {panel['view']}"))
+            if size == 1:
+                continue
+            lines = host.single(panel["view"], panel["source"], width, size - 1, compact=compact)
+            rows.extend((line.style.value, line.text) for line in lines[:size - 1])
+        return rows[:limit]

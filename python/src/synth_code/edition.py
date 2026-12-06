@@ -168,9 +168,8 @@ FEATURE_MODULES: dict[Feature, str] = {
     # Delegated and side agents: the subagents pack is their surface (spawn, close, the
     # subagent-delegation guide); the public export omits it (§7 decision 2).
     Feature.MULTI_AGENT: "synth_code_plugins.subagents",
-    # Plugin packs (the runtime's EditionFeature::Plugins; skill pins are documents of the
-    # `skills` pack). The public runtime enables no pack; the beta-only hillclimb pack
-    # stands for the set the export omits.
+    # This capability gates persistent skill pins, which use the beta-only native
+    # `skills` capability. Public bundled source packs do not grant skill-pin writes.
     Feature.PLUGINS: "synth_code_plugins.hillclimb",
 }
 
@@ -261,6 +260,24 @@ FEATURE_SKILL_ACTIONS: dict[str, Feature] = {
 }
 
 
+# `job` actions that exist only where their feature is available. Detached Rex jobs
+# (launch, harbor, modal-attach, modal-logs and their status/stop/observe/follow
+# lifecycle) are public v0.0.2 (SYN-6289); `rex-view` jobs are stopped and read through
+# them. `record` and `snapshot` write research experiment observations into the run
+# journal, so they stay research-only.
+FEATURE_JOB_ACTIONS: dict[str, Feature] = {
+    "record": Feature.RESEARCH,
+    "snapshot": Feature.RESEARCH,
+}
+
+
+def require_job_action(verb: str) -> None:
+    """Refuse typed when this edition omits the feature a `job` action needs."""
+    feature = FEATURE_JOB_ACTIONS.get(verb)
+    if feature is not None and not feature_available(feature):
+        raise EditionUnavailable(feature)
+
+
 def require_skill_action(verb: str) -> None:
     """Refuse typed when this edition omits the feature a `skill` action needs."""
     feature = FEATURE_SKILL_ACTIONS.get(verb)
@@ -302,5 +319,5 @@ def command_available(name: str, edition: Edition) -> bool:
 
 
 def side_agents_available(edition: Edition) -> bool:
-    """Side-agent and subagent panels (F2/F3, panel requests) exist only in beta."""
-    return edition is not Edition.PUBLIC
+    """Side-agent panels require beta code and a beta runtime."""
+    return BUILD_EDITION is Edition.BETA and edition == Edition.BETA

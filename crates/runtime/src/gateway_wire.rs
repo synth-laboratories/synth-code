@@ -265,7 +265,7 @@ mod tests {
             (
                 Some(11),
                 Incoming::Gateway {
-                    command: GatewayCommand::Subscribe { after: 7 },
+                    command: GatewayCommand::Subscribe { after: 7, agent_ui: None },
                     ..
                 }
             )

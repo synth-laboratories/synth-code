@@ -30,7 +30,7 @@ use crate::{
     },
     step_settle::{AwaitingApprovalReceipt, AwaitingApprovalStatus, StepPark, park_step_turn, settle_cancelled, settle_steps},
     step_transport::{AdapterStepTransport, StepCancel, StepEvent, StepSink},
-    tool_registry::{ToolRegistry, ToolSurface},
+    tool_registry::ToolRegistry,
     turn_actor::{JobPhase, Steering, Turn, TurnMsg},
 };
 
@@ -149,7 +149,7 @@ pub(crate) async fn run_steps<T: StepTransport>(
         dispatch.context(),
         started.reservation,
     )?;
-    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let registry = ToolRegistry::with_terminals(turn.journal.surfaces().terminals.clone());
     let cancelled = AtomicBool::new(false);
     let mut stream = AdapterStream::default();
     stream.after = after;
@@ -284,6 +284,6 @@ fn frame(event: StepEvent) -> AdapterFrame {
         }
         StepEvent::ReasoningSummary { item, text } => AdapterFrame::ReasoningSummary { item, text },
         StepEvent::Progress { label } => AdapterFrame::Progress { label },
-        StepEvent::Retrying { fault } => AdapterFrame::Retrying { fault },
+        StepEvent::Retrying { fault, progress } => AdapterFrame::Retrying { fault, progress },
     }
 }

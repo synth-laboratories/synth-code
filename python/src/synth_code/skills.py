@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
+from importlib.resources import files
+from importlib.util import find_spec
 from pathlib import Path
 
 from . import edition
@@ -12,7 +15,15 @@ from .edition import EditionUnavailable, Feature, require_skill_action
 
 # Skills every edition offers, and the edition-gated ones with the feature they belong to.
 SHIPPED_SKILLS = ("synth-code", "rex")
+_GLYPH_PACK = "synth_code_plugins.glyph"
+_GLYPH_SKILLS = ("glyph-emit", "glyph-views", "glyph-sources", "tui-control")
 FEATURE_SKILLS: dict[str, Feature] = {"subagent-delegation": Feature.MULTI_AGENT}
+
+_REX_GUIDE = """
+## Open cited evidence in Rex
+- Open a specific saved event in an explicitly selected Rex session and pane (required for background/non-interactive processes):
+  `synth-code --workspace PATH --run RUN rex SEQ --session SESSION_ID --block BLOCK_ID`
+"""
 
 # The built-in guide, one line or section per entry. An entry names the features its
 # commands need; an edition renders only the entries whose features it ships, so the public
@@ -54,11 +65,7 @@ Read the installed guide at any time with `synth-code skill show` (or `/skills r
     ),
     (
         frozenset(),
-        """
-## Open cited evidence in Rex
-- Open a specific saved event in an explicitly selected Rex session and pane (required for background/non-interactive processes):
-  `synth-code --workspace PATH --run RUN rex SEQ --session SESSION_ID --block BLOCK_ID`
-""",
+        _REX_GUIDE if sys.platform == "darwin" else "",
     ),
     (
         frozenset({Feature.RESEARCH}),
@@ -162,7 +169,8 @@ def rex(args, workspace):
 
 def available_skills() -> tuple[str, ...]:
     """Skills this edition offers; a gated skill appears only where its feature ships."""
-    return SHIPPED_SKILLS + tuple(
+    glyph_skills = _GLYPH_SKILLS if find_spec(_GLYPH_PACK) is not None else ()
+    return SHIPPED_SKILLS + glyph_skills + tuple(
         name for name, feature in FEATURE_SKILLS.items() if edition.feature_available(feature)
     )
 
@@ -174,6 +182,8 @@ def guide(name):
         return general_guide()
     if name == "rex":
         return rex(["show"], None)
+    if name in _GLYPH_SKILLS and find_spec(_GLYPH_PACK) is not None:
+        return files(_GLYPH_PACK).joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
     if name == "subagent-delegation":
         return (Path(__file__).parent / "guides/subagent-delegation/SKILL.md").read_text(
             encoding="utf-8"
@@ -245,7 +255,7 @@ def action(client, verb, name=None, workspace=None, operation=None):
         return guide(name)
     if verb in ("preview", "setup"):
         return setup_one(workspace, name, preview=verb == "preview")
-    if verb not in ("pin", "unpin") or name not in ("synth-code", "rex"):
+    if verb not in ("pin", "unpin") or name not in (*SHIPPED_SKILLS, *_GLYPH_SKILLS):
         raise ValueError("Unknown skill operation")
     key = "skill-" + name
     prior = latest(client, client.run, key)

@@ -1,4 +1,4 @@
-"""Verify the selected Synth Code v0.0.1 assets before or after publication.
+"""Verify the selected Synth Code v0.0.2 assets before or after publication.
 
 The public edition is proven by ``BUILD_EDITION = Edition.PUBLIC`` in
 ``synth_code/edition.py`` and by the native manifest ``scripts/package.py`` writes and
@@ -24,6 +24,11 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+try:
+    import backend_wheels
+except ModuleNotFoundError:
+    from scripts import backend_wheels
+
 __all__ = [
     "PublishRefusal",
     "PublishRefused",
@@ -37,8 +42,7 @@ __all__ = [
 
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
-VERSION = "0.0.1"
-# GitHub permanently reserves v0.0.1 from the deleted immutable release.
+VERSION = "0.0.2"
 TAG = f"{PROJECT}-v{VERSION}"
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
@@ -65,7 +69,8 @@ QUALIFICATION_HOOKS = (
     b"SYNTH_CODE_EXIT_BEFORE_STREAM_PROJECTION",
 )
 MAX_MEMBERS = 512
-MAX_BYTES = 32 * 1024 * 1024
+# A platform wheel includes its runtime and the three lock-verified companion wheels.
+MAX_BYTES = 64 * 1024 * 1024
 # Multi-wheel manifest. The string `synth-code.publish-manifest.v2` already named the
 # single-wheel shape (one `wheel` object); that shape and anything older is refused with
 # `publish_manifest_schema_unsupported`, never read: no v0.0.1 asset was published with it.
@@ -309,22 +314,31 @@ def export_matcher(export_tree: Path):
     root = str((export_tree / EXPORT_PACKAGE_ROOT).resolve())
     if root not in sys.path:
         sys.path.insert(0, root)
+    previous_bytecode_setting = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         from package import PackageRefused, require_wheel_matches_export
     except ImportError as error:
         raise PublishRefused(
             PublishRefusal.EXPORT_HELPER_UNAVAILABLE, "export_match", f"scripts/package.py: {error}"
         ) from error
+    finally:
+        sys.dont_write_bytecode = previous_bytecode_setting
     return PackageRefused, require_wheel_matches_export
 
 
-def python_files(entries: dict[str, tuple[bytes, int]]) -> dict[str, bytes]:
+def python_files(entries: dict[str, tuple[bytes, int]], platform: str) -> dict[str, bytes]:
     """Package files every platform wheel must share: no dist-info, no native runtime."""
-    return {
+    files = {
         name: data
         for name, (data, _) in entries.items()
         if not name.split("/", 1)[0].endswith(".dist-info") and not name.startswith(NATIVE_PREFIX)
     }
+    try:
+        backend_wheels.verify(files, platform, f"synth_code-{VERSION}")
+    except backend_wheels.BackendWheelRefused as error:
+        raise PublishRefused(PublishRefusal.WHEEL_NOT_FROM_EXPORT, f"backend_wheels:{platform}", str(error)) from error
+    return files
 
 
 def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]]:
@@ -429,6 +443,14 @@ def verify(
         "manifest",
         f"{sha(raw)} != selected {manifest_sha256}",
     )
+    manifest = verify_assets(assets, raw, export_tree=export_tree)
+    if repo is not None:
+        verify_source(repo, tag, manifest["public_commit"], manifest["public_tree"])
+    return manifest
+
+
+def verify_assets(assets: Path, raw: bytes, *, export_tree: Path | None = None) -> dict:
+    """Verify manifest contents and wheel bytes before recording the manifest."""
     manifest, wheels = parse_manifest(raw)
     present = sorted(path.name for path in assets.glob("*.whl"))
     refuse_unless(
@@ -437,8 +459,12 @@ def verify(
         "assets",
         f"present {present}",
     )
-    contents = {w.platform: python_files(verify_wheel(assets, w)) for w in wheels}
-    (first, reference), *rest = contents.items()
+    contents = {w.platform: python_files(verify_wheel(assets, w), w.platform) for w in wheels}
+    source_contents = {
+        platform: {name: data for name, data in files.items() if not backend_wheels.is_companion(name)}
+        for platform, files in contents.items()
+    }
+    (first, reference), *rest = source_contents.items()
     for platform, files in rest:
         differ = sorted(n for n in set(files) | set(reference) if files.get(n) != reference.get(n))
         refuse_unless(
@@ -451,13 +477,14 @@ def verify(
         package_refused, require_wheel_matches_export = export_matcher(export_tree)
         for platform, files in contents.items():
             try:
-                require_wheel_matches_export({n: (d, 0o644) for n, d in files.items()}, export_tree)
+                require_wheel_matches_export(
+                    {n: (d, 0o644) for n, d in files.items()}, export_tree,
+                    platform=platform, distribution=f"synth_code-{VERSION}",
+                )
             except package_refused as error:
                 raise PublishRefused(
                     PublishRefusal.WHEEL_NOT_FROM_EXPORT, f"export_match:{platform}", str(error)
                 ) from error
-    if repo is not None:
-        verify_source(repo, tag, manifest["public_commit"], manifest["public_tree"])
     return manifest
 
 

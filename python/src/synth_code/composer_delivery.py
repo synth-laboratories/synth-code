@@ -116,7 +116,7 @@ class ComposerDelivery:
                     restored = self.waiting.popleft()
                     changed = True
             elif entry.retry_count:
-                status = RETRY_STATUS
+                status = f"{RETRY_STATUS} {entry.retry_count}/{len(RETRY_DELAYS_MS)}"
 
         if self.waiting and self.active is None:
             entry = self.waiting[0]

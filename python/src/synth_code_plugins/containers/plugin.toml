@@ -1,0 +1,80 @@
+id = "containers"
+version = "1.0.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "subprocess"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "containers"
+dialect = "containers-state"
+dialect_version = 1
+schema_ref = "containers-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "containers-panel"
+sources = ["containers"]
+
+[[views]]
+id = "containers-pill"
+panel = "containers-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "containers-status"
+panel = "containers-panel"
+density = "full"
+primitive = "metrics"
+
+[tool]
+name = "containers_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "containers-status-input"
+output_schema_ref = "containers-status-output"
+
+[[tool.verbs]]
+id = "start"
+approval = "mutate"
+input_schema_ref = "containers-start-input"
+output_schema_ref = "containers-rollout-output"
+
+[[tool.verbs]]
+id = "attach"
+approval = "read"
+input_schema_ref = "containers-rollout-input"
+output_schema_ref = "containers-rollout-output"
+
+[[tool.verbs]]
+id = "logs"
+approval = "read"
+input_schema_ref = "containers-logs-input"
+output_schema_ref = "containers-logs-output"
+
+[[tool.verbs]]
+id = "checkpoints"
+approval = "read"
+input_schema_ref = "containers-rollout-input"
+output_schema_ref = "containers-checkpoints-output"
+
+[[tool.verbs]]
+id = "stop"
+approval = "mutate"
+input_schema_ref = "containers-rollout-input"
+output_schema_ref = "containers-rollout-output"
+
+[[tool.verbs]]
+id = "fork"
+approval = "mutate"
+input_schema_ref = "containers-fork-input"
+output_schema_ref = "containers-rollout-output"

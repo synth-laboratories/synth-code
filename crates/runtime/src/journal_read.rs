@@ -44,7 +44,7 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                         .required(Some(run), "surface_view_required")
                 })?;
                 crate::surface::authorize_view(db, run, token, &lookup.source, view)?;
-                crate::surface::source_snapshot(db, run, lookup)
+                crate::surface::scoped_snapshot(db, run, lookup)
             }
             Command::SourceEvents(events) => {
                 crate::surface::authorize_view(db, run, token, &events.source, &events.view_id)?;

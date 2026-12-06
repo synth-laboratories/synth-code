@@ -19,7 +19,16 @@ class MessagePhase(StrEnum):
     FINAL = "final"
 
 
-class ToolKind(StrEnum):
+class _DisplayState(StrEnum):
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            return cls.UNKNOWN
+        return None
+
+
+class ToolKind(_DisplayState):
+    UNKNOWN = "?"
     COMMAND = "command"
     READ = "read"
     SEARCH = "search"
@@ -30,7 +39,8 @@ class ToolKind(StrEnum):
     AGENT = "agent"
 
 
-class ToolOutcome(StrEnum):
+class ToolOutcome(_DisplayState):
+    UNKNOWN = "?"
     COMPLETED = "completed"
     FAILED = "failed"
     DECLINED = "declined"
@@ -61,6 +71,66 @@ class MessageCompleted:
             _text(payload, "text"),
             stream_final,
         )
+
+
+class LiveStreamKind(StrEnum):
+    MESSAGE_DELTA = "message.delta"
+    REASONING_DELTA = "reasoning.delta"
+    TOOL_OUTPUT = "tool.output"
+    SNAPSHOT = "turn.live_snapshot"
+
+
+_LIVE_KINDS = {kind.value: kind for kind in LiveStreamKind}
+
+
+@dataclass(frozen=True, slots=True)
+class TextDelta:
+    kind: LiveStreamKind
+    identity: str
+    phase: MessagePhase | None
+    offset: int
+    text: str
+
+    @classmethod
+    def decode(cls, frame: Mapping[str, object], kind: LiveStreamKind) -> TextDelta:
+        offset = frame["offset"]
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid live UTF-8 offset")
+        match kind:
+            case LiveStreamKind.MESSAGE_DELTA:
+                return cls(
+                    kind, _text(frame, "message_id"), MessagePhase(_text(frame, "phase")),
+                    offset, _text(frame, "text"),
+                )
+            case LiveStreamKind.REASONING_DELTA:
+                return cls(kind, _text(frame, "item"), None, offset, _text(frame, "text"))
+            case LiveStreamKind.TOOL_OUTPUT:
+                return cls(kind, _text(frame, "tool_id"), None, offset, _text(frame, "chunk"))
+            case _:
+                raise ValueError(f"Invalid nested live transcript stream {kind}")
+
+
+@dataclass(frozen=True, slots=True)
+class LiveSnapshot:
+    sequence: int
+    part: int
+    final: bool
+    streams: tuple[TextDelta, ...]
+
+    @classmethod
+    def decode(cls, frame: Mapping[str, object]) -> LiveSnapshot:
+        sequence, part, final = frame["sequence"], frame["part"], frame["final"]
+        if (
+            type(sequence) is not int
+            or type(part) is not int
+            or part < 0
+            or type(final) is not bool
+        ):
+            raise ValueError("Invalid active turn snapshot header")
+        decoded = tuple(
+            TextDelta.decode(stream, LiveStreamKind(stream["kind"])) for stream in frame["streams"]
+        )
+        return cls(sequence, part, final, decoded)
 
 
 @dataclass(slots=True)
@@ -105,37 +175,29 @@ class LiveTranscript:
 
     def observe(self, frame: Mapping[str, object], after: int) -> None:
         self._order += 1
-        kind = frame["kind"]
-        if kind == "turn.live_snapshot":
-            self._snapshot(frame, after)
+        kind = _LIVE_KINDS.get(frame["kind"])
+        if kind is None:
             return
-        self._observe_delta(frame, after)
+        turn = _text(frame, "turn")
+        if kind is LiveStreamKind.SNAPSHOT:
+            self._snapshot(turn, LiveSnapshot.decode(frame), after)
+        else:
+            self._observe_delta(turn, TextDelta.decode(frame, kind), after)
 
-    def _observe_delta(self, frame: Mapping[str, object], after: int) -> None:
-        match frame["kind"]:
-            case "message.delta":
-                key = (_text(frame, "turn"), _text(frame, "message_id"))
-                phase = MessagePhase(_text(frame, "phase"))
-                if ("message", key[1]) not in self._sealed.get(key[0], ()):
-                    self._append(
-                        self.messages, key, after, phase, frame["offset"], _text(frame, "text")
-                    )
-            case "reasoning.delta":
-                key = (_text(frame, "turn"), _text(frame, "item"))
-                if ("reasoning", key[1]) not in self._sealed.get(key[0], ()):
-                    self._append(
-                        self.reasoning, key, after, None, frame["offset"], _text(frame, "text")
-                    )
-            case "tool.output":
-                key = (_text(frame, "turn"), _text(frame, "tool_id"))
-                if ("tool", key[1]) not in self._sealed.get(key[0], ()):
-                    self._append(
-                        self.tools, key, after, None, frame["offset"], _text(frame, "chunk")
-                    )
+    def _observe_delta(self, turn: str, delta: TextDelta, after: int) -> None:
+        match delta.kind:
+            case LiveStreamKind.MESSAGE_DELTA:
+                stream_kind, streams = "message", self.messages
+            case LiveStreamKind.REASONING_DELTA:
+                stream_kind, streams = "reasoning", self.reasoning
+            case LiveStreamKind.TOOL_OUTPUT:
+                stream_kind, streams = "tool", self.tools
+            case _:
+                raise ValueError(f"Invalid live transcript delta {delta.kind}")
+        if (stream_kind, delta.identity) not in self._sealed.get(turn, ()):
+            self._append(streams, (turn, delta.identity), after, delta.phase, delta.offset, delta.text)
 
     def _append(self, streams, key, after, phase, offset, text) -> None:
-        if type(offset) is not int or offset < 0:
-            raise ValueError("Invalid live UTF-8 offset")
         if not text:
             return
         pending = streams.get(key)
@@ -149,27 +211,17 @@ class LiveTranscript:
             # receipt can fill the gap and provide the message or tool body.
             streams.pop(key)
 
-    def _snapshot(self, frame, after: int) -> None:
-        turn = _text(frame, "turn")
-        sequence, part, final = frame["sequence"], frame["part"], frame["final"]
-        if (
-            type(sequence) is not int
-            or type(part) is not int
-            or part < 0
-            or type(final) is not bool
-        ):
-            raise ValueError("Invalid active turn snapshot header")
+    def _snapshot(self, turn: str, snapshot: LiveSnapshot, after: int) -> None:
+        sequence, part = snapshot.sequence, snapshot.part
         if part == 0:
             self._discard_turn(turn)
             self._snapshots[turn] = (sequence, 0)
         if self._snapshots.get(turn) != (sequence, part):
             raise ValueError(f"Discontinuous active snapshot for turn {turn}")
-        for stream in frame["streams"]:
-            if stream["kind"] not in {"message.delta", "reasoning.delta", "tool.output"}:
-                raise ValueError(f"Invalid active stream for turn {turn}")
+        for stream in snapshot.streams:
             self._order += 1
-            self._observe_delta({**stream, "turn": turn}, after)
-        if final:
+            self._observe_delta(turn, stream, after)
+        if snapshot.final:
             del self._snapshots[turn]
         else:
             self._snapshots[turn] = (sequence, part + 1)
@@ -184,23 +236,45 @@ class LiveTranscript:
                     del streams[key]
 
     def commit(self, event) -> None:
-        kind = event["kind"]
-        if kind not in {"message.completed", "reasoning.summary", "tool.finished", "turn.finished"}:
+        # The terminal supplies its already-decoded event. Older fixture and pack
+        # callers can still provide the minimal wire receipt used for sealing.
+        from .renderer_events import (
+            ReasoningSummary,
+            RenderEvent,
+            ToolFinished,
+            TurnFinished,
+        )
+
+        if isinstance(event, RenderEvent):
+            turn = event.turn
+            match event.transcript:
+                case MessageCompleted(message_id=key):
+                    self._seal(turn, "message", key, self.messages)
+                case ReasoningSummary(item=key):
+                    self._seal(turn, "reasoning", key, self.reasoning)
+                case ToolFinished(tool_id=key):
+                    self._seal(turn, "tool", key, self.tools)
+                case TurnFinished():
+                    self._finish_turn(turn)
             return
-        turn, payload = event["turn"], event["payload"]
-        if kind == "turn.finished":
-            self._discard_turn(turn)
-            self._snapshots.pop(turn, None)
-            self._sealed.pop(turn, None)
-            return
-        stream_kind, identity, streams = {
-            "message.completed": ("message", "message_id", self.messages),
-            "reasoning.summary": ("reasoning", "item", self.reasoning),
-            "tool.finished": ("tool", "tool_id", self.tools),
-        }[kind]
-        key = payload[identity]
+        match event["kind"]:
+            case "message.completed":
+                self._seal(event["turn"], "message", event["payload"]["message_id"], self.messages)
+            case "reasoning.summary":
+                self._seal(event["turn"], "reasoning", event["payload"]["item"], self.reasoning)
+            case "tool.finished":
+                self._seal(event["turn"], "tool", event["payload"]["tool_id"], self.tools)
+            case "turn.finished":
+                self._finish_turn(event["turn"])
+
+    def _finish_turn(self, turn: str) -> None:
+        self._discard_turn(turn)
+        self._snapshots.pop(turn, None)
+        self._sealed.pop(turn, None)
+
+    def _seal(self, turn: str, stream_kind: str, key: str, streams) -> None:
         pending = streams.pop((turn, key), None)
-        if pending is not None and kind == "message.completed":
+        if pending is not None and stream_kind == "message":
             self.stream_anchors.record(turn, key, pending.after)
         self._sealed.setdefault(turn, set()).add((stream_kind, key))
 

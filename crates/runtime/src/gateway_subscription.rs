@@ -33,6 +33,7 @@ pub(super) const LIVE_BACKLOG_MAX: u64 = 128;
 const PUSH_QUEUE_MAX: usize = 1;
 
 pub(super) struct Subscription {
+    pub(super) terminal: Option<std::sync::Arc<crate::surface::agent_ui::Policy>>,
     gateway: Gateway,
     run: String,
     viewer: Option<String>,
@@ -237,6 +238,7 @@ impl Subscription {
             .stream(initial),
         );
         Ok(Self {
+            terminal: None,
             gateway,
             run,
             viewer,

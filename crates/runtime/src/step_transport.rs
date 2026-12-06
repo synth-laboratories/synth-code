@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use crate::{
-    adapter_frames::{Message, MessagePhase, StepFrame},
+    adapter_frames::{Message, MessagePhase, RetryProgress, StepFrame},
     budgets::LIMITS,
     fault::{FaultCode, ProviderFault},
     provider_session::ProviderSession,
@@ -56,6 +56,7 @@ pub(crate) enum StepEvent {
     },
     Retrying {
         fault: ProviderFault,
+        progress: RetryProgress,
     },
 }
 
@@ -233,8 +234,12 @@ impl<S: StepSink> AdapterStepTransport<S> {
         request: &RawValue,
         idempotency_key: &str,
     ) -> Result<StepReceipt, StepTransportError> {
-        let mut line = Vec::with_capacity(request.get().len() + 1);
-        line.extend_from_slice(request.get().as_bytes());
+        // Raw JSON in a tool schema can retain physical newlines. The adapter
+        // reads one NDJSON line, so normalize the full envelope before framing it.
+        let framed = crate::provider_receipt::canonical(&request)
+            .map_err(|error| StepTransportError::Protocol { cause: format!("step_request_frame: {error}") })?;
+        let mut line = Vec::with_capacity(framed.get().len() + 1);
+        line.extend_from_slice(framed.get().as_bytes());
         line.push(b'\n');
         time::timeout(REQUEST_WRITE_TIMEOUT, session.input.write_all(&line))
             .await
@@ -297,13 +302,13 @@ impl<S: StepSink> AdapterStepTransport<S> {
                 StepFrame::ReasoningSummary { item, text } => StepEvent::ReasoningSummary { item, text },
                 StepFrame::Progress { label } => StepEvent::Progress { label },
                 StepFrame::AgentTool { .. } => return Err(StepTransportError::AgentToolNotAvailable),
-                StepFrame::Retrying { fault } => {
+                StepFrame::Retrying { fault, progress } => {
                     if !fault.retryable {
                         return Err(StepTransportError::Protocol {
                             cause: "retry_notification_without_retry_authority".to_owned(),
                         });
                     }
-                    StepEvent::Retrying { fault }
+                    StepEvent::Retrying { fault, progress }
                 }
             };
             self.sink

@@ -56,3 +56,32 @@ The Rex model treats `DefinitelyAbsent` as a conclusive inspection outcome
 even in the presence of delayed execution. It assumes compare-and-close at
 effect execution, so a rename between dispatch and execution still prevents
 the close. The protocol requires proof of both properties from the adapter.
+
+## Terminal observations
+
+The [mode table](ui_mode.toml) covers composer entry, picker navigation, confirmed
+selection, asynchronous catalogue updates, Escape and interrupt. The
+[approval table](ui_approval.toml) covers queue refresh, card and full-diff views,
+stale previews, approval and denial. Keyboard decisions require the same
+effect and digest that the terminal painted. The [agent UI table](ui_agent.toml)
+covers revisioned receipts, confirmation, protected paint and the panel, pill
+and turn budgets. The daemon effect lifecycle remains in [effect.ioa.toml](effect.ioa.toml).
+
+Pytest checks the actual observations produced by each test at teardown.
+For coverage across a suite, use `pytest --ui-spec-trace <fresh.ndjson>`.
+The standalone qualification runner checks replay traces and retains each
+group's coverage alongside its receipt. The public agent UI replay writes
+`ui-spec.ndjson` together with its terminal frames and checks both successful
+mutations and typed refusals.
+
+To inspect an existing trace, run `python scripts/check_ui_spec.py --layer replay <trace.ndjson>`.
+The command fails on an empty trace or an illegal observation. Observations
+contain state names, counters and boolean witnesses. Input text, file contents
+and approval digests stay out of the trace.
+
+The existing standalone nightly command `python scripts/sim_nightly.py --out <dir>`
+writes `ui-spec-coverage.json` for each run. Pass retained test and replay traces
+with repeatable `--test-ui-trace` and `--replay-ui-trace` options. The report lists
+reached and missing transitions per layer. A layer that supplies no observations
+has zero coverage, and an illegal simulated-user transition fails the session
+even when its user goal passes.

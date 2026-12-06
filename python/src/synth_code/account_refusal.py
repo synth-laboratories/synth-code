@@ -58,7 +58,32 @@ def account_refusal(error: BaseException) -> AccountRefusalPayload | None:
     adapter = next((e for e in chain if isinstance(e, AdapterError)), None)
     authority = next((e for e in chain if isinstance(e, AuthorityRefused)), None)
     if adapter is None and authority is None:
-        return None
+        sdk_err = next(
+            (
+                e
+                for e in chain
+                if type(e).__name__ == "SynthError"
+                and (type(e).__module__ or "").startswith("synth_ai")
+            ),
+            None,
+        )
+        if sdk_err is None:
+            return None
+        detail = str(sdk_err)
+        low = detail.lower()
+        code = (
+            "invalid_api_base_url"
+            if any(k in low for k in ("url", "scheme", "host", "invalid"))
+            else "account_sdk_error"
+        )
+        return {
+            "code": code,
+            "service": SERVICE,
+            "stage": "account_client",
+            "upstream_status": None,
+            "cause": detail,
+            "hint": "Check SYNTH_API_BASE_URL and Synth account configuration, then retry.",
+        }
     if adapter is not None:
         code = adapter.code
         hint = _HINTS.get(exception_fault(adapter).code, _DEFAULT_HINT)

@@ -48,6 +48,8 @@ fn stale_attempt_observation_is_superseded_without_commit() -> Result<()> {
     let state = std::env::temp_dir().join(format!("rex-supersede-{}", std::process::id()));
     std::fs::DirBuilder::new().mode(0o700).create(&state)?;
     let target = SourceView {
+        revision: None,
+        trial: None,
         source_id: "fixture-progress".into(),
         view_id: "fixture-dock".into(),
         session_id: "session:session-1".into(),

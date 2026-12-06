@@ -8,12 +8,16 @@ from itertools import islice
 from typing import Any
 
 from synth_code_plugins._sdk.contracts import JsonObject
+from synth_code_plugins._sdk.discovery import bundled_entries
 from synth_code_plugins._sdk.pack import Pack
 from synth_code_plugins._sdk.schemas import SchemaCatalog
 from synth_code_plugins._sdk.tools import PackLoadError
 from synth_code_plugins._sdk.tools import packs as bundled_packs
 
+from .job_surface import JOB_PACKS, project_job
+from .job_tray import TERMINAL
 from .transcript_rows import RowOverlay
+from .view import fit_cells
 from .views import (
     Cursor,
     CursorBinding,
@@ -83,6 +87,8 @@ class Source:
     revision: int | None = None
     tail: str = ""
     next_offset: int = 0
+    progress_high_water: int | None = None
+    progress_mismatch: bool = False
 
     def validate(self, identity: str, payload: object) -> JsonObject:
         data = _object(payload)
@@ -143,12 +149,13 @@ class SurfaceHost:
         self, packs: Iterable[Pack] | None = None, *, run: str | None = None
     ) -> None:
         self.run = run
+        self._history_pills: dict[tuple[str, str, str, str], tuple[str, str]] = {}
         self.failures: list[PackLoadError] = []
-        self.packs = (
-            bundled_packs(failed=self.failures)
-            if packs is None
-            else {pack.manifest.id: pack for pack in islice(packs, _MAX_PACKS)}
+        self._unloaded = (
+            {entry.name for entry in bundled_entries("synth_code.bundled_packs")}
+            if packs is None else set()
         )
+        self.packs = {pack.manifest.id: pack for pack in islice(packs or (), _MAX_PACKS)}
         self._renderers = {
             view.id: self._render(pack, view.id)
             for pack in self.packs.values()
@@ -170,10 +177,10 @@ class SurfaceHost:
         def render(content: Payload, context: RenderContext):
             if content.plugin != pack.manifest.id:
                 raise ValueError("Mounted view belongs to a different pack")
-            return render_content(
-                pack.present(view_id, content.fact, content.live, context.selected_key),
-                context,
-            )
+            if pack.responsive is not None:
+                return pack.responsive(view_id, content.fact, content.live, context)
+            widget = pack.present(view_id, content.fact, content.live, context.selected_key)
+            return render_content(widget, context)
 
         return render
 
@@ -193,6 +200,7 @@ class SurfaceHost:
                 Density(mount["density"]),
                 consumes=_binding(mount.get("consumes")),
                 emits=_binding(mount.get("emits")),
+                full_rows=mount.get("full_rows"),
             )
         cursors = tuple(
             Cursor(_identity(channel), _identity(key))
@@ -249,7 +257,16 @@ class SurfaceHost:
 
     def registration(self, payload: dict[str, Any]) -> Source | None:
         identity = _identity(payload["source"])
-        pack = self.packs.get(payload["plugin"])
+        plugin = _identity(payload["plugin"])
+        if plugin in self._unloaded:
+            self._unloaded.remove(plugin)
+            loaded = bundled_packs(include={plugin}, failed=self.failures)
+            self.packs.update(loaded)
+            for pack in loaded.values():
+                for view in pack.manifest.views:
+                    self._renderers[view.id] = self._render(pack, view.id)
+            self.engine = ViewEngine(self._renderers)
+        pack = self.packs.get(plugin)
         if pack is None:
             return None
         if identity in self.sources:
@@ -348,7 +365,10 @@ class SurfaceHost:
                 elif kind == "source.fact":
                     return
                 elif kind == "source.health":
-                    source.health = Health(body["state"])
+                    health = Health(body["state"])
+                    if source.health == health:
+                        return
+                    source.health = health
                 else:
                     self._frame(source, identity, _object(body["frame"]))
             if source is not None:
@@ -362,7 +382,22 @@ class SurfaceHost:
     def _latest(source: Source, identity: str, frame: dict[str, Any]) -> None:
         revision = _sequence(frame["revision"])
         if source.revision is None or revision > source.revision:
-            source.live = source.validate(identity, frame["payload"])
+            live = source.validate(identity, frame["payload"])
+            plugin = source.pack.manifest.id
+            if plugin in JOB_PACKS:
+                counter = "ended" if plugin == "glyph" else "completed"
+                previous, current = source.progress_high_water, live.get(counter)
+                regression = previous is not None and current is not None and current < previous
+                terminal = source.live.get("status") in TERMINAL
+                terminal_regression = terminal and live.get("status") not in TERMINAL
+                if regression or terminal_regression:
+                    source.progress_mismatch = True
+                    source.revision = revision
+                    return
+                if current is not None:
+                    source.progress_high_water = current
+                source.progress_mismatch = False
+            source.live = live
             source.revision = revision
 
     def _frame(self, source: Source, identity: str, frame: dict[str, Any]) -> None:
@@ -402,10 +437,12 @@ class SurfaceHost:
         compact: bool = False,
         consumes: CursorBinding | None = None,
         cursors: tuple[Cursor, ...] | None = None,
+        full_rows: int | None = None,
     ):
         slot = Slot.INLINE if compact else Slot.REX_RIGHT
         mount = ViewMount(
-            view, source, slot, Density.COMPACT if compact else Density.FULL, consumes
+            view, source, slot, Density.COMPACT if compact else Density.FULL, consumes,
+            full_rows=full_rows,
         )
         layout = Layout(
             self.layout.revision,
@@ -431,22 +468,57 @@ class SurfaceHost:
                 result[mount.source_id] = source.snapshot()
         return result
 
+    def _job_pin(self, binding, width: int, live_turns: Mapping | None):
+        turn, _, source_id, view = binding
+        source = self.sources.get(source_id)
+        if source is None or not view.endswith("-pill"):
+            return None
+        plugin = source.pack.manifest.id
+        if plugin not in JOB_PACKS or (live_turns is None and plugin != "jobs"):
+            return None
+        cached = self._history_pills.get(binding)
+        if cached is not None and live_turns is not None and turn not in live_turns:
+            style, label = cached
+            marker = " · live in tray"
+            if style == "status":
+                return style, fit_cells(label, max(0, width - len(marker))) + fit_cells(marker, width)
+            return style, fit_cells(label, width)
+        if not (source.fact or source.live):
+            return None
+        row = project_job(plugin, source.fact, source.live)
+        style = "tool" if row.state in TERMINAL else "status"
+        label = row.pill
+        if source.progress_mismatch:
+            label = "? mismatch · " + label
+        self._history_pills[binding] = style, label
+        if live_turns is not None and turn not in live_turns and style == "status":
+            marker = " · live in tray"
+            return style, fit_cells(label, max(0, width - len(marker))) + fit_cells(marker, width)
+        return style, fit_cells(label, width)
+
     def pin_rows(
-        self, rows: Sequence, anchors: Mapping, width: int, group_rows: dict[str, int]
+        self, rows: Sequence, anchors: Mapping, width: int, group_rows: dict[str, int],
+        *, live_turns: Mapping | None = None,
     ) -> tuple[Sequence, dict[str, int], PinPositions]:
         pins = self.pin_bindings()
+        for binding in self._history_pills.keys() - set(pins):
+            del self._history_pills[binding]
         if not pins or not anchors:
             return rows, group_rows, PinPositions()
         positions: dict[int, list] = {}
         for turn, tool, source, view in pins:
             index = anchors.get((turn, tool))
             if index is not None:
-                positions.setdefault(index, []).extend(
-                    (line.style.value, "    " + line.text)
-                    for line in self.single(
-                        view, source, max(1, width - 4), 1, compact=True
+                binding = turn, tool, source, view
+                if pill := self._job_pin(binding, max(1, width - 4), live_turns):
+                    positions.setdefault(index, []).append((pill[0], "    " + pill[1]))
+                else:
+                    positions.setdefault(index, []).extend(
+                        (line.style.value, "    " + line.text)
+                        for line in self.single(
+                            view, source, max(1, width - 4), 1, compact=True
+                        )
                     )
-                )
         pin_positions = PinPositions(tuple(
             (anchor, len(pills)) for anchor, pills in sorted(positions.items()) if pills
         ))

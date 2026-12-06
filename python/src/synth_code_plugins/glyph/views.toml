@@ -1,0 +1,111 @@
+[job]
+name = "Job"
+icon = "◆"
+role = "brand"
+pill = ["ended", "planned"]
+[job.tiers]
+48 = ["ended", "planned", "running"]
+80 = ["ended", "planned", "running", "queued"]
+96 = ["ended", "planned", "running", "queued", "means score"]
+
+[harbor]
+name = "Harbor"
+icon = "⚓"
+role = "brand"
+pill = ["ended", "planned"]
+[harbor.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "termination error"]
+96 = ["ended", "planned", "judged", "recorded steps", "means score"]
+
+[containers]
+name = "Containers"
+icon = "▣"
+role = "brand"
+pill = ["ended", "planned"]
+[containers.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "recorded rollouts"]
+96 = ["ended", "planned", "judged", "recorded rollouts", "means score"]
+[containers.widgets]
+96 = ["lanes", "craftax-map"]
+
+[gelo]
+name = "Hillclimb GELO"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[gelo.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "means reward"]
+96 = ["ended", "planned", "judged", "means reward", "means score"]
+
+[ohco]
+name = "Hillclimb OHCO"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[ohco.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "means reward"]
+96 = ["ended", "planned", "judged", "means reward", "means score"]
+
+[mapo]
+name = "Hillclimb MAPO"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[mapo.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "means reward"]
+96 = ["ended", "planned", "judged", "means reward", "means score"]
+
+[gepa]
+name = "Hillclimb GEPA"
+overview = true
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[gepa.tiers]
+48 = ["means reward"]
+80 = ["ended", "planned", "judged", "means reward"]
+96 = ["ended", "planned", "judged", "means reward", "means score"]
+
+[mipro]
+name = "Hillclimb MIPRO"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[mipro.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "means reward"]
+96 = ["ended", "planned", "judged", "means reward", "means score"]
+
+[code-policy]
+name = "Craftax code policy"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[code-policy.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "recorded episodes"]
+96 = ["ended", "planned", "judged", "recorded episodes", "means reward"]
+[code-policy.widgets]
+96 = ["lanes", "craftax-map"]
+
+[craftax-gepa]
+name = "Craftax GEPA"
+map_layout = "episode"
+overview = true
+focus = "best-vs-seed"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[craftax-gepa.tiers]
+48 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
+80 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
+96 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
+[craftax-gepa.widgets]
+48 = ["score-curve", "lineage", "craftax-map"]
+80 = ["score-curve", "lineage", "craftax-map"]
+96 = ["score-curve", "lineage", "craftax-map"]

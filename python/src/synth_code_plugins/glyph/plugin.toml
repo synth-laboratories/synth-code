@@ -1,0 +1,75 @@
+id = "glyph"
+version = "1.0.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "subprocess"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "glyph"
+dialect = "glyph-state"
+dialect_version = 2
+schema_ref = "glyph-state-v2"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "glyph-v1"
+dialect = "glyph-state"
+dialect_version = 1
+schema_ref = "glyph-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "glyph-panel"
+sources = ["glyph", "glyph-v1"]
+
+[[views]]
+id = "glyph-pill"
+panel = "glyph-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "glyph-status"
+panel = "glyph-panel"
+density = "full"
+primitive = "metrics"
+
+[[cursors]]
+id = "trial"
+schema_ref = "trial-key"
+
+[[views]]
+id = "glyph-trials"
+emits = ["trial"]
+panel = "glyph-panel"
+density = "full"
+primitive = "table"
+
+[tool]
+name = "glyph_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "glyph-status-input"
+output_schema_ref = "glyph-status-output"
+
+[[views]]
+id = "glyph-job"
+panel = "glyph-panel"
+density = "full"
+primitive = "metrics"
+
+[[views]]
+id = "glyph-job-pill"
+panel = "glyph-panel"
+density = "compact"
+primitive = "pill"

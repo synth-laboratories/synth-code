@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import gc
 from collections.abc import Sequence
+from dataclasses import dataclass
 
+from .activity_grouping import ActivityGroup
 from .plugin_host import PinPositions
-from .terminal_layout import TranscriptProjector
+from .render_types import DisplayRole, Row
+from .terminal_layout import TranscriptProjector, detail_rows
 
 __all__ = ["TerminalViewport", "retain_rows"]
 
@@ -26,6 +29,15 @@ def retain_rows() -> None:
     """
     gc.collect(1)
     gc.freeze()
+
+
+@dataclass(slots=True)
+class VisibleTranscript:
+    rows: list[Row]
+    groups: dict[str, int]
+    tools: dict[tuple[str, str], int]
+    details: list[Row]
+    detail_offset: int
 
 
 class TerminalViewport:
@@ -57,6 +69,7 @@ class TerminalViewport:
             journal.cursor,
             journal.live_revision,
             host.generation,
+            self.surfaces.agent_ui.revision,
             len(self.commands),
             tuple(panels.seen.items()),
             panes.core_width,
@@ -85,6 +98,24 @@ class TerminalViewport:
         self._side_key = side_key
         return offset
 
+    def visible_transcript(
+        self, *, overlay, shown, overlay_command, detail_offset, offset,
+        capacity, width, panel_open, tool_selection_permitted,
+    ) -> VisibleTranscript:
+        inspecting = bool(overlay or shown)
+        details = detail_rows(overlay, shown, overlay_command, width)
+        detail_offset = min(max(0, detail_offset), max(0, len(details) - capacity))
+        if inspecting:
+            body = details[detail_offset : detail_offset + capacity]
+        else:
+            body = self.projected[offset : offset + capacity]
+        groups = self.highlight_groups(body, offset) if not (inspecting or panel_open) else {}
+        tools = self.select_visible_tools(body, offset, permitted=tool_selection_permitted)
+        return VisibleTranscript(body, groups, tools, details, detail_offset)
+
+    def visible_row(self, base: int) -> int:
+        return self._pin_positions.visible_row(base)
+
     def highlight_groups(self, body: list, offset: int) -> dict[str, int]:
         visible = {
             group: row - offset
@@ -93,8 +124,36 @@ class TerminalViewport:
         }
         selection = visible.get(self.surfaces.group_focus)
         if selection is not None:
-            body[selection] = ("selection", body[selection][1])
+            body[selection] = Row(DisplayRole.SELECTION, body[selection][1])
         return visible
+
+    def select_visible_tools(self, body, offset, *, permitted):
+        tools = self.highlight_tools(body, offset, mark=False) if permitted else {}
+        self.surfaces.select_rex_tool(tools, permitted=permitted)
+        return self.highlight_tools(body, offset) if permitted else {}
+
+    def highlight_tools(self, body: list, offset: int, *, mark: bool = True) -> dict:
+        conversation = self.transcript._conversation
+        if conversation is None or self.transcript._trace:
+            return {}
+        visible = {}
+        for index, (style, _) in enumerate(body):
+            if style not in {"tool", "error"}:
+                continue
+            row, pill = self._pin_positions.base_row(offset + index)
+            if not pill and (key := conversation.tool_at(row)) is not None:
+                visible[key] = index
+        selection = visible.get(self.surfaces.tool_follow.selected)
+        if mark and selection is not None:
+            body[selection] = Row(DisplayRole.SELECTION, body[selection][1])
+        return visible
+
+    def follow_group(self, key):
+        conversation = self.transcript._conversation
+        if conversation is None:
+            return (key,)
+        groups = tuple(ActivityGroup.decode(group) for group in self.surfaces.host.activity_groups)
+        return conversation.follow_group(key, groups)
 
     def _project(self, width: int, offset: int, *, follow: bool, trace: bool, capacity: int) -> int:
         journal, host = self.journal, self.surfaces.host
@@ -108,7 +167,7 @@ class TerminalViewport:
             trace,
             follow,
             live_transcript=journal.live.transcript,
-            activity_groups=host.activity_groups,
+            activity_groups=self.surfaces.activity_groups,
             viewport_anchor=anchor,
             viewport_rows=capacity,
         )
@@ -119,6 +178,7 @@ class TerminalViewport:
             self.transcript.tool_rows,
             width,
             self.transcript.activity_group_rows,
+            live_turns=journal.live.active,
         )
         if anchor is not None and (restored := self.transcript.viewport_offset(anchor)) is not None:
             return self._pin_positions.visible_row(restored, pill)

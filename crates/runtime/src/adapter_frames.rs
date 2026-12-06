@@ -6,6 +6,22 @@ use serde_json::json;
 
 use crate::fault::ProviderFault;
 
+/// Provider-owned retry counters. Legacy adapters may omit either number.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct RetryProgress {
+    pub(crate) attempt: Option<std::num::NonZeroU32>,
+    pub(crate) limit: Option<std::num::NonZeroU32>,
+}
+
+impl RetryProgress {
+    pub(crate) fn validate(self) -> Result<()> {
+        if let (Some(attempt), Some(limit)) = (self.attempt, self.limit) {
+            ensure!(attempt <= limit, "retry_attempt_exceeds_limit");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePhase {
@@ -183,7 +199,11 @@ pub enum AdapterFrame {
     #[serde(rename = "turn.progress")]
     Progress { label: String },
     #[serde(rename = "retrying", alias = "turn.retrying")]
-    Retrying { fault: ProviderFault },
+    Retrying {
+        fault: ProviderFault,
+        #[serde(flatten)]
+        progress: RetryProgress,
+    },
     #[serde(rename = "approval.requested")]
     Approval(Approval),
     #[serde(rename = "steer.ack")]
@@ -249,7 +269,11 @@ pub(crate) enum StepFrame {
     #[serde(rename = "turn.progress")]
     Progress { label: String },
     #[serde(rename = "retrying", alias = "turn.retrying")]
-    Retrying { fault: ProviderFault },
+    Retrying {
+        fault: ProviderFault,
+        #[serde(flatten)]
+        progress: RetryProgress,
+    },
     /// A step fault; `cause` is prefixed by its typed step code
     /// (`malformed_function_call`, `empty_step_output`, …). A partial receipt
     /// is text only; read it with `PartialStepReceipt::from_partial`.

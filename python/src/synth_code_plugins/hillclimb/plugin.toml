@@ -1,0 +1,220 @@
+id = "hillclimb"
+version = "1.1.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "network", "subprocess", "paid_spend"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "hillclimb"
+dialect = "hillclimb-state"
+dialect_version = 2
+schema_ref = "hillclimb-state-v2"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "hillclimb-v1"
+dialect = "hillclimb-state"
+dialect_version = 1
+schema_ref = "hillclimb-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "hillclimb-glyph"
+dialect = "hillclimb-state"
+dialect_version = 3
+schema_ref = "hillclimb-glyph-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "hillclimb-operator"
+dialect = "hillclimb-operator"
+dialect_version = 1
+schema_ref = "hillclimb-operator-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "hillclimb-panel"
+sources = ["hillclimb", "hillclimb-v1"]
+
+[[panels]]
+id = "hillclimb-glyph-panel"
+sources = ["hillclimb-glyph"]
+
+[[panels]]
+id = "hillclimb-operator-panel"
+sources = ["hillclimb-operator"]
+
+[[cursors]]
+id = "trial"
+schema_ref = "trial-key"
+
+[[views]]
+id = "hillclimb-pill"
+panel = "hillclimb-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "hillclimb-canvas"
+panel = "hillclimb-panel"
+density = "full"
+primitive = "metrics"
+
+[[views]]
+id = "hillclimb-ledger"
+emits = ["trial"]
+panel = "hillclimb-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-craftax"
+panel = "hillclimb-panel"
+density = "full"
+primitive = "card"
+
+[[views]]
+id = "hillclimb-healthbench"
+panel = "hillclimb-panel"
+density = "full"
+primitive = "scatter"
+
+[[views]]
+id = "hillclimb-spend"
+panel = "hillclimb-panel"
+density = "full"
+primitive = "series"
+
+[[views]]
+id = "hillclimb-commands"
+panel = "hillclimb-panel"
+density = "standard"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-inventory"
+panel = "hillclimb-panel"
+density = "standard"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-glyph-pill"
+panel = "hillclimb-glyph-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "hillclimb-glyph-canvas"
+panel = "hillclimb-glyph-panel"
+density = "full"
+primitive = "metrics"
+
+[[views]]
+id = "hillclimb-glyph-ledger"
+emits = ["trial"]
+panel = "hillclimb-glyph-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-frontier"
+panel = "hillclimb-glyph-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-lineage"
+panel = "hillclimb-glyph-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-pairs"
+panel = "hillclimb-glyph-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-project"
+panel = "hillclimb-operator-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-reports"
+panel = "hillclimb-operator-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-meters"
+panel = "hillclimb-operator-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-providers"
+panel = "hillclimb-operator-panel"
+density = "full"
+primitive = "table"
+
+[tool]
+name = "hillclimb_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "hillclimb-status-input"
+output_schema_ref = "hillclimb-status-output"
+
+[[tool.verbs]]
+id = "launch"
+approval = "paid_spend"
+input_schema_ref = "hillclimb-launch-input"
+output_schema_ref = "hillclimb-launch-output"
+
+[[tool.verbs]]
+id = "follow"
+approval = "read"
+input_schema_ref = "hillclimb-follow-input"
+output_schema_ref = "hillclimb-follow-output"
+
+[[tool.verbs]]
+id = "results"
+approval = "read"
+input_schema_ref = "hillclimb-results-input"
+output_schema_ref = "hillclimb-results-output"
+
+[[tool.verbs]]
+id = "pause"
+approval = "mutate"
+input_schema_ref = "hillclimb-pause-input"
+output_schema_ref = "hillclimb-pause-output"
+
+[[tool.verbs]]
+id = "resume"
+approval = "paid_spend"
+input_schema_ref = "hillclimb-resume-input"
+output_schema_ref = "hillclimb-resume-output"
+
+[[tool.verbs]]
+id = "cancel"
+approval = "mutate"
+input_schema_ref = "hillclimb-cancel-input"
+output_schema_ref = "hillclimb-cancel-output"
+
+[[tool.verbs]]
+id = "reply"
+approval = "mutate"
+input_schema_ref = "hillclimb-reply-input"
+output_schema_ref = "hillclimb-reply-output"

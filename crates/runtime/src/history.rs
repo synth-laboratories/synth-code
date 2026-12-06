@@ -54,6 +54,43 @@ CREATE TABLE IF NOT EXISTS history_lifetimes(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS history_open ON history_lifetimes(run,category,opened) WHERE closed IS NULL;";
 
+/// Keep retained job transitions in the same display index used by live subscriptions.
+/// The first installation also indexes terminal notices in existing v2 journals.
+pub(crate) fn install_job_notices(tx: &Transaction<'_>) -> Result<()> {
+    let installed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+         AND name='history_job_notice_v2')",
+        [],
+        |row| row.get(0),
+    )?;
+    if installed {
+        return Ok(());
+    }
+    tx.execute_batch("
+        DROP TRIGGER IF EXISTS history_job_notice_v1;
+        DROP VIEW IF EXISTS history_job_notices_v1;
+        CREATE VIEW history_job_notices_v2 AS
+        SELECT e.run,e.seq,json_object('cursor',e.seq,'upsert',NULL,'display',json('true')) AS change
+        FROM events e JOIN fact_metadata f USING(run,seq)
+        WHERE e.kind='source.fact' AND json_extract(f.actor,'$.kind')='plugin'
+          AND json_extract(f.actor,'$.id') IN ('jobs','harbor','hillclimb')
+          AND json_extract(f.actor,'$.id')=json_extract(e.payload,'$.plugin')
+          AND json_extract(e.payload,'$.kind')='state' AND json_extract(e.payload,'$.dialect')=(json_extract(e.payload,'$.plugin') || '-state')
+          AND json_extract(e.payload,'$.dialect_version') IN (1,2)
+          AND json_extract(e.payload,'$.payload.status') IN
+            ('in_doubt','succeeded','failed','stopped','timed_out','launch_failed','paused','quota_paused',
+             'completed','finished','cancelled');
+        INSERT OR IGNORE INTO history_events SELECT * FROM history_job_notices_v2;
+        CREATE TRIGGER history_job_notice_v2 AFTER INSERT ON fact_metadata
+        WHEN json_extract(NEW.actor,'$.kind')='plugin' AND json_extract(NEW.actor,'$.id') IN ('jobs','harbor','hillclimb')
+        BEGIN
+          INSERT INTO history_events SELECT * FROM history_job_notices_v2
+          WHERE run=NEW.run AND seq=NEW.seq;
+        END;"
+    )?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Input {
     id: String,
@@ -207,6 +244,7 @@ fn display_kind(kind: &str) -> bool {
             | "turn.finished"
             | "turn.started"
             | "turn.cancel_requested"
+            | "agent.ui.changed"
             | "approval.requested"
             | "approval.resolved"
             | "approval.refused"
@@ -698,6 +736,51 @@ mod tests {
         assert!(serde_json::from_str::<ToolFinish>(unknown).is_err());
         let success = r#"{"tool_id":"t","outcome":"completed","provider_receipt":{"extra":17}}"#;
         assert_eq!(serde_json::from_str::<ToolFinish>(success)?.tool_id, "t");
+        Ok(())
+    }
+
+    #[test]
+    fn job_notices_survive_upgrade_and_live_append() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,payload TEXT,PRIMARY KEY(run,seq));
+            CREATE TABLE fact_metadata(run TEXT,seq INTEGER,actor TEXT,turn TEXT,PRIMARY KEY(run,seq));")?;
+        tx.execute_batch(SCHEMA)?;
+        let append = |seq: u32, actor: &str, plugin: &str, state: &str| -> Result<()> {
+            let payload = serde_json::json!({"plugin":plugin,"kind":"state","dialect":format!("{plugin}-state"),
+                "dialect_version":2,"payload":{"status":state}});
+            tx.execute(
+                "INSERT INTO events VALUES('r',?,'source.fact',?)",
+                params![seq, payload.to_string()],
+            )?;
+            let actor = serde_json::json!({"kind":"plugin","id":actor});
+            tx.execute(
+                "INSERT INTO fact_metadata VALUES('r',?,?,NULL)",
+                params![seq, actor.to_string()],
+            )?;
+            Ok(())
+        };
+        append(1, "jobs", "jobs", "failed")?;
+        append(2, "jobs", "jobs", "running")?;
+        install_job_notices(&tx)?;
+        append(3, "jobs", "jobs", "quota_paused")?;
+        append(4, "other", "jobs", "failed")?;
+        append(5, "hillclimb", "hillclimb", "finished")?;
+        append(6, "harbor", "jobs", "failed")?;
+        install_job_notices(&tx)?;
+        let mut stmt = tx.prepare("SELECT change FROM history_events ORDER BY seq")?;
+        let changes = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let changes = changes
+            .iter()
+            .map(|v| serde_json::from_str::<HistoryChange>(v))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(
+            changes.iter().map(|c| c.cursor).collect::<Vec<_>>(),
+            [1, 3, 5]
+        );
+        assert!(changes.iter().all(|c| c.display && c.upsert.is_none()));
         Ok(())
     }
 

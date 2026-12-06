@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from synth_glyph.widgets.model import Density, Health, Style, StyledLine
+
 __all__ = [
     "Capture",
+    "CellLine",
     "Cursor",
     "CursorBinding",
     "Density",
@@ -24,6 +27,21 @@ __all__ = [
     "ViewMount",
     "Viewport",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class CellLine(StyledLine):
+    """A display line with existing semantic styles on bounded text segments."""
+
+    spans: tuple[StyledLine, ...] = ()
+
+    @classmethod
+    def compose(cls, *spans: StyledLine) -> CellLine:
+        return cls("".join(span.text for span in spans), spans=spans)
+
+
+def line_spans(line: StyledLine) -> tuple[StyledLine, ...]:
+    return line.spans if isinstance(line, CellLine) else (line,)
 
 
 class Slot(StrEnum):
@@ -45,42 +63,10 @@ class Tiling(StrEnum):
     REX_DUAL = "rex-dual"
 
 
-class Density(StrEnum):
-    COMPACT = "compact"
-    STANDARD = "standard"
-    FULL = "full"
-
-
-class Health(StrEnum):
-    CONNECTED = "connected"
-    STALE = "stale"
-    IN_DOUBT = "in_doubt"
-    UNAVAILABLE = "unavailable"
-    ERROR = "error"
-
-
-class Style(StrEnum):
-    NORMAL = "normal"
-    MUTED = "muted"
-    HEADING = "brand"
-    WARNING = "approval"
-    ERROR = "error"
-    ADDED = "side"
-    REMOVED = "error"
-    SELECTED = "selection"
-
-
 class SlotFault(StrEnum):
     SOURCE_MISSING = "source_missing"
     SOURCE_INVALID = "source_invalid"
     VIEW_FAILED = "view_failed"
-
-
-@dataclass(frozen=True, slots=True)
-class StyledLine:
-    text: str
-    style: Style = Style.NORMAL
-    key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +88,14 @@ class ViewMount:
     density: Density = Density.FULL
     consumes: CursorBinding | None = None
     emits: CursorBinding | None = None
+    full_rows: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.full_rows is not None and (
+            type(self.full_rows) is not int or not 1 <= self.full_rows < 2**32
+        ):
+            raise ValueError("full_rows must be a positive 32-bit integer")
+
 
 
 _MAX_MOUNTS = 32

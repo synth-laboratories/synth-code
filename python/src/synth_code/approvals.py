@@ -163,10 +163,13 @@ def render_card(
     """Render CARD into at most HEIGHT rows of at most WIDTH columns."""
     index, total = position
     action = "create" if card.creates else "replace"
+    digest = card.digest[:12]
+    effect_room = width - len(digest) - 3
+    identity = f"{_clip(card.effect, effect_room)} · {digest}" if effect_room > 0 else digest
     header = [
         f"{CARD_TITLE} · {card.tool} · {action} · {index}/{total}",
         f"{card.path} · {card.size}",
-        f"{card.effect} · {card.digest[:12]}",
+        identity,
     ]
     hint = "a approve · d deny · v full diff"
     room = max(height - len(header) - 1, 0)
@@ -382,12 +385,18 @@ def listing(client, events=()) -> dict:
     }
 
 
-def format_listing(data: dict) -> str:
-    lines = [f"Pending approvals ({len(data['pending'])})"]
-    lines += [
-        f"  {item['effect']} · {item['tool']} · {item['path']} · {item['size']} · {item['digest'][:12]}"
-        for item in data["pending"]
-    ] or ["  none"]
+def format_listing(data: dict, *, full_digest: bool = False) -> str:
+    pending = data["pending"]
+    lines = [f"Pending approvals ({len(pending)})"]
+    if not pending:
+        lines.append("  none")
+    for item in pending:
+        description = f"  {item['effect']} · {item['tool']} · {item['path']} · {item['size']}"
+        digest = item["digest"]
+        if full_digest:
+            lines.extend((description, f"    Digest: {digest}"))
+        else:
+            lines.append(f"{description} · {digest[:12]}")
     lines.append("Recent decisions")
     lines += [
         "  " + Decision(d["verdict"], d["effect"], d["path"], d["at"], d["actor"],

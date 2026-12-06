@@ -1,5 +1,7 @@
 """Incremental display rows with immutable prefixes published to the painter."""
 
+from __future__ import annotations
+
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -7,6 +9,7 @@ from copy import copy
 from dataclasses import replace
 
 from .activity_grouping import ToolRows, group_activity
+from .render_types import Row
 
 ROW_CHUNK = 256
 CHUNK_BRANCH = 16
@@ -44,7 +47,7 @@ class RowBuffer:
     def __init__(self):
         self._root = ()
         self._stride = 1
-        self._tail = []
+        self._tail: list[Row] = []
         self.length = 0
 
     def __len__(self):
@@ -59,7 +62,7 @@ class RowBuffer:
             return self._tail[offset]
         return _chunk_at(self._root, self._stride, chunk)[offset]
 
-    def append(self, row):
+    def append(self, row: Row) -> None:
         if len(self._tail) == ROW_CHUNK:
             index = self.length // ROW_CHUNK - 1
             if index == CHUNK_BRANCH * self._stride:

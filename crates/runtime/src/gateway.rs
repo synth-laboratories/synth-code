@@ -253,8 +253,12 @@ impl Gateway {
                         client_version,
                         capabilities,
                     } => initialize(&client_version, &capabilities, self.scoped),
-                    GatewayCommand::Subscribe { after } => {
-                        self.subscribe(subscription, run, viewer, after, None).await
+                    GatewayCommand::Subscribe { after, agent_ui } => {
+                        if agent_ui.is_some() && (self.scoped || viewer.is_some()) {
+                            Err(invalid_request("terminal_requires_owner", run_ids(&run)).into())
+                        } else {
+                            self.subscribe(subscription, run, viewer, after, None, agent_ui).await
+                        }
                     }
                     GatewayCommand::SourceSubscribe {
                         after,
@@ -267,6 +271,7 @@ impl Gateway {
                             viewer,
                             after,
                             Some(Selection { source, view_id }),
+                            None,
                         )
                         .await
                     }
@@ -303,8 +308,11 @@ impl Gateway {
         viewer: Option<String>,
         after: u64,
         selection: Option<Selection>,
+        policy: Option<crate::surface::agent_ui::Policy>,
     ) -> Result<CommandReply> {
-        let opened = Subscription::open(self.clone(), run, viewer, after, selection).await?;
+        let terminal = policy.map(|p| self.actor.surfaces().terminals.attach(&run, p)).transpose()?;
+        let mut opened = Subscription::open(self.clone(), run, viewer, after, selection).await?;
+        opened.terminal = terminal;
         *active = Some(opened);
         Ok(Subscribed { after }.into())
     }
@@ -526,6 +534,8 @@ fn initialize(client_version: &str, capabilities: &[String], scoped: bool) -> Re
             "live_frames",
             "multiplexed_commands",
             "surface_state",
+            "agent_ui",
+            "agent_ui_views",
         ]
     };
     Ok(Initialized {

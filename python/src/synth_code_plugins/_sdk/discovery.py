@@ -8,7 +8,6 @@ from importlib.metadata import (
     EntryPoint,
     PackageNotFoundError,
     distribution,
-    entry_points,
 )
 from itertools import islice
 from pathlib import Path
@@ -37,7 +36,7 @@ class BundledEntriesMissing(LookupError):
 def bundled_entries(group: str) -> Iterator[EntryPoint]:
     checkout = Path(__file__).resolve().parents[2] / "pyproject.toml"
     # The adjacent manifest is available to the development launcher and the test harness.
-    if checkout.is_file():
+    if (checkout.parent / ".git").exists() and checkout.is_file():
         yield from checkout_entries(checkout, group)
         return
     yield from installed_entries(group)
@@ -55,21 +54,12 @@ def checkout_entries(manifest: Path, group: str) -> Iterator[EntryPoint]:
 
 def installed_entries(group: str) -> Iterator[EntryPoint]:
     """Yield the group's entry points from installed synth-code metadata, or refuse."""
-    found = [
-        point
-        for point in islice(entry_points(group=group), _PACK_LIMIT)
-        if point.dist is not None
-        and point.dist.metadata["Name"].lower() == _DISTRIBUTION
-    ]
-    if not found:
-        raise BundledEntriesMissing(group, _resolved_metadata())
-    yield from found
-
-
-def _resolved_metadata() -> str:
     try:
         dist = distribution(_DISTRIBUTION)
-    except PackageNotFoundError:
-        return "no installed distribution"
-    located = getattr(dist, "_path", None)
-    return str(located) if located is not None else repr(dist)
+    except PackageNotFoundError as error:
+        raise BundledEntriesMissing(group, "no installed distribution") from error
+    found = tuple(islice(dist.entry_points.select(group=group), _PACK_LIMIT))
+    if not found:
+        located = getattr(dist, "_path", None)
+        raise BundledEntriesMissing(group, str(located) if located is not None else repr(dist))
+    yield from found

@@ -1,6 +1,26 @@
 # Changelog
 
-## 0.0.1 (unreleased)
+## 0.0.2 (2026-12-05)
+
+- Live terminal status, job follow and notices, a task checklist, and a job tray.
+- Glyph views and skills, with optional bundled Harbor and Hillclimb views.
+- Rex panel integration on macOS, including source navigation from the transcript.
+- Known macOS Rex limitation (builds 2275, 2304 and 2308). Command-click on a tool link opens the macOS URL handler. Use an in-pane click, or select the tool with Ctrl+N and press Enter, `f` or `F`.
+- Hosted artifacts are planned for 0.0.3 and Index for 0.0.4.
+
+### Fixes
+
+- `synth-code approvals` with no runtime running now prints a typed `runtime_not_running` error and exits 2. In 0.0.1 it printed a Python traceback (SYN-6362).
+- Creating a file that already exists is refused with a typed `target_already_exists` error, and failed changes report their real cause (SYN-6407).
+- `synth-code skills` on a missing or invalid directory exits 2 with `skills_dir_not_found` or `skills_dir_invalid`. It used to report `internal_error` (SYN-6408).
+- The Rex interaction source is included in the public install (SYN-6409).
+- When the Rex listener cannot find its block, it now keeps Rex's own error and reports `rex_unavailable` or `block_unavailable` (SYN-6410).
+- The `synth-code job` commands (`stop`, `status`, `follow`, `modal-attach`) are in the public install, so Rex views can be stopped and read. `job record` and `job snapshot` are not included.
+- `rex listen` stops promptly on Ctrl+C or SIGTERM and always clears its binding.
+- Pack source feeds exit cleanly on SIGTERM or SIGINT.
+- The viewer shows runtime errors as they are. It used to relabel them `viewer_file_unreadable`.
+
+## 0.0.1
 
 ### Included
 
@@ -21,5 +41,5 @@
 
 Multi-agent work is not in 0.0.1. Hosted artifacts and Index are also not in 0.0.1; their commands are refused with `edition_unavailable`.
 
-- 0.0.2: hosted artifacts — publishing, sharing and unsharing.
+- 0.0.3: hosted artifacts — publishing, sharing and unsharing.
 - 0.0.4: Index.

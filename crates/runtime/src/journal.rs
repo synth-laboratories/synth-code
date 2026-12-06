@@ -188,6 +188,7 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::Documents { .. }
             | Command::Read { .. } => true,
             Command::UiManage(_)
+            | Command::AgentUiOwner(_)
             | Command::SourceSnapshot(_)
             | Command::SourceEvents(_)
             | Command::SourceViewer(_) => true,
@@ -370,6 +371,8 @@ pub(crate) fn begin_effect(
             session_id,
             parent_block_id,
             expected_label,
+            revision,
+            trial,
         } => {
             let directory = db
                 .path()
@@ -382,6 +385,8 @@ pub(crate) fn begin_effect(
                 session_id,
                 parent_block_id,
                 expected_label,
+                revision,
+                trial,
             };
             crate::rex_custody::delivery::open(
                 db,
@@ -627,6 +632,7 @@ pub fn apply_writer(
         | Command::SourceViewer(_)
         | Command::SourceEvents(_)
         | Command::UiManage(_)
+            | Command::AgentUiOwner(_)
         | Command::Snapshot { .. }
         | Command::OwnerView { .. }
         | Command::ApprovalsList { .. }

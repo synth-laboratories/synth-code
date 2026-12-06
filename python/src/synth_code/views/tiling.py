@@ -9,6 +9,8 @@ from .model import Density, Extent, Placement, Slot, Tiling, ViewMount, Viewport
 __all__ = ["Router", "viewport_extents"]
 
 WIDE_COLUMNS = 120
+_MAX_DEDICATED_REX_ROWS = 48
+_REX_SLOTS = frozenset({Slot.REX_RIGHT, Slot.REX_BELOW})
 _MIN_SIDE_COLUMNS = 24
 _MIN_STANDARD_COLUMNS = 28
 _MIN_FULL_COLUMNS = 44
@@ -97,13 +99,23 @@ class Router:
 
     def plan(self, mounts: tuple[ViewMount, ...]) -> tuple[Placement | None, ...]:
         """Reserve primary regions before placing views that must degrade."""
-        placements = [self._place(mount, fallback=False) for mount in mounts]
+        dedicated_rex = (
+            len(mounts) == 1
+            and mounts[0].slot in _REX_SLOTS
+            and self._extents.keys() == {mounts[0].slot}
+        )
+        placements = [
+            self._place(mount, fallback=False, dedicated_rex=dedicated_rex)
+            for mount in mounts
+        ]
         for index, mount in enumerate(mounts):
             if placements[index] is None:
                 placements[index] = self._place(mount, fallback=True)
         return tuple(placements)
 
-    def _place(self, mount: ViewMount, *, fallback: bool) -> Placement | None:
+    def _place(
+        self, mount: ViewMount, *, fallback: bool, dedicated_rex: bool = False
+    ) -> Placement | None:
         overrides = _PRESET_ROUTES.get(self._tiling, {})
         for slot in overrides.get(mount.slot, _ROUTES[mount.slot]):
             reflow = slot != mount.slot and slot in _COMPOSER
@@ -118,7 +130,15 @@ class Router:
                 continue
             requested = Density.COMPACT if fallback else mount.density
             profile = _density(self._tiling, slot, Extent(extent.columns, available), requested)
-            rows = min(available, _DENSITY_ROWS[profile])
+            # A scoped Rex pane has an explicit, exclusive extent. Shared
+            # layouts still budget rows per mount to keep their siblings visible.
+            limit = _DENSITY_ROWS[profile]
+            if profile is Density.FULL:
+                if mount.full_rows is not None:
+                    limit = mount.full_rows
+                elif dedicated_rex:
+                    limit = _MAX_DEDICATED_REX_ROWS
+            rows = min(available, limit)
             self._used[slot] += rows
             return Placement(slot, used, extent.columns, rows, profile)
         return None

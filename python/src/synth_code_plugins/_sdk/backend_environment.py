@@ -1,0 +1,294 @@
+"""Materialize the installed distribution's pinned backend in an owner-only cache."""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from importlib.metadata import distribution
+from pathlib import Path
+
+from .backend_process import BackendRefused
+from .manifest import load_manifest
+
+PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers")
+
+
+@dataclass(frozen=True)
+class Backend:
+    pack: str
+    digest: str
+    module: str
+    manifest: object
+    files: dict[str, Path]
+
+
+def bundled_backend(pack: str) -> Backend:
+    if pack not in PUBLIC_PACKS:
+        raise BackendRefused("plugin_not_bundled", "discover", "pack_id")
+    dist = distribution("synth-code")
+    prefix = f"synth_code_plugins/{pack}/"
+    files = {}
+    digest = hashlib.sha256()
+    for item in sorted(dist.files or (), key=str):
+        name = str(item).removeprefix(prefix)
+        # Packs share projection code. Bind every bundled adapter to approval,
+        # including the helpers imported by a sibling pack, as well as this lock.
+        shared_adapter = (
+            len(item.parts) >= 3
+            and item.parts[0] == "synth_code_plugins"
+            and item.parts[1] in PUBLIC_PACKS
+            and item.parts[2:4] != ("backend", "wheelhouse")
+            and (
+                str(item).endswith(".py")
+                or item.parts[-1] in {"views.toml", "SKILL.md"}
+            )
+        )
+        if not shared_adapter and (
+            name == str(item)
+            or not (name == "plugin.toml" or name.startswith("backend/"))
+        ):
+            continue
+        if "__pycache__" in item.parts or name.endswith(".pyc"):
+            continue
+        if ".." in item.parts or not item.hash or item.hash.mode != "sha256":
+            raise BackendRefused(
+                "plugin_integrity_failed", "discover", "unverified_input"
+            )
+        path = Path(item.locate())
+        if path.is_symlink() or not path.is_file():
+            raise BackendRefused("plugin_integrity_failed", "discover", "missing_input")
+        with path.open("rb") as stream:
+            checksum = (
+                base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest())
+                .rstrip(b"=")
+                .decode()
+            )
+        if checksum != item.hash.value:
+            raise BackendRefused("plugin_integrity_failed", "discover", "record_hash")
+        digest.update(str(item).encode() + b"\0" + checksum.encode() + b"\0")
+        if str(item).startswith(prefix):
+            files[name] = path
+    for name in ("plugin.toml", "backend/pyproject.toml", "backend/uv.lock"):
+        if name not in files:
+            raise BackendRefused("plugin_backend_absent", "discover", f"{pack}/{name}")
+    manifest = load_manifest(files["plugin.toml"].read_text())
+    if manifest.id != pack or manifest.activation.value != "explicit":
+        raise BackendRefused("plugin_manifest_invalid", "discover", "activation")
+    project = tomllib.loads(files["backend/pyproject.toml"].read_text())
+    module = (
+        project.get("tool", {}).get("synth-code", {}).get("backend", {}).get("module")
+    )
+    if not isinstance(module, str) or not re.fullmatch(
+        r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", module, re.ASCII
+    ):
+        raise BackendRefused("plugin_backend_absent", "discover", "backend_module")
+    digest.update(
+        f"{sys.implementation.cache_tag}:{sys.platform}:{os.uname().machine}:{sys.base_prefix}".encode()
+    )
+    return Backend(pack, digest.hexdigest(), module, manifest, files)
+
+
+def _tree_hash(root):
+    result = hashlib.sha256()
+    for entry in sorted(root.rglob("*")):
+        if entry.is_symlink():
+            value = os.readlink(entry).encode()
+            kind = b"link"
+        elif entry.is_file():
+            with entry.open("rb") as stream:
+                value = hashlib.file_digest(stream, "sha256").digest()
+            kind = b"file"
+        elif entry.is_dir():
+            continue
+        else:
+            raise BackendRefused(
+                "plugin_integrity_failed", "verify", "unexpected_file_type"
+            )
+        result.update(
+            os.fsencode(entry.relative_to(root)) + b"\0" + kind + b"\0" + value + b"\0"
+        )
+    return result.hexdigest()
+
+
+def verified_environment(backend, root):
+    seal = root / (backend.digest + ".sha256")
+    if not seal.is_file():
+        return False
+    env = root / backend.digest
+    if (
+        env.is_symlink()
+        or not env.is_dir()
+        or _tree_hash(env) != seal.read_text().strip()
+    ):
+        raise BackendRefused("plugin_integrity_failed", "verify", "environment_digest")
+    return True
+
+
+def _stage_companions(project: Path, wheelhouse: Path) -> None:
+    lock = tomllib.loads((project / "uv.lock").read_text())
+    for package in lock.get("package", []):
+        source = package.get("source", {})
+        if source.get("registry") != "wheelhouse" and not source.get(
+            "path", ""
+        ).startswith("wheelhouse/"):
+            continue
+        matched = False
+        for wheel in package.get("wheels", []):
+            name = wheel.get("filename") or wheel.get("path")
+            if not name or Path(name).name != name or not name.endswith(".whl"):
+                raise BackendRefused(
+                    "plugin_integrity_failed", "build", "companion_name"
+                )
+            dest = project / "wheelhouse" / name
+            path = dest if dest.exists() else wheelhouse / name
+            if not path.is_file():
+                continue
+            if path.is_symlink():
+                raise BackendRefused(
+                    "plugin_integrity_failed", "build", "companion_link"
+                )
+            with path.open("rb") as stream:
+                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            if wheel.get("hash") != "sha256:" + checksum:
+                raise BackendRefused(
+                    "plugin_integrity_failed", "build", "companion_hash"
+                )
+            if path != dest:
+                dest.parent.mkdir(exist_ok=True)
+                shutil.copyfile(path, dest)
+            matched = True
+        if not matched:
+            raise BackendRefused(
+                "plugin_backend_absent", "build", "locked_companion_missing"
+            )
+
+
+def ensure_environment(backend, root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = root / backend.digest
+    seal = root / (backend.digest + ".sha256")
+    with (root / (backend.digest + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if verified_environment(backend, root):
+            return env
+        if env.exists():
+            # An interrupted build never becomes a valid environment.
+            shutil.rmtree(env)
+        uv = shutil.which("uv")
+        if not uv:
+            raise BackendRefused("plugin_backend_absent", "build", "uv")
+        try:
+            with tempfile.TemporaryDirectory(dir=root) as staging:
+                stage = Path(staging)
+                project = stage / "project"
+                project.mkdir()
+                for name, source in backend.files.items():
+                    if name.startswith("backend/"):
+                        dest = project / name.removeprefix("backend/")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source, dest)
+                _stage_companions(
+                    project, Path(sys.prefix) / "share/synth-code/wheelhouse"
+                )
+                clean = {
+                    "HOME": staging,
+                    "XDG_CACHE_HOME": str(stage / "cache"),
+                    "PATH": str(Path(sys.executable).resolve().parent)
+                    + ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+                    "UV_PROJECT_ENVIRONMENT": str(env),
+                    "UV_PYTHON_DOWNLOADS": "never",
+                    "UV_LINK_MODE": "copy",
+                }
+                requirement = tomllib.loads((project / "pyproject.toml").read_text())[
+                    "project"
+                ]["requires-python"]
+                # Discovery may inspect the operator's uv interpreter inventory. The
+                # subsequent sync uses only the private HOME and the selected path.
+                located = subprocess.run(
+                    [
+                        uv,
+                        "python",
+                        "find",
+                        "--system",
+                        "--no-config",
+                        "--no-project",
+                        "--no-python-downloads",
+                        requirement,
+                    ],
+                    env={"HOME": str(Path.home()), "PATH": clean["PATH"]},
+                    cwd=stage,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                interpreter = Path(os.fsdecode(located.stdout).strip())
+                if (
+                    located.returncode
+                    or not interpreter.is_absolute()
+                    or not interpreter.is_file()
+                ):
+                    raise BackendRefused(
+                        "plugin_python_unavailable", "build", requirement
+                    )
+                built = subprocess.run(
+                    [
+                        uv,
+                        "sync",
+                        "--frozen",
+                        "--no-dev",
+                        "--no-build",
+                        "--no-install-project",
+                        "--python",
+                        str(interpreter),
+                        "--project",
+                        str(project),
+                    ],
+                    cwd=stage,
+                    env=clean,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=110,
+                    check=False,
+                )
+                if built.returncode:
+                    raise BackendRefused(
+                        "plugin_backend_absent", "build", "locked_sync_failed"
+                    )
+                sites = list((env / "lib").glob("python*/site-packages"))
+                if len(sites) != 1:
+                    raise BackendRefused(
+                        "plugin_backend_unavailable", "build", "python_site_missing"
+                    )
+                (site,) = sites
+                adapter = project / (backend.module + ".py")
+                if adapter.is_file():
+                    shutil.copyfile(adapter, site / adapter.name)
+                module_path = site.joinpath(*backend.module.split("."))
+                if (
+                    not module_path.with_suffix(".py").is_file()
+                    and not (module_path / "__main__.py").is_file()
+                ):
+                    raise BackendRefused(
+                        "plugin_backend_absent", "build", "module_missing"
+                    )
+                staged_seal = stage / "verified"
+                staged_seal.write_text(_tree_hash(env))
+                staged_seal.replace(seal)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BackendRefused(
+                "plugin_backend_unavailable", "build", type(error).__name__
+            ) from error
+        finally:
+            if not seal.exists() and env.exists():
+                shutil.rmtree(env)
+    return env

@@ -329,6 +329,23 @@ mod tests {
             assert_eq!(refused.to_string(), "activity_group_routine_tool_required");
             assert_eq!(view::committed_revision(&tx)?, None);
         }
+        let change = |tools| {
+            serde_json::from_value::<engine_core::view_state::Change>(
+                json!({"change":"group_tools","group_id":"agent-routine","turn":"core-turn","tool_ids":tools}),
+            )
+        };
+        let mut agent_groups = Vec::new();
+        assert_eq!(
+            super::super::agent_ui::add_group(&tx, "run", &mut agent_groups, change(["normal-command", "failure"])?)?,
+            Some(crate::tool_registry::ToolRefusalCode::UiGroupInvalid),
+        );
+        assert!(agent_groups.is_empty());
+        assert_eq!(
+            super::super::agent_ui::add_group(&tx, "run", &mut agent_groups, change(["normal-command", "normal-read"])?)?,
+            None,
+        );
+        assert_eq!(agent_groups.len(), 1);
+        assert_eq!(view::committed_revision(&tx)?, None);
         let grouped = view::ui_manage_in_tx(
             &tx,
             "run",

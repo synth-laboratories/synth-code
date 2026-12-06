@@ -76,6 +76,9 @@ use turn_live::LiveRetries;
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|command| command == "rex-job") {
+        return rex_custody::job::dispatch(&args[1..]);
+    }
     if args.len() == 1 && args[0] == "export-history-schema" {
         print!("{}", history_contract::schema_json()?);
         return Ok(());

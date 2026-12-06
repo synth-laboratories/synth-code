@@ -74,7 +74,9 @@ fn describe(event: StepEvent) -> String {
         StepEvent::ReasoningDelta { item, offset, text } => format!("{item}@{offset}:{text}"),
         StepEvent::ReasoningSummary { item, text } => format!("{item}:summary:{text}"),
         StepEvent::Progress { label } => format!("progress:{label}"),
-        StepEvent::Retrying { fault } => format!("retrying:{}", fault.cause),
+        StepEvent::Retrying { fault, progress } => {
+            format!("retrying:{:?}/{:?}:{}", progress.attempt, progress.limit, fault.cause)
+        }
     }
 }
 
@@ -85,6 +87,7 @@ fn typed(error: &anyhow::Error) -> Option<&StepTransportError> {
 #[tokio::test]
 async fn step_transport_returns_receipt_and_forwards_deltas_in_order() -> Result<()> {
     let body = [
+        echo(r#"{"version":2,"kind":"retrying","attempt":2,"limit":4,"fault":{"code":"provider_disconnected","stage":"provider","retryable":true,"upstream_status":null,"cause":"stream interrupted"}}"#),
         echo(&delta(0, "hello")),
         echo(r#"{"version":2,"kind":"reasoning.delta","item":"r0","offset":0,"text":"think"}"#),
         echo(&delta(5, " world")),
@@ -101,7 +104,31 @@ async fn step_transport_returns_receipt_and_forwards_deltas_in_order() -> Result
     drop(transport);
     anyhow::ensure!(receipt.function_calls.len() == 1);
     anyhow::ensure!(receipt.function_calls[0].call_id == "c1");
-    anyhow::ensure!(seen == ["m0/Final@0:hello", "r0@0:think", "m0/Final@5: world"], "{seen:?}");
+    anyhow::ensure!(
+        seen == [
+            "retrying:Some(2)/Some(4):stream interrupted",
+            "m0/Final@0:hello",
+            "r0@0:think",
+            "m0/Final@5: world"
+        ],
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn step_transport_embeds_pretty_tool_schema_on_one_physical_line() -> Result<()> {
+    let body = format!(
+        "case \"$request\" in *'\"tools\":[{{\"parameters\":{{\"type\":\"object\"}}}}]'*) ;; *) exit 51 ;; esac\n{}",
+        echo(&receipt(KEY, "")),
+    );
+    let fixture = Fixture::new("tool-schema-line", &body)?;
+    let input = RawValue::from_string(
+        "{\"version\":3,\"kind\":\"step\",\"tools\":[{\"parameters\":{\n  \"type\":\"object\"\n}}]}".to_owned(),
+    )?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let result = transport.send(&input, KEY).await?;
+    assert_eq!(result.turn, "resp_0");
     Ok(())
 }
 

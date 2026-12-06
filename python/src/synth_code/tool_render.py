@@ -21,7 +21,7 @@ def tool_rows(tool, width, sequence, files=()):
         "failed": "Failed",
         "declined": "Declined",
         "cancelled": "Cancelled",
-    }[state]
+    }.get(state, "?")
     details = []
     if tool["exit_code"] not in (None, 0):
         details.append(f"exit {tool['exit_code']}")

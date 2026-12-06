@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from .render_types import Row
 from .transcript_frames import ToolKind
 from .view import fit_cells
 
-__all__ = ["ActivityGroup", "ToolAnchor", "ToolRows", "group_activity"]
+__all__ = ["ActivityGroup", "ToolAnchor", "ToolRows", "group_activity", "group_members"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,8 +80,8 @@ class ToolRows:
         }
 
 
-def group_activity(rows, tools: Sequence[ToolRows], groups: Sequence[ActivityGroup], width: int):
-    """Plan the sparse row edits for the tools reachable from the active groups."""
+def group_members(tools: Sequence[ToolRows], groups: Sequence[ActivityGroup]):
+    """Resolve the group members and their insertion points for rendering and follow."""
     by_anchor = {tool.anchor: tool for tool in tools}
     scopes = {}
     for group in groups:
@@ -113,6 +114,12 @@ def group_activity(rows, tools: Sequence[ToolRows], groups: Sequence[ActivityGro
         if entries:
             entries_by_group.append((scopes[anchor], by_anchor[anchor].stop - 1, False, entries))
 
+    return entries_by_group
+
+
+def group_activity(rows, tools: Sequence[ToolRows], groups: Sequence[ActivityGroup], width: int):
+    """Plan the sparse row edits for the tools reachable from the active groups."""
+    entries_by_group = group_members(tools, groups)
     hidden = []
     summaries = {}
     for group, position, before, entries in entries_by_group:
@@ -128,7 +135,7 @@ def group_activity(rows, tools: Sequence[ToolRows], groups: Sequence[ActivityGro
                 hidden.append((start, tool.stop))
 
     insertions = [
-        (position if before else position + 1, group_id, ("muted", text))
+        (position if before else position + 1, group_id, Row("muted", text))
         for (position, before), (group_id, text) in sorted(summaries.items())
     ]
     return hidden, insertions

@@ -20,6 +20,11 @@ from pathlib import Path
 
 from synth_code.edition import Edition
 
+if __package__:
+    from . import backend_wheels
+else:
+    import backend_wheels
+
 PLATFORM_TAG = "macosx_15_0_arm64"
 # Unmeasured: the glibc floor is the plan's ubuntu-24.04 target, not an ABI report
 # (a native ABI check is planned).
@@ -63,6 +68,7 @@ class PackageRefusal(StrEnum):
     RUNTIME_MACHO_INVALID = "package_runtime_macho_invalid"
     PUBLIC_WHEEL_NOT_FROM_EXPORT = "package_public_wheel_not_from_export"
     PUBLIC_EXPORT_TREE_MISSING = "package_public_export_tree_missing"
+    BACKEND_WHEEL_REFUSED = "package_backend_wheel_refused"
     TEMPER_PROVENANCE_MISSING = "package_temper_provenance_missing"
 
 
@@ -198,10 +204,19 @@ def export_package_files(export_tree: Path) -> dict[str, bytes]:
     }
 
 
-def require_wheel_matches_export(entries: dict[str, tuple[bytes, int]], export_tree: Path) -> None:
+def require_wheel_matches_export(
+    entries: dict[str, tuple[bytes, int]], export_tree: Path, *, platform: str | None = None, distribution: str = "",
+) -> None:
     """Refuse a public pure wheel whose package files are not exactly the export's."""
     exported = export_package_files(export_tree)
     wheel = {name: data for name, (data, _) in entries.items() if not name.split("/", 1)[0].endswith(".dist-info")}
+    if platform is not None:
+        try:
+            companions = backend_wheels.verify(wheel, platform, distribution)
+        except backend_wheels.BackendWheelRefused as error:
+            raise PackageRefused(PackageRefusal.BACKEND_WHEEL_REFUSED, "backend_wheels", str(error)) from error
+        for member in companions:
+            del wheel[member]
     extra = sorted(set(wheel) - set(exported))
     missing = sorted(set(exported) - set(wheel) - EXPORT_ONLY_FILES)
     changed = sorted(name for name in set(wheel) & set(exported) if wheel[name] != exported[name])
@@ -225,7 +240,55 @@ def temper_provenance(temper: Path) -> str:
     )
 
 
-def bundle(pure, daemon, output, edition: Edition = Edition.BETA, export_tree: Path | None = None):
+def stage_companions(entries, platform, wheelhouse, distribution):
+    """Return only locked wheel payloads for the runtime's platform."""
+    try:
+        selected = backend_wheels.expected(
+            {name: data for name, (data, _) in entries.items()}, platform, distribution,
+        )
+        if selected and wheelhouse is None:
+            raise backend_wheels.BackendWheelRefused("Supply --backend-wheelhouse for the frozen local wheels")
+        verified = {}
+        for member, item in selected.items():
+            path = wheelhouse / item.filename
+            with path.open("rb") as stream:
+                data = stream.read(backend_wheels.MAX_COMPANION_BYTES + 1)
+            if len(data) > backend_wheels.MAX_COMPANION_BYTES:
+                raise backend_wheels.BackendWheelRefused(f"Oversized backend wheel {item.filename}")
+            item.verify(data)
+            verified[member] = (data, 0o100644 << 16)
+        return verified
+    except (OSError, backend_wheels.BackendWheelRefused) as error:
+        raise PackageRefused(PackageRefusal.BACKEND_WHEEL_REFUSED, "backend_wheels", str(error)) from error
+
+
+def stage_bundled_shared(entries, platform, distribution):
+    """Expose beta's verified shared pack wheels at the installed prefix."""
+    try:
+        selected = backend_wheels.expected(
+            {name: data for name, (data, _) in entries.items()}, platform, distribution,
+        )
+        staged = {}
+        for member, item in selected.items():
+            if len(item.packs) < 2:
+                continue
+            for pack in sorted(item.packs):
+                source = f"synth_code_plugins/{pack}/backend/wheelhouse/{item.filename}"
+                if source in entries:
+                    data, _ = entries[source]
+                    item.verify(data)
+                    staged[member] = (data, 0o100644 << 16)
+            if member not in staged:
+                raise backend_wheels.BackendWheelRefused(f"Missing bundled shared wheel {item.filename}")
+        return staged
+    except backend_wheels.BackendWheelRefused as error:
+        raise PackageRefused(PackageRefusal.BACKEND_WHEEL_REFUSED, "backend_wheels", str(error)) from error
+
+
+def bundle(
+    pure, daemon, output, edition: Edition = Edition.BETA, export_tree: Path | None = None,
+    *, backend_wheelhouse: Path | None = None,
+):
     tag = platform_tag(subprocess.check_output(["file", "-b", daemon], text=True))
     destination = output / (pure.name.replace("py3-none-any", "py3-none-" + tag))
     if destination.name == pure.name:
@@ -256,7 +319,11 @@ def bundle(pure, daemon, output, edition: Edition = Edition.BETA, export_tree: P
             )
         # The export already rewrote BUILD_EDITION; the wheel carries it unchanged.
         require_wheel_matches_export(entries, export_tree)
+        companions = stage_companions(entries, tag, backend_wheelhouse, metadata.removesuffix(".dist-info"))
+        entries.update(companions)
     else:
+        companions = stage_bundled_shared(entries, tag, metadata.removesuffix(".dist-info"))
+        entries.update(companions)
         module, module_mode = entries[EDITION_MODULE]
         entries[EDITION_MODULE] = (edition_module(module, edition), module_mode)
     entries["synth_code/native/synth-code-runtime"] = (runtime, 0o100755 << 16)
@@ -291,7 +358,8 @@ def bundle(pure, daemon, output, edition: Edition = Edition.BETA, export_tree: P
         "edition": edition.value,
         "platform": tag,
         "artifact_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
-        "daemon_sha256": hashlib.sha256(daemon.read_bytes()).hexdigest(),
+        "daemon_sha256": hashlib.sha256(runtime).hexdigest(),
+        "backend_wheels": {name: hashlib.sha256(data).hexdigest() for name, (data, _) in companions.items()},
     }
 
 
@@ -301,5 +369,9 @@ if __name__ == "__main__":
         parser.add_argument(field, type=Path)
     parser.add_argument("--edition", type=Edition, choices=list(Edition), default=Edition.BETA)
     parser.add_argument("--export-tree", type=Path, help="exported public tree the pure wheel was built from")
+    parser.add_argument("--backend-wheelhouse", type=Path, help="directory of frozen backend dependency wheels")
     args = parser.parse_args()
-    print(json.dumps(bundle(args.wheel, args.daemon, args.directory, args.edition, args.export_tree), indent=2))
+    print(json.dumps(bundle(
+        args.wheel, args.daemon, args.directory, args.edition, args.export_tree,
+        backend_wheelhouse=args.backend_wheelhouse,
+    ), indent=2))

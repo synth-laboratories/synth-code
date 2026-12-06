@@ -73,6 +73,7 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     crate::input_queue::initialize(&tx)?;
     crate::surface::initialize(&tx)?;
     tx.execute_batch(crate::history::SCHEMA)?;
+    crate::history::install_job_notices(&tx)?;
     if version != JOURNAL_VERSION {
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", JOURNAL_VERSION)?;
