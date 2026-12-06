@@ -33,7 +33,7 @@ fn stale_attempt_observation_is_superseded_without_commit() -> Result<()> {
     });
     request(
         &mut db,
-        json!({"op":"source.register","plugin":"fixture","source":"fixture-progress",
+        json!({"op":"source.register","plugin":"rex","source":"fixture-progress",
                "dialect":"progress","dialect_version":1,"schema_ref":"fixture.schema",
                "transport":"push","bounds":{"max_payload_bytes":64},
                "facts":{"settled":shape},

@@ -52,10 +52,38 @@ jobs:
           set -euo pipefail
           python -m pip install 'uv==0.9.5'
           uv build --wheel python --out-dir dist/pure
+      - name: Fetch the hash-pinned backend wheels the pack locks name
+        run: |
+          set -euo pipefail
+          # Exactly the companion wheels backend_wheels.expected selects for this platform,
+          # downloaded from PyPI by pinned version and sha256, then re-verified byte for byte.
+          python - dist/pure/*.whl "${{ matrix.platform }}" dist/backend-wheelhouse <<'PY'
+          import subprocess, sys, zipfile
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import backend_wheels
+          pure, platform, out = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          out.mkdir(parents=True)
+          with zipfile.ZipFile(pure) as archive:
+              files = backend_wheels.archive_files(archive)
+          selected = backend_wheels.expected(files, platform, "synth_code").values()
+          for item in sorted(selected, key=lambda c: c.filename):
+              name, version, _python, _abi, tag = item.filename.removesuffix(".whl").split("-")
+              with open(out / "requirement.txt", "w") as req:
+                  req.write(f"{name}=={version} --hash=sha256:{item.sha256}\n")
+              subprocess.run([
+                  sys.executable, "-m", "pip", "download", "--no-deps", "--require-hashes",
+                  "--only-binary=:all:", "--platform", tag, "--dest", str(out),
+                  "--requirement", str(out / "requirement.txt"),
+              ], check=True)
+              item.verify((out / item.filename).read_bytes())
+              print(item.sha256, item.filename)
+          (out / "requirement.txt").unlink()
+          PY
       - name: Bundle the platform wheel (export-match, hook, home-path, minos guards)
         run: |
           set -euo pipefail
-          PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree .
+          PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree . --backend-wheelhouse dist/backend-wheelhouse
           test "$(ls dist/wheel)" = "synth_code-0.0.2-py3-none-${{ matrix.platform }}.whl"
           python - "${{ matrix.platform }}" > dist/wheel/entry.json <<'PY'
           import hashlib, json, sys, zipfile
