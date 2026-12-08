@@ -28,6 +28,7 @@ from .views import (
     Health,
     Layout,
     RenderContext,
+    RenderedSlot,
     Slot,
     SourceSnapshot,
     Tiling,
@@ -514,7 +515,7 @@ class SurfaceHost:
             regions=regions,
         )
 
-    def single(
+    def single_slot(
         self,
         view: str,
         source: str,
@@ -526,7 +527,7 @@ class SurfaceHost:
         cursors: tuple[Cursor, ...] | None = None,
         full_rows: int | None = None,
         tier_columns: int | None = None,
-    ):
+    ) -> RenderedSlot | None:
         slot = Slot.INLINE if compact else Slot.REX_RIGHT
         mount = ViewMount(
             view, source, slot, Density.COMPACT if compact else Density.FULL, consumes,
@@ -544,7 +545,33 @@ class SurfaceHost:
             columns=columns,
             regions={slot: Extent(columns, rows)},
         )
-        return frame.slots[0].lines if frame.slots else ()
+        return frame.slots[0] if frame.slots else None
+
+    def single(
+        self,
+        view: str,
+        source: str,
+        columns: int,
+        rows: int,
+        *,
+        compact: bool = False,
+        consumes: CursorBinding | None = None,
+        cursors: tuple[Cursor, ...] | None = None,
+        full_rows: int | None = None,
+        tier_columns: int | None = None,
+    ):
+        rendered = self.single_slot(
+            view,
+            source,
+            columns,
+            rows,
+            compact=compact,
+            consumes=consumes,
+            cursors=cursors,
+            full_rows=full_rows,
+            tier_columns=tier_columns,
+        )
+        return rendered.lines if rendered is not None else ()
 
     def _inputs(self, mounts: tuple[ViewMount, ...]) -> dict[str, SourceSnapshot]:
         result: dict[str, SourceSnapshot] = {}

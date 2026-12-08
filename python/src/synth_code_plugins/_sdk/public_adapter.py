@@ -11,7 +11,9 @@ from threading import Lock
 
 from .backend_process import BackendRefused, invoke_backend
 from .pack import Pack
-from .surfaces import display_line
+from .render_wire import decode_render_reply
+
+__all__ = ["decode_render_reply", "load_public", "owner", "scoped_render_pack"]
 
 owner = ContextVar("pack_owner", default=None)
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pack-render")
@@ -32,38 +34,7 @@ def _invoke(name, verb, args, *, permissions=(), read_paths=()):
 
 
 def _render_lines(reply, limit):
-    from synth_code.views import Style, StyledLine
-
-    if not isinstance(reply, dict) or set(reply) != {"lines"}:
-        raise BackendRefused("plugin_ui_refused", "render", "protected_surface")
-    rows = reply["lines"]
-    if not isinstance(rows, list) or len(rows) > limit:
-        raise BackendRefused("plugin_output_invalid", "render", "row_limit")
-    lines = []
-    for row in rows:
-        if not isinstance(row, list) or len(row) != 3:
-            raise BackendRefused("plugin_output_invalid", "render", "row_shape")
-        text, style, key = row
-        if (
-            not isinstance(text, str)
-            or not isinstance(style, str)
-            or not (key is None or isinstance(key, str))
-        ):
-            raise BackendRefused("plugin_output_invalid", "render", "row_type")
-        try:
-            style = Style(style)
-        except ValueError as error:
-            raise BackendRefused(
-                "plugin_ui_refused", "render", "unknown_style"
-            ) from error
-        lines.append(
-            StyledLine(
-                display_line(text)[:2048],
-                style,
-                display_line(key)[:128] if key else None,
-            )
-        )
-    return tuple(lines)
+    return decode_render_reply(reply, limit).lines
 
 
 def _render_arguments(view, fact, live, context):
@@ -88,6 +59,7 @@ class _ViewRenderer:
         self.lock = Lock()
         self.future = self.key = self.last_key = None
         self.lines = ()
+        self.frame = None
 
     def __call__(self, view, fact, live, context):
         from synth_code.views import Style, StyledLine
@@ -96,14 +68,20 @@ class _ViewRenderer:
         with self.lock:
             if self.future is not None and self.future.done():
                 try:
-                    self.lines = _render_lines(self.future.result(), self.key["rows"])
+                    decoded = decode_render_reply(
+                        self.future.result(), self.key["rows"]
+                    )
+                    self.lines = decoded.lines
+                    self.frame = decoded if decoded.frame_ir is not None else None
                 except BackendRefused as error:
                     self.lines = (StyledLine(error.code, Style.ERROR),)
+                    self.frame = None
                 except (TypeError, ValueError, KeyError, AttributeError):
                     self.lines = (StyledLine("plugin_output_invalid", Style.ERROR),)
+                    self.frame = None
                 self.last_key, self.future = self.key, None
             if args == self.last_key:
-                return self.lines
+                return self.frame if self.frame is not None else self.lines
             if self.future is None:
                 self.key = args
                 self.future = _executor.submit(self._render, args)
@@ -244,7 +222,8 @@ def scoped_render_pack(client, source, view, snapshot):
         authorize()
         reply = _invoke(name, "render", _render_arguments(requested_view, fact, live, context))
         authorize()
-        return _render_lines(reply, context.rows)
+        decoded = decode_render_reply(reply, context.rows)
+        return decoded if decoded.frame_ir is not None else decoded.lines
 
     authorize()
     description = _invoke(name, "describe", {})

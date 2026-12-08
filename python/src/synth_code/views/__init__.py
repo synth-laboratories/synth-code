@@ -12,14 +12,22 @@ from .curses_adapter import (
 )
 from .engine import Renderer, ViewEngine
 from .model import (
+    FRAME_IR_SCHEMA,
+    MAX_LINE_SPANS,
+    RGB,
+    VALID_SPAN_ROLES,
     Capture,
+    CellLine,
+    CellSpan,
     Cursor,
     CursorBinding,
     Density,
     Extent,
+    FrameIRValidationError,
     Health,
     Layout,
     Placement,
+    RenderedFrame,
     RenderedSlot,
     Slot,
     SlotFault,
@@ -29,6 +37,8 @@ from .model import (
     ViewFrame,
     ViewMount,
     Viewport,
+    line_spans,
+    validate_frame_ir,
 )
 from .primitives import (
     Card,
@@ -50,9 +60,15 @@ from .primitives import (
 )
 
 __all__ = [
+    "FRAME_IR_SCHEMA",
+    "MAX_LINE_SPANS",
+    "RGB",
+    "VALID_SPAN_ROLES",
     "Capture",
     "CaptureRefused",
     "Card",
+    "CellLine",
+    "CellSpan",
     "Content",
     "CursesGeometry",
     "Cursor",
@@ -62,6 +78,7 @@ __all__ = [
     "DiffKind",
     "DiffLine",
     "Extent",
+    "FrameIRValidationError",
     "Health",
     "Heatmap",
     "Layout",
@@ -74,6 +91,7 @@ __all__ = [
     "Progress",
     "Rect",
     "RenderContext",
+    "RenderedFrame",
     "RenderedSlot",
     "Renderer",
     "Scatter",
@@ -92,6 +110,8 @@ __all__ = [
     "ViewMount",
     "Viewport",
     "capture_slot",
+    "line_spans",
     "paint_views",
     "tier_width",
+    "validate_frame_ir",
 ]

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
+from typing import Any
 
 from ..cells import cell_width, fit_cells, sanitize_text
 from .model import (
+    MAX_LINE_SPANS,
     Capture,
     CellLine,
+    CellSpan,
     Density,
     Extent,
     Health,
     Layout,
     Placement,
+    RenderedFrame,
     RenderedSlot,
     Slot,
     SlotFault,
@@ -37,10 +41,9 @@ from .tiling import Router, viewport_extents
 
 __all__ = ["Renderer", "ViewEngine"]
 
-Renderer = Callable[[Content, RenderContext], Iterable[StyledLine]]
+Renderer = Callable[[Content, RenderContext], Iterable[StyledLine] | RenderedFrame]
 
 MAX_LINE_CHARS = 512
-_MAX_LINE_SPANS = 128
 _MAX_CHARS_PER_COLUMN = 4
 _NO_DATA = StyledLine("No data", Style.MUTED)
 _HEALTH_STYLE = {
@@ -83,9 +86,9 @@ def _fit(line: StyledLine, columns: int) -> StyledLine:
         raise TypeError("renderer line text must be text")
     chars = min(MAX_LINE_CHARS, columns * _MAX_CHARS_PER_COLUMN)
     if isinstance(line, CellLine):
-        if len(line.spans) > _MAX_LINE_SPANS or line.key is not None:
+        if len(line.spans) > MAX_LINE_SPANS:
             raise TypeError("invalid segmented renderer line")
-        spans = []
+        spans: list[StyledLine] = []
         for span in line.spans:
             if not isinstance(span, StyledLine) or not isinstance(span.style, Style):
                 raise TypeError("invalid renderer segment")
@@ -96,12 +99,27 @@ def _fit(line: StyledLine, columns: int) -> StyledLine:
             text = fitted[:chars]
             clipped = cell_width(clean) > columns or len(fitted) > chars
             if text:
-                spans.append(StyledLine(text, span.style))
+                if isinstance(span, CellSpan):
+                    spans.append(
+                        CellSpan(
+                            text,
+                            span.style,
+                            fg_rgb=span.fg_rgb,
+                            bg_rgb=span.bg_rgb,
+                            bold=span.bold,
+                            dim=span.dim,
+                            italic=span.italic,
+                            underline=span.underline,
+                            role=span.role,
+                        )
+                    )
+                else:
+                    spans.append(StyledLine(text, span.style))
                 columns -= cell_width(text)
                 chars -= len(text)
             if clipped or not columns or not chars:
                 break
-        return CellLine.compose(*spans)
+        return CellLine.compose(*spans, style=line.style, key=line.key)
     text = fit_cells(line.text[:TEXT_SCAN_LIMIT], columns)[:chars]
     return StyledLine(text, line.style, line.key)
 
@@ -174,7 +192,7 @@ class ViewEngine:
                 mount, placement, capture, (line,), Health.ERROR, SlotFault.SOURCE_INVALID
             )
         try:
-            lines = self._render_source(mount, placement, source, selected)
+            lines, frame_ir = self._render_source(mount, placement, source, selected)
         except Exception as error:  # noqa: BLE001 - isolate arbitrary plugin renderers
             # The fault belongs to this renderer invocation. Exception text can
             # contain unbounded input or private source data.
@@ -186,15 +204,23 @@ class ViewEngine:
                 mount, placement, capture, (line,), source.health, SlotFault.VIEW_FAILED
             )
         keys = tuple(line.key for line in lines if line.key is not None)
-        return RenderedSlot(mount, placement, capture, lines, source.health, selectable_keys=keys)
+        return RenderedSlot(
+            mount,
+            placement,
+            capture,
+            lines,
+            source.health,
+            selectable_keys=keys,
+            frame_ir=frame_ir,
+        )
 
     def _render_source(
         self, mount: ViewMount, placement: Placement, source: SourceSnapshot, selected: str | None
-    ) -> tuple[StyledLine, ...]:
+    ) -> tuple[tuple[StyledLine, ...], Mapping[str, Any] | None]:
         badge = f"[{source.health.value}]"
         style = _HEALTH_STYLE[source.health]
         if source.health in (Health.UNAVAILABLE, Health.ERROR):
-            return (_fit(StyledLine(badge, style), placement.columns),)
+            return (_fit(StyledLine(badge, style), placement.columns),), None
 
         # A paired final result is durable after the observer disconnects.
         degraded = source.health != Health.CONNECTED and not (
@@ -213,6 +239,7 @@ class ViewEngine:
                 max(mount.tier_columns, placement.columns),
             )
         renderer = self._renderers.get(mount.view_id, render_content)
+        frame_ir: Mapping[str, Any] | None = None
         if source.content is None:
             body = (_fit(_NO_DATA, placement.columns),)
         elif (
@@ -228,15 +255,21 @@ class ViewEngine:
                 _fit(StyledLine(line), placement.columns) for line in source.content.lines[:visible]
             ) + (_fit(StyledLine(f"… {omitted} more rows", Style.MUTED), placement.columns),)
         else:
+            raw = renderer(source.content, context)
+            if isinstance(raw, RenderedFrame):
+                frame_ir = raw.frame_ir
+                raw_lines: Iterable[StyledLine] = raw.lines
+            else:
+                raw_lines = raw
             body = tuple(
                 _fit(line, placement.columns)
-                for line in islice(renderer(source.content, context), rows)
+                for line in islice(raw_lines, rows)
             )
             if not body:
                 body = (_fit(_NO_DATA, placement.columns),)
         if own_badge_row:
-            return (_fit(StyledLine(badge, style), placement.columns), *body)
+            return (_fit(StyledLine(badge, style), placement.columns), *body), frame_ir
         if degraded:
             line = body[0]
-            return (_fit(StyledLine(f"{badge} {line.text}", style, line.key), placement.columns),)
-        return body
+            return (_fit(StyledLine(f"{badge} {line.text}", style, line.key), placement.columns),), frame_ir
+        return body, frame_ir

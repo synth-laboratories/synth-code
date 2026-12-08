@@ -6,16 +6,25 @@ import curses
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
+from typing import Any
 
 from . import wire
 from .cells import cell_width
 from .limits import LIMITS
 from .live_turns import submit
 from .plugin_host import SurfaceHost
+from .source_view_ansi import (
+    AnsiRenderResult,
+    RenderMode,
+    paint_ansi_frame,
+    resolve_render_mode,
+    write_ansi_frame,
+)
 from .terminal_layout import _synchronized_update, palette
 from .view import (
     InputDecoder,
@@ -26,10 +35,13 @@ from .view import (
     run_curses,
 )
 from .views import Cursor, CursorBinding, Health
-from .views.model import StyledLine, line_spans
+from .views.model import CellSpan, Style, StyledLine, line_spans
 
 __all__ = [
+    "BORDER_GLYPHS",
     "SELECTION_MARKER",
+    "AnsiRenderResult",
+    "RenderMode",
     "RenderedSourceFrame",
     "SourceViewState",
     "apply_input",
@@ -37,8 +49,12 @@ __all__ = [
     "header_badge",
     "load_view_state",
     "open_source_view",
+    "render_ansi_frame",
     "render_frame",
+    "resolve_render_mode",
     "save_view_state",
+    "scope_selection_spans",
+    "write_ansi_frame",
 ]
 
 _EVIDENCE_VIEW_ID = "glyph-evidence"
@@ -46,6 +62,11 @@ _TRIAL_CHANNEL = "trial"
 # The selected row's text marker, painted in the left padding cell so it never shifts or widens the
 # row. Bold+reverse alone is invisible to text-only readers (screen readers, blind agents).
 SELECTION_MARKER = "›"
+BORDER_GLYPHS = frozenset("│╮╭╯╰┌┐└┘")
+_OPEN_CORNERS = frozenset("╭╰┌└")
+_CLOSE_CORNERS = frozenset("╮╯┐┘")
+_OPENING_BORDERS = frozenset("│╭╰┌└")
+_RULE_CHARS = frozenset("─━═ ")
 
 
 @dataclass(slots=True)
@@ -97,6 +118,176 @@ class RenderedSourceFrame:
     scroll_offset: int
     marked_row: int | None = None
     """Index into ``visible_lines`` of the selected row, which gets :data:`SELECTION_MARKER`."""
+    frame_ir: Mapping[str, Any] | None = None
+    """Optional validated ``synth.glyph-frame-ir.v1`` scene attached by the plugin renderer."""
+
+
+def _clone_span_text(
+    span: StyledLine, text: str, style: Style, *, strip_bg: bool = False
+) -> StyledLine:
+    if isinstance(span, CellSpan):
+        bg_rgb = None if strip_bg else span.bg_rgb
+        role = None if (strip_bg and span.role == Style.SELECTED.value) else span.role
+        return CellSpan(
+            text,
+            style,
+            fg_rgb=span.fg_rgb,
+            bg_rgb=bg_rgb,
+            bold=span.bold,
+            dim=span.dim,
+            italic=span.italic,
+            underline=span.underline,
+            role=role,
+        )
+    return StyledLine(text, style)
+
+
+def _tokenize_border_runs(
+    spans: tuple[StyledLine, ...],
+) -> list[tuple[str, StyledLine, bool]]:
+    tokens: list[tuple[str, StyledLine, bool]] = []
+    for span in spans:
+        buf: list[str] = []
+        for ch in span.text:
+            if ch in BORDER_GLYPHS:
+                if buf:
+                    tokens.append(("".join(buf), span, False))
+                    buf.clear()
+                tokens.append((ch, span, True))
+            else:
+                buf.append(ch)
+        if buf:
+            tokens.append(("".join(buf), span, False))
+    return tokens
+
+
+def scope_selection_spans(line: StyledLine) -> tuple[StyledLine, ...]:
+    """Bound ``Style.SELECTED`` highlights strictly inside the owning column or card.
+
+    Vertical and corner border glyphs (``│``, ``╮``, ``╭``, ``╯``, ``╰``, ``┌``,
+    ``┐``, ``└``, ``┘``) never receive reverse-video selection, and once a
+    selection span opens inside a column/card it terminates at the enclosing
+    border so adjacent panes or tile grids never bleed.
+    """
+    raw = line_spans(line)
+    if not any(span.style is Style.SELECTED for span in raw):
+        return raw
+    if not any(ch in BORDER_GLYPHS for span in raw for ch in span.text):
+        return raw
+
+    tokens = _tokenize_border_runs(raw)
+    scoped: list[StyledLine] = []
+    in_selection = False
+    selection_closed = False
+    after_open_corner = False
+    seen_selected_corner = False
+    vertical_borders = 0
+
+    for index, (chunk, span, is_border) in enumerate(tokens):
+        selected = span.style is Style.SELECTED
+        if is_border:
+            if in_selection:
+                selection_closed = True
+            if chunk == "│":
+                vertical_borders += 1
+                after_open_corner = False
+            elif chunk in _OPEN_CORNERS:
+                after_open_corner = True
+                if selected:
+                    seen_selected_corner = True
+            elif chunk in _CLOSE_CORNERS:
+                after_open_corner = False
+                if selected and seen_selected_corner:
+                    selection_closed = True
+            piece = (
+                StyledLine(chunk, Style.MUTED)
+                if selected
+                else _clone_span_text(span, chunk, span.style)
+            )
+        elif not selected:
+            after_open_corner = False
+            piece = _clone_span_text(span, chunk, span.style)
+        else:
+            rule_only = after_open_corner and bool(chunk) and set(chunk) <= _RULE_CHARS
+            next_is_opening = (
+                index + 1 < len(tokens)
+                and tokens[index + 1][2]
+                and tokens[index + 1][0] in _OPENING_BORDERS
+            )
+            outer_margin = (
+                not in_selection
+                and vertical_borders % 2 == 0
+                and not chunk.strip()
+                and next_is_opening
+            )
+            if rule_only:
+                piece = StyledLine(chunk, Style.MUTED)
+            elif selection_closed or outer_margin:
+                piece = _clone_span_text(span, chunk, Style.NORMAL, strip_bg=True)
+            else:
+                piece = _clone_span_text(span, chunk, Style.SELECTED)
+                in_selection = True
+            after_open_corner = False
+
+        if (
+            scoped
+            and type(scoped[-1]) is StyledLine
+            and type(piece) is StyledLine
+            and scoped[-1].style is piece.style
+            and scoped[-1].key is None
+            and piece.key is None
+        ):
+            scoped[-1] = StyledLine(scoped[-1].text + piece.text, piece.style)
+        else:
+            scoped.append(piece)
+
+    return tuple(scoped)
+
+
+def _curses_span_attr(span: StyledLine, styles: Mapping[str, int]) -> int:
+    attr = styles.get(span.style.value, 0)
+    if isinstance(span, CellSpan):
+        if span.bold:
+            attr |= curses.A_BOLD
+        if span.dim:
+            attr |= curses.A_DIM
+        if span.italic:
+            attr |= getattr(curses, "A_ITALIC", 0)
+        if span.underline:
+            attr |= curses.A_UNDERLINE
+    return attr
+
+
+def render_ansi_frame(
+    frame: RenderedSourceFrame,
+    width: int,
+    height: int,
+    *,
+    mode: RenderMode | str = RenderMode.ANSI_TRUECOLOR,
+    prev_buf: Any | None = None,
+    theme_name: str | None = None,
+    environ: Mapping[str, str] = os.environ,
+    cache: dict[str, Any] | None = None,
+    error: str = "",
+) -> AnsiRenderResult:
+    """Render a source frame using ``synth_glyph.studio`` ``paint_buffer`` and ``diff_ansi``.
+
+    Emits DEC mode 2026 synchronized output (``\\x1b[?2026h...\\x1b[?2026l``) for
+    ANSI modes, or ``""`` with ``changed_cells == 0`` on identical idle frames.
+    """
+    return paint_ansi_frame(
+        frame,
+        width,
+        height,
+        selection_marker=SELECTION_MARKER,
+        scope_spans=scope_selection_spans,
+        mode=mode,
+        prev_buf=prev_buf,
+        theme_name=theme_name,
+        environ=environ,
+        cache=cache,
+        error=error,
+    )
 
 
 def _selected_visible_row(
@@ -319,19 +510,19 @@ def render_frame(
             render_rows = max(body_rows, full_rows)
 
     cursors = tuple(Cursor(channel, key) for channel, key in cursor_map.items())
-    all_lines = tuple(
-        host.single(
-            render_view_id,
-            source,
-            columns,
-            render_rows,
-            consumes=binding,
-            cursors=cursors,
-            full_rows=effective_full_rows,
-            # Width tiers are terminal widths as the user sees them; the chrome takes three.
-            tier_columns=max(0, width),
-        )
+    rendered_slot = host.single_slot(
+        render_view_id,
+        source,
+        columns,
+        render_rows,
+        consumes=binding,
+        cursors=cursors,
+        full_rows=effective_full_rows,
+        # Width tiers are terminal widths as the user sees them; the chrome takes three.
+        tier_columns=max(0, width),
     )
+    all_lines = tuple(rendered_slot.lines) if rendered_slot is not None else ()
+    frame_ir = rendered_slot.frame_ir if rendered_slot is not None else None
     selectable_keys = tuple(
         dict.fromkeys(line.key for line in all_lines if line.key is not None)
     )
@@ -359,6 +550,7 @@ def render_frame(
             if state.inspecting is not None
             else _selected_visible_row(all_lines, state.selected_key, scroll, body_rows)
         ),
+        frame_ir=frame_ir,
     )
 
 
@@ -483,9 +675,17 @@ def _paint_frame(screen, styles, host, source, frame, height, width, error, prev
         screen.addstr(0, 1, frame.header_text, styles.get(frame.header_style, 0))
         for row, line in enumerate(frame.visible_lines, 1):
             col = 1
-            for span in line_spans(line):
-                screen.addstr(row, col, span.text, styles.get(span.style.value, 0))
-                col += cell_width(span.text)
+            remaining = columns
+            for span in scope_selection_spans(line):
+                if remaining <= 0:
+                    break
+                fitted = fit_cells(span.text, remaining)
+                if not fitted:
+                    continue
+                screen.addstr(row, col, fitted, _curses_span_attr(span, styles))
+                used = cell_width(fitted)
+                col += used
+                remaining -= used
         if frame.marked_row is not None and frame.marked_row < len(frame.visible_lines):
             screen.addstr(frame.marked_row + 1, 0, SELECTION_MARKER, styles.get("selection", 0))
         if error:
