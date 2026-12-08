@@ -731,6 +731,41 @@ async fn delegated_turn_never_gets_yolo_auto_approve() -> Result<()> {
     Ok(())
 }
 
+/// SYN-6492: the per-agent list binds on the tool-loop path too. The same Manager entry running
+/// as a delegate (e.g. disabled, so `run_step_role` does not make it a side step) skips the side
+/// step's `side_tools` filter, so only the registry's grant check can refuse it; it must check
+/// the entry's `tools`, not the class grant alone.
+#[tokio::test]
+async fn manager_on_the_tool_loop_is_refused_unlisted_agent_tool() -> Result<()> {
+    // Guard: `agent_tools::check_grant` reading `granted` (class only) dispatches the call.
+    let journal = journal("delegate-manager-allowlist")?;
+    let manager = manager_as_side(Some(&["notify_user"]))?;
+    locked(&journal.db, |db| seed_agents(db, manager))?;
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO turns VALUES(?,?,'side',?,NULL)", rusqlite::params![RUN, TURN, journal.cause])?;
+        let granted = crate::agent_tools::granted(&tx, RUN, "side")?;
+        anyhow::ensure!(granted.iter().any(|tool| tool == "read_journal"), "class grant lacks the tool: {granted:?}");
+        tx.commit()?;
+        Ok(())
+    })?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"tick"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    let mut adapter = FakeAdapter {
+        script: vec![r#"{"call_id":"c1","name":"read_journal","arguments":"{\"kinds\":[],\"since\":0}"}"#],
+        requests: Vec::new(),
+    };
+    let spec = StepTurn { actor: "side", role: StepRole::Delegate, instructions: StepRole::Delegate.instructions(), ..turn(&journal, &user) };
+    drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(!adapter.requests[0].contains("\"read_journal\""), "offered to the manager");
+    assert!(adapter.requests[0].contains("\"notify_user\""), "missing allowed tool");
+    let output: Option<String> = locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT output FROM turn_step_calls WHERE run=? AND call_id='c1'", [RUN], |row| row.get(0))?)
+    })?;
+    assert_eq!(output.as_deref(), Some(r#"{"status":"refused","code":"tool_not_granted"}"#));
+    Ok(())
+}
+
 // lane:steerstep
 #[path = "step_inbox_tests.rs"]
 mod step_inbox_tests;

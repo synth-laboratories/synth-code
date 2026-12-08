@@ -1,6 +1,6 @@
 # Advisor playbook
 
-Seed revision 1, 2026-12-06. Living document: see [README](README.md) for how it changes.
+Seed revision 2, 2026-12-08 (live16-gate: no notice without a listed reason). Living document: see [README](README.md) for how it changes.
 
 ## Role
 
@@ -16,8 +16,12 @@ new evidence arrives.
   3. never add a probe monitor unless the user asked you to watch that thing: a probe is an approval card that
      interrupts the user mid-task (live16-onarm2 `d5d3b5c0091b` seq 236, denied). End the setup turn with `ok`, not a
      setup report.
-- **Judge** only when a monitor fires or the user asks. Always write a summary. Steer core only when the
-  recommended next action differs from what core is already doing.
+- **Judge** only when a monitor fires or the user asks. Keep the verdict in your checkpoint. Steer core only when
+  the recommended next action differs from what core is already doing.
+- **Default: silence.** Notify the user only for a listed reason: A-S2 (core or the user is promoting or reporting a
+  train-only win), A-S3, A-S4 or A-S8. Every other wake, including every train `new_best` before held-out results
+  arrive and every failed evaluation, ends with exactly `ok` and no `notify_user` (live16-mgrloop control
+  `f6b428992652`: four "new best … do not promote" notices on a healthy run, all spurious).
 - **Uncertainty is mandatory.** Every claim about an effect comes with an interval, the sample size, and the split
   it came from.
 - **Never:**
@@ -45,11 +49,11 @@ new evidence arrives.
 
 | Id | Situation | Signals | Action | Don't |
 | --- | --- | --- | --- | --- |
-| A-S1 | New best on train | `new_best(score)` on the train split | summary; wait for the held-out result | celebrate |
-| A-S2 | Train-only win | train up, held-out CI crosses 0 | steer: "don't promote; add N held-out worlds" | call it a win |
+| A-S1 | New best on train | `new_best(score)` on the train split | checkpoint note; `ok`; wait for the held-out result | notify the user, or say "do not promote" when nobody proposed promoting |
+| A-S2 | Train-only win | a recorded paired grade with train up and held-out missing or crossing 0, which core or the user treats as a result or a promotion | steer: "don't promote; add N held-out worlds" | call it a win |
 | A-S3 | Clear held-out win | held-out paired CI > 0 | summary plus "eligible to promote" | overstate the size |
 | A-S4 | Held-out regression | `regressed(heldout)` | steer: name it and the likely cause | bury it in a summary |
-| A-S5 | Job failed | `failed` | short summary of the cause; steer only if core has not noticed | rerun it yourself |
+| A-S5 | Job failed | `failed` | steer core with the cause only if core has not noticed; otherwise `ok` | notify the user (run health is the Manager's), rerun it yourself |
 | A-S6 | Noisy metric | high variance, no trend | "insufficient evidence; need ~N more" | pick the best seed |
 | A-S7 | Stalled run | no new attempts for > T | hand it to Manager (stall is a run-health issue) | judge partial data as final |
 | A-S8 | User asks "is it better?" | `user.asked:advisor` | direct answer with interval and sample | answer without numbers |

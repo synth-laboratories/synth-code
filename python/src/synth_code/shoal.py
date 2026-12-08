@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -66,6 +67,8 @@ class ShoalError(RuntimeError):
         self.stage = stage
         # Server-requested retry delay in seconds (from JSON `retry_after_ms` or HTTP `Retry-After`).
         self.retry_after = retry_after
+        self.response_started = False
+        self.shoal_response_id: str | None = None
         super().__init__(
             f"Shoal HTTP {status}: {code}"
             if status is not None
@@ -409,7 +412,7 @@ def _post(data, key, *, origin, token, opener, budgets, on_delta, on_event, cloc
             )
         except ShoalError as refusal:
             remaining = deadline - clock()
-            if refusal.code not in _ADMISSION_REFUSALS or remaining <= 0:
+            if refusal.response_started or refusal.code not in _ADMISSION_REFUSALS or remaining <= 0:
                 raise
             if refusal.retry_after is not None:
                 delay = min(refusal.retry_after, remaining)
@@ -433,13 +436,34 @@ def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event)
     )
     try:
         with opener.open(req, timeout=SOCKET_IDLE_TIMEOUT_SECONDS) as response:
-            result = response_body(
-                response,
-                on_delta,
-                on_event,
-                line_bytes=budgets.provider_line_bytes,
-                stream_bytes=budgets.adapter_stdout_bytes,
+            raw_response_id = response.headers.get("X-Shoal-Response-Id")
+            response_id = (
+                raw_response_id
+                if isinstance(raw_response_id, str)
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_response_id)
+                else None
             )
+            try:
+                result = response_body(
+                    response,
+                    on_delta,
+                    on_event,
+                    line_bytes=budgets.provider_line_bytes,
+                    stream_bytes=budgets.adapter_stdout_bytes,
+                )
+            except ShoalError as failure:
+                failure.response_started = True
+                failure.shoal_response_id = response_id
+                raise
+            except (OSError, ValueError) as failure:
+                from dataclasses import replace
+
+                from .provider_fault import ProviderFault, exception_fault
+
+                if response_id is None:
+                    raise
+                fault = replace(exception_fault(failure), shoal_response_id=response_id)
+                raise ProviderFault(fault) from failure
     except error.HTTPError as exc:
         try:
             raw = exc.read(ERROR_BODY_BYTES_MAX + 1)

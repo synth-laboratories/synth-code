@@ -149,7 +149,7 @@ async fn step_transport_fault_carries_partial_receipt() -> Result<()> {
     let fixture = Fixture::new("fault", &echo(fault))?;
     let mut transport = fixture.transport(|_: StepEvent| Ok(()));
     let error = transport.send(&request()?, KEY).await.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
-    let Some(StepTransportError::Fault { fault, partial: Some(partial) }) = typed(&error) else {
+    let Some(StepTransportError::Fault { fault, partial: Some(partial), .. }) = typed(&error) else {
         anyhow::bail!("expected typed fault with partial: {error:#}");
     };
     anyhow::ensure!(fault.code == FaultCode::AdapterProtocol);
@@ -324,6 +324,50 @@ async fn gateway_admission_refusal_is_retried_for_core() -> Result<()> {
     anyhow::ensure!(attempts(&fixture)? == 2, "attempts {}", attempts(&fixture)?);
     // The re-send is the same step: one boundary, so its messages keep the step's numbering.
     anyhow::ensure!(seen == ["step"], "{seen:?}");
+    Ok(())
+}
+
+/// The refusal cannot authorize a fresh adapter after any model output.
+#[tokio::test]
+async fn gateway_admission_fault_after_output_is_never_resent() -> Result<()> {
+    let body = format!(
+        "base=$(dirname \"$0\")\necho x >> \"$base/attempts\"\n{}\n{}",
+        echo(&delta(0, "already dispatched")),
+        echo(GATEWAY_ADMISSION_REFUSED),
+    );
+    let fixture = Fixture::new("gateway-admission-after-output", &body)?;
+    let mut transport = fixture
+        .transport(|_: StepEvent| Ok(()))
+        .with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Delegate);
+    let error = transport.send(&request()?, KEY).await.expect_err("expected a fault");
+    anyhow::ensure!(matches!(
+        typed(&error),
+        Some(StepTransportError::Fault { output_observed: true, .. })
+    ));
+    anyhow::ensure!(attempts(&fixture)? == 1);
+    Ok(())
+}
+
+/// A retained response ID fences replay even if an adapter calls the fault an admission refusal.
+#[tokio::test]
+async fn accepted_response_id_fences_gateway_admission_replay() -> Result<()> {
+    let reported = GATEWAY_ADMISSION_REFUSED.replace(
+        r#""upstream_status":503"#,
+        r#""upstream_status":503,"shoal_response_id":"resp_accepted""#,
+    );
+    let body = format!(
+        "base=$(dirname \"$0\")\necho x >> \"$base/attempts\"\n{}",
+        echo(&reported),
+    );
+    let fixture = Fixture::new("gateway-admission-with-response", &body)?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let error = transport.send(&request()?, KEY).await.expect_err("expected a fault");
+    let transport_error = typed(&error).ok_or_else(|| anyhow::anyhow!("expected a transport fault"))?;
+    let fault = transport_error.engine_fault("inkling", crate::fault::Stage::Adapter, Default::default());
+    anyhow::ensure!(fault.detail.shoal_response_id.as_deref() == Some("resp_accepted"));
+    anyhow::ensure!(fault.detail.upstream_status == Some(503));
+    anyhow::ensure!(attempts(&fixture)? == 1);
     Ok(())
 }
 
@@ -790,7 +834,7 @@ async fn a_refused_carve_with_no_sibling_in_flight_is_final() -> Result<()> {
         .await?
         .err()
         .ok_or_else(|| anyhow::anyhow!("accepted"))?;
-    let Some(StepTransportError::Fault { fault, partial: None }) = typed(&error) else {
+    let Some(StepTransportError::Fault { fault, partial: None, output_observed: false }) = typed(&error) else {
         anyhow::bail!("expected the plain final refusal: {error:#}");
     };
     anyhow::ensure!(fault.code == FaultCode::Quota && fault.upstream_status == Some(402));
@@ -951,7 +995,7 @@ async fn a_single_flight_hold_with_no_sibling_in_flight_is_final() -> Result<()>
         .await?
         .err()
         .ok_or_else(|| anyhow::anyhow!("accepted"))?;
-    let Some(StepTransportError::Fault { fault, partial: None }) = typed(&error) else {
+    let Some(StepTransportError::Fault { fault, partial: None, output_observed: false }) = typed(&error) else {
         anyhow::bail!("expected the plain final hold: {error:#}");
     };
     anyhow::ensure!(fault.code == FaultCode::RateLimitExceeded && fault.cause == "rate_hold", "{fault:?}");

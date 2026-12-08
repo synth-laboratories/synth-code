@@ -400,8 +400,7 @@ fn stepped_call_digest_hashes_real_arguments() -> Result<()> {
             .map(|row| (row.tool.as_deref(), row.arguments_digest.as_deref()))
             .collect();
         assert_eq!(rows.len(), 3, "each stepped call is a digest row: {rows:?}");
-        assert_eq!(rows[0].0, Some("read_file"), "stepped call must carry its real tool name: {rows:?}");
-        assert!(rows.iter().all(|(tool, digest)| *tool == rows[0].0 && digest.is_some()), "{rows:?}");
+        assert!(rows.iter().all(|(tool, digest)| *tool == Some("read_file") && digest.is_some()), "{rows:?}");
         assert_ne!(rows[0].1, rows[1].1, "read_file on different paths digests the same: {rows:?}");
         assert_eq!(rows[0].1, rows[2].1, "identical arguments digest differently: {rows:?}");
         Ok(())
@@ -495,7 +494,7 @@ fn planted_refused_workspace_evaluate_loop_one_steer() -> Result<()> {
             sent[0]
         );
         assert_eq!(
-            sent[0].matches(r#"\"code\":\"workspace_evaluator_refused\""#).count(),
+            sent[0].matches(r#"\"error_class\":\"workspace_evaluator_refused\""#).count(),
             LOOP_REPEATS,
             "expected typed refusal code in failures: {}",
             sent[0]
@@ -700,6 +699,77 @@ fn answered_approval_is_not_pending_in_the_digest() -> Result<()> {
         let sent = heartbeat(&h, 250_000, &[]).await?;
         assert!(sent[0].contains(r#"\"pending_approvals\":[]"#), "an answered card is still pending: {}", sent[0]);
         assert_eq!(notices(&h.reader)?, 0);
+        Ok(())
+    })
+}
+
+/// One `workspace_evaluate` effect `effect` that core proposed and the engine then refused with
+/// the evaluator's typed code, as the live loop plant journals it (live16-onarm4 `d92f504ffc8a`).
+async fn refused_evaluate(h: &Harness, effect: &'static str) -> Result<i64> {
+    emit(&h.journal, "effect.proposed", json!({"action":"workspace_evaluate","effect":effect,"op_id":"op"})).await?;
+    emit(
+        &h.journal,
+        "effect.refused",
+        json!({"effect":effect,"fault":"rejected","refusal":{"code":"workspace_evaluator_refused","stage":"evaluate","cause":"evaluator_exit_1"}}),
+    )
+    .await
+}
+
+/// lane:mgrloop. P1 (live16-onarm4): a refused `workspace_evaluate` loop is in the Manager's
+/// `failures`, by tool name and typed error class, with a run-wide repeat count, so M-H1 ("same
+/// tool, same error class, 3 or more times") is visible even when the loop spans reviews.
+#[test]
+fn refused_evaluate_loop_is_a_named_failure_with_repeats() -> Result<()> {
+    if in_child("journal::routing_tests::manager_planted::refused_evaluate_loop_is_a_named_failure_with_repeats")? {
+        return Ok(());
+    }
+    block_on(async {
+        let h = configured("refusedloop")?;
+        first_review(&h).await?;
+        let first = refused_evaluate(&h, "e1").await?;
+        refused_evaluate(&h, "e2").await?;
+        refused_evaluate(&h, "e3").await?;
+        let failures = |since| -> Result<Vec<(Option<String>, Option<String>, u64)>> {
+            let digest = crate::side_digest::build(&h.reader, RUN, ROLE, since, "none", None)?;
+            Ok(digest
+                .content
+                .failures
+                .into_iter()
+                .filter_map(|failure| match failure {
+                    crate::side_digest::Failure::Effect { tool, error_class, repeat, .. } => Some((tool, error_class, repeat)),
+                    _ => None,
+                })
+                .collect())
+        };
+        let named = |repeat| (Some("workspace_evaluate".to_owned()), Some("workspace_evaluator_refused".to_owned()), repeat);
+        assert_eq!(failures(0)?, vec![named(1), named(2), named(3)], "refusals missing from failures");
+        assert_eq!(failures(first)?, vec![named(2), named(3)], "the repeat count restarts at the checkpoint");
+        let sent = heartbeat(&h, 250_000, &[STEER_CORE]).await?;
+        assert!(
+            sent[0].contains(r#"\"error_class\":\"workspace_evaluator_refused\",\"kind\":\"effect\",\"repeat\":3"#),
+            "the Manager's digest does not show the third refusal: {}",
+            sent[0]
+        );
+        assert_eq!(steers(&h.reader)?, 1);
+        Ok(())
+    })
+}
+
+/// lane:mgrloop. A stepped `workspace_evaluate` call's tool row names that tool, not the fact's
+/// kind (`command`): the refused calls in live16-onarm4 read as `tool:"command"`.
+#[test]
+fn stepped_tool_row_names_the_real_tool() -> Result<()> {
+    if in_child("journal::routing_tests::manager_planted::stepped_tool_row_names_the_real_tool")? {
+        return Ok(());
+    }
+    block_on(async {
+        let h = configured("steppedname")?;
+        first_review(&h).await?;
+        let reservation = core_turn(&h, "core-1", None).await?;
+        stepped_calls(&h, "core-1", reservation, &[("call-e", "workspace_evaluate", r#"{"split":"train"}"#)]).await?;
+        let digest = crate::side_digest::build(&h.reader, RUN, ROLE, 0, "none", None)?;
+        let tools: Vec<Option<&str>> = digest.content.tool_calls.iter().map(|row| row.tool.as_deref()).collect();
+        assert_eq!(tools, vec![Some("workspace_evaluate")]);
         Ok(())
     })
 }

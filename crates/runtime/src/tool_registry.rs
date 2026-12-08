@@ -301,7 +301,7 @@ impl ToolRegistry {
         key: &crate::turn_steps::StepKey<'_>,
         actor: &str,
     ) -> Result<Vec<FunctionTool>> {
-        let granted = crate::agent_tools::granted(tx, key.run, actor)?;
+        let granted = crate::agent_tools::effective(tx, key.run, actor)?;
         let mut tools: Vec<FunctionTool> = self
             .definitions()?
             .into_iter()
@@ -435,7 +435,7 @@ impl ToolRegistry {
             return Ok(refused(ToolRefusalCode::UnknownTool));
         };
         if tool.kind == ToolKind::Agent {
-            // One grant check for every agent tool, from `[temper.tools.<class>]`.
+            // One grant check for every agent tool: `[temper.tools.<class>]` and the agent's own list.
             if let Some(code) = crate::agent_tools::check_grant(transaction, step, call.name)? {
                 return Ok(refused(code));
             }

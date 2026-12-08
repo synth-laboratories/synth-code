@@ -589,6 +589,10 @@ class Limits:
     hillclimb_glyph_launch_wait_seconds: int = 3600
     # seconds, resource, at limit: typed_refusal. hillclimb_glyph.py
     hillclimb_glyph_observer_timeout_max_seconds: int = 3600
+    # count, resource, at limit: typed_refusal. sim/side_agents/live.py
+    sim_luna_timeout_attempts_max: int = 4
+    # seconds, resource, at limit: typed_refusal. sim/side_agents/live.py
+    sim_luna_retry_backoff_seconds: int = 15
 
 
 LIMITS: Final = Limits()

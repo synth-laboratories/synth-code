@@ -163,6 +163,20 @@ impl fmt::Display for StepFault {
 
 impl std::error::Error for StepFault {}
 
+impl StepFault {
+    pub(crate) fn budget_fault(&self) -> Option<crate::fault::EngineFault> {
+        use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+
+        (self.code == StepFaultCode::BudgetExhausted).then(|| EngineFault::new(
+            "temper",
+            Stage::Journal,
+            FaultCode::StepBudgetExhausted,
+            self.to_string(),
+            FaultIds::turn(&self.run, &self.turn),
+        ))
+    }
+}
+
 /// The address of one step.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StepKey<'a> {

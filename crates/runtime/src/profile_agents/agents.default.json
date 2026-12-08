@@ -42,7 +42,7 @@
     "role": "side",
     "enabled": true,
     "prompt": {"document": {"id": "agent.playbook/visualizer"}},
-    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "panel_update"],
+    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "panel_update", "glyph_summarize"],
     "wake": {
       "cadence": {"every": {"seconds": 900}},
       "signals": ["source.registered", "panel.stale", "user.asked:visualizer"]

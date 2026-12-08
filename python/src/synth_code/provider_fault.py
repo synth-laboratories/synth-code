@@ -1,6 +1,6 @@
 """Typed faults at the provider boundary."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from urllib.error import URLError
 
@@ -29,11 +29,14 @@ class Code(StrEnum):
     MODEL_NOT_FOUND = "model_not_found"
     MODEL_PROVIDER_MISMATCH = "model_provider_mismatch"
     OUTPUT_BUDGET_EXCEEDED = "output_budget_exceeded"
+    STEP_BUDGET_EXHAUSTED = "step_budget_exhausted"
     ORGANIZATION_SPEND_LIMIT_EXCEEDED = "organization_spend_limit_exceeded"
     POLICY_CAPACITY_UNAVAILABLE = "policy_capacity_unavailable"
     PROJECT_SPEND_LIMIT_EXCEEDED = "project_spend_limit_exceeded"
     PROVIDER_DISCONNECTED = "provider_disconnected"
     PROVIDER_ERROR = "provider_error"
+    UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE = "upstream_provider_funding_unavailable"
+    UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED = "upstream_provider_spend_limit_exceeded"
     PROVIDER_PROTOCOL = "provider_protocol"
     PROVIDER_RETIRED = "provider_retired"
     PROVIDER_START_FAILED = "provider_start_failed"
@@ -114,6 +117,10 @@ _ENTITLEMENT = {
     ),
     "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
     "usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
+    "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
+    Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE: Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE,
+    Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED: Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED,
     "session_turn_in_flight": Code.RATE_LIMIT_EXCEEDED,
     # Gateway single-flights calls per reservation; admission refuses a concurrent call (503).
     "prior_call_in_flight": Code.RATE_LIMIT_EXCEEDED,
@@ -152,15 +159,19 @@ class Fault:
     upstream_status: int | None = None
     retryable: bool = False
     stage: str = "provider"
+    shoal_response_id: str | None = None
 
     def wire(self):
-        return {
+        payload = {
             "code": self.code,
             "cause": self.cause,
             "stage": self.stage,
             "upstream_status": self.upstream_status,
             "retryable": self.retryable,
         }
+        if self.shoal_response_id is not None:
+            payload["shoal_response_id"] = self.shoal_response_id
+        return payload
 
 
 class ProviderFault(RuntimeError):
@@ -187,11 +198,14 @@ def exception_fault(error: Exception) -> Fault:
     if isinstance(error, ProviderFault):
         return error.fault
     if isinstance(error, ShoalError):
-        if (error.code, error.stage) in _GATEWAY_ADMISSION_REFUSALS:
+        if not error.response_started and (error.code, error.stage) in _GATEWAY_ADMISSION_REFUSALS:
             # Refused at Gateway call admission: nothing dispatched; the runtime re-sends it.
             return Fault(Code.PROVIDER_UNAVAILABLE, f"{error.code} at {error.stage}", error.status,
                          retryable=True, stage="admission")
-        return _http_fault(error.code, error.status, error.code)
+        fault = _http_fault(error.code, error.status, error.code)
+        if error.response_started:
+            return replace(fault, retryable=False, shoal_response_id=error.shoal_response_id)
+        return fault
     if isinstance(error, AdapterError):
         return _http_fault(error.kind.base, error.kind.status, error.code)
     if isinstance(error, TimeoutError):

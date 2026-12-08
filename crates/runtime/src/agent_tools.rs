@@ -141,19 +141,35 @@ pub(crate) fn granted(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<St
     Ok(tools)
 }
 
+/// The `tools` allowlist of `actor`'s entry in the applied agent set, or `None` when the set
+/// has no entry for it (core, delegates, the anonymous `side` step). Enabled or not, an entry
+/// bounds its actor: a disabled agent that runs as a delegate keeps its own list.
+fn entry_tools(tx: &Transaction, run: &str, actor: &str) -> Result<Option<Vec<String>>> {
+    Ok(crate::profile_agents::store::active(tx, run)?
+        .and_then(|set| set.agents.into_iter().find(|entry| entry.name == actor))
+        .map(|entry| entry.tools))
+}
+
+/// The agent tools `actor` may call on any step role: its class grant, narrowed by its agent
+/// entry's `tools` when the applied set has one (SYN-6492: a class grant alone never admits a
+/// tool the agent's own list leaves out).
+pub(crate) fn effective(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<String>> {
+    let mut tools = granted(tx, run, actor)?;
+    if let Some(entry) = entry_tools(tx, run, actor)? {
+        tools.retain(|name| entry.iter().any(|tool| tool == name));
+    }
+    Ok(tools)
+}
+
 /// The effective tool set of a side step (SYN-6425 decision): the `sideagent` class grant
 /// intersected with the `tools` allowlist of the actor's entry in the applied agent set. No
 /// applied set, or no entry for the actor (today's advisory step runs as `side`), is the empty
 /// set, so that step stays tool-less with `tool_choice` none.
 pub(crate) fn side_tools(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<String>> {
-    let Some(entry) = crate::profile_agents::store::active(tx, run)?
-        .and_then(|set| set.agents.into_iter().find(|entry| entry.name == actor))
-    else {
+    if entry_tools(tx, run, actor)?.is_none() {
         return Ok(Vec::new());
-    };
-    let mut granted = granted(tx, run, actor)?;
-    granted.retain(|name| entry.tools.iter().any(|tool| tool == name));
-    Ok(granted)
+    }
+    effective(tx, run, actor)
 }
 
 /// Test fixture: the shipped policy with the `sideagent` grant replaced by `allow` (a TOML
@@ -174,9 +190,10 @@ pub(crate) fn is_agent_or_lane_tool(name: &str) -> bool {
     AgentTool::from_name(name).is_some() || LANE_TOOLS.iter().any(|tool| tool.name == name)
 }
 
-/// Whether `actor` may call `name`; refusals are model-visible, never engine faults.
+/// Whether `actor` may call `name` (`effective`: class grant and the agent's own list);
+/// refusals are model-visible, never engine faults.
 pub(crate) fn check_grant(tx: &Transaction, step: &StepContext<'_>, name: &str) -> Result<Option<ToolRefusalCode>> {
-    let granted = granted(tx, step.run, step.actor)?;
+    let granted = effective(tx, step.run, step.actor)?;
     Ok((!granted.iter().any(|g| g == name)).then_some(ToolRefusalCode::ToolNotGranted))
 }
 

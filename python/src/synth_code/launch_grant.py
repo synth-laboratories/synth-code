@@ -8,10 +8,9 @@ session lifetime (at most an hour), and its budget scope is new, so the run can
 spend nothing beyond what the card showed. The token goes to that one backend
 spawn as ``SHOAL_API_KEY`` and is never stored.
 
-The minting authority is a parent automation key. It is never handed to the
-backend. Only an explicitly supplied private key file is read (beta switch
-``SYNTH_CODE_SHOAL_PARENT_KEY_FILE``); with none, the launch is refused typed
-before any spend.
+The host can exchange its explicitly configured SYNTH_API_KEY at the production
+Shoal origin. Beta installations can supply a deployment-specific private
+parent key file. Neither parent credential reaches the worker.
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ from urllib import error, request
 
 from .edition import beta_env
 from .limits import LIMITS
+from .shoal import opener
 
 __all__ = [
     "GRANT_ENV",
@@ -121,7 +121,7 @@ class UrllibTransport:
             headers={"Authorization": "Bearer " + bearer, "Content-Type": "application/json"},
         )
         try:
-            with request.urlopen(sent, timeout=_HTTP_TIMEOUT_SECONDS) as reply:
+            with opener().open(sent, timeout=_HTTP_TIMEOUT_SECONDS) as reply:
                 return Reply(reply.status, _json_object(reply.read(_KEY_FILE_BYTES_MAX)))
         except error.HTTPError as refused:
             return Reply(refused.code, _json_object(refused.read(_KEY_FILE_BYTES_MAX)))
@@ -208,9 +208,7 @@ def issue(
     """Mint the scoped grant for one approved launch, or refuse typed before spend.
 
     ``request_id`` derives from the approved effect, so a retried delivery of the
-    same approval cannot open a second budget. ``parent_key_file`` and
-    ``paired_origin`` default to the beta switches; the public build has neither,
-    so it refuses ``parent_key_absent``.
+    same approval cannot open a second budget.
     """
     micros = ceiling_micros(cost_usd_max)
     if paired_origin is None:
@@ -220,13 +218,20 @@ def issue(
     now = clock()
     if parent_key_file is None:
         parent_key_file = beta_env("SYNTH_CODE_SHOAL_PARENT_KEY_FILE")
-    parent = _parent_key(parent_key_file, now)
+    if parent_key_file is not None:
+        parent = _parent_key(parent_key_file, now)
+    elif origin == PRODUCTION_SHOAL and (customer_key := os.getenv("SYNTH_API_KEY")):
+        if not customer_key.isascii() or not customer_key.isprintable() or len(customer_key) > _TOKEN_CHARS_MAX:
+            raise LaunchGrantRefused(Cause.PARENT_KEY_UNREADABLE)
+        parent = customer_key
+    else:
+        raise LaunchGrantRefused(Cause.PARENT_KEY_ABSENT)
     request_id = uuid.uuid5(_GRANT_NAMESPACE, effect).hex
     try:
         reply = (transport or UrllibTransport()).post_json(
             origin + "/v1/sessions", parent, {"request_id": request_id, "ceiling_micros": micros}
         )
-    except (OSError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         raise LaunchGrantRefused(Cause.MINT_TRANSPORT, type(exc).__name__) from exc
     if reply.status not in (200, 201):
         upstream = reply.body.get("error")
