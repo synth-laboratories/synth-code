@@ -228,6 +228,8 @@ pub(crate) enum Cancellation {
     RunEnded,
     ProfileChanged,
     NewerGrade,
+    /// A Ready delegation wake whose results an open turn's step already delivered (lane:wakefix).
+    DeliveredAtStep,
 }
 
 impl Cancellation {
@@ -236,6 +238,7 @@ impl Cancellation {
             Self::RunEnded => "run_cancelled",
             Self::ProfileChanged => "profile_superseded",
             Self::NewerGrade => "grade_superseded",
+            Self::DeliveredAtStep => "delivered_at_step",
         }
     }
 }
@@ -304,6 +307,9 @@ pub(crate) fn cancel(
     };
     let reason = cancellation.reason();
     let failed = job.advance(&JobChange::Cancel)?;
+    if matches!(queue, Queue::Advice) {
+        super::delivery::cancelled(tx, run, id)?;
+    }
     queue.update(tx, run, id, state, failed.phase())?;
     let completed = append_explicit(
         tx,
@@ -313,7 +319,7 @@ pub(crate) fn cancel(
         json!({"job":id,"state":failed.phase(),"reason":reason}),
         FactMetadata {
             actor: match cancellation {
-                Cancellation::NewerGrade => ActorRef::Engine,
+                Cancellation::NewerGrade | Cancellation::DeliveredAtStep => ActorRef::Engine,
                 Cancellation::RunEnded | Cancellation::ProfileChanged => ActorRef::Owner,
             },
             ..job_metadata(id, None, CauseRef::System(reason))

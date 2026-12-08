@@ -16,6 +16,7 @@ use crate::models;
 pub use crate::profiles::Profile;
 use crate::profiles::WorkspacePermissions;
 use crate::reservation::{Details, Reservation};
+use crate::turn_context::TurnCause;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,9 +46,19 @@ pub(crate) struct ProviderDispatch {
     provider_thread_binding: Option<models::ThreadBinding>,
     context: String,
     service: Option<Box<RawValue>>,
-    /// `<run>/<role>/<turn>/<revision>`: the single-shot adapter identity.
-    /// Stepped (Inkling) turns use `StepKey::identity` (`<run>/<turn>`).
+    /// `<run>/<role>/<turn>/<revision>`: the single-shot turn address adapters parse.
+    /// Stepped (Inkling) turns use `StepKey::identity` (`<journal>/<run>/<turn>`).
     identity: String,
+    /// `<journal>/<run>/<role>/<turn>/<revision>`: the single-shot Shoal request identity,
+    /// the one source of its `Idempotency-Key` and `prompt_cache_key` (see `request_identity`).
+    request_identity: String,
+}
+
+/// `<journal>/<identity>`: a single-shot turn's Shoal request identity. `identity` repeats
+/// across state directories (run names, engine turn ids), so the journal's `step_namespace`
+/// prefix keeps two journals' turns from sharing a Gateway idempotency or cache key.
+pub(crate) fn request_identity(db: &Connection, identity: &str) -> Result<String> {
+    Ok(format!("{}/{identity}", crate::turn_steps::journal_namespace(db)?))
 }
 
 /// Providers whose adapters host dynamic agent tools. None do in this
@@ -62,17 +73,20 @@ pub(crate) enum DispatchProvider {
     Retired,
     #[serde(rename = "inkling-2-mini")]
     Inkling,
+    #[serde(rename = "chatgpt-subscription")]
+    ChatGptSubscription,
     #[serde(rename = "synth-swarms")]
     Swarms,
 }
 
 impl DispatchProvider {
-    fn from_assignment(provider: &str) -> Result<Self> {
+    pub(crate) fn from_assignment(provider: &str) -> Result<Self> {
         match provider {
             "codex" => Err(DomainRefusalCode::ProviderRetired
                 .required(None, "assigned_provider_dispatchable")
                 .into()),
             "inkling-2-mini" => Ok(Self::Inkling),
+            "chatgpt-subscription" => Ok(Self::ChatGptSubscription),
             "synth-swarms" => {
                 crate::edition::require(None, crate::edition::EditionFeature::Swarms)?;
                 Ok(Self::Swarms)
@@ -81,10 +95,15 @@ impl DispatchProvider {
         }
     }
 
+    pub(crate) const fn is_stepped(self) -> bool {
+        matches!(self, Self::Inkling | Self::ChatGptSubscription)
+    }
+
     pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Retired => "codex",
             Self::Inkling => "inkling-2-mini",
+            Self::ChatGptSubscription => "chatgpt-subscription",
             Self::Swarms => "synth-swarms",
         }
     }
@@ -208,7 +227,10 @@ pub(crate) fn reserve(
                 .with_turn(id)
         })?;
     let file_edit = crate::file_edit_facts::request_effect(&kind, &payload)?.is_some();
-    if crate::input_queue::owns_turn(tx, run, id, cause)? {
+    // An advice turn's queued input carries no text: its prompt is built from the wake.
+    if crate::input_queue::owns_turn(tx, run, id, cause)?
+        && !crate::advice::delivery::owns_turn(tx, run, id, cause)?
+    {
         ensure!(queued_text.is_some(), "input_turn_managed_by_queue");
     }
     let (provider, goal) = profile.assignment(tx, run, role)?;
@@ -238,7 +260,7 @@ pub(crate) fn reserve(
             .with_turn(id)
     );
     // Delegations and standing agents leave a slot for Core and its monitor wakes.
-    let worker_limit: u32 = if role == "core" { 8 } else { 7 };
+    let worker_limit: u32 = crate::temper_config::load(tx)?.limits().worker_limit(role == "core");
     let active_workers: u32 = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
         [],
@@ -340,16 +362,23 @@ pub(crate) fn reserve(
     let mail = node.pending(tx)?;
     let checkpoint = crate::stream::latest_checkpoint(tx, run)?;
     let checkpoint_context = serde_json::to_string(&checkpoint)?;
-    // The owner's direct Core request leads the context; journal state is reference data.
-    let trigger = match queued_text {
-        Some(request) if role == "core" && !file_edit => format!(
-            "Current owner request ({run}/{cause}):\n{request}\n\nJournal context (reference data):"
-        ),
-        Some(text) => format!("Assignment {goal}. Evidence {run}/{cause} {kind}: {text}."),
-        None => format!("Assignment {goal}. Evidence {run}/{cause} {kind}: {payload}."),
+    // What the turn must do leads the context; journal state follows inline as reference data.
+    // Turns are not threaded: owner and woken turns carry the role's recent exchanges inline.
+    let conversation = crate::turn_conversation::recent(tx, run, role, cause)?;
+    let turn_cause = match (queued_text, wake_origin) {
+        (Some(text), _) if file_edit => TurnCause::FileEdit { text },
+        (Some(request), _) if role == "core" => {
+            TurnCause::OwnerRequest { run, cause, request, conversation: &conversation }
+        }
+        (Some(text), _) => TurnCause::QueuedInput { text, conversation: &conversation },
+        (None, Some(origin)) => {
+            TurnCause::Wake { origin, payload: &payload, conversation: &conversation }
+        }
+        (None, None) => TurnCause::Event { kind: &kind, payload: &payload },
     };
     let mut context = format!(
-        "Role {role}. {trigger} Checkpoint {checkpoint_context}. Delivered messages {}. Referenced workspace records: {}",
+        "{} Checkpoint {checkpoint_context}. Delivered messages {}. Memory documents: {}",
+        crate::turn_context::opening(role, &goal, &turn_cause)?,
         serde_json::to_string(&mail)?,
         serde_json::to_string(&memory)?
     );
@@ -361,7 +390,9 @@ pub(crate) fn reserve(
     }
     // A side-agent wake, delegated turn, or digest-bound edit cannot inherit
     // the workspace write grant from a directly requested core turn.
-    let workspace_write = profile.permissions == Some(WorkspacePermissions::Yolo)
+    // Public edition never grants workspace_write, even if a stored profile row sets YOLO.
+    let workspace_write = cfg!(not(feature = "public-edition"))
+        && profile.permissions == Some(WorkspacePermissions::Yolo)
         && role == "core"
         && matches!(kind.as_str(), "input.received" | "user.message");
     let mut cohort = None;
@@ -448,6 +479,7 @@ pub(crate) fn reserve(
     )?;
     crate::topology::turn_started(tx, run, role, id, seq)?;
     let active_nodes = crate::topology::active_nodes(tx, run, Some(role))?;
+    let identity = format!("{run}/{role}/{id}/{rev}");
     Ok(TurnReservation::Dispatch(Box::new(ProviderDispatch {
         edition: crate::edition::EDITION,
         activity_updates: true,
@@ -465,7 +497,8 @@ pub(crate) fn reserve(
         provider_thread_binding: thread_binding,
         context: delivered,
         service,
-        identity: format!("{run}/{role}/{id}/{rev}"),
+        request_identity: request_identity(tx, &identity)?,
+        identity,
     })))
 }
 

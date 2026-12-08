@@ -16,10 +16,10 @@ use crate::journal::{append_explicit, identifier};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 
 const STEER_OPERATION_PREFIX: &str = "input:";
-const BLOB_UPLOAD_BYTES_MAX: usize = 8_192;
-const BLOB_STORE_BYTES_MAX: usize = 4 * 1_024 * 1_024;
+const BLOB_UPLOAD_BYTES_MAX: usize = engine_core::limits::BLOB_UPLOAD_BYTES_MAX;
+const BLOB_STORE_BYTES_MAX: usize = engine_core::limits::BLOB_STORE_BYTES_MAX;
 const BLOB_UPLOADS_MAX: usize = 1_024;
-const PENDING_GLOBAL_MAX: usize = 1024;
+const PENDING_GLOBAL_MAX: usize = engine_core::limits::PENDING_GLOBAL_MAX;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS input_blob_uploads(
@@ -179,8 +179,11 @@ pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<Inp
     }
     let matching_turn = if let Some(expected) = request.expected_turn_id.as_ref() {
         tx.query_row(
-            "SELECT j.id FROM jobs j JOIN turns t USING(run,id)
-             WHERE j.run=? AND t.role=? AND j.id=? AND j.phase=?",
+            "SELECT j.id FROM jobs j
+             JOIN turns t USING(run,id)
+             JOIN events e ON e.run=j.run AND e.seq=j.seq
+             WHERE j.run=? AND t.role=? AND j.id=? AND j.phase=?
+               AND coalesce(json_extract(e.payload,'$.steerable'), 0) = 1",
             params![run, target, expected.0, JobPhase::Running.as_str()],
             |row| row.get::<_, String>(0),
         )
@@ -245,8 +248,66 @@ pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<Inp
     Ok(result)
 }
 
+/// Queues an engine-originated input (a fired wake) in the caller's transaction.
+/// `message_seq` is the already-journaled fact the input carries, so the input and
+/// its cause commit together. Delivery then follows the ordinary claim rules.
+pub(crate) fn enqueue_engine(
+    tx: &Transaction<'_>,
+    run: &str,
+    request: Submission,
+    message_seq: i64,
+) -> Result<()> {
+    let input_id = request.id.0.clone();
+    let pending_count = tx.query_row(
+        "SELECT count(*) FROM input_queue WHERE run=? AND status=?",
+        params![run, Input::Queued.phase()],
+        |row| row.get(0),
+    )?;
+    let entry = Entry::submit(request, None, pending_count, None)
+        .map_err(|error| refusal(run, &input_id, error))?;
+    let status_seq = append_status(tx, run, message_seq, "input.queued", &entry, None)?;
+    tx.execute(
+        "INSERT INTO input_queue(run,id,message_seq,status_seq,entry) VALUES(?,?,?,?,?)",
+        params![
+            run,
+            input_id,
+            message_seq,
+            status_seq,
+            serde_json::to_string(&entry)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Settles a still-queued engine input whose turn will never start (its advice
+/// row was cancelled), in the caller's transaction. No queued input is a no-op.
+pub(crate) fn settle_engine(tx: &Transaction<'_>, run: &str, id: &str) -> Result<()> {
+    let Some(input) = lookup(tx, run, id)? else {
+        return Ok(());
+    };
+    if !input.entry.ready() {
+        return Ok(());
+    }
+    let next = input.entry.evidence(Delivery::TargetUnavailable)?;
+    persist(tx, run, input, next, "input.not_delivered")?;
+    Ok(())
+}
+
 pub fn get(db: &Connection, run: &str, id: &str) -> Result<InputReceipt> {
     Ok(require(db, run, id)?.receipt())
+}
+
+/// The owner's text for the turn `turn`, when that turn was admitted from this queue
+/// (an admitted input's turn takes the input's id); `None` for any other turn.
+pub(crate) fn admitted_text(db: &Connection, run: &str, turn: &str) -> Result<Option<String>> {
+    // An advice turn's input carries its wake, not owner text.
+    if crate::advice::delivery::is_advice(db, run, turn)? {
+        return Ok(None);
+    }
+    let Some(input) = lookup(db, run, turn)? else {
+        return Ok(None);
+    };
+    resolve_parts(db, run, &input.entry.submission().parts).map(Some)
 }
 
 pub fn withdraw(db: &mut Connection, run: &str, id: &str) -> Result<InputReceipt> {
@@ -264,6 +325,7 @@ pub fn withdraw(db: &mut Connection, run: &str, id: &str) -> Result<InputReceipt
 /// Reserves the first eligible input in each target's FIFO. The same transaction
 /// records the turn and marks the input admitted before a worker can see its payload.
 pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::Claim>> {
+    use crate::advice::delivery::Gate;
     let tx = db.transaction()?;
     let active_workers: usize = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
@@ -293,9 +355,50 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut blocked = None;
     for (run, id) in candidates {
         let input = require(&tx, &run, &id)?;
         let message_seq = input.message_seq;
+        match crate::advice::delivery::gate(&tx, &run, &id)? {
+            Gate::Ordinary => (),
+            Gate::Hold => continue,
+            Gate::Settle => {
+                let next = input.entry.evidence(Delivery::TargetUnavailable)?;
+                persist(&tx, &run, input, next, "input.not_delivered")?;
+                continue;
+            }
+            Gate::Deliver { wake, superseded } => {
+                // Today's advice outcomes: profile_superseded blocks before reserve.
+                let reserved = if superseded {
+                    Err(anyhow::anyhow!("profile_superseded"))
+                } else {
+                    crate::roles::reserve(&tx, &run, &id, &input.entry.submission().target.0, wake, None) // lane:evals5
+                };
+                let reason = match reserved {
+                    Err(error) if crate::journal_contention(&error) => return Err(error),
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::fault::Refusal>()
+                            .is_some_and(|refusal| {
+                                refusal.code == crate::fault::RefusalCode::WorkerCapacity
+                            }) =>
+                    {
+                        return Ok(None);
+                    }
+                    Ok(crate::roles::TurnReservation::Dispatch(work)) => {
+                        let turn = EntityId(id.clone());
+                        let next = input.entry.evidence(Delivery::Admit { turn: &turn })?;
+                        persist(&tx, &run, input, next, "input.admitted")?;
+                        tx.commit()?;
+                        return Ok(Some(crate::advice::jobs::Claim::Dispatch { run, id, work }));
+                    }
+                    Ok(_) => "reservation_exists".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                blocked = Some((run, id, wake, reason));
+                break;
+            }
+        }
         let request = input.entry.submission();
         let role = request.target.0.as_str();
         let (_, profile) = crate::profiles::load_active(&tx, &run)?;
@@ -334,6 +437,15 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
             run,
             id: id.0,
             work,
+        }));
+    }
+    if let Some((run, id, wake, reason)) = blocked {
+        // The failed reservation may have written: roll it back, then block the row
+        // in a fresh transaction. The input stays queued for `advice::resume`.
+        drop(tx);
+        crate::advice::delivery::block(db, &run, &id, wake, &reason)?;
+        return Ok(Some(crate::advice::jobs::Claim::Retry {
+            retry_admission: true,
         }));
     }
     tx.commit()?;
@@ -394,19 +506,30 @@ pub fn acknowledge_steer(
     Ok(true)
 }
 
-pub fn turn_finished(tx: &Transaction<'_>, run: &str, turn: &str) -> Result<()> {
+/// How a turn holding pending steers ended. Settlement re-queues an unclaimed
+/// steer as the next message; an owner stop withdraws it so cancel never starts
+/// a fresh turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnEnd {
+    Settled,
+    Cancelled,
+}
+
+pub fn turn_finished(tx: &Transaction<'_>, run: &str, turn: &str, end: TurnEnd) -> Result<()> {
     let outstanding = tx.prepare(
         "SELECT entry,message_seq,status_seq FROM input_queue WHERE run=? AND steer_turn=? ORDER BY message_seq",
     )?.query_map(params![run,turn], stored_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let turn = EntityId(turn.into());
     for row in outstanding {
         let input = decode_row(row)?;
-        let next = input.entry.evidence(Delivery::TurnFinished {
-            turn: &EntityId(turn.into()),
+        let next = input.entry.evidence(match end {
+            TurnEnd::Settled => Delivery::TurnFinished { turn: &turn },
+            TurnEnd::Cancelled => Delivery::TurnCancelled { turn: &turn },
         })?;
-        let event = if next.ready() {
-            "input.queued"
-        } else {
-            "input.quarantined"
+        let event = match next.outcome() {
+            _ if next.ready() => "input.queued",
+            Input::Withdrawn => "input.withdrawn",
+            _ => "input.quarantined",
         };
         persist(tx, run, input, next, event)?;
     }

@@ -11,20 +11,66 @@ use crate::journal::append_explicit;
 use crate::turn_facts::{AdapterFact, TurnFacts};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-pub(crate) const SCHEMA: &str = "
+/// `turn_steps.state`: a step is requested, then answered, then closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Requested,
+    Answered,
+    Closed,
+}
+
+impl StepState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Answered => "answered",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// `turn_step_calls.state`: a call is pending, may wait for approval, then settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallState {
+    Pending,
+    AwaitingApproval,
+    Settled,
+}
+
+impl CallState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Settled => "settled",
+        }
+    }
+}
+
+/// Install the step tables. SQLite cannot bind parameters in DDL, so the CHECK constraints
+/// render the typed states.
+pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<()> {
+    let (requested, answered, closed) =
+        (StepState::Requested.as_str(), StepState::Answered.as_str(), StepState::Closed.as_str());
+    let (pending, awaiting, settled) = (
+        CallState::Pending.as_str(),
+        CallState::AwaitingApproval.as_str(),
+        CallState::Settled.as_str(),
+    );
+    tx.execute_batch(&format!("
 CREATE TABLE IF NOT EXISTS turn_steps(
     run TEXT NOT NULL,
     turn TEXT NOT NULL,
     step INTEGER NOT NULL CHECK(step >= 0),
     request_digest TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('requested','answered','closed')),
+    state TEXT NOT NULL CHECK(state IN ('{requested}','{answered}','{closed}')),
     requested_seq INTEGER NOT NULL,
     answered_seq INTEGER,
     receipt TEXT,
@@ -39,21 +85,33 @@ CREATE TABLE IF NOT EXISTS turn_step_calls(
     call_id TEXT NOT NULL,
     name TEXT NOT NULL,
     arguments TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','awaiting_approval','settled')),
+    state TEXT NOT NULL CHECK(state IN ('{pending}','{awaiting}','{settled}')),
     effect_id TEXT,
     output TEXT,
     PRIMARY KEY(run,turn,step,call_id),
     UNIQUE(run,turn,step,ordinal),
     FOREIGN KEY(run,turn,step) REFERENCES turn_steps(run,turn,step)
-);";
+);
+CREATE TABLE IF NOT EXISTS step_namespace(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    journal TEXT NOT NULL CHECK(length(journal) = 32)
+);
+INSERT OR IGNORE INTO step_namespace(id,journal) VALUES(1,lower(hex(randomblob(16))));"))?;
+    Ok(())
+}
 
-/// Steps one turn may take before it fails with `step_budget_exhausted` (contract section 6).
-pub(crate) const STEP_BUDGET: u32 = 32;
+/// Steps one turn may take before it fails with `step_budget_exhausted` (contract section 6):
+/// `[temper.limits] turn_step_budget`, bounded by the generated `TURN_STEP_BUDGET`.
+fn step_budget(tx: &Transaction) -> Result<u32> {
+    Ok(crate::temper_config::load(tx)?.limits().turn_step_budget)
+}
 
 pub(crate) const STEP_REQUESTED: &str = "step.requested";
 pub(crate) const STEP_ANSWERED: &str = "step.answered";
 pub(crate) const STEP_CLOSED: &str = "step.closed";
 pub(crate) const TOOL_APPROVAL_PENDING: &str = "tool.approval_pending";
+/// The `turn_step_calls.state` of a call whose effect waits for approval.
+pub(crate) const CALL_AWAITING_APPROVAL: &str = CallState::AwaitingApproval.as_str();
 pub(crate) const TOOL_SETTLED: &str = "tool.settled";
 
 /// Typed step-loop faults; each is a stable wire code plus the step it names.
@@ -61,7 +119,7 @@ pub(crate) const TOOL_SETTLED: &str = "tool.settled";
 pub(crate) enum StepFaultCode {
     /// A replayed request's digest differs from the journaled one; it is never sent.
     RequestDrift,
-    /// The turn reached `STEP_BUDGET` steps.
+    /// The turn reached its step budget.
     BudgetExhausted,
     /// A step was requested before the previous step closed, or out of sequence.
     OutOfOrder,
@@ -114,11 +172,29 @@ pub(crate) struct StepKey<'a> {
 }
 
 impl StepKey<'_> {
-    /// `<run>/<turn>`: the step request identity (contract section 2), the
+    /// `<journal>/<run>/<turn>`: the step request identity (contract section 2), the
     /// Shoal identity and effect-id namespace. The one source: the request
     /// builder and the journaled `idempotency_key` both derive from it.
-    pub(crate) fn identity(&self) -> String {
-        format!("{}/{}", self.run, self.turn)
+    ///
+    /// `<journal>` is this journal's `step_namespace` id, minted once when the schema
+    /// is applied and persisted with the journal, so run names and engine turn ids
+    /// (`main`, `node-<seq>`) that repeat across state directories never share a Shoal
+    /// key, while a reopened or recovered journal re-derives the same one. A turn whose
+    /// step 0 was journaled before the namespace existed keeps the legacy `<run>/<turn>`,
+    /// so its replayed request and effect ids stay byte-identical.
+    pub(crate) fn identity(&self, db: &Connection) -> Result<String> {
+        let legacy = format!("{}/{}", self.run, self.turn);
+        let step0: Option<String> = db
+            .query_row(
+                "SELECT idempotency_key FROM turn_steps WHERE run=? AND turn=? AND step=0",
+                params![self.run, self.turn],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if step0.is_some_and(|key| key == idempotency_key(&legacy, 0)) {
+            return Ok(legacy);
+        }
+        Ok(format!("{}/{legacy}", journal_namespace(db)?))
     }
 
     fn fault(&self, code: StepFaultCode, cause: impl Into<String>) -> anyhow::Error {
@@ -140,6 +216,12 @@ impl StepKey<'_> {
             kind_version: 1,
         }
     }
+}
+
+/// This journal's `step_namespace` id: the `<journal>` prefix of every Shoal request
+/// identity, stepped (`StepKey::identity`) and single-shot (`roles::request_identity`).
+pub(crate) fn journal_namespace(db: &Connection) -> Result<String> {
+    Ok(db.query_row("SELECT journal FROM step_namespace WHERE id=1", [], |row| row.get(0))?)
 }
 
 /// `sha256(identity + "\x1f" + step)`; equals `shoal.py`'s step idempotency key.
@@ -192,17 +274,30 @@ pub(crate) fn record_workspace_tools_started(
         tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role,
     };
     for call in calls {
-        let kind = match call.name.as_str() {
-            "read_file" | "count_bytes" => "read",
-            "create_file" | "replace_file" => "patch",
-            _ => continue,
+        let (kind, target) = match call.name.as_str() {
+            "read_file" | "count_bytes" => ("read", call.name.as_str()),
+            "create_file" | "replace_file" => ("patch", call.name.as_str()),
+            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "enable_pack" => {
+                ("command", call.name.as_str())
+            }
+            name if crate::mcp_bridge::is_bridge_tool(name) => { // lane:mcpbridge
+                if crate::adapter_frames::identity(&call.call_id) {
+                    let target = crate::mcp_bridge::transcript_target(name, &call.arguments);
+                    facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, "mcp", &target)))?;
+                }
+                continue;
+            }
+            name => match crate::research_actions::skill(name) {
+                Some((skill, _)) => ("read", skill),
+                None => continue,
+            },
         };
         // Older providers may use a call identity the transcript cannot display.
         // Leave the step receipt and dispatch unchanged in that case.
         if !crate::adapter_frames::identity(&call.call_id) {
             continue;
         }
-        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, &call.name)))?;
+        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, target)))?;
     }
     Ok(())
 }
@@ -223,12 +318,107 @@ struct WorkspaceToolStart {
 }
 
 #[derive(Deserialize)]
+struct RefusalSummary {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum WorkspaceToolResult {
     Complete,
     Denied,
-    Refused,
+    Refused {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        refusal: Option<RefusalSummary>,
+    },
     Unknown,
+}
+
+#[derive(Deserialize)]
+struct CallPathArg {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+fn sanitize_preview_path(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let max_chars = engine_core::limits::TOOL_PREVIEW_PATH_CHARS_MAX;
+    if trimmed.chars().count() > max_chars {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn call_path_preview(tx: &Transaction, key: &StepKey<'_>, call_id: &str) -> Option<String> {
+    let arguments: String = tx
+        .query_row(
+            "SELECT arguments FROM turn_step_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+            params![key.run, key.turn, key.step, call_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    let parsed: CallPathArg = serde_json::from_str(&arguments).ok()?;
+    sanitize_preview_path(parsed.path.as_deref()?)
+}
+
+fn classify_workspace_refusal(
+    code: Option<&str>,
+    refusal: Option<&RefusalSummary>,
+) -> (ToolOutcome, String) {
+    match code {
+        Some("target_not_found") => (ToolOutcome::Failed, "File not found".to_owned()),
+        Some("bounded_regular_file_required") => {
+            (ToolOutcome::Failed, "Not a bounded regular file".to_owned())
+        }
+        Some("target_not_utf8") => (ToolOutcome::Failed, "File is not UTF-8 text".to_owned()),
+        Some("file_grew") => (ToolOutcome::Failed, "File exceeded size limit".to_owned()),
+        Some("target_already_exists") => (ToolOutcome::Failed, "File already exists".to_owned()),
+        Some("target_revision_conflict") => {
+            (ToolOutcome::Failed, "File changed since last read".to_owned())
+        }
+        Some("edit_too_large") => {
+            (ToolOutcome::Failed, "File edit exceeds size limit".to_owned())
+        }
+        Some("tool_arguments_invalid") => {
+            (ToolOutcome::Failed, "Invalid tool arguments".to_owned())
+        }
+        Some("invalid_target" | "invalid_target_or_effect") => {
+            (ToolOutcome::Declined, "Path outside workspace or invalid".to_owned())
+        }
+        Some("target_access_denied") => (ToolOutcome::Declined, "File access denied".to_owned()),
+        Some("target_symlink_denied") => {
+            (ToolOutcome::Declined, "Symlink target denied".to_owned())
+        }
+        Some("tool_not_granted") => (ToolOutcome::Declined, "Tool not granted".to_owned()),
+        Some("unknown_tool") => (ToolOutcome::Failed, "Unknown tool".to_owned()),
+        Some("tool_unavailable") => (ToolOutcome::Failed, "Tool unavailable".to_owned()),
+        Some("research_effect_refused") => {
+            let reason = refusal
+                .and_then(|summary| summary.detail.as_deref().or(summary.code.as_deref()))
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match reason {
+                Some(reason) => (ToolOutcome::Failed, format!("Research action refused ({reason})")),
+                None => (ToolOutcome::Failed, "Research action refused".to_owned()),
+            }
+        }
+        Some(other) => (ToolOutcome::Failed, format!("Refused ({other})")),
+        None => (ToolOutcome::Declined, "Engine refused workspace call".to_owned()),
+    }
 }
 
 fn finish_workspace_tool(
@@ -247,13 +437,20 @@ fn finish_workspace_tool(
     let start: WorkspaceToolStart = serde_json::from_str(&start)?;
     let mut tool = workspace_tool(call_id, &start.kind, &start.target);
     let (outcome, preview) = match serde_json::from_str(output_json)? {
-        WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed"),
-        WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change"),
-        WorkspaceToolResult::Refused => (ToolOutcome::Declined, "Engine refused workspace call"),
-        WorkspaceToolResult::Unknown => (ToolOutcome::Failed, "Workspace change outcome unknown"),
+        WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed".to_owned()),
+        WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change".to_owned()),
+        WorkspaceToolResult::Refused { code, refusal } => {
+            let (outcome, reason) = classify_workspace_refusal(code.as_deref(), refusal.as_ref());
+            let preview = match call_path_preview(tx, key, call_id) {
+                Some(path) => format!("{reason} · {path}"),
+                None => reason,
+            };
+            (outcome, preview)
+        }
+        WorkspaceToolResult::Unknown => (ToolOutcome::Failed, "Workspace change outcome unknown".to_owned()),
     };
     tool.outcome = Some(outcome);
-    tool.preview.push(preview.to_owned());
+    tool.preview.push(preview);
     TurnFacts {
         tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role: &start.role,
     }.adapter_update(AdapterFact::ToolFinished(tool))
@@ -268,12 +465,14 @@ pub(crate) enum NextAction {
     SendStep { step: u32, request_needs_resend: bool },
     /// Dispatch these still-pending calls of `step`, in call order.
     DispatchCalls { step: u32, cause: i64, calls: Vec<StepCall> },
+    /// These dispatched MCP bridge calls wait for the host phase (`mcp_bridge::run_host_step`).
+    AwaitHost { step: u32, call_ids: Vec<String> },
     /// Every unsettled call waits for an owner decision; nothing is redispatched.
     AwaitApproval { step: u32, effect_ids: Vec<String> },
     /// The last step returned no function calls.
     Finished,
-    /// The turn used `STEP_BUDGET` steps and the last one still asked for tools.
-    StepBudgetExhausted,
+    /// The turn used its `budget` steps and the last one still asked for tools.
+    StepBudgetExhausted { budget: u32 },
 }
 
 #[derive(Serialize)]
@@ -331,8 +530,9 @@ pub(crate) fn record_requested(
         }
         return Ok(Requested { idempotency_key, request_digest: digest, seq, replayed: true });
     }
-    if key.step >= STEP_BUDGET {
-        return Err(key.fault(StepFaultCode::BudgetExhausted, format!("budget={STEP_BUDGET}")));
+    let budget = step_budget(tx)?;
+    if key.step >= budget {
+        return Err(key.fault(StepFaultCode::BudgetExhausted, format!("budget={budget}")));
     }
     let last = last_step(tx, key.run, key.turn)?;
     let in_order = match last {
@@ -342,7 +542,7 @@ pub(crate) fn record_requested(
     if !in_order {
         return Err(key.fault(StepFaultCode::OutOfOrder, format!("last={last:?}")));
     }
-    let idempotency_key = idempotency_key(&key.identity(), key.step);
+    let idempotency_key = idempotency_key(&key.identity(tx)?, key.step);
     let seq = append_explicit(
         tx,
         key.run,
@@ -353,8 +553,8 @@ pub(crate) fn record_requested(
     )?;
     tx.execute(
         "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq)
-         VALUES(?,?,?,?,?,'requested',?)",
-        params![key.run, key.turn, key.step, digest, idempotency_key, seq],
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![key.run, key.turn, key.step, digest, idempotency_key, StepState::Requested.as_str(), seq],
     )?;
     Ok(Requested { idempotency_key, request_digest: digest, seq, replayed: false })
 }
@@ -371,7 +571,7 @@ pub(crate) fn record_answered(
     if let Some(cause) = answered_seq {
         return Ok(Answered { cause, replayed: true });
     }
-    ensure_state(key, &state, "requested")?;
+    ensure_state(key, &state, StepState::Requested)?;
     let cause = append_explicit(
         tx,
         key.run,
@@ -381,15 +581,32 @@ pub(crate) fn record_answered(
         key.metadata(SubjectId::Turn(key.turn)),
     )?;
     tx.execute(
-        "UPDATE turn_steps SET state='answered',answered_seq=?,receipt=?,messages=?
-         WHERE run=? AND turn=? AND step=?",
-        params![cause, receipt.get(), serde_json::to_string(messages)?, key.run, key.turn, key.step],
+        "UPDATE turn_steps SET state=?1,answered_seq=?2,receipt=?3,messages=?4
+         WHERE run=?5 AND turn=?6 AND step=?7",
+        params![
+            StepState::Answered.as_str(),
+            cause,
+            receipt.get(),
+            serde_json::to_string(messages)?,
+            key.run,
+            key.turn,
+            key.step
+        ],
     )?;
     for (ordinal, call) in calls.iter().enumerate() {
         tx.execute(
             "INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state)
-             VALUES(?,?,?,?,?,?,?,'pending')",
-            params![key.run, key.turn, key.step, ordinal, call.call_id, call.name, call.arguments],
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                key.run,
+                key.turn,
+                key.step,
+                ordinal,
+                call.call_id,
+                call.name,
+                call.arguments,
+                CallState::Pending.as_str()
+            ],
         )?;
     }
     Ok(Answered { cause, replayed: false })
@@ -415,10 +632,10 @@ pub(crate) fn record_awaiting_approval(
     effect_id: &str,
 ) -> Result<()> {
     let (state, effect, _) = call_row(tx, key, call_id)?;
-    if state == "awaiting_approval" && effect.as_deref() == Some(effect_id) {
+    if state == CALL_AWAITING_APPROVAL && effect.as_deref() == Some(effect_id) {
         return Ok(());
     }
-    ensure_call_state(key, call_id, &state, "pending")?;
+    ensure_call_state(key, call_id, &state, CallState::Pending)?;
     let cause = answered_seq(tx, key)?;
     append_explicit(
         tx,
@@ -429,9 +646,9 @@ pub(crate) fn record_awaiting_approval(
         key.metadata(SubjectId::Tool(call_id)),
     )?;
     tx.execute(
-        "UPDATE turn_step_calls SET state='awaiting_approval',effect_id=?
+        "UPDATE turn_step_calls SET state=?,effect_id=?
          WHERE run=? AND turn=? AND step=? AND call_id=?",
-        params![effect_id, key.run, key.turn, key.step, call_id],
+        params![CALL_AWAITING_APPROVAL, effect_id, key.run, key.turn, key.step, call_id],
     )?;
     Ok(())
 }
@@ -444,7 +661,7 @@ pub(crate) fn record_call_settled(
     output_json: &str,
 ) -> Result<()> {
     let (state, effect, output) = call_row(tx, key, call_id)?;
-    if state == "settled" {
+    if state == CallState::Settled.as_str() {
         ensure!(
             output.as_deref() == Some(output_json),
             key.fault(StepFaultCode::StateInvalid, format!("call={call_id} settled_output_differs"))
@@ -466,9 +683,9 @@ pub(crate) fn record_call_settled(
         key.metadata(SubjectId::Tool(call_id)),
     )?;
     tx.execute(
-        "UPDATE turn_step_calls SET state='settled',output=?
-         WHERE run=? AND turn=? AND step=? AND call_id=?",
-        params![output_json, key.run, key.turn, key.step, call_id],
+        "UPDATE turn_step_calls SET state=?1,output=?2
+         WHERE run=?3 AND turn=?4 AND step=?5 AND call_id=?6",
+        params![CallState::Settled.as_str(), output_json, key.run, key.turn, key.step, call_id],
     )?;
     finish_workspace_tool(tx, key, call_id, output_json)?;
     Ok(())
@@ -477,15 +694,11 @@ pub(crate) fn record_call_settled(
 /// Close an answered step whose calls are all settled. Idempotent.
 pub(crate) fn close_step(tx: &Transaction, key: &StepKey<'_>) -> Result<()> {
     let (state, _, answered) = step_row(tx, key)?;
-    if state == "closed" {
+    if state == StepState::Closed.as_str() {
         return Ok(());
     }
-    ensure_state(key, &state, "answered")?;
-    let open: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM turn_step_calls WHERE run=? AND turn=? AND step=? AND state<>'settled'",
-        params![key.run, key.turn, key.step],
-        |r| r.get(0),
-    )?;
+    ensure_state(key, &state, StepState::Answered)?;
+    let open = unsettled_calls(tx, key.run, key.turn, key.step)?;
     ensure!(open == 0, key.fault(StepFaultCode::StateInvalid, format!("unsettled_calls={open}")));
     append_explicit(
         tx,
@@ -496,8 +709,8 @@ pub(crate) fn close_step(tx: &Transaction, key: &StepKey<'_>) -> Result<()> {
         key.metadata(SubjectId::Turn(key.turn)),
     )?;
     tx.execute(
-        "UPDATE turn_steps SET state='closed' WHERE run=? AND turn=? AND step=?",
-        params![key.run, key.turn, key.step],
+        "UPDATE turn_steps SET state=?1 WHERE run=?2 AND turn=?3 AND step=?4",
+        params![StepState::Closed.as_str(), key.run, key.turn, key.step],
     )?;
     Ok(())
 }
@@ -507,19 +720,26 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
     let Some((step, state)) = last_step(tx, run, turn)? else {
         return Ok(NextAction::BuildNextStep { step: 0 });
     };
-    if state == "requested" {
+    if state == StepState::Requested.as_str() {
         return Ok(NextAction::SendStep { step, request_needs_resend: true });
     }
     let key = StepKey { run, turn, step };
     let calls = calls(tx, &key)?;
-    let pending: Vec<StepCall> =
-        calls.iter().filter(|row| row.state == "pending").map(|row| row.call.clone()).collect();
+    let host = crate::mcp_bridge::awaiting_host(tx, &key)?; // lane:mcpbridge
+    let pending: Vec<StepCall> = calls
+        .iter()
+        .filter(|row| row.state == CallState::Pending.as_str() && !host.contains(&row.call.call_id))
+        .map(|row| row.call.clone())
+        .collect();
     if !pending.is_empty() {
         return Ok(NextAction::DispatchCalls { step, cause: answered_seq(tx, &key)?, calls: pending });
     }
+    if !host.is_empty() {
+        return Ok(NextAction::AwaitHost { step, call_ids: host });
+    }
     let effect_ids: Vec<String> = calls
         .iter()
-        .filter(|row| row.state == "awaiting_approval")
+        .filter(|row| row.state == CallState::AwaitingApproval.as_str())
         .filter_map(|row| row.effect_id.clone())
         .collect();
     if !effect_ids.is_empty() {
@@ -528,8 +748,9 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
     if calls.is_empty() {
         return Ok(NextAction::Finished);
     }
-    if step + 1 >= STEP_BUDGET {
-        return Ok(NextAction::StepBudgetExhausted);
+    let budget = step_budget(tx)?;
+    if step + 1 >= budget {
+        return Ok(NextAction::StepBudgetExhausted { budget });
     }
     Ok(NextAction::BuildNextStep { step: step + 1 })
 }
@@ -571,13 +792,18 @@ pub(crate) fn rebuild_input(
 ) -> Result<Vec<InputItem>> {
     let mut items = vec![InputItem::User(user_input)];
     let mut statement = tx.prepare(
-        "SELECT step,messages FROM turn_steps WHERE run=? AND turn=? AND state<>'requested'
+        "SELECT step,messages FROM turn_steps WHERE run=?1 AND turn=?2 AND state<>?3
          ORDER BY step",
     )?;
     let steps = statement
-        .query_map(params![run, turn], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)))?
+        .query_map(params![run, turn, StepState::Requested.as_str()], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // lane:steerstep: step-boundary deliveries, read from the journal (never the live inbox).
+    let mut mail = crate::step_inbox::journaled(tx, run, turn)?.into_iter().peekable();
     for (step, messages) in steps {
+        while let Some((_, content)) = mail.next_if(|(at, _)| *at <= step) {
+            items.push(InputItem::Message { kind: "message", role: "user", content });
+        }
         let messages: Vec<String> = serde_json::from_str(messages.as_deref().unwrap_or("[]"))?;
         items.extend(messages.into_iter().map(|content| InputItem::Message {
             kind: "message",
@@ -603,6 +829,7 @@ pub(crate) fn rebuild_input(
             }
         }
     }
+    items.extend(mail.map(|(_, content)| InputItem::Message { kind: "message", role: "user", content }));
     Ok(items)
 }
 
@@ -642,15 +869,19 @@ fn last_step(tx: &Transaction, run: &str, turn: &str) -> Result<Option<(u32, Str
 }
 
 fn step_settled(tx: &Transaction, run: &str, turn: &str, step: u32, state: &str) -> Result<bool> {
-    if state == "requested" {
+    if state == StepState::Requested.as_str() {
         return Ok(false);
     }
-    let open: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM turn_step_calls WHERE run=? AND turn=? AND step=? AND state<>'settled'",
-        params![run, turn, step],
+    Ok(unsettled_calls(tx, run, turn, step)? == 0)
+}
+
+/// Calls of a step that have not settled yet.
+pub(crate) fn unsettled_calls(tx: &Transaction, run: &str, turn: &str, step: u32) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM turn_step_calls WHERE run=?1 AND turn=?2 AND step=?3 AND state<>?4",
+        params![run, turn, step, CallState::Settled.as_str()],
         |r| r.get(0),
-    )?;
-    Ok(open == 0)
+    )?)
 }
 
 fn step_row(tx: &Transaction, key: &StepKey<'_>) -> Result<(String, i64, Option<i64>)> {
@@ -683,7 +914,8 @@ fn call_row(
     .ok_or_else(|| key.fault(StepFaultCode::StateInvalid, format!("unknown_call={call_id}")))
 }
 
-fn ensure_state(key: &StepKey<'_>, state: &str, required: &str) -> Result<()> {
+fn ensure_state(key: &StepKey<'_>, state: &str, required: StepState) -> Result<()> {
+    let required = required.as_str();
     ensure!(
         state == required,
         key.fault(StepFaultCode::StateInvalid, format!("state={state} required={required}"))
@@ -691,7 +923,8 @@ fn ensure_state(key: &StepKey<'_>, state: &str, required: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_call_state(key: &StepKey<'_>, call_id: &str, state: &str, required: &str) -> Result<()> {
+fn ensure_call_state(key: &StepKey<'_>, call_id: &str, state: &str, required: CallState) -> Result<()> {
+    let required = required.as_str();
     ensure!(
         state == required,
         key.fault(
@@ -804,7 +1037,90 @@ mod tests {
             idempotency_key("run-a/turn-1", 3),
             "6bf414aa2169a7116672fbd70a3f35145b38808cdd565b1eb0edc6a94356c131"
         );
-        assert_eq!(key(0).identity(), "step-run/turn-1");
+    }
+
+    fn namespace(db: &Connection) -> Result<String> {
+        journal_namespace(db)
+    }
+
+    /// Single-shot turns had the same defect: `<run>/<role>/<turn>/<revision>` repeats
+    /// across state directories, so its Shoal `Idempotency-Key` and `prompt_cache_key`
+    /// collided. The request identity carries the journal namespace like a step's does.
+    #[test]
+    fn fresh_journals_with_the_same_turn_get_distinct_single_shot_identities() -> Result<()> {
+        let first = journal("single-shot-a")?;
+        let second = journal("single-shot-b")?;
+        let address = "step-run/core/turn-1/1";
+        let a = crate::roles::request_identity(&first.db, address)?;
+        let b = crate::roles::request_identity(&second.db, address)?;
+        assert_ne!(a, b);
+        assert_eq!(a, format!("{}/{address}", namespace(&first.db)?));
+        assert_eq!(b, format!("{}/{address}", namespace(&second.db)?));
+        assert_eq!(crate::roles::request_identity(&first.db, address)?, a, "stable per journal");
+        Ok(())
+    }
+
+    /// `run` and engine turn ids (`main`, `node-<seq>`) repeat across state directories;
+    /// Shoal refused the second run's step `idempotency_conflict`. Each journal's identity
+    /// carries its own namespace, so identical `(run, turn, step)` never share a key.
+    #[test]
+    fn fresh_journals_with_the_same_address_get_distinct_keys() -> Result<()> {
+        let mut first = journal("namespace-a")?;
+        let mut second = journal("namespace-b")?;
+        let request = raw(r#"{"step":0,"input":[]}"#)?;
+        let tx = first.db.transaction()?;
+        let a = record_requested(&tx, &key(0), first.cause, &request)?;
+        tx.commit()?;
+        let tx = second.db.transaction()?;
+        let b = record_requested(&tx, &key(0), second.cause, &request)?;
+        tx.commit()?;
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        let identity = key(0).identity(&first.db)?;
+        assert_eq!(identity, format!("{}/step-run/turn-1", namespace(&first.db)?));
+        assert_eq!(a.idempotency_key, idempotency_key(&identity, 0));
+        Ok(())
+    }
+
+    /// Reopen (crash recovery) re-derives the same identity: the namespace is minted once
+    /// and persisted, and a replayed request dedupes under the journaled key.
+    #[test]
+    fn reopened_journal_keeps_its_identity_and_key() -> Result<()> {
+        let mut journal = journal("namespace-reopen")?;
+        let before = key(1).identity(&journal.db)?;
+        let tx = journal.db.transaction()?;
+        let first = record_requested(&tx, &key(0), journal.cause, &raw(r#"{"step":0}"#)?)?;
+        tx.commit()?;
+        drop(std::mem::replace(&mut journal.db, Connection::open_in_memory()?));
+        journal.db = crate::journal::open(&journal.dir)?;
+        assert_eq!(key(1).identity(&journal.db)?, before);
+        let tx = journal.db.transaction()?;
+        let again = record_requested(&tx, &key(0), journal.cause, &raw(r#"{"step":0}"#)?)?;
+        assert!(again.replayed);
+        assert_eq!(again.idempotency_key, first.idempotency_key);
+        assert_eq!(first.idempotency_key, idempotency_key(&before, 0));
+        Ok(())
+    }
+
+    /// A turn journaled before the namespace existed keeps `<run>/<turn>`, so its replayed
+    /// request digest and effect ids stay byte-identical; new turns in the same journal
+    /// use the namespaced identity.
+    #[test]
+    fn legacy_turn_keeps_its_unnamespaced_identity() -> Result<()> {
+        let mut journal = journal("namespace-legacy")?;
+        let legacy = idempotency_key("step-run/turn-1", 0);
+        let tx = journal.db.transaction()?;
+        tx.execute(
+            "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq)
+             VALUES(?,?,0,'d',?,'requested',?)",
+            params![RUN, TURN, legacy, journal.cause],
+        )?;
+        tx.commit()?;
+        journal.db = crate::journal::open(&journal.dir)?;
+        assert_eq!(key(0).identity(&journal.db)?, "step-run/turn-1");
+        assert_eq!(key(3).identity(&journal.db)?, "step-run/turn-1");
+        let other = StepKey { run: RUN, turn: "turn-2", step: 0 };
+        assert_eq!(other.identity(&journal.db)?, format!("{}/step-run/turn-2", namespace(&journal.db)?));
+        Ok(())
     }
 
     #[test]
@@ -813,7 +1129,7 @@ mod tests {
         let tx = journal.db.transaction()?;
         let first = record_requested(&tx, &key(0), journal.cause, &raw(r#"{"b":1,"a":2}"#)?)?;
         assert!(!first.replayed);
-        assert_eq!(first.idempotency_key, idempotency_key("step-run/turn-1", 0));
+        assert_eq!(first.idempotency_key, idempotency_key(&key(0).identity(&tx)?, 0));
         // Key order is canonicalized: the same request replays.
         let again = record_requested(&tx, &key(0), journal.cause, &raw(r#"{"a":2,"b":1}"#)?)?;
         assert!(again.replayed);
@@ -916,17 +1232,94 @@ mod tests {
     fn step_budget_is_enforced() -> Result<()> {
         let mut journal = journal("budget")?;
         let tx = journal.db.transaction()?;
-        for step in 0..STEP_BUDGET {
+        let budget = engine_core::limits::TURN_STEP_BUDGET;
+        for step in 0..budget {
             let id = format!("c{step}");
             answer(&tx, journal.cause, step, &[call(&id, "read_file")])?;
             record_call_settled(&tx, &key(step), &id, "out")?;
             close_step(&tx, &key(step))?;
         }
-        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::StepBudgetExhausted);
-        let over = record_requested(&tx, &key(STEP_BUDGET), journal.cause, &raw("{}")?).err();
+        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::StepBudgetExhausted { budget });
+        let over = record_requested(&tx, &key(budget), journal.cause, &raw("{}")?).err();
         assert_eq!(over.as_ref().and_then(code), Some(StepFaultCode::BudgetExhausted));
         let label = over.map(|error| error.to_string());
         assert_eq!(label.as_deref().and_then(|text| text.split(' ').next()), Some("step_budget_exhausted"));
+        Ok(())
+    }
+
+    /// SYN-6435: a workspace `synth-code.toml` next to the journal sets the step budget.
+    #[test]
+    fn workspace_turn_step_budget_sets_the_budget() -> Result<()> {
+        let mut journal = journal("budget-workspace")?;
+        crate::temper_config::write_workspace_override(&journal.dir, "turn_step_budget = 32", "turn_step_budget = 2")?;
+        let tx = journal.db.transaction()?;
+        for step in 0..2 {
+            let id = format!("c{step}");
+            answer(&tx, journal.cause, step, &[call(&id, "read_file")])?;
+            record_call_settled(&tx, &key(step), &id, "out")?;
+            close_step(&tx, &key(step))?;
+        }
+        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::StepBudgetExhausted { budget: 2 });
+        let over = record_requested(&tx, &key(2), journal.cause, &raw("{}")?).err();
+        assert_eq!(over.as_ref().and_then(code), Some(StepFaultCode::BudgetExhausted));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_tool_refusals_report_specific_outcomes_and_paths() -> Result<()> {
+        let mut journal = journal("tool-refusal-ux")?;
+        let tx = journal.db.transaction()?;
+        let calls = vec![
+            StepCall {
+                call_id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"request.staging.toml"}"#.to_owned(),
+            },
+            StepCall {
+                call_id: "c2".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"../escape.txt"}"#.to_owned(),
+            },
+            StepCall {
+                call_id: "c3".to_owned(),
+                name: "count_bytes".to_owned(),
+                arguments: r#"{"path":"src"}"#.to_owned(),
+            },
+        ];
+        answer(&tx, journal.cause, 0, &calls)?;
+        record_workspace_tools_started(&tx, &key(0), "core", journal.cause, &calls)?;
+        record_call_settled(&tx, &key(0), "c1", r#"{"status":"refused","code":"target_not_found"}"#)?;
+        record_call_settled(&tx, &key(0), "c2", r#"{"status":"refused","code":"invalid_target"}"#)?;
+        record_call_settled(
+            &tx,
+            &key(0),
+            "c3",
+            r#"{"status":"refused","code":"bounded_regular_file_required"}"#,
+        )?;
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT json_extract(payload,'$.tool_id'),
+                        json_extract(payload,'$.outcome'),
+                        json_extract(payload,'$.preview[0]')
+                 FROM events
+                 WHERE run=? AND kind='tool.finished'
+                 ORDER BY seq",
+            )?;
+            stmt.query_map([RUN], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("c1".to_owned(), "failed".to_owned(), "File not found · request.staging.toml".to_owned()),
+                (
+                    "c2".to_owned(),
+                    "declined".to_owned(),
+                    "Path outside workspace or invalid · ../escape.txt".to_owned(),
+                ),
+                ("c3".to_owned(), "failed".to_owned(), "Not a bounded regular file · src".to_owned()),
+            ]
+        );
         Ok(())
     }
 }

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 
+from .limits import LIMITS
+
 __all__ = ["read_blob"]
 
-_PAGE_BYTES = 32_768
+_PAGE_BYTES = LIMITS.blob_read_page_bytes
 
 
 def read_blob(client, reference: dict) -> bytes:

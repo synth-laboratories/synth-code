@@ -35,6 +35,8 @@ from urllib.parse import urlsplit
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
+from .limits import LIMITS
+
 __all__ = [
     "Endpoint",
     "Probe",
@@ -50,8 +52,8 @@ __all__ = [
     "parse_endpoint",
 ]
 
-_CREDENTIAL_MAX_BYTES = 16384
-_PROBE_TIMEOUT_SECONDS = 5.0
+_CREDENTIAL_MAX_BYTES = LIMITS.runtime_registry_credential_bytes_max
+_PROBE_TIMEOUT_SECONDS = LIMITS.runtime_registry_probe_timeout_seconds
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 _REDACTED = "<redacted>"
 

@@ -16,6 +16,7 @@ _AGENT_NAMES = {
 
 
 QUEUED_NOTE = "queued — applies at next compaction"
+UNREPORTED_NOTE = "sent — the daemon did not report when it applies"
 
 
 class SettingsOutcome(enum.Enum):
@@ -24,19 +25,37 @@ class SettingsOutcome(enum.Enum):
     QUEUED = "queued"
     APPLIED = "applied"
     NO_THREAD = "no_thread"
+    # Core accepted the change but named no outcome this client knows (an older or newer daemon).
+    UNREPORTED = "unreported"
+
+    @classmethod
+    def of(cls, receipt: dict) -> SettingsOutcome:
+        """The accepted change's outcome; an absent or unknown value is UNREPORTED, never a failure."""
+        try:
+            return cls(receipt.get("settings"))
+        except ValueError:
+            return cls.UNREPORTED
 
 
 def agent_name(role):
     return _AGENT_NAMES.get(role, role)
 
 
-def model_binding(role, provider, models, service_tiers, capabilities):
+def configured_binding(role, provider, models):
+    """Resolve the configured `(model, effort, catalog_details)` for `(role, provider)`."""
     selection = models.get((role, provider), {})
     model = selection.get("model")
     details = {}
-    if provider == "inkling-2-mini":
-        details = subscriptions.available_models(provider)[model or provider]
+    if provider in ("inkling-2-mini", "chatgpt-subscription"):
+        catalog = subscriptions.available_models(provider)
+        model = model or next(iter(catalog))
+        details = catalog.get(model, {})
     effort = selection.get("effort") or details.get("default")
+    return model, effort, details
+
+
+def model_binding(role, provider, models, service_tiers, capabilities):
+    model, effort, details = configured_binding(role, provider, models)
     tier = service_tiers.get((role, provider, model or provider))
     return slash.binding_detail(
         provider,
@@ -218,9 +237,11 @@ class ModelPicker:
                     ),
                 )
             )
-            settings = SettingsOutcome(receipt["settings"])
+            settings = SettingsOutcome.of(receipt)
             if settings is SettingsOutcome.QUEUED:
                 outcome = f"{outcome} · {QUEUED_NOTE}"
+            elif settings is SettingsOutcome.UNREPORTED:
+                outcome = f"{outcome} · {UNREPORTED_NOTE}"
             return {"outcome": outcome, "result_seq": receipt.get("seq"), "settings": settings.value}
 
         return None

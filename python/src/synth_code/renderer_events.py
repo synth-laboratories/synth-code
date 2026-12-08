@@ -11,6 +11,7 @@ from .render_types import NodePhase
 from .transcript_frames import MessageCompleted, ToolKind, ToolOutcome
 
 __all__ = [
+    "IGNORED_KINDS",
     "EventKind",
     "FileChanged",
     "ReasoningSummary",
@@ -28,10 +29,16 @@ __all__ = [
 
 class EventKind(StrEnum):
     UNKNOWN = "?"
+    # Rendered only when its job failed (SYN-6469): a side agent's advice that could not be delivered.
+    ADVICE_COMPLETED = "advice.completed"
     AGENT_MESSAGE = "agent.message"
+    AGENT_MESSAGE_REFUSED = "agent.message_refused"
+    AGENT_NOTICE = "agent.notice"
     AGENT_PANEL_REQUESTED = "agent.panel_requested"
+    AGENT_PROFILE_APPLIED = "agent.profile.applied"
     AGENT_UI_CHANGED = "agent.ui.changed"
     APPROVAL_CLOSED = "approval.closed"
+    APPROVAL_REFUSED = "approval.refused"
     APPROVAL_REQUESTED = "approval.requested"
     APPROVAL_RESOLVED = "approval.resolved"
     CONFIG_CHANGED = "config.changed"
@@ -53,10 +60,13 @@ class EventKind(StrEnum):
     FILE_CHANGED = "file.changed"
     INPUT_RECEIVED = "input.received"
     MESSAGE_COMPLETED = "message.completed"
+    MONITOR_FIRED = "monitor.fired"
     NODE_CLOSED = "node.closed"
     NODE_OPENED = "node.opened"
     NODE_STATUS = "node.status"
     NOTIFICATION_REQUESTED = "notification.requested"
+    PROVIDER_PAUSED = "provider.paused"
+    PROVIDER_RESUMED = "provider.resumed"
     REASONING_SUMMARY = "reasoning.summary"
     RUN_FINISHED = "run.finished"
     SIDE_INTERVENTION_UNRESOLVED = "side.intervention.unresolved"
@@ -67,8 +77,10 @@ class EventKind(StrEnum):
     TOOL_STARTED = "tool.started"
     TURN_FINISHED = "turn.finished"
     TURN_RESERVED = "turn.reserved"
+    TURN_STEER_REFUSED = "turn.steer_refused"
     USER_MESSAGE = "user.message"
     USER_STEER = "user.steer"
+    WAKE_FIRED = "wake.fired"
 
     CORE_AGENT_WOKEN = "core.agent.woken"
     CORE_INTENT_ADMITTED = "core.intent.admitted"
@@ -87,12 +99,107 @@ class EventKind(StrEnum):
     INPUT_WITHDRAWN = "input.withdrawn"
     INPUT_NOT_DELIVERED = "input.not_delivered"
     INPUT_QUARANTINED = "input.quarantined"
+    # Synthesized by the TUI, never sent by the daemon: a frame the wire boundary refused.
+    WIRE_REFUSED = "tui.wire_refused"
+    # A daemon kind in `IGNORED_KINDS`: decoded on purpose and never rendered.
+    IGNORED = "tui.ignored"
 
     @classmethod
     def _missing_(cls, value):
         if isinstance(value, str):
-            return cls.UNKNOWN
+            return cls.IGNORED if value in IGNORED_KINDS else cls.UNKNOWN
         return None
+
+
+def _ignored(reason: str, *kinds: str) -> dict[str, str]:
+    return dict.fromkeys(kinds, reason)
+
+
+# The closed list of journal kinds the daemon emits that this client deliberately does not
+# render, each with the reason. Anything neither an `EventKind` nor listed here decodes to
+# `EventKind.UNKNOWN` and renders as a visible "Unknown event · <kind>" row.
+# `tests/test_event_kinds_rust.py` cross-checks this list against the Rust kind literals.
+IGNORED_KINDS: Mapping[str, str] = {
+    **_ignored("turn lifecycle; turn.reserved opens the turn and turn.finished closes it",
+               "turn.started"),
+    **_ignored("whole-turn diff; the per-file file.changed rows already show each edit",
+               "turn.diff"),
+    **_ignored("run lifecycle bookkeeping (start, pause, resume); run.finished is the rendered end",
+               "run.started", "run.paused", "run.resumed"),
+    **_ignored("profile reload on reopen; core.profile.active carries the visible profile",
+               "core.profile.restored"),
+    **_ignored("settings echo; config.changed carries the visible change",
+               "settings.queued", "settings.applied"),
+    **_ignored("compaction bookkeeping; context.compacted is the visible divider",
+               "context.checkpoint"),
+    **_ignored("MCP bridge bookkeeping (digests and sizes only); the kind:mcp tool row is visible",
+               "mcp.catalog.pinned", "mcp.call.settled"),
+    **_ignored("MCP server line for the system prompt (outcome and digest only)", "mcp.servers.line"),  # lane:mcpinteg
+    **_ignored("intermediate effect steps; the proposal and the outcome rows are visible",
+               "effect.claimed", "effect.dispatching"),
+    **_ignored("workflow state-machine bookkeeping; node.* events drive the visible panels",
+               "machine.transition"),
+    **_ignored("agent wake scheduling; wake.fired is the visible row and the woken turn renders",
+               "wake.scheduled", "wake.blocked", "wake.superseded"),
+    **_ignored("a stale-approval wake whose card was answered first; nothing woke (lane:followups)", "wake.skipped"),
+    **_ignored("once-per-run marker that side agents' wakes are armed (wakes/policy.rs)",
+               "agent_wakes.armed"),
+    **_ignored("side-agent playbook revision; the F2 playbook detail reads the revisions",
+               "agent.playbook.revised"),
+    **_ignored("Glyph bridge facts that feed monitors and panels; the panel and any woken turn are the visible rows",
+               "glyph.event", "glyph.source.registered", "attempt.started", "attempt.finished",
+               "source.ended", "source.stalled", "view.mounted"),
+    **_ignored("side-digest gate bookkeeping; the woken turn (or its silence) is the visible outcome",
+               "side_digest.reviewed", "side_digest.skipped_unchanged"),
+    **_ignored("run budget crossing; it wakes the Manager, whose steer or notify_user is the visible row",
+               "budget.threshold"),
+    **_ignored("eval-mode model I/O capture stopped at its byte cap; the trace bundle records it",
+               "trace.capture_capped"),
+    **_ignored("a turn claimed a queued steer; input.steered is the visible disposition",
+               "input.steer_claimed"),
+    **_ignored("side-advice job lifecycle; side.recommendation carries the visible advice "
+               "(a failed advice.completed renders as an unresolved intervention)",
+               "advice.claimed", "advice.paused", "advice.resumed"),
+    **_ignored("adapter step protocol; tool.* and approval.* carry the visible rows",
+               "step.requested", "step.answered", "step.closed", "tool.settled",
+               "tool.approval_pending"),
+    **_ignored("viewer access grants; not part of the conversation",
+               "viewer.granted", "viewer.revoked"),
+    **_ignored("agent panel revision; agent.panel_requested drives the visible panel",
+               "panel.changed"),
+    **_ignored("side-agent panel facts; the side-agent panel column (subagents/panels.py) draws them",
+               "panel.updated", "panel.stale", "panel.fresh"),
+    **_ignored("hillclimb plugin bookkeeping, not conversation content",
+               "hillclimb.candidate.frozen", "hillclimb.campaign.revised",
+               "hillclimb.grade.recorded", "hillclimb.wake.admitted",
+               "hillclimb.wake.rejected"),
+    **_ignored("native research and plugin document facts, not conversation content",
+               "artifacts.publication.recorded", "artifacts.revoke.recorded",
+               "artifacts.share.recorded", "experiment.observation.recorded",
+               "experiment.observation.revised", "experiment.paired_grade.recorded",
+               "experiment.trial.revised", "index.observation.recorded",
+               "pressure.correction.recorded", "pressure.correction.revised",
+               "pressure.decision.revised", "research.attention.recorded",
+               "research.concern.revised", "research.decision.recorded",
+               "research.hypothesis.revised", "research.interpretation.revised",
+               "research.note.revised", "research.panel.revised", "research.policy.selected",
+               "research.question.revised", "research.recommendation.recorded",
+               "research.thread.revised", "skill.pin.revised", "swarms.request.recorded",
+               "swarms.result.recorded", "tanha.constraint.recorded",
+               "tanha.constraint.revised", "tanha.contract.revised", "tanha.standard.revised"),
+    **_ignored("workspace_evaluate record (lane:bridge); its scores render as glyph.event facts",
+               "workspace.evaluation.recorded",
+               "workspace.evaluation.failed",
+               "workspace.evaluation.glyph_missing"),  # lane:bridge: the fault stays in the journal; the sim grader counts it
+    **_ignored("source plugin registration; source.fact carries the job notices",
+               "source.registered"),
+    **_ignored("memory provenance (SYN-6247): which MEMORY.md revision a session read; not conversation content",
+               "memory.read.recorded"),
+    **_ignored("monitor backlog bound (lane:glyphdur2); the rows it skipped stay glyph.event facts",
+               "monitor.backlog.truncated"),
+    **_ignored("a launched campaign reached a terminal lifecycle (lane:hcread); Core's woken turn is the visible row",
+               "research.campaign.terminal"),
+}
 
 
 class TurnOutcome(StrEnum):
@@ -170,6 +277,52 @@ class FileChanged:
     tool_id: str | None
     path: str
     rename_to: str | None
+
+
+class WithdrawnInput(StrEnum):
+    """What an `input.withdrawn` took back: a turn-bound steer, or a queued message."""
+
+    STEER = "steer"
+    MESSAGE = "message"
+
+
+# Every disposition that ends an input's queue life; its remembered preview is dropped.
+INPUT_TERMINAL_KINDS = frozenset({
+    EventKind.INPUT_ADMITTED,
+    EventKind.INPUT_STEERED,
+    EventKind.INPUT_WITHDRAWN,
+    EventKind.INPUT_NOT_DELIVERED,
+    EventKind.INPUT_QUARANTINED,
+})
+
+
+@dataclass(frozen=True, slots=True)
+class InputWithdrawn:
+    """An `input.withdrawn` payload, already checked by `wire._event_payload`."""
+
+    input_id: str
+    withdrawn: WithdrawnInput
+
+    @classmethod
+    def decode(cls, payload: Mapping[str, Any]) -> InputWithdrawn:
+        steer = payload.get("delivery") == "turn_only" or payload.get("steering") is not None
+        return cls(payload["id"], WithdrawnInput.STEER if steer else WithdrawnInput.MESSAGE)
+
+    @property
+    def speaker(self) -> str:
+        match self.withdrawn:
+            case WithdrawnInput.STEER:
+                return "Steer withdrawn"
+            case WithdrawnInput.MESSAGE:
+                return "Queued message withdrawn"
+
+    @property
+    def reason(self) -> str:
+        match self.withdrawn:
+            case WithdrawnInput.STEER:
+                return "turn was stopped"
+            case WithdrawnInput.MESSAGE:
+                return "not sent"
 
 
 @dataclass(frozen=True, slots=True)

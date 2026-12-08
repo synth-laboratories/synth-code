@@ -6,8 +6,10 @@ import time
 from itertools import islice
 from pathlib import Path
 
-_TCP_BYTES_MAX = 256 * 1024
-_FDS_MAX = 1024
+from .limits import LIMITS
+
+_TCP_BYTES_MAX = LIMITS.rex_linux_ports_tcp_bytes_max
+_FDS_MAX = LIMITS.rex_linux_ports_fds_max
 
 
 def _loopback_listeners(pid: int) -> list[int]:

@@ -10,6 +10,8 @@ __all__ = ["research_event"]
 # Research readers also support the product kinds written before registration.
 _RESEARCH_KINDS = {
     ("artifacts", "artifacts.publication.recorded"): "artifacts.publication",
+    ("artifacts", "artifacts.share.recorded"): "artifacts.share",
+    ("artifacts", "artifacts.revoke.recorded"): "artifacts.revoke",
     ("experiment", "experiment.observation.recorded"): "experiment.observation",
     ("experiment", "experiment.paired_grade.recorded"): "experiment.paired_grade",
     ("research", "research.decision.recorded"): "core.decision",

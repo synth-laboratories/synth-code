@@ -111,6 +111,9 @@ pub struct Mount {
     pub full_rows: Option<std::num::NonZeroU32>,
     pub emits: Option<CursorBinding>,
     pub consumes: Option<CursorBinding>,
+    /// The side-agent role whose `panel_update` mounted this panel; absent for owner mounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

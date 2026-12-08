@@ -19,27 +19,48 @@ import sys
 import tempfile
 import termios
 import time
-import warnings
+import unicodedata
 from collections import deque
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 from uuid import uuid4
 
-from .cells import fit_cells, render_char, sanitize_text, wrap_cells
+from .cells import fit_cells, graphemes, render_char, sanitize_text, wrap_cells
 from .history_wire import input_text
 from .image_preview import draft_image_span
+from .limits import LIMITS
+from .notify import notify_mode
+from .paste_blob import (
+    BlobPart,
+    PasteCapture,
+    PasteRefusal,
+    paste_tokens,
+    plan_paste,
+    readable_draft,
+)
+from .session import USER_MESSAGE_BYTES_MAX
+from .tty_modes import EnabledModes, TtyMode, signal_restore
 
 __all__ = [
+    "COMPOSER_BYTES_MAX",
+    "ComposerRefusal",
+    "ComposerRefusalCode",
+    "ComposerStage",
     "ComposerView",
     "InputDecoder",
+    "InputEventKind",
     "InputHistory",
     "InputSignal",
     "TerminalInput",
     "TerminalRequiredError",
     "WorkspaceViewBusy",
     "apply_composer_edit",
+    "cluster_bounds",
+    "composer_insert",
+    "composer_paste",
     "composer_view",
     "decode_batch",
     "detail",
@@ -48,20 +69,18 @@ __all__ = [
     "label",
     "render_char",
     "run_curses",
+    "sanitize_text",
     "terminal_log_path",
     "tty_diagnostics",
-    "sanitize_text",
     "workspace_view",
     "wrap_cells",
 ]
 
 _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
-_PASTE_IDLE_SECONDS = 5.0
+_PASTE_IDLE_SECONDS = LIMITS.paste_idle_seconds
 _COMPOSER_FORMAT_CHARS = frozenset(("\u00a0", "\u200c", "\u200d"))
 _WHEEL_REPORT = re.compile(r"\x1b\[<(64|65);([1-9][0-9]*);[1-9][0-9]*M")
-_MOUSE_ENABLE = b"\x1b[?1000h\x1b[?1006h"
-_MOUSE_DISABLE = b"\x1b[?1000l\x1b[?1006l"
 _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[A": curses.KEY_UP,
     "\x1b[B": curses.KEY_DOWN,
@@ -83,6 +102,8 @@ _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[Z": curses.KEY_BTAB,
     "\x1b[1;2A": curses.KEY_SR,
     "\x1b[1;2B": curses.KEY_SF,
+    "\x1b[1;2C": curses.KEY_SRIGHT,
+    "\x1b[1;2D": curses.KEY_SLEFT,
     "\x1bOA": curses.KEY_UP,
     "\x1bOB": curses.KEY_DOWN,
     "\x1bOC": curses.KEY_RIGHT,
@@ -104,6 +125,26 @@ _SPLIT_KEYS: dict[str, int | str] = {
 
 class InputSignal(Enum):
     EOF = auto()
+
+
+class InputEventKind(StrEnum):
+    """Closed set of decoded input events; the decoder emits ``(kind, stroke)`` pairs."""
+
+    KEY = "key"  # stroke: a character or curses key code
+    EDIT = "edit"  # stroke: a named composer action, including ``newline``
+    ESC = "esc"  # a bare Escape press; never a detach
+    DETACH = "detach"  # Ctrl+D only
+    INTERRUPT = "interrupt"  # Ctrl+C
+    PASTE_MODE = "paste_mode"  # stroke 1 starts a bracketed paste, 0 ends it
+    PASTE_TEXT = "paste_text"  # stroke: one pasted character
+    PASTE_CANCEL = "paste_cancel"  # an unterminated paste went idle
+    WHEEL_UP = "wheel_up"  # stroke: 0-based column
+    WHEEL_DOWN = "wheel_down"
+    RESIZE = "resize"
+    EOF = "eof"
+
+
+InputEvent = tuple[InputEventKind, str | int]
 
 
 class TerminalInput:
@@ -181,14 +222,19 @@ def is_composer_text(stroke: str) -> bool:
 
 @dataclass(slots=True)
 class InputDecoder:
+    """Raw terminal characters to ``InputEvent`` pairs (see ``InputEventKind``)."""
+
     in_paste: bool = False
+    # After an idle-cancelled paste, the rest of that paste is swallowed until paste-end
+    # arrives or input goes idle again, so it can never turn into keys.
+    draining: bool = False
     esc_buf: str = ""
     esc_deadline: float = 0.0
     paste_cr: bool = False
     paste_deadline: float = 0.0
 
     def timeout_ms(self, now: float) -> int | None:
-        if self.in_paste:
+        if self.in_paste or self.draining:
             deadline = self.paste_deadline
         elif self.esc_buf:
             deadline = self.esc_deadline
@@ -196,17 +242,24 @@ class InputDecoder:
             return None
         return max(1, int((deadline - now) * 1000))
 
-    def on_timeout(self, now: float) -> str | None:
+    def on_timeout(self, now: float) -> InputEventKind | None:
         if self.in_paste:
             if now >= self.paste_deadline:
                 self._end_paste()
-                return "paste_cancel"
+                self.draining = True
+                self.paste_deadline = now + _PASTE_IDLE_SECONDS
+                return InputEventKind.PASTE_CANCEL
+            return None
+        if self.draining:
+            if now >= self.paste_deadline:
+                self.draining = False
+                self.esc_buf = ""
             return None
         if self.esc_buf and now >= self.esc_deadline:
             bare_esc = self.esc_buf == "\x1b"
             self.esc_buf = ""
             if bare_esc:
-                return "detach"
+                return InputEventKind.ESC
         return None
 
     def _end_paste(self) -> None:
@@ -214,159 +267,212 @@ class InputDecoder:
         self.esc_buf = ""
         self.paste_cr = False
 
-    def _paste_char(self, ch: str) -> list[tuple[str, str | int]]:
+    def _paste_char(self, ch: str) -> list[InputEvent]:
         if ch == "\r":
             self.paste_cr = True
-            return [("paste_text", "\n")]
+            return [(InputEventKind.PASTE_TEXT, "\n")]
         if ch == "\n":
             was_cr = self.paste_cr
             self.paste_cr = False
-            return [] if was_cr else [("paste_text", "\n")]
+            return [] if was_cr else [(InputEventKind.PASTE_TEXT, "\n")]
         self.paste_cr = False
         if ch == "\t":
-            return [("paste_text", " ")]
+            return [(InputEventKind.PASTE_TEXT, " ")]
         if is_composer_text(ch):
-            return [("paste_text", ch)]
+            return [(InputEventKind.PASTE_TEXT, ch)]
         return []
+
+    def _scan_paste_end(self, stroke: str) -> tuple[bool, str]:
+        """Track a possible ``ESC[201~`` across strokes; return (ended, flushed payload)."""
+        if self.esc_buf:
+            cand = self.esc_buf + stroke
+            if cand == _PASTE_END:
+                self.esc_buf = ""
+                return True, ""
+            if _PASTE_END.startswith(cand):
+                self.esc_buf = cand
+                return False, ""
+            flushed = self.esc_buf[1:]
+            if stroke == "\x1b":
+                self.esc_buf = "\x1b"
+            else:
+                self.esc_buf = ""
+                flushed += stroke
+            return False, flushed
+        if stroke == "\x1b":
+            self.esc_buf = "\x1b"
+            return False, ""
+        return False, stroke
 
     def feed(
         self, stroke: str | int | InputSignal, now: float
-    ) -> list[tuple[str, str | int]]:
+    ) -> list[InputEvent]:
         if stroke is InputSignal.EOF:
-            return [("eof", 0)]
+            return [(InputEventKind.EOF, 0)]
         if stroke == curses.KEY_RESIZE:
-            return [("resize", 0)]
-        if self.in_paste:
-            if stroke in ("\x03", 3):
-                self._end_paste()
-                return [("paste_cancel", 0)]
+            return [(InputEventKind.RESIZE, 0)]
+        if self.draining:
             if not isinstance(stroke, str):
                 return []
             self.paste_deadline = now + _PASTE_IDLE_SECONDS
-            if self.esc_buf:
-                cand = self.esc_buf + stroke
-                if cand == _PASTE_END:
-                    self._end_paste()
-                    return [("paste_mode", 0)]
-                if _PASTE_END.startswith(cand):
-                    self.esc_buf = cand
-                    return []
-                flushed = self.esc_buf[1:]
-                if stroke == "\x1b":
-                    self.esc_buf = "\x1b"
-                else:
-                    self.esc_buf = ""
-                    flushed += stroke
-                events: list[tuple[str, str | int]] = []
-                for ch in flushed:
-                    events.extend(self._paste_char(ch))
-                return events
-            if stroke == "\x1b":
-                self.esc_buf = "\x1b"
-                self.paste_cr = False
+            ended, _ = self._scan_paste_end(stroke)
+            if ended:
+                self.draining = False
+            return []
+        if self.in_paste:
+            # Every byte is payload until ESC[201~; 0x03 and other controls never end it.
+            if not isinstance(stroke, str):
                 return []
-            return self._paste_char(stroke)
+            self.paste_deadline = now + _PASTE_IDLE_SECONDS
+            if stroke == "\x1b" and not self.esc_buf:
+                self.paste_cr = False
+            ended, flushed = self._scan_paste_end(stroke)
+            if ended:
+                self._end_paste()
+                return [(InputEventKind.PASTE_MODE, 0)]
+            events: list[InputEvent] = []
+            for ch in flushed:
+                events.extend(self._paste_char(ch))
+            return events
 
         if stroke in ("\x04", 4):
             self.esc_buf = ""
-            return [("detach", 4)]
+            return [(InputEventKind.DETACH, 4)]
         if stroke in ("\x03", 3):
             self.esc_buf = ""
-            return [("interrupt", 0)]
-        if self.on_timeout(now) == "detach":
-            return [("detach", 0), *self.feed(stroke, now)]
+            return [(InputEventKind.INTERRUPT, 0)]
+        if timed_out := self.on_timeout(now):
+            return [(timed_out, 0), *self.feed(stroke, now)]
         if self.esc_buf:
             if not isinstance(stroke, str):
+                bare_esc = self.esc_buf == "\x1b"
                 self.esc_buf = ""
-                return self.feed(stroke, now)
+                return [(InputEventKind.ESC, 0)] * bare_esc + self.feed(stroke, now)
             if self.esc_buf == "\x1b":
-                if stroke == "[":
-                    self.esc_buf = "\x1b["
-                    self.esc_deadline = now + 1.0
-                    return []
-                if stroke == "O":
-                    self.esc_buf = "\x1bO"
-                    self.esc_deadline = now + 1.0
-                    return []
-                if stroke == "\x1b":
-                    # The second Escape may start a bracketed paste or another key.
-                    self.esc_deadline = now + 0.14
-                    return [("detach", 0)]
-                self.esc_buf = ""
-                if stroke in ("b", "B"):
-                    return [("edit", "word_left")]
-                if stroke in ("f", "F"):
-                    return [("edit", "word_right")]
-                if stroke in ("d", "D"):
-                    return [("edit", "kill_word_right")]
-                if stroke in ("\x7f", "\x08"):
-                    return [("edit", "kill_word_left")]
-                return [("detach", 0), *self.feed(stroke, now)]
+                return self._after_esc(stroke, now)
             if self.esc_buf.startswith("\x1b["):
-                code = ord(stroke)
-                if stroke == "\x1b":
-                    self.esc_buf = "\x1b"
-                    self.esc_deadline = now + 0.14
-                    return []
-                seq = self.esc_buf + stroke
-                if 0x40 <= code <= 0x7E:
-                    self.esc_buf = ""
-                    if seq == _PASTE_START:
-                        self.in_paste = True
-                        self.paste_deadline = now + _PASTE_IDLE_SECONDS
-                        self.paste_cr = False
-                        return [("paste_mode", 1)]
-                    if seq == _PASTE_END:
-                        return []
-                    if wheel := _WHEEL_REPORT.fullmatch(seq):
-                        direction = "wheel_up" if wheel[1] == "64" else "wheel_down"
-                        return [(direction, int(wheel[2]) - 1)]
-                    mapped = _SPLIT_KEYS.get(seq)
-                    if isinstance(mapped, str):
-                        return [("edit", mapped)]
-                    if isinstance(mapped, int):
-                        return [("key", mapped)]
-                    return []
-                if (0x20 <= code <= 0x3F or seq == "\x1b[[") and len(seq) <= 32:
-                    self.esc_buf = seq
-                    self.esc_deadline = now + 1.0
-                    return []
-                self.esc_buf = ""
-                return []
+                return self._csi(stroke, now)
             if self.esc_buf == "\x1bO":
                 seq = self.esc_buf + stroke
                 self.esc_buf = ""
                 mapped = _SPLIT_KEYS.get(seq)
                 if isinstance(mapped, int):
-                    return [("key", mapped)]
+                    return [(InputEventKind.KEY, mapped)]
                 return []
 
         if stroke == "\x1b":
             self.esc_buf = "\x1b"
             self.esc_deadline = now + 0.14
             return []
-        return [("key", stroke)]
+        if stroke == "\n":
+            # Ctrl+J. Enter arrives as CR in raw mode, so LF is the portable newline key.
+            return [(InputEventKind.EDIT, "newline")]
+        return [(InputEventKind.KEY, stroke)]
+
+    def _after_esc(self, stroke: str, now: float) -> list[InputEvent]:
+        """The stroke after a lone ESC: a sequence introducer, an Alt chord, or a new key."""
+        if stroke in ("[", "O"):
+            self.esc_buf = "\x1b" + stroke
+            self.esc_deadline = now + 1.0
+            return []
+        if stroke == "\x1b":
+            # The first Escape is its own key; the second may start a sequence.
+            self.esc_deadline = now + 0.14
+            return [(InputEventKind.ESC, 0)]
+        self.esc_buf = ""
+        alt = _ALT_CHORDS.get(stroke)
+        if alt is not None:
+            return [(InputEventKind.EDIT, alt)]
+        return [(InputEventKind.ESC, 0), *self.feed(stroke, now)]
+
+    def _csi(self, stroke: str, now: float) -> list[InputEvent]:
+        code = ord(stroke)
+        if stroke == "\x1b":
+            self.esc_buf = "\x1b"
+            self.esc_deadline = now + 0.14
+            return []
+        seq = self.esc_buf + stroke
+        if 0x40 <= code <= 0x7E:
+            self.esc_buf = ""
+            if seq == _PASTE_START:
+                self.in_paste = True
+                self.paste_deadline = now + _PASTE_IDLE_SECONDS
+                self.paste_cr = False
+                return [(InputEventKind.PASTE_MODE, 1)]
+            if seq == _PASTE_END:
+                return []
+            if wheel := _WHEEL_REPORT.fullmatch(seq):
+                direction = InputEventKind.WHEEL_UP if wheel[1] == "64" else InputEventKind.WHEEL_DOWN
+                return [(direction, int(wheel[2]) - 1)]
+            if (modified := _modified_key(seq)) is not None:
+                return [modified]
+            mapped = _SPLIT_KEYS.get(seq)
+            if isinstance(mapped, str):
+                return [(InputEventKind.EDIT, mapped)]
+            if isinstance(mapped, int):
+                return [(InputEventKind.KEY, mapped)]
+            return []
+        if (0x20 <= code <= 0x3F or seq == "\x1b[[") and len(seq) <= 32:
+            self.esc_buf = seq
+            self.esc_deadline = now + 1.0
+            return []
+        self.esc_buf = ""
+        return []
+
+
+_ALT_CHORDS: dict[str, str] = {
+    "b": "word_left",
+    "B": "word_left",
+    "f": "word_right",
+    "F": "word_right",
+    "d": "kill_word_right",
+    "D": "kill_word_right",
+    "\x7f": "kill_word_left",
+    "\x08": "kill_word_left",
+    "\r": "newline",
+    "\n": "newline",
+}
+# CSI-u (``CSI code;mod u``) and xterm modifyOtherKeys (``CSI 27;mod;code ~``).
+_CSI_U = re.compile(r"\x1b\[([0-9]+)(?:;([0-9]+))?u")
+_MODIFY_OTHER_KEYS = re.compile(r"\x1b\[27;([0-9]+);([0-9]+)~")
+_ALT_BIT = 2
+_CTRL_BIT = 4
+
+
+def _modified_key(seq: str) -> InputEvent | None:
+    """CSI-u and modifyOtherKeys reports for Enter, Ctrl+J, and Backspace."""
+    if match := _CSI_U.fullmatch(seq):
+        code, mod = int(match[1]), int(match[2] or 1)
+    elif match := _MODIFY_OTHER_KEYS.fullmatch(seq):
+        mod, code = int(match[1]), int(match[2])
+    else:
+        return None
+    if code == 13:
+        return (InputEventKind.KEY, 13) if mod <= 1 else (InputEventKind.EDIT, "newline")
+    if code in (106, 74) and mod > 1 and (mod - 1) & _CTRL_BIT:
+        return (InputEventKind.EDIT, "newline")
+    if code in (127, 8):
+        if mod > 1 and (mod - 1) & _ALT_BIT:
+            return (InputEventKind.EDIT, "kill_word_left")
+        return (InputEventKind.KEY, 127)
+    return None
 
 
 def decode_batch(
     inp: TerminalInput, decoder: InputDecoder, now_fn
-) -> list[tuple[str, str | int]]:
-    decoded: list[tuple[str, str | int]] = []
+) -> list[InputEvent]:
+    decoded: list[InputEvent] = []
     for _ in range(512):
         if not inp.buf:
             if inp.poll(0):
-                decoded.append(("resize", 0))
+                decoded.append((InputEventKind.RESIZE, 0))
             if not inp.buf:
                 break
         events = decoder.feed(inp.buf.popleft(), now_fn())
         decoded.extend(events)
-        if ("paste_cancel", 0) in events:
-            # Discard the remainder of this read, which may contain pasted controls.
-            inp.buf.clear()
-            break
         if any(
-            kind in ("detach", "interrupt", "eof")
-            or (kind == "key" and stroke in (10, 13, "\n", "\r"))
+            kind in (InputEventKind.DETACH, InputEventKind.INTERRUPT, InputEventKind.EOF)
+            or (kind is InputEventKind.KEY and stroke in (10, 13, "\n", "\r"))
             for kind, stroke in events
         ):
             break
@@ -375,6 +481,53 @@ def decode_batch(
 
 def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
+
+
+def _extends_cluster(ch: str) -> bool:
+    return (
+        unicodedata.category(ch) in ("Mn", "Me", "Mc")
+        or ch in ("‍", "︎", "️")
+        or 0x1F3FB <= ord(ch) <= 0x1F3FF
+    )
+
+
+def _regional(ch: str) -> bool:
+    return 0x1F1E6 <= ord(ch) <= 0x1F1FF
+
+
+def cluster_bounds(text: str) -> list[int]:
+    """Caret stops between grapheme clusters: combining marks, ZWJ sequences, variation
+    selectors, skin tones and regional-indicator pairs never split."""
+    bounds, i, n = [0], 0, len(text)
+    while i < n:
+        j = i + 1
+        if _regional(text[i]) and j < n and _regional(text[j]):
+            j += 1
+        while j < n and _extends_cluster(text[j]):
+            j += 2 if text[j] == "‍" and j + 1 < n and not _extends_cluster(text[j + 1]) else 1
+        j = min(j, n)
+        bounds.append(j)
+        i = j
+    return bounds
+
+
+def _cluster_before(text: str, caret: int) -> int:
+    return max((b for b in cluster_bounds(text) if b < caret), default=0)
+
+
+def _cluster_after(text: str, caret: int) -> int:
+    return min((b for b in cluster_bounds(text) if b > caret), default=len(text))
+
+
+def _snap(text: str, pos: int, *, left: bool) -> int:
+    """Move ``pos`` out of any grapheme cluster or image span, in the motion's direction."""
+    for start, end in atomic_spans(text):
+        if start < pos < end:
+            return start if left else end
+    bounds = cluster_bounds(text)
+    if pos in bounds:
+        return pos
+    return max(b for b in bounds if b < pos) if left else min(b for b in bounds if b > pos)
 
 
 def _prev_word_pos(draft: str, caret: int) -> int:
@@ -391,7 +544,7 @@ def _prev_word_pos(draft: str, caret: int) -> int:
             and not _is_word_char(draft[pos - 1])
         ):
             pos -= 1
-    return pos
+    return _snap(draft, pos, left=True)
 
 
 def _next_word_pos(draft: str, caret: int) -> int:
@@ -405,28 +558,117 @@ def _next_word_pos(draft: str, caret: int) -> int:
     else:
         while pos < n and not draft[pos].isspace() and not _is_word_char(draft[pos]):
             pos += 1
-    return pos
+    return _snap(draft, pos, left=False)
+
+
+COMPOSER_BYTES_MAX = USER_MESSAGE_BYTES_MAX
+
+
+class ComposerRefusalCode(StrEnum):
+    """Why the composer refused an insert. Closed: add a member before refusing anew."""
+
+    BYTE_LIMIT = "composer_byte_limit"
+
+
+class ComposerStage(StrEnum):
+    """Where in the composer the refusal happened."""
+
+    INSERT = "composer_insert"
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerRefusal:
+    """Typed refusal: the insert would push the draft past the send limit, so nothing was inserted."""
+
+    draft_bytes: int
+    insert_bytes: int
+    code: ComposerRefusalCode = ComposerRefusalCode.BYTE_LIMIT
+    stage: ComposerStage = ComposerStage.INSERT
+    limit: int = COMPOSER_BYTES_MAX
+
+    @property
+    def message(self) -> str:
+        return (
+            f"Draft is {self.draft_bytes}/{self.limit} bytes; "
+            f"{self.insert_bytes} more would exceed the limit"
+        )
+
+
+def composer_insert(
+    draft: str, caret: int, text: str
+) -> tuple[str, int, ComposerRefusal | None]:
+    """Insert ``text`` at ``caret`` within the UTF-8 send limit, or refuse with nothing inserted."""
+    draft_bytes, insert_bytes = len(draft.encode()), len(text.encode())
+    if draft_bytes + insert_bytes > COMPOSER_BYTES_MAX:
+        return draft, caret, ComposerRefusal(draft_bytes, insert_bytes)
+    return draft[:caret] + text + draft[caret:], caret + len(text), None
+
+
+def atomic_spans(draft: str) -> list[tuple[int, int]]:
+    """Spans the caret and deletes treat as one character: the image path and paste tokens."""
+    spans = [(token.start, token.end) for token in paste_tokens(draft)]
+    if image := draft_image_span(draft):
+        spans.append(image)
+    return spans
+
+
+def composer_paste(
+    draft: str, caret: int, capture: PasteCapture, upload: Callable[[str], BlobPart | PasteRefusal]
+) -> tuple[str, int, ComposerRefusal | PasteRefusal | None]:
+    """Insert one finished bracketed paste: as text, as a ``[Pasted N lines]`` token, or refuse."""
+    fits = len(draft.encode()) + capture.size <= COMPOSER_BYTES_MAX
+    planned = plan_paste(
+        draft, capture.text, capture.size, overflow=capture.overflow, fits_inline=fits, upload=upload
+    )
+    if isinstance(planned, PasteRefusal):
+        return draft, caret, planned
+    return composer_insert(draft, caret, planned.text)
+
+
+def composer_line_move(draft: str, caret: int, direction: int) -> tuple[int, bool]:
+    """Move the caret one draft line up (``-1``) or down (``1``), keeping its column.
+
+    Returns ``(caret, moved)``; on the first line going up or the last going down nothing
+    moves, and Up/Down fall through to input history.
+    """
+    start = draft.rfind("\n", 0, caret) + 1
+    column = caret - start
+    if direction < 0:
+        if start == 0:
+            return caret, False
+        target_start = draft.rfind("\n", 0, start - 1) + 1
+        target_end = start - 1
+    else:
+        end = draft.find("\n", caret)
+        if end < 0:
+            return caret, False
+        target_start = end + 1
+        newline = draft.find("\n", target_start)
+        target_end = len(draft) if newline < 0 else newline
+    return _snap(draft, min(target_start + column, target_end), left=True), True
 
 
 def apply_composer_edit(
     draft: str, caret: int, action: str | int
 ) -> tuple[str, int, bool]:
-    image_keys = (curses.KEY_LEFT, curses.KEY_RIGHT, 6, 8, 127, curses.KEY_BACKSPACE, curses.KEY_DC)
-    if action in image_keys and (image := draft_image_span(draft)):
-        start, end = image
-        if start < caret <= end and action in (curses.KEY_LEFT, 8, 127, curses.KEY_BACKSPACE):
-            if action == curses.KEY_LEFT:
-                return draft, start, True
+    if action == "newline":
+        inserted, moved, _ = composer_insert(draft, caret, "\n")
+        return inserted, moved, True
+    span_keys = (curses.KEY_LEFT, curses.KEY_RIGHT, 6, 8, 127, curses.KEY_BACKSPACE, curses.KEY_DC)
+    for start, end in atomic_spans(draft) if action in span_keys else ():
+        if start < caret <= end and action == curses.KEY_LEFT:
+            return draft, start, True
+        if caret == end and action in (8, 127, curses.KEY_BACKSPACE):
             return draft[:start] + draft[end:], start, True
         if start <= caret < end:
             if action in (curses.KEY_RIGHT, 6):
                 return draft, end, True
-            if action == curses.KEY_DC:
+            if caret == start and action == curses.KEY_DC:
                 return draft[:start] + draft[end:], start, True
     if action == curses.KEY_LEFT:
-        return draft, max(0, caret - 1), True
+        return draft, _cluster_before(draft, caret), True
     if action in (curses.KEY_RIGHT, 6):
-        return draft, min(len(draft), caret + 1), True
+        return draft, _cluster_after(draft, caret), True
     if action in (curses.KEY_HOME, 1):
         return draft, 0, True
     if action in (curses.KEY_END, 5):
@@ -437,11 +679,12 @@ def apply_composer_edit(
         return draft, _next_word_pos(draft, caret), True
     if action in (8, 127, curses.KEY_BACKSPACE):
         if caret > 0:
-            return draft[: caret - 1] + draft[caret:], caret - 1, True
+            target = _cluster_before(draft, caret)
+            return draft[:target] + draft[caret:], target, True
         return draft, caret, True
     if action == curses.KEY_DC:
         if caret < len(draft):
-            return draft[:caret] + draft[caret + 1 :], caret, True
+            return draft[:caret] + draft[_cluster_after(draft, caret) :], caret, True
         return draft, caret, True
     if action == 21:
         return draft[caret:], 0, True
@@ -540,19 +783,37 @@ def run_curses(fn, *args, mouse=False, state_dir: Path | None = None):
         return _run_curses(fn, *args, mouse=mouse)
 
 
-def _run_curses(fn, *args, mouse=False):
+def restore_curses(steps: tuple[Callable[[], object], ...]) -> None:
+    """Run every curses restore step in order (SYN-6456).
+
+    When the terminal is already gone, a step raises `curses.error`: there is nothing left
+    to restore for that step, so it is skipped and the next one still runs. Without this,
+    `nocbreak()` failing would skip `endwin()`, the termios restore and the tty modes.
+    Any other exception is a defect and propagates.
+    """
+    for step in steps:
+        try:
+            step()
+        except curses.error:
+            continue
+
+
+def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ):
     tty_fd, in_fd = sys.stdout.fileno(), sys.stdin.fileno()
     saved_out = termios.tcgetattr(tty_fd) if os.isatty(tty_fd) else None
     saved_in = termios.tcgetattr(in_fd) if os.isatty(in_fd) and in_fd != tty_fd else None
     screen = curses.initscr()
     custom_colors: list[int] = []
+    modes = EnabledModes(tty_fd)
     try:
         curses.noecho()
         curses.cbreak()
         curses.nonl()
-        vdisable = getattr(os, "_POSIX_VDISABLE", 0)
         for fd in {tty_fd, in_fd}:
             if os.isatty(fd):
+                # The tty's own "disabled" control value (255 on macOS). Writing 0 instead
+                # would make a NUL byte, e.g. inside a paste, raise SIGINT and kill the TUI.
+                vdisable = os.fpathconf(fd, "PC_VDISABLE")
                 raw_cc = termios.tcgetattr(fd)
                 raw_cc[0] &= ~(termios.ICRNL | termios.IXON)
                 raw_cc[3] &= ~(termios.ECHO | termios.ICANON)
@@ -561,33 +822,29 @@ def _run_curses(fn, *args, mouse=False):
                 raw_cc[6][termios.VTIME] = 0
                 termios.tcsetattr(fd, termios.TCSANOW, raw_cc)
         screen.keypad(True)
-        if not os.environ.get("NO_COLOR") and curses.has_colors():
+        if not environ.get("NO_COLOR") and curses.has_colors():
             curses.start_color()
-            if os.environ.get("TERM_PROGRAM") == "rex" and curses.COLORS >= 256 and curses.can_change_color():
+            if environ.get("TERM_PROGRAM") == "rex" and curses.COLORS >= 256 and curses.can_change_color():
                 # Rex's theme can remap indexed grays. These slots are used by user turns.
                 for index, gray in ((234, 141), (236, 188), (254, 954)):
                     curses.init_color(index, gray, gray, gray)
                     custom_colors.append(index)
-        os.write(tty_fd, b"\x1b[?2004h")
-        if mouse:
-            os.write(tty_fd, _MOUSE_ENABLE)
-        return fn(screen, *args)
-    finally:
-        if mouse:
-            os.write(tty_fd, _MOUSE_DISABLE)
-        screen.keypad(False)
-        curses.echo()
-        curses.nl()
-        curses.nocbreak()
-        curses.endwin()
         if custom_colors:
-            slots = ";".join(map(str, custom_colors))
-            os.write(tty_fd, f"\x1b]104;{slots}\x1b\\".encode("ascii"))
+            modes.enable(TtyMode.PALETTE, palette_slots=tuple(custom_colors))
+        modes.enable(TtyMode.BRACKETED_PASTE)
+        if mouse:
+            modes.enable(TtyMode.MOUSE)
+        with signal_restore(modes):
+            return fn(screen, *args)
+    finally:
+        restore_curses((
+            lambda: screen.keypad(False), curses.echo, curses.nl, curses.nocbreak, curses.endwin,
+        ))
         if saved_in is not None:
             termios.tcsetattr(in_fd, termios.TCSANOW, saved_in)
         if saved_out is not None:
             termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
-        os.write(tty_fd, b"\x1b[?2004l")
+        modes.restore()
 
 
 class InputHistory:
@@ -595,20 +852,26 @@ class InputHistory:
 
     def __init__(self):
         self.entries: list[str] = []
+        # Per entry, the sent parts when it carried a blob (``recalled_parts``), else ``None``.
+        self.parts: list[tuple[dict, ...] | None] = []
         self.index: int | None = None
         self.end = 0
         self.draft = "", 0
 
     def observe(self, event):
         kind, payload = event["kind"], event["payload"]
+        parts = None
         if kind == "input.received":
             text = input_text(payload["parts"])
+            if any(part["type"] == "blob" for part in payload["parts"]):
+                parts = tuple(payload["parts"])
         elif kind in {"user.message", "user.steer"} and "input_id" not in payload:
             text = payload["summary"]
         else:
             return
         if text:
             self.entries.append(text)
+            self.parts.append(parts)
 
     def prepend(self, events):
         older = InputHistory()
@@ -616,9 +879,14 @@ class InputHistory:
             older.observe(event)
         if older.entries:
             self.entries[:0] = older.entries
+            self.parts[:0] = older.parts
             if self.index is not None:
                 self.index += len(older.entries)
                 self.end += len(older.entries)
+
+    def recalled_parts(self) -> tuple[dict, ...] | None:
+        """The sent parts of the entry ``move`` just recalled, when it carried a paste blob."""
+        return None if self.index is None else self.parts[self.index]
 
     def reset(self):
         self.index = None
@@ -666,20 +934,23 @@ def composer_view(draft: str, caret: int, width: int, max_rows: int) -> Composer
             rows.append("")
             used = 0
             continue
-        cells = [render_char(char) for char in word]
-        span = sum(size for _, size in cells)
+        clusters = list(graphemes(word))
+        span = sum(size for _, size in clusters)
         if not word.isspace() and used and budget - used < span <= budget:
             rows.append("")
             used = 0
-        for index, (char, size) in enumerate(cells, match.start()):
+        index = match.start()
+        for cluster, size in clusters:
             if size > budget:
-                char, size = "�", 1
+                cluster, size = "�", 1
             if used + size > budget:
                 rows.append("")
                 used = 0
-            if index == pos:
+            # A caret inside a cluster sits on it: the cluster is one glyph.
+            if index <= pos < index + len(cluster):
                 cursor = len(rows) - 1, used
-            rows[-1] += char
+            index += len(cluster)
+            rows[-1] += cluster
             used += size
 
     row, column = cursor if cursor is not None else (len(rows) - 1, used)
@@ -707,6 +978,7 @@ _VIEW_FIELDS = {
     "pending_inputs": list,
     "seen_findings": dict,
     "agent_ui": str,
+    "notify": str,
     "operation": (str, type(None)),
 }
 
@@ -720,6 +992,8 @@ def _read_saved_view(path: Path) -> dict:
             raise TypeError(f"invalid saved view field {name}")
     if saved.get("agent_ui", "on") not in {"on", "ask", "off"}:
         raise ValueError("Invalid agent UI policy")
+    if "notify" in saved:
+        notify_mode(saved["notify"])
     for command in saved.get("commands", ()):
         if (
             not isinstance(command, dict)
@@ -803,11 +1077,42 @@ def label(event):
     return str(payload.get("summary", payload.get("target", payload.get("effect", ""))))
 
 
+# Prompt-bearing kinds and the payload field holding the text `/event N` shows as prose,
+# so a collapsed prompt or paste expands as its lines, not as an escaped JSON string.
+_PROMPT_FIELDS = {
+    "input.received": "parts",
+    "user.message": "summary",
+    "user.steer": "summary",
+    "terminal.command": "summary",
+}
+
+
+def _prompt_text(event) -> tuple[str, str] | None:
+    """The prompt text of a prompt-bearing event and the payload field it came from."""
+    field = _PROMPT_FIELDS.get(event["kind"])
+    if field is None:
+        return None
+    payload = event["payload"]
+    if field == "parts":
+        change = event.get("history_change") or {}
+        parts = (change.get("upsert") or payload).get("parts")
+        return (input_text(parts), field) if isinstance(parts, list) else None
+    text = payload.get(field)
+    return (text, field) if isinstance(text, str) else None
+
+
 def detail(event, width):
-    body = json.dumps(event["payload"], ensure_ascii=False, indent=2)
     title = f"{event['seq']}  {event['kind']}  ← {event['cause']}"
-    return [title] + [
+    payload = event["payload"]
+    lines = [title]
+    if (prompt := _prompt_text(event)) is not None:
+        text, field = prompt
+        lines += [*readable_draft(text).splitlines(), ""]
+        payload = {key: value for key, value in payload.items() if key != field}
+    lines += json.dumps(payload, ensure_ascii=False, indent=2).splitlines()
+    # Every row fits the pane, however narrow: no floor wider than the width itself.
+    return [
         piece
-        for line in body.splitlines()
-        for piece in (wrap_cells(line, max(8, width - 2)) or [""])
+        for line in lines
+        for piece in (wrap_cells(line, width) or [""])
     ]

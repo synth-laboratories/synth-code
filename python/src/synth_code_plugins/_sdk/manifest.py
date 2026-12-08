@@ -24,6 +24,7 @@ from .contracts import (
     Refusal,
     RefusalCode,
     SourceBounds,
+    SourceProducer,
     SourceSpec,
     ToolSpec,
     ToolVerb,
@@ -96,7 +97,9 @@ class _ManifestReader:
         return self.unique(self.items(value, field, self.identifier), field)
 
     def source(self, value: object, field: str) -> SourceSpec:
-        source = self.table(value, field, "id dialect dialect_version schema_ref transport bounds")
+        source = self.table(
+            value, field, "id dialect dialect_version schema_ref transport bounds", "producer"
+        )
         mode = self.choice(source["transport"], field + ".transport", Transport)
         required = "max_payload_bytes"
         if mode is Transport.OFFSET_APPEND:
@@ -121,6 +124,9 @@ class _ManifestReader:
                 ),
                 max_tail_bytes,
             ),
+            None
+            if "producer" not in source
+            else self.choice(source["producer"], field + ".producer", SourceProducer),
         )
 
     def panel(self, value: object, field: str) -> PanelSpec:

@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from os import environ
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from .cells import cell_width, fit_cells, sanitize_text
+from .limits import LIMITS
+from .model_picker import configured_binding
+from .turn_status import IDLE, TurnStatus
 
 if TYPE_CHECKING:
     from .subscriptions import Allowance
 
 _SEPARATOR = " · "
-_REFRESH_SECONDS = 30
+_REFRESH_SECONDS = LIMITS.footer_accounting_refresh_seconds
 _UNKNOWN = "?"
 
 
@@ -40,7 +43,7 @@ def read_accounting() -> Accounting:
     quota = reading if isinstance(reading, subscriptions.Allowance) else None
     try:
         record, metadata = enrollment.own_record()
-        if (record is not None and record.expires_at > datetime.now(timezone.utc).timestamp()
+        if (record is not None and record.expires_at > datetime.now(UTC).timestamp()
                 and metadata.get("binding") == identity):
             budget = enrollment.session_budget(record, metadata)
             ceiling = budget["ceiling_micros"]
@@ -103,38 +106,86 @@ def _micros(amount: int | None) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class _FactCell:
+    """One accounting fact rendered at the wide and the compact footer widths."""
+
+    wide: str
+    compact: str
+
+
+def _lease_cell(budget: Accounting) -> _FactCell | None:
+    """Return the lease cell, or None when no lease ceiling applies."""
+    if budget.ceiling_micros is None:
+        return None
+    cap = _micros(budget.ceiling_micros)
+    if budget.settled_micros is None:
+        # The ceiling is a real fact; only the settled spend is unknown.
+        return _FactCell(f"lease spend unavailable / {cap}", f"lease cap {cap}")
+    spent = f"{_micros(budget.settled_micros)}/{cap}"
+    return _FactCell(f"lease {spent}", spent)
+
+
+def _quota_cell(quota: Allowance | None) -> _FactCell | None:
+    """Return the quota cell, or None when no quota applies."""
+    if quota is None:
+        return None
+    remaining = _dollars(quota.remaining)
+    reset = datetime.fromisoformat(quota.reset_at).astimezone(UTC)
+    return _FactCell(f"quota {remaining} ({reset:%m-%d %H:%MZ})", f"q {remaining} ({reset:%m-%d})")
+
+
+@dataclass(frozen=True, slots=True)
 class Footer:
     model: str | None = None
     effort: str | None = None
     folder: str | None = None
     approval: str | None = None
     accounting: Accounting = Accounting()
+    # The live turn's typed status and the clock it is read at, so the elapsed timer
+    # advances on every frame even when no tokens arrive.
+    status: TurnStatus = IDLE
+    now: float = 0.0
 
     @classmethod
-    def project(cls, profile, models, turn, workspace, accounting):
+    def project(cls, profile, models, turn, workspace, accounting, *, status=IDLE, now=0.0):
         provider = profile.get("core") if profile else None
-        selected = models.get(("core", provider), {})
+        configured_model, configured_effort, details = configured_binding("core", provider, models)
         if turn and turn["role"] == "core":
-            model, effort = turn["model"], turn["effort"]
+            model = turn["model"]
+            effort = turn["effort"] or details.get("default")
         else:
-            model = selected.get("model") or (provider if provider == "inkling-2-mini" else None)
-            effort = selected.get("effort")
+            model, effort = configured_model, configured_effort
         permission = profile.get("permissions", "manual") if profile else None
         approval = {"manual": "Manual", "yolo": "YOLO"}.get(permission)
         folder = PurePath(workspace).name if workspace else None
-        return cls(model, effort, folder, approval, accounting)
+        return cls(model, effort, folder, approval, accounting, status, now)
 
     def fit(self, width: int) -> str:
-        budget = self.accounting
-        lease = f"{_micros(budget.settled_micros)}/{_micros(budget.ceiling_micros)}"
-        quota = budget.quota
-        remaining = _dollars(quota.remaining) if quota else _UNKNOWN
-        reset = datetime.fromisoformat(quota.reset_at).astimezone(timezone.utc) if quota else None
+        label = self.status.label(self.now)
+        if not label:
+            return self._fit_detail(width)
+        # The status leads and is never squeezed out by the model or accounting cells.
+        rest = width - cell_width(label) - len(_SEPARATOR)
+        if rest <= 0:
+            return fit_cells(label, width)
+        return label + _SEPARATOR + self._fit_detail(rest)
+
+    def _fit_detail(self, width: int) -> str:
         approval = self.approval or _UNKNOWN
-        wide = (approval, f"lease {lease}", f"quota {remaining} ({reset:%m-%d %H:%MZ})"
-                if reset else f"quota {remaining} (?)")
-        compact = (approval, lease, f"q {remaining} ({reset:%m-%d})" if reset else f"q {remaining} (?)")
-        detail = tuple(sanitize_text(value or _UNKNOWN) for value in (self.model, self.effort, self.folder))
+        # An absent lease or quota is not a blocker: no such limit applies to this
+        # route, so the footer shows nothing rather than an alarming "unavailable".
+        facts = tuple(cell for cell in (_lease_cell(self.accounting), _quota_cell(self.accounting.quota))
+                      if cell is not None)
+        wide = (approval, *(cell.wide for cell in facts))
+        compact = (approval, *(cell.compact for cell in facts))
+        detail = tuple(
+            sanitize_text(value)
+            for value in (
+                self.model or _UNKNOWN,
+                *([self.effort] if self.effort else ()),
+                self.folder or _UNKNOWN,
+            )
+        )
         full = _SEPARATOR.join(detail + wide)
         if cell_width(full) <= width:
             return full

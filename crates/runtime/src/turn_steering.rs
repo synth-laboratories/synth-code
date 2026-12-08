@@ -1,5 +1,6 @@
 //! Owner and agent steering is pinned to the existing provider turn.
 use super::SteeringPhase;
+use crate::input_queue::TurnEnd;
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::Result;
@@ -116,6 +117,7 @@ impl Steering<'_> {
             Input::Steered { .. } => "input.steered",
             Input::NotDelivered { .. } => "input.not_delivered",
             Input::Quarantined { .. } => "input.quarantined",
+            Input::Withdrawn => "input.withdrawn",
             _ => anyhow::bail!("steering_terminal_transition_required"),
         };
         self.append(
@@ -233,27 +235,41 @@ pub(crate) fn acknowledge(
     )
 }
 
-pub(crate) fn finish(tx: &Transaction<'_>, run: &str, turn: &str, terminal: i64) -> Result<()> {
+/// Settle every steer still bound to `turn`. An unclaimed steer is dropped as
+/// `not_delivered` when the turn settles, and withdrawn (owner actor) when the
+/// owner stopped the turn; a claimed one is always quarantined.
+pub(crate) fn finish(
+    tx: &Transaction<'_>,
+    run: &str,
+    turn: &str,
+    terminal: i64,
+    end: TurnEnd,
+) -> Result<()> {
     let pending = tx.prepare(
         "SELECT operation,phase FROM steering WHERE run=? AND id=? AND phase IN (?,?) ORDER BY seq",
     )?.query_map(params![run, turn, SteeringPhase::Pending.as_str(), SteeringPhase::Claimed.as_str()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?.collect::<Result<Vec<_>, _>>()?;
     for (operation, prior) in pending {
-        let (phase, change) = if prior == SteeringPhase::Pending.as_str() {
-            (
+        let unclaimed = prior == SteeringPhase::Pending.as_str();
+        let (phase, change, actor) = match end {
+            TurnEnd::Settled if unclaimed => (
                 SteeringPhase::NotDelivered,
                 InputChange::NotDeliver {
                     reason: NonDelivery::TurnEnded,
                 },
-            )
-        } else {
-            (
+                ActorRef::Engine,
+            ),
+            TurnEnd::Cancelled if unclaimed => {
+                (SteeringPhase::Withdrawn, InputChange::Withdraw, ActorRef::Owner)
+            }
+            TurnEnd::Settled | TurnEnd::Cancelled => (
                 SteeringPhase::Unknown,
                 InputChange::Quarantine {
                     fault: UpstreamRefusal::DeliveryUnknown,
                 },
-            )
+                ActorRef::Engine,
+            ),
         };
         tx.execute(
             "UPDATE steering SET phase=? WHERE run=? AND id=? AND operation=?",
@@ -264,7 +280,7 @@ pub(crate) fn finish(tx: &Transaction<'_>, run: &str, turn: &str, terminal: i64)
             turn,
             operation: &operation,
         }
-        .disposition(tx, terminal, phase, change, ActorRef::Engine)?;
+        .disposition(tx, terminal, phase, change, actor)?;
     }
     Ok(())
 }

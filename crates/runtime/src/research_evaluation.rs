@@ -1,0 +1,166 @@
+//! lane:bridge (SYN-6431): a settled `workspace_evaluate` run enters the run as data.
+//!
+//! The effect process writes the evaluation's scores as Glyph v2 `measurement` rows, one
+//! producer per evaluation, under the run's evaluation Glyph directory ([`glyph_root`]).
+//! At settle, in the delivery transaction, this module follows that directory as the Glyph
+//! stream [`STREAM`] (the ticker journals its `glyph.event` facts) and records the typed
+//! `workspace.evaluation.recorded` native fact. The first fact of a run registers the
+//! built-in source `native-workspace` (`source.registered`), which is the launch the
+//! Advisor's setup wake reads. The path is derived from the run, never chosen by output.
+//!
+//! A valid evaluation always settles (core gets its receipt). When its Glyph rows are missing
+//! or the stream cannot be followed, the settle journals the typed fault
+//! `workspace.evaluation.glyph_missing` instead of the recorded fact: the monitors see no row,
+//! and the fault stays in the journal (the sim grader counts it). This is also how a new
+//! runtime degrades with an older effect process that writes no rows.
+use anyhow::{Context, Result, ensure};
+use engine_core::lifecycle::OperationId;
+use rusqlite::Transaction;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::surface::native::WORKSPACE_EVALUATION;
+
+/// The Glyph stream every evaluation of a run writes: the same id as its native source.
+pub(crate) const STREAM: &str = "native-workspace";
+const EVALUATIONS_DIR: &str = "workspace-evaluations";
+const GLYPH_DIR: &str = "glyph";
+const PRODUCERS_DIR: &str = "producers";
+/// The fault fact a settled evaluation journals when its scores cannot reach the stream.
+pub(crate) const GLYPH_MISSING: &str = "workspace.evaluation.glyph_missing";
+const FOLLOW_SAVEPOINT: &str = "workspace_evaluation_follow";
+
+#[derive(Deserialize)]
+struct Settled {
+    effect: String,
+    evaluation: Evaluation,
+    /// Why the effect process wrote no rows, when it says (named absence: it wrote them, or is older).
+    #[serde(default)]
+    glyph_fault: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Evaluation {
+    policy_sha256: String,
+}
+
+/// Why a settled evaluation's scores did not reach the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GlyphFault {
+    /// The evaluation's producer directory does not exist (the effect process wrote no rows).
+    ProducerMissing,
+    /// The bridge refused to follow the run's evaluation directory as the stream.
+    StreamRefused,
+}
+
+/// The run's evaluation Glyph directory: `<state>/workspace-evaluations/<sha256(run)>/glyph`.
+pub(crate) fn glyph_root(state: &Path, run: &str) -> PathBuf {
+    let run_key = format!("{:x}", Sha256::digest(run.as_bytes()));
+    state.join(EVALUATIONS_DIR).join(run_key).join(GLYPH_DIR)
+}
+
+/// Follow the run's evaluation stream and record the evaluation fact, or journal the fault.
+pub(crate) fn record_evaluation(
+    tx: &Transaction<'_>,
+    run: &str,
+    effect: &str,
+    cause: i64,
+    operation: &OperationId,
+    output: &RawValue,
+) -> Result<()> {
+    let settled: Settled = serde_json::from_str(output.get()).context("workspace_evaluation_result_invalid")?;
+    ensure!(settled.effect == effect, "workspace_evaluation_effect_mismatch");
+    let root = glyph_root(&crate::research_actions::state_directory(tx)?, run);
+    if !root.join(PRODUCERS_DIR).join(&operation.0).is_dir() {
+        let detail = settled.glyph_fault.unwrap_or_else(|| "producer_directory_absent".to_owned());
+        return fault(tx, run, effect, cause, operation, GlyphFault::ProducerMissing, &detail);
+    }
+    // The follow either commits whole or not at all; its refusal is the fault's detail.
+    tx.execute_batch(&format!("SAVEPOINT {FOLLOW_SAVEPOINT}"))?;
+    match crate::glyph_bridge::register_op::follow_mounted(tx, run, STREAM, &root) {
+        Ok(()) => tx.execute_batch(&format!("RELEASE {FOLLOW_SAVEPOINT}"))?,
+        Err(refused) => {
+            tx.execute_batch(&format!("ROLLBACK TO {FOLLOW_SAVEPOINT}; RELEASE {FOLLOW_SAVEPOINT}"))?;
+            return fault(tx, run, effect, cause, operation, GlyphFault::StreamRefused, &format!("{refused:#}"));
+        }
+    }
+    crate::surface::native::append(
+        tx,
+        run,
+        WORKSPACE_EVALUATION,
+        cause,
+        json!({
+            "operation": operation.0, "effect": effect,
+            "policy_sha256": settled.evaluation.policy_sha256, "stream": STREAM,
+        }),
+        ActorRef::Agent("core"),
+        None,
+    )?;
+    Ok(())
+}
+
+/// lane:advfail (SYN-6427): why an owner-approved evaluation settled without scores. Closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EvaluationFailure {
+    /// The effect process (or delivery) refused the evaluation; `code` says which refusal.
+    Refused,
+}
+
+/// Journal the typed `workspace.evaluation.failed` native fact on [`STREAM`] for an evaluation
+/// that settled refused. Like the recorded fact, the first one of a run registers the source,
+/// so a run whose first evaluation fails still launches the Advisor's setup. `code` is the
+/// delivery's stable refusal code; `refusal` the adapter's typed refusal, when it sent one.
+pub(crate) fn record_failure(
+    tx: &Transaction<'_>,
+    run: &str,
+    effect: &str,
+    cause: i64,
+    operation: &OperationId,
+    code: crate::tool_registry::ToolRefusalCode,
+    refusal: Option<&crate::effect_refusal::EffectRefusal>,
+) -> Result<()> {
+    crate::surface::native::append(
+        tx,
+        run,
+        crate::surface::native::WORKSPACE_EVALUATION_FAILED,
+        cause,
+        json!({
+            "operation": operation.0, "effect": effect, "stream": STREAM,
+            "cause": EvaluationFailure::Refused, "code": code, "refusal": refusal,
+        }),
+        ActorRef::Engine,
+        None,
+    )?;
+    Ok(())
+}
+
+fn fault(
+    tx: &Transaction<'_>,
+    run: &str,
+    effect: &str,
+    cause: i64,
+    operation: &OperationId,
+    kind: GlyphFault,
+    detail: &str,
+) -> Result<()> {
+    crate::journal::append_explicit(
+        tx,
+        run,
+        GLYPH_MISSING,
+        cause,
+        json!({"effect": effect, "operation": operation.0, "stream": STREAM, "cause": kind, "detail": detail}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Effect(effect),
+            subject: SubjectId::Effect(effect),
+            turn: None,
+            kind_version: 1,
+        },
+    )?;
+    Ok(())
+}

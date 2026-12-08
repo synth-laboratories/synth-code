@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
+from .limits import LIMITS
 from .view import sanitize_text
 
 __all__ = ["ToolAction", "ToolFollow", "ToolKey", "ToolRecords"]
@@ -15,9 +16,8 @@ __all__ = ["ToolAction", "ToolFollow", "ToolKey", "ToolRecords"]
 ToolKey = tuple[str, str]
 _SELECTOR = 14  # Ctrl+N
 _EXPAND = (10, 13, 20)  # Enter and Ctrl+T
-_OUTPUT_LINES = 24
-_OUTPUT_CHARS = 4096
-_DETAIL_CHARS = 2048
+# Follow keeps the live tail on screen; Details (Enter) shows every line in the scrolling overlay.
+_FOLLOW_LINES = LIMITS.tool_follow_output_lines
 
 
 class ToolAction(Enum):
@@ -94,12 +94,17 @@ class _ToolRecord:
             cost = receipt.get("cost_usd") if receipt else None
             text.append("Cost · " + ("?" if cost is None else f"${cost}"))
         if stream is not None:
-            output = _output_tail(stream.parts)
+            lines = "".join(stream.parts).splitlines()
         elif receipt:
-            output = "\n".join(receipt.get("preview", ()))
+            lines = list(receipt.get("preview", ()))
         else:
-            output = ""
-        text.extend(("Output", output or "?"))
+            lines = []
+        text.append("Output")
+        if not details and len(lines) > _FOLLOW_LINES:
+            earlier = len(lines) - _FOLLOW_LINES
+            text.append(f"· {earlier} earlier lines · Enter shows all")
+            lines = lines[earlier:]
+        text.append("\n".join(lines) or "?")
         return "\n".join(text)
 
 
@@ -162,18 +167,5 @@ class ToolRecords:
 def _display(value: object) -> str:
     if value is None:
         return "?"
-    text = json.dumps(value, ensure_ascii=False)
-    if len(text) > _DETAIL_CHARS:
-        text = text[:_DETAIL_CHARS] + "…"
-    return sanitize_text(text)
-
-
-def _output_tail(parts: Sequence[str]) -> str:
-    retained: list[str] = []
-    remaining = _OUTPUT_CHARS
-    for part in reversed(parts):
-        retained.append(part[-remaining:])
-        remaining -= len(retained[-1])
-        if remaining <= 0:
-            break
-    return "\n".join("".join(reversed(retained)).splitlines()[-_OUTPUT_LINES:])
+    # The overlay scrolls, so the arguments are shown whole.
+    return sanitize_text(json.dumps(value, ensure_ascii=False))

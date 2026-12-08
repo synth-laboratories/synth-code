@@ -9,6 +9,8 @@ import secrets
 import time
 from pathlib import Path
 
+from .limits import LIMITS
+
 
 def follow(client, after=0, until=None):
     if after < 0 or until is not None and until < after:
@@ -92,8 +94,8 @@ def diagnostic(client, destination, after, ttl):
     purge(folder, now)
     head = client.send("snapshot")["cursor"]
     rows = []
-    while after < head and len(rows) < 512:
-        batch = client.send("events", after=after, limit=min(32, 512 - len(rows)))
+    while after < head and len(rows) < LIMITS.diagnostic_events_max:
+        batch = client.send("events", after=after, limit=min(LIMITS.diagnostic_events_page, LIMITS.diagnostic_events_max - len(rows)))
         for event in batch["events"]:
             if event["seq"] > head:
                 break

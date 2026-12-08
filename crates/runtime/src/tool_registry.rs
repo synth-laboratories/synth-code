@@ -32,6 +32,8 @@ pub(crate) enum ToolSurface {
 enum ToolKind {
     Workspace,
     Agent,
+    /// MCP bridge tools (`mcp_bridge`): every edition, offered only to granted role classes.
+    Mcp,
 }
 
 /// One registered tool.
@@ -49,8 +51,32 @@ struct ToolSpec {
 pub(crate) enum ToolRefusalCode {
     /// Arguments are not valid JSON for the tool's schema (unknown fields included).
     ToolArgumentsInvalid,
+    /// The caller's role class has no `[temper.tools.<class>]` grant for this agent tool.
+    ToolNotGranted,
+    /// A `notify_user` text is empty, multi-line, or over the message bound.
+    NoticeTextInvalid,
+    /// §0.1: the caller's agent entry does not grant this `agent_*` change (self only unless
+    /// `revise_others`; callers without an entry change nothing).
+    AgentChangeNotGranted,
+    /// An approved agent profile change failed validation when staged. // lane:approve
+    AgentProfileRefused,
+    /// An approved probe monitor could not be stored (taken id, cap, gone, not owner). // lane:probes
+    MonitorProbeRefused,
+    /// An approved memory adoption's body is not a memory intent (`memory_effect::deliver`).
+    MemoryAdoptRefused,
+    /// `memory_read` names a source whose pack is not enabled in this run.
+    MemoryPackDisabled,
+    /// `enable_pack` named a pack outside the bundled backend packs.
+    PackUnknown,
+    /// `enable_pack` named a pack not shipped in this edition or release scope.
+    PackUnavailable,
+    /// A pack-backed action was called before its pack was enabled and materialized.
+    PackNotEnabled,
     /// The tool is advertised but this runtime cannot execute it yet.
     ToolUnavailable,
+    /// `set_workflow_status` asked for `wake_on_settled`, which no Temper path schedules yet.
+    MonitorWakeUnavailable,
+    ResearchLaunchAlreadyExists,
     /// The tool is not advertised by this registry.
     UnknownTool,
     UiUnavailable,
@@ -68,9 +94,14 @@ pub(crate) enum ToolRefusalCode {
     TargetNotUtf8,
     /// Delivery refused the approved operation without a recorded domain code.
     EffectDeliveryRefused,
+    /// The research adapter refused the approved effect; the output's `refusal` says why. // lane:refusecause
+    ResearchEffectRefused,
     /// A workspace or effect refusal from the file or effect authority.
     #[serde(untagged)]
     Domain(DomainRefusalCode),
+    /// A typed MCP host refusal (MCP_PLAN.md §8). // lane:mcpbridge
+    #[serde(untagged)]
+    Mcp(crate::mcp_bridge::host::McpRefusalCode),
 }
 
 /// The registry's answer to one `function_call`.
@@ -80,8 +111,16 @@ pub(crate) enum ToolDispatch {
     Completed { output_json: String },
     /// The call proposed an effect that waits for owner approval.
     AwaitingApproval { effect_id: String, digest: String },
+    /// The call's host request is journaled with `digest`; the step loop runs the MCP host
+    /// outside the transaction and settles the call (`mcp_bridge::run_host_step`).
+    AwaitingHost { digest: String },
     /// The call was refused; nothing was proposed or performed.
     Refused { code: ToolRefusalCode },
+    /// The call was refused with a structured explanation; nothing was proposed or performed.
+    RefusedWith {
+        code: ToolRefusalCode,
+        refusal: crate::effect_refusal::EffectRefusal,
+    },
 }
 
 impl ToolDispatch {
@@ -89,8 +128,15 @@ impl ToolDispatch {
     pub(crate) fn settled_output(&self) -> Option<String> {
         match self {
             Self::Completed { output_json } => Some(output_json.clone()),
-            Self::Refused { code } => Some(ToolOutput::Refused { code: *code }.encode()),
-            Self::AwaitingApproval { .. } => None,
+            Self::Refused { code } => Some(ToolOutput::Refused { code: *code, refusal: None }.encode()), // lane:refusecause
+            Self::RefusedWith { code, refusal } => Some(
+                ToolOutput::Refused {
+                    code: *code,
+                    refusal: Some(refusal.clone()),
+                }
+                .encode(),
+            ),
+            Self::AwaitingApproval { .. } | Self::AwaitingHost { .. } => None,
         }
     }
 }
@@ -108,6 +154,7 @@ pub(crate) enum ToolOutput {
     Unknown,
     Refused {
         code: ToolRefusalCode,
+        #[serde(skip_serializing_if = "Option::is_none")] refusal: Option<crate::effect_refusal::EffectRefusal>, // lane:refusecause
     },
 }
 
@@ -138,7 +185,7 @@ pub(crate) fn effect_refusal_code(error: &anyhow::Error) -> ToolRefusalCode {
 /// The step a call belongs to.
 pub(crate) struct StepContext<'a> {
     pub(crate) run: &'a str,
-    /// `<run>/<turn>`, the step loop's request identity.
+    /// `<journal>/<run>/<turn>` (`StepKey::identity`), the step loop's request identity.
     pub(crate) identity: &'a str,
     pub(crate) step: u32,
     pub(crate) turn: &'a str,
@@ -190,11 +237,11 @@ struct ReplaceArgs {
 #[derive(Debug, Serialize)]
 pub(crate) struct FunctionTool {
     #[serde(rename = "type")]
-    kind: &'static str,
+    pub(crate) kind: &'static str,
     pub(crate) name: &'static str,
-    description: &'static str,
-    parameters: &'static RawValue,
-    strict: bool,
+    pub(crate) description: &'static str,
+    pub(crate) parameters: &'static RawValue,
+    pub(crate) strict: bool,
 }
 
 /// Edition-gated tool definitions and dispatch.
@@ -202,28 +249,69 @@ pub(crate) struct FunctionTool {
 pub(crate) struct ToolRegistry {
     tools: Vec<&'static ToolSpec>,
     terminals: Option<crate::surface::agent_ui::Terminals>,
+    mcp_host: crate::mcp_bridge::HostSource,
 }
 
 impl ToolRegistry {
     /// The registry the compiled edition offers.
     pub(crate) fn for_edition() -> Self {
-        Self::new(ToolSurface::Workspace)
+        // lane:pubedition: public too when the release bundles the subagents pack; per-run gate in agent_tools::granted.
+        if crate::edition::offered_to_some_run(crate::edition::EditionFeature::Subagents) {
+            Self::new(ToolSurface::WorkspaceAndAgent)
+        } else {
+            Self::new(ToolSurface::Workspace)
+        }
     }
 
+    /// Agent tools are advertised only once they dispatch; the rest stay unadvertised
+    /// rather than offered and always refused.
     pub(crate) fn new(surface: ToolSurface) -> Self {
         let tools = TOOLS
             .iter()
-            .filter(|tool| tool.kind == ToolKind::Workspace || surface == ToolSurface::WorkspaceAndAgent)
+            .filter(|tool| match tool.kind {
+                ToolKind::Workspace => true,
+                // lane:mcpbridge: the edition gate; per-run grants filter further in step_definitions.
+                ToolKind::Mcp => crate::edition::offered_to_some_run(crate::edition::EditionFeature::Mcp),
+                ToolKind::Agent => {
+                    surface == ToolSurface::WorkspaceAndAgent
+                        && crate::agent_tools::AgentTool::from_name(tool.name).is_some_and(|t| t.dispatches())
+                }
+            })
             .collect();
-        Self { tools, terminals: None }
+        Self { tools, terminals: None, mcp_host: crate::mcp_bridge::HostSource::Provider }
+    }
+
+    /// The same registry with an explicit MCP host (tests run a fake host script).
+    #[cfg(test)]
+    pub(crate) fn with_mcp_host(self, host: crate::mcp_bridge::host::McpHost) -> Self {
+        Self { mcp_host: crate::mcp_bridge::HostSource::Explicit(host), ..self }
+    }
+
+    pub(crate) fn mcp_host(&self) -> &crate::mcp_bridge::HostSource {
+        &self.mcp_host
     }
 
     pub(crate) fn with_terminals(terminals: crate::surface::agent_ui::Terminals) -> Self {
         Self { terminals: Some(terminals), ..Self::for_edition() }
     }
 
-    pub(crate) fn step_definitions(&self, tx: &Transaction, key: &crate::turn_steps::StepKey<'_>) -> Result<Vec<FunctionTool>> {
-        let mut tools = self.definitions()?;
+    pub(crate) fn step_definitions(
+        &self,
+        tx: &Transaction,
+        key: &crate::turn_steps::StepKey<'_>,
+        actor: &str,
+    ) -> Result<Vec<FunctionTool>> {
+        let granted = crate::agent_tools::granted(tx, key.run, actor)?;
+        let mut tools: Vec<FunctionTool> = self
+            .definitions()?
+            .into_iter()
+            .filter(|tool| self.kind(tool.name) == Some(ToolKind::Workspace) || granted.iter().any(|g| g == tool.name))
+            .collect();
+        tools.extend(self.lane_definitions(&granted)?);
+        if crate::research_actions::is_core(tx, key)? {
+            tools.extend(crate::research_actions::definitions()?);
+            tools.extend(crate::campaign_read::definition(tx, key.run)?); // lane:hcread
+        }
         if let Some(terminals) = &self.terminals
             && let Some(full) = terminals.tools_for(tx, key)?
         {
@@ -241,6 +329,48 @@ impl ToolRegistry {
             });
         }
         Ok(tools)
+    }
+
+    /// The side step's effective tools (`agent_tools::side_tools`) that this registry advertises;
+    /// a side step uses tools only when this is non-empty, and then only these.
+    pub(crate) fn side_definitions(&self, tx: &Transaction, run: &str, actor: &str) -> Result<Vec<FunctionTool>> {
+        let granted = crate::agent_tools::side_tools(tx, run, actor)?;
+        Ok(self
+            .definitions()?
+            .into_iter()
+            .filter(|tool| matches!(self.kind(tool.name), Some(ToolKind::Agent | ToolKind::Mcp)) && granted.iter().any(|g| g == tool.name))
+            .chain(self.lane_definitions(&granted)?)
+            .collect())
+    }
+
+    /// Whether this registry surface admits lane tool `name`: monitor tools are available on
+    /// every surface whenever granted (including public runs with `subagents` off); other lane
+    /// tools require `ToolKind::Agent` on the registry surface.
+    fn offers_lane_tool(&self, name: &str) -> bool {
+        crate::monitors::tools::is_monitor_tool(name)
+            || self.tools.iter().any(|tool| tool.kind == ToolKind::Agent)
+    }
+
+    /// Granted tools other lanes registered in `agent_tools::LANE_TOOLS`.
+    fn lane_definitions(&self, granted: &[String]) -> Result<Vec<FunctionTool>> {
+        crate::agent_tools::LANE_TOOLS
+            .iter()
+            .filter(|tool| self.offers_lane_tool(tool.name) && granted.iter().any(|g| g == tool.name))
+            .map(|tool| {
+                Ok(FunctionTool {
+                    kind: "function",
+                    name: tool.name,
+                    description: tool.description,
+                    parameters: serde_json::from_str(tool.parameters)
+                        .with_context(|| format!("tool_schema_invalid tool={}", tool.name))?,
+                    strict: true,
+                })
+            })
+            .collect()
+    }
+
+    fn kind(&self, name: &str) -> Option<ToolKind> {
+        self.tools.iter().find(|tool| tool.name == name).map(|tool| tool.kind)
     }
 
     /// The Responses `tools[]` array.
@@ -267,21 +397,65 @@ impl ToolRegistry {
         step: &StepContext<'_>,
         call: &ToolCall<'_>,
     ) -> Result<ToolDispatch> {
+        if let Some((name, content)) = crate::research_actions::skill(call.name) {
+            if step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            if parse::<crate::research_actions::SkillArgs>(call.arguments).is_err() {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            }
+            return complete(&serde_json::json!({ "name": name, "content": content }));
+        }
+        if let Some(action) = crate::research_actions::for_tool(call.name) {
+            if step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return recover_refusal(crate::research_actions::propose(transaction, step, call, action));
+        }
+        if call.name == crate::campaign_read::NAME { return recover_refusal(crate::campaign_read::dispatch(transaction, step, call)); } // lane:hcread
+        if crate::mcp_bridge::is_bridge_tool(call.name) {
+            return recover_refusal(crate::mcp_bridge::dispatch(transaction, step, call)); // lane:mcpbridge
+        }
         if call.name == "ui" {
             if let Some(terminals) = &self.terminals {
                 return crate::surface::agent_ui::dispatch(terminals, transaction, step, call);
             }
             return Ok(refused(ToolRefusalCode::UiUnavailable));
         }
+        let lane = crate::agent_tools::LANE_TOOLS.iter().any(|tool| tool.name == call.name);
+        if lane && self.offers_lane_tool(call.name) {
+            if let Some(code) = crate::agent_tools::check_grant(transaction, step, call.name)? {
+                return Ok(refused(code));
+            }
+            if let Some(result) = crate::agent_tools::dispatch(transaction, step, call) {
+                return recover_refusal(result);
+            }
+        }
         let Some(tool) = self.tools.iter().find(|tool| tool.name == call.name) else {
             return Ok(refused(ToolRefusalCode::UnknownTool));
         };
-        let outcome = match (tool.kind, tool.name) {
-            (ToolKind::Agent, _) => return Ok(refused(ToolRefusalCode::ToolUnavailable)),
-            (_, "read_file") => parse(call.arguments).map(|args: PathArgs| read_file(&args.path)),
-            (_, "count_bytes") => {
-                parse(call.arguments).map(|args: PathArgs| count_bytes(&args.path))
+        if tool.kind == ToolKind::Agent {
+            // One grant check for every agent tool, from `[temper.tools.<class>]`.
+            if let Some(code) = crate::agent_tools::check_grant(transaction, step, call.name)? {
+                return Ok(refused(code));
             }
+            if let Some(result) = crate::agent_tools::dispatch(transaction, step, call) {
+                return recover_refusal(result);
+            }
+        }
+        let outcome = match (tool.kind, tool.name) {
+            (_, "delegate_subagents") => parse(call.arguments)
+                .map(|args| crate::delegation::delegate(transaction, step, call, args)),
+            (_, "set_workflow_status") => parse(call.arguments).map(|args| crate::agent_tools::ui::set_workflow_status(transaction, step, call, args)), // lane:uitools
+            (_, "hide_monitor") => parse(call.arguments).map(|args| crate::agent_tools::ui::hide_monitor(transaction, step, call, args)), // lane:uitools
+            (_, "open_side_agent_panel") => parse(call.arguments).map(|args| crate::agent_tools::ui::open_side_agent_panel(transaction, step, call, args)), // lane:uitools
+            (ToolKind::Agent, _) => return Ok(refused(ToolRefusalCode::ToolUnavailable)),
+            (_, "read_file") => parse(call.arguments).map(|args: PathArgs| {
+                read_file(transaction, step, call, &args.path)
+            }),
+            (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| {
+                count_bytes(transaction, step, call, &args.path)
+            }),
             (_, "create_file") => parse(call.arguments).map(|args: CreateArgs| {
                 propose(transaction, step, call, Action::Create, args.path, args.content, None)
             }),
@@ -298,15 +472,43 @@ impl ToolRegistry {
     }
 }
 
+/// Every tool name the registry can dispatch or advertise, any edition: the profile's tool
+/// catalog, so agent entries naming anything else are refused.
+pub(crate) fn catalog_names() -> impl Iterator<Item = &'static str> {
+    TOOLS
+        .iter()
+        .map(|tool| tool.name)
+        .chain(crate::agent_tools::LANE_TOOLS.iter().map(|tool| tool.name))
+}
+
+#[cfg(test)]
+#[path = "tool_registry_catalog_tests.rs"]
+mod catalog_tests;
+
 pub(crate) fn refused(code: ToolRefusalCode) -> ToolDispatch {
     ToolDispatch::Refused { code }
+}
+
+pub(crate) fn refused_with(
+    code: ToolRefusalCode,
+    refusal: crate::effect_refusal::EffectRefusal,
+) -> ToolDispatch {
+    ToolDispatch::RefusedWith { code, refusal }
 }
 
 fn parse<T: DeserializeOwned>(arguments: &str) -> Result<T, ToolRefusalCode> {
     serde_json::from_str(arguments).map_err(|_| ToolRefusalCode::ToolArgumentsInvalid)
 }
 
+/// The typed code of an effect authority or MCP host refusal, if `error` carries one.
+pub(crate) fn effect_domain_code(error: &anyhow::Error) -> Option<ToolRefusalCode> {
+    domain_code(error)
+}
+
 fn domain_code(error: &anyhow::Error) -> Option<ToolRefusalCode> {
+    if let Some(refusal) = error.downcast_ref::<crate::mcp_bridge::host::HostRefusal>() {
+        return Some(ToolRefusalCode::Mcp(refusal.code)); // lane:mcpbridge
+    }
     if error.downcast_ref::<std::string::FromUtf8Error>().is_some() {
         return Some(ToolRefusalCode::TargetNotUtf8);
     }
@@ -344,7 +546,54 @@ pub(crate) fn complete(output: &impl Serialize) -> Result<ToolDispatch> {
     })
 }
 
-fn read_file(path: &str) -> Result<ToolDispatch> {
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ExternalReadTool {
+    ReadFile,
+    CountBytes,
+}
+
+impl ExternalReadTool {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::ReadFile => "read_file",
+            Self::CountBytes => "count_bytes",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalReadBody {
+    tool: ExternalReadTool,
+    requested_path: String,
+    path: String,
+    bytes: usize,
+    sha256: String,
+    summary: Box<RawValue>,
+}
+
+fn read_file(
+    transaction: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    path: &str,
+) -> Result<ToolDispatch> {
+    if path.starts_with('/') {
+        return match crate::files::inspect_external(path)? {
+            crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
+                let file = crate::files::read(&rel)?;
+                complete(&ReadOutput {
+                    path,
+                    sha256: file.sha256,
+                    content: file.content,
+                })
+            }
+            crate::files::ExternalReadTarget::OutsideWorkspace(info) => {
+                propose_external_read(transaction, step, call, ExternalReadTool::ReadFile, path, info)
+            }
+        };
+    }
     let file = crate::files::read(path)?;
     complete(&ReadOutput {
         path,
@@ -353,13 +602,81 @@ fn read_file(path: &str) -> Result<ToolDispatch> {
     })
 }
 
-fn count_bytes(path: &str) -> Result<ToolDispatch> {
+fn count_bytes(
+    transaction: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    path: &str,
+) -> Result<ToolDispatch> {
+    if path.starts_with('/') {
+        return match crate::files::inspect_external(path)? {
+            crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
+                let file = crate::files::read(&rel)?;
+                complete(&CountOutput {
+                    path,
+                    bytes: file.content.len(),
+                    sha256: file.sha256,
+                })
+            }
+            crate::files::ExternalReadTarget::OutsideWorkspace(info) => {
+                propose_external_read(transaction, step, call, ExternalReadTool::CountBytes, path, info)
+            }
+        };
+    }
     let file = crate::files::read(path)?;
     complete(&CountOutput {
         path,
         bytes: file.content.len(),
         sha256: file.sha256,
     })
+}
+
+fn propose_external_read(
+    transaction: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    tool: ExternalReadTool,
+    requested_path: &str,
+    info: crate::files::ExternalReadInfo,
+) -> Result<ToolDispatch> {
+    let effect = effect_id(step.identity, step.step, call.call_id);
+    let summary = crate::approval_summary::ApprovalSummary::ReadExternal {
+        tool: tool.name(),
+        path: info.canonical_path.clone(),
+        bytes: info.bytes,
+        sha256: info.sha256.clone(),
+    };
+    let body = ExternalReadBody {
+        tool,
+        requested_path: requested_path.to_owned(),
+        path: info.canonical_path,
+        bytes: info.bytes,
+        sha256: info.sha256,
+        summary: to_raw_value(&summary)?,
+    };
+    let name = format!("read-external-{}.json", &effect[..32]);
+    let content = serde_json::to_string_pretty(&body)?;
+    propose(transaction, step, call, Action::ReadExternal, name, content, None)
+}
+
+/// Deliver an approved `Action::ReadExternal` effect by re-reading the exact canonical
+/// file and verifying its SHA-256 digest still matches the approved proposal.
+pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
+    let body: ExternalReadBody = serde_json::from_str(body).context("external_read_body_invalid")?;
+    let file = crate::files::read_external_pinned(&body.path, &body.sha256)?;
+    let encoded = match body.tool {
+        ExternalReadTool::ReadFile => to_raw_value(&ReadOutput {
+            path: &body.requested_path,
+            sha256: file.sha256,
+            content: file.content,
+        })?,
+        ExternalReadTool::CountBytes => to_raw_value(&CountOutput {
+            path: &body.requested_path,
+            bytes: file.content.len(),
+            sha256: file.sha256,
+        })?,
+    };
+    Ok(encoded)
 }
 
 fn propose(
@@ -403,7 +720,10 @@ const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":[
 const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
 const VIEW_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","properties":{"action":{"const":"observe"},"args":{"type":"object","properties":{"turn":{"type":"string"}},"required":[],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"group_activity"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"turn":{"type":"string"},"tool_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","turn","tool_id","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"group_tools"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"turn":{"type":"string"},"tool_ids":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":32,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","turn","tool_ids","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"ungroup_activity"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false}]}"#;
 
-static TOOLS: [ToolSpec; 9] = [
+#[cfg(test)] #[path = "tool_registry_view_limits.rs"] mod view_limits; // lane:tui8
+// Agent tools advertise only when `AgentTool::dispatches` (agent_tools.rs); lane tools
+// register through `agent_tools::LANE_TOOLS`.
+static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     ToolSpec {
         name: "read_file",
         description: "Read a UTF-8 workspace file (at most 24 KiB). Returns its content and sha256 revision.",
@@ -458,6 +778,48 @@ static TOOLS: [ToolSpec; 9] = [
         kind: ToolKind::Agent,
         parameters: VIEW_SCHEMA,
     },
+    ToolSpec {
+        name: "queue_to",
+        description: "Queue a short message to another agent (core, parent or self) within your queue grants.",
+        kind: ToolKind::Agent,
+        parameters: crate::agent_tools::QUEUE_TO_SCHEMA,
+    },
+    ToolSpec {
+        name: "notify_user",
+        description: "Post a single-line notice for the owner. Use only when a human is needed.",
+        kind: ToolKind::Agent,
+        parameters: crate::agent_tools::NOTIFY_USER_SCHEMA,
+    },
+    ToolSpec {
+        name: "read_journal",
+        description: "Read run facts after seq since, optionally filtered by dotted journal event kinds (e.g. effect.refused, turn.finished, tool.finished, source.fact, monitor.fired). Do NOT pass digest section names (turns, failures, tool_calls); omit kinds or pass [] to read all events since `since`. Bounded and read-only; page with since.",
+        kind: ToolKind::Agent,
+        parameters: crate::agent_tools::READ_JOURNAL_SCHEMA,
+    },
+    ToolSpec { // lane:mcpbridge
+        name: crate::mcp_bridge::SEARCH,
+        description: "Search the tools of the MCP servers enabled in this workspace. server null searches every enabled server. Returns tool names, one-line descriptions, read/write class and each server's instructions.",
+        kind: ToolKind::Mcp,
+        parameters: crate::mcp_bridge::SEARCH_SCHEMA,
+    },
+    ToolSpec { // lane:mcpbridge
+        name: crate::mcp_bridge::DESCRIBE,
+        description: "Describe one MCP tool: its full input schema, annotations and read/write class.",
+        kind: ToolKind::Mcp,
+        parameters: crate::mcp_bridge::DESCRIBE_SCHEMA,
+    },
+    ToolSpec { // lane:mcpbridge
+        name: crate::mcp_bridge::CALL,
+        description: "Call one MCP tool. arguments_json is the tool's arguments as one JSON object string. Reads run now; writes are proposed to the owner and run only after approval.",
+        kind: ToolKind::Mcp,
+        parameters: crate::mcp_bridge::CALL_SCHEMA,
+    },
+    ToolSpec { // lane:mcprun
+        name: crate::mcp_bridge::RUN,
+        description: "Run a short read-only Python script against one MCP server. In the script, the server's read tools are functions named server.tool(**arguments), e.g. linear.list_issues(team=\"SYN\", limit=50); a failed call raises McpToolError. Each function returns the tool's result parsed from its JSON text (usually a dict such as {\"issues\": [...], \"hasNextPage\": true}), else the text itself. Do the whole task in one script: handle the result's shape in code instead of probing it with an extra run. The script has no network, files or credentials. Only its printed stdout returns to you, so print a summary, not raw results. Writes are refused: use mcp_call for them.",
+        kind: ToolKind::Mcp,
+        parameters: crate::mcp_bridge::RUN_SCHEMA,
+    },
 ];
 
 #[cfg(test)]
@@ -466,6 +828,12 @@ mod tests {
     use crate::journal::append_test_fact;
     use rusqlite::Connection;
     use std::path::PathBuf;
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "tests read tool replies and fixtures at the JSON wire boundary"
+    )]
+    type WireJson = serde_json::Value;
 
     #[derive(Serialize)]
     struct Empty {}
@@ -544,10 +912,10 @@ mod tests {
         let tx = journal.db.transaction()?;
         let key = StepKey { run: RUN, turn: context.turn, step: 0 };
         let notice = call("ui", r#"{"request":{"action":"notice","expected_revision":0,"text":"Ready"}}"#);
-        assert_eq!(registry.step_definitions(&tx, &key)?.len(), 4);
+        assert!(!registry.step_definitions(&tx, &key, context.actor)?.iter().any(|tool| tool.name == "ui"));
         assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiUnavailable));
         let owner = terminals.attach(RUN, Policy::On)?;
-        assert_eq!(registry.step_definitions(&tx, &key)?.last().map(|tool| tool.name), Some("ui"));
+        assert_eq!(registry.step_definitions(&tx, &key, context.actor)?.last().map(|tool| tool.name), Some("ui"));
         let veto = terminals.attach(RUN, Policy::Off)?;
         assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UiControlDisabled));
         drop(veto);
@@ -580,7 +948,7 @@ mod tests {
         let context = step(journal.cause);
         let tx = journal.db.transaction()?;
         let key = StepKey { run: RUN, turn: context.turn, step: 0 };
-        registry.step_definitions(&tx, &key)?;
+        registry.step_definitions(&tx, &key, context.actor)?;
         tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
             rusqlite::params![RUN, "jobs", r#"{"views":["jobs"]}"#, journal.cause])?;
         let target = serde_json::json!({"turn":"turn-1","tool":"t1"});
@@ -631,7 +999,7 @@ mod tests {
         let mut journal = journal("ui-owner")?;
         let context = step(journal.cause);
         let tx = journal.db.transaction()?;
-        registry.step_definitions(&tx, &StepKey { run: RUN, turn: context.turn, step: 0 })?;
+        registry.step_definitions(&tx, &StepKey { run: RUN, turn: context.turn, step: 0 }, context.actor)?;
         tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
             rusqlite::params![RUN, "jobs", r#"{"views":["jobs"]}"#, journal.cause])?;
         crate::journal::append_explicit(
@@ -648,7 +1016,7 @@ mod tests {
         let ToolDispatch::Completed { output_json } = registry.dispatch(&tx, &context, &call("ui", args))? else {
             anyhow::bail!("mount did not enter confirmation");
         };
-        let result: serde_json::Value = serde_json::from_str(&output_json)?;
+        let result: WireJson = serde_json::from_str(&output_json)?;
         let revision = result["output"]["revision"].as_i64().context("UI revision")?;
         assert_eq!(result["output"]["pending"], true);
         let state = serde_json::to_value(agent_ui::snapshot(&tx, RUN, revision)?)?;
@@ -681,7 +1049,7 @@ mod tests {
     #[test]
     fn definitions_golden_public_vs_beta() -> Result<()> {
         let public = ToolRegistry::new(ToolSurface::Workspace);
-        assert_eq!(names(&public)?, ["read_file", "count_bytes", "create_file", "replace_file"]);
+        assert_eq!(names(&public)?, ["read_file", "count_bytes", "create_file", "replace_file", "mcp_search", "mcp_describe", "mcp_call", "mcp_run"]); // lane:mcpbridge lane:mcprun
         assert_eq!(
             serde_json::to_string(&public.definitions()?[3])?,
             concat!(
@@ -696,7 +1064,9 @@ mod tests {
             names(&beta)?,
             [
                 "read_file", "count_bytes", "create_file", "replace_file", "delegate_subagents",
-                "set_workflow_status", "hide_monitor", "open_side_agent_panel", "ui_manage",
+                "set_workflow_status", "hide_monitor", "open_side_agent_panel", // lane:uitools
+                "queue_to", "notify_user", "read_journal",
+                "mcp_search", "mcp_describe", "mcp_call", "mcp_run", // lane:mcpbridge lane:mcprun
             ]
         );
         for tool in beta.definitions()? {
@@ -705,7 +1075,69 @@ mod tests {
             assert!(encoded.ends_with(r#","strict":true}"#), "{encoded}");
             assert!(tool.parameters.get().starts_with(r#"{"type":"object","#), "{encoded}");
         }
-        assert_eq!(names(&ToolRegistry::for_edition())?.len(), 4);
+        // The compiled edition's production registry: beta offers delegation, public does not.
+        let expected = if crate::edition::offered_to_some_run(crate::edition::EditionFeature::Subagents) { 15 } else { 8 }; // lane:mcprun (+1) lane:mcpbridge (+3 bridge tools, offered per grant) // lane:uitools (+3 panel tools) lane:pubedition
+        assert_eq!(names(&ToolRegistry::for_edition())?.len(), expected);
+        Ok(())
+    }
+
+    /// lane:mcplive: live16-mcplive saw Core spend one `mcp_run` only printing the result's keys because the
+    /// description never said what a bound function returns. It now names the shape and asks for one script.
+    #[test]
+    fn mcp_run_description_names_the_return_shape_and_one_script() -> Result<()> {
+        let public = ToolRegistry::new(ToolSurface::Workspace);
+        let run = public.definitions()?.into_iter().find(|tool| tool.name == crate::mcp_bridge::RUN);
+        let Some(run) = run else { anyhow::bail!("mcp_run is not offered") };
+        assert!(run.description.contains("returns the tool's result parsed from its JSON text"), "{}", run.description);
+        assert!(run.description.contains("Do the whole task in one script"), "{}", run.description);
+        Ok(())
+    }
+
+    /// SYN-6426 / SYN-6430: live runs saw Manager pass digest section names (`turns`, `failures`,
+    /// `tool_calls`) to `read_journal.kinds` instead of dotted journal event kinds.
+    #[test]
+    fn read_journal_schema_names_dotted_kinds_and_allows_omitting_kinds() -> Result<()> {
+        let beta = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+        let read_journal = beta.definitions()?.into_iter().find(|tool| tool.name == "read_journal");
+        let Some(read_journal) = read_journal else { anyhow::bail!("read_journal is not offered") };
+        for expected in [
+            "effect.refused",
+            "turn.finished",
+            "tool.finished",
+            "source.fact",
+            "monitor.fired",
+            "turns, failures, tool_calls",
+            "omit kinds",
+        ] {
+            assert!(
+                read_journal.description.contains(expected),
+                "read_journal description missing {expected:?}: {}",
+                read_journal.description
+            );
+        }
+        let schema: serde_json::Value = serde_json::from_str(read_journal.parameters.get())?;
+        assert_eq!(schema["required"], serde_json::json!(["since"]));
+        let kinds_desc = schema["properties"]["kinds"]["description"]
+            .as_str()
+            .context("kinds schema description missing")?;
+        assert!(kinds_desc.contains("effect.refused") && kinds_desc.contains("turns, failures, tool_calls"), "{kinds_desc}");
+        Ok(())
+    }
+
+    /// lane:mcpbridge: the bridge tools are advertised and dispatched only where the edition
+    /// offers `EditionFeature::Mcp`.
+    #[test]
+    fn mcp_bridge_tools_follow_the_edition_gate() -> Result<()> {
+        let offered = crate::edition::offered_to_some_run(crate::edition::EditionFeature::Mcp);
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        for name in crate::mcp_bridge::TOOL_NAMES {
+            assert_eq!(names(&registry)?.contains(&name), offered, "{name}");
+        }
+        let mut journal = journal("mcp-edition")?;
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,'/w')", [])?;
+        let call = registry.dispatch(&tx, &step(journal.cause), &call("mcp_search", r#"{"query":"issues","server":null}"#))?;
+        assert_eq!(matches!(call, ToolDispatch::Refused { code: ToolRefusalCode::UnknownTool }), !offered, "{call:?}");
         Ok(())
     }
 
@@ -885,10 +1317,8 @@ mod tests {
         );
         assert_eq!(dispatch(&public, "shell", "{}")?, refused(ToolRefusalCode::UnknownTool));
         let beta = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
-        assert_eq!(
-            dispatch(&beta, "hide_monitor", "{}")?,
-            refused(ToolRefusalCode::ToolUnavailable)
-        );
+        // Agent tools without a dispatch arm are not advertised, so a call is unknown.
+        assert_eq!(dispatch(&beta, "ui_manage", r#"{"action":"observe","args":{}}"#)?, refused(ToolRefusalCode::UnknownTool));
         assert_eq!(
             refused(ToolRefusalCode::UnknownTool).settled_output().as_deref(),
             Some(r#"{"status":"refused","code":"unknown_tool"}"#)
@@ -910,9 +1340,83 @@ mod tests {
         let refusal: anyhow::Error =
             DomainRefusalCode::TargetRevisionConflict.required(Some(RUN), "target_revision_matches").into();
         assert_eq!(
-            ToolOutput::Refused { code: effect_refusal_code(&refusal) }.encode(),
+            ToolOutput::Refused { code: effect_refusal_code(&refusal), refusal: None }.encode(), // lane:refusecause
             r#"{"status":"refused","code":"target_revision_conflict"}"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn outside_workspace_absolute_regular_files_escalate_to_approval_and_verify_digest() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let external_dir = std::env::temp_dir().join(format!(
+            "sc-external-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir_all(&external_dir)?;
+        let external_file = external_dir.join("request.toml");
+        std::fs::write(&external_file, "name = \"craftax\"\n")?;
+        let missing_file = external_dir.join("missing.toml");
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+
+        // Missing absolute file refuses with target_not_found (never proposes an approval card).
+        let missing_args = serde_json::json!({"path": missing_file.to_string_lossy()}).to_string();
+        assert_eq!(
+            dispatch(&registry, "read_file", &missing_args)?,
+            ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::TargetNotFound) }
+        );
+
+        // Directory outside workspace refuses with bounded_regular_file_required.
+        let dir_args = serde_json::json!({"path": external_dir.to_string_lossy()}).to_string();
+        assert_eq!(
+            dispatch(&registry, "read_file", &dir_args)?,
+            ToolDispatch::Refused {
+                code: ToolRefusalCode::Domain(DomainRefusalCode::BoundedRegularFileRequired)
+            }
+        );
+
+        // Absolute path pointing inside the workspace reads directly without an approval modal.
+        let inside_abs = std::fs::canonicalize("Cargo.toml")?;
+        let inside_args = serde_json::json!({"path": inside_abs.to_string_lossy()}).to_string();
+        assert!(matches!(
+            dispatch(&registry, "read_file", &inside_args)?,
+            ToolDispatch::Completed { .. }
+        ));
+
+        // Existing regular UTF-8 file outside workspace proposes Action::ReadExternal.
+        let mut journal = journal("external-read")?;
+        let context = step(journal.cause);
+        let ext_args = serde_json::json!({"path": external_file.to_string_lossy()}).to_string();
+        let tx = journal.db.transaction()?;
+        let proposed = registry.dispatch(&tx, &context, &call("read_file", &ext_args))?;
+        let ToolDispatch::AwaitingApproval { effect_id, .. } = proposed else {
+            anyhow::bail!("expected external read to propose approval: {proposed:?}");
+        };
+        let (action, body): (String, String) = tx.query_row(
+            "SELECT f.action, e.body FROM effects e JOIN file_actions f USING(run,id) WHERE e.run=? AND e.id=?",
+            rusqlite::params![RUN, effect_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.commit()?;
+        assert_eq!(action, r#""read_external""#);
+        let delivered = super::deliver_external_read(&body)?;
+        let seen: ReadSeen = serde_json::from_str(delivered.get())?;
+        assert_eq!(seen.content, "name = \"craftax\"\n");
+        assert_eq!(seen.sha256.len(), 64);
+
+        // Mutating the file after proposal causes pinned delivery to refuse with TargetRevisionConflict.
+        std::fs::write(&external_file, "tampered = true\n")?;
+        let changed = super::deliver_external_read(&body)
+            .err()
+            .context("expected revision conflict after external file changed")?;
+        assert_eq!(
+            super::effect_refusal_code(&changed),
+            ToolRefusalCode::Domain(DomainRefusalCode::TargetRevisionConflict)
+        );
+        let _ = std::fs::remove_dir_all(&external_dir);
         Ok(())
     }
 }

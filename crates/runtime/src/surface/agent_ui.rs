@@ -76,14 +76,15 @@ impl Terminals {
 
     /// Pin the advertised schema before step zero. Legacy journal retries keep their original bytes.
     pub(crate) fn tools_for(&self, tx: &Transaction, key: &StepKey<'_>) -> Result<Option<bool>> {
-        if key.step == 0 && self.policy(key.run)?.is_some() {
-            if tx.execute(
+        if key.step == 0
+            && self.policy(key.run)?.is_some()
+            && tx.execute(
                 "INSERT OR IGNORE INTO agent_ui_turns SELECT ?1,?2 WHERE NOT EXISTS
                 (SELECT 1 FROM turn_steps WHERE run=?1 AND turn=?2)",
                 params![key.run, key.turn],
-            )? == 1 {
-                tx.execute("INSERT INTO agent_ui_full_turns VALUES (?,?)", params![key.run, key.turn])?;
-            }
+            )? == 1
+        {
+            tx.execute("INSERT INTO agent_ui_full_turns VALUES (?,?)", params![key.run, key.turn])?;
         }
         if !enabled(tx, key.run, key.turn)? {
             return Ok(None);
@@ -328,7 +329,7 @@ pub(super) fn add_group(
         return Ok(Some(Code::UiGroupInvalid));
     }
     let run_id = RunId::try_from(run.to_owned()).map_err(anyhow::Error::msg)?;
-    let mut state = super::view::load(db)?;
+    let mut state = super::view::load(db, run)?;
     let owner_count = state.layout.activity_groups.len();
     state.layout.activity_groups.extend(groups.iter().cloned());
     let operation = Manage::Preview { expected_revision: state.revision, changes: vec![change] };

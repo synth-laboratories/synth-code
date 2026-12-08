@@ -51,8 +51,43 @@ def _extra_projection(projection):
         key=lambda event: (event["seq"], event["event_id"]),
         default=None,
     )
+    trial_maps: dict[str, dict] = {}
+    for event in sorted(
+        (event for event in projection["extensions"] if event["kind"] == "craftax:map"),
+        key=lambda event: (event["seq"], event["event_id"]),
+    ):
+        body = event["body"]
+        event_rows = body.get("rows")
+        if (
+            type(event_rows) is not list
+            or not 1 <= len(event_rows) <= 24
+            or any(type(row) is not str or not 1 <= len(row) <= 96 for row in event_rows)
+            or len({len(row) for row in event_rows}) != 1
+        ):
+            continue
+        event_step = body.get("step")
+        if event_step is not None and (type(event_step) is not int or event_step < 0):
+            continue
+        keys = [
+            key
+            for key in (
+                body.get("trial"),
+                body.get("candidate"),
+                body.get("rollout"),
+                event.get("subject") if event.get("subject") != projection["run_id"] else None,
+            )
+            if isinstance(key, str) and 1 <= len(key) <= 95 and key.isprintable()
+        ]
+        for key in keys:
+            if len(trial_maps) >= 32 and key not in trial_maps:
+                del trial_maps[next(iter(trial_maps))]
+            entry = {"rows": event_rows, "step": event_step}
+            rollout_id = body.get("rollout")
+            if isinstance(rollout_id, str) and 1 <= len(rollout_id) <= 95 and rollout_id.isprintable():
+                entry["rollout"] = rollout_id
+            trial_maps[key] = entry
     if latest_map is None:
-        return metrics, [], None
+        return metrics, [], None, None, {}
     rows = latest_map["body"].get("rows")
     if (
         type(rows) is not list
@@ -64,19 +99,26 @@ def _extra_projection(projection):
     step = latest_map["body"].get("step")
     if step is not None and (type(step) is not int or step < 0):
         raise ValueError("Malformed Craftax map step")
-    return metrics, rows, step
+    map_rollout = (
+        latest_map["body"].get("trial")
+        or latest_map["body"].get("candidate")
+        or latest_map["body"].get("rollout")
+    )
+    if not (isinstance(map_rollout, str) and 1 <= len(map_rollout) <= 95 and map_rollout.isprintable()):
+        map_rollout = None
+    return metrics, rows, step, map_rollout, trial_maps
 
 
 class WorkloadMismatch(ValueError):
     """A Glyph journal does not declare the workload required by its consumer."""
 
 
-def _hillclimb_progress(projection):
-    """Fold run-scoped authoritative snapshots by the originating Hillclimb cursor."""
+def _authoritative_snapshot(projection, kind: str, label: str):
+    """Fold run-scoped authoritative snapshots by the originating monotonic cursor."""
     latest = None
     for event in projection["extensions"]:
         if (
-            event["kind"] != "hillclimb:progress"
+            event["kind"] != kind
             or event["delivery"] != "authoritative"
             or event["subject"] != projection["run_id"]
         ):
@@ -84,15 +126,20 @@ def _hillclimb_progress(projection):
         body = event["body"]
         cursor = body.get("cursor")
         if type(cursor) is not int or cursor < 0:
-            raise ValueError("Invalid Hillclimb progress cursor")
+            raise ValueError(f"Invalid {label} cursor")
         if latest is None or cursor > latest["body"]["cursor"]:
             latest = event
         elif cursor == latest["body"]["cursor"]:
             if event["producer_id"] != latest["producer_id"] and body != latest["body"]:
-                raise ValueError(f"Conflicting Hillclimb producers at cursor {cursor}")
+                raise ValueError(f"Conflicting {label} producers at cursor {cursor}")
             if event["seq"] > latest["seq"]:
                 latest = event
     return latest["body"] if latest is not None else None
+
+
+def _hillclimb_progress(projection):
+    """Fold run-scoped authoritative snapshots by the originating Hillclimb cursor."""
+    return _authoritative_snapshot(projection, "hillclimb:progress", "Hillclimb progress")
 
 
 def project_board(
@@ -106,13 +153,23 @@ def project_board(
     if required_workload is not None and run.get("workload") != required_workload:
         raise WorkloadMismatch(f"Glyph journal does not declare workload {required_workload!r}")
     profile = run.get("workload", run.get("imported", run.get("operation", "job")))
-    if profile not in ("gelo", "ohco", "mapo", "gepa", "mipro"):
+    if profile not in ("gelo", "ohco", "mapo", "gepa", "mipro", "gepa-ai", "ar-single", "ar-swarm"):
         if "containers_target" in run:
             profile = "containers"
         elif profile == "react":
             profile = "harbor"
     profile = profile.lower() if isinstance(profile, str) else "job"
-    hillclimb = _hillclimb_progress(projection) if profile == "gepa" else None
+    hillclimb = _hillclimb_progress(projection) if profile in ("gepa", "gepa-ai") else None
+    ar_single = (
+        _authoritative_snapshot(projection, "hillclimb:ar-single", "AR-single")
+        if profile == "ar-single"
+        else None
+    )
+    ar_swarm = (
+        _authoritative_snapshot(projection, "hillclimb:ar-swarm", "AR-swarm")
+        if profile == "ar-swarm"
+        else None
+    )
     if profile == "gepa" and (
         hillclimb is not None
         or run.get("target")
@@ -123,7 +180,7 @@ def project_board(
         }
     ):
         profile = "craftax-gepa"
-    extra_metrics, map_rows, map_step = _extra_projection(projection)
+    extra_metrics, map_rows, map_step, map_rollout, trial_maps = _extra_projection(projection)
     if profile == "craftax-gepa" and map_step is not None:
         extra_metrics.insert(0, {"name": "craftax map step", "value": map_step})
     metrics = [
@@ -136,7 +193,11 @@ def project_board(
         **{key: board[key] for key in COUNTS},
         "metrics": [*extra_metrics, *metrics][:64],
         "map": map_rows,
+        **({"map_rollout": map_rollout} if profile == "craftax-gepa" and map_rollout is not None else {}),
+        **({"trial_maps": trial_maps} if profile == "craftax-gepa" and trial_maps else {}),
         **({"hillclimb": hillclimb} if hillclimb is not None else {}),
+        **({"ar_single": ar_single} if ar_single is not None else {}),
+        **({"ar_swarm": ar_swarm} if ar_swarm is not None else {}),
         "trials": list(
             islice(
                 (

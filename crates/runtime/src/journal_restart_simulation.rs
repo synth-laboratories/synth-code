@@ -92,6 +92,14 @@ impl Cut {
         }
     }
 
+    /// Changed expectation (SYN-6436 follow-up): an Inkling turn reserved and claimed
+    /// but killed before its first step was saved (no stepped start, no adapter group)
+    /// used to be cancelled `daemon_restart`; its input still rebuilds, so restart now
+    /// parks it for the node waker to resume. Every later cut keeps today's settlement.
+    fn resumes(self) -> bool {
+        matches!(self, Self::TurnReserved | Self::AdapterSpawned)
+    }
+
     fn open_tool(self) -> bool {
         matches!(
             self,
@@ -162,7 +170,7 @@ fn prepare(
         db,
         serde_json::from_value(json!({
             "op":"configure",
-            "profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","advisor":false,"plugins":[],"turn_limit":12}
+            "profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","advisor":false,"plugins":[]}
         }))?,
     )?;
     if stop_at == Cut::Configured {
@@ -202,6 +210,13 @@ fn prepare(
         return Ok(());
     }
 
+    // Mark the synthetic restart-fixture turn steerable so the simulation exercises
+    // persisted queue-steer recovery across SteerPending/SteerClaimed/SteerAcknowledged.
+    db.execute(
+        "UPDATE events SET payload = json_set(payload, '$.steerable', json('true'))
+         WHERE run=? AND seq=(SELECT seq FROM jobs WHERE run=? AND id=?)",
+        [RUN, RUN, PRIMARY],
+    )?;
     let steer = input_queue::submit(db, RUN, input(STEER, Some(EntityId(PRIMARY.into()))))?;
     assert_eq!(steer.outcome, Input::Queued);
     if stop_at == Cut::SteerPending {
@@ -326,15 +341,27 @@ fn restart(state: &Path, cut: Cut) -> Result<()> {
     assert_eq!(fs::read_dir(custody)?.count(), 0, "{cut:?} adapter custody");
     turn_settlement::recover(&mut db)?;
     let after = crate::history::snapshot(&db, RUN, None, None)?;
-    assert!(
-        after.active_turns.is_empty(),
-        "{cut:?}: restart left a running turn"
+    assert_eq!(
+        after.active_turns.len(),
+        usize::from(cut.resumes()),
+        "{cut:?}: restart left a running turn, or settled one it must resume"
     );
     assert!(
         after.open_tools.is_empty(),
         "{cut:?}: restart left an open tool"
     );
-    if cut.phase().is_some() {
+    if cut.resumes() {
+        ensure!(
+            phase(&db, PRIMARY)? == Some(JobPhase::AwaitingApproval),
+            "{cut:?} parked for resume"
+        );
+        assert!(event_sequences(&db, "turn.finished")?.is_empty(), "{cut:?} settled a resumable turn");
+        assert_eq!(
+            turn_settlement::sweep_settled_parked_turns(&db)?.len(),
+            1,
+            "{cut:?} the startup sweep wakes the parked turn"
+        );
+    } else if cut.phase().is_some() {
         let expected = if cut == Cut::Completed {
             JobPhase::Complete
         } else {

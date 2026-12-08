@@ -6,12 +6,15 @@ import hashlib
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
 
 from . import edition
 from .edition import EditionUnavailable, Feature, require_skill_action
+from .limits import LIMITS
+from .omission import clip_chars
 
 # Skills every edition offers, and the edition-gated ones with the feature they belong to.
 SHIPPED_SKILLS = ("synth-code", "rex")
@@ -100,7 +103,7 @@ def _rex_failure_detail(result: subprocess.CompletedProcess[str]) -> str:
         try:
             payload = json.loads(stdout)
         except json.JSONDecodeError:
-            details.append(stdout[:300])
+            details.append(clip_chars(stdout, LIMITS.skill_process_output_chars))
         else:
             steps = payload.get("steps") if isinstance(payload, dict) else None
             if isinstance(steps, list):
@@ -120,7 +123,7 @@ def _rex_failure_detail(result: subprocess.CompletedProcess[str]) -> str:
                         details.append(f"{kind} {change}: {reason}")
     stderr = (result.stderr or "").strip()
     if stderr and stderr not in details:
-        details.append(stderr[:300])
+        details.append(clip_chars(stderr, LIMITS.skill_process_output_chars))
     return "; ".join(details) if details else "no diagnostic output"
 
 
@@ -137,11 +140,34 @@ def _hook_notes(payload: object) -> list[str]:
     return notes
 
 
-class RexUnavailable(ValueError):
+# `rex skill setup` writes project files and may prompt hooks; past this it is stuck, and
+# the owner gets a typed timeout instead of a crash (SYN-6442).
+REX_TIMEOUT_S = LIMITS.rex_skill_timeout_seconds
+
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+class RexRefusal(ValueError):
+    """A typed reason the Rex skill could not be read or set up."""
+
+    code: str
+    stage = "rex_skill"
+
+
+class RexTimedOut(RexRefusal):
+    """The `rex skill` subprocess ran past `REX_TIMEOUT_S`."""
+
+    code = "rex_timeout"
+
+    def __init__(self, args: list[str], seconds: float) -> None:
+        super().__init__(f"{self.code}: rex skill {' '.join(args)} did not finish within {seconds:g}s")
+        self.seconds = seconds
+
+
+class RexUnavailable(RexRefusal):
     """The Rex CLI is not on PATH, so the Rex skill cannot be read or set up."""
 
     code = "rex_unavailable"
-    stage = "rex_skill"
     failed_check = "rex_cli_on_path"
 
     def __init__(self) -> None:
@@ -150,18 +176,20 @@ class RexUnavailable(ValueError):
         )
 
 
-def rex(args, workspace):
+def rex(args, workspace, *, run: Runner = subprocess.run):
     try:
-        result = subprocess.run(
+        result = run(
             ["rex", "skill", *args],
             cwd=workspace,
-            timeout=20,
+            timeout=REX_TIMEOUT_S,
             text=True,
             check=False,
             capture_output=True,
         )
     except FileNotFoundError as error:
         raise RexUnavailable() from error
+    except subprocess.TimeoutExpired as error:
+        raise RexTimedOut(args, REX_TIMEOUT_S) from error
     if result.returncode:
         raise ValueError(f"Rex skill failed ({result.returncode}): {_rex_failure_detail(result)}")
     return result.stdout
@@ -175,13 +203,13 @@ def available_skills() -> tuple[str, ...]:
     )
 
 
-def guide(name):
+def guide(name, *, run: Runner = subprocess.run):
     if name in FEATURE_SKILLS and not edition.feature_available(FEATURE_SKILLS[name]):
         raise EditionUnavailable(FEATURE_SKILLS[name])
     if name == "synth-code":
         return general_guide()
     if name == "rex":
-        return rex(["show"], None)
+        return rex(["show"], None, run=run)
     if name in _GLYPH_SKILLS and find_spec(_GLYPH_PACK) is not None:
         return files(_GLYPH_PACK).joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
     if name == "subagent-delegation":
@@ -195,16 +223,16 @@ def revision(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def setup_one(root, name, *, preview=False):
+def setup_one(root, name, *, preview=False, run: Runner = subprocess.run):
     root = Path(root).resolve(strict=True)
     if name == "rex":
         flags = ["setup", "--agent", "codex", "--project", "--json"]
-        proposed = json.loads(rex([*flags, "--dry-run"], root))
+        proposed = json.loads(rex([*flags, "--dry-run"], root, run=run))
         if preview:
             notes = _hook_notes(proposed)
             return proposed | ({"notes": notes} if notes else {})
-        applied = json.loads(rex(flags, root))
-        status = json.loads(rex(["status", "--project", "--json"], root))
+        applied = json.loads(rex(flags, root, run=run))
+        status = json.loads(rex(["status", "--project", "--json"], root, run=run))
         notes = _hook_notes(applied)
         result = {"apply": applied, "status": status}
         if notes:
@@ -240,7 +268,7 @@ def setup(workspace: Path, rex: bool):
     return result
 
 
-def action(client, verb, name=None, workspace=None, operation=None):
+def action(client, verb, name=None, workspace=None, operation=None, *, run: Runner = subprocess.run):
     from .session import latest, revise
 
     if verb in ("list", "search"):
@@ -252,9 +280,9 @@ def action(client, verb, name=None, workspace=None, operation=None):
     require_skill_action(verb)
     name = name or "synth-code"
     if verb in ("read", "show"):
-        return guide(name)
+        return guide(name, run=run)
     if verb in ("preview", "setup"):
-        return setup_one(workspace, name, preview=verb == "preview")
+        return setup_one(workspace, name, preview=verb == "preview", run=run)
     if verb not in ("pin", "unpin") or name not in (*SHIPPED_SKILLS, *_GLYPH_SKILLS):
         raise ValueError("Unknown skill operation")
     key = "skill-" + name
@@ -263,7 +291,7 @@ def action(client, verb, name=None, workspace=None, operation=None):
     if verb == "pin":
         content = guide(name)
         text = json.dumps(
-            {"skill": name, "sha256": revision(content), "excerpt": content[:2100]},
+            {"skill": name, "sha256": revision(content), "excerpt": clip_chars(content, LIMITS.skill_excerpt_chars)},
             ensure_ascii=False,
         )
     if prior and prior["text"] == text:

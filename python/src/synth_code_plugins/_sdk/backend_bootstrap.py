@@ -3,6 +3,7 @@
 import ctypes
 import errno
 import runpy
+import socket
 import sys
 from pathlib import Path
 
@@ -62,8 +63,9 @@ def main():
     elif sys.platform == "darwin" and network == "0":
         # Seatbelt denies network traffic. Also refuse creation through Python
         # before pack imports, even where the kernel permits an unused socket.
-        def restrict_socket(event, _args):
-            if event == "socket.__new__":
+        # Unix sockets stay usable; Seatbelt confines them to the pack's own state directory.
+        def restrict_socket(event, args):
+            if event == "socket.__new__" and args[1] != socket.AF_UNIX:
                 raise PermissionError(errno.EPERM, "socket capability denied")
 
         sys.addaudithook(restrict_socket)

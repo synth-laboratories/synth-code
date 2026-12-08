@@ -33,6 +33,9 @@ struct Fake {
     sink: ChannelSink,
     script: Vec<&'static str>,
     sent: Sent,
+    /// Stream like the real transport: a `StepStarted` boundary, then `message.completed`
+    /// for the step's message, which every provider response numbers from index 0.
+    completes: bool,
 }
 
 /// The key the adapter answers with: `shoal.py` hashes the *request's*
@@ -64,6 +67,9 @@ impl StepTransport for Fake {
             sent.push(request.get().to_owned());
             sent.len() - 1
         };
+        if self.completes {
+            self.sink.event(StepEvent::StepStarted)?;
+        }
         for (offset, text) in [(0, "said ".to_owned()), (5, step.to_string())] {
             self.sink.event(StepEvent::MessageDelta {
                 message_id: format!("m{step}"),
@@ -71,6 +77,15 @@ impl StepTransport for Fake {
                 offset,
                 text,
             })?;
+        }
+        if self.completes {
+            self.sink.event(StepEvent::MessageCompleted(crate::adapter_frames::Message {
+                message_id: format!("m{step}"),
+                index: 0,
+                phase: crate::adapter_frames::MessagePhase::Final,
+                text: format!("said {step}"),
+                stream_final: true,
+            }))?;
         }
         let calls = self.script.get(step).copied().unwrap_or("");
         let wire = format!(
@@ -121,7 +136,7 @@ async fn step_route_run_steps_streams_refuses_unknown_tool_and_settles_steps() -
     let mut db = crate::journal::open(&directory.0)?;
     request(&mut db, json!({"op": "start"}))?;
     request(&mut db, json!({"op":"configure","profile":{
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
     }}))?;
     reserve_provider_turn(&mut db, TURN, "core", "inkling-2-mini")?;
     let revision: String =
@@ -130,17 +145,18 @@ async fn step_route_run_steps_streams_refuses_unknown_tool_and_settles_steps() -
         r#"{{"activity_updates":true,"active_nodes":{{"nodes":[],"truncated":false}},"active_sources":[],
         "agent_tools":false,"workspace_write":false,"provider":"inkling-2-mini","role":"core","model":null,
         "effort":null,"service_tier":null,"thread":null,"provider_thread_binding":null,
-        "context":"Routing fixture context","service":null,"identity":"{RUN}/core/{TURN}/{revision}"}}"#
+        "context":"Routing fixture context","service":null,"identity":"{RUN}/core/{TURN}/{revision}",
+        "request_identity":"journal/{RUN}/core/{TURN}/{revision}"}}"#
     ))?;
     let (journal, _writer) = crate::Journal::start(db, &directory.0, CommitHints::default())?;
     let live = LiveRetries::default();
-    let mut frames = live.subscribe();
+    let mut frames = live.subscribe(RUN)?;
     let turn = Turn::for_test(&journal, &live, RUN, TURN, DispatchProvider::Inkling);
     let (_controls_tx, mut controls) = watch::channel(TurnMsg::ControlsCommitted);
     let sent: Sent = Arc::default();
     let shared = Arc::clone(&sent);
     let mut transport = move |sink: ChannelSink| {
-        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&shared) }, StepCancel::new()))
+        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&shared), completes: false }, StepCancel::new()))
     };
     crate::step_surface::run_steps(&turn, &dispatch, StepRole::Core, &mut controls, &mut transport).await?;
 
@@ -190,5 +206,64 @@ async fn step_route_run_steps_streams_refuses_unknown_tool_and_settles_steps() -
         |row| row.get(0),
     )?;
     assert_eq!(stepped, Some(true));
+    // SYN-6422: the stepped turn's start recorded the agent-set version it ran under.
+    let version: i64 = reader.query_row(
+        "SELECT version FROM agent_profile_turns WHERE run=?1 AND turn=?2",
+        [RUN, TURN],
+        |row| row.get(0),
+    )?;
+    assert_eq!(version, 1, "a stepped turn started without recording its version");
+    Ok(())
+}
+
+/// Live 01a25125 seq 266: a stepped turn whose steps each completed a text message
+/// failed `invalid_message_completion_identity`, because the turn's one stream expected
+/// a turn-wide index while each step's response numbers its messages from 0. With the
+/// per-step boundary both messages complete and the turn settles.
+#[tokio::test]
+async fn step_route_text_in_two_steps_completes_both_messages() -> Result<()> {
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "step-route-text-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+    )));
+    std::fs::create_dir_all(&directory.0)?;
+    let mut db = crate::journal::open(&directory.0)?;
+    request(&mut db, json!({"op": "start"}))?;
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
+    }}))?;
+    reserve_provider_turn(&mut db, TURN, "core", "inkling-2-mini")?;
+    let revision: String =
+        db.query_row("SELECT revision FROM jobs WHERE run=?1 AND id=?2", [RUN, TURN], |row| row.get(0))?;
+    let dispatch: ProviderDispatch = serde_json::from_str(&format!(
+        r#"{{"activity_updates":true,"active_nodes":{{"nodes":[],"truncated":false}},"active_sources":[],
+        "agent_tools":false,"workspace_write":false,"provider":"inkling-2-mini","role":"core","model":null,
+        "effort":null,"service_tier":null,"thread":null,"provider_thread_binding":null,
+        "context":"Routing fixture context","service":null,"identity":"{RUN}/core/{TURN}/{revision}",
+        "request_identity":"journal/{RUN}/core/{TURN}/{revision}"}}"#
+    ))?;
+    let (journal, _writer) = crate::Journal::start(db, &directory.0, CommitHints::default())?;
+    let live = LiveRetries::default();
+    let turn = Turn::for_test(&journal, &live, RUN, TURN, DispatchProvider::Inkling);
+    let (_controls_tx, mut controls) = watch::channel(TurnMsg::ControlsCommitted);
+    let sent: Sent = Arc::default();
+    let mut transport = move |sink: ChannelSink| {
+        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&sent), completes: true }, StepCancel::new()))
+    };
+    crate::step_surface::run_steps(&turn, &dispatch, StepRole::Core, &mut controls, &mut transport).await?;
+
+    let reader = Connection::open(directory.0.join("journal.sqlite"))?;
+    let phase: String =
+        reader.query_row("SELECT phase FROM jobs WHERE run=?1 AND id=?2", [RUN, TURN], |row| row.get(0))?;
+    let mut statement = reader.prepare(
+        "SELECT json_extract(payload,'$.message_id'), json_extract(payload,'$.index')
+         FROM events WHERE run=?1 AND kind='message.completed' ORDER BY seq",
+    )?;
+    let completed = statement
+        .query_map([RUN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(completed, vec![("m0".to_owned(), 0), ("m1".to_owned(), 0)]);
+    assert_eq!(phase, "complete");
     Ok(())
 }

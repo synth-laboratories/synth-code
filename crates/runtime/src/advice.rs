@@ -1,8 +1,7 @@
 //! A grade may reserve exactly one advisory turn. Advice may steer, revise a panel or request attention.
 use crate::run_facts::ActorRef;
 use crate::surface::native;
-use crate::turn_actor::JobPhase;
-use crate::{domain_refusal::DomainRefusalCode, profiles, roles};
+use crate::{domain_refusal::DomainRefusalCode, profiles};
 use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::Job as JobLifecycle;
 use engine_core::lifecycle::Wake as WakeLifecycle;
@@ -10,6 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod agent_reply;
+pub(crate) mod delivery;
 mod evidence;
 pub(crate) mod facts;
 pub(crate) mod jobs;
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS inbox(run TEXT,seq INTEGER,recipient TEXT,message TEX
 CREATE TABLE IF NOT EXISTS notices(run TEXT,seq INTEGER,delivered INTEGER,PRIMARY KEY(run,seq));";
 
 pub fn enqueue(tx: &Transaction, run: &str, grade: i64, wake: i64, rev: &str) -> Result<()> {
-    crate::edition::require(Some(run), crate::edition::EditionFeature::Advisor)?;
+    crate::edition::require_for_run(tx, run, crate::edition::EditionFeature::Advisor)?; // lane:pubedition
     let new_id = format!("wake-{grade}");
     let stale: Vec<String> = {
         let mut q = tx.prepare(
@@ -68,7 +69,63 @@ pub fn enqueue(tx: &Transaction, run: &str, grade: i64, wake: i64, rev: &str) ->
         "INSERT INTO advice VALUES(?1,?2,?3,?4,?5,?6)",
         params![run, grade, wake, rev, new_id, JobLifecycle::Ready.phase()],
     )?;
-    Ok(())
+    delivery::register(tx, run, grade, rev)
+}
+
+/// Prefix of every advice wake key. [`comparison_key`] is the only constructor and
+/// [`is_comparison_key`] the only recogniser, so a role's other wakes (`cadence`,
+/// agent-chosen keys) never resolve to an advice turn.
+const COMPARISON_KEY_PREFIX: &str = "advice:";
+
+/// The wake key of the comparison a grade belongs to. A paired grade keys on profile
+/// revision, constraint, baseline, candidate, metric and split, as one JSON array, so
+/// grades of one comparison supersede each other. A hillclimb grade keys on its own
+/// seq: today's supersession never crosses hillclimb grades, so neither does the key.
+/// The registration and the fire-time lookup both build it here; nothing parses it.
+/// `None` when `grade` is not a committed grade.
+pub(crate) fn comparison_key(
+    tx: &Transaction,
+    run: &str,
+    grade: i64,
+    rev: &str,
+) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT ?5 || CASE kind WHEN ?4 THEN json_array(?3,coalesce(json_extract(payload,'$.constraint'),cause), \
+               json_extract(payload,'$.pair.baseline_hash'),json_extract(payload,'$.pair.candidate_hash'), \
+               json_extract(payload,'$.pair.metric'),json_extract(payload,'$.pair.split')) \
+               ELSE json_array(?3,'hillclimb',seq) END \
+             FROM native_domain_events WHERE run=?1 AND seq=?2 AND kind IN (?4,?6)",
+            params![run, grade, rev, native::PAIRED_GRADE, COMPARISON_KEY_PREFIX, crate::wakes::condition::HILLCLIMB_GRADE],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether a wake key was built by [`comparison_key`].
+pub(crate) fn is_comparison_key(key: &str) -> bool {
+    key.starts_with(COMPARISON_KEY_PREFIX)
+}
+
+/// The advice turn a fired wake keyed `key` becomes: the first ready advice row
+/// whose comparison key equals it. `None` means no ready row owns the key.
+pub(crate) fn ready_identity(
+    tx: &Transaction,
+    run: &str,
+    key: &str,
+) -> Result<Option<crate::wakes::TurnIdentity>> {
+    let ready = tx
+        .prepare("SELECT grade,wake,revision FROM advice WHERE run=?1 AND state=?2 ORDER BY rowid")?
+        .query_map(params![run, JobLifecycle::Ready.phase()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (grade, wake, rev) in ready {
+        if comparison_key(tx, run, grade, &rev)?.as_deref() == Some(key) {
+            return Ok(Some(crate::wakes::TurnIdentity::Advice { grade, wake }));
+        }
+    }
+    Ok(None)
 }
 
 fn cohort(
@@ -124,8 +181,16 @@ pub fn wake_delivery(
     context: &str,
 ) -> Result<(String, Option<Cohort>)> {
     let woken: Wake = serde_json::from_str(payload).context("read scheduled advice wake")?;
+    // The decision-JSON instruction is the legacy anonymous actor's contract only. A
+    // profile agent acts through its typed tools, described by its own profile docs
+    // (§0.1); asking it for JSON made the live Advisor drop its steer (SYN-6469).
+    let ask = if role == delivery::ADVICE_ROLE {
+        format!(" {PROMPT}")
+    } else {
+        String::new()
+    };
     ensure!(
-        role == "side" && id == format!("wake-{}", woken.grade),
+        role == delivery::queued_role(tx, run, id)? && id == format!("wake-{}", woken.grade),
         DomainRefusalCode::WakeIdentityConflict
             .required(Some(run), "wake_turn_identity_matches")
             .with_turn(id)
@@ -142,103 +207,18 @@ pub fn wake_delivery(
                 .required(Some(run), "hillclimb_wake_reservation_exists")
                 .with_turn(id)
         );
-        return Ok((format!("{context} {PROMPT}"), None));
+        return Ok((format!("{context}{ask}"), None));
     }
     if let Some(pair) = woken.pair {
         let constraint = woken.constraint.context("missing_wake_constraint")?;
         let snap = cohort(tx, run, rev, constraint, &pair)?;
         let text = format!(
-            "{context} Authoritative committed cohort snapshot at claim time (evaluate coverage across all grades here, not just the initial trigger grade): {}. {PROMPT}",
+            "{context} Authoritative committed cohort snapshot at claim time (evaluate coverage across all grades here, not just the initial trigger grade): {}.{ask}",
             serde_json::to_string(&snap)?
         );
         return Ok((text, Some(snap)));
     }
-    Ok((format!("{context} {PROMPT}"), None))
-}
-
-// The actor owns selection and reservation. Only the worker receives the dispatch payload.
-pub(crate) fn claim(db: &mut Connection) -> Result<Option<jobs::Claim>> {
-    let next = db
-        .query_row(
-            "SELECT a.run,a.id,a.wake,a.revision,(SELECT rev FROM profiles WHERE run=a.run ORDER BY seq DESC LIMIT 1) \
-             FROM advice a WHERE a.state=?1 \
-             AND (EXISTS(SELECT 1 FROM hillclimb_wakes hw WHERE hw.run=a.run AND hw.grade=a.grade) \
-                  OR NOT EXISTS(SELECT 1 FROM event_time et WHERE et.run=a.run AND et.seq=a.wake AND et.at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-0.150 seconds'))) \
-             AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=a.run) \
-             AND NOT EXISTS(SELECT 1 FROM jobs j JOIN turns t USING(run,id) WHERE j.run=a.run AND t.role='side' AND j.phase IN (?2,?3)) \
-             ORDER BY a.rowid LIMIT 1",
-            params![JobLifecycle::Ready.phase(), JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((run, id, wake, rev, active)) = next else {
-        if let Some(module) = crate::composition::claim(db)? {
-            return Ok(Some(module));
-        }
-        return next_wake_deadline(db);
-    };
-    let result = if rev != active {
-        Err(anyhow::anyhow!("profile_superseded"))
-    } else {
-        roles::turn(db, &run, &id, "side", wake)
-    };
-    let reason = match result {
-        Err(error) if crate::journal_contention(&error) => return Err(error),
-        Err(error)
-            if error
-                .downcast_ref::<crate::fault::Refusal>()
-                .is_some_and(|refusal| {
-                    refusal.code == crate::fault::RefusalCode::WorkerCapacity
-                }) =>
-        {
-            return Ok(None);
-        }
-        Ok(roles::TurnReservation::Dispatch(work)) => {
-            return Ok(Some(jobs::Claim::Dispatch { run, id, work }));
-        }
-        Ok(_) => "reservation_exists".to_owned(),
-        Err(err) => err.to_string(),
-    };
-    let tx = db.transaction()?;
-    let paused = jobs::pause(&tx, jobs::Queue::Advice, &run, &id, wake, &reason, true)?;
-    facts::wake_disposition(
-        &tx,
-        &run,
-        paused,
-        &id,
-        facts::EVENT_GATED_WAKE,
-        facts::WakeDisposition::Block,
-        json!({"reason":reason}),
-    )?;
-    tx.commit()?;
-    Ok(Some(jobs::Claim::Retry {
-        retry_admission: true,
-    }))
-}
-
-/// Legacy paired grades share a short coalescing window. Arm a one-shot wake
-/// only when a ready row needs to finish that window.
-fn next_wake_deadline(db: &Connection) -> Result<Option<jobs::Claim>> {
-    let wait_ms: Option<u64> = db.query_row(
-        "SELECT min(1 + max(0, CAST((julianday(et.at) - julianday('now', '-0.150 seconds')) * 86400000 AS INTEGER))) \
-         FROM advice a JOIN event_time et ON et.run=a.run AND et.seq=a.wake \
-         WHERE a.state=?1 \
-         AND NOT EXISTS(SELECT 1 FROM hillclimb_wakes hw WHERE hw.run=a.run AND hw.grade=a.grade) \
-         AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=a.run) \
-         AND NOT EXISTS(SELECT 1 FROM jobs j JOIN turns t USING(run,id) \
-                        WHERE j.run=a.run AND t.role='side' AND j.phase IN (?2,?3))",
-        params![JobLifecycle::Ready.phase(), JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
-        |row| row.get(0),
-    )?;
-    Ok(wait_ms.map(|ready_after_ms| jobs::Claim::Deadline { ready_after_ms }))
+    Ok((format!("{context}{ask}"), None))
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +228,26 @@ struct Decision<Visual> {
     steer: Option<String>,
     visual: Visual,
     notify: bool,
+}
+
+/// `visual` as models return it: the bare kind the prompt asks for, or a one-entry
+/// object keyed by the kind (`{"decision_note": "<note>"}`). The note is display text
+/// the panel does not carry; `summary` is the panel's text.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum VisualReply {
+    Kind(String),
+    Keyed(std::collections::BTreeMap<String, String>),
+}
+
+impl VisualReply {
+    fn kind(&self) -> Option<&str> {
+        match self {
+            Self::Kind(kind) => Some(kind),
+            Self::Keyed(map) if map.len() == 1 => map.keys().next().map(String::as_str),
+            Self::Keyed(_) => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -273,7 +273,7 @@ fn parse_decision(
             "advisory turn result contained no final text message".to_owned(),
         )
     })?;
-    let decision: Decision<String> = serde_json::from_str(text).map_err(|err| {
+    let decision: Decision<VisualReply> = serde_json::from_str(text).map_err(|err| {
         (
             "invalid_advice_json".to_owned(),
             format!("failed to parse advisory decision JSON: {err}"),
@@ -288,14 +288,14 @@ fn parse_decision(
             ),
         ));
     }
-    let visual = match decision.visual.as_str() {
-        "paired_scores" => Visual::PairedScores,
-        "measurement_status" => Visual::MeasurementStatus,
-        "decision_note" => Visual::DecisionNote,
+    let visual = match decision.visual.kind() {
+        Some("paired_scores") => Visual::PairedScores,
+        Some("measurement_status") => Visual::MeasurementStatus,
+        Some("decision_note") => Visual::DecisionNote,
         kind => {
             return Err((
                 "invalid_advice_fields".to_owned(),
-                format!("unsupported visual kind: {kind}"),
+                format!("unsupported visual kind: {kind:?}"),
             ));
         }
     };
@@ -318,7 +318,7 @@ fn parse_decision(
     })
 }
 
-pub const PROMPT: &str = "Interpret the paired evidence and the user's constraints. Return only JSON with summary (1-700 UTF-8 bytes), steer (null or a bounded recommendation for Core), visual (paired_scores, measurement_status or decision_note), and notify (boolean). Include the reason for any intervention. Missing is distinct from zero. For agent messaging or event subscriptions, call the agent messaging tool.";
+pub const PROMPT: &str = r#"Interpret the paired evidence and the user's constraints. Return only JSON with summary (1-700 UTF-8 bytes), steer (null or a bounded recommendation for Core), visual (one bare string: "paired_scores", "measurement_status" or "decision_note"), and notify (boolean). Include the reason for any intervention. Missing is distinct from zero. For agent messaging or event subscriptions, call the agent messaging tool."#;
 
 fn running_advice(tx: &Transaction, run: &str, id: &str) -> Result<Option<(i64, String)>> {
     Ok(tx
@@ -356,6 +356,12 @@ pub(crate) fn fail(
     Ok(())
 }
 
+/// The last message text of a settled turn's uncompacted receipt.
+pub(crate) fn final_text(receipt: &serde_json::value::RawValue) -> Option<String> {
+    let reply: ProviderReply<'_> = serde_json::from_str(receipt.get()).ok()?;
+    reply.last_message().map(str::to_owned)
+}
+
 pub fn settle<'de, D>(tx: &Transaction, run: &str, id: &str, seq: i64, result: D) -> Result<()>
 where
     D: serde::Deserializer<'de>,
@@ -367,6 +373,14 @@ where
     let result = ProviderReply::deserialize(result).context("read completed advice reply")?;
     let provider = result.provider;
     let provider_turn = result.turn;
+    let agent_turn = tx.query_row(
+        "SELECT role FROM turns WHERE run=?1 AND id=?2",
+        params![run, id],
+        |r| r.get::<_, String>(0),
+    )? != delivery::ADVICE_ROLE;
+    if agent_turn && result.reason.is_none() {
+        return settle_agent(tx, run, id, seq, result.last_message());
+    }
     let d = match parse_decision(result) {
         Ok(decision) => decision,
         Err((reason, detail)) => {
@@ -451,6 +465,39 @@ where
     Ok(())
 }
 
+/// A profile agent's advice turn (see [`agent_reply`]): its tools already acted, so a
+/// prose or tool-only reply completes the row, and the legacy decision JSON fails it
+/// with the typed [`agent_reply::UNROUTED_DECISION`] fault instead of a silent Done.
+fn settle_agent(
+    tx: &Transaction,
+    run: &str,
+    id: &str,
+    seq: i64,
+    final_text: Option<&str>,
+) -> Result<()> {
+    let completion = match agent_reply::classify(final_text) {
+        agent_reply::AgentReply::Acted => jobs::Completion::Done,
+        agent_reply::AgentReply::LegacyDecision(fields) => {
+            let detail = fields.detail();
+            return jobs::complete(
+                tx,
+                jobs::Queue::Advice,
+                run,
+                id,
+                seq,
+                jobs::Completion::Failed {
+                    code: agent_reply::UNROUTED_DECISION,
+                    detail: &detail,
+                    fault: (),
+                },
+            )
+            .map(drop);
+        }
+    };
+    jobs::complete::<()>(tx, jobs::Queue::Advice, run, id, seq, completion)?;
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub(crate) struct NoticeAcknowledged {
     seq: i64,
@@ -513,15 +560,30 @@ pub(crate) fn recover(db: &mut Connection) -> Result<()> {
         for queue in jobs::Queue::ALL {
             let table = queue.table();
             let source = queue.source_column();
+            let grade = match queue {
+                jobs::Queue::Advice => "grade,revision",
+                jobs::Queue::Module => "NULL,NULL",
+            };
             let rows = tx
                 .prepare(&format!(
-                    "SELECT id,{source} FROM {table} WHERE run=?1 AND state=?2 ORDER BY rowid"
+                    "SELECT id,{source},{grade} FROM {table} WHERE run=?1 AND state=?2 ORDER BY rowid"
                 ))?
                 .query_map(params![&run, JobLifecycle::Ready.phase()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            for (id, wake) in rows {
+            for (id, wake, grade, rev) in rows {
+                // An unfired advice wake delivers its row after the restart.
+                if let (Some(grade), Some(rev)) = (grade, rev.as_deref())
+                    && delivery::wake_live(&tx, &run, grade, rev)?
+                {
+                    continue;
+                }
                 last = jobs::pause(&tx, queue, &run, &id, wake, "daemon_restart", false)?;
             }
         }
@@ -535,7 +597,7 @@ pub(crate) fn recover(db: &mut Connection) -> Result<()> {
 
 #[derive(Serialize)]
 pub(crate) struct AdviceResumed {
-    resumed: u64,
+    pub(crate) resumed: u64,
 }
 
 pub(crate) fn resume(db: &mut Connection, run: &str) -> Result<AdviceResumed> {
@@ -598,8 +660,87 @@ pub fn reserve(tx: &Transaction, run: &str, id: &str, cause: i64, seq: i64) -> R
 }
 
 #[cfg(test)]
+#[path = "advice/delivery_tests.rs"]
+mod delivery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn comparison_journal() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runs(id TEXT PRIMARY KEY); INSERT INTO runs VALUES('r');
+             CREATE TABLE native_domain_events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT);",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        let grade = |seq: i64, candidate: &str| {
+            let payload = json!({"constraint":1,"pair":{"baseline_hash":"b",
+                "candidate_hash":candidate,"metric":"m","split":"s"}});
+            (seq, payload.to_string())
+        };
+        for (seq, payload) in [grade(2, "c"), grade(3, "c"), grade(4, "d")] {
+            db.execute(
+                "INSERT INTO native_domain_events VALUES('r',?1,?2,0,?3)",
+                params![seq, native::PAIRED_GRADE, payload],
+            )?;
+        }
+        db.execute("INSERT INTO native_domain_events VALUES('r',5,'hillclimb.grade.recorded',0,'{}')", [])?;
+        Ok(db)
+    }
+
+    /// Guards: the key covers every comparison field (dropping candidate from
+    /// `comparison_key` makes grades 2 and 4 collide), includes the revision, and
+    /// only ready rows own a key (dropping the state filter resolves a running row).
+    #[test]
+    fn comparison_key_resolves_only_ready_rows_of_the_same_comparison() -> Result<()> {
+        let mut db = comparison_journal()?;
+        let tx = db.transaction()?;
+        let same_a = comparison_key(&tx, "r", 2, "rev")?.context("grade 2 key")?;
+        let same_b = comparison_key(&tx, "r", 3, "rev")?.context("grade 3 key")?;
+        let other = comparison_key(&tx, "r", 4, "rev")?.context("grade 4 key")?;
+        ensure!(same_a == same_b, "same comparison, same key");
+        ensure!(same_a != other, "different candidate, different key");
+        ensure!(comparison_key(&tx, "r", 2, "rev2")? != Some(same_a.clone()), "revision is keyed");
+        ensure!(comparison_key(&tx, "r", 1, "rev")?.is_none(), "a non-grade has no key");
+        ensure!(is_comparison_key(&same_a) && !is_comparison_key("cadence"), "keys are recognised");
+
+        tx.execute("INSERT INTO advice VALUES('r',2,10,'rev','wake-2',?1)", [JobLifecycle::Running.phase()])?;
+        ensure!(ready_identity(&tx, "r", &same_a)?.is_none(), "running row owns no key");
+        tx.execute("INSERT INTO advice VALUES('r',3,11,'rev','wake-3',?1)", [JobLifecycle::Ready.phase()])?;
+        tx.execute("INSERT INTO advice VALUES('r',4,12,'rev','wake-4',?1)", [JobLifecycle::Ready.phase()])?;
+        ensure!(
+            ready_identity(&tx, "r", &same_a)?
+                == Some(crate::wakes::TurnIdentity::Advice { grade: 3, wake: 11 })
+        );
+        ensure!(
+            ready_identity(&tx, "r", &other)?
+                == Some(crate::wakes::TurnIdentity::Advice { grade: 4, wake: 12 })
+        );
+        Ok(())
+    }
+
+    /// Guard (owner decision H): each hillclimb grade keys alone, as today's
+    /// supersession never crosses hillclimb grades. Keying hillclimb on anything
+    /// shared (dropping `seq` from the hillclimb arm) fails the inequality.
+    #[test]
+    fn hillclimb_grades_key_per_grade() -> Result<()> {
+        let mut db = comparison_journal()?;
+        db.execute("INSERT INTO native_domain_events VALUES('r',6,'hillclimb.grade.recorded',0,'{}')", [])?;
+        let tx = db.transaction()?;
+        let five = comparison_key(&tx, "r", 5, "rev")?.context("hillclimb grade 5 key")?;
+        let six = comparison_key(&tx, "r", 6, "rev")?.context("hillclimb grade 6 key")?;
+        ensure!(five != six, "two hillclimb grades never share a key");
+        ensure!(is_comparison_key(&five), "hillclimb keys are advice keys");
+        tx.execute("INSERT INTO advice VALUES('r',5,13,'rev','wake-5',?1)", [JobLifecycle::Ready.phase()])?;
+        ensure!(
+            ready_identity(&tx, "r", &five)?
+                == Some(crate::wakes::TurnIdentity::Advice { grade: 5, wake: 13 })
+        );
+        ensure!(ready_identity(&tx, "r", &six)?.is_none(), "grade 6 has no ready row");
+        Ok(())
+    }
 
     #[test]
     fn advice_parser_preserves_json_and_field_errors() -> Result<()> {
@@ -619,6 +760,18 @@ mod tests {
             .context("unsupported visual must fail")?;
         ensure!(reason == "invalid_advice_fields", "got: {reason}");
         ensure!(detail.contains("unsupported visual kind"), "got: {detail}");
+
+        // SYN-6469: the keyed-object shape models return is read as its kind; a
+        // multi-key object is still refused.
+        let keyed = json!({"messages": [{"text": r#"{"summary":"ok","steer":"hold","visual":{"decision_note":"why"},"notify":false}"#}]});
+        let decision = parse_decision(ProviderReply::deserialize(&keyed)?)
+            .map_err(|(reason, detail)| anyhow::anyhow!("{reason}: {detail}"))?;
+        ensure!(matches!(decision.visual, Visual::DecisionNote) && decision.steer.as_deref() == Some("hold"));
+        let ambiguous = json!({"messages": [{"text": r#"{"summary":"ok","steer":null,"visual":{"decision_note":"a","paired_scores":"b"},"notify":false}"#}]});
+        let (reason, _) = parse_decision(ProviderReply::deserialize(&ambiguous)?)
+            .err()
+            .context("a two-kind visual must fail")?;
+        ensure!(reason == "invalid_advice_fields", "got: {reason}");
 
         let upstream = json!({"outcome": "refused", "reason": "quota"});
         let (reason, detail) = parse_decision(ProviderReply::deserialize(&upstream)?)

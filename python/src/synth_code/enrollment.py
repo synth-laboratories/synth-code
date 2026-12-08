@@ -18,7 +18,6 @@ from .edition import beta_env
 
 SHOAL = "https://shoal.usesynth.ai"
 MARKER = "synth-code-shoal-v1/"
-DEFAULT_CAP = 50000
 
 
 def refuse(code):

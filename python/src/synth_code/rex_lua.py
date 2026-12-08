@@ -19,13 +19,16 @@ from importlib.resources import files
 from pathlib import Path
 from uuid import uuid4
 
+from . import ui_trace
 from .client import Client, Rejected
+from .limits import LIMITS
+from .omission import clip_chars
 
 _MODULE = "synth_code.lua"
 _ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _KEY = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
 _LINK = re.compile(rf"synth://trial/({_KEY})/({_KEY})@rev=([1-9][0-9]{{0,18}})")
-_REQUEST_BYTES_MAX = 4096
+_REQUEST_BYTES_MAX = LIMITS.rex_lua_request_bytes_max
 
 
 class RexLuaRefused(ValueError):
@@ -49,10 +52,10 @@ class RexLuaRefused(ValueError):
 _REX_TARGET_NOT_FOUND = 3
 
 
-def _lookup_refusal(returncode: int, stderr: bytes | str | None) -> "RexLuaRefused":
+def _lookup_refusal(returncode: int, stderr: bytes | str | None) -> RexLuaRefused:
     """Map a failed scoped `rex block call` to a typed refusal carrying Rex's own error."""
     text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
-    reason = " ".join(text.strip().splitlines()[-1:])[:300] or f"rex exited {returncode}"
+    reason = clip_chars(" ".join(text.strip().splitlines()[-1:]), LIMITS.rex_lua_refusal_reason_chars) or f"rex exited {returncode}"
     if returncode == _REX_TARGET_NOT_FOUND:
         return RexLuaRefused(
             "block_unavailable",
@@ -211,8 +214,8 @@ def _read_binding(path: Path) -> dict:
     )
 
 
-_LISTENER_POLL_SECONDS = 0.1
-_LISTENER_STOP_GRACE_SECONDS = 2.0
+_LISTENER_POLL_SECONDS = LIMITS.rex_lua_listener_poll_seconds
+_LISTENER_STOP_GRACE_SECONDS = LIMITS.rex_lua_listener_stop_grace_seconds
 
 
 def _raise_interrupt(signum, frame):
@@ -251,6 +254,12 @@ def _run_listener(argv: list[str], environment: dict) -> int:
             signal.signal(signum, handler)
 
 
+def listener_launcher(launcher) -> list[str]:
+    """The ``synth-code`` prefix the Lua listener runs (``synth_code.lua`` appends the
+    subcommand), carrying this process's top-level ``--ui-trace`` so relaunched views trace."""
+    return [*(launcher or [str(Path(sys.argv[0]).absolute())]), *ui_trace.forwarded_args()]
+
+
 def listen(
     client: Client,
     session: str,
@@ -285,7 +294,7 @@ def listen(
                 "{}",
             ],
             capture_output=True,
-            timeout=10,
+            timeout=LIMITS.rex_lua_process_call_timeout_seconds,
             check=False,
             env=environment,
         )
@@ -314,7 +323,7 @@ def listen(
         "listen": True,
         "token": token,
         "selection_capture": capture_selection,
-        "launcher": list(launcher or [str(Path(sys.argv[0]).absolute())]),
+        "launcher": listener_launcher(launcher),
     }
     path = _binding_path(session, block)
     with _bind(path, data):
@@ -444,7 +453,7 @@ def _float_evidence(client, session, effect, block):
             [*command, method, json.dumps(args)],
             env=env,
             capture_output=True,
-            timeout=8,
+            timeout=LIMITS.rex_lua_api_call_timeout_seconds,
             check=False,
         )
         if result.returncode:

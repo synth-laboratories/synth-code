@@ -1,6 +1,6 @@
-# Publish the two v0.0.2 platform wheels that one successful build-wheels.yml run built and
+# Publish the two v0.0.3 platform wheels that one successful build-wheels.yml run built and
 # verified. Manual only (workflow_dispatch from main, protected `pypi` environment). The run
-# downloads that run's `release-v0.0.2` artifact (both wheels + the v3 publish manifest),
+# downloads that run's `release-v0.0.3` artifact (both wheels + the v3 publish manifest),
 # re-verifies it against this checkout, signs each wheel, publishes, then checks PyPI.
 # scripts/check_publisher_environment.py, scripts/bootstrap_tools.py and tools/publish are
 # maintained in this repository; the other scripts come from the release export.
@@ -29,7 +29,7 @@ jobs:
     if: github.repository == 'synth-laboratories/synth-code' && github.ref == 'refs/heads/main'
     environment: pypi
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
@@ -67,7 +67,7 @@ jobs:
             '.path == ".github/workflows/build-wheels.yml" and .conclusion == "success" and .head_sha == $sha'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: release-v0.0.2
+          name: release-v0.0.3
           path: artifacts/publication
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}

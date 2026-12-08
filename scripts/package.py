@@ -322,7 +322,11 @@ def bundle(
         companions = stage_companions(entries, tag, backend_wheelhouse, metadata.removesuffix(".dist-info"))
         entries.update(companions)
     else:
-        companions = stage_bundled_shared(entries, tag, metadata.removesuffix(".dist-info"))
+        companions = (
+            stage_companions(entries, tag, backend_wheelhouse, metadata.removesuffix(".dist-info"))
+            if backend_wheelhouse is not None
+            else stage_bundled_shared(entries, tag, metadata.removesuffix(".dist-info"))
+        )
         entries.update(companions)
         module, module_mode = entries[EDITION_MODULE]
         entries[EDITION_MODULE] = (edition_module(module, edition), module_mode)

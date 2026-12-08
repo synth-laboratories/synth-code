@@ -10,9 +10,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 
+from . import permission_mode
 from .cells import cell_width, fit_cells, sanitize_text, wrap_cells
-from .edition import Edition, side_agents_available
+from .edition import Edition, SubagentsPack, side_agents_available
 from .image_preview import IMAGE_LABEL, preview_draft
+from .limits import LIMITS
+from .mention_completion import MENU_TITLE, PathChoice
+from .paste_blob import display_draft
 from .render_types import DisplayRole, PanelState, Row, Span
 from .view import (
     ComposerView,
@@ -28,9 +32,9 @@ def header_version(*, development):
     return f"dev{release}" if development else release
 
 
-def palette():
-    theme = os.environ.get("SYNTH_CODE_THEME", "auto").casefold()
-    background = os.environ.get("COLORFGBG", "").split(";")[-1]
+def palette(environ: Mapping[str, str] = os.environ):
+    theme = environ.get("SYNTH_CODE_THEME", "auto").casefold()
+    background = environ.get("COLORFGBG", "").split(";")[-1]
     known_background = theme in {"light", "dark"} or background in {"0", "7", "8", "15"}
     if theme == "auto":
         theme = "light" if background in {"7", "15"} else "dark"
@@ -39,12 +43,18 @@ def palette():
                   tool=curses.A_UNDERLINE, detail=curses.A_NORMAL)
     styles["code"] = curses.A_BOLD
     styles["selection"] = curses.A_REVERSE | curses.A_BOLD
+    styles["approval-header"] = curses.A_REVERSE | curses.A_BOLD
+    styles["approval-card"] = curses.A_NORMAL
+    styles["approval-meta"] = curses.A_NORMAL if theme == "high-contrast" else curses.A_DIM
+    styles["approval-add"] = curses.A_BOLD
+    styles["approval-del"] = curses.A_BOLD
+    styles["approval-actions"] = curses.A_REVERSE | curses.A_BOLD
     if theme == "high-contrast":
         styles["muted"] = curses.A_NORMAL
         styles["side"] = curses.A_BOLD
         return styles
     styles["muted"] = curses.A_DIM
-    if os.environ.get("NO_COLOR") or not curses.has_colors() or curses.COLORS < 8:
+    if environ.get("NO_COLOR") or not curses.has_colors() or curses.COLORS < 8:
         return styles
     curses.use_default_colors()
     colors = (
@@ -77,6 +87,40 @@ def palette():
         if pair < curses.COLOR_PAIRS:
             curses.init_pair(pair, color, -1)
             styles[key] = curses.color_pair(pair)
+    modal_start = user_turn_pair + len(task_colors) + 1
+    if curses.COLORS >= 256:
+        modal_pairs = (
+            (
+                ("approval-header", 255, 166, curses.A_BOLD),
+                ("approval-card", 232, 230, curses.A_NORMAL),
+                ("approval-meta", 240, 230, curses.A_NORMAL),
+                ("approval-add", 28, 230, curses.A_NORMAL),
+                ("approval-del", 160, 230, curses.A_NORMAL),
+                ("approval-actions", 130, 223, curses.A_BOLD),
+            )
+            if theme == "light"
+            else (
+                ("approval-header", 16, 214, curses.A_BOLD),
+                ("approval-card", 255, 235, curses.A_NORMAL),
+                ("approval-meta", 246, 235, curses.A_NORMAL),
+                ("approval-add", 114, 235, curses.A_NORMAL),
+                ("approval-del", 203, 235, curses.A_NORMAL),
+                ("approval-actions", 222, 237, curses.A_BOLD),
+            )
+        )
+    else:
+        modal_pairs = (
+            ("approval-header", curses.COLOR_BLACK, curses.COLOR_YELLOW, curses.A_BOLD),
+            ("approval-card", -1, -1, curses.A_NORMAL),
+            ("approval-meta", -1, -1, curses.A_DIM),
+            ("approval-add", curses.COLOR_GREEN, -1, curses.A_NORMAL),
+            ("approval-del", curses.COLOR_RED, -1, curses.A_NORMAL),
+            ("approval-actions", curses.COLOR_BLACK, curses.COLOR_YELLOW, curses.A_BOLD),
+        )
+    for pair, (key, fg, bg, attr) in enumerate(modal_pairs, modal_start):
+        if pair < curses.COLOR_PAIRS:
+            curses.init_pair(pair, fg, bg)
+            styles[key] = attr | curses.color_pair(pair)
     if curses.COLORS >= 256 and curses.COLOR_PAIRS >= 64:
         for shade in range(24):
             curses.init_pair(40 + shade, -1, 232 + shade)
@@ -87,7 +131,7 @@ def palette():
     return styles
 
 
-SPLIT_WIDTH = 88
+SPLIT_WIDTH = LIMITS.split_width
 
 
 @dataclass(frozen=True)
@@ -114,13 +158,14 @@ def geometry(height, width, inspector=False, *, mounted=False, draft="", caret=0
     padding = int(height >= 14)
     capacity = max(1, height - 7 - 2 * padding)
     thumbnail = ()
+    draft, caret = display_draft(draft, caret)
     if state is not None:
         draft, caret, thumbnail = preview_draft(
-            draft, caret, state, min(8, capacity // 3), worker=preview_worker
+            draft, caret, state, min(LIMITS.composer_thumbnail_rows_max, capacity // 3), worker=preview_worker
         )
         capacity -= len(thumbnail)
     composer = composer_view(
-        draft, caret, max(1, split - 4), max(1, min(6, height // 3, capacity))
+        draft, caret, max(1, split - 4), max(1, min(LIMITS.composer_rows_max, height // 3, capacity))
     )
     return Panes(
         split,
@@ -187,13 +232,13 @@ def draw_workflow(put, row, col, width, workflow):
         put(row, col + len(label), fitted, remaining)
 
 
-def side_footer_summary(summary: str, edition: Edition) -> str:
+def side_footer_summary(summary: str, edition: Edition, pack: SubagentsPack = SubagentsPack.OFF) -> str:
     """The footer's side-agent summary and F2 hint; empty where side agents do not exist.
 
-    The single-agent public edition has no side agents or F2 panel, so its footer never
-    names either.
+    A public run with the subagents pack off is single-agent: no side agents or F2 panel, so
+    its footer never names either.
     """
-    return summary if side_agents_available(edition) else ""
+    return summary if side_agents_available(edition, pack) else ""
 
 
 def _paint_row(put, y, x, width, row: Row | tuple) -> None:
@@ -240,8 +285,12 @@ class PaintFrame:
     core_width: int
 
 
-def draw(screen, styles, *, cache=None, force=False, rex_tools=None, visible_tools=None, **inputs):
-    """Compose one complete frame before painting it and updating scoped tool links."""
+def draw(screen, styles, *, cache=None, force=False, rex_tools=None, visible_tools=None,
+         flush=None, **inputs):
+    """Compose one complete frame before painting it and updating scoped tool links.
+
+    `flush` presents the painted frame; the default is the synchronized-output bracket.
+    """
     frame = compose_frame(
         screen.getmaxyx(), styles, visible_tools=visible_tools if rex_tools is not None else None, **inputs,
     )
@@ -249,7 +298,7 @@ def draw(screen, styles, *, cache=None, force=False, rex_tools=None, visible_too
              if 0 <= index - frame.skipped < len(frame.linked_body)}
     previous_links = cache.get("links", {}) if cache is not None else {}
     relink = {row for row in previous_links.keys() | links.keys() if previous_links.get(row) != links.get(row)}
-    changed = _paint_rows(screen, frame.ops, frame.cursor, cache, force, frame.size, relink)
+    changed = _paint_rows(screen, frame.ops, frame.cursor, cache, force, frame.size, relink, flush=flush)
     if rex_tools is not None:
         rex_tools.paint(frame.linked_body, frame.visible_tools, skipped=frame.skipped, top=2,
                         left=frame.left, width=frame.core_width, force=False, repainted=changed)
@@ -269,7 +318,9 @@ def compose_frame(
     draft,
     body,
     mode,
+    hidden_badge="",
     version_label="",
+    reattached=False,
     panes,
     side,
     side_offset,
@@ -277,6 +328,7 @@ def compose_frame(
     subagents="",
     recipient="",
     tray=(),
+    type_ahead=(),
     footer=None,
     panel_title="Side agents",
     panel_group=None,
@@ -303,25 +355,28 @@ def compose_frame(
     tray_top = footer_row - len(tray)
     prompt = max(0, tray_top - len(panes.composer.lines) - padding)
     composer_top = prompt - padding - len(panes.thumbnail)
-    status_row = composer_top - 1 - bool(workflow)
+    # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`).
+    band_top = composer_top - len(type_ahead)
+    status_row = band_top - 1 - bool(workflow)
     left = 2 if panes.core_end >= 20 else 0
     inset = max(0, left - 1)
     band_width = panes.core_end - inset - 1
     shaded = "user-turn" in styles
-    room = max(0, composer_top - 2)
+    room = max(0, band_top - 2)
     room = max(0, room - bool(workflow))
     menu = list(picker)
     if choices and room >= 2:
-        count = min(6, len(choices), room - 1)
+        count = min(LIMITS.completion_menu_rows_max, len(choices), room - 1)
         start = max(0, completion_index - count + 1)
-        menu.append(("brand", f"Commands  {completion_index + 1}/{len(choices)}"))
+        title = MENU_TITLE if isinstance(choices[0][1], PathChoice) else "Commands"
+        menu.append(("brand", f"{title}  {completion_index + 1}/{len(choices)}"))
         for index in range(start, start + count):
             name, spec = choices[index]
             active = index == completion_index
             menu.append(
                 (
                     "selection" if active else "",
-                    f"{'›' if active else ' '} {name:<16} {spec.description}",
+                    f"{'›' if active else ' '} {name:<16} {spec.help}",
                 )
             )
     if len(menu) > room:
@@ -330,7 +385,7 @@ def compose_frame(
         )
         start = min(selected, len(menu) - room)
         menu = menu[start : start + room]
-    menu_top = composer_top - len(menu) - bool(workflow)
+    menu_top = band_top - len(menu) - bool(workflow)
     inline_visible = False
     if mounted_inline and not (menu or panes.side_only):
         exclusive_bottom = status_row
@@ -347,7 +402,10 @@ def compose_frame(
         put(0, left, "◆ synth code", panes.core_width, "brand")
         put(0, left + 15, version_label, panes.core_width - 15, "muted")
         mode_start = 15 + (len(version_label) + 3 if version_label else 0)
-        put(0, left + mode_start, mode, panes.core_width - mode_start, "muted")
+        header_mode = " · ".join(
+            part for part in ("Reattached" if reattached else "", mode, hidden_badge) if part
+        )
+        put(0, left + mode_start, header_mode, panes.core_width - mode_start, "muted")
         for i, content in enumerate(body[: panes.capacity]):
             row = 2 + i
             style, line = content
@@ -371,8 +429,10 @@ def compose_frame(
         put(status_row, 0, "─" * panes.core_end, panes.core_end, "muted")
     for row, (style, text) in enumerate(menu, menu_top):
         put(row, left, text.ljust(panes.core_width), panes.core_width, style)
-    if workflow and composer_top >= 2:
-        draw_workflow(put, composer_top - 1, left, panes.core_width, workflow)
+    if workflow and band_top >= 2:
+        draw_workflow(put, band_top - 1, left, panes.core_width, workflow)
+    for row, (style, label) in enumerate(type_ahead, band_top):
+        put(row, left, label, panes.core_width, style)
     prompt_style = "" if draft else "muted"
     if shaded:
         prompt_style = "user-turn"
@@ -399,7 +459,7 @@ def compose_frame(
     for row, (style, label) in enumerate(tray, tray_top):
         put(row, left, label, panes.core_width, style)
     _compose_footer(
-        put, height, width, left, panes, panel_group, recipient, status, agent_binding,
+        put, height, width, left, panes, panel_group, status, agent_binding,
         active_core_model, summary, footer, side_binding, subagents,
     )
     row, column = panes.composer.cursor
@@ -411,7 +471,7 @@ def compose_frame(
 
 
 def _compose_footer(
-    put, height, width, left, panes, panel_group, recipient, status, agent_binding,
+    put, height, width, left, panes, panel_group, status, agent_binding,
     active_core_model, summary, footer, side_binding, subagents,
 ):
     footer_row = height - 2
@@ -422,22 +482,35 @@ def _compose_footer(
     )
     if panes.side_start is not None and len(summary) + 15 > panes.side_width and " · " in summary:
         summary = summary.split(" · ", 1)[0] + " · new finding"
-    footer_status = status if status not in recipient.split(" · ") else ""
+    # `status` is a notice slot and `recipient` the live turn line; they are separate typed
+    # parts. The turn's own state (e.g. "Stopping…") reaches the screen only through
+    # `recipient` and the typed `Footer.status`, never through `status`
+    # (`LiveTurns.request_cancel` returns no notice), so nothing here dedupes by text.
+    footer_status = status
     primary_status = footer_status or agent_binding
     if active_core_model:
         primary_status = active_core_model + (f" · {footer_status}" if footer_status else "")
 
     right_edge = width - 2
-    footer_min = min(14, right_edge // 2)
+    footer_gap = len(" · ")
+    footer_min = min(LIMITS.footer_status_min_cells, right_edge // 2)
+    # The status reservation yields to the summary down to a floor: with the three-cell gap
+    # (e73b828e) a fixed half-row reservation starved the summary at widths 18-22.
+    summary_spare = right_edge - left - footer_gap - LIMITS.footer_summary_min_cells
+    footer_min = min(footer_min, max(summary_spare, LIMITS.footer_status_floor_cells))
     footer_min = cell_width(fit_cells(primary_status, footer_min))
-    summary_room = right_edge - left - footer_min - 1
-    label = fit_cells(summary, summary_room).rstrip(" ·") if summary_room >= 6 else ""
+    summary_room = right_edge - left - footer_min - footer_gap
+    label = (
+        fit_cells(summary, summary_room).rstrip(" ·")
+        if summary_room >= LIMITS.footer_summary_min_cells
+        else ""
+    )
     label_cells = cell_width(label)
     shortcut = f" · F2 to {action}" if width >= 68 else " · F2"
     if width < 22 or not label or label_cells + len(shortcut) > summary_room:
         shortcut = ""
     summary_start = right_edge - label_cells - len(shortcut)
-    footer_end = summary_start - 1 if label else width - 1
+    footer_end = summary_start - footer_gap if label else width - 1
     footer_room = min(panes.core_end, footer_end) - left
     if active_core_model and footer_status:
         full_footer_cells = cell_width(sanitize_text(primary_status))
@@ -473,7 +546,7 @@ def _compose_footer(
             )
 
 
-def _paint_rows(screen, ops, cursor, cache, force, size, relink=()):
+def _paint_rows(screen, ops, cursor, cache, force, size, relink=(), *, flush=None):
     """Retain ordered spans per physical row, including overlapping side panes."""
     rows = {}
     for y, x, text, attr in ops:
@@ -498,7 +571,7 @@ def _paint_rows(screen, ops, cursor, cache, force, size, relink=()):
     if cursor is not None:
         screen.move(*cursor)
     screen.noutrefresh()
-    _synchronized_update()
+    (flush or _synchronized_update)()
     if cache is not None:
         cache.update(size=size, rows=rows, cursor=cursor)
     return changed
@@ -521,6 +594,26 @@ def _synchronized_update():
         os.write(output, SYNC_END)
 
 
+@dataclass(frozen=True, slots=True)
+class ViewWindow:
+    """Where the transcript view sits after new rows arrive (SYN-6450)."""
+
+    offset: int
+    follow: bool
+    # Rows below the view's bottom edge; the "↓ N new" count while scrolled up.
+    below: int
+
+    def new_rows_indicator(self) -> str:
+        return f"↓ {self.below} new" if not self.follow and self.below else ""
+
+
+def follow_window(row_count: int, capacity: int, offset: int, *, follow: bool) -> ViewWindow:
+    """Auto-follow only at the bottom; a scrolled-up view keeps its top row as rows append."""
+    end = max(0, row_count - capacity)
+    top = end if follow else min(max(0, offset), end)
+    return ViewWindow(top, follow, max(0, row_count - capacity - top))
+
+
 def scroll(offset, rows, capacity, step):
     return max(0, min(len(rows) - capacity, offset + step))
 
@@ -540,10 +633,10 @@ def overlay_rows(text, width):
     ]
 
 
-TRANSCRIPT_WIDTH = 108
+TRANSCRIPT_WIDTH = LIMITS.transcript_width
 # Blocks re-wrapped per frame after a width change while the view follows the bottom.
 # Newest first, so the visible tail is exact on the first frame; the rest catch up.
-REWRAP_BLOCKS_PER_FRAME = 24
+REWRAP_BLOCKS_PER_FRAME = LIMITS.rewrap_blocks_per_frame
 
 
 class TranscriptProjector:
@@ -601,6 +694,8 @@ class TranscriptProjector:
     def project(
         self, timeline, commands, panels, content_width, trace, follow=True,
         *, live_transcript=None, activity_groups=(), viewport_anchor=None, viewport_rows=None,
+        active_approval: str | None = None, consolidate_tools: bool = False,
+        expanded_auto_groups: frozenset[str] = frozenset(),
     ):
         from heapq import merge
 
@@ -619,7 +714,7 @@ class TranscriptProjector:
             self._timeline = timeline
             self._commands_fed = len(commands)
             self._conversation = ConversationProjection(
-                core_only=True,
+                core_only=True, prose_width=TRANSCRIPT_WIDTH,
                 stream_anchors=live_transcript.stream_anchors if live_transcript is not None else None,
             )
             for event in merge(timeline, commands, key=lambda event: event["seq"]):
@@ -649,10 +744,13 @@ class TranscriptProjector:
             self._block_rows = self._trace_anchors
         else:
             projected = self._conversation.rows(
-                min(content_width, TRANSCRIPT_WIDTH), self._rewrap_blocks, live_transcript=live_transcript,
+                content_width, self._rewrap_blocks, live_transcript=live_transcript,
                 activity_groups=tuple(ActivityGroup.decode(group) for group in activity_groups),
                 rewrap_from=viewport_anchor[0] if viewport_anchor is not None and not follow else None,
                 viewport_rows=viewport_rows,
+                active_approval=active_approval,
+                consolidate_tools=consolidate_tools,
+                expanded_auto_groups=expanded_auto_groups,
             )
             self.tool_rows = self._conversation.tool_rows
             self.activity_group_rows = self._conversation.activity_group_rows
@@ -700,17 +798,71 @@ def account_rows(lines, width):
 
 
 def permission_rows(profile, selected, modes):
-    current = profile.get("permissions", "manual")
+    current = permission_mode.current(profile)
     return [Row("brand", "Workspace permissions")] + [
         Row(
             "selection" if index == selected else "detail",
-            label + (" (current)" if mode == current else ""),
+            mode.label + (" (current)" if mode is current else ""),
         )
-        for index, (mode, label) in enumerate(modes)
+        for index, mode in enumerate(modes)
     ]
 
 
+_CARD_LEFT = "│ "
+_CARD_RIGHT = " │"
+_CARD_TOP_LEFT = "╭─ "
+_CARD_TOP_RIGHT = "╮"
+_CARD_BOTTOM_LEFT = "╰─ "
+_CARD_BOTTOM_RIGHT = "╯"
+_CARD_CHROME = len(_CARD_LEFT) + len(_CARD_RIGHT)
+
+
+def _frame_border_row(left: str, text: str, right: str, width: int) -> str:
+    """Place `text` inside a single-line rounded border of exact cell width `width`."""
+    room = width - cell_width(left) - cell_width(right)
+    if room <= 0:
+        return fit_cells(left + text + right, width)
+    clipped = text if cell_width(text) <= room else fit_cells(text, room - 1) + "…"
+    fill = room - cell_width(clipped)
+    if fill >= len(" ─"):
+        return f"{left}{clipped} {'─' * (fill - 1)}{right}"
+    return f"{left}{clipped}{' ' * fill}{right}"
+
+
+def _frame_body_row(text: str, inner_width: int) -> str:
+    pad = max(0, inner_width - cell_width(text))
+    return f"{_CARD_LEFT}{text}{' ' * pad}{_CARD_RIGHT}"
+
+
+def _approval_body_role(index: int, identity_row: int, line: str) -> str:
+    if index == identity_row or line.startswith("… "):
+        return "approval-meta"
+    if line.startswith("+") and not line.startswith("+++"):
+        return "approval-add"
+    if line.startswith("-") and not line.startswith("---"):
+        return "approval-del"
+    return "approval-card"
+
+
 def approval_rows(queue, width: int, capacity: int) -> list[Row]:
-    """The focused approval card in the protected composer area: header + key hint stay."""
-    rows = queue.render(width, min(capacity, max(4, capacity * 2 // 3)))
-    return [Row("approval" if index == 0 else "normal", row) for index, row in enumerate(rows)]
+    """The focused approval card as a high-contrast bordered modal above the composer."""
+    card_height = min(capacity, max(LIMITS.approval_card_rows_min, capacity * 2 // 3))
+    framed = width >= _CARD_CHROME + LIMITS.approval_hash_chars_shown
+    inner_width = width - _CARD_CHROME if framed else width
+    rows = queue.render(inner_width, card_height)
+    if not rows:
+        return []
+    last = len(rows) - 1
+    identity_row = queue.identity_row
+    styled: list[Row] = []
+    for index, row in enumerate(rows):
+        if index == 0:
+            content = _frame_border_row(_CARD_TOP_LEFT, row, _CARD_TOP_RIGHT, width) if framed else row
+            styled.append(Row("approval-header", content))
+        elif index == last:
+            content = _frame_border_row(_CARD_BOTTOM_LEFT, row, _CARD_BOTTOM_RIGHT, width) if framed else row
+            styled.append(Row("approval-actions", content))
+        else:
+            content = _frame_body_row(row, inner_width) if framed else row
+            styled.append(Row(_approval_body_role(index, identity_row, row), content))
+    return styled

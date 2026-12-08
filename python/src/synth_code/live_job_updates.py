@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 from math import ceil
 from typing import Any
 
+from .limits import LIMITS
+
 __all__ = ["LiveJobUpdates"]
 
-INTERVAL = 0.25
+INTERVAL = LIMITS.live_job_update_interval_seconds
 
 
 @dataclass(frozen=True, slots=True)

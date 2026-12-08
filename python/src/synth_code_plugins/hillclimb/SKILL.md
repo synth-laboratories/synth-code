@@ -7,7 +7,7 @@ Use the Glyph run panel for progress, measured spend, frontier, lineage, and pai
 
 Use the operator panel to inspect recorded projects, reports, meters, and provider availability. Meter units remain separate. Receipt totals and estimates retain their source labels. Live AR projects, report acknowledgements, and budget forecasts depend on Hillclimb v0.3.0 and its operator records.
 
-The locked local backend supports the reviewed Hillclimb 0.2.0 GEPA candidate. Launch and resume require native paid-spend approval. Pause, cancel, and reply require a committed mutation approval. A launch requires a `synth.run.request.v2` TOML file in private backend state, its SHA-256, and an explicit USD cap. Set `execution_override.algorithm = "gepa"` for the GEPA candidate and let the optimizer select the topology. The approved USD cap overrides the request file value. Later operator releases must be re-locked and qualified before availability changes.
+The locked local backend supports the reviewed Hillclimb 0.2.2 GEPA candidate. Launch and resume require native paid-spend approval. Pause, cancel, and reply require a committed mutation approval. A launch requires a `synth.run.request.v2` TOML file in private backend state (or top-level in the workspace matching `request_sha256`), its SHA-256, and an explicit USD cap. Set `execution_override.algorithm = "gepa"` for the GEPA candidate and let the optimizer select the topology; for staging Craftax runs, set `shoal = "staging"` inside `[affordances.target.tasks.native_craftax]` (never as a top-level key). The approved USD cap overrides the request file value. Later operator releases must be re-locked and qualified before availability changes.
 
 Use the Canvas to inspect measured cost and score. Use the Craftax viewport
 for local state and the HealthBench scatter for independent policy comparisons.
@@ -79,3 +79,13 @@ the approval pane. After the same effect is approved and delivered, the
 installed operator command dispatches the same arguments with `--effect EFFECT`.
 The native call allows one dispatch for that effect. If dispatch is in doubt,
 have the owner recover the original operation and run identity before retrying.
+
+Right after `hillclimb_launch` succeeds, check `monitor_list` for the mounted
+`craftax-...` source; unless monitors already exist for it (for example from
+Advisor), call `monitor_create` for both `finished` and `failed`
+(`source: {"type": "hillclimb", "run": "<source>"}`,
+`condition: {"type": "finished"}` / `{"type": "failed"}`,
+`every: {"type": "on_commit"}`, `debounce_ms: 0`, `cooldown_ms: 0`,
+`on_fire: {"badge": {"type": "none"}}`, `expires: {"type": "after_fire"}`,
+`retention: "run_scoped"`) so you wake automatically on settlement instead of
+polling.

@@ -2,8 +2,8 @@
 # Empty outcome means no command completion is recorded.
 # This table describes UiMode after the terminal's higher-priority key routing.
 # Escape reaches UiMode after selection, tool follow, job follow, tray and
-# activity-group focus. Interrupt reaches UiMode only when no turn is eligible
-# for cancellation. Paste data never supplies an Enter action.
+# activity-group focus. Interrupt reaches UiMode before the draft and before a
+# turn is cancelled (SYN-6439 input owner stack). Paste data never supplies an Enter action.
 version = 1
 initial = "composer"
 
@@ -18,6 +18,10 @@ outcome = ""
 [back_escape.accounts]
 destination = "composer"
 outcome = "Viewed accounts"
+
+[back_escape.mcp]
+destination = "composer"
+outcome = "Viewed MCP servers"
 
 [back_escape.model_agent]
 destination = "composer"
@@ -47,6 +51,10 @@ outcome = ""
 destination = "composer"
 outcome = "Viewed accounts"
 
+[back_interrupt.mcp]
+destination = "composer"
+outcome = "Viewed MCP servers"
+
 [back_interrupt.model_agent]
 destination = "composer"
 outcome = "Unchanged"
@@ -71,18 +79,28 @@ open_service_tier = ["composer", "service_tier"]
 open_permissions = ["composer", "permissions"]
 open_yolo = ["composer"]
 open_providers = ["composer", "accounts"]
+open_mcp = ["composer", "mcp"]
 
+# Confirm sends `configure` on the UI worker and stays open ("Applying…"); the refresh that
+# sees it settle closes the picker, or keeps it open on a typed "Not applied" row.
 [transitions.permissions]
 navigate = ["permissions"]
-confirm = ["composer"]
+confirm = ["permissions"]
 ignored = ["permissions"]
-refresh = ["permissions"]
+refresh = ["permissions", "composer"]
 
 [transitions.accounts]
 navigate = ["accounts"]
-confirm = ["composer"]
+confirm = ["accounts", "composer"]
 ignored = ["accounts"]
-refresh = ["accounts"]
+refresh = ["accounts", "composer"]
+
+# SYN-6466: `/mcp` reads local host state on open; Enter fills the draft with `/mcp ACTION ID`
+# and closes, or stays open with no servers to act on.
+[transitions.mcp]
+navigate = ["mcp"]
+confirm = ["composer"]
+ignored = ["mcp"]
 
 [transitions.model_agent]
 navigate = ["model_agent"]

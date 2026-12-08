@@ -3,12 +3,12 @@ use serde::{Deserialize, Serialize};
 use crate::files::Action;
 
 pub const WIRE_VERSION: u64 = 2;
-pub const MAX_FRAME_BYTES: usize = 65_536;
+pub const MAX_FRAME_BYTES: usize = engine_core::limits::FRAME_BYTES_MAX;
 pub const FRAME_TIMEOUT_MS: u64 = 3_000;
 pub const WATCH_DEFAULT_MS: u64 = 5_000;
 pub const WATCH_MAX_MS: u64 = 8_000;
-pub const MAX_PAGE_EVENTS: u64 = 100;
-pub const MAX_STEERING_OPERATIONS: u64 = 16;
+pub const MAX_PAGE_EVENTS: u64 = engine_core::limits::PAGE_EVENTS_MAX;
+pub const MAX_STEERING_OPERATIONS: u64 = engine_core::limits::STEERING_OPERATIONS_MAX;
 
 /// Socket envelope for the multiplexed transport in Engine v2 §6.
 #[derive(Debug, Deserialize)]
@@ -56,6 +56,10 @@ pub struct Request {
 pub enum Command {
     #[serde(rename = "source.register")]
     SourceRegister(crate::surface::Registration),
+    #[serde(rename = "glyph.register")]
+    GlyphRegister(crate::glyph_bridge::register_op::Request), // lane:glyph2
+    #[serde(rename = "memory.read.record")]
+    MemoryReadRecord(crate::memory_read_op::Request), // SYN-6247
     #[serde(rename = "source.fact")]
     SourceFact(crate::surface::SourceFact),
     #[serde(rename = "source.frame")]
@@ -90,6 +94,10 @@ pub enum Command {
     },
     Revise {
         edit: crate::documents::Revision,
+    },
+    /// The F2 side pane's playbook read (lane:playbook2).
+    Playbook {
+        agent: String,
     },
     Documents {
         scope: String,
@@ -291,6 +299,12 @@ pub enum Fact {
     Attention,
     #[serde(rename = "artifacts.publication")]
     Artifact,
+    /// An org share of a published revision was granted (SYN-6284).
+    #[serde(rename = "artifacts.share")]
+    ArtifactShare,
+    /// An org share of a published revision was revoked (SYN-6284).
+    #[serde(rename = "artifacts.revoke")]
+    ArtifactRevoke,
     #[serde(rename = "index.observation")]
     Index,
     #[serde(rename = "swarms.request")]

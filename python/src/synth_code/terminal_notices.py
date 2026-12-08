@@ -7,12 +7,14 @@ from collections import deque
 from typing import TextIO
 
 from .job_tray import job_notice
+from .limits import LIMITS
+from .omission import clip_chars
 
 __all__ = ["DesktopNotices"]
 
 _APPROVAL_EVENTS = frozenset({"approval.requested", "effect.proposed"})
 _PROGRAMS = frozenset({"rex", "iTerm.app", "WezTerm", "ghostty", "kitty"})
-_RECENT_NOTICES = 256
+_RECENT_NOTICES = LIMITS.notice_dedupe_entries
 
 
 class DesktopNotices:
@@ -44,6 +46,6 @@ class DesktopNotices:
             if key in self._seen:
                 return
             self._seen.append(key)
-        title = "".join(char for char in title if char.isprintable())[:180]
+        title = clip_chars("".join(char for char in title if char.isprintable()), LIMITS.notice_title_chars)
         self.stream.write(f"\x1b]9;{title}\x1b\\")
         self.stream.flush()

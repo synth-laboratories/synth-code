@@ -10,6 +10,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const STANDARD_SERVICE_TIER: &str = "default";
+pub(crate) const CHATGPT_SUBSCRIPTION_DEFAULT_MODEL: &str = "gpt-6.2-sol";
+pub(crate) const CHATGPT_SUBSCRIPTION_MODELS: &[&str] = &[
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5-mini",
+];
+pub(crate) const CHATGPT_SUBSCRIPTION_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_overrides(
     run TEXT REFERENCES runs, role TEXT, provider TEXT, model TEXT,
@@ -29,6 +40,8 @@ pub enum Provider {
     Retired,
     #[serde(rename = "inkling-2-mini")]
     Inkling,
+    #[serde(rename = "chatgpt-subscription")]
+    ChatGptSubscription,
 }
 
 impl Provider {
@@ -40,6 +53,7 @@ impl Provider {
         match self {
             Self::Retired => "codex",
             Self::Inkling => "inkling-2-mini",
+            Self::ChatGptSubscription => "chatgpt-subscription",
         }
     }
 }
@@ -55,6 +69,14 @@ impl Profile {
             "swarm-dispatch" => Ok(("synth-swarms", String::new())),
             "core" => Ok((self.core.id(), String::new())),
             "side" => Ok((self.side.id(), String::new())),
+            // SYN-6423: an enabled agent of the applied agent set (profile data) is a side
+            // role; its woken inputs run on the side provider without a delegated node.
+            _ if crate::profile_agents::store::active(db, run)?.is_some_and(|set| {
+                set.agents.iter().any(|agent| agent.enabled && agent.name == role)
+            }) =>
+            {
+                Ok((self.side.id(), String::new()))
+            }
             _ => crate::topology::assignment(db, run, role, self.core.id(), self.side.id()),
         }
     }
@@ -97,11 +119,15 @@ pub fn set<'a>(
     if let Some(model) = model {
         validate(run, provider, model)?;
     }
-    // No dispatchable provider exposes a reasoning effort.
-    ensure!(
-        effort.is_none(),
-        DomainRefusalCode::InvalidReasoningEffort.required(Some(run), "reasoning_effort_supported")
-    );
+    if let Some(level) = effort {
+        let supported = matches!(provider, Provider::ChatGptSubscription)
+            && CHATGPT_SUBSCRIPTION_EFFORTS.contains(&level);
+        ensure!(
+            supported,
+            DomainRefusalCode::InvalidReasoningEffort
+                .required(Some(run), "reasoning_effort_supported")
+        );
+    }
     let tx = db.transaction()?;
     let raw: String = tx
         .query_row(
@@ -214,6 +240,7 @@ fn validate(run: &str, provider: Provider, model: &str) -> Result<()> {
     let valid = match provider {
         Provider::Retired => false,
         Provider::Inkling => model == "inkling-2-mini",
+        Provider::ChatGptSubscription => CHATGPT_SUBSCRIPTION_MODELS.contains(&model),
     };
     ensure!(
         valid,
@@ -273,7 +300,7 @@ pub fn set_service_tier<'a>(
         identifier(tier),
         DomainRefusalCode::InvalidServiceTier.required(Some(run), "service_tier_identifier")
     );
-    if matches!(provider, Provider::Inkling) {
+    if matches!(provider, Provider::Inkling | Provider::ChatGptSubscription) {
         ensure!(
             tier == STANDARD_SERVICE_TIER,
             DomainRefusalCode::UnsupportedServiceTier.required(Some(run), "service_tier_supported")
@@ -329,7 +356,7 @@ pub fn service_tier(
     provider: &str,
     model: Option<&str>,
 ) -> Result<Option<String>> {
-    if provider == "inkling-2-mini" {
+    if provider == "inkling-2-mini" || provider == "chatgpt-subscription" {
         return Ok(Some(STANDARD_SERVICE_TIER.to_owned()));
     }
     Ok(db.query_row(
@@ -342,6 +369,7 @@ pub fn service_tier(
 fn default_model(provider: &str) -> Result<Option<&'static str>> {
     match provider {
         "inkling-2-mini" => Ok(Some("inkling-2-mini")),
+        "chatgpt-subscription" => Ok(Some(CHATGPT_SUBSCRIPTION_DEFAULT_MODEL)),
         "synth-swarms" => Ok(None),
         _ => anyhow::bail!(
             DomainRefusalCode::UnsupportedModelProvider.required(None, "model_provider_supported")
@@ -406,8 +434,8 @@ pub(crate) struct ModelTarget {
     provider: &'static str,
     model: String,
     service_tier: Option<String>,
-    // No dispatchable provider exposes a reasoning effort; legacy snapshots
-    // may carry one, so the field stays optional.
+    // Providers with configurable reasoning effort (chatgpt-subscription) carry their
+    // active effort (or null when using the model default); others omit the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Option<String>>,
 }
@@ -443,9 +471,14 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
                 DomainRefusalCode::ModelTargetProviderRequired
                     .required(Some(run), "model_target_exists")
             })?;
+        let effort = if provider == "chatgpt-subscription" {
+            Some(reasoning_effort(db, run, &role, provider)?)
+        } else {
+            None
+        };
         snapshot.targets.push(ModelTarget {
             service_tier: service_tier(db, run, &role, provider, Some(model))?,
-            effort: None,
+            effort,
             role: role.clone(),
             provider,
             model: model.to_owned(),
@@ -457,4 +490,91 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
         }
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles;
+    use anyhow::Context as _;
+
+    #[test]
+    fn snapshot_reports_effort_for_chatgpt_subscription_and_omits_it_for_inkling() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "models-snapshot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let mut db = crate::journal::open(&dir)?;
+            let run = "models-run";
+            {
+                let tx = db.transaction()?;
+                tx.execute("INSERT INTO runs VALUES(?)", [run])?;
+                tx.execute("INSERT INTO run_state VALUES(?,'active')", [run])?;
+                crate::journal::append_test_fact(&tx, run, "run.started", 0, serde_json::json!({}))?;
+                tx.commit()?;
+            }
+            let profile_json = serde_json::json!({
+                "protocol": 1,
+                "core": "chatgpt-subscription",
+                "side": "inkling-2-mini",
+                "wake": "manual"
+            });
+            profiles::configure(&mut db, run, serde_json::from_value(profile_json.clone())?, None)?;
+            let profile: Profile = serde_json::from_value(profile_json)?;
+            set(
+                &mut db,
+                run,
+                "core",
+                Provider::ChatGptSubscription,
+                Some("gpt-6.2-sol"),
+                Some("high"),
+            )?;
+
+            let snap = snapshot(&db, run, Some(&profile))?;
+            let core = snap
+                .targets
+                .iter()
+                .find(|t| t.role == "core")
+                .context("core target missing")?;
+            let side = snap
+                .targets
+                .iter()
+                .find(|t| t.role == "side")
+                .context("side target missing")?;
+            assert_eq!(core.effort, Some(Some("high".to_owned())));
+            assert_eq!(side.effort, None);
+
+            let core_json = serde_json::to_value(core)?;
+            let side_json = serde_json::to_value(side)?;
+            assert_eq!(core_json.get("effort"), Some(&serde_json::json!("high")));
+            assert_eq!(side_json.get("effort"), None);
+
+            // Clearing explicit effort keeps the field present as null for chatgpt-subscription.
+            set(
+                &mut db,
+                run,
+                "core",
+                Provider::ChatGptSubscription,
+                Some("gpt-6.2-sol"),
+                None,
+            )?;
+            let default_snap = snapshot(&db, run, Some(&profile))?;
+            let default_core = default_snap
+                .targets
+                .iter()
+                .find(|t| t.role == "core")
+                .context("core target missing")?;
+            assert_eq!(default_core.effort, Some(None));
+            let default_core_json = serde_json::to_value(default_core)?;
+            assert_eq!(default_core_json.get("effort"), Some(&serde_json::Value::Null));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
 }

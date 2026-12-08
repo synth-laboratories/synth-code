@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS surface_viewers(
     PRIMARY KEY(run,id),
     FOREIGN KEY(run,source) REFERENCES surface_sources(run,source)
 );";
-const VIEWER_LIMIT: u32 = 64;
+const VIEWER_LIMIT: u32 = engine_core::limits::VIEWER_GRANTS_MAX;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +92,8 @@ pub(crate) fn grant_view(db: &mut Connection, run: &str, grant: ViewGrant) -> Re
             Code::UnknownSource.required(Some(run), "source_registered")
         );
         let count: u32 = tx.query_row(
-            "SELECT count(*) FROM surface_viewers WHERE run=?",
+            // Revoked grants keep their row (the digest stays burned) but no seat.
+            "SELECT count(*) FROM surface_viewers WHERE run=? AND revoked=0",
             [run],
             |row| row.get(0),
         )?;
@@ -152,4 +153,45 @@ pub(crate) fn authorize_view(
         denied
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    fn grant(index: u32, revoke: bool) -> Result<ViewGrant> {
+        Ok(ViewGrant {
+            id: format!("viewer-{index}"),
+            digest: format!("{:x}", Sha256::digest(index.to_be_bytes())),
+            source: SourceId::try_from("job".to_owned()).map_err(anyhow::Error::msg)?,
+            view_id: ViewId::try_from("panel".to_owned()).map_err(anyhow::Error::msg)?,
+            revoke,
+        })
+    }
+
+    #[test]
+    fn revoked_viewers_free_their_seat() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE surface_sources(run TEXT,source TEXT,registration TEXT,seq INTEGER,
+             PRIMARY KEY(run,source));",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(
+            "INSERT INTO surface_sources(run,source,registration,seq) VALUES('run','job','{}',1)",
+            [],
+        )?;
+        for index in 0..VIEWER_LIMIT {
+            grant_view(&mut db, "run", grant(index, false)?)?;
+        }
+        let full = grant_view(&mut db, "run", grant(VIEWER_LIMIT, false)?)
+            .err()
+            .context("a grant past the cap was admitted")?;
+        let refusal = full.downcast_ref::<crate::fault::Refusal>().context("typed refusal")?;
+        assert_eq!(refusal.failed_check, "surface_viewer_grants_lt");
+        grant_view(&mut db, "run", grant(0, true)?)?;
+        grant_view(&mut db, "run", grant(VIEWER_LIMIT, false)?)?;
+        Ok(())
+    }
 }

@@ -67,6 +67,8 @@ def _render_lines(reply, limit):
 
 
 def _render_arguments(view, fact, live, context):
+    from synth_code.views import tier_width
+
     return {
         "view": view,
         "fact": fact,
@@ -75,6 +77,7 @@ def _render_arguments(view, fact, live, context):
         "columns": context.columns,
         "rows": context.rows,
         "selected": context.selected_key,
+        "tier_columns": tier_width(context),
     }
 
 
@@ -188,6 +191,30 @@ def load_public(name):
         description["wire"],
     )
 
+def _allowed_scoped_views(manifest, registration_views, view_id: str) -> frozenset[str]:
+    """Views a scoped viewer grant for ``view_id`` may render.
+
+    Always admits ``view_id`` itself, plus any companion inspector view on the same
+    panel declared in the source registration that consumes a cursor channel emitted
+    by ``view_id`` (for example, ``glyph-job`` -> ``glyph-evidence`` via ``trial``).
+    """
+    granted = next((item for item in manifest.views if item.id == view_id), None)
+    if granted is None:
+        return frozenset()
+    registered = set(registration_views)
+    emitted = set(granted.emits)
+    allowed = {view_id}
+    if emitted:
+        for item in manifest.views:
+            if (
+                item.id in registered
+                and item.panel == granted.panel
+                and emitted.intersection(item.consumes)
+            ):
+                allowed.add(item.id)
+    return frozenset(allowed)
+
+
 def scoped_render_pack(client, source, view, snapshot):
     """Load only the isolated renderer authorized by this native source-view grant."""
     from .backend_environment import PUBLIC_PACKS, bundled_backend, verified_environment
@@ -197,9 +224,11 @@ def scoped_render_pack(client, source, view, snapshot):
     if client.viewer is None or name not in PUBLIC_PACKS or registration["source"] != source:
         return None
     backend = bundled_backend(name)
-    if snapshot.get("render_digest") != backend.digest or view not in registration.get("views", ()):
+    registered_views = tuple(registration.get("views", ()))
+    if snapshot.get("render_digest") != backend.digest or view not in registered_views:
         return None
-    if not any(item.id == view for item in backend.manifest.views):
+    allowed_views = _allowed_scoped_views(backend.manifest, registered_views, view)
+    if view not in allowed_views:
         return None
     if not verified_environment(backend, Path.home() / ".synth-code/plugins/envs"):
         return None
@@ -210,10 +239,10 @@ def scoped_render_pack(client, source, view, snapshot):
             raise BackendRefused("plugin_disabled", "render", "activation_changed")
 
     def render(requested_view, fact, live, context):
-        if requested_view != view:
+        if requested_view not in allowed_views:
             raise BackendRefused("plugin_ui_refused", "render", "scoped_view_required")
         authorize()
-        reply = _invoke(name, "render", _render_arguments(view, fact, live, context))
+        reply = _invoke(name, "render", _render_arguments(requested_view, fact, live, context))
         authorize()
         return _render_lines(reply, context.rows)
 

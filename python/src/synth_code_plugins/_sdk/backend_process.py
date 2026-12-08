@@ -11,31 +11,132 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from .contracts import Permission
 
-__all__ = ["PHASES", "BackendRefused", "invoke_backend"]
+__all__ = ["PHASES", "BackendRefused", "BuildLaneAccess", "DockerAccess", "invoke_backend", "lane_home"]
 
 _MAX_BYTES = 64 * 1024
+# One approved launch's scoped Shoal grant (Hillclimb >= 0.2.1 reads it from this name).
+SCOPED_GRANT_ENV = "SHOAL_API_KEY"
+_SCOPED_GRANT_CHARS_MAX = 4096
+# Symlink hops followed from a venv's `python` to its interpreter (uv: venv -> minor link -> real); lane:linuxq.
+_INTERPRETER_LINK_HOPS_MAX = 8
 # SYN-6385: runtime-backed verbs run twice. ``plan`` replies with one typed
 # operation (raw frame, parsed by the host against runtime_ops); ``project``
 # receives the host's operation_result and replies with the declared result.
 PHASES = ("plan", "project")
 
 
+# A worker's own refusal sentence, carried as ``detail``: bounded and printable only.
+_DETAIL_CHARS = 240
+_UNPRINTABLE = re.compile(r"[^\x20-\x7e]")
+
+
 class BackendRefused(ValueError):
-    def __init__(self, code: str, stage: str, cause: str):
+    """Typed plugin refusal. ``detail`` is the worker's bounded reason, or None when it gave none."""
+
+    def __init__(self, code: str, stage: str, cause: str, detail: str | None = None):
         super().__init__(f"{stage}: {code} ({cause})")
-        self.code, self.stage, self.cause = code, stage, cause
+        self.code, self.stage, self.cause, self.detail = code, stage, cause, detail
 
     def payload(self):
-        return {
+        payload = {
             "service": "plugins",
             "code": self.code,
             "stage": self.stage,
             "cause": self.cause,
         }
+        return payload if self.detail is None else payload | {"detail": self.detail}
+
+
+@dataclass(frozen=True, slots=True)
+class DockerAccess:
+    """The host's resolved Docker CLI and daemon socket for one approved launch spawn.
+
+    ``cli`` is the path every run execs, whose basename stays ``docker`` (a multi-call
+    binary such as OrbStack's ``docker-tools`` dispatches on argv0); its directory is real.
+    ``executable`` is the real file it links to (``cli`` itself when it is not a link), and
+    ``socket`` is a real path. Only ``invoke_backend(docker=...)`` for a pack
+    that declares ``Permission.DOCKER`` can carry one; every other spawn gets neither.
+    """
+
+    cli: Path
+    executable: Path
+    socket: Path
+
+
+@dataclass(frozen=True, slots=True)
+class BuildLaneAccess:
+    """A host build lane for one approved launch spawn: its client binary and service socket.
+
+    ``cli`` and ``socket`` are real paths (symlinks resolved); ``cli_link`` and ``socket_link``
+    are where, relative to ``HOME``, the pack's tools look for them. The spawn's ``HOME``
+    becomes the persistent, host-owned ``<state>.lane-home`` holding those two links: a
+    detached daemon resolves them long after the per-dispatch private directory is gone, and
+    the pack can read it but never write it (it is outside the writable state directory). Only a pack
+    that declares ``Permission.BUILD_LANE`` can carry one; every other spawn gets neither.
+    """
+
+    cli: Path
+    socket: Path
+    cli_link: PurePosixPath
+    socket_link: PurePosixPath
+
+
+LANE_HOME_SUFFIX = ".lane-home"
+
+
+def lane_home(state: Path) -> Path:
+    """The host-owned HOME of a build-lane spawn: a sibling of, never inside, its state."""
+    return state.with_name(state.name + LANE_HOME_SUFFIX)
+
+
+def _plant_lane_home(state: Path, lane: BuildLaneAccess) -> Path:
+    home = lane_home(state)
+    for link, target in ((lane.cli_link, lane.cli), (lane.socket_link, lane.socket)):
+        if link.is_absolute() or ".." in link.parts:
+            raise BackendRefused("plugin_request_invalid", "encode", "build_lane_link")
+        path = home / link
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if any(part.is_symlink() for part in (home, *path.parents) if part.is_relative_to(home)):
+            raise BackendRefused("plugin_request_invalid", "encode", "build_lane_home_redirected")
+        path.unlink(missing_ok=True)
+        path.symlink_to(target)
+    return home
+
+
+# macOS name resolution goes through this socket; an IP-network pack needs it, nothing else.
+_RESOLVER_SOCKET = "/private/var/run/mDNSResponder"
+
+
+def _worker_detail(reported: dict) -> str | None:
+    """The worker's ``cause`` as a single bounded printable line; None when absent or blank."""
+    cause = reported.get("cause")
+    if not isinstance(cause, str) or not cause.strip():
+        return None
+    return _UNPRINTABLE.sub("?", cause.strip())[:_DETAIL_CHARS]
+
+
+def _linked_prefixes(python: Path) -> list[Path]:
+    """Interpreter prefixes the venv's `python` symlink chain passes through under another name.
+
+    uv points a venv at its minor-version link (`cpython-3.13-...` -> `cpython-3.13.18-...`); bwrap
+    binds the real prefix only, so each hop's `<prefix>` must also be bound at its linked name or
+    the exec fails with ENOENT (lane:linuxq, C2 public wheel: glyph `describe` worker_exit).
+    """
+    prefixes: list[Path] = []
+    hop = python.absolute()
+    for _ in range(_INTERPRETER_LINK_HOPS_MAX):
+        if not hop.is_symlink():
+            break
+        hop = (hop.parent / os.readlink(hop)).absolute()
+        prefix = hop.parent.parent
+        if prefix != prefix.resolve() and prefix not in prefixes:
+            prefixes.append(prefix)
+    return prefixes
 
 
 def _command(
@@ -47,6 +148,8 @@ def _command(
     permissions,
     read_paths=(),
     writable_state=True,
+    docker: DockerAccess | None = None,
+    build_lane: BuildLaneAccess | None = None,
 ):
     bootstrap = Path(__file__).with_name("backend_bootstrap.py").resolve()
     network = Permission.NETWORK in permissions
@@ -85,6 +188,11 @@ def _command(
         rules.append(
             f"(allow process-exec (literal {json.dumps(str(python.resolve()))}))"
         )
+        # Every pack may serve and reach Unix sockets in its own state directory only
+        # (a detached daemon's control socket); never any other path.
+        own = json.dumps(str(state))
+        rules.append(f"(allow network-bind (local unix-socket (subpath {own})))")
+        rules.append(f"(allow network-outbound (remote unix-socket (subpath {own})))")
         if spawn:
             rules.extend(
                 [
@@ -95,7 +203,38 @@ def _command(
                 ]
             )
         if network:
-            rules.append("(allow network-outbound)")
+            # IP traffic and the system resolver; no ambient Unix socket (e.g. Docker's).
+            rules.append("(allow network-outbound (remote ip))")
+            rules.append(
+                f"(allow network-outbound (remote unix-socket (path-literal {json.dumps(_RESOLVER_SOCKET)})))"
+            )
+        if docker is not None:
+            cli, sock = json.dumps(str(docker.cli)), json.dumps(str(docker.socket))
+            real = json.dumps(str(docker.executable))
+            rules.extend(
+                [
+                    # Only the approved launch spawn (the one granted Docker) starts Hillclimb's
+                    # daemon, which serves each role effect through a local TCP proxy (live16-gepa8:
+                    # "loopback proxy listener failed" left the proposer in doubt). Seatbelt's
+                    # `local ip` cannot narrow below localhost-or-any, so the spawn scopes it.
+                    '(allow network-bind network-inbound (local ip "localhost:*"))',
+                    f"(allow file-read* (literal {cli}) (literal {real}))",
+                    f"(allow process-exec (literal {cli}) (literal {real}))",
+                    f"(allow file-read* (literal {sock}))",
+                    f"(allow network-outbound (remote unix-socket (path-literal {sock})))",
+                ]
+            )
+        if build_lane is not None:
+            cli, sock = json.dumps(str(build_lane.cli)), json.dumps(str(build_lane.socket))
+            rules.extend(
+                [
+                    f"(allow file-read* (subpath {json.dumps(str(lane_home(state)))}))",
+                    f"(allow file-read* (literal {cli}))",
+                    f"(allow process-exec (literal {cli}))",
+                    f"(allow file-read* (literal {sock}))",
+                    f"(allow network-outbound (remote unix-socket (path-literal {sock})))",
+                ]
+            )
         return [
             "/usr/bin/sandbox-exec",
             "-p",
@@ -104,6 +243,8 @@ def _command(
             "-I",
             "-S",
             "-B",
+            "-X",
+            f"pycache_prefix={private}",
             str(bootstrap),
             module,
             str(python.parent.parent),
@@ -137,6 +278,15 @@ def _command(
     ):
         if Path(path).exists():
             command += ["--ro-bind", str(path), str(path)]
+    for target in _linked_prefixes(python):  # lane:linuxq
+        command += ["--ro-bind", str(target.resolve()), str(target)]
+    if docker is not None:
+        command += ["--ro-bind", str(docker.cli), str(docker.cli)]
+        command += ["--bind", str(docker.socket), str(docker.socket)]
+    if build_lane is not None:
+        command += ["--ro-bind", str(build_lane.cli), str(build_lane.cli)]
+        command += ["--ro-bind", str(lane_home(state)), str(lane_home(state))]
+        command += ["--bind", str(build_lane.socket), str(build_lane.socket)]
     command += ["--bind", str(private), str(private)]
     command += ["--bind" if writable_state else "--ro-bind", str(state), str(state)]
     # Load seccomp before any pack or site initialization.
@@ -155,6 +305,8 @@ def _command(
         "-I",
         "-S",
         "-B",
+        "-X",
+        f"pycache_prefix={private}",
         "/bootstrap.py",
         module,
         str(python.parent.parent),
@@ -177,8 +329,19 @@ def invoke_backend(
     writable_state=True,
     phase: str | None = None,
     operation_result: dict | None = None,
+    scoped_grant: str | None = None,
+    docker: DockerAccess | None = None,
+    build_lane: BuildLaneAccess | None = None,
 ):
     """Run one sandboxed dispatch.
+
+    ``docker`` is the host's Docker CLI and socket for one owner-approved launch of a
+    pack that declares ``Permission.DOCKER`` (and ``subprocess``); the spawn gets
+    ``DOCKER_HOST`` naming that socket and the CLI's directory on ``PATH``.
+
+    ``scoped_grant`` is one owner-approved launch's minted Shoal session token. It is
+    added as ``SHOAL_API_KEY`` to this spawn's environment only; no other dispatch
+    and no ambient variable ever carries it.
 
     With ``phase=None`` the request is sent unchanged and the reply's ``result``
     object is returned (pre-SYN-6385 behavior). With ``phase="plan"`` the raw reply
@@ -201,6 +364,10 @@ def invoke_backend(
         raise BackendRefused("plugin_request_invalid", "encode", "operation_result_phase")
     if not re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", module, re.ASCII):
         raise BackendRefused("plugin_backend_invalid", "launch", "module_name")
+    if docker is not None and not {Permission.DOCKER, Permission.SUBPROCESS} <= set(permissions):
+        raise BackendRefused("plugin_request_invalid", "encode", "docker_undeclared")
+    if build_lane is not None and not {Permission.BUILD_LANE, Permission.SUBPROCESS} <= set(permissions):
+        raise BackendRefused("plugin_request_invalid", "encode", "build_lane_undeclared")
     encoded = json.dumps(request, allow_nan=False).encode()
     if len(encoded) > _MAX_BYTES:
         raise BackendRefused("plugin_request_invalid", "encode", "request_size")
@@ -213,9 +380,29 @@ def invoke_backend(
             "TMPDIR": str(private),
             "XDG_CACHE_HOME": str(private),
             "PATH": "/usr/bin:/bin",
-            "LANG": "C",
-            "LC_ALL": "C",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            # A spawned interpreter (no `-I`) neither writes nor reads bytecode caches in
+            # the sealed environment; the worker itself gets the same via `-B -X`.
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(private),
         }
+        if scoped_grant is not None:
+            if (
+                not isinstance(scoped_grant, str)
+                or not 0 < len(scoped_grant) <= _SCOPED_GRANT_CHARS_MAX
+                or not scoped_grant.isprintable()
+                or not scoped_grant.isascii()
+            ):
+                raise BackendRefused("plugin_request_invalid", "encode", "scoped_grant")
+            environment[SCOPED_GRANT_ENV] = scoped_grant
+        if docker is not None:
+            environment["DOCKER_HOST"] = f"unix://{docker.socket}"
+            environment["PATH"] = f"{docker.cli.parent}:{environment['PATH']}"
+        if build_lane is not None and writable_state:
+            environment["HOME"] = str(_plant_lane_home(state, build_lane))
+        elif build_lane is not None:
+            raise BackendRefused("plugin_request_invalid", "encode", "build_lane_read_only")
         command = _command(
             python.absolute(),
             base.resolve(),
@@ -225,6 +412,8 @@ def invoke_backend(
             permissions,
             read_paths,
             writable_state,
+            docker,
+            build_lane,
         )
         with tempfile.TemporaryFile(dir=private) as input_file:
             input_file.write(encoded)
@@ -297,7 +486,10 @@ def _exchange(command, environment, private, input_file, timeout, *, raw=False):
         code = reply["error"].get("code")
         safe = isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
         raise BackendRefused(
-            "plugin_backend_refused", "backend", code if safe else "worker_refusal"
+            "plugin_backend_refused",
+            "backend",
+            code if safe else "worker_refusal",
+            _worker_detail(reply["error"]),
         )
     if raw:
         return bytes(data)

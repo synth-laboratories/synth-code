@@ -186,6 +186,7 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::Trace { .. }
             | Command::Preview { .. }
             | Command::Documents { .. }
+            | Command::Playbook { .. } // lane:playbook2
             | Command::Read { .. } => true,
             Command::UiManage(_)
             | Command::AgentUiOwner(_)
@@ -450,6 +451,7 @@ pub fn apply_writer(
     }
     match request.command {
         Command::SubmitInput(submission) => {
+            if submission.target.0 != "core" { crate::edition::require_for_run(db, run, crate::edition::EditionFeature::Subagents)?; } // lane:pubedition: side targets need the subagents pack in public
             return Ok(CommandReply::from(crate::input_queue::submit(
                 db, run, submission,
             )?));
@@ -462,6 +464,8 @@ pub fn apply_writer(
         _ => (),
     }
     validate_run_policy(db, &request)?;
+    if let Command::GlyphRegister(glyph) = &request.command { return crate::glyph_bridge::register_op::handle(db, run, glyph); } // lane:glyph2
+    if let Command::MemoryReadRecord(read) = &request.command { return crate::memory_read_op::handle(db, run, read); } // SYN-6247
     if crate::surface::is_command(&request.command) {
         return crate::surface::write(db, run, request.command, surfaces);
     }
@@ -615,6 +619,7 @@ pub fn apply_writer(
         | Command::PutInputBlob { .. }
         | Command::Revise { .. }
         | Command::Documents { .. }
+        | Command::Playbook { .. } // lane:playbook2
         | Command::Cancel { .. }
         | Command::TurnLive { .. }
         | Command::ReadBlob { .. }
@@ -625,6 +630,8 @@ pub fn apply_writer(
         | Command::RexLookupView { .. }
         | Command::RexCloseView { .. }
         | Command::SourceRegister(_)
+        | Command::GlyphRegister(_) // lane:glyph2
+        | Command::MemoryReadRecord(_) // SYN-6247
         | Command::SourceFact(_)
         | Command::SourceFrame(_)
         | Command::SourceHealth(_)
@@ -792,6 +799,12 @@ pub(crate) struct EffectPreview {
     pub(crate) before_content: Option<String>,
     pub(crate) digest: String,
     pub(crate) phase: String,
+    /// The effect's `files::Action` (`create`, `memory_adopt`, ...) so a pack can verify the
+    /// approved effect is its own kind before applying it.
+    pub(crate) action: Option<String>,
+    /// The settled delivery receipt recorded in `file_actions.output`, when non-null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output: Option<Box<serde_json::value::RawValue>>,
 }
 
 pub struct ProposalInput<'a> {

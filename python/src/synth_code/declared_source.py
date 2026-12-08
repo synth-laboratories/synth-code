@@ -1,0 +1,101 @@
+"""Registered sources that no loaded pack renders: shown through their declared views (SYN-6462).
+
+``panel_update`` (src/agent_tools/panel.rs) admits a mount on any registered source whose registration declares the
+view, whatever its plugin. The plugin host renders only sources a bundled pack declares, so such a panel drew
+``[unavailable] Source missing`` although the source was registered and fed. This module keeps the runtime's
+contract on the terminal side: a registered source without a pack is a :class:`DeclaredSource`, and a mount of one of
+its declared views renders the source's latest data as plain metrics:
+
+- the latest ``source.fact`` payload's scalar fields, and
+- the Glyph bridge's folded metrics (``glyph.event`` kind ``metric``) for a stream of the same id, which is how
+  ``panel::read_source`` reads that source's progress.
+
+A ``glyph.event`` of kind ``source.stalled`` marks the source stale; ``source.ended`` marks it ended (stale too: no
+more data will come). No pack-specific rendering happens here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from .limits import LIMITS
+from .views import Health, SourceSnapshot
+from .views.primitives import Metric, Metrics
+
+_METRICS_MAX = LIMITS.plugin_host_declared_metrics_max
+_LABEL_CHARS_MAX = LIMITS.plugin_host_identity_chars_max
+
+# Glyph bridge kinds (src/glyph_bridge) this fold reads; every other glyph.event kind leaves the source unchanged.
+GLYPH_METRIC = "metric"
+GLYPH_STALLED = "source.stalled"
+GLYPH_ENDED = "source.ended"
+
+
+def _scalar(value: object) -> bool:
+    return isinstance(value, (int, float, str)) and not isinstance(value, bool)
+
+
+@dataclass(slots=True)
+class DeclaredSource:
+    """One registered source no pack renders; ``views`` are the view ids its registration declares."""
+
+    views: frozenset[str]
+    sequence: int = 0
+    health: Health = Health.CONNECTED
+    metrics: dict[str, Any] = field(default_factory=dict)
+    omitted: set[str] = field(default_factory=set)
+
+    @classmethod
+    def from_registration(cls, payload: dict[str, Any]) -> DeclaredSource | None:
+        """``None`` when the registration declares no view: nothing could ever be mounted on it."""
+        views = payload.get("views")
+        if not isinstance(views, list):
+            return None
+        declared = frozenset(view for view in views if isinstance(view, str) and view)
+        return cls(declared) if declared else None
+
+    def _put(self, name: object, value: object) -> None:
+        if not isinstance(name, str) or not name or not _scalar(value):
+            return
+        label = name[:_LABEL_CHARS_MAX]
+        if label not in self.metrics and len(self.metrics) >= _METRICS_MAX:
+            # drop_flagged: the first names keep their rows; the snapshot counts the rest.
+            if len(self.omitted) < _METRICS_MAX:
+                self.omitted.add(label)
+            return
+        self.metrics[label] = value
+
+    def fact(self, payload: object, sequence: int) -> None:
+        """A journaled ``source.fact``: its scalar fields (one level of nesting) become rows."""
+        if not isinstance(payload, dict) or sequence <= self.sequence:
+            return
+        for key, value in payload.items():
+            if isinstance(value, dict):
+                for inner, item in value.items():
+                    self._put(key if inner == "value" else f"{key}.{inner}", item)
+            else:
+                self._put(key, value)
+        self.sequence = sequence
+        self.health = Health.CONNECTED
+
+    def glyph(self, payload: dict[str, Any], sequence: int) -> None:
+        """One Glyph bridge fact for the stream of this source's id."""
+        kind = payload.get("kind")
+        if kind == GLYPH_METRIC:
+            ids, values = payload.get("ids"), payload.get("values")
+            if isinstance(ids, dict) and isinstance(values, dict):
+                self._put(ids.get("name"), values.get("last"))
+                self.health = Health.CONNECTED
+        elif kind in (GLYPH_STALLED, GLYPH_ENDED):
+            self.health = Health.STALE
+        else:
+            return
+        self.sequence = max(self.sequence + 1, sequence)
+
+    def snapshot(self) -> SourceSnapshot:
+        """Rows in first-seen order; no data yet is the engine's own ``No data`` row."""
+        items = tuple(Metric(label, value) for label, value in self.metrics.items())
+        if self.omitted:
+            items += (Metric("metrics omitted", len(self.omitted)),)
+        return SourceSnapshot(self.sequence, Metrics(items) if items else None, self.health)

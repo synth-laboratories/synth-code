@@ -6,9 +6,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import copy
-from dataclasses import replace
 
-from .activity_grouping import ToolRows, group_activity
+from .activity_grouping import AutoEffectRows, ToolRows, group_activity
 from .render_types import Row
 
 ROW_CHUNK = 256
@@ -167,6 +166,7 @@ class Frame:
         self.tools = {}
         self.children = defaultdict(set)
         self._tool_blocks = {}
+        self._auto_effect_blocks: dict[int, AutoEffectRows] = {}
         self.tool_revision = 0
         self._group_key = None
         self._group_overlay = None
@@ -179,7 +179,7 @@ class Frame:
         if start == 0:
             # A full rebuild drops every record at once instead of popping per block.
             self.rows = RowBuffer()
-            if self.tools:
+            if self.tools or self._auto_effect_blocks:
                 self.tool_revision += 1
             self.blocks.clear()
             self.block_rows.clear()
@@ -188,6 +188,7 @@ class Frame:
             self.tools.clear()
             self.children.clear()
             self._tool_blocks.clear()
+            self._auto_effect_blocks.clear()
             del self.checkpoints[1:]
             return
         if row < len(self.rows):
@@ -198,6 +199,8 @@ class Frame:
             if span is not None and span[0] >= row:
                 self.block_rows.pop(sequence)
                 self._anchors.pop()
+            if self._auto_effect_blocks.pop(index, None) is not None:
+                self.tool_revision += 1
             if key is not None:
                 self.tool_rows.pop(key, None)
                 anchor = self._tool_blocks.pop(index, None)
@@ -216,7 +219,7 @@ class Frame:
         """Start an empty frame; return the earlier one, whose records stay intact."""
         earlier = copy(self)
         self.rows = RowBuffer()
-        if self.tools:
+        if self.tools or self._auto_effect_blocks:
             self.tool_revision += 1
         self.checkpoints = self.checkpoints[:1]
         self.blocks = []
@@ -226,6 +229,7 @@ class Frame:
         self.tools = {}
         self.children = defaultdict(set)
         self._tool_blocks = {}
+        self._auto_effect_blocks = {}
         return earlier
 
     def splice(self, earlier, first, stop):
@@ -248,8 +252,14 @@ class Frame:
         own_tool_rows, own_tool_blocks, own_tools, children = (
             self.tool_rows, self._tool_blocks, self.tools, self.children,
         )
+        earlier_effects, own_effects = earlier._auto_effect_blocks, self._auto_effect_blocks
         shifted = False
         for index, (_, key) in enumerate(entries, first):
+            if (effect := earlier_effects.get(index)) is not None:
+                own_effects[index] = (
+                    effect if not shift else AutoEffectRows(effect.turn, effect.start + shift, effect.stop + shift)
+                )
+                shifted = True
             if key is None:
                 continue
             if (tool_row := tool_rows.get(key)) is not None:
@@ -260,6 +270,7 @@ class Frame:
                 own_tool_blocks[index] = anchor
                 own_tools[anchor] = tool if not shift else ToolRows(
                     anchor, tool.parent, tool.kind, tool.handled, tool.start + shift, tool.stop + shift,
+                    settled=tool.settled,
                 )
                 if tool.parent is not None:
                     children[tool.parent].add(anchor)
@@ -289,11 +300,31 @@ class Frame:
         if tool.parent is not None:
             self.children[tool.parent].add(tool.anchor)
 
-    def group_overlay(self, groups, width):
-        key = groups, width, self.tool_revision
+    def set_auto_effect(self, index: int, effect: AutoEffectRows) -> None:
+        self.tool_revision += 1
+        self._auto_effect_blocks[index] = effect
+
+    def group_overlay(
+        self, groups, width, *, consolidate_tools: bool = False,
+        expanded_auto_groups: frozenset[str] = frozenset(),
+    ):
+        key = groups, width, self.tool_revision, consolidate_tools, expanded_auto_groups
         rows = RowPrefix(self.rows)
         if key != self._group_key:
-            hidden, insertions = group_activity(rows, self.group_tools(groups), groups, width)
+            tools = (
+                sorted(self.tools.values(), key=lambda tool: tool.start)
+                if consolidate_tools
+                else self.group_tools(groups)
+            )
+            hidden, insertions = group_activity(
+                rows,
+                tools,
+                groups,
+                width,
+                consolidate_tools=consolidate_tools,
+                expanded_auto_groups=expanded_auto_groups,
+                auto_effects=tuple(self._auto_effect_blocks.values()) if consolidate_tools else (),
+            )
             self._group_overlay = RowOverlay(rows, hidden, insertions)
             self._group_key = key
         return self._group_overlay.with_rows(rows)
@@ -449,8 +480,14 @@ class AdjustedAnchors(Mapping):
         return bool(self._anchors)
 
 
-def grouped_frame(frame, groups, width):
-    overlay = frame.group_overlay(groups, width)
+def grouped_frame(
+    frame, groups, width, *, consolidate_tools: bool = False,
+    expanded_auto_groups: frozenset[str] = frozenset(),
+):
+    overlay = frame.group_overlay(
+        groups, width, consolidate_tools=consolidate_tools,
+        expanded_auto_groups=expanded_auto_groups,
+    )
     return (
         overlay,
         AdjustedAnchors(frame.block_rows, overlay, span=True),

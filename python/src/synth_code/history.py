@@ -6,9 +6,12 @@ import json
 
 from .blobs import read_blob
 from .history_wire import read_event, read_scoped_event, steering_receipt
+from .limits import LIMITS
 from .research_trace import PolicyTrace, seed_lines
 
 __all__ = [
+    "EVENT_PAGE_MAX",
+    "HistoryPagerRefused",
     "completed_receipt",
     "events",
     "explain_seed",
@@ -20,15 +23,35 @@ __all__ = [
 ]
 
 
-def events(client, after=0, until=None):
+# Client pages hold 50 events; 200k pages cover 10M events, far beyond any run journal.
+EVENT_PAGE_MAX = LIMITS.history_event_pages_max
+
+
+class HistoryPagerRefused(ValueError):
+    """The event pager stopped because the journal did not make forward progress."""
+
+    def __init__(self, code: str, cursor: int):
+        super().__init__(f"history.events: {code} at cursor {cursor}")
+        self.code = code
+        self.cursor = cursor
+
+
+def events(client, after=0, until=None, *, page_max: int = EVENT_PAGE_MAX):
     if after < 0 or (until is not None and until < after):
         raise ValueError("Invalid cursor")
-    while page := client.page(after):
+    for _ in range(page_max):
+        page = client.page(after)
+        if not page:
+            return
         for event in page:
+            if event["seq"] <= after:
+                # A page that does not advance the cursor would repeat forever.
+                raise HistoryPagerRefused("history_cursor_stalled", after)
             if until is not None and event["seq"] > until:
                 return
+            after = event["seq"]
             yield event
-        after = page[-1]["seq"]
+    raise HistoryPagerRefused("history_page_limit", after)
 
 
 def query(client, *, after=0, actor=None, turn=None, cause=None, until=None):

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TextIO
 
 from .legacy_history import publish_archive, write_entry, write_header
+from .limits import LIMITS
 
 __all__ = [
     "ArtifactProblem",
@@ -49,9 +50,9 @@ __all__ = [
 
 JOURNAL_STREAM = "local:Runtime:main"
 EVENT_TYPE = "synth_code.event.v1"
-_MAX_EVENT_BYTES = 64 * 1024
-_MAX_EVENTS = 100_000
-_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+_MAX_EVENT_BYTES = LIMITS.v001_history_event_bytes_max
+_MAX_EVENTS = LIMITS.v001_history_events_max
+_MAX_ARTIFACT_BYTES = LIMITS.v001_history_artifact_bytes_max
 _EVENT_COLUMNS = ("stream", "sequence", "body", "digest")
 _STREAM_COLUMNS = ("id", "head")
 

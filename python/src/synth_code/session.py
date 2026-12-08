@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from . import edition, native
 from .client import Client, Rejected
+from .limits import LIMITS
 
 
 def state_for(workspace):
@@ -84,8 +85,8 @@ def connect(client, target, profile):
         client.send("configure", profile=profile)
 
 
-DAEMON_STARTUP_TIMEOUT_SECONDS = 5.0
-DAEMON_CONNECT_RETRY_SECONDS = 0.05
+DAEMON_STARTUP_TIMEOUT_SECONDS = LIMITS.daemon_startup_timeout_seconds
+DAEMON_CONNECT_RETRY_SECONDS = LIMITS.daemon_connect_retry_seconds
 
 
 def _writer_held(state):
@@ -156,8 +157,8 @@ def starter():
     return json.loads(Path(__file__).with_name("starter.json").read_text())
 
 
-USER_MESSAGE_BYTES_MAX = 2048
-INPUT_COMPLETION_TIMEOUT_SECONDS = 910
+USER_MESSAGE_BYTES_MAX = LIMITS.user_message_bytes_max
+INPUT_COMPLETION_TIMEOUT_SECONDS = LIMITS.input_completion_timeout_seconds
 
 
 def validate_message(text):

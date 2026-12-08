@@ -1,6 +1,7 @@
 //! SQLite projection of the versioned effect journal.
 
-use super::file_authority::{CountReceipt, FileWitness};
+use super::file_authority::FileWitness;
+use serde_json::value::RawValue;
 use crate::domain_refusal::DomainRefusalCode;
 use crate::fault::CheckValue;
 use crate::files::Action;
@@ -51,8 +52,10 @@ struct VersionedWitness {
 }
 
 pub(super) struct Resolution<'a> {
-    pub output: Option<CountReceipt>,
+    pub output: Option<Box<RawValue>>,
     pub failure: Option<&'a str>,
+    /// lane:refusecause: the adapter's typed refusal; the fact names it only when present.
+    pub refusal: Option<&'a crate::effect_refusal::EffectRefusal>,
 }
 
 struct EffectRow {
@@ -190,7 +193,7 @@ impl FileEffect {
         Ok(Some(decoded.file))
     }
 
-    pub fn output(&self) -> Result<Option<CountReceipt>> {
+    pub fn output(&self) -> Result<Option<Box<RawValue>>> {
         let Some(encoded) = self.output_json.as_deref() else {
             return Ok(None);
         };
@@ -235,7 +238,13 @@ pub(crate) fn propose(
         bytes <= MAX_EDIT_BYTES,
         DomainRefusalCode::EditTooLarge.limit(Some(run), "edit_bytes_lte", MAX_EDIT_BYTES, bytes)
     );
-    let revision_required = action != Action::Create;
+    if action.is_research() {
+        ensure!(
+            matches!(&origin, ProposalOrigin::Turn { actor, .. } if *actor == "core"),
+            code.required(Some(run), "research_effect_requires_core_turn")
+        );
+    }
+    let revision_required = matches!(action, Action::Replace | Action::CountBytes);
     let revision_provided = before.is_some();
     ensure!(
         revision_required == revision_provided,
@@ -382,7 +391,22 @@ pub(super) fn append_change(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
 ) -> Result<u64> {
-    persist_change(transaction, previous, change, resolution, None)
+    persist_change(transaction, previous, change, resolution, None, "local_owner")
+}
+
+#[cfg(not(feature = "public-edition"))]
+pub(super) fn append_yolo_approve(
+    transaction: &Transaction,
+    previous: &FileEffect,
+) -> Result<u64> {
+    persist_change(
+        transaction,
+        previous,
+        &EffectChange::Approve,
+        None,
+        None,
+        "yolo_policy",
+    )
 }
 
 pub(super) fn append_denied_by_cancellation(
@@ -397,6 +421,7 @@ pub(super) fn append_denied_by_cancellation(
         &EffectChange::Deny,
         None,
         Some(Cancellation { cause, operation }),
+        "local_owner",
     )
 }
 
@@ -411,6 +436,7 @@ fn persist_change(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
     cancelled: Option<Cancellation<'_>>,
+    decision_actor: &str,
 ) -> Result<u64> {
     let next = previous.state.advance(change)?;
     let operation = &previous.operation;
@@ -457,6 +483,9 @@ fn persist_change(
         "cancelled_by": cancelled.as_ref().map(|cause| cause.operation),
         "previous_effect_seq": previous.cursor,
     });
+    if let Some(typed) = resolution.as_ref().and_then(|resolution| resolution.refusal) {
+        payload["refusal"] = serde_json::to_value(typed)?; // lane:refusecause
+    }
     if matches!(change, EffectChange::Approve | EffectChange::Deny) {
         // Decision facts name who decided, when, and what, so history needs no join.
         let at: String = transaction.query_row(
@@ -464,7 +493,7 @@ fn persist_change(
             [],
             |row| row.get(0),
         )?;
-        let decider = if cancelled.is_some() { "engine" } else { "local_owner" };
+        let decider = if cancelled.is_some() { "engine" } else { decision_actor };
         let fields = payload
             .as_object_mut()
             .context("effect_payload_object_required")?;

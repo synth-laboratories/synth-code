@@ -1,0 +1,17 @@
+{
+  "tool": "agent_revise",
+  "actor": "side",
+  "arguments": {"agent":"advisor","revision":{"field":"tools","value":["notify_user"]},"reason":"more"},
+  "diff": [
+    {
+      "entry": "advisor",
+      "field": "tools",
+      "before": [
+        "read_journal"
+      ],
+      "after": [
+        "notify_user"
+      ]
+    }
+  ]
+}

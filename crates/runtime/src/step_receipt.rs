@@ -80,6 +80,18 @@ pub(crate) struct StepReceipt {
     pub(crate) fixture: bool,
     pub(crate) history_verified: bool,
     pub(crate) function_calls: Vec<FunctionCallRequest>,
+    /// Which credential a side step presented (SYN-6436 per-role grants). Absent means the
+    /// adapter declared no lane: it presents the one shared credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_lane: Option<crate::credential_gate::CredentialLaneReport>,
+    /// Which credential the run's delegate lane presents (SYN-6436 credlanes): reported on
+    /// every role's receipt, like `credential_lane`. Absent means one shared credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delegate_lane: Option<crate::credential_gate::CredentialLaneReport>,
+    /// The transport's wait for sibling settles after a refused budget carve (budget402).
+    /// Set by the runtime, never by the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_wait: Option<crate::budget_settle::BudgetSettleWait>,
 }
 
 /// The text-only receipt a faulted step carries as `partial_receipt`. It never
@@ -132,6 +144,7 @@ impl PartialStepReceipt {
 #[derive(Clone, Debug)]
 pub(crate) struct ExpectedStep {
     pub(crate) provider: DispatchProvider,
+    pub(crate) model: String,
     pub(crate) step: u32,
     /// `shoal.py` `step_idempotency_key(identity, step)`, journaled at `step.requested`.
     pub(crate) request_idempotency_key: String,
@@ -143,7 +156,7 @@ pub(crate) struct ExpectedStep {
 pub(crate) enum StepRefusal {
     Malformed { cause: String },
     ProviderMismatch { expected: DispatchProvider, actual: DispatchProvider },
-    ModelMismatch { actual: String },
+    ModelMismatch { expected: String, actual: String },
     StepMismatch { expected: u32, actual: u32 },
     IdempotencyKeyMismatch,
     MissingTurn,
@@ -162,8 +175,8 @@ impl fmt::Display for StepRefusal {
                 f,
                 "step_receipt_provider_mismatch: expected {expected:?}, actual {actual:?}"
             ),
-            Self::ModelMismatch { actual } => {
-                write!(f, "step_receipt_model_mismatch: {STEP_MODEL} required, actual {actual}")
+            Self::ModelMismatch { expected, actual } => {
+                write!(f, "step_receipt_model_mismatch: {expected} required, actual {actual}")
             }
             Self::StepMismatch { expected, actual } => {
                 write!(f, "step_receipt_step_mismatch: expected {expected}, actual {actual}")
@@ -223,8 +236,9 @@ pub(crate) fn admit_step(
             actual: receipt.provider,
         });
     }
-    if receipt.model != STEP_MODEL {
+    if receipt.model != expected.model {
         return Err(StepRefusal::ModelMismatch {
+            expected: expected.model.clone(),
             actual: receipt.model,
         });
     }
@@ -324,6 +338,7 @@ pub(crate) mod tests {
     pub(crate) fn expect(step: u32) -> ExpectedStep {
         ExpectedStep {
             provider: DispatchProvider::Inkling,
+            model: STEP_MODEL.to_owned(),
             step,
             request_idempotency_key: KEY.to_owned(),
             byte_limit: 64 * 1024,

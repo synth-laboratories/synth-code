@@ -17,7 +17,9 @@ from .protocol import Event
 from .render_types import PanelState
 from .renderer_events import EventKind, RenderEvent, render_event
 from .research_events import research_event
+from .turn_status import JournalConnection
 from .view import InputHistory
+from .wire import FrameType, WireRefusal, decode_frame, history_rows
 
 __all__ = ["JOURNAL_ERRORS", "TerminalJournal"]
 
@@ -39,6 +41,7 @@ class TerminalJournal:
         self.panels = panels
         self.subscription = subscription
         self.connection_status = ""
+        self.connection = JournalConnection.CONNECTING
         self.live_revision = 0
         self.cursor = 0
         self.history_at: int | None = None
@@ -55,27 +58,38 @@ class TerminalJournal:
         self.notification_floor: int | None = None
 
     def update(self, status: str, steering_operation: str | None, surface_listener=lambda _: None) -> tuple[str, str]:
-        for frame in self.subscription.drain():
+        for raw in self.subscription.drain():
+            decoded = decode_frame(raw)
+            if isinstance(decoded, WireRefusal):
+                status = self._refuse(decoded)
+                continue
+            frame = decoded.body
             surface_listener(frame)
-            kind = frame["type"]
-            if kind in {"disconnected", "refused", "resyncing"}:
+            kind = decoded.type
+            if kind in (FrameType.DISCONNECTED, FrameType.REFUSED, FrameType.RESYNCING):
+                self.connection = (
+                    JournalConnection.RESYNCING
+                    if kind is FrameType.RESYNCING
+                    else JournalConnection.DISCONNECTED
+                )
                 self.connection_status = (
                     "Resyncing journal…"
-                    if kind == "resyncing"
+                    if kind is FrameType.RESYNCING
                     else f"Read journal after #{self.cursor} · {frame['error']}"
                 )
                 self.live.reset_live()
                 self.live_revision += 1
-            elif kind == "history":
+            elif kind is FrameType.HISTORY:
                 history = frame["history"]
                 status = self._seed(history, frame["state"], status, steering_operation)
                 if self.client.viewer is None:
                     self.notification_floor = self.cursor
-            elif kind == "caught_up":
+            elif kind is FrameType.CAUGHT_UP:
+                self.connection = JournalConnection.LIVE
                 self.connection_status = ""
                 if self.client.viewer is None and self.notification_floor is None:
                     self.notification_floor = self.cursor
-            elif kind == "live":
+            elif kind is FrameType.LIVE:
                 try:
                     self.live.observe_live(frame["frame"], self.cursor)
                     self.panels.observe_live(frame["frame"])
@@ -83,42 +97,75 @@ class TerminalJournal:
                     self.live.reset_live()
                     self.connection_status = f"Live transcript after #{self.cursor} · {error}"
                 self.live_revision += 1
-            elif kind == "event":
+            elif kind is FrameType.EVENT:
+                if frame["event"]["seq"] <= self.cursor:
+                    # A replay after a resync re-sends events already applied; applying
+                    # one again would duplicate its transcript rows.
+                    continue
                 status = self._observe(frame["event"], status, steering_operation)
         return status, self.connection_status
+
+    def _refuse(self, refusal: WireRefusal) -> str:
+        """Show a refused frame as a timeline row; the stream continues past it."""
+        if refusal.type is FrameType.LIVE:
+            self.live.reset_live()
+            self.live_revision += 1
+            self.connection_status = f"Live transcript after #{self.cursor} · {refusal.label}"
+            return self.connection_status
+        sequence = refusal.sequence if refusal.sequence is not None else self.cursor
+        self.cursor = max(self.cursor, sequence)
+        self.timeline.append(render_event({
+            "seq": sequence,
+            "kind": EventKind.WIRE_REFUSED.value,
+            "turn": None,
+            "payload": {
+                "label": refusal.label,
+                "fault": refusal.fault.value,
+                "path": refusal.path,
+                "event_kind": refusal.kind,
+            },
+        }))
+        return refusal.label
 
     def _seed(self, history, state, status: str, steering_operation: str | None) -> str:
         self.history_at = history["cursor"]
         self.history_before = history.get("before")
-        rows = {event["seq"]: event for event in history["rows"]}
-        rows.update((event["seq"], event) for event in history["active_turns"])
-        rows.update((event["seq"], event) for event in history["approvals"])
-        if (workflow := state["workflow_event"]) is not None:
-            rows[workflow["seq"]] = workflow
-        blocks = {block["seq"]: block for block in history["transcript"]}
-        blocks.update((block["seq"], block) for block in history["open_tools"])
+        seeded = history_rows(history, state)
+        for refusal in seeded.refused:
+            status = self._refuse(refusal)
+        rows, blocks = seeded.events, seeded.blocks
         for sequence in sorted(rows.keys() | blocks.keys()):
             event, block = rows.get(sequence), blocks.get(sequence)
+            change = {"cursor": sequence, "display": True, "upsert": block}
             if event is not None:
                 if block is not None:
-                    event = {**event, "history_change": {
-                        "cursor": sequence, "display": True, "upsert": block,
-                    }}
-                status = self._observe(event, status, steering_operation)
+                    event = {**event, "history_change": change}
             else:
                 # An active tool can outlive the initial display page.
-                payload = {**block, "kind": block["tool_kind"]}
                 event = {
-                    "seq": sequence, "kind": "tool.started", "turn": block["turn"],
-                    "payload": payload, "run": history["run"], "cause": 0,
-                    "history_change": {"cursor": sequence, "display": True, "upsert": block},
+                    "seq": sequence, "kind": "tool.started", "turn": block.get("turn"),
+                    "payload": {**block, "kind": block.get("tool_kind")},
+                    "run": history["run"], "cause": 0, "history_change": change,
                 }
+            decoded = decode_frame({"type": FrameType.EVENT.value, "event": event})
+            if isinstance(decoded, WireRefusal):
+                status = self._refuse(decoded)
+            elif rows.get(sequence) is not None:
+                status = self._observe(event, status, steering_operation)
+            else:
                 self.timeline.append(render_event(event))
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
         for target in state["model_targets"]:
             role, provider, model = target["role"], target["provider"], target["model"]
+            existing = self.models.get((role, provider))
+            if (
+                "effort" not in target
+                and existing is not None
+                and existing.get("effort") is not None
+            ):
+                target = {**target, "effort": existing["effort"]}
             self.models[role, provider] = target
             if tier := target.get("service_tier"):
                 self.service_tiers[role, provider, model] = tier

@@ -8,6 +8,8 @@ from threading import Event as StopSignal
 from .edition import Edition, edition_from_initialize
 from .history_generated import DurableEvent, HistorySnapshot
 from .history_wire import message_text, read_event, read_history
+from .limits import LIMITS
+from .playbook_history import PlaybookHistory, read_playbook_history
 from .protocol import Event
 from .transport import CommandCapacity, Connection
 
@@ -56,7 +58,7 @@ class Client:
             subscription.close()
 
     def page(self, after: int) -> list[Event]:
-        events = self.send("events", after=after, limit=50)["events"]
+        events = self.send("events", after=after, limit=LIMITS.client_event_page_rows)["events"]
         if self.viewer is None:
             for event in events:
                 read_event(event, self.run)
@@ -74,6 +76,12 @@ class Client:
         _, history = self._snapshot(at=at, before=before)
         return history
 
+    def playbook(self, agent: str) -> PlaybookHistory:
+        """The ``agent.playbook`` revisions of side agent ``agent``, oldest first."""
+        if not isinstance(agent, str) or not agent:
+            raise ValueError("Playbook read requires an agent name")
+        return read_playbook_history(self.send("playbook", agent=agent))
+
     def _connection(self):
         with self._lock:
             if self._closed:
@@ -86,14 +94,14 @@ class Client:
                         transport.request(
                             "initialize",
                             {
-                                "client_version": "0.0.2",
+                                "client_version": "0.0.3",
                                 "capabilities": [
                                     "subscribe",
                                     "live_frames",
                                     "multiplexed_commands",
                                 ],
                             },
-                            timeout=5,
+                            timeout=LIMITS.client_hello_timeout_seconds,
                         )
                     )
                     if (
@@ -116,7 +124,7 @@ class Client:
             return self._transport
 
     def send(self, op, **fields):
-        timeout = 910 if op == "turn" else 12
+        timeout = {"turn": 910, "execute": 55}.get(op, 12)
         connection = self._connection()
         if op == "source.register" and "agent_ui_views" not in self.capabilities:
             fields.pop("views", None)
@@ -236,7 +244,7 @@ def _rejection(frame):
     return Rejected(error, refusal=refusal, fault=fault)
 
 
-SUBSCRIPTION_BATCH = 32
+SUBSCRIPTION_BATCH = LIMITS.client_subscription_batch_events
 
 
 class Subscription:
@@ -328,14 +336,14 @@ class Subscription:
                     fields = {"after": self._cursor}
                     if self._client.terminal_policy is not None and "agent_ui" in self._client.capabilities:
                         fields["agent_ui"] = self._client.terminal_policy
-                    _result(transport.request("subscribe", fields, timeout=12))
+                    _result(transport.request("subscribe", fields, timeout=LIMITS.client_subscribe_timeout_seconds))
                 else:
                     source, view = self._source
                     _result(
                         transport.request(
                             "source.subscribe",
                             {"after": self._cursor, "source": source, "view_id": view},
-                            timeout=12,
+                            timeout=LIMITS.client_subscribe_timeout_seconds,
                         )
                     )
                 while frame := transport.next_push(self._stopped):
@@ -391,7 +399,7 @@ class Subscription:
         if self._publish({"type": "disconnected", "error": error}):
             with self._condition:
                 self._condition.wait_for(self._stopped.is_set, timeout=delay)
-        return min(delay * 2, 3)
+        return min(delay * 2, LIMITS.client_reconnect_backoff_max_seconds)
 
     def _valid_cursor(self, sequence: int) -> bool:
         if self._source is not None:

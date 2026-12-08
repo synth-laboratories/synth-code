@@ -165,11 +165,10 @@ def infer_shoal_step(request, infer_step):
                 call = streamed_call(event["item"])
                 for field in ("call_id", "name"):
                     value = event["item"].get(field)
-                    if value is not None:
-                        if call.setdefault(field, value) != value:
-                            raise protocol(
-                                f"function_call_stream_mismatch: {field} changed"
-                            )
+                    if value is not None and call.setdefault(field, value) != value:
+                        raise protocol(
+                            f"function_call_stream_mismatch: {field} changed"
+                        )
                 if event["type"] == "response.output_item.done":
                     call["done"] = event["item"].get("arguments")
             case "response.function_call_arguments.delta":
@@ -235,7 +234,7 @@ def infer_shoal_step(request, infer_step):
             # Text only: a partial step never reports function calls, so none can be dispatched.
             fault.partial_receipt = frame(
                 "step.receipt",
-                provider="inkling-2-mini",
+                provider=request.get("provider", "inkling-2-mini"),
                 turn=turn,
                 step=request.get("step"),
                 messages=messages,
@@ -277,6 +276,10 @@ async def adapter():
                 return frame("receipt", **services.launch_swarm(request))
             except SynthError as error:
                 raise ProviderFault(swarms_fault(error)) from error
+        if request["provider"] == "chatgpt-subscription" and request.get("kind") == "step":
+            from .codex_sub import infer_step as infer_codex_step
+
+            return infer_shoal_step(request, infer_codex_step)
         if request["provider"] == "inkling-2-mini" and request.get("kind") == "step":
             from .shoal import infer_step
 

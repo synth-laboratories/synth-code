@@ -20,15 +20,16 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from .limits import LIMITS
 
 __all__ = ["Job", "Runner"]
 
 SCHEMA = "synth-code.research-job.v1"
-OUTPUT_BYTES_MAX = 32 * 1024 * 1024
-PAGE_BYTES_MAX = 64 * 1024
-REQUEST_BYTES_MAX = 32 * 1024
-POLL_SECONDS = 0.1
-TIMEOUT_SECONDS_MAX = 7 * 24 * 60 * 60
+OUTPUT_BYTES_MAX = LIMITS.research_job_output_bytes_max
+PAGE_BYTES_MAX = LIMITS.research_job_page_bytes_max
+REQUEST_BYTES_MAX = LIMITS.research_job_request_bytes_max
+POLL_SECONDS = LIMITS.research_job_poll_seconds
+TIMEOUT_SECONDS_MAX = LIMITS.research_job_timeout_seconds_max
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 
 

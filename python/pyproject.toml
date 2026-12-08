@@ -7,16 +7,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.2"
+version = "0.0.3"
 description = "A terminal coding agent: Inkling works in your workspace, and every file change waits for your approval."
 readme = "README.md"
 requires-python = ">=3.11"
 # httpx and pydantic: oauth.py imports them at module scope (versions synth-ai==0.44.2 resolves).
-# synth-ai and mcp are base dependencies: Inkling is the only agent and every turn needs Synth
-# sign-in (a Shoal grant), so an install without them cannot run (TEMPER_TOOL_LOOP.md section 8).
+# synth-ai and mcp are base dependencies: Synth (Inkling) and Codex (ChatGPT) subscriptions
+# are both first-class providers, and Synth sign-in (a Shoal grant) is installed out of the
+# box so default Inkling runs work without optional extras (TEMPER_TOOL_LOOP.md section 8).
 dependencies = [
     "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
     "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
+    "anyio==4.16.0",  # mcp_host imports it directly (SYN-6466); already locked through mcp and httpx
     "synth-glyph>=0.0.1,<0.1"]
 
 [project.scripts]
@@ -30,6 +32,14 @@ glyph = "synth_code_plugins.glyph:PACK"
 harbor = "synth_code_plugins.harbor:PACK"
 hillclimb = "synth_code_plugins.hillclimb:PACK"
 jobs = "synth_code_plugins.jobs:PACK"
+# Release-scoped packs: the exporter drops each line whose feature the release scope
+# (beta release/v<version>.toml) leaves out.
+subagents = "synth_code_plugins.subagents:PACK"  # release:subagents
+
+# The subagents pack's terminal panel and status snapshot (SYN-6299), as in the beta wheel.
+[project.entry-points."synth_code.agent_panel"]  # release:subagents
+panel = "synth_code_plugins.subagents.agents:AgentPanels"  # release:subagents
+status = "synth_code_plugins.subagents.source:subagent_snapshot"  # release:subagents
 
 [project.optional-dependencies]
 # Deprecated empty alias, kept for one release so `synth-code[synth]` still installs; its
@@ -42,6 +52,7 @@ package-dir = { "" = "src" }
 packages = [
     "synth_code",
     "synth_code.views",
+    "synth_code.mcp_host",  # release:mcp
     "synth_code_plugins._sdk",
     "synth_code_plugins.containers",
     "synth_code_plugins.core",
@@ -49,10 +60,15 @@ packages = [
     "synth_code_plugins.harbor",
     "synth_code_plugins.hillclimb",
     "synth_code_plugins.jobs",
+    "synth_code_plugins.subagents",  # release:subagents
 ]
 
 [tool.setuptools.package-data]
-synth_code = ["starter.json", "schema/*.json", "synth_code.lua"]
+synth_code = [
+    "starter.json", "schema/*.json", "synth_code.lua",
+    "guides/*/SKILL.md",  # release:subagents
+]
+"synth_code.mcp_host" = ["catalog/*.toml"]  # release:mcp
 "synth_code_plugins.containers" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_containers_backend.py"]
 "synth_code_plugins.core" = ["plugin.toml", "SKILL.md"]
 "synth_code_plugins.glyph" = ["plugin.toml", "SKILL.md", "views.toml", "skills/*/SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_glyph_backend.py"]
@@ -65,3 +81,4 @@ synth_code = ["starter.json", "schema/*.json", "synth_code.lua"]
     "backend/synth_hillclimb_backend.py",
 ]
 "synth_code_plugins.jobs" = ["plugin.toml", "SKILL.md"]
+"synth_code_plugins.subagents" = ["plugin.toml", "SKILL.md", "playbooks/*.md"]  # release:subagents

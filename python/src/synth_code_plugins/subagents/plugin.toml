@@ -1,0 +1,56 @@
+id = "subagents"
+version = "1.0.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "subagents"
+dialect = "subagents-state"
+dialect_version = 1
+schema_ref = "subagents-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "subagents-panel"
+sources = ["subagents"]
+
+[[cursors]]
+id = "subagent"
+schema_ref = "subagent-key"
+
+[[views]]
+id = "subagent-pill"
+panel = "subagents-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "subagent-dock"
+panel = "subagents-panel"
+density = "full"
+primitive = "table"
+emits = ["subagent"]
+
+[[views]]
+id = "subagent-inspector"
+panel = "subagents-panel"
+density = "full"
+primitive = "card"
+consumes = ["subagent"]
+
+[tool]
+name = "subagents_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "subagents-status-input"
+output_schema_ref = "subagents-status-output"

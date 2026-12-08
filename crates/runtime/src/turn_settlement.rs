@@ -1,10 +1,11 @@
 //! Turn streaming updates, live steering, cancellation, settlement, and crash recovery.
+use crate::input_queue::TurnEnd;
 use crate::journal_reply::CommandReply;
 use crate::turn_actor::{AdapterStarted, ControlBatch, JobPhase};
 use crate::turn_facts::PulseUpdate;
 use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::CancelReason;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -28,6 +29,7 @@ pub(crate) enum SteeringPhase {
     Delivered,
     Rejected,
     NotDelivered,
+    Withdrawn,
     Unknown,
 }
 
@@ -39,6 +41,7 @@ impl SteeringPhase {
             Self::Delivered => "delivered",
             Self::Rejected => "rejected",
             Self::NotDelivered => "not_delivered",
+            Self::Withdrawn => "withdrawn",
             Self::Unknown => "unknown",
         }
     }
@@ -75,7 +78,7 @@ pub const ADAPTER_CUSTODY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS adapter_gro
     pgid INTEGER NOT NULL CHECK(pgid > 1), PRIMARY KEY(run,id),
     FOREIGN KEY(run,id) REFERENCES jobs(run,id));";
 
-const MAX_GENERATED_FILE_BYTES: usize = 24576;
+const MAX_GENERATED_FILE_BYTES: usize = engine_core::limits::GENERATED_FILE_BYTES_MAX;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,6 +372,28 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
             |row| row.get(0),
         )?;
         crate::turn_lifecycle::start(run, id, &digest)?;
+        // SYN-6422: every stepped turn (core, delegate, side) records its agent-set version.
+        crate::wakes::policy::turn_version(&tx, run, id)?;
+        // SYN-6435/6432: the role doc (and a side agent's playbook) this turn reads, by revision.
+        let memory_read = crate::turn_context::docs::record(&tx, run, id)?;
+        crate::profile_agents::applied::record(&tx, run, id)?; // lane:probes
+        if let Some(read) = memory_read {
+            // SYN-6247: the session-start MEMORY.md read, with its path and memory commit.
+            append_explicit(
+                &tx,
+                run,
+                crate::turn_context::memory_index::MEMORY_READ_KIND,
+                reservation,
+                &read,
+                FactMetadata {
+                    actor: ActorRef::Engine,
+                    cause: CauseRef::Turn(id),
+                    subject: SubjectId::Turn(id),
+                    turn: Some(id),
+                    kind_version: 1,
+                },
+            )?;
+        }
         append_explicit(
             &tx,
             run,
@@ -394,7 +419,13 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
 struct CompletedStepsTurn<'a> {
     #[serde(flatten)]
     receipt: &'a crate::step_receipt::StepsTurnReceipt,
+    /// The final step's Shoal response id and model, read like a single-shot receipt.
+    turn: &'a str,
+    model: &'a str,
     seq: i64,
+    /// A stepped `edit_request` turn proposes its generated file exactly like a single-shot one.
+    #[serde(flatten)]
+    proposal: TurnProposal,
 }
 
 /// The `turn.finished` receipt of a stepped turn: the final step's model, turn and
@@ -414,15 +445,144 @@ pub(crate) fn stepped_turn_receipt(
         thread: Wire::Null,
         turn: Wire::Value(last.turn.clone()),
         messages: Wire::Value(receipt.messages.clone()),
-        usage: Wire::Absent,
+        usage: summed_usage(&receipt.steps)?,
         session_reusable: Wire::Absent,
         extra: std::collections::BTreeMap::from([("steps".to_owned(), steps)]),
     })
 }
 
+/// One node of a Responses usage object: token counts add across steps; nested
+/// details add per key; a flag or an unreported field keeps the first step's value.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum UsageTally {
+    Count(u64),
+    Nested(std::collections::BTreeMap<String, UsageTally>),
+    Flag(bool),
+    /// The provider sent `null`: the field was not reported for this step.
+    Unreported,
+}
+
+impl UsageTally {
+    fn add(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => Self::Count(a.saturating_add(b)),
+            (Self::Nested(mut a), Self::Nested(b)) => {
+                for (key, value) in b {
+                    let merged = match a.remove(&key) {
+                        Some(existing) => existing.add(value),
+                        None => value,
+                    };
+                    a.insert(key, merged);
+                }
+                Self::Nested(a)
+            }
+            (first, _) => first,
+        }
+    }
+}
+
+/// The turn's usage: the sum of its steps' usage, so `turn.finished` reports what the
+/// whole turn consumed (a one-step turn reports its step's usage unchanged). Absent
+/// when no step reported usage.
+fn summed_usage(
+    steps: &[crate::step_receipt::StepReceipt],
+) -> Result<crate::provider_receipt::Wire<crate::provider_receipt::ProviderUsage>> {
+    use crate::provider_receipt::Wire;
+    let mut total: Option<UsageTally> = None;
+    for usage in steps.iter().filter_map(|step| step.usage.as_ref()) {
+        let tally: UsageTally =
+            serde_json::from_str(canonical(usage)?.get()).context("step_usage_unsummable")?;
+        total = Some(match total {
+            Some(sum) => sum.add(tally),
+            None => tally,
+        });
+    }
+    match total {
+        Some(sum) => Ok(Wire::Value(serde_json::from_str(canonical(&sum)?.get())?)),
+        None => Ok(Wire::Absent),
+    }
+}
+
 /// Settle a stepped turn that finished: the `Complete` settlement with the
 /// `steps[]` receipt as `turns.result`. The final step's messages become the
 /// turn's message facts. A turn stopped meanwhile settles as cancelled.
+/// The file edit this turn answers (`edit_request` reserved it), with the generated file parsed
+/// from the turn's uncompacted receipt. `None` for every turn that is not a selected edit.
+fn selected_edit(
+    tx: &Transaction<'_>,
+    run: &str,
+    id: &str,
+    uncompacted: &RawValue,
+) -> Result<Option<SelectedEdit>> {
+    Ok(tx
+        .query_row(
+            "SELECT name,digest FROM edit_inputs WHERE run=? AND seq=(SELECT cause FROM turns WHERE run=? AND id=?)",
+            params![run, run, id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .map(|(name, before)| SelectedEdit { name, before, generated: parse_generated_file(uncompacted) }))
+}
+
+/// A selected edit's target, its prior digest, and the parsed generated file (or why it is invalid).
+struct SelectedEdit {
+    name: String,
+    before: Option<String>,
+    generated: std::result::Result<String, String>,
+}
+
+fn edit_blob(tx: &Transaction<'_>, run: &str, edit: Option<&SelectedEdit>) -> Result<Option<BlobRef>> {
+    match edit {
+        Some(SelectedEdit { generated: Ok(content), .. }) => Ok(Some(crate::blobs::put(tx, run, content.as_bytes())?)),
+        _ => Ok(None),
+    }
+}
+
+/// Propose a completed edit turn's generated file, or record why it was refused. Shared by the
+/// single-shot and stepped settlements so an `edit_request` behaves the same on either path.
+fn propose_selected_edit(
+    tx: &Transaction<'_>,
+    run: &str,
+    id: &str,
+    role: &str,
+    terminal: i64,
+    edit: Option<SelectedEdit>,
+) -> Result<TurnProposal> {
+    let Some(SelectedEdit { name, before, generated }) = edit else {
+        return Ok(TurnProposal::None);
+    };
+    Ok(match generated {
+        Ok(content) => {
+            let action = if before.is_some() {
+                crate::files::Action::Replace
+            } else {
+                crate::files::Action::Create
+            };
+            TurnProposal::Proposed(crate::effect_delivery::propose(
+                tx,
+                run,
+                crate::journal::ProposalInput {
+                    cause: terminal,
+                    origin: crate::effect_delivery::ProposalOrigin::Turn { id, actor: role },
+                    action,
+                    before,
+                    effect: id.to_owned(),
+                    name,
+                    content,
+                },
+            )?)
+        }
+        Err(detail) => {
+            crate::file_edit_facts::refuse_generated_file(tx, run, id, terminal, &detail)?;
+            TurnProposal::Refused(ProposalRefusal {
+                code: ProposalRefusalCode::InvalidGeneratedFile,
+                detail,
+            })
+        }
+    })
+}
+
 pub(crate) fn finish_steps(
     db: &mut Connection,
     run: &str,
@@ -460,19 +620,30 @@ pub(crate) fn finish_steps(
     };
     facts.close_open_tools(false)?;
     let uncompacted = canonical(&thin)?;
+    let edit = selected_edit(&tx, run, id, &uncompacted)?;
+    let edit_ref = edit_blob(&tx, run, edit.as_ref())?;
     crate::messaging::reject_reply(&tx, run, &role, id, seq, &*uncompacted)?;
-    let finished = facts.finish(&lifecycle, Some(&thin), None, false, None)?;
+    let finished = facts.finish(&lifecycle, Some(&thin), None, false, edit_ref.as_ref())?;
     let terminal = finished.seq;
-    crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed)?;
+    let final_text = crate::advice::final_text(&uncompacted);
+    crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, final_text.as_deref())?;
     crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
+    let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
     tx.execute(
         "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2",
         params![run, id, JobPhase::Complete.as_str()],
     )?;
     crate::composition::finish_job(&tx, run, id, &role, terminal, &*uncompacted, None)?;
-    let settled = SettledTurn(canonical(&CompletedStepsTurn { receipt, seq: terminal })?);
-    crate::input_queue::turn_finished(&tx, run, id)?;
-    steering::finish(&tx, run, id, terminal)?;
+    let last = receipt.steps.last().context("steps_turn_without_steps")?;
+    let settled = SettledTurn(canonical(&CompletedStepsTurn {
+        receipt,
+        turn: &last.turn,
+        model: &last.model,
+        seq: terminal,
+        proposal,
+    })?);
+    crate::input_queue::turn_finished(&tx, run, id, TurnEnd::Settled)?;
+    steering::finish(&tx, run, id, terminal, TurnEnd::Settled)?;
     tx.execute(
         "UPDATE turns SET result=? WHERE run=? AND id=?",
         params![settled.0.get(), run, id],
@@ -692,21 +863,12 @@ pub fn finish(
     {
         // Readers below see every message text, so they get the uncompacted receipt.
         let uncompacted = canonical(&receipt)?;
-        let edit = tx
-            .query_row(
-                "SELECT name,digest FROM edit_inputs WHERE run=? AND seq=(SELECT cause FROM turns WHERE run=? AND id=?)",
-                params![run, run, id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?
-            .map(|(name, before)| (name, before, parse_generated_file(&*uncompacted)));
-        let edit_ref = match &edit {
-            Some((_, _, Ok(content))) => Some(crate::blobs::put(&tx, run, content.as_bytes())?),
-            _ => None,
-        };
+        let edit = selected_edit(&tx, run, id, &uncompacted)?;
+        let edit_ref = edit_blob(&tx, run, edit.as_ref())?;
         crate::messaging::reject_reply(&tx, run, &role, id, seq, &*uncompacted)?;
         let finished = facts.finish(&lifecycle, Some(&receipt), None, false, edit_ref.as_ref())?;
         let terminal = finished.seq;
+        let final_text = crate::advice::final_text(&uncompacted);
         crate::topology::turn_settled(
             &tx,
             run,
@@ -714,43 +876,10 @@ pub fn finish(
             id,
             terminal,
             crate::topology::AgentStatus::Completed,
+            final_text.as_deref(),
         )?;
         crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
-        let mut proposal = TurnProposal::None;
-        if let Some((name, before, edit)) = edit {
-            match edit {
-                Ok(content) => {
-                    let action = if before.is_some() {
-                        crate::files::Action::Replace
-                    } else {
-                        crate::files::Action::Create
-                    };
-                    proposal = TurnProposal::Proposed(crate::effect_delivery::propose(
-                        &tx,
-                        run,
-                        crate::journal::ProposalInput {
-                            cause: terminal,
-                            origin: crate::effect_delivery::ProposalOrigin::Turn {
-                                id,
-                                actor: &role,
-                            },
-                            action,
-                            before,
-                            effect: id.to_owned(),
-                            name,
-                            content,
-                        },
-                    )?);
-                }
-                Err(detail) => {
-                    crate::file_edit_facts::refuse_generated_file(&tx, run, id, terminal, &detail)?;
-                    proposal = TurnProposal::Refused(ProposalRefusal {
-                        code: ProposalRefusalCode::InvalidGeneratedFile,
-                        detail,
-                    });
-                }
-            }
-        }
+        let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
         tx.execute(
             "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2",
             params![run, id, JobPhase::Complete.as_str()],
@@ -828,7 +957,8 @@ pub fn finish(
         } else {
             crate::topology::AgentStatus::Errored
         };
-        crate::topology::turn_settled(&tx, run, &role, id, terminal, node_outcome)?;
+        let failure = format!("{} ({})", partial_text.trim(), code.name());
+        crate::topology::turn_settled(&tx, run, &role, id, terminal, node_outcome, Some(failure.trim()))?;
         crate::advice::fail(&tx, run, id, terminal, &fault)?;
         if code.pauses_provider() {
             let pause = append_explicit(
@@ -893,8 +1023,13 @@ pub fn finish(
             terminal,
         )
     };
-    crate::input_queue::turn_finished(&tx, run, id)?;
-    steering::finish(&tx, run, id, terminal)?;
+    let end = if phase == JobPhase::Stopping {
+        TurnEnd::Cancelled
+    } else {
+        TurnEnd::Settled
+    };
+    crate::input_queue::turn_finished(&tx, run, id, end)?;
+    steering::finish(&tx, run, id, terminal, end)?;
     tx.execute(
         "UPDATE turns SET result=? WHERE run=? AND id=?",
         params![settled.0.get(), run, id],
@@ -977,24 +1112,129 @@ pub(crate) fn sweep_settled_parked_turns(db: &Connection) -> Result<Vec<crate::s
     Ok(wakes)
 }
 
-/// Settle every turn a restart interrupted. A step turn parked on approval
-/// (`awaiting_approval`) is not interrupted: it stays parked for its wake.
+/// What restart recovery does with one interrupted turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Interrupted {
+    /// A running Inkling turn the step loop owns, or a reserved and claimed one
+    /// killed before its first step was saved, whose input rebuilds: park it for
+    /// the node waker, which resumes it from the journal (TEMPER_TOOL_LOOP.md §1).
+    Resume,
+    /// A stop committed before the restart, a non-Inkling provider, an
+    /// adapter-stream (not stepped) turn, or a never-stepped turn whose input no
+    /// longer rebuilds: settle it `cancelled / daemon_restarted`.
+    Cancel,
+    /// A stepped turn whose input no longer rebuilds: settle it with a typed
+    /// fault naming the rebuild refusal.
+    InputGone(String),
+    /// The query that decides whether the turn ever stepped failed: settle it
+    /// with a fault naming that failure, not a rebuild refusal.
+    StepCheckFailed(String),
+}
+
+/// Whether an interrupted Inkling turn ever reached the step loop or an adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepHistory {
+    /// It started stepped (`turn.started` with `stepped:true`) or journaled a step.
+    Stepped,
+    /// An adapter process group started it (`adapter_groups` row): adapter-stream.
+    AdapterStream,
+    /// Reserved and claimed, then killed before its first step was saved.
+    NeverStarted,
+}
+
+fn classify_interrupted(db: &Connection, run: &str, id: &str, phase: &str, provider: &str) -> Interrupted {
+    let is_stepped = crate::roles::DispatchProvider::from_assignment(provider)
+        .is_ok_and(crate::roles::DispatchProvider::is_stepped);
+    if phase != JobPhase::Running.as_str() || !is_stepped {
+        return Interrupted::Cancel;
+    }
+    let history = match step_history(db, run, id) {
+        Ok(history) => history,
+        Err(error) => return Interrupted::StepCheckFailed(format!("{error:#}")),
+    };
+    if history == StepHistory::AdapterStream {
+        return Interrupted::Cancel;
+    }
+    match (crate::step_surface::rebuild_step_turn(db, run, id), history) {
+        (Ok(_), _) => Interrupted::Resume,
+        // A turn that never stepped keeps today's plain restart cancel.
+        (Err(_), StepHistory::NeverStarted) => Interrupted::Cancel,
+        (Err(error), _) => Interrupted::InputGone(format!("{error:#}")),
+    }
+}
+
+/// How far an interrupted turn got: stepped, adapter-stream, or never started.
+fn step_history(db: &Connection, run: &str, id: &str) -> Result<StepHistory> {
+    let (stepped, adapter): (bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_steps WHERE run=?1 AND turn=?2)
+             OR EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='turn.started'
+                       AND json_extract(payload,'$.id')=?2 AND json_extract(payload,'$.stepped')=1),
+                EXISTS(SELECT 1 FROM adapter_groups WHERE run=?1 AND id=?2)",
+        params![run, id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(match (stepped, adapter) {
+        (true, _) => StepHistory::Stepped,
+        (false, true) => StepHistory::AdapterStream,
+        (false, false) => StepHistory::NeverStarted,
+    })
+}
+
+/// Whether `id` has journaled its stepped `turn.started`. A turn resumed after a
+/// restart that killed it before its first step has not, so the resume starts it.
+pub(crate) fn started_stepped(db: &Connection, run: &str, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='turn.started'
+                       AND json_extract(payload,'$.id')=?2 AND json_extract(payload,'$.stepped')=1)",
+        params![run, id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Settle every turn a restart interrupted, except running Inkling turns that
+/// stepped or never started (reserved and claimed, killed before their first
+/// step was saved) and whose input rebuilds: those are parked (`awaiting_approval`, compare-and-set on `running`)
+/// so [`sweep_settled_parked_turns`] wakes them and `step_settle::resume_step_turn`
+/// re-sends an unanswered step under its journaled idempotency key and settles
+/// answered calls without re-requesting them. A step turn already parked on
+/// approval is not interrupted: it stays parked for its wake.
 pub fn recover(db: &mut Connection) -> Result<()> {
     let jobs = db
-        .prepare("SELECT run,id FROM jobs WHERE phase IN (?1,?2)")?
+        .prepare("SELECT run,id,phase,provider FROM jobs WHERE phase IN (?1,?2)")?
         .query_map(
             params![JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    for (run, id) in jobs {
-        let fault = EngineFault::new(
-            "engine",
-            Stage::Settlement,
-            FaultCode::DaemonRestarted,
-            "daemon restarted before adapter settlement",
-            FaultIds::turn(&run, &id),
-        );
+    for (run, id, phase, provider) in jobs {
+        let (code, cause) = match classify_interrupted(db, &run, &id, &phase, &provider) {
+            Interrupted::Resume => {
+                db.execute(
+                    "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
+                    params![run, id, JobPhase::AwaitingApproval.as_str(), JobPhase::Running.as_str()],
+                )?;
+                continue;
+            }
+            Interrupted::Cancel => {
+                (FaultCode::DaemonRestarted, "daemon restarted before adapter settlement".to_owned())
+            }
+            Interrupted::InputGone(refusal) => (
+                FaultCode::DaemonRestarted,
+                format!("daemon restarted and the stepped turn's input no longer rebuilds: {refusal}"),
+            ),
+            Interrupted::StepCheckFailed(failure) => (
+                FaultCode::DaemonRestarted,
+                format!("daemon restarted and whether the turn ever stepped could not be read: {failure}"),
+            ),
+        };
+        let fault = EngineFault::new("engine", Stage::Settlement, code, cause, FaultIds::turn(&run, &id));
         finish(db, &run, &id, AdapterOutcome::failure(fault))?;
     }
     Ok(())
@@ -1064,6 +1304,33 @@ mod tests {
             .err()
             .context("unknown field must fail")?;
         ensure!(err.contains("unknown field"), "got: {err}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stepped_usage_tests {
+    use super::*;
+    use crate::step_receipt::{StepReceipt, tests::wire};
+
+    #[derive(Deserialize)]
+    struct Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        total_tokens: u64,
+    }
+
+    #[test]
+    fn a_stepped_turn_reports_the_sum_of_its_steps_usage() -> Result<()> {
+        let steps: Vec<StepReceipt> = (0..3)
+            .map(|step| serde_json::from_str(&wire(step, "", "ok")))
+            .collect::<serde_json::Result<_>>()?;
+        let crate::provider_receipt::Wire::Value(usage) = summed_usage(&steps)? else {
+            anyhow::bail!("usage absent");
+        };
+        let usage: Usage = serde_json::from_str(canonical(&usage)?.get())?;
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (60, 15, 75));
+        assert!(matches!(summed_usage(&steps[..0])?, crate::provider_receipt::Wire::Absent));
         Ok(())
     }
 }

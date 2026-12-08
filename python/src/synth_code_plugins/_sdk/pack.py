@@ -197,6 +197,9 @@ class SourcePublisher:
         schema = self.pack.source_wire_schemas.get(
             schema_ref, self.pack.schemas[schema_ref]
         )
+        # Registering starts a new incarnation and the gateway drops the previous one's
+        # live revision, so read it first: the coalesced stream keeps advancing.
+        self._prior_revision()
         streams = {"status": {"mode": "latest_value", "schema": schema}}
         bounds = {"max_payload_bytes": self.spec.bounds.max_payload_bytes}
         if self.spec.bounds.max_tail_bytes is not None:
@@ -302,6 +305,15 @@ class SourcePublisher:
                 raise ValueError("Invalid gateway source revision")
             self.latest_revision = max(self.latest_revision or 0, revision)
         return snapshot
+
+    def _prior_revision(self) -> None:
+        """Learn the last incarnation's revision; a never-registered source has none."""
+        try:
+            self._snapshot()
+        except ValueError as error:
+            refusal = getattr(error, "refusal", None)
+            if not (isinstance(refusal, dict) and refusal.get("code") == "unknown_source"):
+                raise
 
     def update(self, payload: JsonObject) -> object:
         """Advance the coalesced stream across foreground adapter restarts."""

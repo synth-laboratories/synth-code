@@ -281,7 +281,7 @@ fn pending(db: &Connection, run: &str) -> Result<Vec<PendingEffect>> {
 }
 
 /// Largest decision page `approvals.list` serves.
-pub(crate) const APPROVALS_PAGE_MAX: u64 = 200;
+pub(crate) const APPROVALS_PAGE_MAX: u64 = engine_core::limits::APPROVALS_PAGE_MAX;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]

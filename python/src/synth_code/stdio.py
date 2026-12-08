@@ -5,8 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from subprocess import TimeoutExpired
 from threading import Lock
 
-MAX_FRAME = 65536
-MAX_PENDING = 8
+from .limits import LIMITS
+
+MAX_FRAME = LIMITS.stdio_frame_bytes_max
+MAX_PENDING = LIMITS.stdio_pending_max
 
 
 def serve(client, source, sink):
@@ -44,7 +46,7 @@ def serve(client, source, sink):
                     raise TypeError("Expected a protocol object")
                 if "id" in frame:
                     identity = frame["id"]
-                    if not isinstance(identity, str) or not 1 <= len(identity) <= 128:
+                    if not isinstance(identity, str) or not 1 <= len(identity) <= LIMITS.stdio_request_id_chars_max:
                         raise ValueError("Invalid request ID")
                     request_id = identity
                 if (

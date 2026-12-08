@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from urllib import error, request
 
+from .limits import LIMITS
 from .shoal import opener
 
 INKLING = "inkling-2-mini"
@@ -70,9 +71,9 @@ def api(url, token, *, payload=None, key=None, method=None):
         method=method,
     )
     try:
-        with opener().open(req, timeout=20) as response:
-            data = response.read(131073)
-            if len(data) > 131072:
+        with opener().open(req, timeout=LIMITS.account_http_timeout_seconds) as response:
+            data = response.read(LIMITS.account_http_response_bytes_max + 1)
+            if len(data) > LIMITS.account_http_response_bytes_max:
                 raise AdapterError("service_response_limit", uncertain=mutating)
             if not data and response.status == 204:
                 return {}, response.headers

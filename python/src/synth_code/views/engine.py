@@ -27,8 +27,10 @@ from .primitives import (
     TEXT_SCAN_LIMIT,
     Content,
     LogTail,
+    Payload,
     RenderContext,
     SourceSnapshot,
+    TieredRenderContext,
     render_content,
 )
 from .tiling import Router, viewport_extents
@@ -48,6 +50,28 @@ _HEALTH_STYLE = {
     Health.UNAVAILABLE: Style.WARNING,
     Health.ERROR: Style.ERROR,
 }
+
+
+_RETAINED_TERMINAL_LIFECYCLES = frozenset({"failed", "cancelled", "in_doubt"})
+
+
+def _retained_glyph_result(mount: ViewMount, content: Content | None) -> bool:
+    # Every Glyph view of a finished campaign shows the same durable fact: a terminal source
+    # stops changing by design, so no view badges it stale (live16-gepa11 finding 3).
+    del mount
+    if (
+        not isinstance(content, Payload)
+        or content.plugin != "glyph"
+        or not content.fact.get("run")
+    ):
+        return False
+    progress = content.fact.get("hillclimb")
+    if not isinstance(progress, Mapping):
+        return False
+    lifecycle = progress.get("lifecycle")
+    if lifecycle in _RETAINED_TERMINAL_LIFECYCLES:
+        return True
+    return lifecycle == "completed" and isinstance(progress.get("held_out"), Mapping)
 
 
 def _fit(line: StyledLine, columns: int) -> StyledLine:
@@ -172,10 +196,22 @@ class ViewEngine:
         if source.health in (Health.UNAVAILABLE, Health.ERROR):
             return (_fit(StyledLine(badge, style), placement.columns),)
 
-        degraded = source.health != Health.CONNECTED
+        # A paired final result is durable after the observer disconnects.
+        degraded = source.health != Health.CONNECTED and not (
+            source.health is Health.STALE and _retained_glyph_result(mount, source.content)
+        )
         own_badge_row = degraded and placement.rows > 1
         rows = placement.rows - own_badge_row
-        context = RenderContext(placement.density, placement.columns, rows, selected)
+        if mount.tier_columns is None:
+            context = RenderContext(placement.density, placement.columns, rows, selected)
+        else:
+            context = TieredRenderContext(
+                placement.density,
+                placement.columns,
+                rows,
+                selected,
+                max(mount.tier_columns, placement.columns),
+            )
         renderer = self._renderers.get(mount.view_id, render_content)
         if source.content is None:
             body = (_fit(_NO_DATA, placement.columns),)

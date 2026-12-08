@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-from check_engine_core_boundary import COMMENT_EDGE, TOKEN
+from rust_test_scope import scope_of
 
 ROOT = Path(__file__).resolve().parents[1]
 PHASE_COLUMNS = {"phase", "state", "status", "steer_phase"}
@@ -38,70 +38,6 @@ SQL_START = {
     "create", "delete", "insert", "pragma", "replace", "select", "update", "with",
 }
 COMPARE = {"=", "==", "!=", "<>", "<", ">", "<=", ">=", "is", "in", "like", "glob"}
-CFG_TEST = ["#", "[", "cfg", "(", "test", ")", "]"]
-
-
-def rust_tokens(source: str):
-    offset = 0
-    while match := TOKEN.search(source, offset):
-        head = match.start()
-        offset = match.end()
-        if match.lastgroup == "block":
-            depth = 1
-            while depth:
-                edge = COMMENT_EDGE.search(source, offset)
-                if edge is None:
-                    raise ValueError("unterminated Rust block comment")
-                depth += 1 if edge[0] == "/*" else -1
-                offset = edge.end()
-        elif match.lastgroup == "raw":
-            close = '"' + match["hash"]
-            end = source.find(close, offset)
-            if end < 0:
-                raise ValueError("unterminated Rust raw string")
-            yield '<string>', source[offset:end], offset
-            offset = end + len(close)
-        elif match.lastgroup == "string":
-            body = match[0][match[0].index('"') + 1 : -1]
-            # Decode Rust line continuation and the escapes used in SQL strings.
-            body = re.sub(r"\\\n\s*", "", body)
-            body = re.sub(r'\\(["\\nrt])', lambda m: {
-                'n': '\n', 'r': '\r', 't': '\t',
-            }.get(m[1], m[1]), body)
-            yield '<string>', body, head
-        elif match.lastgroup in {"token", "char"}:
-            yield match[0], None, head
-
-
-def production_source(path: Path):
-    source = path.read_text(encoding="utf-8")
-    items = list(rust_tokens(source))
-    names = [item[0] for item in items]
-    test_paths = []
-    sql = []
-    index = 0
-    while index < len(items):
-        if names[index : index + len(CFG_TEST)] == CFG_TEST:
-            index += len(CFG_TEST)
-            module_path = None
-            if names[index : index + 4] == ["#", "[", "path", "="]:
-                module_path = items[index + 4][1]
-            while names[index] not in {"{", ";"}:
-                index += 1
-            if names[index] == ";" and module_path is not None:
-                test_paths.append(path.parent / module_path)
-            if names[index] == "{":
-                depth = 1
-                while depth:
-                    index += 1
-                    depth += (names[index] == "{") - (names[index] == "}")
-        elif items[index][1] is not None:
-            _, body, offset = items[index]
-            sql.append((source.count("\n", 0, offset) + 1, body))
-        index += 1
-    return sql, test_paths
-
-
 def groups(tokens, index):
     """Split the expressions in a parenthesized SQL list at top-level commas."""
     depth = 1
@@ -232,18 +168,15 @@ def main() -> int:
     paths = sorted((ROOT / "src").rglob("*.rs"))
     if not paths or not (ROOT / "src" / "main.rs").is_file():
         raise RuntimeError("missing native source tree")
-    files = {}
-    test_paths = set()
     for path in paths:
         if path.is_symlink():
             raise RuntimeError(f"native source symlink: {path.relative_to(ROOT)}")
-        files[path], test_modules = production_source(path)
-        test_paths.update(test_modules)
+    scope = scope_of(paths)
     errors = []
-    for path, sql in files.items():
-        if path in test_paths or any(path.is_relative_to(test.with_suffix("")) for test in test_paths):
+    for path, source in scope.sources.items():
+        if scope.is_test_file(path):
             continue
-        for line, statement in sql:
+        for line, statement in source.production_strings:
             for column, value in phase_literals(statement):
                 errors.append(f"{path.relative_to(ROOT)}:{line}: {column} uses {value}; bind a typed lifecycle value")
     if errors:

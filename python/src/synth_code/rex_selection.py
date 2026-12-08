@@ -7,13 +7,14 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from .limits import LIMITS
 from .rex_lua import RexLuaRefused
 
 # SYN-6297 keeps this action hidden until the SYN-6247 memory backend ships.
 ENABLED = False
-CONTENT_BYTES_MAX = 64 * 1024
-REQUEST_BYTES_MAX = 400 * 1024
-EXPIRY_SECONDS = 300
+CONTENT_BYTES_MAX = LIMITS.rex_selection_content_bytes_max
+REQUEST_BYTES_MAX = LIMITS.rex_selection_request_bytes_max
+EXPIRY_SECONDS = LIMITS.rex_selection_expiry_seconds
 CATEGORIES = frozenset({"finding", "hypothesis", "preference", "bug"})
 ACTIONS = frozenset({"stage_selection", "get_selection", "record_selection"})
 

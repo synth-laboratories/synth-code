@@ -9,31 +9,33 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .image_input import IMAGE_PATH, MAX_IMAGE_BYTES, image_draft, is_slash_command
+from .image_input import MAX_IMAGE_BYTES, ImageToken, image_token, is_slash_command
+from .limits import LIMITS
 
 __all__ = ["IMAGE_LABEL", "PreviewWorker", "draft_image_span", "preview_draft"]
 
 IMAGE_LABEL = "[Image #1]"
-PREVIEW_WIDTH = 24
-PREVIEW_HEIGHT = 8
+PREVIEW_WIDTH = LIMITS.image_preview_width_cells
+PREVIEW_HEIGHT = LIMITS.image_preview_height_cells
 SIPS = Path("/usr/bin/sips")
 
 
+def _draft_image(draft: str) -> ImageToken | None:
+    return None if is_slash_command(draft) else image_token(draft)
+
+
 def draft_image_span(draft: str) -> tuple[int, int] | None:
-    match = IMAGE_PATH.search(draft)
-    return match.span() if match and not is_slash_command(draft) else None
+    token = _draft_image(draft)
+    return (token.start, token.end) if token else None
 
 
 def preview_draft(
     draft: str, caret: int, state: Path, rows: int, *, worker=None
 ) -> tuple[str, int, tuple[tuple[int, ...], ...]]:
-    span = draft_image_span(draft)
-    if span is None:
+    token = _draft_image(draft)
+    if token is None:
         return draft, caret, ()
-    attachment = image_draft(draft)
-    assert attachment is not None
-    source, _ = attachment
-    start, end = span
+    source, start, end = token.path, token.start, token.end
     spacer = " " if draft[end:] and not draft[end].isspace() else ""
     label = IMAGE_LABEL + spacer
     if caret > end:
@@ -76,23 +78,31 @@ def _preview(source: Path, state: Path, worker) -> tuple[tuple[int, ...], ...]:
     return worker.read(key) if worker is not None else _raster(*key)
 
 
-@lru_cache(maxsize=16)
 def _raster(
     source: Path, state: Path, modified: int, size: int
 ) -> tuple[tuple[int, ...], ...]:
+    """A failed conversion shows no preview and is retried on the next read."""
     try:
-        with TemporaryDirectory(dir=state) as directory:
-            bitmap = Path(directory) / "thumbnail.bmp"
-            subprocess.run(
-                [SIPS, "-Z", "48", "-s", "format", "bmp", source, "--out", bitmap],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1,
-                check=True,
-            )
-            return _cells(bitmap.read_bytes())
+        return _converted(source, state, modified, size)
     except (OSError, subprocess.SubprocessError, ValueError):
         return ()
+
+
+# lru_cache never stores a raised call, so only successful conversions are cached.
+@lru_cache(maxsize=16)
+def _converted(
+    source: Path, state: Path, modified: int, size: int
+) -> tuple[tuple[int, ...], ...]:
+    with TemporaryDirectory(dir=state) as directory:
+        bitmap = Path(directory) / "thumbnail.bmp"
+        subprocess.run(
+            [SIPS, "-Z", "48", "-s", "format", "bmp", source, "--out", bitmap],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=LIMITS.image_preview_render_timeout_seconds,
+            check=True,
+        )
+        return _cells(bitmap.read_bytes())
 
 
 def _cells(bitmap: bytes) -> tuple[tuple[int, ...], ...]:

@@ -22,6 +22,7 @@ use crate::{
     step_wake::StepTurnWaker,
     tool_registry::ToolRegistry,
     turn_actor::JobPhase,
+    turn_steps::CallState,
     worker::AdapterOutcome,
 };
 
@@ -86,8 +87,8 @@ pub(crate) async fn park_step_turn<J: StepJournal>(
             for effect_id in &effect_ids {
                 let open: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM turn_step_calls
-                     WHERE run=? AND turn=? AND effect_id=? AND state='awaiting_approval')",
-                    params![run, turn, effect_id],
+                     WHERE run=?1 AND turn=?2 AND effect_id=?3 AND state=?4)",
+                    params![run, turn, effect_id, CallState::AwaitingApproval.as_str()],
                     |row| row.get(0),
                 )?;
                 awaiting += usize::from(open);
@@ -167,7 +168,9 @@ impl std::error::Error for ProviderInterpreterRequired {}
 fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
     let ids = FaultIds::turn(run, turn);
     if let Some(transport) = error.downcast_ref::<crate::step_transport::StepTransportError>() {
-        return EngineFault::new("engine", Stage::Settlement, transport.fault_code(), transport.to_string(), ids);
+        let mut fault = EngineFault::new("engine", Stage::Settlement, transport.fault_code(), transport.to_string(), ids);
+        fault.detail.retryable = transport.retryable();
+        return fault;
     }
     if error.downcast_ref::<ProviderInterpreterRequired>().is_some() {
         return EngineFault::new("engine", Stage::Settlement, FaultCode::AdapterStart, format!("{error:#}"), ids);
@@ -276,7 +279,15 @@ async fn claim_resume<J: StepJournal>(
                 ],
             )?;
             tx.commit()?;
-            Ok(if moved == 1 { ResumeClaim::Moved(owned) } else { ResumeClaim::NotParked })
+            if moved != 1 {
+                return Ok(ResumeClaim::NotParked);
+            }
+            // A turn restart parked before its first step was saved never started
+            // stepped: start it now, as dispatch would have (turn.started, version).
+            if !crate::turn_settlement::started_stepped(db, &owned_run, &owned_turn)? {
+                crate::turn_settlement::step_turn_started(db, &owned_run, &owned_turn)?;
+            }
+            Ok(ResumeClaim::Moved(owned))
         })
         .await
 }
@@ -395,7 +406,19 @@ impl ResumeSurface for LiveResumeSurface {
 
     fn forward<'a>(&'a self, run: &'a str, turn: &'a str, surface: StepSurface) -> ForwardFuture<'a> {
         Box::pin(async move {
-            let handle = crate::turn_actor::Turn::inkling(&self.journal, &self.live, run, turn);
+            let (run_id, turn_id) = (run.to_owned(), turn.to_owned());
+            let provider = self
+                .journal
+                .transact(move |db| {
+                    let raw: String = db.query_row(
+                        "SELECT provider FROM jobs WHERE run=? AND id=?",
+                        rusqlite::params![run_id, turn_id],
+                        |row| row.get(0),
+                    )?;
+                    crate::roles::DispatchProvider::from_assignment(&raw)
+                })
+                .await?;
+            let handle = crate::turn_actor::Turn::stepped(&self.journal, &self.live, run, turn, provider);
             surface.forward(&handle).await
         })
     }
@@ -405,13 +428,20 @@ impl ResumeSurface for LiveResumeSurface {
     }
 }
 
+/// Called after each woken turn's resume returns: a resumed turn commits outside
+/// the run supervisor's turn actors, so the node wakes its claim loop to admit
+/// the work the resume scheduled (delegated subagents, the parent's wake).
+pub(crate) type AfterResume = Box<dyn Fn() + Send + Sync>;
+
 /// Install the process-wide step waker at node start, resuming woken turns on
 /// `journal` and streaming their steps to the node's live surface.
 pub(crate) fn install_node_waker(
     journal: crate::journal_actor::Journal,
     custody: std::path::PathBuf,
     live: crate::turn_live::LiveRetries,
+    after_resume: AfterResume,
 ) -> Result<()> {
+    let after_resume = std::sync::Arc::new(after_resume);
     let resume = std::sync::Arc::new(StepResume {
         rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
         registry: ToolRegistry::with_terminals(journal.surfaces().terminals.clone()),
@@ -424,19 +454,32 @@ pub(crate) fn install_node_waker(
                 custody.clone(),
                 format!("{}-{}", view.run, view.turn),
                 sink,
-            ))
+            )
+            .with_provider(view.provider))
         }),
         surface: Box::new(LiveResumeSurface { journal: journal.clone(), live }),
     });
     crate::step_wake::install(Box::new(RuntimeStepWaker::current(Box::new(move |run, turn| {
         let journal = journal.clone();
         let resume = std::sync::Arc::clone(&resume);
-        Box::pin(async move {
-            if let Err(error) = resume_step_turn(&journal, &resume, &run, &turn, &|| false).await {
-                eprintln!("step_turn_resume_failed: {run}/{turn}: {error:#}");
-            }
-        })
+        let after_resume = std::sync::Arc::clone(&after_resume);
+        Box::pin(async move { resume_woken(&journal, &resume, &run, &turn, &**after_resume).await })
     }))))
+}
+
+/// One woken turn's resume as the node waker runs it: resume, log a failure, then
+/// always wake the claim loop so the work the resume committed is admitted.
+pub(crate) async fn resume_woken<J: StepJournal, T: StepTransport>(
+    journal: &J,
+    resume: &StepResume<T>,
+    run: &str,
+    turn: &str,
+    after_resume: &(dyn Fn() + Send + Sync),
+) {
+    if let Err(error) = resume_step_turn(journal, resume, run, turn, &|| false).await {
+        eprintln!("step_turn_resume_failed: {run}/{turn}: {error:#}");
+    }
+    after_resume();
 }
 
 /// Test surface: drains each step's events in adapter order, recording them.

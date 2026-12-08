@@ -57,6 +57,8 @@ enum JournalMessage {
     Append(Box<Request>, ReplySender),
     Command(Box<Dispatch>, ReplySender),
     Claim(oneshot::Sender<Result<Option<advice::jobs::Claim>>>),
+    /// One ticker pass over the wake journal at driver-observed time (ms).
+    TickWakes(i64, oneshot::Sender<Result<crate::wakes::Pass>>),
     /// A blocking effect worker finished one order's external steps.
     Observed(Box<effect_worker::Observed>, ReplySender),
     /// A blocking effect worker asks for one fenced transition between external steps.
@@ -241,11 +243,11 @@ fn write_loop(
     mut lanes: EffectLanes,
 ) {
     let mut next = None;
-    let mut announced_view = match crate::surface::committed_revision(&db) {
-        Ok(revision) => revision,
+    let mut announced_views = match crate::surface::committed_revisions(&db) {
+        Ok(revisions) => revisions,
         Err(error) => {
             eprintln!("initial_view_revision_unavailable: {error:#}");
-            None
+            std::collections::BTreeMap::new()
         }
     };
     while let Some(message) = next.take().or_else(|| mailbox.blocking_recv()) {
@@ -255,14 +257,22 @@ fn write_loop(
                 return;
             }
             hints.publish();
-            match crate::surface::committed_revision(db) {
-                Ok(Some(revision)) if Some(revision) != announced_view => {
-                    match surfaces.view_changed(revision) {
-                        Ok(()) => announced_view = Some(revision),
-                        Err(error) => eprintln!("committed_view_notification_fault: {error:#}"),
+            match crate::surface::committed_revisions(db) {
+                Ok(revisions) => {
+                    for (run, revision) in revisions {
+                        if announced_views.get(&run).copied() == Some(revision) {
+                            continue;
+                        }
+                        match surfaces.view_changed(&run, revision) {
+                            Ok(()) => {
+                                announced_views.insert(run, revision);
+                            }
+                            Err(error) => {
+                                eprintln!("committed_view_notification_fault: {error:#}");
+                            }
+                        }
                     }
                 }
-                Ok(_) => (),
                 Err(error) => eprintln!("committed_view_notification_fault: {error:#}"),
             }
         };
@@ -321,6 +331,11 @@ fn write_loop(
                     }
                 };
                 announce(&db, success);
+            }
+            JournalMessage::TickWakes(observed_ms, reply) => {
+                let result = tick_wakes_writer(&mut db, observed_ms);
+                announce(&db, result.is_ok());
+                deliver(reply, result);
             }
             JournalMessage::Claim(reply) => {
                 let result = claim_next(&mut db);
@@ -491,11 +506,21 @@ fn apply(
     }
 }
 
+fn tick_wakes_writer(db: &mut Connection, observed_ms: i64) -> Result<crate::wakes::Pass> {
+    let tx = db.transaction()?;
+    let pass = crate::wakes::ticker::journal_pass(&tx, observed_ms)?;
+    tx.commit()?;
+    Ok(pass)
+}
+
 fn claim_next(db: &mut Connection) -> Result<Option<advice::jobs::Claim>> {
     if let Some(input) = crate::input_queue::claim(db)? {
         return Ok(Some(input));
     }
-    advice::claim(db)
+    if let Some(module) = crate::composition::claim(db)? {
+        return Ok(Some(module));
+    }
+    advice::delivery::window_deadline(db)
 }
 
 fn deliver<T>(reply: oneshot::Sender<Result<T>>, result: Result<T>) {
@@ -592,6 +617,19 @@ pub(crate) async fn claim(actor: &Journal) -> Result<Option<advice::jobs::Claim>
     .await
 }
 
+/// One wake-journal pass at `observed_ms`, supplied by the ticker (never read in a turn).
+pub(crate) async fn tick_wakes(actor: &Journal, observed_ms: i64) -> Result<crate::wakes::Pass> {
+    let (reply, result) = oneshot::channel();
+    submit(
+        actor,
+        JournalMessage::TickWakes(observed_ms, reply),
+        result,
+        FaultIds::default(),
+        true,
+    )
+    .await
+}
+
 impl crate::step_loop::StepJournal for Journal {
     async fn transact<R: Send + 'static>(
         &self,
@@ -607,6 +645,31 @@ impl crate::step_loop::StepJournal for Journal {
             success
         })));
         submit(self, JournalMessage::Transact(phase), result, FaultIds::default(), true).await
+    }
+
+    #[cfg(not(feature = "public-edition"))]
+    async fn execute_effect(&self, run: &str, effect: &str) -> Result<()> {
+        let request = Request {
+            version: crate::protocol::WIRE_VERSION,
+            viewer: None,
+            run: run.to_owned(),
+            command: Command::Execute {
+                effect: effect.to_owned(),
+            },
+        };
+        match call(self, Dispatch::Request(request), true).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let owned_run = run.to_owned();
+                let owned_effect = effect.to_owned();
+                let settled = self
+                    .transact(move |db| {
+                        crate::step_loop::step_call_settled(db, &owned_run, &owned_effect)
+                    })
+                    .await?;
+                if settled { Ok(()) } else { Err(error) }
+            }
+        }
     }
 }
 

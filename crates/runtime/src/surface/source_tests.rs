@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use serde_json::json;
 
 #[tokio::test]
@@ -87,4 +88,218 @@ fn projected_source(delivery: Option<NoticeDelivery>) -> Result<Option<serde_jso
         Some(NoticeDelivery::Source(source)) => Ok(Some(serde_json::to_value(source.as_ref())?)),
         Some(NoticeDelivery::ViewChanged(_)) => anyhow::bail!("expected_source_notice"),
     }
+}
+
+#[test]
+fn unreadable_stored_layout_is_a_typed_refusal() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(crate::surface::view::SCHEMA)?;
+    db.execute(
+        "INSERT INTO run_view_state(run,revision,layout) VALUES(?,?,?)",
+        rusqlite::params![
+            "run",
+            7,
+            json!({"layout_version":999,"from":"newer build"}).to_string()
+        ],
+    )?;
+    let error = crate::surface::view::load(&db, "run")
+        .err()
+        .context("a newer layout must not decode")?;
+    let refusal = error
+        .downcast_ref::<crate::fault::Refusal>()
+        .context("downgrade surfaces a typed refusal")?;
+    assert_eq!(refusal.failed_check, "stored_layout_decodes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn view_changed_notice_reaches_only_matching_run() -> Result<()> {
+    let feed = Feed::default();
+    let mut own = feed.subscribe("run-a", None)?;
+    let mut sibling = feed.subscribe("run-b", None)?;
+    feed.view_changed("run-a", 3)?;
+    let received = tokio::time::timeout(std::time::Duration::ZERO, own.receive())
+        .await
+        .context("run-a did not receive its view.changed notice")??;
+    assert!(matches!(
+        feed.delivery(received)?,
+        Some(NoticeDelivery::ViewChanged(3))
+    ));
+    let leaked = tokio::time::timeout(std::time::Duration::ZERO, sibling.receive()).await;
+    assert!(leaked.is_err(), "sibling run received another run's view.changed");
+    Ok(())
+}
+
+/// A run with one push source per name, each with a `latest_value` stream.
+fn live_fixture(plugin: &str, names: &[String]) -> Result<(Connection, Vec<Registration>)> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runs(run TEXT PRIMARY KEY);
+         CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+         INSERT INTO runs VALUES('run');
+         INSERT INTO events VALUES('run',1,'source.registered',0,'{}');",
+    )?;
+    db.execute_batch(SCHEMA)?;
+    let schema = json!({"type":"object","properties":{"count":{"type":"integer"}}});
+    let mut registrations = Vec::with_capacity(names.len());
+    for name in names {
+        let body = json!({"source":name,"plugin":plugin,"dialect":"status",
+            "dialect_version":1,"schema_ref":"fixture-state","transport":"push",
+            "bounds":{"max_payload_bytes":128},
+            "facts":{"state":schema},"streams":{"status":{"mode":"latest_value","schema":schema}}});
+        db.execute(
+            "INSERT INTO surface_sources VALUES('run',?1,?2,1)",
+            rusqlite::params![name, body.to_string()],
+        )?;
+        registrations.push(serde_json::from_value(body)?);
+    }
+    Ok((db, registrations))
+}
+
+fn latest(source: &str, revision: u64) -> Result<FrameRequest> {
+    Ok(serde_json::from_value(json!({"source":source,"dialect":"status",
+        "dialect_version":1,"stream":"status",
+        "frame":{"mode":"latest_value","revision":revision,"payload":{"count":1}}}))?)
+}
+
+fn refusal_check(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<Refusal>().map(|refusal| refusal.failed_check)
+}
+
+#[tokio::test]
+async fn re_registration_resets_a_restarted_plugins_live_state() -> Result<()> {
+    let names = ["job".to_owned()];
+    let (mut db, mut registrations) = live_fixture("rex", &names)?;
+    let registration = registrations.remove(0);
+    let feed = Feed::default();
+    let source = registration.source.clone();
+    frame(&db, "run", latest("job", 5)?, &feed)?;
+    // The restarted plugin counts from 1 again; without a reset it is stale forever.
+    let stale = frame(&db, "run", latest("job", 1)?, &feed).err().context("old incarnation")?;
+    assert_eq!(refusal_check(&stale), Some("source_revision_gt"));
+    assert_eq!(
+        serde_json::to_value(feed.snapshot("run", &source)?)?["health"],
+        json!("error")
+    );
+    let mut subscriber = feed.subscribe("run", Some(&source))?;
+    register(&mut db, "run", registration, &feed)?;
+    // The reset notice is already queued, so a zero deadline only rules out silence.
+    let reset = tokio::time::timeout(std::time::Duration::ZERO, subscriber.receive())
+        .await
+        .context("re-registration told the panel nothing")??;
+    assert_eq!(
+        projected_source(feed.delivery(reset)?)?
+            .map(|notice| (notice["kind"].clone(), notice["state"].clone(), notice["refusal"].clone())),
+        Some((json!("source.health"), json!("unavailable"), json!(null))),
+    );
+    frame(&db, "run", latest("job", 1)?, &feed)?;
+    let live = serde_json::to_value(feed.snapshot("run", &source)?)?;
+    assert_eq!(live["health"], json!("unavailable"));
+    assert_eq!(live["refusal"], json!(null));
+    assert_eq!(live["streams"]["status"]["revision"], json!(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_source_past_the_live_limit_gets_a_typed_refusal_notice() -> Result<()> {
+    let names: Vec<String> = (0..=live::LIVE_SOURCES_MAX).map(|index| format!("s{index}")).collect();
+    let (db, _) = live_fixture("fixture", &names)?;
+    let feed = Feed::default();
+    let (overflow, admitted) = names.split_last().context("fixture has sources")?;
+    for name in admitted {
+        frame(&db, "run", latest(name, 1)?, &feed)?;
+    }
+    let source = SourceId::try_from(overflow.clone()).map_err(|_| anyhow::anyhow!("fixture source"))?;
+    let mut subscriber = feed.subscribe("run", Some(&source))?;
+    let refused = frame(&db, "run", latest(overflow, 1)?, &feed).err().context("live table is full")?;
+    assert_eq!(refusal_check(&refused), Some("source_live_count_lt"));
+    let health_request = serde_json::from_value(json!({"source":overflow,"dialect":"status",
+        "dialect_version":1,"state":"connected"}))?;
+    let refused = health(&db, "run", health_request, &feed).err().context("live table is full")?;
+    assert_eq!(refusal_check(&refused), Some("source_live_count_lt"));
+    for _ in 0..2 {
+        // The notice is already queued, so a zero deadline only rules out silence.
+        let notice = tokio::time::timeout(std::time::Duration::ZERO, subscriber.receive())
+            .await
+            .context("the panel heard nothing about the refused source")??;
+        let notice = projected_source(feed.delivery(notice)?)?.context("health notice")?;
+        assert_eq!(notice["state"], json!("error"));
+        assert_eq!(notice["refusal"]["failed_check"], json!("source_live_count_lt"));
+    }
+    Ok(())
+}
+
+// lane:glyphhealth (SYN-6431, sa15-hcview finding 3c): producer liveness.
+fn reported(source: &str, state: &str) -> Result<HealthRequest> {
+    Ok(serde_json::from_value(
+        json!({"source":source,"dialect":"status","dialect_version":1,"state":state}),
+    )?)
+}
+
+/// The next queued notice as `(kind, state)`; `None` when the panel heard nothing.
+async fn next_notice(subscriber: &mut SourceReceiver, feed: &Feed) -> Result<Option<(serde_json::Value, serde_json::Value)>> {
+    // Every notice under test is already queued, so a zero deadline only rules out silence.
+    let Ok(notice) = tokio::time::timeout(std::time::Duration::ZERO, subscriber.receive()).await else {
+        return Ok(None);
+    };
+    Ok(projected_source(feed.delivery(notice?)?)?.map(|notice| (notice["kind"].clone(), notice["state"].clone())))
+}
+
+#[tokio::test]
+async fn a_silent_producer_turns_stale_for_an_attached_panel_and_its_next_frame_reconnects() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let names = ["job".to_owned()];
+    let (db, registrations) = live_fixture("rex", &names)?;
+    let source = registrations[0].source.clone();
+    let feed = Feed::default();
+    health(&db, "run", reported("job", "connected")?, &feed)?;
+    frame(&db, "run", latest("job", 1)?, &feed)?;
+    let silent = Duration::from_secs(engine_core::limits::SOURCE_SILENT_SECONDS);
+    let mut panel = feed.subscribe("run", Some(&source))?;
+    assert_eq!(feed.lapse(Instant::now(), silent)?, 0, "a producer heard just now lapsed");
+    assert_eq!(next_notice(&mut panel, &feed).await?, None);
+    let later = Instant::now() + silent;
+    assert_eq!(feed.lapse(later, silent)?, 1, "a producer silent for the window did not lapse");
+    assert_eq!(
+        next_notice(&mut panel, &feed).await?,
+        Some((json!("source.health"), json!("stale"))),
+        "the attached panel was not told the producer went silent"
+    );
+    assert_eq!(serde_json::to_value(feed.snapshot("run", &source)?)?["health"], json!("stale"));
+    assert_eq!(feed.lapse(later + silent, silent)?, 0, "one silence lapsed twice");
+    frame(&db, "run", latest("job", 2)?, &feed)?;
+    assert_eq!(next_notice(&mut panel, &feed).await?.map(|(kind, _)| kind), Some(json!("source.frame")));
+    assert_eq!(
+        next_notice(&mut panel, &feed).await?,
+        Some((json!("source.health"), json!("connected"))),
+        "the producer's next frame did not reconnect the panel"
+    );
+    assert_eq!(serde_json::to_value(feed.snapshot("run", &source)?)?["health"], json!("connected"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_heartbeat_keeps_a_producer_live_and_reported_states_never_lapse_or_auto_restore() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let names = ["job".to_owned()];
+    let (db, registrations) = live_fixture("rex", &names)?;
+    let source = registrations[0].source.clone();
+    let feed = Feed::default();
+    let silent = Duration::from_secs(engine_core::limits::SOURCE_SILENT_SECONDS);
+    health(&db, "run", reported("job", "connected")?, &feed)?;
+    let lapse_at = Instant::now() + silent;
+    // A heartbeat (a connected report) after the earlier report moves the deadline.
+    std::thread::sleep(Duration::from_millis(20));
+    health(&db, "run", reported("job", "connected")?, &feed)?;
+    assert_eq!(feed.lapse(lapse_at, silent)?, 0, "a heartbeat did not keep the producer live");
+    // A producer that reports STALE itself (a clean stop) is not reconnected by the daemon.
+    health(&db, "run", reported("job", "stale")?, &feed)?;
+    assert_eq!(feed.lapse(Instant::now() + silent * 2, silent)?, 0, "a reported state lapsed");
+    frame(&db, "run", latest("job", 1)?, &feed)?;
+    assert_eq!(
+        serde_json::to_value(feed.snapshot("run", &source)?)?["health"],
+        json!("stale"),
+        "a frame overrode the producer's own STALE report"
+    );
+    Ok(())
 }

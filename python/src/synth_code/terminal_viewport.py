@@ -62,9 +62,13 @@ class TerminalViewport:
         self.transcript.invalidate()
         self._transcript_key = None
 
-    def update(self, panes, capacity, offset, *, follow, trace, side_binding) -> int:
+    def update(
+        self, panes, capacity, offset, *, follow, trace, side_binding,
+        active_approval: str | None = None,
+    ) -> int:
         journal, host = self.journal, self.surfaces.host
         panels = journal.panels
+        expanded_auto = frozenset(self.surfaces.auto_group_expanded)
         transcript_key = (
             journal.cursor,
             journal.live_revision,
@@ -78,9 +82,14 @@ class TerminalViewport:
             # Scrolling toward stand-in rows brings them into render reach.
             None if follow else offset,
             capacity,
+            active_approval,
+            expanded_auto,
         )
         if transcript_key != self._transcript_key or self.rewrapping:
-            offset = self._project(panes.core_width, offset, follow=follow, trace=trace, capacity=capacity)
+            offset = self._project(
+                panes.core_width, offset, follow=follow, trace=trace, capacity=capacity,
+                active_approval=active_approval, expanded_auto_groups=expanded_auto,
+            )
             self._transcript_key = transcript_key
         side_key = (
             journal.cursor,
@@ -155,7 +164,11 @@ class TerminalViewport:
         groups = tuple(ActivityGroup.decode(group) for group in self.surfaces.host.activity_groups)
         return conversation.follow_group(key, groups)
 
-    def _project(self, width: int, offset: int, *, follow: bool, trace: bool, capacity: int) -> int:
+    def _project(
+        self, width: int, offset: int, *, follow: bool, trace: bool, capacity: int,
+        active_approval: str | None = None,
+        expanded_auto_groups: frozenset[str] = frozenset(),
+    ) -> int:
         journal, host = self.journal, self.surfaces.host
         base_row, pill = self._pin_positions.base_row(offset)
         anchor = self.transcript.viewport_anchor(base_row) if not follow else None
@@ -170,6 +183,9 @@ class TerminalViewport:
             activity_groups=self.surfaces.activity_groups,
             viewport_anchor=anchor,
             viewport_rows=capacity,
+            active_approval=active_approval,
+            consolidate_tools=True,
+            expanded_auto_groups=expanded_auto_groups,
         )
         if self.transcript.retained:
             retain_rows()

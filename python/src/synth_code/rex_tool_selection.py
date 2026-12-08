@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TextIO
 from uuid import uuid4
 
+from .limits import LIMITS
 from .rex_lua import RexLuaRefused
 from .tool_follow import ToolKey
 from .view import fit_cells, sanitize_text
@@ -20,8 +21,8 @@ __all__ = ["RexToolSelection", "stage_tool_click"]
 _SCHEME = "synth://tool/"
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _BLOCK = re.compile(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-_EXPIRY_SECONDS = 2
-_POLL_SECONDS = 0.25
+_EXPIRY_SECONDS = LIMITS.rex_tool_selection_expiry_seconds
+_POLL_SECONDS = LIMITS.rex_tool_selection_poll_seconds
 
 
 def _mailbox(root: Path, block: str) -> Path:

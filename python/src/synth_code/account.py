@@ -48,6 +48,10 @@ class BrowserLoginRequiresTTY(ValueError):
     """Browser sign-in needs an interactive caller to complete OAuth consent."""
 
 
+class InvalidInferenceConsent(ValueError):
+    """The requested Inkling consent is outside the supported login bounds."""
+
+
 class AccountPayloadError(AdapterError):
     """Raised when an account or inference authority payload violates the canonical schema."""
 
@@ -461,7 +465,7 @@ def _lifecycle(
         or not 1 <= ceiling_micros <= 1000000
         or (account_only and allow_paid)
     ):
-        raise ValueError("invalid_inference_consent")
+        raise InvalidInferenceConsent("invalid_inference_consent")
     removed = None
     sdk = authority()
     if action == "login" and with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):

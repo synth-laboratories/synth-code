@@ -5,6 +5,8 @@ from enum import StrEnum
 from urllib.error import URLError
 
 from .account_http import AdapterError
+from .limits import LIMITS
+from .omission import clip_chars
 from .shoal import ShoalError
 
 
@@ -64,6 +66,9 @@ _ENTITLEMENT = {
             "customer_grant_required",
             "customer_credential_unavailable",
             "inference_grant_expired",
+            "codex_auth_missing",
+            "codex_auth_invalid",
+            "codex_auth_expired",
         ),
         Code.SIGNED_OUT,
     ),
@@ -98,12 +103,34 @@ _ENTITLEMENT = {
         ),
         Code.QUOTA,
     ),
-    "service_unreachable": Code.PROVIDER_UNAVAILABLE,
+    **dict.fromkeys(
+        (
+            "service_unreachable",
+            # Synth Responses gateway capacity refusals: the shared pool, not the customer's quota.
+            "quota_reading_stale",
+            "pool_credits_exhausted",
+        ),
+        Code.PROVIDER_UNAVAILABLE,
+    ),
     "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    "usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
+    "session_turn_in_flight": Code.RATE_LIMIT_EXCEEDED,
+    # Gateway single-flights calls per reservation; admission refuses a concurrent call (503).
+    "prior_call_in_flight": Code.RATE_LIMIT_EXCEEDED,
+    # The same pre-dispatch concurrent-call hold, as the slot Gateway names it.
+    "rate_hold": Code.RATE_LIMIT_EXCEEDED,
+    "max_tool_calls_exceeded": Code.OUTPUT_BUDGET_EXCEEDED,
     "incomplete_stream": Code.INCOMPLETE,
     "incomplete_response": Code.INCOMPLETE,
     "response_too_large": Code.INCOMPLETE,
 }
+
+# Refusals made before dispatch that a later attempt with the same key can pass.
+_RETRYABLE = frozenset({"prior_call_in_flight", "rate_hold", "session_turn_in_flight"})
+
+# Gateway refusals at call admission that a later attempt with the same key can pass: the
+# admission budget ran out on a slow dependency (live ee561e02). Only this stage and code.
+_GATEWAY_ADMISSION_REFUSALS = frozenset({("dependency_unavailable", "call_admission")})
 
 _HTTP = {
     400: Code.BAD_REQUEST,
@@ -124,12 +151,13 @@ class Fault:
     cause: str
     upstream_status: int | None = None
     retryable: bool = False
+    stage: str = "provider"
 
     def wire(self):
         return {
             "code": self.code,
             "cause": self.cause,
-            "stage": "provider",
+            "stage": self.stage,
             "upstream_status": self.upstream_status,
             "retryable": self.retryable,
         }
@@ -147,13 +175,22 @@ def _http_fault(base: str, status: int | None, cause: str) -> Fault:
     classification = _ENTITLEMENT.get(base)
     if classification is None:
         classification = _HTTP.get(status, Code.PROVIDER_ERROR)
-    return Fault(classification, cause[:256], status)
+    return Fault(
+        classification,
+        clip_chars(cause, LIMITS.provider_fault_cause_chars),
+        status,
+        retryable=base in _RETRYABLE,
+    )
 
 
 def exception_fault(error: Exception) -> Fault:
     if isinstance(error, ProviderFault):
         return error.fault
     if isinstance(error, ShoalError):
+        if (error.code, error.stage) in _GATEWAY_ADMISSION_REFUSALS:
+            # Refused at Gateway call admission: nothing dispatched; the runtime re-sends it.
+            return Fault(Code.PROVIDER_UNAVAILABLE, f"{error.code} at {error.stage}", error.status,
+                         retryable=True, stage="admission")
         return _http_fault(error.code, error.status, error.code)
     if isinstance(error, AdapterError):
         return _http_fault(error.kind.base, error.kind.status, error.code)

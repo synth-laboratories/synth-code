@@ -28,6 +28,9 @@ _SNAPSHOT_BYTES = 64 * 1024 * 1024
 _SNAPSHOT_ENTRIES = 4096
 _SNAPSHOT_DEPTH = 24
 _SNAPSHOT_SECONDS = 4
+# Hillclimb's JSON refusal cause, carried verbatim but bounded and printable.
+_CAUSE_CHARS = 240
+_UNPRINTABLE = re.compile(r"[^\x20-\x7e]")
 _GEPA_MINIMUM = (0, 2, 0)
 _OPERATOR_MINIMUM = (0, 3, 0)
 _OPTIMIZERS = {
@@ -35,6 +38,9 @@ _OPTIMIZERS = {
     "ar-single": ("autoresearch", "autoresearch"),
     "ar-swarm": ("autoresearch-swarms", "autoresearch"),
 }
+# Hillclimb 0.3.0 ships AR-single and AR-swarm as experimental: choosing one is the
+# user's explicit opt-in, carried as `--experimental` (else `experimental_opt_in_required`).
+_EXPERIMENTAL = frozenset({"ar-single", "ar-swarm"})
 _MUTATIONS = frozenset({"launch", "pause", "resume", "cancel", "reply"})
 _FIELDS = {
     "launch": frozenset({"algorithm", "request", "request_sha256", "cost_usd_max"}),
@@ -122,7 +128,7 @@ def _atomic_receipt(path: Path, content: bytes) -> None:
             stage.unlink(missing_ok=True)
 
 
-def _launch_arguments(args: dict, state: Path, effect: str) -> list[str]:
+def _launch_arguments(args: dict, state: Path, effect: str, *, reserved_run_id=None) -> list[str]:
     name = args["request"]
     digest = args["request_sha256"]
     if (
@@ -205,7 +211,7 @@ def _launch_arguments(args: dict, state: Path, effect: str) -> list[str]:
     operation = _approved_operation(effect)
     receipt = state / f".hillclimb-{operation}.json"
     config = state / f".hillclimb-{operation}.toml"
-    run_id = str(
+    run_id = _run_id(reserved_run_id) if reserved_run_id is not None else str(
         UUID(
             int=(
                 ((time_ns() // 1_000_000) << 80)
@@ -229,6 +235,8 @@ def _launch_arguments(args: dict, state: Path, effect: str) -> list[str]:
                 "Approved operation already binds a different request",
             )
         run_id = _run_id(incumbent["run_id"])
+        if reserved_run_id is not None and run_id != reserved_run_id:
+            raise _refuse("hillclimb_effect_conflict", "launch", "Reserved run ID differs")
         _atomic_receipt(config, contents)
         if sha256(config.read_bytes()).hexdigest() != digest:
             raise _refuse(
@@ -257,7 +265,18 @@ def _launch_arguments(args: dict, state: Path, effect: str) -> list[str]:
         run_id,
         "--cost-usd-max",
         budget,
+        *(["--experimental"] if args["algorithm"] in _EXPERIMENTAL else []),
     ]
+
+
+def _preflight_arguments(launch: list[str]) -> list[str]:
+    """The approved launch's ``hillclimb run`` as a $0 ``--dry-run``: same config, algorithm
+    and cap; no detach, run directory or run ID (Hillclimb >= 0.2.1)."""
+    config = launch[launch.index("--config") + 1]
+    algorithm = launch[launch.index("--algorithm") + 1]
+    budget = launch[launch.index("--cost-usd-max") + 1]
+    return ["run", "--config", config, "--algorithm", algorithm, "--headless", "--dry-run",
+            "--cost-usd-max", budget, *(["--experimental"] if "--experimental" in launch else [])]
 
 
 def _run_directory(state: Path, run_id: str) -> Path:
@@ -341,8 +360,16 @@ def _invoke(arguments: list[str], stage: str, state: Path, *, mutates: bool) -> 
                 if isinstance(reported, str)
                 else _EXIT_CODES.get(process.returncode, "hillclimb_command_failed")
             )
-        raise _refuse(code, stage, f"Hillclimb exited {process.returncode}")
+        raise _refuse(code, stage, _reported_cause(reported, process.returncode))
     return payload
+
+
+def _reported_cause(reported: object, exit_code: int) -> str:
+    """Hillclimb's own JSON ``error.cause``; the exit status only when it names none."""
+    cause = reported.get("cause") if isinstance(reported, dict) else None
+    if not isinstance(cause, str) or not cause.strip():
+        return f"Hillclimb exited {exit_code}"
+    return _UNPRINTABLE.sub("?", cause.strip())[:_CAUSE_CHARS]
 
 
 def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
@@ -538,7 +565,13 @@ def dispatch(request: object) -> dict:
             "decode",
             "Unknown verb or unexpected argument fields",
         )
-    if not isinstance(context, dict) or context.keys() != {"state_dir", "effect_id"}:
+    core_fields = {"state_dir", "effect_id"}
+    valid_context = isinstance(context, dict) and (
+        context.keys() == core_fields
+        or (verb == "launch" and context.keys() == core_fields | {"reserved_run_id"})
+        or (verb == "launch" and context.keys() == core_fields | {"reserved_run_id", "preflight"})
+    )
+    if not valid_context:
         raise _refuse(
             "hillclimb_context_invalid", "decode", "Native effect context is required"
         )
@@ -579,7 +612,14 @@ def dispatch(request: object) -> dict:
         )
     _version(algorithm)
     if verb == "launch":
-        arguments = _launch_arguments(args, state, effect)
+        arguments = _launch_arguments(args, state, effect, reserved_run_id=context.get("reserved_run_id"))
+        if "preflight" in context:
+            if context["preflight"] is not True:
+                raise _refuse("hillclimb_context_invalid", "decode", "preflight must be true")
+            # SYN-6431: Hillclimb's own $0 checks (plan + daemon manifest compile), with no
+            # grant, no daemon and no run, before the host mints the launch's grant.
+            _invoke(_preflight_arguments(arguments), "preflight", state, mutates=False)
+            return {"preflight": "passed"}
     else:
         command = "status" if verb == "follow" else verb
         identity = _run_id(args["run_id"])

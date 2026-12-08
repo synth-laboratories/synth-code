@@ -17,6 +17,7 @@ dialect_version = 2
 schema_ref = "glyph-state-v2"
 transport = "latest_value"
 bounds = {max_payload_bytes = 32768}
+producer = "glyph"
 
 [[sources]]
 id = "glyph-v1"
@@ -64,6 +65,7 @@ output_schema_ref = "glyph-status-output"
 
 [[views]]
 id = "glyph-job"
+emits = ["trial"]
 panel = "glyph-panel"
 density = "full"
 primitive = "metrics"
@@ -73,3 +75,10 @@ id = "glyph-job-pill"
 panel = "glyph-panel"
 density = "compact"
 primitive = "pill"
+
+[[views]]
+id = "glyph-evidence"
+consumes = ["trial"]
+panel = "glyph-panel"
+density = "full"
+primitive = "metrics"

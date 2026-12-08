@@ -1,5 +1,10 @@
-//! Owner steers to a stepped (Inkling) turn: accepted at submission, then
-//! refused with `active_turn_not_steerable` and kept as input, never lost.
+//! Owner inputs and explicit steers targeting a stepped (Inkling) turn.
+//!
+//! A stepped turn advertises `steerable: false`: queued owner inputs carrying
+//! `expected_turn_id` stay ordinary queued inputs for the next turn (never bound
+//! as steers or refused with `active_turn_not_steerable`). Explicit `steer`
+//! controls (and any pre-existing queue steer that reaches `step_steering::refuse`)
+//! are refused with `active_turn_not_steerable` and kept as input, never lost.
 
 use super::step_park::{RUN, TURN, fixture, locked};
 use crate::{
@@ -25,8 +30,8 @@ struct RefusedFact {
     requeued_as: Option<String>,
 }
 
-/// Queue an owner input that steers the running step turn.
-fn steer_input(db: &mut Connection, id: &str, text: &str) -> Result<()> {
+/// Submit an owner input carrying `expected_turn_id = TURN`.
+fn submit_with_expected_turn(db: &mut Connection, id: &str, text: &str) -> Result<Option<String>> {
     crate::input_queue::submit(
         db,
         RUN,
@@ -43,7 +48,19 @@ fn steer_input(db: &mut Connection, id: &str, text: &str) -> Result<()> {
         params![RUN, id],
         |row| row.get(0),
     )?;
-    assert_eq!(steered.as_deref(), Some(TURN), "input {id} must steer the step turn");
+    Ok(steered)
+}
+
+/// Queue an owner input that is bound as a steer to `TURN` (marks the synthetic
+/// reservation steerable first to exercise `step_steering::refuse`'s queue path).
+fn bound_queue_steer(db: &mut Connection, id: &str, text: &str) -> Result<()> {
+    db.execute(
+        "UPDATE events SET payload = json_set(payload, '$.steerable', json('true'))
+         WHERE run=? AND seq=(SELECT seq FROM jobs WHERE run=? AND id=?)",
+        params![RUN, RUN, TURN],
+    )?;
+    let steered = submit_with_expected_turn(db, id, text)?;
+    assert_eq!(steered.as_deref(), Some(TURN), "input {id} must steer the turn");
     Ok(())
 }
 
@@ -106,13 +123,32 @@ fn rerun_with_interpreter(test: &str) -> Result<bool> {
 }
 
 #[test]
+fn queue_input_with_expected_turn_to_step_turn_queues_without_steer_refusal() -> Result<()> {
+    if rerun_with_interpreter("queue_input_with_expected_turn_to_step_turn_queues_without_steer_refusal")? {
+        return Ok(());
+    }
+    let fixture = fixture("steer-queue-nonsteerable")?;
+    locked(&fixture.db, |db| {
+        let steered = submit_with_expected_turn(db, "next-a", "try again yeah")?;
+        assert_eq!(steered, None, "non-steerable step turn must not bind queue input as steer");
+        assert!(claim_steer(db)?.is_none(), "non-steerable step turn must have no steer to claim");
+        assert!(refused_facts(db)?.is_empty(), "must not emit turn.steer_refused");
+        assert_eq!(input_status(db, "next-a")?, "queued");
+
+        finish_turn(db)?;
+        assert_eq!(next_dispatch(db)?.as_deref(), Some("next-a"));
+        Ok(())
+    })
+}
+
+#[test]
 fn queue_steer_to_step_turn_is_refused_and_requeued() -> Result<()> {
     if rerun_with_interpreter("queue_steer_to_step_turn_is_refused_and_requeued")? {
         return Ok(());
     }
     let fixture = fixture("steer-queue")?;
     locked(&fixture.db, |db| {
-        steer_input(db, "steer-a", "look at notes first")?;
+        bound_queue_steer(db, "steer-a", "look at notes first")?;
         let steering = claim_steer(db)?.context("queue steer claimed")?;
         assert_eq!(steering.operation, "input:steer-a");
         refuse(db, RUN, TURN, &steering.operation, &steering.message)?;
@@ -170,8 +206,8 @@ fn several_pending_steers_to_step_turn_are_all_kept() -> Result<()> {
     }
     let fixture = fixture("steer-many")?;
     locked(&fixture.db, |db| {
-        steer_input(db, "steer-1", "first")?;
-        steer_input(db, "steer-2", "second")?;
+        bound_queue_steer(db, "steer-1", "first")?;
+        bound_queue_steer(db, "steer-2", "second")?;
         crate::turn_settlement::steer(db, RUN, TURN, "op-a", "third")?;
         crate::turn_settlement::steer(db, RUN, TURN, "op-b", "fourth")?;
         let mut refused = 0;

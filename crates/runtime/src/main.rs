@@ -4,18 +4,31 @@ use tokio::{net::UnixListener, task::JoinSet};
 mod adapter_frames;
 mod adapter_stream;
 mod advice;
+mod agent_tools;
 mod agent_tools_legacy;
 mod blobs;
 mod budgets;
+mod budget_settle; // lane:budget402
 mod child_deadline;
+mod claim_nudge; // lane:delivery
 mod compaction;
 mod composition;
 mod documents;
+mod delegation;
 mod domain_refusal;
 mod edition;
 mod effect_delivery;
+mod effect_refusal; // lane:refusecause
 mod effect_worker;
+mod memory_effect;
+mod mcp_bridge; // lane:mcpbridge
+mod memory_read_op;
+mod pack_activation;
+mod research_actions;
+mod campaign_read; // lane:hcread
+mod approval_summary; // lane:cardux
 mod experiments;
+mod credential_gate;
 mod fault;
 mod file_edit_facts;
 mod files;
@@ -32,9 +45,17 @@ mod journal_actor;
 mod journal_reply;
 mod lifecycle;
 mod messaging;
+// lane:monitors: wired into the ticker by the wakes lane (SYN-6424).
+#[cfg_attr(not(test), allow(dead_code))]
+mod model_io; // lane:traces
+mod monitors;
+mod glyph_bridge; // lane:glyph
+mod research_evaluation; // lane:bridge
 mod models;
 mod node_actor;
 mod pidfile;
+mod playbooks;
+mod profile_agents;
 mod profiles;
 mod protocol;
 mod provider_approval;
@@ -50,25 +71,32 @@ mod role_migration;
 mod roles;
 mod step_receipt;
 mod settings_boundary;
+mod side_digest; // lane:manager
 mod run_facts;
 mod run_supervisor;
 mod state_view;
 mod stream;
 mod surface;
+mod temper_config;
 mod tool_registry;
 mod topology;
 mod turn_actor;
+mod side_judge; // lane:advisoragent
+mod turn_context;
+mod turn_conversation;
 mod turn_facts;
 mod turn_lifecycle;
 mod turn_live;
 mod turn_settlement;
 mod step_loop;
+mod step_inbox; // lane:steerstep
 mod step_steering;
 mod step_surface;
 mod step_transport;
 mod step_settle;
 mod step_wake;
 mod turn_steps;
+mod wakes;
 mod worker;
 use journal_actor::{Dispatch, JOURNAL_RETRY, Journal, call, journal_contention};
 use turn_live::LiveRetries;
@@ -143,11 +171,20 @@ async fn main() -> Result<()> {
     env::set_current_dir(&target)?;
     let hints = journal_actor::CommitHints::default();
     let (actor, mut writer_task) = Journal::start(db, &directory, hints.clone())?;
+    tokio::spawn(surface::watch_liveness(actor.surfaces().clone())); // lane:glyphhealth
     let mut connections = JoinSet::new();
     let live = LiveRetries::default();
     let runs =
         run_supervisor::RunSupervisors::start(actor.clone(), adapter_directory.clone(), live.clone());
-    step_settle::install_node_waker(actor.clone(), adapter_directory, live.clone())?;
+    let claims = runs.clone();
+    let nudges = runs.clone(); // lane:delivery
+    claim_nudge::install(Box::new(move || nudges.wake_advice()))?; // lane:delivery
+    step_settle::install_node_waker(
+        actor.clone(),
+        adapter_directory,
+        live.clone(),
+        Box::new(move || claims.wake_advice()),
+    )?;
     for wake in settled_parked {
         wake.wake();
     }

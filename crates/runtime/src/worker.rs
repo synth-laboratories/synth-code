@@ -396,7 +396,8 @@ mod tests {
                 "effort":null,"service_tier":null,"thread":null,
                 "provider_thread_binding":null,"context":"Context",
                 "service":{"question":"Investigate","ceiling":"1.20"},
-                "identity":"run/swarm-dispatch/turn/1"
+                "identity":"run/swarm-dispatch/turn/1",
+                "request_identity":"journal/run/swarm-dispatch/turn/1"
             }"#,
         )?)?;
         let request = AdapterRequest {

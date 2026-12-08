@@ -8,6 +8,7 @@ pub mod decision;
 pub mod effect_delivery;
 pub mod input_queue;
 pub mod lifecycle;
+pub mod limits;
 pub mod memory_store;
 pub mod ports;
 pub mod view_state;

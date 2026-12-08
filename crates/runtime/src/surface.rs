@@ -7,7 +7,7 @@ mod grants;
 pub(crate) mod native;
 mod schema;
 mod source;
-mod view;
+pub(crate) mod view;
 
 pub(crate) use delegation::{committed_tool_pins, delegation_node_changed};
 pub(crate) use grants::{ViewGrant, authorize_view, grant_view};
@@ -15,12 +15,13 @@ pub(crate) use source::index as source_index;
 pub(crate) use grants::GrantReceipt;
 pub(crate) use source::{LiveSource, SourceReceipt, Transport as SourceTransport};
 pub(crate) use source::FrameReceipt;
+pub(crate) use source::watch_liveness; // lane:glyphhealth
 pub(crate) use view::ViewReply;
 pub(crate) use source::{
     Feed, FrameRequest, HealthRequest, Notice, NoticeDelivery, Registration, SourceEvents,
     SourceFact, SourceLookup, SourceReceiver,
 };
-pub(crate) use view::{committed_revision, observe, require_rex_view, snapshot};
+pub(crate) use view::{committed_revisions, observe, require_rex_view, snapshot};
 
 use crate::protocol::Command;
 use anyhow::Result;
@@ -45,7 +46,7 @@ pub(crate) fn write(
 ) -> Result<crate::journal_reply::CommandReply> {
     match command {
         Command::SourceViewer(grant) => Ok(crate::journal_reply::CommandReply::from(grant_view(db, run, grant)?)),
-        Command::SourceRegister(registration) => source::register(db, run, registration),
+        Command::SourceRegister(registration) => source::register(db, run, registration, feed),
         Command::SourceFact(fact) => source::record(db, run, fact, feed),
         Command::SourceFrame(frame) => source::frame(db, run, frame, feed),
         Command::SourceHealth(health) => source::health(db, run, health, feed),
@@ -113,32 +114,12 @@ pub(crate) fn scoped_snapshot(
     lookup: &SourceLookup,
 ) -> Result<crate::journal_reply::CommandReply> {
     use crate::journal_reply::CommandReply;
-    use rusqlite::OptionalExtension;
 
     let CommandReply::SourceSnapshot(mut snapshot) = source_snapshot(db, run, lookup)? else {
         anyhow::bail!("source_snapshot_reply_required");
     };
     let plugin = snapshot.source.plugin();
-    let target = format!("synth-plugin-{plugin}.json");
-    // Mirror the owner CLI's latest successfully delivered pack-setting proposal.
-    // Apply enabled/digest checks after selecting the latest, so disable wins.
-    let digest: Option<Option<String>> = db.query_row(
-        "SELECT CASE WHEN json_extract(e.body,'$.pack')=?3
-                     AND json_type(e.body,'$.enabled')='true'
-                     AND json_type(e.body,'$.digest')='text'
-                     THEN json_extract(e.body,'$.digest') END
-         FROM effects e
-         WHERE e.run=?1 AND e.name=?2 AND e.phase='succeeded' AND e.id GLOB 'pack-setting-*'
-           AND EXISTS (SELECT 1 FROM events p JOIN fact_metadata m USING(run,seq)
-                       WHERE p.run=e.run AND p.kind='effect.proposed'
-                         AND json_extract(p.payload,'$.effect')=e.id
-                         AND json_extract(p.payload,'$.target')=e.name
-                         AND json_extract(m.actor,'$.kind')='owner')
-         ORDER BY e.cursor DESC LIMIT 1",
-        rusqlite::params![run, target, plugin], |row| row.get(0),
-    ).optional()?;
-    snapshot.render_digest = digest.flatten().filter(|s| s.len() == 64
-        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    snapshot.render_digest = crate::pack_activation::active_render_digest(db, run, plugin)?;
     Ok(CommandReply::SourceSnapshot(snapshot))
 }
 

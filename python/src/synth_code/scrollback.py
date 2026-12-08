@@ -2,9 +2,9 @@
 
 from heapq import merge
 
+from .cells import graphemes, sanitize_text
 from .conversation import conversation_rows
 from .terminal_journal import JOURNAL_ERRORS
-from .view import render_char, sanitize_text
 
 
 class Scrollback:
@@ -51,4 +51,4 @@ class Scrollback:
         rows = conversation_rows(events, self.width, core_only=True, live_transcript=journal.live.transcript)
         for _, value in rows:
             line = value if isinstance(value, str) else "".join(segment.text for segment in value)
-            stream.write("".join(render_char(char)[0] for char in sanitize_text(line)).rstrip() + "\n")
+            stream.write("".join(cluster for cluster, _ in graphemes(sanitize_text(line))).rstrip() + "\n")

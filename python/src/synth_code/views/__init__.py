@@ -45,6 +45,8 @@ from .primitives import (
     SourceSnapshot,
     Table,
     TableRow,
+    TieredRenderContext,
+    tier_width,
 )
 
 __all__ = [
@@ -83,6 +85,7 @@ __all__ = [
     "StyledLine",
     "Table",
     "TableRow",
+    "TieredRenderContext",
     "Tiling",
     "ViewEngine",
     "ViewFrame",
@@ -90,4 +93,5 @@ __all__ = [
     "Viewport",
     "capture_slot",
     "paint_views",
+    "tier_width",
 ]

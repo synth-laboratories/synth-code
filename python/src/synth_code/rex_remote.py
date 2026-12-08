@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
+from .limits import LIMITS
 from .research_jobs import IDENTIFIER, encode
 from .rex_view import RexJobRefused, _native_job_runner
 
@@ -55,7 +56,7 @@ def _copy_binding(
             ],
             env=environment,
             check=True,
-            timeout=15,
+            timeout=LIMITS.rex_remote_copy_timeout_seconds,
         )
     except subprocess.TimeoutExpired as error:
         raise RexJobRefused("rex_job_route_timeout", "remote-tunnel") from error
@@ -157,7 +158,7 @@ def _block_read(command, session, block, method):
             subprocess.check_output(
                 [*command, "block", "call", "-s", session, "-b", block, method, "{}"],
                 env=_environment(),
-                timeout=8,
+                timeout=LIMITS.rex_remote_block_call_timeout_seconds,
             )
         )
     except ValueError as error:

@@ -77,6 +77,7 @@ fn describe(event: StepEvent) -> String {
         StepEvent::Retrying { fault, progress } => {
             format!("retrying:{:?}/{:?}:{}", progress.attempt, progress.limit, fault.cause)
         }
+        StepEvent::StepStarted => "step".to_owned(),
     }
 }
 
@@ -106,6 +107,7 @@ async fn step_transport_returns_receipt_and_forwards_deltas_in_order() -> Result
     anyhow::ensure!(receipt.function_calls[0].call_id == "c1");
     anyhow::ensure!(
         seen == [
+            "step",
             "retrying:Some(2)/Some(4):stream interrupted",
             "m0/Final@0:hello",
             "r0@0:think",
@@ -214,5 +216,763 @@ async fn step_transport_idle_timeout_is_typed() -> Result<()> {
     let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_idle(Duration::from_millis(300));
     let error = transport.send(&request()?, KEY).await.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
     anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::IdleTimeout { .. })), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_transport_serializes_adapters_that_refuse_overlap() -> Result<()> {
+    let body = format!(
+        r#"base=$(dirname "$0")
+mkdir "$base/lease" || exit 74
+printf '%s\n' "$request" >> "$base/admissions"
+case "$request" in
+  *holder*) while ! test -f "$base/release"; do sleep 0.01; done ;;
+esac
+rmdir "$base/lease"
+{}"#,
+        echo(&receipt(KEY, "")),
+    );
+    let fixture = Fixture::new("one-per-credential", &body)?;
+    let (holder, side, core) = (
+        RawValue::from_string(r#"{"marker":"holder"}"#.to_owned())?,
+        RawValue::from_string(r#"{"marker":"side"}"#.to_owned())?,
+        RawValue::from_string(r#"{"marker":"core"}"#.to_owned())?,
+    );
+    // This adapter refuses any overlap: model a saturated lane (one permit) to pin the ordering.
+    let mut held_transport = fixture.transport(|_: StepEvent| Ok(())).with_inkling_max_in_flight(1);
+    let mut side_transport = fixture.transport(|_: StepEvent| Ok(())).with_inkling_max_in_flight(1);
+    let mut core_transport = fixture.transport(|_: StepEvent| Ok(())).with_inkling_max_in_flight(1);
+    held_transport.set_role(StepRole::Side);
+    side_transport.set_role(StepRole::Side);
+    core_transport.set_role(StepRole::Core);
+    let setup = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fixture.state.join("admissions").is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await?;
+        let side = side_transport.send(&side, KEY);
+        let core = core_transport.send(&core, KEY);
+        tokio::pin!(side, core);
+        // Both transport admissions are registered before releasing the first adapter.
+        tokio::select! {
+            biased;
+            result = &mut side => anyhow::bail!("side acquired before release: {result:?}"),
+            result = &mut core => anyhow::bail!("core acquired before release: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        std::fs::write(fixture.state.join("release"), [])?;
+        let (side, core) = tokio::join!(side, core);
+        side?;
+        core?;
+        anyhow::Ok(())
+    };
+    let held_step = held_transport.send(&holder, KEY);
+    let (receipt, result) = tokio::time::timeout(
+        Duration::from_secs(8),
+        async { tokio::join!(held_step, setup) },
+    ).await?;
+    receipt?;
+    result?;
+    let admissions = std::fs::read_to_string(fixture.state.join("admissions"))?;
+    assert_eq!(
+        admissions.lines().collect::<Vec<_>>(),
+        [r#"{"marker":"holder"}"#, r#"{"marker":"core"}"#, r#"{"marker":"side"}"#],
+    );
+    Ok(())
+}
+
+/// The adapter's frame for a Gateway `dependency_unavailable` at `call_admission` (live
+/// ee561e02: slow Gateway Postgres ran out its admission budget). Nothing was dispatched.
+const GATEWAY_ADMISSION_REFUSED: &str = r#"{"version":2,"kind":"fault","fault":{"code":"provider_unavailable","stage":"admission","retryable":true,"upstream_status":503,"cause":"dependency_unavailable at call_admission"}}"#;
+
+/// An adapter that answers the Gateway admission refusal for its first `refusals` runs
+/// (counted in `attempts`), then the receipt.
+fn admission_refusing(refusals: u32) -> String {
+    format!(
+        r#"base=$(dirname "$0")
+echo x >> "$base/attempts"
+if [ "$(wc -l < "$base/attempts")" -le {refusals} ]; then
+{}
+exit 0
+fi
+{}"#,
+        echo(GATEWAY_ADMISSION_REFUSED),
+        echo(&receipt(KEY, "")),
+    )
+}
+
+fn attempts(fixture: &Fixture) -> Result<usize> {
+    Ok(std::fs::read_to_string(fixture.state.join("attempts"))?.lines().count())
+}
+
+/// A core step the Gateway refuses once at call admission is re-sent and completes.
+#[tokio::test]
+async fn gateway_admission_refusal_is_retried_for_core() -> Result<()> {
+    let fixture = Fixture::new("gateway-admission-retry", &admission_refusing(1))?;
+    let mut seen = Vec::new();
+    let mut transport = fixture
+        .transport(|event: StepEvent| {
+            seen.push(describe(event));
+            Ok(())
+        })
+        .with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Core);
+    let receipt = transport.send(&request()?, KEY).await?;
+    drop(transport);
+    anyhow::ensure!(receipt.request_idempotency_key == KEY);
+    anyhow::ensure!(attempts(&fixture)? == 2, "attempts {}", attempts(&fixture)?);
+    // The re-send is the same step: one boundary, so its messages keep the step's numbering.
+    anyhow::ensure!(seen == ["step"], "{seen:?}");
+    Ok(())
+}
+
+/// Past `PROVIDER_GATEWAY_ADMISSION_ATTEMPTS` the typed, retryable admission fault comes back.
+#[tokio::test]
+async fn gateway_admission_retry_is_bounded_and_keeps_the_typed_fault() -> Result<()> {
+    let fixture = Fixture::new("gateway-admission-bound", &admission_refusing(u32::MAX))?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Delegate);
+    let error = transport.send(&request()?, KEY).await.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    let Some(StepTransportError::Fault { fault, .. }) = typed(&error) else {
+        anyhow::bail!("expected the typed admission fault: {error:#}");
+    };
+    anyhow::ensure!(fault.code == FaultCode::ProviderUnavailable && fault.retryable, "{fault:?}");
+    let limit = usize::from(engine_core::limits::PROVIDER_GATEWAY_ADMISSION_ATTEMPTS);
+    anyhow::ensure!(attempts(&fixture)? == limit, "attempts {} != {limit}", attempts(&fixture)?);
+    Ok(())
+}
+
+/// Only the admission-stage refusal is re-sent: a provider-stage `provider_unavailable`
+/// (even marked retryable) ends after one attempt; a side step retries transient admission
+/// refusals up to `PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS`.
+#[tokio::test]
+async fn other_faults_are_not_resent_and_side_admission_retries_are_bounded() -> Result<()> {
+    let provider_stage = GATEWAY_ADMISSION_REFUSED.replace(r#""stage":"admission""#, r#""stage":"provider""#);
+    let body = format!("base=$(dirname \"$0\")\necho x >> \"$base/attempts\"\n{}", echo(&provider_stage));
+    let fixture = Fixture::new("gateway-provider-stage", &body)?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Core);
+    anyhow::ensure!(transport.send(&request()?, KEY).await.is_err());
+    anyhow::ensure!(attempts(&fixture)? == 1);
+
+    let side_recovers = Fixture::new("gateway-admission-side-recovers", &admission_refusing(1))?;
+    let mut transport = side_recovers
+        .transport(|_: StepEvent| Ok(()))
+        .with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Side);
+    let receipt = transport.send(&request()?, KEY).await?;
+    anyhow::ensure!(receipt.request_idempotency_key == KEY);
+    anyhow::ensure!(attempts(&side_recovers)? == 2);
+
+    let side = Fixture::new("gateway-admission-side", &admission_refusing(u32::MAX))?;
+    let mut transport = side.transport(|_: StepEvent| Ok(())).with_admission_backoff(Duration::from_millis(10));
+    transport.set_role(StepRole::Side);
+    anyhow::ensure!(transport.send(&request()?, KEY).await.is_err());
+    let side_limit = usize::from(engine_core::limits::PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS);
+    anyhow::ensure!(attempts(&side)? == side_limit, "attempts {} != {side_limit}", attempts(&side)?);
+    Ok(())
+}
+
+/// The credential permit is released before sleeping on a Gateway admission backoff so
+/// another queued step on the same credential can proceed immediately during the sleep.
+#[tokio::test]
+async fn credential_permit_is_released_during_gateway_admission_backoff() -> Result<()> {
+    let body = format!(
+        r#"base=$(dirname "$0")
+case "$request" in
+  *retryer*)
+    echo x >> "$base/retryer-attempts"
+    if [ "$(wc -l < "$base/retryer-attempts")" -eq 1 ]; then
+      {}
+      exit 0
+    fi
+    ;;
+esac
+printf '%s\n' "$request" >> "$base/completed"
+{}"#,
+        echo(GATEWAY_ADMISSION_REFUSED),
+        echo(&receipt(KEY, "")),
+    );
+    let fixture = Fixture::new("permit-released-backoff", &body)?;
+    let retryer_req = RawValue::from_string(r#"{"marker":"retryer"}"#.to_owned())?;
+    let other_req = RawValue::from_string(r#"{"marker":"other"}"#.to_owned())?;
+    let mut retryer = fixture
+        .transport(|_: StepEvent| Ok(()))
+        .with_admission_backoff(Duration::from_millis(600));
+    retryer.set_role(StepRole::Core);
+    let mut other = fixture.transport(|_: StepEvent| Ok(()));
+    other.set_role(StepRole::Core);
+
+    let retryer_fut = retryer.send(&retryer_req, KEY);
+    let other_fut = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fixture.state.join("retryer-attempts").is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let started = std::time::Instant::now();
+        other.send(&other_req, KEY).await?;
+        anyhow::Ok(started.elapsed())
+    };
+    let (retryer_res, other_elapsed) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(retryer_fut, other_fut) })
+            .await?;
+    retryer_res?;
+    let elapsed = other_elapsed?;
+    anyhow::ensure!(
+        elapsed < Duration::from_millis(450),
+        "other step waited for retryer backoff: {elapsed:?}"
+    );
+    let completed = std::fs::read_to_string(fixture.state.join("completed"))?;
+    let lines: Vec<_> = completed.lines().collect();
+    anyhow::ensure!(
+        lines == [r#"{"marker":"other"}"#, r#"{"marker":"retryer"}"#],
+        "expected other to finish during retryer backoff: {lines:?}"
+    );
+    Ok(())
+}
+
+/// A receipt naming the credential lane the adapter presented (SYN-6436).
+fn lane_receipt(lane: &str) -> String {
+    let plain = receipt(KEY, "");
+    format!("{},\"credential_lane\":{{\"lane\":\"{lane}\"}}}}", &plain[..plain.len() - 1])
+}
+
+/// A fake Shoal that admits one call per credential (exit 74 on overlap). Side steps
+/// present `side_credential`; core steps present `core`. A `holder` step waits for `release`.
+fn per_credential_shoal(side_credential: &str, lane: &str) -> String {
+    format!(
+        r#"base=$(dirname "$0")
+case "$request" in *side*) cred={side_credential} ;; *) cred=core ;; esac
+mkdir "$base/lease-$cred" || exit 74
+printf '%s\n' "$request" >> "$base/admissions"
+case "$request" in
+  *holder*) while ! test -f "$base/release"; do sleep 0.01; done ;;
+esac
+rmdir "$base/lease-$cred"
+{}"#,
+        echo(&lane_receipt(lane)),
+    )
+}
+
+/// Runs a warm-up core step (its receipt reports the side lane, as live core's first step
+/// does), then holds a core step and sends a side step: `Ok(true)` when the side step
+/// finished while core still held its call.
+async fn side_finishes_while_core_holds(fixture: &Fixture, provider: crate::roles::DispatchProvider) -> Result<bool> {
+    lane_finishes_while_core_holds(fixture, provider, StepRole::Side, r#"{"marker":"side"}"#).await
+}
+
+/// As [`side_finishes_while_core_holds`], for a step of `role` sending `request`.
+async fn lane_finishes_while_core_holds(
+    fixture: &Fixture,
+    provider: crate::roles::DispatchProvider,
+    role: StepRole,
+    request: &str,
+) -> Result<bool> {
+    let side_request = RawValue::from_string(request.to_owned())?;
+    // The per-credential fakes admit one call per grant: model a saturated Inkling lane.
+    let mut side_transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider).with_inkling_max_in_flight(1);
+    side_transport.set_role(role);
+    let holder = RawValue::from_string(r#"{"marker":"core-holder"}"#.to_owned())?;
+    let mut core_transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider).with_inkling_max_in_flight(1);
+    core_transport.set_role(StepRole::Core);
+    core_transport.send(&RawValue::from_string(r#"{"marker":"core-warm"}"#.to_owned())?, KEY).await?;
+    let core = core_transport.send(&holder, KEY);
+    let probe = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::fs::read_to_string(fixture.state.join("admissions")).unwrap_or_default().contains("holder") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let overlapped = tokio::time::timeout(Duration::from_millis(1500), side_transport.send(&side_request, KEY))
+            .await
+            .map(|result| result.map(|_| ()));
+        std::fs::write(fixture.state.join("release"), [])?;
+        anyhow::Ok(overlapped)
+    };
+    let (core, probe) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(core, probe) }).await?;
+    core?;
+    match probe? {
+        Ok(side) => {
+            side?;
+            Ok(true)
+        }
+        Err(_elapsed) => Ok(false),
+    }
+}
+
+/// SYN-6436: a side lane that presents its own grant overlaps a held core call freely.
+#[tokio::test]
+async fn distinct_grants_let_a_side_step_overlap_a_held_core_step() -> Result<()> {
+    let fixture = Fixture::new("own-side-grant", &per_credential_shoal("side", "own"))?;
+    anyhow::ensure!(side_finishes_while_core_holds(&fixture, crate::roles::DispatchProvider::Inkling).await?, "side step waited behind core");
+    Ok(())
+}
+
+/// A receipt naming the delegate lane the adapter presented (SYN-6436 credlanes).
+fn delegate_lane_receipt(lane: &str) -> String {
+    let plain = receipt(KEY, "");
+    format!("{},\"delegate_lane\":{{\"lane\":\"{lane}\"}}}}", &plain[..plain.len() - 1])
+}
+
+/// A fake Shoal admitting one call per credential (exit 74 on overlap): delegate steps
+/// present `delegate_credential`, every other step presents `core`.
+fn per_credential_delegate_shoal(delegate_credential: &str, lane: &str) -> String {
+    format!(
+        r#"base=$(dirname "$0")
+case "$request" in *delegate*) cred={delegate_credential} ;; *) cred=core ;; esac
+mkdir "$base/lease-$cred" || exit 74
+printf '%s\n' "$request" >> "$base/admissions"
+case "$request" in
+  *holder*) while ! test -f "$base/release"; do sleep 0.01; done ;;
+esac
+rmdir "$base/lease-$cred"
+{}"#,
+        echo(&delegate_lane_receipt(lane)),
+    )
+}
+
+/// SYN-6436 credlanes: once core's receipt reports the delegate lane's own grant, a
+/// delegated child's step overlaps a held core call instead of queueing behind it.
+#[tokio::test]
+async fn a_delegate_lane_with_its_own_grant_overlaps_a_held_core_step() -> Result<()> {
+    let fixture = Fixture::new("own-delegate-grant", &per_credential_delegate_shoal("delegate", "own"))?;
+    let provider = crate::roles::DispatchProvider::Inkling;
+    anyhow::ensure!(
+        lane_finishes_while_core_holds(&fixture, provider, StepRole::Delegate, r#"{"marker":"delegate"}"#).await?,
+        "delegate step waited behind core"
+    );
+    Ok(())
+}
+
+/// A delegate step whose mint fell back to core's grant (`shared`) stays behind core's
+/// held call: the fake Shoal never sees an overlap on one grant.
+#[tokio::test]
+async fn a_shared_delegate_lane_keeps_children_behind_a_held_core_step() -> Result<()> {
+    let fixture = Fixture::new("shared-delegate-grant", &per_credential_delegate_shoal("core", "shared"))?;
+    let provider = crate::roles::DispatchProvider::Inkling;
+    anyhow::ensure!(
+        !lane_finishes_while_core_holds(&fixture, provider, StepRole::Delegate, r#"{"marker":"delegate"}"#).await?,
+        "delegate overlapped core on one grant"
+    );
+    Ok(())
+}
+
+/// A side step on core's shared grant still waits for core's call (no Shoal overlap refusal).
+#[tokio::test]
+async fn a_shared_grant_keeps_side_behind_a_held_core_step() -> Result<()> {
+    let fixture = Fixture::new("shared-side-grant", &per_credential_shoal("core", "shared"))?;
+    anyhow::ensure!(!side_finishes_while_core_holds(&fixture, crate::roles::DispatchProvider::Inkling).await?, "side overlapped core on one grant");
+    Ok(())
+}
+
+/// SYN-6436 credlanes (installed product): one Shoal session token, no lanes reported. Shoal
+/// admits concurrent turns on one token (distinct conversations), so the runtime admits up to
+/// `PROVIDER_CREDENTIAL_INKLING_MAX_IN_FLIGHT` concurrent Inkling calls on one credential: a child
+/// or side step overlaps Core's held call, and the call past the limit waits for a permit.
+#[tokio::test]
+async fn one_inkling_session_admits_concurrent_calls_up_to_the_limit() -> Result<()> {
+    let body = format!(
+        r#"base=$(dirname "$0")
+printf '%s\n' "$request" >> "$base/admissions"
+case "$request" in
+  *holder*) while ! test -f "$base/release"; do sleep 0.01; done ;;
+esac
+{}"#,
+        echo(&receipt(KEY, "")),
+    );
+    let fixture = Fixture::new("inkling-concurrent", &body)?;
+    let provider = crate::roles::DispatchProvider::Inkling;
+    let limit = engine_core::limits::PROVIDER_CREDENTIAL_INKLING_MAX_IN_FLIGHT;
+    anyhow::ensure!(limit > 1, "Inkling must admit more than one call per session");
+    let mut holders = tokio::task::JoinSet::new();
+    for index in 0..limit - 1 {
+        let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+        transport.set_role(if index == 0 { StepRole::Core } else { StepRole::Delegate });
+        let holder = RawValue::from_string(format!(r#"{{"marker":"holder-{index}"}}"#))?;
+        holders.spawn(async move { transport.send(&holder, KEY).await });
+    }
+    let admitted = |count: usize| {
+        let path = fixture.state.join("admissions");
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while std::fs::read_to_string(&path).unwrap_or_default().lines().count() < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        }
+    };
+    admitted(limit - 1).await.map_err(|_| anyhow::anyhow!("held Inkling calls were serialized"))?;
+    // One more call fits under the limit and finishes while every holder is still in flight.
+    let mut side = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+    side.set_role(StepRole::Side);
+    tokio::time::timeout(Duration::from_secs(2), side.send(&RawValue::from_string(r#"{"marker":"side"}"#.to_owned())?, KEY))
+        .await
+        .map_err(|_| anyhow::anyhow!("a call under the limit waited behind held calls"))??;
+    // Saturate the limit: the next call waits for a permit until a holder is released.
+    let mut last_holder = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+    last_holder.set_role(StepRole::Delegate);
+    holders.spawn(async move {
+        last_holder.send(&RawValue::from_string(r#"{"marker":"holder-last"}"#.to_owned())?, KEY).await
+    });
+    admitted(limit + 1).await.map_err(|_| anyhow::anyhow!("the last holder was not admitted"))?;
+    let mut over = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+    over.set_role(StepRole::Core);
+    let over_request = RawValue::from_string(r#"{"marker":"over"}"#.to_owned())?;
+    let waited = tokio::time::timeout(Duration::from_millis(300), over.send(&over_request, KEY)).await.is_err();
+    std::fs::write(fixture.state.join("release"), [])?;
+    while let Some(joined) = holders.join_next().await {
+        joined??;
+    }
+    anyhow::ensure!(waited, "a call past the limit was admitted");
+    Ok(())
+}
+
+/// ChatGPT/Codex subscription allows concurrent in-flight calls up to
+/// `PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT`, and still never splits the side lane
+/// (so once all codex slots are saturated, a side step waits even if a receipt named
+/// `credential_lane: own`).
+#[tokio::test]
+async fn a_codex_subscription_allows_concurrency_and_never_splits_the_side_lane() -> Result<()> {
+    let body = format!(
+        r#"base=$(dirname "$0")
+printf '%s\n' "$request" >> "$base/admissions"
+case "$request" in
+  *holder*) while ! test -f "$base/release"; do sleep 0.01; done ;;
+esac
+{}"#,
+        echo(&lane_receipt("own")),
+    );
+    let fixture = Fixture::new("codex-concurrent-no-split", &body)?;
+    let provider = crate::roles::DispatchProvider::ChatGptSubscription;
+
+    // Warm up with a receipt reporting `credential_lane: own` — Codex ignores lane splitting.
+    let mut warm = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+    warm.set_role(StepRole::Core);
+    warm.send(&RawValue::from_string(r#"{"marker":"warm"}"#.to_owned())?, KEY).await?;
+
+    // With 1 core step held, a concurrent side step finishes freely (codex allows >1 in-flight).
+    anyhow::ensure!(
+        side_finishes_while_core_holds(&fixture, provider).await?,
+        "codex subscription serialized a concurrent call"
+    );
+
+    // Reset markers and saturate all `PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT` slots with core holders.
+    let _ = std::fs::remove_file(fixture.state.join("release"));
+    let _ = std::fs::remove_file(fixture.state.join("admissions"));
+    let limit = engine_core::limits::PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT;
+    let side_req = RawValue::from_string(r#"{"marker":"side"}"#.to_owned())?;
+    let mut holders = tokio::task::JoinSet::new();
+    for _ in 0..limit {
+        let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+        transport.set_role(StepRole::Core);
+        let holder_req = RawValue::from_string(r#"{"marker":"core-holder"}"#.to_owned())?;
+        holders.spawn(async move { transport.send(&holder_req, KEY).await });
+    }
+    let mut side_transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
+    side_transport.set_role(StepRole::Side);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::read_to_string(fixture.state.join("admissions"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < limit
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let overlapped = tokio::time::timeout(Duration::from_millis(400), side_transport.send(&side_req, KEY))
+        .await
+        .is_ok();
+    std::fs::write(fixture.state.join("release"), [])?;
+    while let Some(joined) = tokio::time::timeout(Duration::from_secs(10), holders.join_next()).await? {
+        joined??;
+    }
+    anyhow::ensure!(!overlapped, "codex side step bypassed max_in_flight via a split lane");
+    Ok(())
+}
+
+// budget402: a refused budget carve while sibling calls hold the grant.
+
+const BUDGET_REFUSED: &str = r#"{"version":2,"kind":"fault","fault":{"code":"quota","stage":"provider","retryable":false,"upstream_status":402,"cause":"shoal_budget_limit_exceeded"}}"#;
+
+/// An adapter that counts its runs: the first prints `first`, every later run requires
+/// the `settled` marker (written before the sibling's permit drops) and answers.
+fn budget_fixture(label: &str, first: &str) -> Result<Fixture> {
+    let fixture = Fixture::new(label, "")?;
+    let state = fixture.state.display().to_string();
+    let script = format!(
+        "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> '{state}/requests'\nn=$(cat '{state}/count' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '{state}/count'\nif [ $n -eq 1 ]; then\n{first}\nexit 0\nfi\n[ -f '{state}/settled' ] || exit 9\n{}\n",
+        echo(&receipt(KEY, ""))
+    );
+    std::fs::write(fixture.state.join("adapter.sh"), script)?;
+    Ok(fixture)
+}
+
+impl Fixture {
+    fn requests(&self) -> Result<Vec<String>> {
+        Ok(std::fs::read_to_string(self.state.join("requests"))?.lines().map(str::to_owned).collect())
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.state.join("count"))
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// A sibling call in flight on this fixture's Inkling credential (core lane).
+    async fn sibling(&self) -> Result<crate::credential_gate::CredentialPermit> {
+        let credential = format!(
+            "{}:{}",
+            self.state.join("adapter.sh").display(),
+            crate::roles::DispatchProvider::Inkling.id()
+        );
+        Ok(crate::credential_gate::STEP_CREDENTIALS
+            .admit_with_limit(
+                &credential,
+                Priority::Foreground,
+                engine_core::limits::PROVIDER_CREDENTIAL_INKLING_MAX_IN_FLIGHT,
+            )
+            .await?)
+    }
+
+    /// Settle `sibling` once the first run has been refused: mark, then release.
+    fn settle_after_first_run(&self, sibling: crate::credential_gate::CredentialPermit) -> tokio::task::JoinHandle<Result<()>> {
+        let (state, count) = (self.state.clone(), self.state.join("count"));
+        tokio::spawn(async move {
+            while !count.exists() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(state.join("settled"), "")?;
+            drop(sibling);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_refused_carve_with_a_sibling_in_flight_resends_after_it_settles() -> Result<()> {
+    let fixture = budget_fixture("budget-settle", &echo(BUDGET_REFUSED))?;
+    let settler = fixture.settle_after_first_run(fixture.sibling().await?);
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let receipt = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY)).await??;
+    settler.await??;
+    anyhow::ensure!(fixture.runs() == 2, "runs {}", fixture.runs());
+    let wait = receipt.budget_wait.ok_or_else(|| anyhow::anyhow!("no budget.wait_for_settle fact"))?;
+    anyhow::ensure!(wait.kind == crate::budget_settle::BudgetWaitKind::WaitForSettle);
+    let requests = fixture.requests()?;
+    anyhow::ensure!(
+        !requests[0].contains("budget_resend") && requests[1].contains("\"budget_resend\":1"),
+        "the re-send must carry its count so the adapter sends a fresh key: {requests:?}"
+    );
+    anyhow::ensure!((wait.refusals, wait.resends) == (1, 1), "{wait:?}");
+    anyhow::ensure!(
+        serde_json::to_value(&wait)?["kind"] == "budget.wait_for_settle",
+        "{wait:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_carve_with_no_sibling_in_flight_is_final() -> Result<()> {
+    let fixture = budget_fixture("budget-alone", &echo(BUDGET_REFUSED))?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(Duration::from_secs(3));
+    let begun = std::time::Instant::now();
+    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY))
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    let Some(StepTransportError::Fault { fault, partial: None }) = typed(&error) else {
+        anyhow::bail!("expected the plain final refusal: {error:#}");
+    };
+    anyhow::ensure!(fault.code == FaultCode::Quota && fault.upstream_status == Some(402));
+    anyhow::ensure!(begun.elapsed() < Duration::from_secs(2), "waited {:?}", begun.elapsed());
+    anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bounded_settle_wait_expires_into_a_typed_refusal() -> Result<()> {
+    let fixture = budget_fixture("budget-expired", &echo(BUDGET_REFUSED))?;
+    let sibling = fixture.sibling().await?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(Duration::from_millis(300));
+    let error = time::timeout(Duration::from_secs(10), transport.send(&request()?, KEY))
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    drop(sibling);
+    let Some(StepTransportError::BudgetSettleRefused { fault, wait, end }) = typed(&error) else {
+        anyhow::bail!("expected the typed settle refusal: {error:#}");
+    };
+    anyhow::ensure!(*end == crate::budget_settle::SettleEnd::WaitExpired, "{end}");
+    anyhow::ensure!((wait.refusals, wait.resends) == (1, 0), "{wait:?}");
+    anyhow::ensure!(wait.waited_ms >= 300, "{wait:?}");
+    anyhow::ensure!(fault.code == FaultCode::Quota);
+    let typed_error = typed(&error).ok_or_else(|| anyhow::anyhow!("untyped"))?;
+    anyhow::ensure!(typed_error.fault_code() == FaultCode::Quota && !typed_error.retryable());
+    anyhow::ensure!(error.to_string().contains("budget.wait_for_settle settle_wait_expired"), "{error:#}");
+    anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_carve_after_streamed_output_is_never_resent() -> Result<()> {
+    let first = format!("{}\n{}", echo(&delta(0, "partial")), echo(BUDGET_REFUSED));
+    let fixture = budget_fixture("budget-streamed", &first)?;
+    let settler = fixture.settle_after_first_run(fixture.sibling().await?);
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY))
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("resent after streamed output"))?;
+    settler.await??;
+    anyhow::ensure!(
+        matches!(typed(&error), Some(StepTransportError::Fault { fault, .. }) if fault.code == FaultCode::Quota),
+        "{error:#}"
+    );
+    anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
+    Ok(())
+}
+
+/// Two calls refused together, with no other call holding budget: neither release is a
+/// settle, so one ends final at once and the other waits out its bound. No re-send storm.
+#[tokio::test]
+async fn calls_refused_together_never_resend_on_each_others_release() -> Result<()> {
+    // The first run is refused while the second is still in flight; the second later.
+    let body = format!("if [ \"$n\" -eq 1 ]; then sleep 0.2; else sleep 0.8; fi\n{}", echo(BUDGET_REFUSED));
+    let fixture = Fixture::new("budget-together", "")?;
+    let state = fixture.state.display().to_string();
+    std::fs::write(
+        fixture.state.join("adapter.sh"),
+        format!("#!/bin/sh\nread -r request\necho run >> '{state}/runs'\nn=$(wc -l < '{state}/runs')\n{body}\n"),
+    )?;
+    let wait = Duration::from_millis(800);
+    let mut first = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(wait);
+    let mut second = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(wait);
+    let (request_a, request_b) = (request()?, request()?);
+    let (a, b) = time::timeout(
+        Duration::from_secs(20),
+        async { tokio::join!(first.send(&request_a, KEY), second.send(&request_b, KEY)) },
+    )
+    .await?;
+    let errors = [a.err(), b.err()];
+    let ends: Vec<String> = errors
+        .iter()
+        .map(|error| match error.as_ref().and_then(typed) {
+            Some(StepTransportError::Fault { fault, .. }) if fault.code == FaultCode::Quota => "final".to_owned(),
+            Some(StepTransportError::BudgetSettleRefused { wait, end, .. }) => {
+                format!("{end}/{}", wait.resends)
+            }
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let runs = std::fs::read_to_string(fixture.state.join("runs"))?.lines().count();
+    anyhow::ensure!(runs == 2, "runs {runs}, ends {ends:?}");
+    anyhow::ensure!(
+        ends.contains(&"final".to_owned()) && ends.contains(&"settle_wait_expired/0".to_owned()),
+        "{ends:?}"
+    );
+    Ok(())
+}
+
+/// The re-send's frame (hence its derived key) is a function of the step and the re-send
+/// count only: a replayed step, on a fresh transport, sends the same frames.
+#[tokio::test]
+async fn a_replayed_step_sends_the_same_budget_resend_frames() -> Result<()> {
+    let mut sent = Vec::new();
+    for label in ["budget-replay-a", "budget-replay-b"] {
+        let fixture = budget_fixture(label, &echo(BUDGET_REFUSED))?;
+        let settler = fixture.settle_after_first_run(fixture.sibling().await?);
+        let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+        time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY)).await??;
+        settler.await??;
+        sent.push(fixture.requests()?);
+    }
+    anyhow::ensure!(sent[0].len() == 2 && sent[0] == sent[1], "{sent:?}");
+    anyhow::ensure!(sent[0][0] != sent[0][1], "{sent:?}");
+    Ok(())
+}
+
+// starve (F5): an upstream single-flight hold while a sibling call is in flight.
+
+const SINGLE_FLIGHT_HOLD: &str = r#"{"version":2,"kind":"fault","fault":{"code":"rate_limit_exceeded","stage":"provider","retryable":true,"upstream_status":503,"cause":"rate_hold"}}"#;
+
+/// The upstream admits one call per credential and refuses Core's call `rate_hold` while a
+/// side call holds it (macq F5). The step re-queues at the gate and re-sends only after
+/// the sibling releases, instead of failing `rate_limit_exceeded`.
+#[tokio::test]
+async fn a_single_flight_hold_with_a_sibling_in_flight_resends_after_it_releases() -> Result<()> {
+    let fixture = budget_fixture("hold-sibling", &echo(SINGLE_FLIGHT_HOLD))?;
+    let settler = fixture.settle_after_first_run(fixture.sibling().await?);
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let receipt = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY)).await??;
+    settler.await??;
+    anyhow::ensure!(fixture.runs() == 2, "runs {}", fixture.runs());
+    anyhow::ensure!(receipt.budget_wait.is_none(), "a hold is not a budget wait: {:?}", receipt.budget_wait);
+    let requests = fixture.requests()?;
+    anyhow::ensure!(requests[0] == requests[1], "nothing was dispatched, so the same frame is re-sent: {requests:?}");
+    Ok(())
+}
+
+/// Once the upstream has shown it admits one call, a later step on the credential waits at
+/// the gate behind the in-flight call instead of reaching the upstream to be refused.
+#[tokio::test]
+async fn a_learned_single_flight_credential_queues_later_steps_at_the_gate() -> Result<()> {
+    let fixture = budget_fixture("hold-learned", &echo(SINGLE_FLIGHT_HOLD))?;
+    let settler = fixture.settle_after_first_run(fixture.sibling().await?);
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY)).await??;
+    settler.await??;
+    let held = fixture.sibling().await?;
+    let mut later = Box::pin(fixture.sibling());
+    anyhow::ensure!(
+        time::timeout(Duration::from_millis(200), later.as_mut()).await.is_err(),
+        "a second call was admitted on a credential the upstream single-flights"
+    );
+    drop(held);
+    drop(time::timeout(Duration::from_secs(2), later).await??);
+    Ok(())
+}
+
+/// A hold with no sibling in flight is not ours to wait out: it stays final, at once.
+#[tokio::test]
+async fn a_single_flight_hold_with_no_sibling_in_flight_is_final() -> Result<()> {
+    let fixture = budget_fixture("hold-alone", &echo(SINGLE_FLIGHT_HOLD))?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY))
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    let Some(StepTransportError::Fault { fault, partial: None }) = typed(&error) else {
+        anyhow::bail!("expected the plain final hold: {error:#}");
+    };
+    anyhow::ensure!(fault.code == FaultCode::RateLimitExceeded && fault.cause == "rate_hold", "{fault:?}");
+    anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
+    Ok(())
+}
+
+/// Shoal's `session_turn_in_flight` holds one turn per conversation, not per credential: it
+/// never lowers the credential's capacity, even with a sibling in flight.
+#[tokio::test]
+async fn a_per_conversation_hold_never_lowers_the_credential() -> Result<()> {
+    let per_conversation = SINGLE_FLIGHT_HOLD.replace("rate_hold", "session_turn_in_flight");
+    let fixture = budget_fixture("hold-conversation", &echo(&per_conversation))?;
+    let sibling = fixture.sibling().await?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY)).await?.err();
+    anyhow::ensure!(error.is_some(), "a per-conversation hold was re-sent");
+    anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
+    let second = time::timeout(Duration::from_millis(200), fixture.sibling())
+        .await
+        .map_err(|_| anyhow::anyhow!("the credential was lowered by a per-conversation hold"))??;
+    drop((sibling, second));
     Ok(())
 }

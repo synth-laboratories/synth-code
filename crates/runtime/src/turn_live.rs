@@ -3,7 +3,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 use tokio::sync::broadcast;
 
@@ -13,10 +13,27 @@ use crate::{
     fault::{FaultIds, Refusal, RefusalCode, Stage},
 };
 
-#[derive(Clone)]
+/// Retained turn output plus one broadcast route per run, so a fast run can
+/// only lag its own subscribers (SYN-6446).
+#[derive(Clone, Default)]
 pub struct LiveRetries {
     feed: Arc<Mutex<Feed>>,
-    sender: broadcast::Sender<LiveFrame>,
+}
+
+/// A run's live route; the route exists while at least one receiver holds it.
+pub struct LiveReceiver {
+    _route: Arc<broadcast::Sender<LiveFrame>>,
+    receiver: broadcast::Receiver<LiveFrame>,
+}
+
+impl LiveReceiver {
+    pub async fn recv(&mut self) -> Result<LiveFrame, broadcast::error::RecvError> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<LiveFrame, broadcast::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +65,7 @@ struct Feed {
     bytes: usize,
     head: u64,
     active: BTreeMap<(String, String), Active>,
+    routes: BTreeMap<String, Weak<broadcast::Sender<LiveFrame>>>,
 }
 
 #[derive(Default)]
@@ -152,23 +170,30 @@ impl Update<'_> {
     }
 }
 
-impl Default for LiveRetries {
-    fn default() -> Self {
-        let (sender, _) = broadcast::channel(LIMITS.live_frames);
-        Self {
-            feed: Arc::default(),
-            sender,
-        }
-    }
-}
-
 impl LiveRetries {
     fn lock(&self) -> Result<MutexGuard<'_, Feed>> {
         self.feed.lock().map_err(|_| anyhow!("live_feed_poisoned"))
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LiveFrame> {
-        self.sender.subscribe()
+    /// Subscribe to one run's frames. Call before `snapshot`: both take the
+    /// feed lock, so no frame falls between the snapshot and the route.
+    pub fn subscribe(&self, run: &str) -> Result<LiveReceiver> {
+        let mut feed = self.lock()?;
+        feed.routes.retain(|_, route| route.strong_count() > 0);
+        let route = match feed.routes.get(run).and_then(Weak::upgrade) {
+            Some(route) => route,
+            None => {
+                let (sender, _) = broadcast::channel(LIMITS.live_frames);
+                let route = Arc::new(sender);
+                feed.routes.insert(run.to_owned(), Arc::downgrade(&route));
+                route
+            }
+        };
+        let receiver = route.subscribe();
+        Ok(LiveReceiver {
+            _route: route,
+            receiver,
+        })
     }
 
     pub fn begin(&self, run: &str, turn: &str, after: u64) -> Result<()> {
@@ -239,7 +264,9 @@ impl LiveRetries {
         feed.frames.push_back((frame.clone(), bytes));
         feed.bytes += bytes;
         // The retained window remains readable with zero subscribers.
-        drop(self.sender.send(frame));
+        if let Some(route) = feed.routes.get(run).and_then(Weak::upgrade) {
+            drop(route.send(frame));
+        }
         Ok(())
     }
 
@@ -394,7 +421,7 @@ mod tests {
         use crate::{adapter_frames::AdapterFrame, fault::EngineFault};
 
         let live = LiveRetries::default();
-        let mut receiver = live.subscribe();
+        let mut receiver = live.subscribe("run")?;
         live.begin("run", "turn", 0)?;
         for (fields, attempt, limit) in [("", None, None), (",\"attempt\":2,\"limit\":4", Some(2), Some(4))] {
             let wire = format!(
@@ -415,6 +442,32 @@ mod tests {
             limit: std::num::NonZeroU32::new(2),
         };
         assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
+    /// A run that floods past the channel capacity lags only its own
+    /// subscribers; a subscriber on another run still receives its frame.
+    #[test]
+    fn fast_run_does_not_lag_another_runs_subscriber() -> Result<()> {
+        let live = LiveRetries::default();
+        let mut slow = live.subscribe("slow")?;
+        let mut fast = live.subscribe("fast")?;
+        live.begin("fast", "turn", 0)?;
+        live.begin("slow", "turn", 0)?;
+        // tokio rounds capacity up to a power of two; overflow it twice.
+        for _ in 0..=2 * LIMITS.live_frames {
+            live.publish("fast", "turn", 0, Update::Progress { label: "flood" })?;
+        }
+        live.publish("slow", "turn", 0, Update::Progress { label: "mine" })?;
+        assert!(matches!(
+            fast.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let frame = slow
+            .try_recv()
+            .map_err(|error| anyhow!("slow run subscriber: {error}"))?;
+        assert_eq!(frame.run(), "slow");
+        assert_eq!(frame.body["label"], "mine");
         Ok(())
     }
 

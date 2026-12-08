@@ -13,7 +13,7 @@ from collections.abc import Callable
 from functools import cache
 from typing import Any, Protocol
 
-from .edition import Edition, Feature, feature_available, side_agents_available
+from .edition import Edition, Feature, feature_available, side_agents_shipped
 
 __all__ = [
     "SUBAGENTS_PACK",
@@ -44,6 +44,9 @@ class AgentPanelView(Protocol):
     def move(self, step: int) -> None: ...
     def enter(self) -> None: ...
     def back(self) -> None: ...
+    def playbook_agent(self) -> str | None: ...
+    def load_playbook(self, history: Any) -> None: ...
+    def pick_revision(self, step: int, *, older: bool) -> None: ...
     def unread(self, key: str) -> bool: ...
     def rows(self, events, width: int, capacity: int, advisor_model: str = "") -> list: ...
     def title(self) -> str: ...
@@ -87,6 +90,15 @@ class SingleAgentPanels:
     def back(self) -> None:
         self.open(None)
 
+    def playbook_agent(self) -> str | None:
+        return None
+
+    def load_playbook(self, history: Any) -> None:
+        return None
+
+    def pick_revision(self, step: int, *, older: bool) -> None:
+        return None
+
     def unread(self, key: str) -> bool:
         return False
 
@@ -113,7 +125,9 @@ def _pack_entries() -> dict[str, Callable[..., Any]]:
 
 def agent_panels(seen: dict[str, int], edition: Edition) -> AgentPanelView:
     """Build the terminal's agent panel for this edition and build."""
-    if side_agents_available(edition) and subagents_shipped():
+    # The pack's panel where this build can show side agents; whether a run shows it is the
+    # run's pack switch (edition.side_agents_available at each open, key and footer).
+    if side_agents_shipped(edition) and subagents_shipped():
         return _pack_entries()["panel"](seen)
     return SingleAgentPanels(seen)
 

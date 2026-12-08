@@ -1,9 +1,9 @@
 //! The run writer commits an effect transition before invoking its delivery authority.
 
-mod file_authority;
+pub(crate) mod file_authority;
 mod store;
 
-use self::file_authority::{ApplyFailure, CountReceipt, FileLookup, FileWitness, Prepared};
+use self::file_authority::{ApplyFailure, FileLookup, FileWitness, Prepared};
 use self::store::{FileEffect, append_change};
 use crate::domain_refusal::DomainRefusalCode;
 use crate::tool_registry::{ToolRefusalCode, effect_refusal_code};
@@ -17,6 +17,7 @@ use engine_core::lifecycle::EffectPhase;
 use engine_core::lifecycle::{Effect, EffectChange, OperationId, Timestamp, UpstreamRefusal};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) use store::{ProposalReceipt, propose};
@@ -38,7 +39,7 @@ pub(crate) enum DeliveryReceipt {
     },
     Complete {
         seq: u64,
-        output: Option<CountReceipt>,
+        output: Option<Box<RawValue>>,
     },
     Denied {
         seq: u64,
@@ -70,6 +71,26 @@ pub(crate) fn approve<'a>(
     Ok(ApprovalReceipt {
         approved_digest: digest,
     })
+}
+
+/// Beta-only YOLO policy approval for a core turn holding `workspace_write == true`.
+/// Records an explicit `effect.approved` fact with `actor: "yolo_policy"` and owner
+/// authority, preserving full journal auditability and crash recovery.
+#[cfg(not(feature = "public-edition"))]
+pub(crate) fn approve_yolo(
+    transaction: &Transaction,
+    run: &str,
+    id: &str,
+) -> Result<()> {
+    let effect = FileEffect::read(transaction, run, id)?;
+    ensure!(
+        effect.state != Effect::Denied,
+        DomainRefusalCode::ApprovalDenied.required(Some(run), "effect_allows_approval")
+    );
+    if effect.state == Effect::Proposed {
+        store::append_yolo_approve(transaction, &effect)?;
+    }
+    Ok(())
 }
 
 /// Deny an effect in the caller's transaction. The returned [`WakeTurn`] names a
@@ -131,6 +152,7 @@ pub(crate) struct Pending {
     prior: FileEffect,
     attempt: Attempt,
     probe: Probe,
+    state: Option<std::path::PathBuf>,
 }
 
 enum Probe {
@@ -159,18 +181,32 @@ pub(crate) struct Settlement {
     attempt: Attempt,
     state: Effect,
     outcome: Outcome,
-    output: Option<CountReceipt>,
+    output: Option<Box<RawValue>>,
     failure: Option<DeliveryFailure>,
 }
 
 struct DeliveryFailure {
     detail: String,
     code: ToolRefusalCode,
+    /// The adapter's typed refusal, when it reported one (lane:refusecause).
+    refusal: Option<crate::effect_refusal::EffectRefusal>,
 }
 
 impl DeliveryFailure {
     fn from_error(error: &anyhow::Error) -> Self {
-        Self { detail: error.to_string(), code: effect_refusal_code(error) }
+        let refusal = crate::effect_refusal::of_error(error);
+        let code = if refusal.is_some() { ToolRefusalCode::ResearchEffectRefused } else { effect_refusal_code(error) };
+        Self { detail: error.to_string(), code, refusal }
+    }
+}
+
+/// lane:advfail: whether the outcome settles the effect refused. In-doubt, pending and absent
+/// outcomes are not settled failures (the effect is still resolving or will be retried).
+fn settled_refused(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Dispatch(DispatchOutcome::Refused(_)) | Outcome::Lookup(LookupOutcome::Refused(_)) => true,
+        Outcome::Dispatch(DispatchOutcome::Succeeded | DispatchOutcome::InDoubt)
+        | Outcome::Lookup(LookupOutcome::Succeeded | LookupOutcome::Pending | LookupOutcome::DefinitelyAbsent) => false,
     }
 }
 
@@ -210,12 +246,15 @@ pub(crate) fn execute(
         }
         // One Execute invocation never both reconciles and starts another attempt.
         Effect::Dispatching { .. } | Effect::InDoubt { .. } => {
-            return Pending::new(effect, Probe::Lookup).map(|pending| Step::Perform(Box::new(pending)));
+            return Pending::new(connection, effect, Probe::Lookup).map(|pending| Step::Perform(Box::new(pending)));
         }
         Effect::Approved | Effect::Claimed { .. } => (),
         _ => anyhow::bail!(
             DomainRefusalCode::ApprovalRequired.required(Some(run), "effect_approved")
         ),
+    }
+    if effect.action == crate::files::Action::HillclimbLaunch {
+        crate::research_actions::require_unique_launch(connection, run, id, &effect.body)?;
     }
     let now = observation_time()?;
     if let Effect::Claimed { lease_until } = effect.state
@@ -254,16 +293,18 @@ pub(crate) fn execute(
     qualification_crash_at("dispatching");
 
     effect = FileEffect::read(connection, run, id)?;
-    Pending::new(effect, Probe::Dispatch).map(|pending| Step::Perform(Box::new(pending)))
+    Pending::new(connection, effect, Probe::Dispatch).map(|pending| Step::Perform(Box::new(pending)))
 }
 
 impl Pending {
-    fn new(prior: FileEffect, probe: Probe) -> Result<Self> {
+    fn new(connection: &Connection, prior: FileEffect, probe: Probe) -> Result<Self> {
+        let state = prior.action.is_research().then(|| crate::research_actions::state_directory(connection)).transpose()?;
         let attempt = prior.attempt()?;
         Ok(Self {
             prior,
             attempt,
             probe,
+            state,
         })
     }
 
@@ -281,7 +322,7 @@ impl Pending {
     fn settlement(
         &self,
         outcome: Outcome,
-        output: Option<CountReceipt>,
+        output: Option<Box<RawValue>>,
         failure: Option<DeliveryFailure>,
     ) -> Box<Settlement> {
         Box::new(Settlement {
@@ -307,6 +348,23 @@ impl Pending {
 
     fn dispatch(self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
         let effect = &self.prior;
+        if let Some(state) = &self.state {
+            return self.dispatch_research(state, commit);
+        }
+        if effect.action == crate::files::Action::McpCall {
+            return self.dispatch_mcp(commit); // lane:mcpbridge
+        }
+        if effect.action == crate::files::Action::ReadExternal {
+            return self.dispatch_external_read(commit);
+        }
+        if effect.action.is_journal() {
+            // The change stages inside the settling transaction (`Settlement::commit`).
+            let settled = commit(Checkpoint::Dispatched(self.settlement(
+                Outcome::Dispatch(DispatchOutcome::Succeeded), None, None,
+            )))?;
+            let _ = settled; // a refusal at settlement is the committed receipt `current` renders
+            return Ok(self.current());
+        }
         #[cfg(feature = "qualification")]
         qualification_stall();
         let prepared = file_authority::prepare(
@@ -318,7 +376,7 @@ impl Pending {
         );
         let mut witness = None;
         let result = match prepared {
-            Ok(Prepared::Count(receipt)) => Ok(Some(receipt)),
+            Ok(Prepared::Count(receipt)) => Ok(Some(to_raw_value(&receipt)?)),
             Ok(Prepared::Write(staged)) => {
                 let staged_witness = match staged.witness() {
                     Ok(staged_witness) => staged_witness,
@@ -357,7 +415,7 @@ impl Pending {
             qualification_crash_at("published");
         }
         let (outcome, output, failure) = match &result {
-            Ok(receipt) => (DispatchOutcome::Succeeded, *receipt, None),
+            Ok(receipt) => (DispatchOutcome::Succeeded, receipt.clone(), None),
             Err(ApplyFailure::Refused(error)) => (
                 DispatchOutcome::Refused(UpstreamRefusal::Rejected),
                 None,
@@ -383,7 +441,102 @@ impl Pending {
         }
     }
 
+    fn dispatch_research(
+        &self,
+        state: &std::path::Path,
+        commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>,
+    ) -> Result<Finished> {
+        let effect = &self.prior;
+        let result = crate::research_actions::deliver(state, &effect.run, &effect.id, &effect.operation, &effect.action);
+        let (outcome, output, failure) = match result {
+            Ok(output) => (DispatchOutcome::Succeeded, Some(output), None),
+            Err(ApplyFailure::Refused(error)) => (
+                DispatchOutcome::Refused(UpstreamRefusal::Rejected), None,
+                Some(DeliveryFailure::from_error(&error)),
+            ),
+            Err(ApplyFailure::InDoubt(error)) => (
+                DispatchOutcome::InDoubt, None, Some(DeliveryFailure::from_error(&error)),
+            ),
+        };
+        let detail = failure.as_ref().map(|failure| failure.detail.clone());
+        let settled = commit(Checkpoint::Dispatched(self.settlement(Outcome::Dispatch(outcome), output, failure)))?;
+        if matches!(settled, Ack::Committed) && outcome == DispatchOutcome::Refused(UpstreamRefusal::Rejected) {
+            // lane:followups: the first answer is typed too, never a bare string (command_failed).
+            return Ok(Finished::Refused(crate::effect_refusal::refused_error(&detail.context("missing_research_refusal")?)));
+        }
+        Ok(self.current())
+    }
+
+    /// An approved MCP write: one host `call`. A pre-send refusal settles refused; any other
+    /// failure is in doubt, and an in-doubt write is only ever looked up, never re-sent.
+    fn dispatch_mcp(&self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
+        let result = crate::mcp_bridge::deliver(&crate::mcp_bridge::HostSource::Provider, &self.prior.body);
+        let (outcome, output, failure) = match result {
+            Ok(output) => (DispatchOutcome::Succeeded, Some(output), None),
+            Err(ApplyFailure::Refused(error)) => (
+                DispatchOutcome::Refused(UpstreamRefusal::Rejected), None, Some(DeliveryFailure::from_error(&error)),
+            ),
+            Err(ApplyFailure::InDoubt(error)) => (DispatchOutcome::InDoubt, None, Some(DeliveryFailure::from_error(&error))),
+        };
+        commit(Checkpoint::Dispatched(self.settlement(Outcome::Dispatch(outcome), output, failure)))?;
+        Ok(self.current())
+    }
+
+    fn dispatch_external_read(&self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
+        let result = crate::tool_registry::deliver_external_read(&self.prior.body);
+        let (outcome, output, failure) = match &result {
+            Ok(output) => (DispatchOutcome::Succeeded, Some(output.clone()), None),
+            Err(error) => (
+                DispatchOutcome::Refused(UpstreamRefusal::Rejected),
+                None,
+                Some(DeliveryFailure::from_error(error)),
+            ),
+        };
+        let settled = commit(Checkpoint::Dispatched(self.settlement(
+            Outcome::Dispatch(outcome),
+            output,
+            failure,
+        )))?;
+        match result {
+            Err(error) if matches!(settled, Ack::Committed) => Ok(Finished::Refused(error)),
+            Err(_) | Ok(_) => Ok(self.current()),
+        }
+    }
+
     fn reconcile(self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
+        if self.prior.action == crate::files::Action::McpCall {
+            // lane:mcpbridge: the host keeps no receipt to look up, so the write stays in doubt.
+            commit(Checkpoint::LookedUp(self.settlement(Outcome::Lookup(LookupOutcome::Pending), None, None)))?;
+            return Ok(self.current());
+        }
+        if self.prior.action == crate::files::Action::ReadExternal {
+            // Read-only pinned external read: re-verifying path + sha256 settles cleanly on recovery.
+            let (outcome, output, failure) = match crate::tool_registry::deliver_external_read(&self.prior.body) {
+                Ok(output) => (LookupOutcome::Succeeded, Some(output), None),
+                Err(error) => (
+                    LookupOutcome::Refused(UpstreamRefusal::Rejected),
+                    None,
+                    Some(DeliveryFailure::from_error(&error)),
+                ),
+            };
+            commit(Checkpoint::LookedUp(self.settlement(Outcome::Lookup(outcome), output, failure)))?;
+            return Ok(self.current());
+        }
+        if let Some(state) = &self.state {
+            let output = crate::research_actions::retained_output(state, &self.prior.operation)?;
+            let outcome = if output.is_some() { LookupOutcome::Succeeded } else { LookupOutcome::Pending };
+            commit(Checkpoint::LookedUp(self.settlement(Outcome::Lookup(outcome), output, None)))?;
+            return Ok(self.current());
+        }
+        if self.prior.action.is_journal() {
+            // Nothing outside the journal: a Dispatching row without a settlement never staged,
+            // so settling now stages exactly once.
+            let settled = commit(Checkpoint::LookedUp(self.settlement(
+                Outcome::Lookup(LookupOutcome::Succeeded), None, None,
+            )))?;
+            let _ = settled; // a refusal at settlement is the committed receipt `current` renders
+            return Ok(self.current());
+        }
         let witness = self.prior.witness()?;
         let lookup = match &witness {
             Some(witness) => file_authority::lookup(&self.prior.name, witness, &self.attempt),
@@ -434,6 +587,7 @@ impl Pending {
                 Some(DeliveryFailure {
                     detail: format!("{cause:#}"),
                     code: effect_refusal_code(&cause),
+                    refusal: None,
                 }),
             );
             Checkpoint::Dispatched(settlement).commit(connection, notify_commit)?;
@@ -509,20 +663,75 @@ impl Settlement {
         let Some(change) = change else {
             return Ok(Ack::Unchanged);
         };
+        let (change, output, failure) = if current.action.is_journal()
+            && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded))
+        {
+            let (delivered, refused_code) = match current.action {
+                crate::files::Action::MonitorProbe => (
+                    crate::monitors::probe::deliver(&transaction, &self.run, &current.body)?,
+                    ToolRefusalCode::MonitorProbeRefused,
+                ),
+                crate::files::Action::MemoryAdopt => (
+                    crate::memory_effect::deliver(&current.body)?,
+                    ToolRefusalCode::MemoryAdoptRefused,
+                ),
+                _ => (
+                    crate::agent_tools::profile::deliver(&transaction, &self.run, &current.body)?,
+                    ToolRefusalCode::AgentProfileRefused,
+                ),
+            };
+            match delivered {
+                Ok(staged) => (change, Some(staged), None),
+                // A refusal settles on the path that found it: a reconcile after a crash records
+                // a typed lookup refusal, never a dispatch receipt the in-doubt phase rejects.
+                Err(refusal) => (
+                    match self.outcome {
+                        Outcome::Dispatch(_) => Some(dispatch_result(
+                            &current.state, &self.attempt, &self.attempt,
+                            DispatchOutcome::Refused(UpstreamRefusal::Rejected),
+                        )?),
+                        Outcome::Lookup(_) => lookup_result(
+                            &current.state,
+                            &self.attempt,
+                            &LookupReceipt {
+                                attempt: self.attempt.clone(),
+                                outcome: LookupOutcome::Refused(UpstreamRefusal::Rejected),
+                            },
+                        )?,
+                    }
+                    .context("journal_effect_refusal_unchanged")?,
+                    None,
+                    Some(DeliveryFailure { detail: refusal, code: refused_code, refusal: None }),
+                ),
+            }
+        } else {
+            (change, self.output, self.failure)
+        };
+        if current.action == crate::files::Action::GlyphMount
+            && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded))
+        {
+            crate::research_actions::record_mount(
+                &transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation,
+                output.as_deref().context("glyph_mount_missing_result")?,
+            )?;
+        }
+        if current.action == crate::files::Action::WorkspaceEvaluate && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::research_evaluation::record_evaluation(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, output.as_deref().context("workspace_evaluation_missing_result")?)?; } // lane:bridge
+        if current.action == crate::files::Action::WorkspaceEvaluate && settled_refused(self.outcome) { crate::research_evaluation::record_failure(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, failure.as_ref().map_or(ToolRefusalCode::ResearchEffectRefused, |failure| failure.code), failure.as_ref().and_then(|failure| failure.refusal.as_ref()))?; } // lane:advfail
         append_change(
             &transaction,
             &current,
             &change,
             Some(store::Resolution {
-                output: self.output,
-                failure: self.failure.as_ref().map(|failure| failure.detail.as_str()),
+                output,
+                failure: failure.as_ref().map(|failure| failure.detail.as_str()),
+                refusal: failure.as_ref().and_then(|failure| failure.refusal.as_ref()),
             }),
         )?;
         let wake = settle_step_call(
             &transaction,
             &self.run,
             &self.id,
-            self.failure.as_ref().map(|failure| failure.code),
+            failure.as_ref(),
         )?;
         transaction.commit()?;
         notify_commit();
@@ -541,6 +750,20 @@ impl Finished {
             Self::Refused(error) => Err(error),
         }
     }
+}
+
+/// Test hook: put a Dispatching row in doubt, as a lookup that found nothing (or a row written
+/// by an earlier runtime) leaves it.
+#[cfg(test)]
+pub(crate) fn mark_in_doubt(connection: &mut Connection, run: &str, id: &str) -> Result<()> {
+    let transaction = connection.transaction()?;
+    let effect = FileEffect::read(&transaction, run, id)?;
+    let Effect::Dispatching { operation } = &effect.state else {
+        anyhow::bail!("effect_not_dispatching run={run} effect={id}");
+    };
+    append_change(&transaction, &effect, &EffectChange::MarkInDoubt { operation: operation.clone() }, None)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn recover(connection: &mut Connection) -> Result<()> {
@@ -574,7 +797,7 @@ pub fn recover(connection: &mut Connection) -> Result<()> {
                 // is no dispatch record and leave lease re-claim to an explicit execute.
                 effect.check_undispatched_claim()?;
             } else {
-                let step = Step::Perform(Box::new(Pending::new(effect, Probe::Lookup)?));
+                let step = Step::Perform(Box::new(Pending::new(connection, effect, Probe::Lookup)?));
                 crate::effect_worker::settle_inline(
                     connection,
                     crate::effect_worker::Step::file(step),
@@ -597,11 +820,16 @@ fn repair_refused_parked_calls(connection: &mut Connection) -> Result<()> {
                 "SELECT c.run,c.effect_id FROM turn_step_calls c
                  JOIN effects e ON e.run=c.run AND e.id=c.effect_id
                  JOIN jobs j ON j.run=c.run AND j.id=c.turn
-                 WHERE c.state='awaiting_approval' AND e.phase=?1 AND j.phase=?2
+                 WHERE c.state=?4 AND e.phase=?1 AND j.phase=?2
                  ORDER BY c.run,c.turn,c.step,c.ordinal LIMIT ?3",
             )?
             .query_map(
-                params![EffectPhase::Refused.as_str(), JobPhase::AwaitingApproval.as_str(), RECOVERY_PAGE],
+                params![
+                    EffectPhase::Refused.as_str(),
+                    JobPhase::AwaitingApproval.as_str(),
+                    RECOVERY_PAGE,
+                    crate::turn_steps::CALL_AWAITING_APPROVAL
+                ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -609,7 +837,7 @@ fn repair_refused_parked_calls(connection: &mut Connection) -> Result<()> {
             return Ok(());
         }
         for (run, effect) in stranded {
-            let wake = settle_step_call(&transaction, &run, &effect, None)?;
+            let wake = settle_step_call(&transaction, &run, &effect, None)?; // lane:refusecause: legacy rows keep the generic code
             ensure!(wake.is_some(), "refused_parked_call_not_settled run={run} effect={effect}");
         }
         // The startup sweep resumes these turns once the node waker is installed.
@@ -623,7 +851,7 @@ fn settle_step_call(
     transaction: &Transaction,
     run: &str,
     id: &str,
-    refusal: Option<ToolRefusalCode>,
+    failure: Option<&DeliveryFailure>,
 ) -> Result<Option<crate::step_wake::WakeTurn>> {
     use crate::step_wake::{StepVerdict, settle_step_effect};
     let effect = FileEffect::read(transaction, run, id)?;
@@ -636,7 +864,10 @@ fn settle_step_call(
             transaction,
             run,
             id,
-            StepVerdict::Refused(refusal.unwrap_or(ToolRefusalCode::EffectDeliveryRefused)),
+            StepVerdict::Refused(
+                failure.map_or(ToolRefusalCode::EffectDeliveryRefused, |failure| failure.code),
+                failure.and_then(|failure| failure.refusal.as_ref()),
+            ),
         ),
         _ => Ok(None),
     }
@@ -650,7 +881,8 @@ fn render_result(effect: &FileEffect) -> Result<DeliveryReceipt> {
             output: effect.output()?,
         }),
         Effect::Refused { .. } => {
-            anyhow::bail!("{}", effect.failure.as_deref().unwrap_or("effect_refused"))
+            // lane:followups: a research refusal answers typed on every read, not command_failed.
+            Err(crate::effect_refusal::refused_error(effect.failure.as_deref().unwrap_or("effect_refused")))
         }
         Effect::InDoubt { .. } | Effect::Dispatching { .. } | Effect::Claimed { .. } => {
             Ok(DeliveryReceipt::Unknown {
@@ -689,5 +921,28 @@ fn qualification_stall() {
     match configured.parse::<u64>() {
         Ok(millis) => std::thread::sleep(std::time::Duration::from_millis(millis.min(10_000))),
         Err(error) => eprintln!("effect_stall_ignored value={configured:?} error={error}"),
+    }
+}
+
+#[cfg(test)]
+mod advfail_tests {
+    use super::*;
+
+    /// lane:advfail: only a refused settle journals `workspace.evaluation.failed`; an effect still
+    /// in doubt, pending or absent is no settled failure.
+    #[test]
+    fn only_a_refused_outcome_settles_an_evaluation_as_failed() {
+        let refused = UpstreamRefusal::Rejected;
+        assert!(settled_refused(Outcome::Dispatch(DispatchOutcome::Refused(refused))));
+        assert!(settled_refused(Outcome::Lookup(LookupOutcome::Refused(refused))));
+        for outcome in [
+            Outcome::Dispatch(DispatchOutcome::Succeeded),
+            Outcome::Dispatch(DispatchOutcome::InDoubt),
+            Outcome::Lookup(LookupOutcome::Succeeded),
+            Outcome::Lookup(LookupOutcome::Pending),
+            Outcome::Lookup(LookupOutcome::DefinitelyAbsent),
+        ] {
+            assert!(!settled_refused(outcome), "a non-refused outcome settled as failed");
+        }
     }
 }

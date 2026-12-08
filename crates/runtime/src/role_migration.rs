@@ -32,13 +32,15 @@ struct ProfileWire {
     horst: Option<LegacyProvider>,
     hengis: Option<LegacyProvider>,
     wake: String,
-    turn_limit: Option<u8>,
     attention: Option<AttentionConfig>,
     advisor: Option<bool>,
     machines: Option<Vec<Machine>>,
     plugins: Option<Vec<String>>,
     hillclimb_wake: Option<bool>,
     permissions: Option<WorkspacePermissions>,
+    agents: Option<Vec<crate::profile_agents::AgentEntry>>,
+    subagents: Option<crate::profiles::PackSwitch>, // lane:grants
+    trace: Option<crate::model_io::TraceConfig>, // lane:traces
 }
 
 #[derive(Deserialize)]
@@ -90,13 +92,15 @@ pub fn deserialize_profile<'de, D: Deserializer<'de>>(
             .or_else(|| wire.hengis.and_then(LegacyProvider::assignment))
             .ok_or_else(|| de::Error::missing_field("side"))?,
         wake: wire.wake,
-        turn_limit: wire.turn_limit,
         attention: wire.attention,
         advisor: wire.advisor,
         machines: wire.machines,
         plugins: wire.plugins,
         hillclimb_wake: wire.hillclimb_wake,
         permissions: wire.permissions,
+        agents: wire.agents,
+        subagents: wire.subagents, // lane:grants
+        trace: wire.trace, // lane:traces
     })
 }
 

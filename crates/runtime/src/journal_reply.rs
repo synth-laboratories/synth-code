@@ -32,6 +32,7 @@ command_reply! {
     InputResult(crate::history_views::InputResult),
     Revision(crate::documents::RevisionReceipt),
     Documents(Vec<crate::documents::Document>),
+    Playbook(crate::playbooks::read::PlaybookHistory), // lane:playbook2
     ProviderApproval(crate::provider_approval::ResolutionReceipt),
     AdviceResumed(crate::advice::AdviceResumed),
     NoticeAcknowledged(crate::advice::NoticeAcknowledged),

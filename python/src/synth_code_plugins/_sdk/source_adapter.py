@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .backend_process import BackendRefused
 from .contracts import Health
+
+_RESEARCH_OPERATION = re.compile(r"[a-f0-9]{64}")
+
+
+def _is_research_glyph_output(path: Path, state: Path) -> bool:
+    """True only for ``<state>/research-effects/<64-hex-op-id>/glyph`` created by ``glyph_mount``."""
+    try:
+        parts = path.relative_to(state).parts
+    except ValueError:
+        return False
+    return (
+        len(parts) == 3
+        and parts[0] == "research-effects"
+        and _RESEARCH_OPERATION.fullmatch(parts[1]) is not None
+        and parts[2] == "glyph"
+        and path.is_dir()
+    )
 
 
 class SampleReady(BaseException):
@@ -62,6 +80,8 @@ def source_grant(endpoint, workspace, state, journal):
         )
     path = Path(unquote(address.path)).resolve(strict=True)
     if path == journal and path.is_file():
+        return (path,)
+    if _is_research_glyph_output(path, state):
         return (path,)
     if (
         path == workspace
