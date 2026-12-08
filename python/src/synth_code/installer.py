@@ -8,13 +8,10 @@ from __future__ import annotations
 
 import argparse
 import errno
-from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import shutil
@@ -28,18 +25,32 @@ import tempfile
 import textwrap
 import time
 import tomllib
-from urllib.parse import urlparse
-from urllib.request import urlopen
-from uuid import uuid4
 import zipfile
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 RELEASES_URL = "https://usesynth.ai/synth-code"
+# The release host's CDN refuses urllib's default "Python-urllib" agent with 403.
+USER_AGENT = "synth-code-installer"
 PACKAGE = "synth-code"
 ENTRYPOINTS = ("synth-code", "synth-code-daemon")
 WHEEL_NATIVE = "synth_code/native/"
 RUNTIME = "synth-code-runtime"
 DAY_SECONDS = 86_400
-MAX_INDEX_BYTES = 256 * 1024
+# Caps and timeouts. This file ships standalone and cannot import synth_code.limits;
+# each constant mirrors a `source = "installer"` entry in limits.toml (installer_<name>),
+# and tests/test_limits.py fails when they differ.
+INDEX_BYTES_MAX = 256 * 1024
+DOWNLOAD_TIMEOUT_SECONDS = 10
+PROBE_TIMEOUT_SECONDS = 20
+JOURNAL_TIMEOUT_SECONDS = 2
+DAEMON_SOCKET_TIMEOUT_SECONDS = 2
+CHANGELOG_CHARS_MAX = 480
+PROGRESS_BAR_CELLS_MAX = 32
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev\d+)?", re.ASCII)
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GLYPH_WHEEL = re.compile(
@@ -104,7 +115,7 @@ class Screen:
         self.line(f"{marker}{step}")
 
     def download_progress(self, percentage: int) -> None:
-        width = min(32, max(1, self.width - 9))
+        width = min(PROGRESS_BAR_CELLS_MAX, max(1, self.width - 9))
         filled = width * percentage // 100
         bar = "━" * filled + "─" * (width - filled)
         print(f"\r{bar}  {percentage:3d}%", end="\n" if percentage == 100 else "", flush=True)
@@ -134,18 +145,18 @@ def _release_url(name: str) -> str:
 def _fetch(url: str):
     if urlparse(url).scheme not in ("https", "file"):
         raise InstallRefused("release_url_invalid", "download", "A release URL must use HTTPS or a local file")
-    return urlopen(url, timeout=10)
+    return urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=DOWNLOAD_TIMEOUT_SECONDS)
 
 
 def _index() -> dict:
     try:
         with _fetch(_release_url("releases.json")) as response:
-            content = response.read(MAX_INDEX_BYTES + 1)
-        if len(content) > MAX_INDEX_BYTES:
+            content = response.read(INDEX_BYTES_MAX + 1)
+        if len(content) > INDEX_BYTES_MAX:
             raise ValueError
         result = json.loads(content)
         if not isinstance(result, dict) or not isinstance(result.get("versions"), dict):
-            raise ValueError
+            raise ValueError  # noqa: TRY004 - a malformed payload is a ValueError the except below maps to its typed refusal
         if not isinstance(result.get("latest"), str) or not VERSION.fullmatch(result["latest"]):
             raise ValueError
         return result
@@ -214,9 +225,16 @@ class Release:
             or not isinstance(changelog, str)
         ):
             raise InstallRefused("release_index_invalid", "resolve", f"Invalid artifact record for v{version} on {target}")
-        changelog = "".join(char for char in changelog[:480] if char.isprintable() or char == "\n")
+        changelog = _changelog(changelog)
         glyph = GlyphRelease.select(artifact["glyph"], target) if "glyph" in artifact else None
         return cls(version, target, filename, wheel_hash, runtime_hash, changelog, glyph)
+
+
+def _changelog(text: str) -> str:
+    """Printable release notes; past the cap a counted row says how much was left out."""
+    shown = "".join(char for char in text[:CHANGELOG_CHARS_MAX] if char.isprintable() or char == "\n")
+    omitted = len(text) - CHANGELOG_CHARS_MAX
+    return shown if omitted <= 0 else f"{shown}\n… {omitted} more characters in the release notes"
 
 
 def _digest(stream) -> str:
@@ -339,9 +357,9 @@ def _verify_installed(generation: Path, release: Release) -> None:
     interpreter = launcher.resolve(strict=True).parent / "python"
     probe = subprocess.run(
         [interpreter, "-I", "-c",
-         "import json; from synth_code.native import installed_runtime; "
-         "r = installed_runtime(); print(json.dumps([r.version, r.sha256]))"],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20,
+         ("import json; from synth_code.native import installed_runtime; "
+          "r = installed_runtime(); print(json.dumps([r.version, r.sha256]))")],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
     )
     try:
         identity = json.loads(probe.stdout)
@@ -355,7 +373,7 @@ def _verify_installed(generation: Path, release: Release) -> None:
 def _verify_launcher(launcher: Path) -> None:
     probe = subprocess.run(
         [launcher, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, check=False, timeout=20,
+        text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
     )
     if probe.returncode:
         raise InstallRefused("launcher_unavailable", "verify", "The selected launcher failed its version smoke test")
@@ -457,7 +475,7 @@ def _stage(
 def _installed_version(launcher: Path) -> str:
     probe = subprocess.run(
         [launcher, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, check=False, timeout=20,
+        text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
     )
     match = re.fullmatch(r"Synth Code (\S+) · (?:stable|nightly|beta)\n?", probe.stdout)
     if probe.returncode or match is None or not VERSION.fullmatch(match[1]):
@@ -550,7 +568,7 @@ def _check_workspaces(explicit: Path | None) -> None:
     try:
         for state in _state_paths(explicit):
             database = sqlite3.connect(
-                (state / "journal.sqlite").as_uri() + "?mode=ro", uri=True, timeout=2,
+                (state / "journal.sqlite").as_uri() + "?mode=ro", uri=True, timeout=JOURNAL_TIMEOUT_SECONDS,
             )
             try:
                 _busy(database)
@@ -562,7 +580,7 @@ def _check_workspaces(explicit: Path | None) -> None:
 
 def _stop_daemon(state: Path, target: Path) -> None:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(2)
+        connection.settimeout(DAEMON_SOCKET_TIMEOUT_SECONDS)
         try:
             connection.connect(os.fspath(state / "agent.sock"))
         except (FileNotFoundError, ConnectionRefusedError):
@@ -571,7 +589,7 @@ def _stop_daemon(state: Path, target: Path) -> None:
         connection.sendall(b'{"version":2,"run":"main","id":1,"command":{"op":"describe"}}\n')
         try:
             with connection.makefile("rb") as stream:
-                reply = json.loads(stream.readline(MAX_INDEX_BYTES + 1))
+                reply = json.loads(stream.readline(INDEX_BYTES_MAX + 1))
             described = reply["result"]
             if Path(described["target"]).resolve() != target or not (
                 {"describe", "snapshot", "events"} <= set(described["commands"])
@@ -609,7 +627,7 @@ def _quiet_workspaces(explicit: Path | None, workspace: Path | None):
             # retain their daemons and may block a global install until they exit.
             for state in states:
                 database = sqlite3.connect(
-                    (state / "journal.sqlite").as_uri() + "?mode=rw", uri=True, timeout=2,
+                    (state / "journal.sqlite").as_uri() + "?mode=rw", uri=True, timeout=JOURNAL_TIMEOUT_SECONDS,
                 )
                 cleanup.callback(database.close)
                 database.execute("BEGIN IMMEDIATE")

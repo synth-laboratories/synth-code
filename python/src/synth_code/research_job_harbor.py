@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+from .limits import LIMITS
+
 __all__ = ["progress"]
 
-RESULT_BYTES_MAX = 32 * 1024 * 1024
+RESULT_BYTES_MAX = LIMITS.research_job_result_bytes_max
 
 
 def progress(path: Path) -> dict:

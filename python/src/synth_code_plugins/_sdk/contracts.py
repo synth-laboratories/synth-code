@@ -58,7 +58,19 @@ class Permission(StrEnum):
     PAID_SPEND = "paid_spend"
     UI_SLOTS = "ui_slots"
     REX_SPLITS = "rex_splits"
+    # Docker socket and CLI, granted only to an owner-approved launch's spawn (SYN-6431).
+    DOCKER = "docker"
+    # A host build lane (its client and service socket), granted only to an owner-approved
+    # launch's spawn. The lane's service runs the requested argv on the host, unsandboxed.
+    BUILD_LANE = "build_lane"
 
+
+
+# What an approval card must disclose when the approved call carries the permission (SYN-6431).
+PERMISSION_DISCLOSURES = {
+    Permission.DOCKER: "runs containers via Docker",
+    Permission.BUILD_LANE: "runs host commands via the build lane",
+}
 
 class Lifecycle(StrEnum):
     DISCOVERED = "discovered"
@@ -75,6 +87,12 @@ class Health(StrEnum):
     IN_DOUBT = "in_doubt"
     UNAVAILABLE = "unavailable"
     ERROR = "error"
+
+
+class SourceProducer(StrEnum):
+    """What a source's local endpoint produces beyond its display state. Absence: nothing."""
+
+    GLYPH = "glyph"
 
 
 class Transport(StrEnum):
@@ -163,6 +181,7 @@ class SourceSpec:
     schema_ref: str
     transport: Transport
     bounds: SourceBounds
+    producer: SourceProducer | None = None
 
 
 @dataclass(frozen=True, slots=True)

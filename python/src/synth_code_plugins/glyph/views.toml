@@ -97,15 +97,33 @@ pill = ["ended", "planned"]
 name = "Craftax GEPA"
 map_layout = "episode"
 overview = true
+inspect_hint = true
 focus = "best-vs-seed"
 icon = "◇"
 role = "brand"
 pill = ["ended", "planned"]
 [craftax-gepa.tiers]
-48 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
-80 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
-96 = ["rollouts completed", "failures", "spend", "held-out", "subscription window"]
+48 = ["held-out"]
+80 = ["rollouts completed", "in flight", "failures", "spend", "held-out", "subscription window"]
+96 = ["rollouts completed", "in flight", "failures", "spend", "held-out", "subscription window"]
 [craftax-gepa.widgets]
-48 = ["score-curve", "lineage", "craftax-map"]
-80 = ["score-curve", "lineage", "craftax-map"]
+48 = []
+80 = ["score-curve", "lineage"]
 96 = ["score-curve", "lineage", "craftax-map"]
+
+[gepa-ai]
+name = "gepa-ai GEPA"
+overview = true
+inspect_hint = true
+focus = "best-vs-seed"
+icon = "◇"
+role = "brand"
+pill = ["ended", "planned"]
+[gepa-ai.tiers]
+48 = ["held-out"]
+80 = ["rollouts completed", "evaluations", "active candidates", "splits", "failures", "spend", "held-out"]
+96 = ["rollouts completed", "evaluations", "active candidates", "splits", "failures", "spend", "held-out"]
+[gepa-ai.widgets]
+48 = []
+80 = ["score-curve", "lineage", "frontier"]
+96 = ["score-curve", "lineage", "frontier"]

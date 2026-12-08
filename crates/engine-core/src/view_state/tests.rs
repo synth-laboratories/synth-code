@@ -235,6 +235,7 @@ fn p13_cursor_only_accepts_a_mounted_emitter() -> Result<(), Box<dyn std::error:
             channel: channel.clone(),
         }),
         consumes: None,
+        mounted_by: None,
     };
     let applied = current.decide(
         &Manage::Apply {

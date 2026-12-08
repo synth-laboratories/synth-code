@@ -41,6 +41,18 @@ def preview_tier(tier, details):
 def available_models(provider, workspace=None):
     if provider == "inkling-2-mini":
         return {provider: {"tier": "standard", "service_tiers": {"standard": "default"}}}
+    if provider == "chatgpt-subscription":
+        from . import codex_sub
+
+        return {
+            model: {
+                "tier": "standard",
+                "efforts": list(codex_sub.EFFORTS),
+                "default": codex_sub.DEFAULT_EFFORT,
+                "service_tiers": {"standard": "default"},
+            }
+            for model in codex_sub.MODELS
+        }
     raise ValueError("This provider does not expose selectable models")
 
 
@@ -50,24 +62,43 @@ class AccountStatus:
     details: tuple[tuple[str, str], ...]
 
 
-def synth():
+class AccountCheckFault(StrEnum):
+    """Why an account check produced no facts."""
+
+    AUTHORITY_REFUSED = "account_authority_refused"
+    CREDENTIAL_IO = "account_credential_io"
+    CANCELED = "account_check_canceled"
+    RAISED = "account_check_raised"
+
+
+@dataclass(frozen=True, slots=True)
+class AccountUnavailable:
+    """A failed account check, rendered in its picker row instead of raised into the loop."""
+
+    fault: AccountCheckFault
+    cause: str
+
+
+def _state(state: str) -> AccountStatus:
+    return AccountStatus(state, ())
+
+
+def synth() -> AccountStatus:
     try:
         if (
             not beta_env("SYNTH_CODE_CUSTOMER_KEY")
             and not account.authority().status().authenticated
         ):
-            return ("Signed out", "", "")
+            return _state("Signed out")
         base, token = account.customer()
         receipt = account.account_receipt(base, token)
     except ImportError:
-        return ("Synth SDK unavailable", "", "")
+        return _state("Synth SDK unavailable")
     except AdapterError as exc:
-        return (
+        return _state(
             "Sign-in expired"
             if exc.kind == AdapterCode(SERVICE_HTTP, status=401)
-            else "Account unavailable",
-            "",
-            "",
+            else "Account unavailable"
         )
     principal = receipt["principal"]
     details = (
@@ -151,12 +182,25 @@ class SlotStatus:
     reason: str | None = None
 
 
+def codex(*, probe_usage: bool = False) -> AccountStatus:
+    """Displayable ChatGPT / Codex subscription status; network only with ``probe_usage``."""
+    from . import codex_sub
+
+    return codex_sub.status(probe_usage=probe_usage)
+
+
 def synth_login(action="synth"):
-    """Run Synth account sign-in; the only sign-in synth-code offers."""
-    if action not in ("", "status", "synth", "synth device"):
-        raise ValueError("Usage: /login [synth|synth device]")
+    """Run Synth, Codex or MCP server sign-in, or report status."""
+    if action == "mcp" or action.startswith("mcp "):
+        return _mcp_login(action.removeprefix("mcp").strip())
+    if action not in ("", "status", "synth", "synth device", "codex"):
+        raise ValueError("Usage: /login [synth|synth device|codex|mcp ID]")
     if action in ("", "status"):
-        return synth().state
+        return f"Synth · {synth().state} | Codex · {codex().state}"
+    if action == "codex":
+        from . import codex_sub
+
+        return codex_sub.login()
     import curses
 
     from .account import reauthenticate
@@ -176,13 +220,39 @@ def synth_login(action="synth"):
         curses.reset_prog_mode()
 
 
-OPTIONS = (("Synth", "synth", synth),)
+def _mcp_login(server_id):
+    """`/login mcp ID`: the `/mcp` picker's sign-in (SYN-6466). MCP servers are not model
+    providers, so they have no ``OPTIONS`` row: that table binds providers to roles."""
+    from .edition import EditionUnavailable, Feature, require_feature
+
+    if not server_id:
+        raise ValueError("Usage: /login mcp ID (/mcp lists your servers)")
+    try:
+        require_feature(Feature.MCP)
+    except EditionUnavailable as error:
+        raise ValueError(str(error)) from error
+    from . import terminal_mcp
+    return terminal_mcp.login(server_id, terminal_mcp.ModuleHost())
 
 
-BINDINGS = {"synth": "inkling-2-mini"}
+# Each check takes ``selected``: whether the active profile binds that provider to a role.
+# A provider the profile has not selected is checked from local state only (no network).
+OPTIONS = (
+    ("Synth", "synth", lambda selected: synth()),
+    ("Codex", "codex", lambda selected: codex(probe_usage=selected)),
+)
+
+
+BINDINGS = {"synth": "inkling-2-mini", "codex": "chatgpt-subscription"}
 ROLE_FIELDS = {"core": ("core",), "side": ("side",), "both": ("core", "side")}
 ROLE_LABELS = {"core": "Core + subagents", "side": "Side agents", "both": "Both"}
 ACTIONS = ("login", *ROLE_FIELDS)
+
+
+def selected(profile, key):
+    """Whether ``profile`` binds the provider ``key`` (an ``OPTIONS`` key) to any role."""
+    binding = BINDINGS[key]
+    return any((profile or {}).get(role) == binding for role in ROLE_FIELDS["both"])
 
 
 def assigned_roles(profile, provider):
@@ -205,7 +275,7 @@ def assign(client, arguments, profile, revision):
         or parts[1] not in BINDINGS
         or parts[2] not in ROLE_FIELDS
     ):
-        raise ValueError("Usage: /providers set synth core|side|both")
+        raise ValueError("Usage: /providers set synth|codex core|side|both")
     if not revision:
         raise ValueError("No active profile")
     _, provider, scope = parts
@@ -221,26 +291,24 @@ def assign(client, arguments, profile, revision):
 def picker_lines(futures, selected, profile=None, action="login"):
     lines = []
     for index, ((label, _, _), future) in enumerate(zip(OPTIONS, futures, strict=True)):
-        facts = ("Checking…", "", "")
+        facts = _state("Checking…")
         if future.done():
+            error = future.exception()
             facts = (
-                ("Account unavailable", "", "")
-                if future.exception()
+                AccountUnavailable(AccountCheckFault.RAISED, f"{type(error).__name__}: {error}")
+                if error is not None
                 else future.result()
             )
         if isinstance(facts, AccountStatus):
             state, details = facts.state, facts.details
-        elif isinstance(facts, SlotStatus):
+        elif isinstance(facts, AccountUnavailable):
+            state, details = "Account unavailable", (("Status", facts.cause),)
+        else:
             state = facts.state
             details = (
                 (("Status", facts.reason),)
                 if facts.reason
                 else (("Principal", facts.principal), ("Model", facts.model))
-            )
-        else:
-            state, email, plan = facts
-            details = tuple(
-                (name, value) for name, value in (("Email", email), ("Plan", plan)) if value
             )
         lines.append(f"{'›' if index == selected else ' '} {label} · {state}")
         if index == selected:

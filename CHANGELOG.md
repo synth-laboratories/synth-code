@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.0.3 (2026-12-07)
+
+### Side agents (`subagents` pack)
+
+- Bundled optional **Manager**, **Advisor**, and **Visualizer** side agents alongside the core agent (`subagents` pack, **off by default**; enable in your profile with `{ "subagents": "on" }`).
+- **Manager** monitors runs on a cadence and on failure/stall signals, sending brief steers or notices while skipping idle reviews at zero model cost.
+- **Advisor** evaluates jobs, Hillclimb results, and metric thresholds, reporting uncertainty and never recommending promotion without held-out support.
+- **Visualizer** composes and updates declarative side panels from view specs when new jobs or data streams appear.
+- Side agents share the same approval boundary, survive detach/reattach, and ship editable playbooks in the workspace.
+
+### Glyph and Hillclimb GEPA views
+
+- **Responsive 48 / 80 / 96+ column layouts** for Hillclimb GEPA runs, showing incumbent vs. challenger, held-out paired deltas and CIs, progress curves, rollouts, in-flight trials, failures, spend, subscription window, and recent lineage.
+- **Structured evidence inspector (`glyph-evidence`)** showing frontier decision rationale, parent-to-candidate policy diff, per-world paired held-out trials, failed attempt receipts, and matching Craftax rollout frames.
+- **Honest missing-data and spend reporting** (`Spend unavailable`, `Spend unknown (N unpriced ops)`, `Spend in doubt`, `No recommendation · no CI`, `In flight ?`) without coercing blank values to zero.
+- **Persistent source-view selection and scroll state** across live updates and viewer reattach, with distinct `LIVE · following` vs. `INSPECTING · <id> (Esc to follow)` header badges.
+- Bundles `synth-hillclimb` `0.2.2` (supporting explicit `shoal` origin selection).
+
+### First-class Synth and Codex subscriptions & terminal fixes
+
+- First-class support for both **Synth (`inkling-2-mini`)** and **Codex (`chatgpt-subscription`)** subscriptions with truthful budget/window reporting and admission retry handling.
+- Fixed Backspace handling in the TUI composer (`input_conflict` on draft edits, CSI-u / modifyOtherKeys Backspace, panel focus clearing) and added an animated braille spinner next to `Working…`.
+
+### Deferred to v0.0.4
+
+- `memory` (`pressure`, `tanha`), hosted `artifactory` (`publish`/`pin`/`artifact`/`share`/`unshare`), standalone `gepa-ai` / AR-single / AR-swarm acceptance, and Index.
+
 ## 0.0.2 (2026-12-05)
 
 - Live terminal status, job follow and notices, a task checklist, and a job tray.

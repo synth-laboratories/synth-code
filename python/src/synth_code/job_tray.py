@@ -10,6 +10,7 @@ from time import time_ns
 
 from . import edition
 from .cells import cell_width, fit_cells, sanitize_text
+from .limits import LIMITS
 
 __all__ = ["TERMINAL", "JobRow", "job_notice", "job_rows", "stop_owned_job", "tray_lines"]
 
@@ -80,24 +81,25 @@ class JobRow:
     @classmethod
     def project(cls, fact, frame):
         # Terminal facts remain authoritative while the final live frame catches up.
-        data = frame | fact if fact.get("status") in TERMINAL else fact | frame
+        data = frame | fact if _text(fact, "status", "") in TERMINAL else fact | frame
         progress = f"{_number(data.get('completed'))}/{_number(data.get('total'))}"
-        if errors := data.get("errored"):
+        if errors := _count(data.get("errored")):
             progress += f" · {errors} trial error" if errors == 1 else f" · {errors} trial errors"
-        return cls(data.get("job", ""), data.get("operation", "Research job"),
-                   data.get("status", "unknown"),
+        elapsed = _count(data.get("elapsed_seconds"))
+        return cls(_text(data, "job", ""), _text(data, "operation", "Research job"),
+                   _text(data, "status", "unknown"),
                    progress,
                    data.get("tail", ""),
                    result=_number(data.get("result")),
                    confidence=_interval(data.get("confidence_interval")),
                    cost=_cost(data.get("cost_usd"), data.get("budget_usd")),
-                   duration=_duration(data.get("elapsed_seconds")),
+                   duration=_duration(elapsed),
                    scope=data.get("scope", ""),
                    step=f"step {_number(data['step'])}" if "step" in data else "",
                    best=_best(data.get("best"), data.get("delta")),
                    task=data.get("task"),
                    started_at_ns=data.get("started_at_ns"),
-                   elapsed_seconds=data.get("elapsed_seconds"),
+                   elapsed_seconds=elapsed,
                    harbor_job_id=data.get("harbor_job_id"),
                    glyph_run_id=data.get("glyph_run_id"))
 
@@ -107,9 +109,13 @@ class JobRow:
 
     def tray_label(self, now_ns: int, width: int) -> str:
         elapsed = self.elapsed_seconds
-        if elapsed is None and self.state not in TERMINAL and self.started_at_ns is not None:
-            if now_ns >= self.started_at_ns:
-                elapsed = (now_ns - self.started_at_ns) // 1_000_000_000
+        if (
+            elapsed is None
+            and self.state not in TERMINAL
+            and self.started_at_ns is not None
+            and now_ns >= self.started_at_ns
+        ):
+            elapsed = (now_ns - self.started_at_ns) // 1_000_000_000
         duration = "?"
         if elapsed is not None:
             minutes, seconds = divmod(elapsed, 60)
@@ -124,7 +130,8 @@ class JobRow:
         task = sanitize_text(self.task or "?")
         suffix_width = cell_width(suffix)
         available = width - suffix_width
-        prefix = f"{lead} · {task}"
+        # Compare sanitized text: fit_cells expands tabs, so a raw tab would never match.
+        prefix = sanitize_text(f"{lead} · {task}")
         if available < 4:
             return fit_cells(f"{self.label} · {chip}", width)
         if fit_cells(prefix, available) != prefix:
@@ -134,6 +141,17 @@ class JobRow:
     @property
     def summary(self):
         return f"{self.label} · {self.state} · {self.progress}"
+
+
+def _text(data, name: str, absent: str) -> str:
+    """A missing field reads as `absent`; a present non-string reads as the unknown mark."""
+    value = data.get(name, absent)
+    return value if isinstance(value, str) else "?"
+
+
+def _count(value) -> int | None:
+    """A non-negative int64 count, or None (named absence) for anything else on the wire."""
+    return value if type(value) is int and 0 <= value < 2**63 else None
 
 
 def _number(value) -> str:
@@ -256,7 +274,7 @@ def project_tray(jobs, identities, selected, stop_candidate, client, view, width
         return [], None, None, None
     if selected not in identities:
         selected = None
-    rows = tray_lines(jobs, selected, min(5, max(0, view - 5)), width=width)
+    rows = tray_lines(jobs, selected, min(LIMITS.job_tray_rows_max, max(0, view - 5)), width=width)
     row = jobs[identities.index(selected)] if selected in identities else None
     if stop_candidate != selected or not rows or row is None or not row.can_stop(client):
         stop_candidate = None

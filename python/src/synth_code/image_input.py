@@ -6,34 +6,54 @@ import hashlib
 import os
 import re
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .limits import LIMITS
 from .panel_request import STATE_ENV
 
-__all__ = ["image_draft", "is_slash_command", "retain_image", "turn_image"]
+__all__ = ["ImageToken", "image_draft", "image_token", "is_slash_command", "retain_image", "turn_image"]
 
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_BYTES = LIMITS.image_attachment_bytes_max
 IMAGE_FORMATS = (".jpeg", ".jpg", ".png", ".webp")
+# One path token: either quoted, or unquoted with only backslash-escaped whitespace.
 IMAGE_PATH = re.compile(
-    r"""(?<!\S)(['"]?)(?P<path>(?:/|~/|\./)[^\r\n]*?\.(?:jpe?g|png|webp))(?!/)\1""",
+    r"""(?<!\S)(?:"""
+    r"""(?P<quote>['"])(?P<quoted>(?:/|~/|\./)[^'"\r\n]*?\.(?:jpe?g|png|webp))(?P=quote)"""
+    r"""|(?P<bare>(?:/|~/|\./)(?:\\[^\r\n]|[^\s\\'"])*?\.(?:jpe?g|png|webp))(?!/)"""
+    r""")""",
     re.IGNORECASE,
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ImageToken:
+    path: Path
+    start: int
+    end: int
+
+
+def image_token(text: str) -> ImageToken | None:
+    """The first path token that names an existing image file; prose never counts."""
+    for match in IMAGE_PATH.finditer(text):
+        raw = match["quoted"] or re.sub(r"\\(.)", r"\1", match["bare"])
+        path = Path(raw).expanduser()
+        if path.is_file():
+            return ImageToken(path, *match.span())
+    return None
+
+
 def image_draft(text: str) -> tuple[Path, str] | None:
-    match = IMAGE_PATH.search(text)
-    if match is None:
+    token = image_token(text)
+    if token is None:
         return None
-    raw_path = match["path"]
-    if not match[1]:
-        raw_path = re.sub(r"\\(.)", r"\1", raw_path)
     caption = " ".join(
         part
-        for part in (text[: match.start()].rstrip(), text[match.end() :].lstrip())
+        for part in (text[: token.start].rstrip(), text[token.end :].lstrip())
         if part
     )
-    return Path(raw_path).expanduser(), caption
+    return token.path, caption
 
 
 def is_slash_command(text: str) -> bool:

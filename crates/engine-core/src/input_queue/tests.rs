@@ -186,3 +186,28 @@ fn text_blob_and_oversized_steering_use_next_turn() -> Result<(), QueueError> {
     assert!(Entry::submit(blob, None, 0, Some(&active))?.ready());
     Ok(())
 }
+
+#[test]
+fn cancelled_turn_withdraws_pending_steer_instead_of_requeueing() -> Result<(), QueueError> {
+    let turn = EntityId("stopped".into());
+    let next = EntityId("next".into());
+    let pending = Entry::submit(request("input", Some(turn.clone())), None, 0, Some(&turn))?;
+    let withdrawn = pending.evidence(Delivery::TurnCancelled { turn: &turn })?;
+    assert_eq!(withdrawn.outcome(), &Input::Withdrawn);
+    assert!(!withdrawn.ready());
+    assert!(withdrawn.evidence(Delivery::Admit { turn: &next }).is_err());
+
+    let claimed = pending.evidence(Delivery::ClaimSteer { turn: &turn })?;
+    let unresolved = claimed.evidence(Delivery::TurnCancelled { turn: &turn })?;
+    assert_eq!(
+        unresolved.outcome(),
+        &Input::Quarantined {
+            fault: UpstreamRefusal::DeliveryUnknown
+        }
+    );
+
+    let other = EntityId("other".into());
+    let unbound = pending.evidence(Delivery::TurnCancelled { turn: &other })?;
+    assert_eq!(unbound, pending);
+    Ok(())
+}

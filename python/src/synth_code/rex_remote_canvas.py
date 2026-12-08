@@ -11,11 +11,12 @@ import webbrowser
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
+from .limits import LIMITS
 from .rex_view import RexJobRefused
 
 
 def _check(endpoint, path, run):
-    connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=3)
+    connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=LIMITS.rex_remote_canvas_check_timeout_seconds)
     try:
         connection.request("HEAD", path)
         response = connection.getresponse()
@@ -76,7 +77,7 @@ def forward(run, *, server, session, block, url_only=False):
     rex = ["rex", "--autostart=false", "-S", server]
 
     def read(*args):
-        return subprocess.check_output([*rex, *args], env=env, timeout=8)
+        return subprocess.check_output([*rex, *args], env=env, timeout=LIMITS.rex_remote_block_call_timeout_seconds)
 
     try:
         blocks = json.loads(
@@ -129,14 +130,14 @@ def forward(run, *, server, session, block, url_only=False):
                     )
                 while tunnel.poll() is None:
                     try:
-                        tunnel.wait(timeout=2)
+                        tunnel.wait(timeout=LIMITS.rex_remote_canvas_recheck_seconds)
                     except subprocess.TimeoutExpired:
                         if not _check(endpoint, path, run):
                             break
             finally:
                 tunnel.terminate()
                 try:
-                    tunnel.wait(timeout=3)
+                    tunnel.wait(timeout=LIMITS.rex_remote_canvas_tunnel_exit_seconds)
                 except subprocess.TimeoutExpired:
                     tunnel.kill()
     except RexJobRefused:

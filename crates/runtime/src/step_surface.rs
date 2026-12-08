@@ -25,7 +25,7 @@ use crate::{
     journal_reply::CommandReply,
     roles::ProviderDispatch,
     step_loop::{
-        OwnedStepTurn, STEP_INSTRUCTIONS, StepJournal, StepLoopOutcome, StepRole, StepTransport, StepTurn,
+        OwnedStepTurn, StepJournal, StepLoopOutcome, StepRole, StepTransport, StepTurn,
         drive_cancellable,
     },
     step_settle::{AwaitingApprovalReceipt, AwaitingApprovalStatus, StepPark, park_step_turn, settle_cancelled, settle_steps},
@@ -34,13 +34,21 @@ use crate::{
     turn_actor::{JobPhase, Steering, Turn, TurnMsg},
 };
 
-/// The stepped role of a dispatched node; the side role stays single-shot.
-pub(crate) fn step_role(role: &str) -> Option<StepRole> {
+/// The stepped role of a dispatched node. Every agent role is Temper-stepped (SYN-6436).
+pub(crate) fn step_role(role: &str) -> StepRole {
     match role {
-        "side" => None,
-        "core" => Some(StepRole::Core),
-        _ => Some(StepRole::Delegate),
+        "side" => StepRole::Side,
+        "core" => StepRole::Core,
+        _ => StepRole::Delegate,
     }
+}
+
+/// The stepped role of `role` in `run`: an enabled agent of the applied agent set is a
+/// Side step (SYN-6423/SYN-6425: it carries `agent_tools::side_tools`), whatever its name.
+pub(crate) fn run_step_role(db: &Connection, run: &str, role: &str) -> Result<StepRole> {
+    let agent = crate::profile_agents::store::active(db, run)?
+        .is_some_and(|set| set.agents.iter().any(|agent| agent.enabled && agent.name == role));
+    Ok(if agent { StepRole::Side } else { step_role(role) })
 }
 
 /// The one user message of a stepped turn: the dispatch context, verbatim.
@@ -62,6 +70,34 @@ pub(crate) fn step_turn(
     turn: &str,
     actor: &str,
     role: StepRole,
+    instructions: &str,
+    context: &str,
+    reservation: i64,
+) -> Result<OwnedStepTurn> {
+    step_turn_with(
+        run,
+        turn,
+        actor,
+        role,
+        crate::roles::DispatchProvider::Inkling,
+        crate::step_receipt::STEP_MODEL,
+        None,
+        instructions,
+        context,
+        reservation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_turn_with(
+    run: &str,
+    turn: &str,
+    actor: &str,
+    role: StepRole,
+    provider: crate::roles::DispatchProvider,
+    model: &str,
+    effort: Option<&str>,
+    instructions: &str,
     context: &str,
     reservation: i64,
 ) -> Result<OwnedStepTurn> {
@@ -71,7 +107,10 @@ pub(crate) fn step_turn(
         turn,
         actor,
         role,
-        instructions: STEP_INSTRUCTIONS,
+        provider,
+        model,
+        effort,
+        instructions,
         user_input: &user,
         cause: reservation,
         byte_limit: LIMITS.adapter_receipt_bytes,
@@ -79,20 +118,23 @@ pub(crate) fn step_turn(
 }
 
 /// Rebuild a parked turn's [`OwnedStepTurn`] from the journal: the turns row
-/// (role), the job (reservation) and the dispatched context blob the
-/// reservation fact references. Same inputs as [`step_turn`] at dispatch, so the
+/// (role), the job (reservation, provider) and the dispatched context blob the
+/// reservation fact references. Same inputs as [`step_turn_with`] at dispatch, so the
 /// rebuilt requests are byte-identical (else `step_request_drift`).
 pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Result<OwnedStepTurn> {
-    let (actor, reservation): (String, i64) = db
+    let (actor, reservation, provider_raw): (String, i64, String) = db
         .query_row(
-            "SELECT t.role,j.seq FROM turns t JOIN jobs j ON j.run=t.run AND j.id=t.id
+            "SELECT t.role,j.seq,j.provider FROM turns t JOIN jobs j ON j.run=t.run AND j.id=t.id
              WHERE t.run=? AND t.id=?",
             params![run, turn],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .with_context(|| format!("step_turn_rebuild_missing_turn: {run}/{turn}"))?;
-    let role = step_role(&actor)
-        .ok_or_else(|| anyhow!("step_turn_rebuild_side_role: {run}/{turn} is a single-shot side turn"))?;
+    let provider = crate::roles::DispatchProvider::from_assignment(&provider_raw)?;
+    let model = crate::models::selected(db, run, &actor, provider.id())?
+        .unwrap_or_else(|| crate::step_receipt::STEP_MODEL.to_owned());
+    let effort = crate::models::reasoning_effort(db, run, &actor, provider.id())?;
+    let role = run_step_role(db, run, &actor)?;
     let body: Vec<u8> = db
         .query_row(
             "SELECT b.body FROM events e JOIN blobs b ON b.sha256=json_extract(e.payload,'$.context_ref.sha256')
@@ -102,7 +144,21 @@ pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Resul
         )
         .with_context(|| format!("step_turn_rebuild_missing_context: {run}/{turn}"))?;
     let context = String::from_utf8(body).context("step_turn_rebuild_context_utf8")?;
-    step_turn(run, turn, &actor, role, &context, reservation)
+    let instructions = crate::turn_context::docs::instructions(db, run, turn, role)?;
+    // lane:manager — a side turn re-reads the digest section it recorded at start.
+    let context = with_digest(&context, crate::side_digest::recorded_context(db, run, turn)?);
+    step_turn_with(
+        run,
+        turn,
+        &actor,
+        role,
+        provider,
+        &model,
+        effort.as_deref(),
+        &instructions,
+        &context,
+        reservation,
+    )
 }
 
 /// Builds one step's transport around the surface sink, with its cancel handle.
@@ -116,7 +172,8 @@ pub(crate) fn adapter_transport<S: StepSink>(
 ) -> Result<(AdapterStepTransport<S>, StepCancel)> {
     let program = std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON")
         .ok_or_else(|| turn.fault(FaultCode::AdapterStart, "provider_interpreter_required"))?;
-    let transport = AdapterStepTransport::new(program, custody.to_path_buf(), format!("{}-{}", turn.run, turn.id), sink);
+    let transport = AdapterStepTransport::new(program, custody.to_path_buf(), format!("{}-{}", turn.run, turn.id), sink)
+        .with_provider(turn.provider);
     let cancel = transport.cancel_handle();
     Ok((transport, cancel))
 }
@@ -139,14 +196,45 @@ pub(crate) async fn run_steps<T: StepTransport>(
     if started.phase != JobPhase::Running {
         return crate::turn_actor::settle(turn.journal, turn.run, turn.id, turn.cancelled()).await;
     }
+    // lane:manager — a side agent's digest gate: skip an unchanged cadence review
+    // (no model call) or append the digest it reviews (`side_digest`, SYN-6426).
+    let section = match side_gate(turn, dispatch, role).await? {
+        crate::side_digest::Gate::Skip { hash } => {
+            let receipt = crate::side_digest::gate::skipped_receipt(turn.provider, &hash)?;
+            return crate::turn_actor::settle(turn.journal, turn.run, turn.id, crate::worker::AdapterOutcome::Complete(receipt)).await;
+        }
+        crate::side_digest::Gate::Review { section } => Some(section),
+        crate::side_digest::Gate::NoDigest => None,
+    };
+    let context = with_digest(dispatch.context(), section);
     let after = u64::try_from(started.reservation).context("step_turn_negative_reservation")?;
     turn.live.begin(turn.run, turn.id, after)?;
-    let owned = step_turn(
+    let (run, id, actor, provider) = (
+        turn.run.to_owned(),
+        turn.id.to_owned(),
+        dispatch.role().to_owned(),
+        dispatch.provider(),
+    );
+    let (instructions, model, effort) = turn
+        .journal
+        .transact(move |db| {
+            let instructions = crate::turn_context::docs::instructions(db, &run, &id, role)?;
+            let model = crate::models::selected(db, &run, &actor, provider.id())?
+                .unwrap_or_else(|| crate::step_receipt::STEP_MODEL.to_owned());
+            let effort = crate::models::reasoning_effort(db, &run, &actor, provider.id())?;
+            Ok((instructions, model, effort))
+        })
+        .await?;
+    let owned = step_turn_with(
         turn.run,
         turn.id,
         dispatch.role(),
         role,
-        dispatch.context(),
+        dispatch.provider(),
+        &model,
+        effort.as_deref(),
+        &instructions,
+        &context,
         started.reservation,
     )?;
     let registry = ToolRegistry::with_terminals(turn.journal.surfaces().terminals.clone());
@@ -206,6 +294,23 @@ pub(crate) async fn run_steps<T: StepTransport>(
     }
 }
 
+/// The digest gate for a Side step; other roles never carry a digest.
+async fn side_gate(turn: &Turn<'_>, dispatch: &ProviderDispatch, role: StepRole) -> Result<crate::side_digest::Gate> {
+    if role != StepRole::Side {
+        return Ok(crate::side_digest::Gate::NoDigest);
+    }
+    let (run, id, actor) = (turn.run.to_owned(), turn.id.to_owned(), dispatch.role().to_owned());
+    turn.journal.transact(move |db| crate::side_digest::gate(db, &run, &id, &actor)).await
+}
+
+/// The dispatched context, with the recorded digest section appended when there is one.
+fn with_digest(context: &str, section: Option<String>) -> String {
+    match section {
+        Some(section) => format!("{context}\n\n{section}"),
+        None => context.to_owned(),
+    }
+}
+
 /// A step turn has no live steering channel: refuse every steer claimed during
 /// the step (and any still pending) so the owner's message is kept as input for
 /// the next turn. Runs after each step, before settle, park or cancel.
@@ -250,7 +355,11 @@ impl StepSurface {
     /// transport reports as `Surface`.
     pub(crate) async fn forward(mut self, turn: &Turn<'_>) -> Result<AdapterStream> {
         while let Some(event) = self.events.recv().await {
-            match self.stream.apply(turn, frame(event)).await? {
+            let Some(frame) = frame(event) else {
+                self.stream.begin_step();
+                continue;
+            };
+            match self.stream.apply(turn, frame).await? {
                 Effect::Continue => {}
                 Effect::ClaimControls | Effect::Terminal(_) => {
                     anyhow::bail!("step_surface_unexpected_effect: a step event produced a non-stream effect");
@@ -273,8 +382,10 @@ impl StepSurface {
     }
 }
 
-fn frame(event: StepEvent) -> AdapterFrame {
-    match event {
+/// The adapter frame a step event applies, or `None` for the step boundary, which
+/// moves the stream's per-step message numbering instead.
+fn frame(event: StepEvent) -> Option<AdapterFrame> {
+    Some(match event {
         StepEvent::MessageDelta { message_id, phase, offset, text } => {
             AdapterFrame::MessageDelta { message_id, phase, offset, text }
         }
@@ -285,5 +396,6 @@ fn frame(event: StepEvent) -> AdapterFrame {
         StepEvent::ReasoningSummary { item, text } => AdapterFrame::ReasoningSummary { item, text },
         StepEvent::Progress { label } => AdapterFrame::Progress { label },
         StepEvent::Retrying { fault, progress } => AdapterFrame::Retrying { fault, progress },
-    }
+        StepEvent::StepStarted => return None,
+    })
 }

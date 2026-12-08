@@ -9,7 +9,12 @@ import os
 import sys
 from pathlib import Path
 
-from .native import NativeRuntime, NativeRuntimeRefused, installed_runtime, source_runtime
+from .native import (
+    NativeRuntime,
+    NativeRuntimeRefused,
+    installed_runtime,
+    source_runtime,
+)
 from .panel_request import STATE_ENV
 
 SOURCE_RUNTIME_FLAG = "--source-runtime"

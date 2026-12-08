@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .limits import LIMITS
 from .rex_view import RexJobRefused
 
 
@@ -55,7 +56,7 @@ def _copy(session: str, source: Path, staged: Path, env: dict) -> None:
             ],
             check=True,
             env=env,
-            timeout=120,
+            timeout=LIMITS.rex_artifacts_copy_timeout_seconds,
         )
     except subprocess.TimeoutExpired as error:
         raise RexJobRefused("rex_artifact_copy_timeout", "pull") from error

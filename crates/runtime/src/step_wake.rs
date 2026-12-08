@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::{
     effect_delivery::DeliveryReceipt,
     tool_registry::{ToolOutput, ToolRefusalCode, effect_output},
-    turn_steps::{StepKey, close_step, record_call_settled},
+    turn_steps::{StepKey, close_step, record_call_settled, unsettled_calls},
 };
 
 /// `function_call_output` for a denied effect (§3).
@@ -65,7 +65,7 @@ impl WakeTurn {
 /// The terminal verdict on a step-proposed effect.
 pub(crate) enum StepVerdict<'a> {
     Delivered(&'a DeliveryReceipt),
-    Refused(ToolRefusalCode),
+    Refused(ToolRefusalCode, Option<&'a crate::effect_refusal::EffectRefusal>),
     Denied,
 }
 
@@ -101,19 +101,14 @@ pub(crate) fn settle_step_effect(
     let output = match verdict {
         StepVerdict::Denied => Some(DENIED_OUTPUT.to_owned()),
         StepVerdict::Delivered(receipt) => effect_output(receipt)?,
-        StepVerdict::Refused(code) => Some(ToolOutput::Refused { code }.encode()),
+        StepVerdict::Refused(code, refusal) => Some(ToolOutput::Refused { code, refusal: refusal.cloned() }.encode()),
     };
     let Some(output) = output else {
         return Ok(None);
     };
     let key = StepKey { run, turn: &turn, step };
     record_call_settled(tx, &key, &call_id, &output)?;
-    let open: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM turn_step_calls WHERE run=? AND turn=? AND step=? AND state<>'settled'",
-        params![run, turn, step],
-        |row| row.get(0),
-    )?;
-    if open == 0 {
+    if unsettled_calls(tx, run, &turn, step)? == 0 {
         close_step(tx, &key)?;
     }
     Ok(Some(WakeTurn { run: run.to_owned(), turn }))

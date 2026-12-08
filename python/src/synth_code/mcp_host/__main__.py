@@ -1,0 +1,64 @@
+"""`python -I -m synth_code.mcp_host <op> [--workspace DIR] [--role CLASS]`: JSON on stdin, JSON on stdout.
+
+Exit code 0 whenever JSON was written; stdout is capped at `mcp_host_stdout_bytes_max`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+
+import anyio
+
+from ..limits import LIMITS
+from .ops import OPS, Context
+from .refusal import Code, McpRefusal, Stage, redact
+from .registry import workspace
+
+
+def run(argv: list[str], stdin: str, ctx: Context | None = None) -> str:
+    parser = argparse.ArgumentParser(prog="synth_code.mcp_host")
+    parser.add_argument("op", choices=sorted(OPS))
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--role")
+    args = parser.parse_args(argv)
+    try:
+        if len(stdin.encode()) > LIMITS.mcp_host_stdin_bytes_max:
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "request over mcp_host_stdin_bytes_max")
+        try:
+            request = json.loads(stdin or "{}")
+        except ValueError as error:
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"request is not JSON: {error}") from None
+        if not isinstance(request, dict):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "request must be a JSON object")
+        ctx = ctx or Context()
+        ctx.workspace = workspace(args.workspace, args.role)
+        response = anyio.run(OPS[args.op], ctx, request)
+    except McpRefusal as refusal:
+        response = refusal.payload()
+    text = redact(json.dumps(response, ensure_ascii=True, sort_keys=True))
+    if len(text.encode()) > LIMITS.mcp_host_stdout_bytes_max:
+        text = json.dumps(McpRefusal(Code.RESULT_TOO_LARGE, Stage.RESULT, "response over mcp_host_stdout_bytes_max").payload())
+    return text
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_Redact())
+    sys.stdout.write(run(sys.argv[1:], sys.stdin.read()) + "\n")
+    return 0
+
+
+class _Redact(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact(record.getMessage())
+        record.args = ()
+        return True
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

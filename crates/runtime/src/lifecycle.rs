@@ -81,6 +81,8 @@ pub fn end(db: &mut Connection, run: &str, id: &str, cancel: bool) -> Result<End
         )
     );
     crate::input_queue::run_finished(&tx, run)?;
+    crate::wakes::clear_run(&tx, run)?;
+    crate::monitors::store::clear_run_end(&tx, run)?;
     let outcome = if cancel {
         RunOutcome::Cancelled
     } else {

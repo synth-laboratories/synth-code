@@ -12,26 +12,30 @@ from importlib.util import find_spec
 from pathlib import Path
 from uuid import uuid4
 
+from . import approvals, history, installer, ui_trace
 from .client import Client, Rejected, bound_workspace
 from .edition import (
+    BUILD_EDITION,
     FEATURE_COMMANDS,
     FEATURE_JOB_ACTIONS,
     FEATURE_SKILL_ACTIONS,
+    AutoApproveUnavailable,
+    Edition,
     EditionUnavailable,
     Feature,
+    auto_approve_available,
     feature_available,
     require_feature,
     require_job_action,
     require_skill_action,
 )
-from . import approvals, history, installer
 from .operator import preview
+from .permission_mode import PermissionMode
 from .runtime_refusal import RuntimeUnreachable
-from .synth_extra import SynthExtraMissing
 from .session import connect, edit, message, starter, state_for, validate_message
+from .synth_extra import SynthExtraMissing
 from .terminal import terminal
 from .view import TerminalRequiredError, WorkspaceViewBusy, run_curses, workspace_view
-
 
 # CLI commands that need the optional ``synth`` extra, keyed to the module it provides.
 _SYNTH_EXTRA_MODULES = {
@@ -39,6 +43,7 @@ _SYNTH_EXTRA_MODULES = {
     "index": "synth_ai",
     "login": "synth_ai",
     "logout": "synth_ai",
+    "mcp": "mcp",  # lane:mcphost
 }
 
 
@@ -63,6 +68,18 @@ def _view_command(
         if opened_workspace:
             command.append("open")
         command.extend(["--view", view])
+    return command
+
+
+def _reload_command(launcher, workspace, client, view: str) -> list[str]:
+    """The argv the TUI re-execs on reload: same run and view, and the same UI trace sink."""
+    command = list(launcher or [str(Path(sys.argv[0]).absolute())])
+    command.extend([
+        "--workspace", str(workspace), "--state", str(client.state),
+        "--run", client.run, "--wire-version", str(client.version),
+        "--resume", view,
+    ])
+    command.extend(ui_trace.forwarded_args())
     return command
 
 
@@ -346,6 +363,10 @@ def main(*, launcher=None):
         error = {"code": refusal.code, "feature": refusal.feature.value, "detail": str(refusal)}
         print(json.dumps({"error": error}), file=sys.stderr)
         raise SystemExit(2) from refusal
+    except AutoApproveUnavailable as refusal:
+        error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
+        print(json.dumps({"error": error}), file=sys.stderr)
+        raise SystemExit(2) from refusal
     except RuntimeUnreachable as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(2) from refusal
@@ -397,6 +418,16 @@ def main(*, launcher=None):
             }
             print(json.dumps({"error": error}), file=sys.stderr)
             raise SystemExit(2) from failure
+        # grading.py is beta-only; a GradingRefused can exist only once it is loaded.
+        grading = sys.modules.get("synth_code.grading")
+        if grading is not None and isinstance(failure, grading.GradingRefused):
+            print(json.dumps({"error": failure.payload()}), file=sys.stderr)
+            raise SystemExit(2) from failure
+        # freeze.py is beta-only too (freeze-policies, verifier-dispatch, compare-policies).
+        freeze = sys.modules.get("synth_code.freeze")
+        if freeze is not None and isinstance(failure, freeze.FreezeRefused):
+            print(json.dumps({"error": failure.payload()}), file=sys.stderr)
+            raise SystemExit(2) from failure
         from .account_refusal import account_refusal
 
         refusal = account_refusal(failure)
@@ -441,6 +472,7 @@ def _global_options() -> argparse.ArgumentParser:
     options.add_argument("--resume", dest="resume_view", metavar="VIEW")
     options.add_argument("--viewer-key", type=Path)
     options.add_argument("--offline", action="store_true", help="Disable release network checks")
+    options.add_argument("--ui-trace", type=Path, help=argparse.SUPPRESS)
     return options
 
 
@@ -481,9 +513,37 @@ def _main(*, launcher):
     from . import plugin_commands
 
     plugin_commands.parsers(subs.add_parser("plugins"))
+    if "mcp" not in omitted:
+        require_feature(Feature.MCP).parsers(subs.add_parser("mcp", help="Add, sign in to and inspect MCP servers"))
+    if "memory" not in omitted:
+        from .memory import cli as memory_cli
+
+        memory_cli.parsers(subs.add_parser("memory", help="Read and record Synth Code memory (local)"))
+    if "pressure" not in omitted:
+        from synth_code_plugins.pressure import cli as pressure_cli
+
+        pressure_cli.parsers(subs.add_parser("pressure", help="Record and retrieve Pressure feedback (pack)"))
+    if "tanha" not in omitted:
+        from synth_code_plugins.tanha import cli as tanha_cli
+
+        tanha_cli.parsers(subs.add_parser("tanha", help="Retrieve, propose and apply approved Tanha entries (pack)"))
     opened = subs.add_parser("open")
     opened.add_argument("--view", default="main")
     opened.add_argument("--prompt", help="Send an initial message to Core")
+    opened.add_argument("--provider", choices=("synth", "codex"), help="Assign Synth or Codex subscription for Core and side agents")
+    opened.add_argument("--model", help="Select initial model for Core and side agents")
+    opened.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), help="Select initial reasoning effort")
+    opened.add_argument(
+        "--yolo",
+        action="store_true",
+        help=(
+            "Auto-approve core workspace mutations, pack actions, and external file reads (beta only)"
+            if auto_approve_available(BUILD_EDITION)
+            else argparse.SUPPRESS
+        ),
+    )
+    actions = subs.add_parser("agent-actions", help="Read the run's native agent actions")
+    actions.add_argument("--json", action="store_true")
     attach = subs.add_parser("attach")
     attach.add_argument("--view")
     attach.add_argument("--event", type=int)
@@ -609,8 +669,11 @@ def _main(*, launcher):
     )
     subs.add_parser("html")
     export_parser = subs.add_parser("export")
-    export_parser.add_argument("--format", choices=("metadata", "atif", "glyph"), default="metadata")
-    export_parser.add_argument("--output", type=Path, help="New producer file for Glyph export")
+    export_parser.add_argument("--format", choices=("metadata", "atif", "glyph", "trace-bundle"), default="metadata")
+    export_parser.add_argument(
+        "--output", type=Path, help="New producer file for Glyph export, or new directory for the eval trace bundle"
+    )
+    export_parser.add_argument("--ui-trace", type=Path, help="ui_trace frames to copy into the trace bundle's screen/")
     for verb in ("logout", "snapshot", "rpc"):
         subs.add_parser(verb)
     for verb in ("ask", "edit", "create"):
@@ -725,6 +788,12 @@ def _main(*, launcher):
     sub = subs.add_parser("publish")
     sub.add_argument("notebook")
     sub.add_argument("cursor", type=int)
+    sub = subs.add_parser("pin", help="Pin a panel's view state and trial receipt as a hosted revision")
+    sub.add_argument("notebook")
+    sub.add_argument("panel_id")
+    sub.add_argument("cursor", type=int)
+    sub.add_argument("trial_seq", type=int)
+    sub.add_argument("--trial-sha256", dest="trial_sha256", default=None)
     for verb in ("artifact", "share", "unshare", "swarm-file"):
         subs.add_parser(verb).add_argument("seq", type=int)
     # Research commands exist only where the edition ships them; elsewhere argparse
@@ -764,10 +833,13 @@ def _main(*, launcher):
     sub.add_argument("directory", type=Path)
     # Commands whose feature this edition omits are not registered, so neither usage,
     # choices nor help names them; _refuse_omitted_command already refused them typed.
+    # The memory commands are never registered when omitted: their modules may be absent.
     for name in omitted:
-        del subs.choices[name]
+        subs.choices.pop(name, None)
     args = vars(parser.parse_args())
     offline = args.pop("offline")
+    if (trace_path := args.pop("ui_trace")) is not None:
+        ui_trace.install(ui_trace.TraceFile(trace_path.resolve()))
     if args["op"] == "update":
         if args["viewer_key"] is not None:
             parser.error("update requires owner scope")
@@ -778,6 +850,8 @@ def _main(*, launcher):
             state=state, workspace=workspace, offline=offline,
         )
         return
+    if args["op"] == "memory":
+        return memory_cli.run(args, workspace=_resolve_workspace(args["workspace"]))
     if args["op"] in (None, "open", "attach"):
         return _dispatch(args, launcher=launcher, offline=offline, parser=parser, research=research)
     with installer.command_guard():
@@ -838,8 +912,34 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             ids={"op": op},
         )
     require_synth_extra(op)
+    if op == "mcp":
+        code = require_feature(Feature.MCP).run_cli(args)
+        if code:
+            raise SystemExit(code)
+        return
+    if op == "agent-actions":
+        from .research_actions import readback
+
+        with client:
+            print(json.dumps(readback(client), ensure_ascii=True))
+        return 0
+    if op in ("pressure", "tanha"):
+        from importlib import import_module
+
+        from .plugin_commands import run
+
+        pack_cli = import_module(f"synth_code_plugins.{op}.cli")
+        if not state:
+            connect(client, workspace, starter())
+        with client:
+            status = run(client, workspace, plugin_action="status", pack=op)
+            code = pack_cli.run(args, client=client, workspace=workspace, pack_status=status.get("status"))
+        if code:
+            raise SystemExit(code)
+        return
     if op == "plugins":
         from synth_code_plugins._sdk.backend_process import BackendRefused
+
         from .plugin_commands import run
 
         if not state:
@@ -887,6 +987,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             from .journal_glyph import journal_producer_path
 
             args["endpoint"] = str(journal_producer_path(client))
+            args["journal_projection"] = True
         try:
             with client:
                 attach_source(client, **args)
@@ -1000,6 +1101,12 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
 
         print(json.dumps({"removed": purge(args["directory"])}))
         return
+    provider_choice = args.pop("provider", None)
+    model_choice = args.pop("model", None)
+    effort_choice = args.pop("effort", None)
+    yolo_choice = args.pop("yolo", False)
+    if yolo_choice and not auto_approve_available(BUILD_EDITION):
+        raise AutoApproveUnavailable()
     opened_workspace = op == "open"
     if opened_workspace and sys.stdout.isatty():
         from .native import NativeRuntimeRefused, product_version
@@ -1009,8 +1116,53 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         except NativeRuntimeRefused:
             pass  # Explicit source-tree launchers can lack distribution metadata.
     if op == "open" or (op in ("ask", "edit", "create", "start") and not state):
+        from . import slash, subscriptions
+
+        initial_profile = starter()
+        if provider_choice is not None:
+            bound = subscriptions.BINDINGS[provider_choice]
+            initial_profile = initial_profile | {"core": bound, "side": bound}
         with installer.command_guard():
-            connect(client, workspace, starter())
+            connect(client, workspace, initial_profile)
+        if op == "open" and (
+            provider_choice is not None
+            or model_choice is not None
+            or effort_choice is not None
+            or yolo_choice
+        ):
+            view = client.send("owner_view")
+            active_profile = view.get("profile") or initial_profile
+            revision = view.get("profile_revision")
+            if yolo_choice:
+                if not auto_approve_available(getattr(client, "edition", Edition.PUBLIC)):
+                    raise AutoApproveUnavailable()
+                if active_profile.get("permissions") != PermissionMode.YOLO.value:
+                    slash.permissions(client, active_profile, revision, PermissionMode.YOLO)
+                    view = client.send("owner_view")
+                    active_profile = view.get("profile") or active_profile
+                    revision = view.get("profile_revision")
+            if provider_choice is not None:
+                bound = subscriptions.BINDINGS[provider_choice]
+                if active_profile.get("core") != bound or active_profile.get("side") != bound:
+                    subscriptions.assign(client, f"set {provider_choice} both", active_profile, revision)
+                    view = client.send("owner_view")
+                    active_profile = view.get("profile") or active_profile
+            if model_choice is not None or effort_choice is not None:
+                for role in ("core", "side"):
+                    role_provider = active_profile.get(role)
+                    if not role_provider:
+                        continue
+                    selected_model = model_choice
+                    if selected_model is None:
+                        catalog = subscriptions.available_models(role_provider)
+                        selected_model = next(iter(catalog))
+                    client.send(
+                        "set_model",
+                        role=role,
+                        provider=role_provider,
+                        model=selected_model,
+                        effort=effort_choice,
+                    )
         if op == "open":
             op = "attach"
             args.setdefault("view", "main")
@@ -1059,11 +1211,11 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         )
         return
     if op == "skill":
-        from .skills import RexUnavailable, action
+        from .skills import RexRefusal, action
 
         try:
             result = action(client, args["verb"], args["name"], workspace)
-        except RexUnavailable as refusal:
+        except RexRefusal as refusal:
             error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
             print(json.dumps({"error": error}), file=sys.stderr)
             raise SystemExit(2) from refusal
@@ -1086,16 +1238,21 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         return
     if op == "export":
         format_name, destination = args["format"], args["output"]
-        if (format_name == "glyph") != (destination is not None):
+        if (format_name in {"glyph", "trace-bundle"}) != (destination is not None):
             raise CliInputError(
                 "invalid_export_options",
-                "Only Glyph export requires --output",
-                hint="Pass --output <path> with --format glyph, or omit --output for other formats.",
+                "Only Glyph and trace-bundle exports require --output",
+                hint="Pass --output <path> with --format glyph or trace-bundle, or omit --output for other formats.",
                 ids={"format": format_name},
             )
         if format_name == "metadata":
             for row in history.export(client):
                 print(json.dumps(row))
+            return
+        if format_name == "trace-bundle":
+            from .trace_bundle import write_bundle
+
+            print(json.dumps(write_bundle(client, destination, ui_trace=args["ui_trace"]), allow_nan=False))
             return
         from .trajectory_export import export_atif, export_glyph
 
@@ -1144,7 +1301,8 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             print(json.dumps(result))
         return
     if op == "rex":
-        from .rex_lua import RexLuaRefused, run as run_rex
+        from .rex_lua import RexLuaRefused
+        from .rex_lua import run as run_rex
         from .rex_view import RexJobRefused
 
         try:
@@ -1168,9 +1326,28 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
         print(json.dumps(artifacts.publish(client, **args)))
         return
+    if op == "pin":
+        require_feature(Feature.HOSTED_ARTIFACTS)
+        from .panel_pin import PinRefused, pin_panel
+
+        try:
+            print(json.dumps(pin_panel(client, **args)))
+        except PinRefused as refusal:
+            print(json.dumps({"error": {
+                "service": refusal.service, "stage": refusal.stage, "code": refusal.code.value,
+                "detail": refusal.cause,
+            }}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        return
     if op in ("share", "unshare"):
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
-        print(json.dumps(artifacts.share(client, args["seq"], revoke=op == "unshare")))
+        from .artifact_record import ArtifactRefused
+
+        try:
+            print(json.dumps(artifacts.share(client, args["seq"], revoke=op == "unshare")))
+        except ArtifactRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
         return
     if op == "swarm-file":
         print(require_feature(Feature.HOSTED_SERVICES).swarm_file(client, args["seq"]))
@@ -1259,7 +1436,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                 hint="Run `synth-code login --device` in an interactive terminal, or set SYNTH_CODE_ALLOW_HEADLESS_DEVICE_LOGIN=1 for an automated browser harness.",
                 ids={"op": "login"},
             )
-        from .account import BrowserLoginRequiresTTY, lifecycle
+        from .account import BrowserLoginRequiresTTY, InvalidInferenceConsent, lifecycle
 
         try:
             result = lifecycle(
@@ -1272,6 +1449,13 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                 with_index=args.get("with_index", False),
                 allow_browser_login=sys.stdin.isatty() and sys.stderr.isatty(),
             )
+        except InvalidInferenceConsent as error:
+            raise CliInputError(
+                "invalid_inference_consent",
+                "Inkling consent requires a ceiling of 1 to 1000000 micros. "
+                "Paid funding requires --with-inkling.",
+                ids={"op": "login"},
+            ) from error
         except BrowserLoginRequiresTTY as error:
             raise CliInputError(
                 "tty_required_for_browser_login",
@@ -1335,8 +1519,14 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             args[field] = _read_json_file(args[field], field)
     if op == "attach":
         from .journal_glyph import journal_projection
+        from .research_actions import resume_glyph_feeds
 
         workspace = bound_workspace(client)
+        if args.get("event") is None:
+            try:
+                resume_glyph_feeds(client, workspace)
+            except (OSError, ValueError) as error:
+                print(f"Glyph observer recovery: {error}", file=sys.stderr)
         os.environ.setdefault("ESCDELAY", "25")
         while True:
             from .scrollback import Scrollback
@@ -1361,6 +1551,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                         partial(
                             terminal, prompt=prompt, development=launcher is not None,
                             scrollback=scrollback, after_first_paint=start_projection,
+                            trial_environ=os.environ,
                         ),
                         client, saved, save_for_reload, workspace,
                         mouse=True,
@@ -1390,12 +1581,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                     view = f"terminal-{uuid4().hex[:12]}"
                     with workspace_view(client.state, client.run, view) as (_, save_reload):
                         save_reload(reload_state)
-                command = list(launcher or [str(Path(sys.argv[0]).absolute())])
-                command.extend([
-                    "--workspace", str(workspace), "--state", str(client.state),
-                    "--run", client.run, "--wire-version", str(client.version),
-                    "--resume", view,
-                ])
+                command = _reload_command(launcher, workspace, client, view)
                 os.execvp(command[0], command)
             if next_run is None:
                 scrollback.write(sys.stdout)

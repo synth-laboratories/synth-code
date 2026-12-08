@@ -17,12 +17,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .client import Client
+from .limits import LIMITS
 
 TOOL = "open_side_agent_panel"
 HIDE_MONITOR = "hide_monitor"
 STATE_ENV = "SYNTH_CODE_PANEL_STATE"
 _PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
-_FRAME_LIMIT = 16384
+_FRAME_LIMIT = LIMITS.panel_request_frame_bytes_max
 
 
 class PanelUnavailable(ValueError):
@@ -209,7 +210,7 @@ def _mcp_reply(request, state, run, *, hide_monitor=False):
         return {
             "protocolVersion": protocol if protocol in _PROTOCOLS else "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "synth-view", "version": "0.0.2"},
+            "serverInfo": {"name": "synth-view", "version": "0.0.3"},
         }
     if method == "ping":
         return {}

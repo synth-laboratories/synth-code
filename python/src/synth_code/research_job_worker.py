@@ -14,14 +14,15 @@ import time
 from pathlib import Path
 
 from .job_glyph import JobGlyph
+from .limits import LIMITS
 from .research_job_harbor import RESULT_BYTES_MAX
 from .research_jobs import OUTPUT_BYTES_MAX, POLL_SECONDS, Job, Runner, lock
 from .rex_linux_ports import ListenerReceipt
 
 __all__ = []
 
-STOP_GRACE_SECONDS = 3
-READ_BYTES = 32 * 1024
+STOP_GRACE_SECONDS = LIMITS.research_job_stop_grace_seconds
+READ_BYTES = LIMITS.research_job_read_chunk_bytes
 _rex_stop_requested = False
 
 

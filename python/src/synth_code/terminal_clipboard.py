@@ -5,11 +5,41 @@ from __future__ import annotations
 import base64
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
+from typing import TextIO, TypeAlias
 
 from .history_wire import message_text
+from .limits import LIMITS
+from .row_provenance import copied_text, painted_text
+from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker, WorkerBusy
 
-__all__ = ["TranscriptSelection", "copy_last_reply", "copy_text"]
+# Raw bytes one OSC 52 sequence may carry before terminals truncate it silently.
+OSC52_BYTES_MAX = LIMITS.osc52_payload_bytes_max
+PBCOPY_TIMEOUT_SECONDS = LIMITS.pbcopy_timeout_seconds
+
+
+class ClipboardTooLarge(ValueError):
+    """Typed refusal: the text exceeds what one OSC 52 copy can carry intact."""
+
+    code = "clipboard_too_large"
+
+    def __init__(self, label: str, size: int, limit: int = OSC52_BYTES_MAX):
+        super().__init__(f"{label} not copied · {size} B exceeds the {limit} B terminal clipboard cap")
+        self.size = size
+        self.limit = limit
+
+__all__ = [
+    "OSC52_BYTES_MAX",
+    "PBCOPY_TIMEOUT_SECONDS",
+    "Clipboard",
+    "ClipboardBackend",
+    "ClipboardTooLarge",
+    "ReplyUnreadable",
+    "TranscriptSelection",
+    "read_reply",
+]
 
 
 @dataclass(slots=True)
@@ -43,34 +73,71 @@ class TranscriptSelection:
         for index in self._indices():
             body[index] = ("selection", body[index][1])
 
+    def text(self) -> str:
+        """The selected rows as the logical text they show: no soft wraps, no gutter."""
+        return copied_text(self.rows)
+
     def _indices(self) -> range:
         return range(min(self.anchor, self.end), max(self.anchor, self.end) + 1)
 
     def _rows(self, body: list) -> tuple[str, ...]:
         region = self._indices()
-        return tuple(
-            text if isinstance(text, str) else "".join(segment.text for segment in text)
-            for _, text in body[region.start : region.stop]
-        )
+        return tuple(painted_text(text) for _, text in body[region.start : region.stop])
 
 
-def copy_text(text: str, *, label: str) -> str:
-    """Send one explicit clipboard operation for the active terminal."""
-    data = text.encode("utf-8")
+class ClipboardBackend(Enum):
+    """How the active terminal receives a copy."""
+
+    PBCOPY = "pbcopy"  # a subprocess: runs on the UI worker
+    OSC52 = "osc52"  # an escape on the terminal's own stream: stays on the loop thread
+
+
+def platform_backend() -> ClipboardBackend:
+    return ClipboardBackend.PBCOPY if sys.platform == "darwin" else ClipboardBackend.OSC52
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyUnreadable:
+    """The latest final reply's text could not be resolved (bad reference, digest mismatch)."""
+
+    cause: str
+
+
+def read_reply(client, payload: dict) -> str | ReplyUnreadable:
+    """Worker callable: resolve the reply text. A `ValueError` is a typed result, never a raise;
+    transport `OSError`s stay on the future for `UiWorker` to classify."""
     try:
-        if sys.platform == "darwin":
-            subprocess.run(["/usr/bin/pbcopy"], input=data, timeout=2, check=True)
-            return f"{label} copied"
-        if not sys.stdout.isatty():
-            return "Clipboard unavailable"
-        sys.stdout.buffer.write(b"\x1b]52;c;" + base64.b64encode(data) + b"\x07")
-        sys.stdout.buffer.flush()
-        return "Clipboard requested"
-    except (OSError, subprocess.SubprocessError) as error:
-        return f"Clipboard unavailable · {error}"
+        return message_text(client, payload)
+    except ValueError as error:
+        return ReplyUnreadable(str(error))
 
 
-def copy_last_reply(timeline, client) -> str:
+def pbcopy(data: bytes) -> None:
+    subprocess.run(["/usr/bin/pbcopy"], input=data, timeout=PBCOPY_TIMEOUT_SECONDS, check=True)
+
+
+class CopyStage(Enum):
+    READ = "read"  # resolving the reply text through the daemon
+    WRITE = "write"  # pbcopy running
+
+
+@dataclass(frozen=True, slots=True)
+class _InFlight:
+    label: str
+    stage: CopyStage
+    job: UiJob
+
+
+@dataclass(frozen=True, slots=True)
+class Idle:
+    """No copy is in flight."""
+
+
+IDLE = Idle()
+CopyState: TypeAlias = _InFlight | Idle
+
+
+def latest_final_reply(timeline) -> dict | None:
     for event in reversed(timeline):
         if event["kind"] != "message.completed":
             continue
@@ -80,9 +147,84 @@ def copy_last_reply(timeline, client) -> str:
             continue
         if not payload.get("text") and payload.get("text_ref") is None:
             continue
+        return payload
+    return None
+
+
+class Clipboard:
+    """Owner copies: blob reads and pbcopy run on the UI worker; OSC 52 writes on the loop.
+
+    `copy`/`copy_last_reply` return the status to show now; `drain` (once per frame) returns
+    the final status when an in-flight copy settles, or `None`.
+    """
+
+    def __init__(
+        self, worker: UiWorker, *, backend: ClipboardBackend | None = None,
+        run_pbcopy: Callable[[bytes], None] = pbcopy, stdout: TextIO = sys.stdout,
+    ):
+        self._worker = worker
+        self._backend = backend if backend is not None else platform_backend()
+        self._run_pbcopy = run_pbcopy
+        self._stdout = stdout
+        self.state: CopyState = IDLE
+
+    def copy(self, text: str, *, label: str) -> str:
+        if isinstance(self.state, _InFlight):
+            return f"{label} not copied · a copy is already in progress"
+        return self._write(text, label)
+
+    def copy_last_reply(self, timeline, client) -> str:
+        if isinstance(self.state, _InFlight):
+            return "Reply not copied · a copy is already in progress"
+        payload = latest_final_reply(timeline)
+        if payload is None:
+            return "No completed reply"
         try:
-            text = message_text(client, payload)
-        except (OSError, ValueError) as error:
-            return f"Reply unavailable · {error}"
-        return copy_text(text, label="Reply")
-    return "No completed reply"
+            job = self._worker.submit(CallKind.DAEMON, read_reply, client, payload)
+        except WorkerBusy as busy:
+            return f"Reply not copied · {busy}"
+        self.state = _InFlight("Reply", CopyStage.READ, job)
+        return "Copying reply…"
+
+    def drain(self) -> str | None:
+        state = self.state
+        if isinstance(state, Idle):
+            return None
+        outcome = state.job.outcome()
+        if outcome is PENDING:
+            return None
+        self.state = IDLE
+        if state.stage is CopyStage.WRITE:
+            if isinstance(outcome, Done):
+                return f"{state.label} copied"
+            return f"Clipboard unavailable · {outcome}"
+        if not isinstance(outcome, Done):
+            return f"Reply unavailable · {outcome}"
+        if isinstance(outcome.value, ReplyUnreadable):
+            return f"Reply unavailable · {outcome.value.cause}"
+        return self._write(outcome.value, state.label)
+
+    def _write(self, text: str, label: str) -> str:
+        data = text.encode("utf-8")
+        if self._backend is ClipboardBackend.PBCOPY:
+            try:
+                job = self._worker.submit(CallKind.SUBPROCESS, self._run_pbcopy, data)
+            except WorkerBusy as busy:
+                return f"{label} not copied · {busy}"
+            self.state = _InFlight(label, CopyStage.WRITE, job)
+            return f"Copying {label.lower()}…"
+        return osc52(data, label, self._stdout)
+
+
+def osc52(data: bytes, label: str, stdout: TextIO) -> str:
+    """Write one OSC 52 copy on the loop thread (the terminal stream is the loop's)."""
+    if not stdout.isatty():
+        return "Clipboard unavailable"
+    if len(data) > OSC52_BYTES_MAX:
+        return str(ClipboardTooLarge(label, len(data)))
+    try:
+        stdout.buffer.write(b"\x1b]52;c;" + base64.b64encode(data) + b"\x07")
+        stdout.buffer.flush()
+    except OSError as error:
+        return f"Clipboard unavailable · {error}"
+    return "Clipboard requested"

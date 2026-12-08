@@ -7,6 +7,8 @@ import re
 import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from .limits import LIMITS
+
 _PROGRESS = re.compile(
     rb"(?:^|[\r\n ])(100|[0-9]{1,2})%\|[^\r\n]*?\|\s*([0-9]+)/([0-9]+)"
 )
@@ -31,6 +33,7 @@ class JobGlyph:
         fcntl.flock(self.stream, fcntl.LOCK_EX)
         self.seq = 0
         self.tail = b""
+        self.output_omitted_bytes = 0
         self.published_progress = None
         self.progress = None
         self.next_heartbeat = time.monotonic() + 5
@@ -86,7 +89,9 @@ class JobGlyph:
             if self.progress and total == self.progress["total"] and done < self.progress["completed"]:
                 continue
             self.progress = {"completed": done, "total": total}
-        self.tail = window[-1024:]
+        self.tail = window[-LIMITS.job_glyph_tail_bytes:]
+        # paginate, flagged: bytes older than the window are counted, never dropped silently.
+        self.output_omitted_bytes += len(window) - len(self.tail)
 
     def heartbeat(self, *, final=False):
         if not final and time.monotonic() < self.next_heartbeat:
@@ -105,6 +110,8 @@ class JobGlyph:
             "synth-code:job_status",
             {
                 "output_tail": tail,
+                "output_truncated": self.output_omitted_bytes > 0,
+                "output_omitted_bytes": self.output_omitted_bytes,
                 "progress": self.progress,
                 "observed_at_ns": time.time_ns(),
             },

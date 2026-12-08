@@ -1,4 +1,4 @@
-"""Verify the selected Synth Code v0.0.2 assets before or after publication.
+"""Verify the selected Synth Code v0.0.3 assets before or after publication.
 
 The public edition is proven by ``BUILD_EDITION = Edition.PUBLIC`` in
 ``synth_code/edition.py`` and by the native manifest ``scripts/package.py`` writes and
@@ -42,7 +42,7 @@ __all__ = [
 
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
-VERSION = "0.0.2"
+VERSION = "0.0.3"
 TAG = f"{PROJECT}-v{VERSION}"
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
@@ -568,15 +568,17 @@ def verify_registry_payload(payload: dict, manifest: dict) -> dict[str, str]:
 
 def verify_registry(manifest: dict) -> None:
     endpoint = f"https://pypi.org/pypi/{PROJECT}/{VERSION}/json"
-    for attempt in range(10):
+    # PyPI's per-version JSON can 404 for several minutes after an upload that the
+    # project JSON and simple index already list (seen at 0.0.2): wait up to 10 minutes.
+    for attempt in range(40):
         try:
             with urllib.request.urlopen(endpoint, timeout=15) as response:
                 payload = response.read(1024 * 1024 + 1)
             break
         except urllib.error.HTTPError as error:
-            if error.code != 404 or attempt == 9:
+            if error.code != 404 or attempt == 39:
                 raise
-            time.sleep(3)
+            time.sleep(15)
     refuse_unless(len(payload) <= 1024 * 1024, PublishRefusal.REGISTRY_MISMATCH, "registry", "metadata too large")
     expected = {w["filename"]: w["sha256"] for w in manifest["wheels"]}
     for filename, url in verify_registry_payload(json.loads(payload), manifest).items():

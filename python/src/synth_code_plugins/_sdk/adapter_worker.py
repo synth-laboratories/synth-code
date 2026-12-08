@@ -7,11 +7,22 @@ import json
 import sys
 from itertools import islice
 
-from synth_code.views import Density, RenderContext
+from synth_code.views import Density, RenderContext, TieredRenderContext
 from synth_code.views.primitives import render_content
 
 from .backend_environment import PUBLIC_PACKS
 
+
+def render_context(args) -> RenderContext:
+    """Rebuild the host's render context, including the width its layout tier keys on."""
+    tier = args.get("tier_columns")
+    if tier is None or tier == args["columns"]:
+        return RenderContext(
+            Density(args["density"]), args["columns"], args["rows"], args["selected"]
+        )
+    return TieredRenderContext(
+        Density(args["density"]), args["columns"], args["rows"], args["selected"], tier
+    )
 
 def main():
     request = json.load(sys.stdin)
@@ -42,9 +53,7 @@ def main():
         result = {"events": sample.events, "finished": finished}
     elif request["verb"] == "render":
         args = request["arguments"]
-        ctx = RenderContext(
-            Density(args["density"]), args["columns"], args["rows"], args["selected"]
-        )
+        ctx = render_context(args)
         if pack.responsive:
             lines = pack.responsive(args["view"], args["fact"], args["live"], ctx)
         else:

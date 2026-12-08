@@ -1,0 +1,437 @@
+//! The Glyph bridge (SIDE_AGENTS_SPEC.md §2.2, SYN-6431): the ticker follows each Glyph
+//! source registered in a run and journals typed `glyph.event` facts. Lifecycle rows are
+//! journaled one for one; metric samples fold into windowed summaries. Cursors, windows
+//! and the facts commit in the ticker's transaction, so a restart resumes exactly.
+mod follow;
+mod observe;
+pub(crate) mod register_op;
+mod row;
+
+use anyhow::{Context, Result, ensure};
+use engine_core::limits::{
+    GLYPH_METRIC_NAMES_MAX, GLYPH_METRIC_WINDOW_SECONDS, GLYPH_PASS_ROWS_MAX, GLYPH_STALL_SECONDS,
+    MONITOR_NAME_CHARS_MAX,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+use crate::journal::append_explicit;
+use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use row::{Class, Row};
+
+pub(crate) use observe::{JUDGMENT_FIELD, judgment_backlog, observe};
+
+/// The journal kind every bridge fact uses.
+pub(crate) const EVENT_KIND: &str = "glyph.event";
+const REGISTERED_KIND: &str = "glyph.source.registered";
+const MS_PER_SECOND: u64 = 1_000;
+
+/// Migration step `glyph_v1` (lane:glyph).
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS glyph_sources(
+    run TEXT NOT NULL, stream TEXT NOT NULL, endpoint TEXT NOT NULL,
+    window_ms INTEGER NOT NULL, stall_ms INTEGER NOT NULL, seq INTEGER NOT NULL,
+    state TEXT NOT NULL, progress_ms INTEGER, rejected INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0, last_event INTEGER NOT NULL DEFAULT 0, judgment REAL,
+    PRIMARY KEY(run,stream));
+CREATE TABLE IF NOT EXISTS glyph_cursors(
+    run TEXT NOT NULL, stream TEXT NOT NULL, file TEXT NOT NULL, offset INTEGER NOT NULL,
+    PRIMARY KEY(run,stream,file));
+CREATE TABLE IF NOT EXISTS glyph_windows(
+    run TEXT NOT NULL, stream TEXT NOT NULL, name TEXT NOT NULL,
+    opened_ms INTEGER, first REAL, last REAL, min REAL, max REAL,
+    count INTEGER NOT NULL DEFAULT 0, unavailable INTEGER NOT NULL DEFAULT 0,
+    pub_last REAL, pub_min REAL, pub_max REAL, pub_rate REAL,
+    PRIMARY KEY(run,stream,name));
+CREATE TABLE IF NOT EXISTS glyph_kind_counts(
+    run TEXT NOT NULL, stream TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL,
+    PRIMARY KEY(run,stream,kind));";
+
+/// Migration step `glyph_lifecycle_v1` (lane:advfail, SYN-6427): the `lifecycle` of the last
+/// run-subject `*:progress` row each source read (e.g. `running`, `completed`, `failed`).
+/// Additive and idempotent: an older journal gains the column once, with no lifecycle seen.
+pub(crate) fn migrate_lifecycle(tx: &Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('glyph_sources') WHERE name='lifecycle')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE glyph_sources ADD COLUMN lifecycle TEXT")?;
+    }
+    Ok(())
+}
+
+/// Run lifecycles a producer reports when its run failed or cannot say how it ended.
+const FAILED_LIFECYCLES: [&str; 2] = ["failed", "in_doubt"];
+
+/// Whether `stream`'s last run lifecycle is a failure (lane:advfail).
+pub(crate) fn lifecycle_failed(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<bool> {
+    let lifecycle: Option<String> = tx
+        .query_row("SELECT lifecycle FROM glyph_sources WHERE run=? AND stream=?", params![run, stream], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(lifecycle.is_some_and(|lifecycle| FAILED_LIFECYCLES.contains(&lifecycle.as_str())))
+}
+
+/// The closed `glyph.event` kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Kind {
+    #[serde(rename = "request")]
+    Request,
+    #[serde(rename = "attempt.started")]
+    AttemptStarted,
+    #[serde(rename = "attempt.finished")]
+    AttemptFinished,
+    #[serde(rename = "judgment")]
+    Judgment,
+    #[serde(rename = "metric")]
+    Metric,
+    #[serde(rename = "source.ended")]
+    SourceEnded,
+    #[serde(rename = "source.stalled")]
+    SourceStalled,
+}
+
+impl Kind {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Request,
+        Self::AttemptStarted,
+        Self::AttemptFinished,
+        Self::Judgment,
+        Self::Metric,
+        Self::SourceEnded,
+        Self::SourceStalled,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::AttemptStarted => "attempt.started",
+            Self::AttemptFinished => "attempt.finished",
+            Self::Judgment => "judgment",
+            Self::Metric => "metric",
+            Self::SourceEnded => "source.ended",
+            Self::SourceStalled => "source.stalled",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
+    }
+}
+
+/// Whether a `glyph.event` payload matches the signal `glyph:<stream>[/kind]`.
+pub(crate) fn signal_matches(payload: &str, stream: &str, kind: Option<Kind>) -> Result<bool> {
+    let payload: Value = serde_json::from_str(payload).context("glyph_event_payload_invalid")?;
+    let same_stream = payload.get("source").and_then(Value::as_str) == Some(stream);
+    let same_kind = kind.is_none_or(|kind| payload.get("kind").and_then(Value::as_str) == Some(kind.as_str()));
+    Ok(same_stream && same_kind)
+}
+
+/// Following state of a registered source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Following,
+    Stalled,
+    Ended,
+}
+
+impl State {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Following => "following",
+            Self::Stalled => "stalled",
+            Self::Ended => "ended",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        [Self::Following, Self::Stalled, Self::Ended]
+            .into_iter()
+            .find(|state| state.as_str() == raw)
+            .with_context(|| format!("glyph_source_state_invalid: {raw}"))
+    }
+}
+
+/// A Glyph source to follow. `window_ms`/`stall_ms` are profile data; absent means the
+/// `limits.toml` default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registration {
+    pub(crate) stream: String,
+    pub(crate) endpoint: PathBuf,
+    #[serde(default)]
+    pub(crate) window_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) stall_ms: Option<u64>,
+}
+
+/// Register a Glyph source in `run`; the next ticker pass starts following it.
+pub(crate) fn register(tx: &Transaction<'_>, run: &str, registration: &Registration) -> Result<i64> {
+    let stream = registration.stream.as_str();
+    ensure!(
+        !stream.is_empty() && !stream.contains('/') && stream.chars().count() <= MONITOR_NAME_CHARS_MAX,
+        "glyph_source_stream_invalid: {stream}"
+    );
+    let window_ms = registration.window_ms.unwrap_or(GLYPH_METRIC_WINDOW_SECONDS * MS_PER_SECOND);
+    let stall_ms = registration.stall_ms.unwrap_or(GLYPH_STALL_SECONDS * MS_PER_SECOND);
+    ensure!(window_ms > 0 && stall_ms > 0, "glyph_source_interval_zero: {stream}");
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM glyph_sources WHERE run=? AND stream=?)",
+        params![run, stream],
+        |r| r.get(0),
+    )?;
+    ensure!(!exists, "glyph_source_already_registered: {stream}");
+    let endpoint = registration.endpoint.to_str().context("glyph_source_endpoint_not_utf8")?;
+    let cause: i64 = tx.query_row("SELECT COALESCE(max(seq),0) FROM events WHERE run=?", [run], |r| r.get(0))?;
+    let seq = append_explicit(
+        tx,
+        run,
+        REGISTERED_KIND,
+        cause,
+        json!({"source": stream, "endpoint": endpoint, "window_ms": window_ms, "stall_ms": stall_ms}),
+        metadata(stream),
+    )?;
+    tx.execute(
+        "INSERT INTO glyph_sources(run,stream,endpoint,window_ms,stall_ms,seq,state) VALUES(?,?,?,?,?,?,?)",
+        params![run, stream, endpoint, window_ms, stall_ms, seq, State::Following.as_str()],
+    )?;
+    Ok(seq)
+}
+
+fn metadata(stream: &str) -> FactMetadata<'_> {
+    FactMetadata {
+        actor: ActorRef::Engine,
+        cause: CauseRef::System("glyph_bridge"),
+        subject: SubjectId::Source(stream),
+        turn: None,
+        kind_version: 1,
+    }
+}
+
+struct Followed {
+    run: String,
+    stream: String,
+    endpoint: String,
+    window_ms: u64,
+    stall_ms: u64,
+    cause: i64,
+    state: State,
+    progress_ms: Option<i64>,
+}
+
+/// The bridge's share of a ticker pass: observation before wakes.
+pub(crate) fn pass(tx: &Transaction<'_>, observed_ms: i64) -> Result<()> {
+    let sources = {
+        let mut statement = tx.prepare(
+            "SELECT run,stream,endpoint,window_ms,stall_ms,seq,state,progress_ms FROM glyph_sources
+             WHERE state<>? ORDER BY run,stream",
+        )?;
+        let rows = statement.query_map([State::Ended.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, String>(6)?, r.get(7)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (run, stream, endpoint, window_ms, stall_ms, cause, state, progress_ms) in sources {
+        let source = Followed { run, stream, endpoint, window_ms, stall_ms, cause, state: State::parse(&state)?, progress_ms };
+        follow_source(tx, &source, observed_ms)?;
+    }
+    Ok(())
+}
+
+fn follow_source(tx: &Transaction<'_>, source: &Followed, observed_ms: i64) -> Result<()> {
+    let mut budget = GLYPH_PASS_ROWS_MAX;
+    let mut ended = false;
+    let mut progressed = false;
+    let files = follow::files(Path::new(&source.endpoint))
+        .with_context(|| format!("glyph_source_unreadable: {}", source.stream))?;
+    for file in files {
+        let key = file.to_string_lossy().into_owned();
+        let offset: i64 = tx
+            .query_row(
+                "SELECT offset FROM glyph_cursors WHERE run=? AND stream=? AND file=?",
+                params![source.run, source.stream, key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let lines = follow::lines(&file, u64::try_from(offset).unwrap_or(0), budget)
+            .with_context(|| format!("glyph_source_unreadable: {key}"))?;
+        let Some((_, next)) = lines.last() else { continue };
+        let next = i64::try_from(*next).context("glyph_cursor_overflow")?;
+        budget -= lines.len();
+        progressed = true;
+        for (line, _) in &lines {
+            ended |= ingest(tx, source, line, observed_ms)?;
+        }
+        tx.execute(
+            "INSERT INTO glyph_cursors(run,stream,file,offset) VALUES(?,?,?,?)
+             ON CONFLICT(run,stream,file) DO UPDATE SET offset=excluded.offset",
+            params![source.run, source.stream, key, next],
+        )?;
+        if budget == 0 {
+            break;
+        }
+    }
+    close_windows(tx, source, observed_ms, ended)?;
+    if ended {
+        journal(tx, source, Kind::SourceEnded, json!({}), json!({}), observed_ms)?;
+        set_state(tx, source, State::Ended, observed_ms)?;
+    } else if progressed {
+        set_state(tx, source, State::Following, observed_ms)?;
+    } else if source.state == State::Following {
+        let since = source.progress_ms.unwrap_or(observed_ms);
+        if since == observed_ms {
+            set_state(tx, source, State::Following, observed_ms)?;
+        } else if u64::try_from(observed_ms - since).unwrap_or(0) >= source.stall_ms {
+            journal(tx, source, Kind::SourceStalled, json!({}), json!({"quiet_ms": observed_ms - since}), observed_ms)?;
+            tx.execute(
+                "UPDATE glyph_sources SET state=? WHERE run=? AND stream=?",
+                params![State::Stalled.as_str(), source.run, source.stream],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn set_state(tx: &Transaction<'_>, source: &Followed, state: State, observed_ms: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE glyph_sources SET state=?,progress_ms=? WHERE run=? AND stream=?",
+        params![state.as_str(), observed_ms, source.run, source.stream],
+    )?;
+    Ok(())
+}
+
+/// One line; returns whether it ended the source.
+fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64) -> Result<bool> {
+    let row = match Row::parse(line) {
+        Ok(row) => row,
+        Err(_) => {
+            tx.execute(
+                "UPDATE glyph_sources SET rejected=rejected+1 WHERE run=? AND stream=?",
+                params![source.run, source.stream],
+            )?;
+            return Ok(false);
+        }
+    };
+    match row.classify() {
+        Class::Lifecycle { kind, ids, values } => {
+            if kind == Kind::Judgment
+                && let Some(value) = values.get("value").and_then(Value::as_f64)
+            {
+                tx.execute(
+                    "UPDATE glyph_sources SET judgment=? WHERE run=? AND stream=?",
+                    params![value, source.run, source.stream],
+                )?;
+            }
+            journal(tx, source, kind, ids, values, observed_ms)?;
+        }
+        Class::Metric { name, value } => sample(tx, source, &name, value, observed_ms)?,
+        // lane:advfail: the run's lifecycle, kept for `observe` (failed/in_doubt read Failed).
+        Class::Progress { lifecycle } => {
+            tx.execute(
+                "UPDATE glyph_sources SET lifecycle=? WHERE run=? AND stream=?",
+                params![lifecycle, source.run, source.stream],
+            )?;
+        }
+        Class::Ended => return Ok(true),
+        Class::Skipped => {}
+    }
+    Ok(false)
+}
+
+fn sample(tx: &Transaction<'_>, source: &Followed, name: &str, value: Option<f64>, observed_ms: i64) -> Result<()> {
+    let known: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM glyph_windows WHERE run=? AND stream=? AND name=?)",
+        params![source.run, source.stream, name],
+        |r| r.get(0),
+    )?;
+    if !known {
+        let names: i64 = tx.query_row(
+            "SELECT count(*) FROM glyph_windows WHERE run=? AND stream=?",
+            params![source.run, source.stream],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(names).unwrap_or(usize::MAX) >= GLYPH_METRIC_NAMES_MAX {
+            tx.execute(
+                "UPDATE glyph_sources SET dropped=dropped+1 WHERE run=? AND stream=?",
+                params![source.run, source.stream],
+            )?;
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO glyph_windows(run,stream,name) VALUES(?,?,?)",
+            params![source.run, source.stream, name],
+        )?;
+    }
+    match value {
+        Some(value) => tx.execute(
+            "UPDATE glyph_windows SET opened_ms=COALESCE(opened_ms,?1), first=COALESCE(first,?2), last=?2,
+             min=min(COALESCE(min,?2),?2), max=max(COALESCE(max,?2),?2), count=count+1
+             WHERE run=?3 AND stream=?4 AND name=?5",
+            params![observed_ms, value, source.run, source.stream, name],
+        )?,
+        None => tx.execute(
+            "UPDATE glyph_windows SET opened_ms=COALESCE(opened_ms,?1), unavailable=unavailable+1
+             WHERE run=?2 AND stream=?3 AND name=?4",
+            params![observed_ms, source.run, source.stream, name],
+        )?,
+    };
+    Ok(())
+}
+
+/// Journal one `metric` summary per window that is due (or every open window at end).
+fn close_windows(tx: &Transaction<'_>, source: &Followed, observed_ms: i64, all: bool) -> Result<()> {
+    type Window = (String, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, i64, i64);
+    let due: Vec<Window> = {
+        let mut statement = tx.prepare(
+            "SELECT name,opened_ms,first,last,min,max,count,unavailable FROM glyph_windows
+             WHERE run=? AND stream=? AND opened_ms IS NOT NULL AND (? OR ?-opened_ms>=?) ORDER BY name",
+        )?;
+        let window_ms = i64::try_from(source.window_ms).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![source.run, source.stream, all, observed_ms, window_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (name, opened_ms, first, last, min, max, count, unavailable) in due {
+        let elapsed_ms = observed_ms.saturating_sub(opened_ms).max(1);
+        let rate = first.zip(last).map(|(first, last)| (last - first) * MS_PER_SECOND as f64 / elapsed_ms as f64);
+        let values = json!({
+            "last": last, "min": min, "max": max, "rate": rate, "count": count,
+            "unavailable": unavailable, "window_ms": elapsed_ms,
+        });
+        journal(tx, source, Kind::Metric, json!({"name": name}), values, observed_ms)?;
+        tx.execute(
+            "UPDATE glyph_windows SET opened_ms=NULL,first=NULL,last=NULL,min=NULL,max=NULL,count=0,unavailable=0,
+             pub_last=COALESCE(?1,pub_last),pub_min=COALESCE(?2,pub_min),pub_max=COALESCE(?3,pub_max),
+             pub_rate=COALESCE(?4,pub_rate) WHERE run=?5 AND stream=?6 AND name=?7",
+            params![last, min, max, rate, source.run, source.stream, name],
+        )?;
+    }
+    Ok(())
+}
+
+fn journal(tx: &Transaction<'_>, source: &Followed, kind: Kind, ids: Value, values: Value, observed_ms: i64) -> Result<()> {
+    let payload = json!({
+        "source": source.stream, "kind": kind.as_str(), "ids": ids, "values": values, "observed_at": observed_ms,
+    });
+    let seq = append_explicit(tx, &source.run, EVENT_KIND, source.cause, payload, metadata(&source.stream))?;
+    tx.execute(
+        "UPDATE glyph_sources SET last_event=? WHERE run=? AND stream=?",
+        params![seq, source.run, source.stream],
+    )?;
+    tx.execute(
+        "INSERT INTO glyph_kind_counts(run,stream,kind,count) VALUES(?,?,?,1)
+         ON CONFLICT(run,stream,kind) DO UPDATE SET count=count+1",
+        params![source.run, source.stream, kind.as_str()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests; // lane:advfail

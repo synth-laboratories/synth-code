@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from enum import StrEnum
 from importlib import import_module
 from importlib.util import find_spec
@@ -20,25 +21,29 @@ __all__ = [
     "EDITION_FIELD",
     "FEATURE_MODULES",
     "FEATURE_SKILL_ACTIONS",
+    "PUBLIC_FEATURE_SLASH_COMMANDS",
     "PUBLIC_HIDDEN_COMMANDS",
-    "Edition",
-    "EditionUnavailable",
-    "AutoApproveUnavailable",
-    "auto_approve_available",
-    "EditionUnknown",
-    "Feature",
+    "PUBLIC_PACK_COMMANDS",
     "QUALIFY_TWIN_MARKER",
     "QUALIFY_TWIN_MARKER_VALUE",
     "QUALIFY_TWIN_SHOAL_ORIGIN",
+    "AutoApproveUnavailable",
+    "Edition",
+    "EditionUnavailable",
+    "EditionUnknown",
+    "Feature",
     "QualificationTwinRefused",
+    "SubagentsPack",
+    "auto_approve_available",
+    "beta_env",
     "command_available",
     "edition_from_initialize",
     "feature_available",
-    "beta_env",
     "qualification_shoal_origin",
     "require_feature",
     "require_skill_action",
     "side_agents_available",
+    "side_agents_shipped",
 ]
 
 EDITION_FIELD = "edition"
@@ -62,8 +67,12 @@ BETA_ENV_SWITCHES = frozenset(
         "SYNTH_CODE_SHOAL_ORIGIN",
         "SYNTH_CODE_INFERENCE_SESSION",
         "SYNTH_CODE_INFERENCE_GRANT_FILE",
+        # Parent key that mints one approved Hillclimb launch's scoped grant (launch_grant.py).
+        "SYNTH_CODE_SHOAL_PARENT_KEY_FILE",
         "SYNTH_CODE_INFERENCE_CHECKPOINT",
         "SYNTH_CODE_CUSTOMER_KEY",
+        "SYNTH_CODE_SWARMS_FIXTURE_ORIGIN",
+        "SYNTH_CODE_HOSTED_ROUTE",
         "SYNTH_CODE_ORG",
         # Synth SDK origin and credential-file overrides (synth_authority.for_build).
         "SYNTH_API_BASE_URL",
@@ -154,6 +163,8 @@ class Feature(StrEnum):
     INDEX = "index"
     MULTI_AGENT = "multi_agent"
     PLUGINS = "plugins"
+    MEMORY = "memory"
+    MCP = "mcp"  # lane:mcphost
 
 
 # The only place the terminal names a module the public export excludes. Every use goes
@@ -166,11 +177,15 @@ FEATURE_MODULES: dict[Feature, str] = {
     Feature.HOSTED_ARTIFACTS: f"{__package__}.artifacts",
     Feature.INDEX: f"{__package__}.index",
     # Delegated and side agents: the subagents pack is their surface (spawn, close, the
-    # subagent-delegation guide); the public export omits it (§7 decision 2).
+    # subagent-delegation guide, the side-agent panels). Public from v0.0.3 (SYN-6299), where
+    # the runtime still admits them only for a run whose profile sets "subagents": "on".
     Feature.MULTI_AGENT: "synth_code_plugins.subagents",
     # This capability gates persistent skill pins, which use the beta-only native
     # `skills` capability. Public bundled source packs do not grant skill-pin writes.
     Feature.PLUGINS: "synth_code_plugins.hillclimb",
+    # Memory v0.1 (SYN-6247): local memory plus the Pressure and Tanha packs' CLIs.
+    Feature.MEMORY: f"{__package__}.memory",
+    Feature.MCP: f"{__package__}.mcp_host",  # lane:mcphost
 }
 
 
@@ -189,13 +204,27 @@ class EditionUnavailable(RuntimeError):
         )
 
 
+# Features the public build enables too. Hosted artifacts, memory and the subagents pack are
+# public from v0.0.3 (SYN-6284, SYN-6247, SYN-6299); the Swarms surface (HOSTED_SERVICES) stays beta-only. Each line is
+# tagged with its release feature: the public export removes it when the release scope
+# (beta release/v<version>.toml) drops the feature, so the feature's commands are absent
+# and refuse typed.
+PUBLIC_FEATURES: frozenset[Feature] = frozenset(
+    {
+        Feature.MULTI_AGENT,  # release:subagents
+        Feature.MCP,  # release:mcp
+    }
+)
+
+
 def feature_available(feature: Feature) -> bool:
-    """True only in the beta build, and only where the feature's module ships.
+    """True where this build's edition enables the feature and its module ships.
 
     The public wheel is the beta tree with ``BUILD_EDITION`` rewritten (scripts/package.py),
     so a beta-only module can be present on disk there; its presence never enables it.
+    Only ``PUBLIC_FEATURES`` are enabled in the public build.
     """
-    if BUILD_EDITION is not Edition.BETA:
+    if BUILD_EDITION is not Edition.BETA and feature not in PUBLIC_FEATURES:
         return False
     return find_spec(FEATURE_MODULES[feature]) is not None
 
@@ -210,14 +239,14 @@ def require_feature(feature: Feature) -> ModuleType:
     return import_module(FEATURE_MODULES[feature])
 
 
-# Commands whose runtime surfaces the single-agent public edition refuses: delegated and
-# side agents, research and experiment views, and notebook publication.
+# Commands whose runtime surfaces the public edition refuses: research and experiment views.
+# Notebook publication is public from v0.0.3. The side-agent commands below are hidden too
+# unless this build ships the subagents pack (PUBLIC_PACK_COMMANDS).
 PUBLIC_HIDDEN_COMMANDS = frozenset(
     {
         "subagents",
         "sideagents",
         "yolo",
-        "mcp",
         "sidebar",
         "agents",
         "grade",
@@ -229,7 +258,6 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
         "study",
         "trial",
         "panel",
-        "publish",
     }
 )
 
@@ -240,6 +268,7 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
 FEATURE_COMMANDS: dict[str, Feature] = {
     "swarm-start": Feature.HOSTED_SERVICES,
     "publish": Feature.HOSTED_ARTIFACTS,
+    "pin": Feature.HOSTED_ARTIFACTS,
     "artifact": Feature.HOSTED_ARTIFACTS,
     "share": Feature.HOSTED_ARTIFACTS,
     "unshare": Feature.HOSTED_ARTIFACTS,
@@ -249,6 +278,10 @@ FEATURE_COMMANDS: dict[str, Feature] = {
     "iterate": Feature.ITERATION,
     "spawn": Feature.MULTI_AGENT,
     "close": Feature.MULTI_AGENT,
+    "memory": Feature.MEMORY,
+    "pressure": Feature.MEMORY,
+    "tanha": Feature.MEMORY,
+    "mcp": Feature.MCP,  # lane:mcphost
 }
 
 # `skill` actions that exist only where their feature is available: help and completions
@@ -314,10 +347,56 @@ def auto_approve_available(edition: Edition) -> bool:
     return edition is not Edition.PUBLIC
 
 
-def command_available(name: str, edition: Edition) -> bool:
-    return edition is not Edition.PUBLIC or name not in PUBLIC_HIDDEN_COMMANDS
+# The side-agent panel commands. The public edition shows them only for a run whose profile
+# turns the subagents pack on, in a build that ships it (SYN-6299); with the pack off the run
+# is single-agent and its runtime refuses delegation and the Advisor with
+# `plugin_unavailable:subagents`, naming the profile switch.
+PUBLIC_PACK_COMMANDS = frozenset({"subagents", "sideagents", "agents"})
+
+# The profile field the runtime validates as the subagents pack switch (src/profiles.rs).
+SUBAGENTS_PROFILE_FIELD = "subagents"
 
 
-def side_agents_available(edition: Edition) -> bool:
-    """Side-agent panels require beta code and a beta runtime."""
-    return BUILD_EDITION is Edition.BETA and edition == Edition.BETA
+class SubagentsPack(StrEnum):
+    """The run's `subagents` pack switch, read from the active profile the runtime journals
+    (`profile.active`). An absent profile or field is off: the runtime's default."""
+
+    OFF = "off"
+    ON = "on"
+
+    @classmethod
+    def of(cls, profile: Mapping | None) -> SubagentsPack:
+        if isinstance(profile, Mapping) and profile.get(SUBAGENTS_PROFILE_FIELD) == cls.ON.value:
+            return cls.ON
+        return cls.OFF
+
+
+# Slash commands the public edition shows only where their release feature ships: a release
+# scope that drops the feature removes its PUBLIC_FEATURES line, which hides the command.
+PUBLIC_FEATURE_SLASH_COMMANDS: dict[str, Feature] = {"mcp": Feature.MCP}
+
+
+def command_available(name: str, edition: Edition, pack: SubagentsPack = SubagentsPack.OFF) -> bool:
+    if edition is not Edition.PUBLIC:
+        return True
+    if name in PUBLIC_PACK_COMMANDS:
+        return side_agents_available(edition, pack)
+    if name in PUBLIC_FEATURE_SLASH_COMMANDS:
+        return feature_available(PUBLIC_FEATURE_SLASH_COMMANDS[name])
+    return name not in PUBLIC_HIDDEN_COMMANDS
+
+
+def side_agents_shipped(edition: Edition) -> bool:
+    """Whether this build and runtime can show side agents for some run: beta code with a beta
+    runtime, or a public build that ships the subagents pack with a public runtime."""
+    if edition == Edition.BETA:
+        return BUILD_EDITION is Edition.BETA
+    return edition == Edition.PUBLIC and feature_available(Feature.MULTI_AGENT)
+
+
+def side_agents_available(edition: Edition, pack: SubagentsPack = SubagentsPack.OFF) -> bool:
+    """Side-agent panels and commands for this run. Beta: always (beta code, beta runtime).
+    Public (v0.0.3, SYN-6299): only where the pack ships and the run's profile turns it on."""
+    if edition == Edition.BETA:
+        return side_agents_shipped(edition)
+    return side_agents_shipped(edition) and pack is SubagentsPack.ON

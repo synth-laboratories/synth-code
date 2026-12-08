@@ -62,7 +62,7 @@ pub(super) enum Prepared {
 }
 
 #[derive(Debug)]
-pub(super) enum ApplyFailure {
+pub(crate) enum ApplyFailure {
     Refused(anyhow::Error),
     InDoubt(anyhow::Error),
 }
@@ -197,6 +197,13 @@ pub(super) fn prepare(
         })
     };
     let publication = match action {
+        Action::HillclimbLaunch
+        | Action::GlyphMount
+        | Action::WorkspaceEvaluate
+        | Action::EnablePack => anyhow::bail!("research_effect_requires_research_authority"),
+        Action::AgentProfile | Action::MonitorProbe | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
+        Action::McpCall => anyhow::bail!("mcp_effect_requires_mcp_host"), // lane:mcpbridge
+        Action::ReadExternal => anyhow::bail!("external_read_requires_external_read_authority"),
         Action::Create => Publication::Create,
         Action::Replace => {
             let expected = expected_revision()?;

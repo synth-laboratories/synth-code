@@ -74,6 +74,8 @@ pub(crate) struct Described {
     /// SHA-256 of the executable bytes this process started from.
     #[serde(rename = "runtimeSha256")]
     runtime_sha256: &'static str,
+    #[serde(rename = "agentActions")]
+    agent_actions: crate::research_actions::Capabilities,
 }
 
 static RUNTIME_SHA256: std::sync::OnceLock<std::result::Result<String, String>> =
@@ -559,13 +561,14 @@ fn describe() -> Result<CommandReply> {
         versions: [1, 2],
         retention: "local_until_removed",
         target: std::env::current_dir()?,
-        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","initialize","subscribe","ui_manage","source.register","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority"],
+        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","initialize","subscribe","ui_manage","source.register","glyph.register","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority"],
         plugins: &["research","memory","skills","swarms","hillclimb"],
         manifests: [hillclimb::manifest()],
         capabilities: composition::installed_capabilities(),
         max_depth: 4,
         max_page: 100,
         runtime_sha256: runtime_sha256()?,
+        agent_actions: crate::research_actions::capabilities(),
     }
     .into())
 }
@@ -634,6 +637,8 @@ fn response(result: Result<CommandReply>) -> Value {
                 json!({"ok":false,"error":error.to_string(),"code":fault.detail.code,"fault":fault})
             } else if let Some(refusal) = error.downcast_ref::<Refusal>() {
                 json!({"ok":false,"error":error.to_string(),"code":refusal.code,"refusal":refusal})
+            } else if let Some(refused) = error.downcast_ref::<crate::effect_refusal::ResearchRefused>() {
+                json!(crate::effect_refusal::RefusedAnswer::of(refused)) // lane:followups
             } else if let Some(missing) = error.downcast_ref::<composition::Unavailable>() {
                 json!({"ok":false,"error":error.to_string(),"code":missing.refusal.code,"detail":missing.requirement,"refusal":missing.refusal})
             } else {
@@ -684,6 +689,23 @@ mod tests {
         let expected = if cfg!(feature = "public-edition") { "public" } else { "beta" };
         assert_eq!(wire["edition"], expected);
         Ok(())
+    }
+
+    /// lane:followups guard: an execute whose research effect was refused answers with the
+    /// typed refusal, never the generic `command_failed`. Dropping the gateway's
+    /// `ResearchRefused` arm fails this.
+    #[test]
+    fn refused_research_effect_answers_typed() {
+        let detail = json!({"code":"workspace_evaluator_refused","stage":"evaluate","cause":"evaluator_exit_1"}).to_string();
+        let refused = crate::effect_refusal::ResearchRefused {
+            refusal: crate::effect_refusal::EffectRefusal::from_adapter(&detail),
+            detail,
+        };
+        let reply = response(Err(anyhow::Error::new(refused).context("execute")));
+        assert_eq!(reply["code"], "research_effect_refused", "{reply}");
+        assert_eq!(reply["refusal"]["code"], "workspace_evaluator_refused");
+        assert_eq!(reply["refusal"]["cause"], "evaluator_exit_1");
+        assert!(reply.get("fault").is_none(), "{reply}");
     }
 
     #[test]

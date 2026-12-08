@@ -19,7 +19,7 @@ from pathlib import Path
 from .backend_process import BackendRefused
 from .manifest import load_manifest
 
-PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers")
+PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers", "pressure", "tanha")
 
 
 @dataclass(frozen=True)
@@ -97,9 +97,29 @@ def bundled_backend(pack: str) -> Backend:
     return Backend(pack, digest.hexdigest(), module, manifest, files)
 
 
+# CPython's bytecode cache: running the env's interpreter writes `__pycache__/*.pyc` beside
+# the sources (live14-gepa2 finding 2). The seal ignores exactly these regular files; the
+# worker never reads them (`-X pycache_prefix`, backend_process). A sourceless `.pyc`
+# elsewhere is an importable module and stays sealed, as does anything else in a cache dir.
+_BYTECODE_CACHE_DIR = "__pycache__"
+_BYTECODE_SUFFIX = ".pyc"
+
+
+def _bytecode_cache(entry, root) -> bool:
+    return (
+        entry.suffix == _BYTECODE_SUFFIX
+        and entry.parent.name == _BYTECODE_CACHE_DIR
+        and _BYTECODE_CACHE_DIR in entry.relative_to(root).parts[:-1]
+        and not entry.is_symlink()
+        and entry.is_file()
+    )
+
+
 def _tree_hash(root):
     result = hashlib.sha256()
     for entry in sorted(root.rglob("*")):
+        if _bytecode_cache(entry, root):
+            continue
         if entry.is_symlink():
             value = os.readlink(entry).encode()
             kind = b"link"

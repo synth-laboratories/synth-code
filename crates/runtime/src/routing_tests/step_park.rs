@@ -99,7 +99,7 @@ fn fixture_on(label: &str, node: Option<&str>) -> Result<Fixture> {
     let mut db = initialize(Connection::open_in_memory()?)?;
     request(&mut db, json!({"op": "start"}))?;
     request(&mut db, json!({"op":"configure","profile":{
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
     }}))?;
     if let Some(node) = node {
         request(&mut db, json!({"op":"spawn","id":node,"parent":"core","kind":"subagent","goal":node}))?;
@@ -121,7 +121,8 @@ fn dispatched(db: &Mutex<Connection>) -> Result<crate::step_loop::OwnedStepTurn>
     let reservation: i64 = locked(db, |db| {
         Ok(db.query_row("SELECT seq FROM jobs WHERE run=?1 AND id=?2", [RUN, TURN], |row| row.get(0))?)
     })?;
-    crate::step_surface::step_turn(RUN, TURN, "core", StepRole::Core, "Routing fixture context", reservation)
+    let instructions = locked(db, |db| crate::turn_context::docs::instructions(db, RUN, TURN, StepRole::Core))?;
+    crate::step_surface::step_turn(RUN, TURN, "core", StepRole::Core, &instructions, "Routing fixture context", reservation)
 }
 
 fn phase(db: &Mutex<Connection>) -> Result<String> {

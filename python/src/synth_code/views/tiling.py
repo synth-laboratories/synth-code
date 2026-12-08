@@ -133,6 +133,8 @@ class Router:
             # A scoped Rex pane has an explicit, exclusive extent. Shared
             # layouts still budget rows per mount to keep their siblings visible.
             limit = _DENSITY_ROWS[profile]
+            if reflow and mount.view_id == "glyph-job" and profile is Density.COMPACT:
+                limit = 2
             if profile is Density.FULL:
                 if mount.full_rows is not None:
                     limit = mount.full_rows

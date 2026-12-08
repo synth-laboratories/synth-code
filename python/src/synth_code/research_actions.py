@@ -1,0 +1,757 @@
+"""Deliver Core's owner-approved Hillclimb and Glyph operations."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from enum import StrEnum
+from pathlib import Path
+from secrets import randbits
+from threading import Thread
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from synth_code_plugins._sdk.backend_environment import (
+    PUBLIC_PACKS,
+    bundled_backend,
+    ensure_environment,
+    verified_environment,
+)
+from synth_code_plugins._sdk.backend_process import BackendRefused
+from synth_code_plugins._sdk.contracts import ContractError
+from synth_code_plugins._sdk.public_adapter import owner
+
+from . import plugin_commands
+from .client import Client, Rejected
+from .history import events
+from .limits import LIMITS
+
+__all__ = ["MountLiveness", "mount_liveness", "readback", "verify_dispatch"]
+
+_EFFECT = re.compile(r"pack-call-[a-f0-9]{32}")
+_SETTING_EFFECT = re.compile(r"pack-setting-[a-f0-9]{32}")
+_OPERATION = re.compile(r"[a-f0-9]{64}")
+_VIEW_SPEC = "synth-code-view.toml"
+_VIEW = "glyph-job"
+_MAX_RECEIPT_BYTES = LIMITS.research_actions_receipt_bytes_max
+_ACTIONS = {
+    ("hillclimb", "launch"): ("hillclimb_launch", "paid_spend"),
+    ("glyph", "mount"): ("glyph_mount", "native_approval"),
+    ("workspace", "evaluate"): ("workspace_evaluate", "native_approval"),
+}
+
+
+def readback(client: Client) -> dict:
+    described = client.send("describe")
+    profile = client.send("snapshot").get("profile") or {}
+    return {
+        "schema": "synth.craftax-agent-actions.v1",
+        "runtime": "temper",
+        "model": profile.get("core"),
+        "native_sha256": described["runtimeSha256"],
+        "run": client.run,
+        "actions": described.get("agentActions", {}),
+    }
+
+
+def verify_dispatch(
+    client: Client, effect: str, operation: str | None
+) -> tuple[dict, str]:
+    """Require a Core proposal and its exact owner-approved dispatch attempt."""
+    is_call_effect = bool(_EFFECT.fullmatch(effect))
+    is_setting_effect = bool(_SETTING_EFFECT.fullmatch(effect))
+    if not (is_call_effect or is_setting_effect):
+        raise BackendRefused(
+            "plugin_approval_invalid", "dispatch", "research_effect_id"
+        )
+    preview = client.send("preview", effect=effect)
+    phase = "dispatching" if operation is not None else "succeeded"
+    if preview["phase"] != phase:
+        raise BackendRefused(
+            "plugin_approval_invalid", "dispatch", "research_effect_phase"
+        )
+    intent = json.loads(preview["content"])
+    if intent.get("verb") == "enable":
+        pack = intent.get("pack")
+        expected_target = f"synth-plugin-{pack}.json" if isinstance(pack, str) else None
+        if (
+            not is_setting_effect
+            or pack not in PUBLIC_PACKS
+            or intent.get("approval") != "native_approval"
+            or intent.get("arguments") != {"pack": pack}
+            or preview.get("name") != expected_target
+        ):
+            raise BackendRefused(
+                "plugin_approval_invalid", "dispatch", "research_action_contract"
+            )
+        expected_action = "enable_pack"
+    else:
+        key = (intent["pack"], intent["verb"])
+        label = _ACTIONS.get(key)
+        if not is_call_effect or label is None or intent["approval"] != label[1]:
+            raise BackendRefused(
+                "plugin_approval_invalid", "dispatch", "research_action_contract"
+            )
+        expected_action = label[0]
+        expected_target = None
+    rows = {
+        row["kind"]: row
+        for row in events(client)
+        if row["payload"].get("effect") == effect
+        and row["kind"] in {"effect.proposed", "effect.approved", "effect.dispatching"}
+    }
+    proposed, approved, dispatched = (
+        rows.get(kind, {})
+        for kind in ("effect.proposed", "effect.approved", "effect.dispatching")
+    )
+    dispatch_id = dispatched.get("payload", {}).get("op_id")
+    if (
+        proposed.get("actor_ref") != {"kind": "agent", "id": "core"}
+        or proposed["payload"].get("action") != expected_action
+        or (expected_target is not None and proposed["payload"].get("target") != expected_target)
+        or approved.get("actor_ref") != {"kind": "owner"}
+        or approved["payload"].get("digest") != preview["digest"]
+        or dispatched.get("actor_ref") != {"kind": "engine"}
+        or not proposed["seq"] < approved["seq"] < dispatched["seq"]
+        or not isinstance(dispatch_id, str)
+        or not _OPERATION.fullmatch(dispatch_id)
+        or (operation is not None and operation != dispatch_id)
+    ):
+        raise BackendRefused(
+            "plugin_approval_invalid", "dispatch", "core_owner_dispatch_required"
+        )
+    return intent, dispatch_id
+
+
+def _retained(state: Path, operation: str) -> Path:
+    if not _OPERATION.fullmatch(operation):
+        raise ValueError("Invalid research effect operation")
+    return state / "research-effects" / operation
+
+
+def _save(root: Path, result: dict) -> None:
+    data = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
+    if len(data) > _MAX_RECEIPT_BYTES:
+        raise ValueError("Research effect receipt exceeds its byte limit")
+    with (root / "result.partial").open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    (root / "result.partial").replace(root / "result.json")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_spec(workspace: Path, digest: str) -> bytes:
+    from synth_code_plugins.glyph.specs import read_locked_spec
+
+    try:
+        return read_locked_spec(workspace, digest)
+    except OSError as error:
+        raise BackendRefused("glyph_view_invalid", "mount", "regular_file_required") from error
+    except ValueError as error:
+        raise BackendRefused(
+            "glyph_view_changed", "mount", "approved_view_spec_digest_required"
+        ) from error
+
+
+def _stage_workspace_request(workspace: Path, target: Path, request_sha256: str) -> bool:
+    """Copy a digest-matching top-level regular .toml from WORKSPACE to private TARGET.
+
+    Only bytes whose SHA-256 exactly equals the owner-approved REQUEST_SHA256 are staged.
+    """
+    if not workspace.is_dir():
+        return False
+    limit = LIMITS.hillclimb_manifest_bytes_max
+    for candidate in sorted(workspace.iterdir()):
+        if candidate.suffix != ".toml" or candidate.is_symlink() or not candidate.is_file():
+            continue
+        with candidate.open("rb") as stream:
+            contents = stream.read(limit + 1)
+        if len(contents) > limit:
+            continue
+        if hashlib.sha256(contents).hexdigest() != request_sha256:
+            continue
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        partial = target.with_name(f".{target.name}.{os.getpid()}.partial")
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(contents)
+                out.flush()
+                os.fsync(out.fileno())
+            partial.replace(target)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        return True
+    return False
+
+
+def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict:
+    from synth_code_plugins.glyph.specs import read_spec
+
+    request_sha256 = arguments["request_sha256"]
+    run_id = str(
+        UUID(
+            int=(
+                ((time.time_ns() // 1_000_000) << 80)
+                | (7 << 76)
+                | (randbits(12) << 64)
+                | (2 << 62)
+                | randbits(62)
+            )
+        )
+    )
+    scope = plugin_commands._scope(client, workspace, "hillclimb")
+    plugins = Path.home() / ".synth-code" / "plugins"
+    state = plugin_commands._state_directory(plugins, scope)
+    request = state / f"craftax-{request_sha256[:16]}.toml"
+    if (not request.is_file() or request.is_symlink()) and not _stage_workspace_request(
+        workspace, request, request_sha256
+    ):
+        raise BackendRefused(
+            "glyph_request_missing", "mount", "staged_request_required"
+        )
+    limit = LIMITS.hillclimb_manifest_bytes_max
+    with request.open("rb") as stream:
+        contents = stream.read(limit + 1)
+    if len(contents) > limit or hashlib.sha256(contents).hexdigest() != request_sha256:
+        raise BackendRefused(
+            "glyph_request_changed", "mount", "staged_request_digest_required"
+        )
+    run = state / "runs" / run_id
+    hillclimb = _hillclimb_executable(plugins)
+    if hillclimb is None:
+        raise BackendRefused(
+            "plugin_backend_absent", "mount", "hillclimb_environment_missing"
+        )
+
+    output = root / "glyph"
+    output.mkdir(mode=0o700)
+    spec = _read_spec(workspace, arguments["view_spec_sha256"])
+    (output / _VIEW_SPEC).write_bytes(spec)
+    try:
+        read_spec(output, "job")
+    except (ContractError, ValueError) as error:
+        raise BackendRefused(
+            "glyph_view_invalid", "mount", "approved_view_spec_schema"
+        ) from error
+    source = f"craftax-{request_sha256[:32]}"
+    feed = _start_feed(client, workspace, run, output, hillclimb, source, run_id)
+    try:
+        _wait_for_source(client, source, run_id, feed)
+        layout = client.send("ui_manage", action="observe", args={})
+        mounted = client.send(
+            "ui_manage",
+            action="apply",
+            args={
+                "expected_revision": layout["revision"],
+                "changes": [
+                    {
+                        "change": "mount",
+                        "mount": {
+                            "id": source,
+                            "source_id": source,
+                            "view_id": _VIEW,
+                            "slot": "right.top",
+                            "density": "full",
+                            "full_rows": LIMITS.research_actions_glyph_full_rows,
+                        },
+                    }
+                ],
+            },
+        )
+    except BaseException:
+        if feed.poll() is None:
+            os.killpg(feed.pid, signal.SIGTERM)
+            feed.wait(timeout=LIMITS.research_actions_child_exit_seconds)
+        raise
+    return {
+        "run_id": run_id,
+        "source": source,
+        "view": _VIEW,
+        "layout_revision": mounted["revision"],
+        "mounted_ms": time.time_ns() // 1_000_000,
+        "request_sha256": request_sha256,
+        "view_spec_sha256": arguments["view_spec_sha256"],
+        "glyph_path": str(output),
+    }
+
+
+def _hillclimb_executable(plugins: Path) -> Path | None:
+    envs = plugins / "envs"
+    backend = bundled_backend("hillclimb")
+    if not verified_environment(backend, envs):
+        return None
+    return envs / backend.digest / "bin/hillclimb"
+
+
+def _start_feed(
+    client, workspace, dataset, output, hillclimb, source, run_id, *, resume=False
+):
+    command = [
+        sys.executable,
+        "-I",
+        "-m",
+        "synth_code.research_actions",
+        "feed",
+        str(client.state),
+        client.run,
+        str(workspace),
+        str(dataset),
+        str(output),
+        str(hillclimb),
+        source,
+        run_id,
+    ]
+    if resume:
+        command.append("--resume")
+    with (output.parent / "feed.log").open("ab") as log:
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+
+
+def resume_glyph_feeds(client: Client, workspace: Path) -> None:
+    """Reconnect read-only observers for confirmed launches in still-mounted views."""
+    if client.viewer is not None or not (client.state / "research-effects").is_dir():
+        return
+    layout = client.send("ui_manage", action="observe", args={})["layout"]
+    sources = {
+        mount["source_id"] for mount in layout["mounts"] if mount["view_id"] == _VIEW
+    }
+    if not sources:
+        return
+
+    rows = list(events(client))
+    by_sequence = {row["seq"]: row for row in rows}
+    mounts = {
+        row["payload"]["source"]: row
+        for row in rows
+        if row["kind"] == "view.mounted"
+        and row["payload"].get("plugin") == "glyph"
+        and row["payload"]["source"] in sources
+    }
+    launch_effects = {
+        row["payload"]["effect"]
+        for row in rows
+        if row["kind"] == "effect.proposed"
+        and row["payload"].get("action") == "hillclimb_launch"
+    }
+    confirmed = {}
+    for row in rows:
+        payload = row["payload"]
+        succeeded = row["kind"] == "effect.succeeded" or (
+            row["kind"] == "effect.reconciled" and payload.get("result") == "succeeded"
+        )
+        if succeeded and payload.get("effect") in launch_effects:
+            path = _retained(client.state, payload["op_id"]) / "result.json"
+            if path.is_file():
+                launch = json.loads(path.read_bytes())
+                if launch["effect"] == payload["effect"]:
+                    confirmed[launch["run_id"]] = launch
+
+    plugins = Path.home() / ".synth-code" / "plugins"
+    for source, mounted in mounts.items():
+        run_id = mounted["payload"]["producer_run"]
+        if run_id not in confirmed:
+            continue
+        scope = plugin_commands._scope(client, workspace, "hillclimb")
+        dataset = plugin_commands._state_directory(plugins, scope) / "runs" / run_id
+        snapshot = client.send("source.snapshot", source=source)
+        if (snapshot.get("live") or {}).get("health") == "connected":
+            continue
+        fact = snapshot.get("facts", {}).get("state", {}).get("fact", {}).get("payload", {})
+        progress = fact.get("hillclimb") or {}
+        if (
+            fact.get("run") == run_id
+            and progress.get("lifecycle") == "completed"
+            and progress.get("held_out") is not None
+        ):
+            continue
+        operation = by_sequence[mounted["cause"]]["payload"]["op_id"]
+        output = _retained(client.state, operation) / "glyph"
+        hillclimb = _hillclimb_executable(plugins)
+        if hillclimb is not None and output.is_dir():
+            feed = _start_feed(
+                client,
+                workspace,
+                dataset,
+                output,
+                hillclimb,
+                source,
+                run_id,
+                resume=True,
+            )
+            Thread(target=feed.wait, daemon=True, name="glyph-feed-reaper").start()
+
+
+def _wait_for_source(
+    client: Client, source: str, run_id: str, feed: subprocess.Popen
+) -> None:
+    deadline = time.monotonic() + LIMITS.research_actions_feed_revive_seconds
+    while time.monotonic() < deadline:
+        if feed.poll() is not None:
+            raise BackendRefused("glyph_feed_exited", "mount", "observer_log_retained")
+        try:
+            snapshot = client.send("source.snapshot", source=source)
+        except Rejected as error:
+            if (error.refusal or {}).get("code") != "unknown_source":
+                raise
+        else:
+            fact = snapshot.get("facts", {}).get("state", {}).get("fact", {})
+            if fact.get("payload", {}).get("run") == run_id:
+                return
+        time.sleep(0.2)
+    raise BackendRefused("glyph_feed_unavailable", "mount", "run_bound_source_required")
+
+
+def _runtime_active(state: Path) -> bool:
+    # The runtime keeps an exclusive lock even while there are no attached terminals.
+    with (state / "writer.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def _feed(
+    state: Path,
+    run: str,
+    workspace: Path,
+    dataset: Path,
+    output: Path,
+    cli: Path,
+    source: str,
+    run_id: str,
+    *,
+    resume: bool = False,
+) -> None:
+    with (output / ".observer.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # Another terminal already owns the source observer.
+        _observe_and_publish(
+            state, run, workspace, dataset, output, cli, source, run_id, resume=resume
+        )
+
+
+def _observer_timeout_seconds(dataset: Path, source: str) -> int:
+    """The observer's campaign clock: the staged request's wall plus a named margin.
+
+    ``dataset`` is ``<scope>/runs/<run_id>``; the approved request is staged beside ``runs``
+    as ``craftax-<sha[:16]>.toml`` and the source is ``craftax-<sha[:32]>`` (``_mount``).
+    """
+    digest = source.removeprefix("craftax-")
+    request = dataset.parent.parent / f"craftax-{digest[:16]}.toml"
+    try:
+        wall = tomllib.loads(request.read_text())["limits"]["wall_time_seconds_max"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(f"Staged Hillclimb request has no wall_time_seconds_max: {request}") from error
+    if type(wall) is not int or wall <= 0:
+        raise ValueError(f"Invalid wall_time_seconds_max in {request}")
+    return min(wall + LIMITS.hillclimb_glyph_observer_margin_seconds, LIMITS.hillclimb_glyph_observer_timeout_max_seconds)
+
+
+def _observe_and_publish(
+    state: Path,
+    run: str,
+    workspace: Path,
+    dataset: Path,
+    output: Path,
+    cli: Path,
+    source: str,
+    run_id: str,
+    *,
+    resume: bool = False,
+) -> None:
+    from .pack_source import attach_source
+
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "synth_code.hillclimb_glyph",
+            str(dataset),
+            str(output),
+            "--hillclimb-cli",
+            str(cli),
+            "--expected-run",
+            run_id,
+            "--timeout-seconds",
+            str(_observer_timeout_seconds(dataset, source)),
+            *(["--resume"] if resume else []),
+        ],
+        stdin=subprocess.DEVNULL,
+    ) as observer:
+        try:
+            startup = time.monotonic() + 14
+            while not any(output.glob("producers/*/*.ndjson")):
+                if observer.poll() is not None or time.monotonic() >= startup:
+                    raise ValueError("Hillclimb observer did not publish its producer")
+                time.sleep(0.1)
+
+            def retire_after_observation():
+                try:
+                    while observer.poll() is None:
+                        if not _runtime_active(state):
+                            return
+                        time.sleep(0.25)
+                    if observer.returncode:
+                        print(
+                            f"Hillclimb observer exited {observer.returncode}",
+                            file=sys.stderr,
+                        )
+                    time.sleep(3)  # Retain the final frame before closing the source.
+                finally:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            Thread(
+                target=retire_after_observation,
+                daemon=True,
+                name="glyph-observer-watch",
+            ).start()
+            with Client(state, run) as client:
+                token = owner.set((client, workspace))
+                try:
+                    attach_source(
+                        client, "glyph", source, str(output), source_spec="glyph"
+                    )
+                finally:
+                    owner.reset(token)
+        finally:
+            if observer.poll() is None:
+                observer.terminate()
+                observer.wait(timeout=LIMITS.research_actions_child_exit_seconds)
+
+
+class MountLiveness(StrEnum):
+    """How an approved Glyph mount stands when its launch is delivered."""
+
+    LIVE = "live"
+    # The mount's run-bound board survives, but its observer is gone (a runtime restart
+    # retires it; an unlaunched observer gives up after its wait) and no producer ever
+    # attached. Launch revives the observer for the same approved run before dispatch.
+    AWAITING_PRODUCER = "awaiting_producer"
+    # The board is bound to another run, or a producer already attached: never revived.
+    GONE = "gone"
+
+
+def mount_liveness(snapshot: dict, producer_run: str) -> MountLiveness:
+    live = snapshot.get("live") or {}
+    payload = snapshot.get("facts", {}).get("state", {}).get("fact", {}).get("payload", {})
+    if payload.get("run") != producer_run:
+        return MountLiveness.GONE
+    if live.get("health") == "connected":
+        return MountLiveness.LIVE
+    if payload.get("hillclimb") is None:
+        return MountLiveness.AWAITING_PRODUCER
+    return MountLiveness.GONE
+
+
+def _revive_awaiting_mount(client: Client, mount: dict, operation: str) -> subprocess.Popen:
+    workspace = Path(client.send("describe")["target"])
+    plugins = Path.home() / ".synth-code" / "plugins"
+    hillclimb = _hillclimb_executable(plugins)
+    output = _retained(client.state, operation) / "glyph"
+    if hillclimb is None or not output.is_dir():
+        raise BackendRefused(
+            "glyph_mount_required", "launch", "awaiting_producer_feed_unrecoverable"
+        )
+    scope = plugin_commands._scope(client, workspace, "hillclimb")
+    dataset = plugin_commands._state_directory(plugins, scope) / "runs" / mount["producer_run"]
+    return _start_feed(
+        client, workspace, dataset, output, hillclimb, mount["source"],
+        mount["producer_run"], resume=True,
+    )
+
+
+def _await_live(client: Client, source: str, producer_run: str, feed) -> None:
+    deadline = time.monotonic() + LIMITS.research_actions_feed_revive_seconds
+    while time.monotonic() < deadline:
+        if feed.poll() is not None:
+            raise BackendRefused("glyph_feed_exited", "launch", "observer_log_retained")
+        snapshot = client.send("source.snapshot", source=source)
+        if mount_liveness(snapshot, producer_run) is MountLiveness.LIVE:
+            return
+        time.sleep(0.2)
+    raise BackendRefused("glyph_feed_unavailable", "launch", "awaiting_producer_reconnect")
+
+
+def _approved_mount(client: Client, request_sha256: str, revive=_revive_awaiting_mount) -> dict:
+    rows = list(events(client))
+    by_sequence = {row["seq"]: row for row in rows}
+    matching = [
+        row
+        for row in rows
+        if row["kind"] == "view.mounted"
+        and row["payload"].get("plugin") == "glyph"
+        and row["payload"].get("request_sha256") == request_sha256
+    ]
+    if len(matching) != 1:
+        raise BackendRefused(
+            "glyph_mount_required", "launch", "one_approved_mount_for_request"
+        )
+    mount = matching[0]["payload"]
+    verify_dispatch(client, mount["effect"], None)
+    layout = client.send("ui_manage", action="observe", args={})["layout"]
+    if not any(
+        view["source_id"] == mount["source"] and view["view_id"] == _VIEW
+        for view in layout["mounts"]
+    ):
+        raise BackendRefused(
+            "glyph_mount_required", "launch", "approved_mount_is_no_longer_present"
+        )
+    snapshot = client.send("source.snapshot", source=mount["source"])
+    match mount_liveness(snapshot, mount["producer_run"]):
+        case MountLiveness.LIVE:
+            pass
+        case MountLiveness.AWAITING_PRODUCER:
+            operation = by_sequence[matching[0]["cause"]]["payload"]["op_id"]
+            feed = revive(client, mount, operation)
+            try:
+                _await_live(client, mount["source"], mount["producer_run"], feed)
+            except BaseException:
+                if feed.poll() is None:
+                    os.killpg(feed.pid, signal.SIGTERM)
+                    feed.wait(timeout=LIMITS.research_actions_child_exit_seconds)
+                raise
+        case MountLiveness.GONE:
+            raise BackendRefused(
+                "glyph_mount_required", "launch", "approved_source_is_no_longer_live"
+            )
+    return mount
+
+
+def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
+    with Client(state, run) as client:
+        intent, _ = verify_dispatch(client, effect, operation)
+        workspace = Path(client.send("describe")["target"])
+        pack, verb, args = intent["pack"], intent["verb"], intent["arguments"]
+        if intent["scope"] != plugin_commands._scope(client, workspace, pack):
+            raise BackendRefused(
+                "plugin_approval_invalid", "dispatch", "research_scope"
+            )
+        root = _retained(state, operation)
+        root.parent.mkdir(mode=0o700, exist_ok=True)
+        root.mkdir(
+            mode=0o700
+        )  # Exclusive claim. An interrupted effect is reconciled, never rerun.
+        if (pack, verb) == ("hillclimb", "launch"):
+            mount = _approved_mount(client, args["request_sha256"])
+            launch = plugin_commands.run(
+                client,
+                workspace,
+                plugin_action="call",
+                pack=pack,
+                verb=verb,
+                arguments=json.dumps(args),
+                effect=effect,
+                research_operation=operation,
+                research_run_id=mount["producer_run"],
+            )
+            scope = plugin_commands._state_directory(
+                Path.home() / ".synth-code" / "plugins",
+                intent["scope"],
+            )
+            operation_id = uuid5(NAMESPACE_URL, "synth-code/hillclimb/" + effect)
+            binding = json.loads(
+                (scope / f".hillclimb-{operation_id}.json").read_bytes()
+            )
+            run_id = str(UUID(binding["run_id"]))
+            if run_id != mount["producer_run"]:
+                raise ValueError(
+                    "Hillclimb launch disagrees with the approved Glyph run"
+                )
+            result = {"effect": effect, "run_id": run_id, "launch": launch}
+        elif (pack, verb) == ("workspace", "evaluate"):
+            from .workspace_evaluation_glyph import Split, write_evaluation
+            from .workspace_evaluator import run_evaluator
+
+            evaluation = run_evaluator(workspace, args, root)
+            result = {"effect": effect, "evaluation": evaluation}
+            # Core's receipt is train-only; the bridge follows the same scores as Glyph rows (SYN-6431).
+            # Rows that cannot be written never fail the evaluation: the settle journals the fault.
+            try:
+                write_evaluation(state, run, operation, {Split.TRAIN: evaluation["result"]})
+            except (OSError, ValueError) as error:
+                result["glyph_fault"] = f"{type(error).__name__}: {error}"
+        elif verb == "enable":
+            if pack not in PUBLIC_PACKS or args != {"pack": pack}:
+                raise BackendRefused(
+                    "plugin_approval_invalid", "enable", "pack_id"
+                )
+            backend = bundled_backend(pack)
+            plugins = Path.home() / ".synth-code" / "plugins"
+            ensure_environment(backend, plugins / "envs")
+            result = {
+                "pack": pack,
+                "enabled": True,
+                "digest": backend.digest,
+                "environment": backend.digest,
+            }
+        else:
+            activation = plugin_commands.run(
+                client, workspace, plugin_action="status", pack="glyph"
+            )
+            if activation.get("status") != "active":
+                raise BackendRefused(
+                    "plugin_disabled", "mount", "approved_glyph_enable_required"
+                )
+            result = _mount(client, workspace, args, root)
+        _save(root, result)
+
+
+def main() -> int:
+    verb, state, run, *args = sys.argv[1:]
+    if verb == "feed":
+        workspace, dataset, output, cli, source, run_id, *options = args
+        if options not in ([], ["--resume"]):
+            raise ValueError("Invalid research feed options")
+        _feed(
+            Path(state),
+            run,
+            Path(workspace),
+            Path(dataset),
+            Path(output),
+            Path(cli),
+            source,
+            run_id,
+            resume=bool(options),
+        )
+        return 0
+    if verb != "deliver":
+        raise ValueError("Unknown research effect process command")
+    try:
+        _deliver(Path(state), run, *args)
+    except BackendRefused as error:
+        print(json.dumps(error.payload()), flush=True)
+        # A transport failure or an ambiguous Hillclimb command must be reconciled.
+        return (
+            3
+            if error.code.endswith(("in_doubt", "timeout", "transport_unavailable"))
+            else 2
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

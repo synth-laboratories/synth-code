@@ -17,13 +17,15 @@ use crate::{
     tool_registry::{FunctionTool, StepContext, ToolCall, ToolDispatch, ToolRegistry},
     turn_steps::{
         InputItem, NextAction, StepCall, StepFault, StepFaultCode, StepKey, close_step, next_action,
-        rebuild_input, record_answered, record_awaiting_approval, record_call_settled,
-        record_requested, record_workspace_tools_started,
+        CallState, rebuild_input, record_answered, record_awaiting_approval, record_call_settled,
+        record_requested, record_workspace_tools_started, unsettled_calls,
     },
 };
 
-/// Core/delegate steps carry file content in `arguments` (§6).
-const TOOL_STEP_MAX_OUTPUT_TOKENS: u32 = 12_288;
+/// Every role's output cap (§6); equals `shoal.py`'s `STEP_OUTPUT_TOKENS`. Inkling spends
+/// reasoning tokens from the same budget, so no role gets a lower provider cap: a side
+/// reply is kept brief by its instructions and bounded by the turn's `byte_limit`.
+const STEP_MAX_OUTPUT_TOKENS: u32 = engine_core::limits::STEP_OUTPUT_TOKENS;
 /// The step frame protocol version Rust sends (§2).
 const STEP_REQUEST_VERSION: u8 = 3;
 
@@ -34,20 +36,47 @@ Use the workspace tools to read and change files. Every edit is proposed to the 
 approval. A tool output with status denied or refused means the owner or the engine declined that call: \
 do not retry the same edit; adjust the plan or explain. When the work is done, reply with a short summary.";
 
-/// Roles that run the tool loop. The side role stays single-shot and tool-less.
+/// The fixed Temper system preamble of a side step. A side agent observes and advises:
+/// it has no tools, and its dispatch context states the reply format it must return.
+pub(crate) const SIDE_STEP_INSTRUCTIONS: &str = "You are a Synth Code side agent. You observe the owner's \
+run and advise; you do not change the workspace. Reply with exactly the format the context asks for.";
+
+/// Every agent role runs Temper steps. Core and delegates use the tool loop; a side
+/// step is tool-less and answers in one bounded step (shoal.py `StepRole`).
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StepRole {
     Core,
     Delegate,
+    Side,
 }
 
-/// The fixed facts of one Inkling turn the loop drives.
+impl StepRole {
+    pub(crate) const fn instructions(self) -> &'static str {
+        match self {
+            Self::Core | Self::Delegate => STEP_INSTRUCTIONS,
+            Self::Side => SIDE_STEP_INSTRUCTIONS,
+        }
+    }
+
+    const fn uses_tools(self) -> bool {
+        !matches!(self, Self::Side)
+    }
+
+    const fn max_output_tokens(self) -> u32 {
+        STEP_MAX_OUTPUT_TOKENS
+    }
+}
+
+/// The fixed facts of one stepped turn the loop drives.
 pub(crate) struct StepTurn<'a> {
     pub(crate) run: &'a str,
     pub(crate) turn: &'a str,
     pub(crate) actor: &'a str,
     pub(crate) role: StepRole,
+    pub(crate) provider: DispatchProvider,
+    pub(crate) model: &'a str,
+    pub(crate) effort: Option<&'a str>,
     pub(crate) instructions: &'a str,
     pub(crate) user_input: &'a RawValue,
     /// The fact sequence that caused this turn. Every `step.requested` of the turn
@@ -63,6 +92,10 @@ struct StepRequest<'a> {
     version: u8,
     kind: &'static str,
     provider: DispatchProvider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
     role: StepRole,
     identity: &'a str,
     step: u32,
@@ -78,6 +111,8 @@ struct StepRequest<'a> {
 /// `step.receipt`. Streaming frames are surfaced by the implementation; a fault
 /// frame is an `Err`. Cancellation kills the adapter and returns `Err`.
 pub(crate) trait StepTransport {
+    fn set_role(&mut self, _role: StepRole) {}
+
     async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt>;
 }
 
@@ -89,6 +124,50 @@ pub(crate) trait StepJournal {
         &self,
         work: impl FnOnce(&mut Connection) -> Result<R> + Send + 'static,
     ) -> Result<R>;
+
+    /// A step's calls committed: work they scheduled (delegated subagents, wakes) is
+    /// claimable now, while this turn keeps stepping (SYN-6299).
+    fn calls_committed(&self) {
+        crate::claim_nudge::nudge();
+    }
+
+    /// Execute an already-approved effect off the journal writer (beta YOLO mode).
+    ///
+    /// Production `Journal` routes through `Command::Execute` on `EffectLanes` (dedicated
+    /// effect worker thread, serialized per run). In-process test journals settle inline.
+    /// A typed delivery refusal that already settled the step call returns `Ok(())`; any
+    /// unsettled fault propagates as `Err`.
+    #[cfg(not(feature = "public-edition"))]
+    async fn execute_effect(&self, run: &str, effect: &str) -> Result<()> {
+        let run = run.to_owned();
+        let effect = effect.to_owned();
+        self.transact(move |db| {
+            let step = crate::effect_delivery::execute(db, &run, &effect, &|| {})?;
+            match crate::effect_worker::settle_inline(
+                db,
+                crate::effect_worker::Step::file(step),
+                &|| {},
+            ) {
+                Ok(_) => Ok(()),
+                Err(_error) if step_call_settled(db, &run, &effect)? => Ok(()),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(not(feature = "public-edition"))]
+pub(crate) fn step_call_settled(db: &Connection, run: &str, effect_id: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension as _;
+    let state: Option<String> = db
+        .query_row(
+            "SELECT state FROM turn_step_calls WHERE run=?1 AND effect_id=?2 LIMIT 1",
+            params![run, effect_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(state.as_deref() == Some(CallState::Settled.as_str()))
 }
 
 impl StepJournal for std::sync::Mutex<Connection> {
@@ -109,6 +188,9 @@ pub(crate) struct OwnedStepTurn {
     turn: String,
     actor: String,
     role: StepRole,
+    provider: DispatchProvider,
+    model: String,
+    effort: Option<String>,
     instructions: String,
     user_input: Box<RawValue>,
     cause: i64,
@@ -122,6 +204,9 @@ impl OwnedStepTurn {
             turn: turn.turn.to_owned(),
             actor: turn.actor.to_owned(),
             role: turn.role,
+            provider: turn.provider,
+            model: turn.model.to_owned(),
+            effort: turn.effort.map(str::to_owned),
             instructions: turn.instructions.to_owned(),
             user_input: turn.user_input.to_owned(),
             cause: turn.cause,
@@ -135,6 +220,9 @@ impl OwnedStepTurn {
             turn: &self.turn,
             actor: &self.actor,
             role: self.role,
+            provider: self.provider,
+            model: &self.model,
+            effort: self.effort.as_deref(),
             instructions: &self.instructions,
             user_input: &self.user_input,
             cause: self.cause,
@@ -193,6 +281,7 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
             | NextAction::SendStep { .. }
             | NextAction::DispatchCalls { .. }
             | NextAction::AwaitApproval { .. }
+            | NextAction::AwaitHost { .. }
                 if cancelled() =>
             {
                 let shared = phase.clone();
@@ -208,27 +297,94 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                         dispatch_calls(db, &shared.registry, &shared.turn.view(), step, cause, &calls)
                     })
                     .await?;
+                journal.calls_committed();
             }
             NextAction::AwaitApproval { effect_ids, .. } => {
+                #[cfg(not(feature = "public-edition"))]
+                if auto_approve_effects(journal, &phase, &effect_ids, cancelled).await? {
+                    journal.calls_committed();
+                    continue;
+                }
                 return Ok(StepLoopOutcome::AwaitingApproval { effect_ids });
+            }
+            // lane:mcpbridge: the MCP host runs between journal phases, never inside one.
+            NextAction::AwaitHost { step, .. } => {
+                crate::mcp_bridge::run_host_step(journal, phase.registry.mcp_host(), turn.run, turn.turn, step).await?;
+                journal.calls_committed();
             }
             NextAction::Finished => {
                 let shared = phase.clone();
                 let receipt = journal.transact(move |db| assemble(db, &shared.turn.view())).await?;
                 return Ok(StepLoopOutcome::Finished(receipt));
             }
-            NextAction::StepBudgetExhausted => {
+            NextAction::StepBudgetExhausted { budget } => {
                 return Err(StepFault {
                     code: StepFaultCode::BudgetExhausted,
                     run: turn.run.to_owned(),
                     turn: turn.turn.to_owned(),
-                    step: crate::turn_steps::STEP_BUDGET,
+                    step: budget,
                     cause: "the last step still asked for tools".to_owned(),
                 }
                 .into());
             }
         }
     }
+}
+
+/// Beta YOLO policy: when a direct Core user turn was reserved with `workspace_write == true`,
+/// approve every pending effect of the step (`actor: "yolo_policy"`) and execute it off the
+/// journal writer so the turn continues without pausing on approval modals.
+#[cfg(not(feature = "public-edition"))]
+async fn auto_approve_effects<J: StepJournal>(
+    journal: &J,
+    phase: &Phase,
+    effect_ids: &[String],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<bool> {
+    let shared = phase.clone();
+    let ids = effect_ids.to_vec();
+    let granted = journal
+        .transact(move |db| {
+            let turn = shared.turn.view();
+            if !turn_workspace_write(db, &turn)? {
+                return Ok(false);
+            }
+            let tx = db.transaction()?;
+            for effect_id in &ids {
+                crate::effect_delivery::approve_yolo(&tx, turn.run, effect_id)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await?;
+    if !granted {
+        return Ok(false);
+    }
+    let run = phase.turn.view().run.to_owned();
+    for effect_id in effect_ids {
+        if cancelled() {
+            break;
+        }
+        journal.execute_effect(&run, effect_id).await?;
+    }
+    Ok(true)
+}
+
+#[cfg(not(feature = "public-edition"))]
+fn turn_workspace_write(db: &Connection, turn: &StepTurn<'_>) -> Result<bool> {
+    use rusqlite::OptionalExtension as _;
+    if turn.role != StepRole::Core || turn.actor != "core" {
+        return Ok(false);
+    }
+    let granted: Option<bool> = db
+        .query_row(
+            "SELECT json_extract(payload,'$.workspace_write')=1 FROM events
+             WHERE run=?1 AND seq=?2 AND kind='turn.reserved'",
+            params![turn.run, turn.cause],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(granted.unwrap_or(false))
 }
 
 /// Deny every approval the turn still awaits, as a run cancel would. Committed
@@ -238,11 +394,11 @@ fn cancel_turn(db: &mut Connection, turn: &StepTurn<'_>) -> Result<StepLoopOutco
     let pending: Vec<String> = {
         let mut statement = tx.prepare(
             "SELECT effect_id FROM turn_step_calls
-             WHERE run=? AND turn=? AND state='awaiting_approval' AND effect_id IS NOT NULL
+             WHERE run=?1 AND turn=?2 AND state=?3 AND effect_id IS NOT NULL
              ORDER BY step,call_id",
         )?;
         statement
-            .query_map(params![turn.run, turn.turn], |row| row.get::<_, String>(0))?
+            .query_map(params![turn.run, turn.turn, CallState::AwaitingApproval.as_str()], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for effect_id in &pending {
@@ -258,6 +414,35 @@ fn cancel_turn(db: &mut Connection, turn: &StepTurn<'_>) -> Result<StepLoopOutco
     Ok(StepLoopOutcome::Cancelled { denied_effect_ids: pending })
 }
 
+/// lane:mcpinteg: journal the turn's MCP server line (MCP_PLAN §8 empty-query `search`) before
+/// its first request, when the step offers the bridge tools. Later steps and replays read it.
+async fn mcp_server_line<J: StepJournal>(journal: &J, phase: &Phase, step: u32) -> Result<()> {
+    let shared = phase.clone();
+    let pending = journal
+        .transact(move |db| {
+            let turn = shared.turn.view();
+            let key = StepKey { run: turn.run, turn: turn.turn, step };
+            let tx = db.transaction()?;
+            let tools = if turn.role.uses_tools() {
+                shared.registry.step_definitions(&tx, &key, turn.actor)?
+            } else {
+                shared.registry.side_definitions(&tx, turn.run, turn.actor)?
+            };
+            let pending = if tools.iter().any(|tool| crate::mcp_bridge::is_bridge_tool(tool.name)) {
+                crate::mcp_bridge::servers_line::pending(&tx, turn.run, turn.turn, turn.actor, turn.cause)?
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(pending)
+        })
+        .await?;
+    match pending {
+        Some(request) => crate::mcp_bridge::servers_line::resolve(journal, phase.registry.mcp_host(), request).await,
+        None => Ok(()),
+    }
+}
+
 /// Build (or rebuild, byte-identically) the step request, journal it, send it,
 /// admit the receipt and journal the answer.
 async fn run_step<J: StepJournal, T: StepTransport>(
@@ -266,40 +451,70 @@ async fn run_step<J: StepJournal, T: StepTransport>(
     step: u32,
     transport: &mut T,
 ) -> Result<()> {
+    // lane:mcpinteg: decide the turn's MCP server line outside any journal phase, once per turn.
+    mcp_server_line(journal, phase, step).await?;
     let shared = phase.clone();
     let (request, requested) = journal.transact(move |db| {
         let turn = shared.turn.view();
         let registry = &shared.registry;
         let key = StepKey { run: turn.run, turn: turn.turn, step };
-        let identity = key.identity();
         let tx = db.transaction()?;
+        let identity = key.identity(&tx)?;
+        // lane:steerstep: a fresh Core/delegate step >= 1 journals the actor's queued inbox rows (SYN-6469).
+        let drained = if turn.role.uses_tools() {
+            crate::step_inbox::drain(&tx, &key, turn.actor)?
+        } else {
+            crate::step_inbox::Drained::none()
+        };
         let input = rebuild_input(&tx, turn.run, turn.turn, turn.user_input.to_owned())?;
+        // A side step stays tool-less unless its class is granted agent tools.
+        let tools = if turn.role.uses_tools() {
+            registry.step_definitions(&tx, &key, turn.actor)?
+        } else {
+            registry.side_definitions(&tx, turn.run, turn.actor)?
+        };
+        // lane:mcpinteg: the turn's journaled MCP server line (host empty-query search; replays read the copy).
+        let servers = if tools.iter().any(|tool| crate::mcp_bridge::is_bridge_tool(tool.name)) { crate::mcp_bridge::servers_line::journaled(&tx, turn.run, turn.turn)? } else { None }; // lane:mcpinteg
+        let tools = crate::mcp_bridge::servers_line::offered(tools, servers.as_deref()); // lane:fixgate
+        let tool_choice = if tools.is_empty() { "none" } else { "auto" };
+        let instructions = servers.map_or_else(|| turn.instructions.to_owned(), |line| format!("{}\n\n{line}", turn.instructions));
+        let wire_model = match turn.provider {
+            DispatchProvider::Inkling if turn.model == crate::step_receipt::STEP_MODEL => None,
+            _ => Some(turn.model),
+        };
         let request = to_raw_value(&StepRequest {
             version: STEP_REQUEST_VERSION,
             kind: "step",
-            provider: DispatchProvider::Inkling,
+            provider: turn.provider,
+            model: wire_model,
+            effort: turn.effort,
             role: turn.role,
             identity: &identity,
             step,
-            instructions: turn.instructions,
+            instructions: &instructions,
             input,
-            tools: registry.step_definitions(&tx, &key)?,
-            tool_choice: "auto",
+            tools,
+            tool_choice,
             parallel_tool_calls: false,
-            max_output_tokens: TOOL_STEP_MAX_OUTPUT_TOKENS,
+            max_output_tokens: turn.role.max_output_tokens(),
         })?;
         // A replay re-derives the same bytes; a digest mismatch is `step_request_drift`.
         let requested = record_requested(&tx, &key, turn.cause, &request)?;
+        crate::step_inbox::consume(&tx, &key, turn.actor, &drained, requested.seq)?; // lane:steerstep
+        crate::delegation::retire_delivered_wake(&tx, &key, turn.actor, &drained, requested.seq)?; // lane:wakefix
+        crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Request, request.get().as_bytes())?; // lane:traces
         tx.commit()?;
         Ok((request, requested))
     })
     .await?;
     let turn = phase.turn.view();
+    transport.set_role(turn.role);
     let receipt = transport.send(&request, &requested.idempotency_key).await?;
     let admitted = admit_step(
         receipt,
         &ExpectedStep {
-            provider: DispatchProvider::Inkling,
+            provider: turn.provider,
+            model: turn.model.to_owned(),
             step,
             request_idempotency_key: requested.idempotency_key,
             byte_limit: turn.byte_limit,
@@ -324,6 +539,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             let key = StepKey { run: turn.run, turn: turn.turn, step };
             let tx = db.transaction()?;
             let answered = record_answered(&tx, &key, &admitted.canonical, &messages, &calls)?;
+            crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Response, admitted.canonical.get().as_bytes())?; // lane:traces
             if !answered.replayed {
                 record_workspace_tools_started(&tx, &key, turn.actor, turn.cause, &calls)?;
             }
@@ -344,7 +560,7 @@ fn dispatch_calls(
     calls: &[StepCall],
 ) -> Result<()> {
     let key = StepKey { run: turn.run, turn: turn.turn, step };
-    let identity = key.identity();
+    let identity = key.identity(db)?;
     let context = StepContext {
         run: turn.run,
         identity: &identity,
@@ -355,16 +571,35 @@ fn dispatch_calls(
     };
     for call in calls {
         let tx = db.transaction()?;
-        let dispatch = registry.dispatch(
-            &tx,
-            &context,
-            &ToolCall { call_id: &call.call_id, name: &call.name, arguments: &call.arguments },
-        )?;
+        // A side step runs only its effective tools (`agent_tools::side_tools`); a workspace
+        // call from a side step is never run, whatever its transport returned, and any other
+        // agent or lane tool outside the set is a typed `tool_not_granted` the model sees.
+        let side_refusal = if turn.role.uses_tools() {
+            None
+        } else if !crate::agent_tools::is_agent_or_lane_tool(&call.name) && !crate::mcp_bridge::is_bridge_tool(&call.name) {
+            Some(crate::tool_registry::ToolRefusalCode::ToolUnavailable)
+        } else if !crate::agent_tools::side_tools(&tx, turn.run, turn.actor)?.contains(&call.name) {
+            Some(crate::tool_registry::ToolRefusalCode::ToolNotGranted)
+        } else {
+            None
+        };
+        let dispatch = match side_refusal {
+            None => registry.dispatch(
+                &tx,
+                &context,
+                &ToolCall { call_id: &call.call_id, name: &call.name, arguments: &call.arguments },
+            )?,
+            Some(code) => ToolDispatch::Refused { code },
+        };
         match &dispatch {
             ToolDispatch::AwaitingApproval { effect_id, .. } => {
                 record_awaiting_approval(&tx, &key, &call.call_id, effect_id)?;
             }
-            ToolDispatch::Completed { .. } | ToolDispatch::Refused { .. } => {
+            // The host request is journaled (`mcp_host_calls`); the call stays pending.
+            ToolDispatch::AwaitingHost { .. } => {}
+            ToolDispatch::Completed { .. }
+            | ToolDispatch::Refused { .. }
+            | ToolDispatch::RefusedWith { .. } => {
                 if let Some(output) = dispatch.settled_output() {
                     record_call_settled(&tx, &key, &call.call_id, &output)?;
                 }
@@ -377,12 +612,7 @@ fn dispatch_calls(
 
 fn close_if_settled(db: &mut Connection, key: &StepKey<'_>) -> Result<()> {
     let tx = db.transaction()?;
-    let open: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM turn_step_calls WHERE run=? AND turn=? AND step=? AND state<>'settled'",
-        params![key.run, key.turn, key.step],
-        |row| row.get(0),
-    )?;
-    if open == 0 {
+    if unsettled_calls(&tx, key.run, key.turn, key.step)? == 0 {
         close_step(&tx, key)?;
     }
     tx.commit()?;

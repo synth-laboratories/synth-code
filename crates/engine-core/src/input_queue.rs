@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PARTS_MAX: usize = 16;
 pub const INLINE_BYTES_MAX: usize = 8_192;
-pub const STEER_INLINE_BYTES_MAX: usize = 2_048;
+pub const STEER_INLINE_BYTES_MAX: usize = crate::limits::INPUT_BYTES_MAX;
 pub const BLOB_BYTES_MAX: u64 = 65_536;
 pub const PENDING_PER_RUN_MAX: usize = 128;
 const ID_BYTES_MAX: usize = 96;
@@ -71,6 +71,9 @@ pub enum Delivery<'a> {
     ClaimSteer { turn: &'a EntityId },
     SteerAcknowledged { turn: &'a EntityId, accepted: bool },
     TurnFinished { turn: &'a EntityId },
+    /// The owner stopped the bound turn: an unclaimed steer is withdrawn,
+    /// never re-queued into a fresh turn after "Turn stopped".
+    TurnCancelled { turn: &'a EntityId },
     Withdraw,
     RunFinished,
     TargetUnavailable,
@@ -295,6 +298,15 @@ impl DeliveryState {
                 }
                 _ => return Ok(self),
             },
+            Delivery::TurnCancelled { turn } => match &self.steering {
+                Some(Steering::Pending { turn: bound }) if bound == turn => InputChange::Withdraw,
+                Some(Steering::Claimed { turn: bound }) if bound == turn => {
+                    InputChange::Quarantine {
+                        fault: UpstreamRefusal::DeliveryUnknown,
+                    }
+                }
+                _ => return Ok(self),
+            },
             Delivery::Withdraw if self.outcome == Input::Withdrawn => return Ok(self),
             Delivery::Withdraw if !matches!(self.steering, Some(Steering::Claimed { .. })) => {
                 InputChange::Withdraw
@@ -332,6 +344,7 @@ impl Delivery<'_> {
             Self::ClaimSteer { .. } => "claim_steer",
             Self::SteerAcknowledged { .. } => "acknowledge_steer",
             Self::TurnFinished { .. } => "finish_turn",
+            Self::TurnCancelled { .. } => "cancel_turn",
             Self::Withdraw => "withdraw",
             Self::RunFinished => "finish_run",
             Self::TargetUnavailable => "target_unavailable",

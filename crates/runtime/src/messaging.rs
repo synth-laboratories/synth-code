@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 const DEFAULT_POLICY: &str = include_str!("../synth-code.toml");
 
@@ -22,6 +22,43 @@ struct Config {
 #[derive(Deserialize)]
 struct Temper {
     permissions: BTreeMap<String, Grants>,
+    #[serde(default)]
+    tools: BTreeMap<String, ToolGrants>,
+}
+/// `[temper.tools.<class>]`: the agent tools a role class may call.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ToolGrants {
+    allow: Vec<String>,
+}
+
+/// The agent tools `class` may call. The workspace `synth-code.toml` wins when it names the
+/// class; otherwise the shipped grant applies; a class named nowhere may call none.
+pub(crate) fn tool_grants(tx: &Transaction, class: &str) -> Result<Vec<String>> {
+    if let Some(grants) = config(tx)?.temper.tools.remove(class) {
+        return Ok(grants.allow);
+    }
+    let shipped: Config = toml::from_str(DEFAULT_POLICY).context("invalid_messaging_policy")?;
+    Ok(shipped.temper.tools.into_iter().find(|(key, _)| key == class).map(|(_, g)| g.allow).unwrap_or_default())
+}
+
+/// The role class ("core", "subagent" or "sideagent") of an open agent.
+pub(crate) fn role_class(tx: &Transaction, run: &str, id: &str) -> Result<String> {
+    Ok(role(tx, run, id)?.0)
+}
+
+/// Queue `text` to `to` from `from` under the `queue` grants; the agent-tool path of `queue_to`.
+pub(crate) fn queue_to(
+    tx: &Transaction,
+    run: &str,
+    from: &str,
+    cause: i64,
+    turn: &str,
+    to: &str,
+    text: &str,
+) -> Result<MessageReceipt> {
+    let message = Message { mode: Mode::Queue, to: to.to_owned(), text: text.to_owned(), on: None };
+    deliver(tx, run, from, cause, Some(turn), &message)
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -57,25 +94,22 @@ pub(crate) enum MessageReceipt {
 }
 
 fn config(tx: &Transaction) -> Result<Config> {
-    let path = tx
-        .path()
-        .and_then(|p| Path::new(p).parent())
-        .map(|p| p.join("synth-code.toml"));
-    let mut raw = None;
-    if let Some(path) = path {
-        match std::fs::read_to_string(path) {
-            Ok(text) => raw = Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    toml::from_str(raw.as_deref().unwrap_or(DEFAULT_POLICY)).context("invalid_messaging_policy")
+    // `[temper.limits]` and `[temper.roles]` are parsed by `temper_config`; this reads the rest.
+    toml::from_str(&crate::temper_config::policy_text(tx)?).context("invalid_messaging_policy")
 }
 
 fn role(tx: &Transaction, run: &str, id: &str) -> Result<(String, String)> {
     match id {
         "core" => Ok(("core".into(), String::new())),
         "side" => Ok(("sideagent".into(), "core".into())),
+        // SYN-6425: an enabled agent of the applied agent set (profile data) is the
+        // `sideagent` class under core, with no delegated node.
+        _ if crate::profile_agents::store::active(tx, run)?.is_some_and(|set| {
+            set.agents.iter().any(|agent| agent.enabled && agent.name == id)
+        }) =>
+        {
+            Ok(("sideagent".into(), "core".into()))
+        }
         _ => {
             let parent = tx
                 .query_row(
@@ -169,7 +203,7 @@ fn deliver(
     })
 }
 
-fn checked(
+pub(crate) fn checked(
     tx: &Transaction,
     run: &str,
     from: &str,
@@ -202,7 +236,8 @@ fn checked(
                         turn: None,
                     },
                 );
-                json!({"from":from,"reason":fault.detail.code,"fault":fault})
+                // Keep the underlying cause: a generic code alone hides real engine faults.
+                json!({"from":from,"reason":fault.detail.code,"fault":fault,"cause":format!("{e:#}")})
             };
             append_explicit(
                 tx,

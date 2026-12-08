@@ -15,6 +15,7 @@ STD_PATHS = {
     ("collections", "BTreeMap"),
     ("collections", "BTreeSet"),
     ("error", "Error"),
+    ("num", "NonZeroU32"),
 }
 MACROS = {
     "assert",

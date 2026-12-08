@@ -101,9 +101,12 @@ impl CommitWake {
             | Command::Assess { .. }
             | Command::HillclimbGrade(_)
             | Command::Close { cancel: false, .. } => Some(Self::RunAndAdmission(run.clone())),
-            Command::Resume | Command::ResumeProvider { .. } | Command::CoreIntent(_) => {
-                Some(Self::Admission)
-            }
+            // `source.registered` is a wake signal (SIDE_AGENTS_SPEC.md §2): its commit nudges the ticker.
+            Command::Resume
+            | Command::ResumeProvider { .. }
+            | Command::CoreIntent(_)
+            | Command::SourceRegister(_)
+            | Command::HillclimbCampaign(_) => Some(Self::Admission), // lane:adv9: a campaign's first revision registers `native-hillclimb`
             _ => None,
         }
     }
@@ -115,6 +118,7 @@ impl RunSupervisors {
         let routes = Routes::default();
         let advice = Arc::new(Notify::new());
         let dispatcher = Dispatcher {
+            observer: Arc::new(crate::wakes::ticker::SystemObserver),
             journal,
             directory,
             live,
@@ -205,6 +209,8 @@ impl RunRoute {
 
 #[derive(Clone)]
 struct Dispatcher {
+    /// The driver's clock: the ticker observes time here and nowhere inside a turn.
+    observer: Arc<dyn crate::wakes::ticker::Observe>,
     journal: Journal,
     directory: PathBuf,
     live: LiveRetries,
@@ -221,7 +227,8 @@ impl Dispatcher {
         loop {
             if requested && claims.is_empty() {
                 let journal = self.journal.clone();
-                claims.spawn(async move { crate::journal_actor::claim(&journal).await });
+                let observed_ms = self.observer.observed_ms();
+                claims.spawn(async move { crate::wakes::ticker::pass(&journal, observed_ms).await });
                 requested = false;
             }
             tokio::select! {
@@ -235,11 +242,21 @@ impl Dispatcher {
                     requested = true;
                 }
                 Some(result) = claims.join_next(), if !claims.is_empty() => {
+                    let result = result.map(|pass| pass.map(|pass| {
+                        if let Some(due) = pass.wake_after(Instant::now()) {
+                            deadline = Some(deadline.map_or(due, |current: Instant| current.min(due)));
+                        }
+                        if !pass.wakes.fired.is_empty() {
+                            requested = true;
+                        }
+                        pass.claim
+                    }));
                     match result {
                         Ok(Ok(None)) => (),
                         Ok(Ok(Some(Claim::Retry { .. }))) => requested = true,
                         Ok(Ok(Some(Claim::Deadline { ready_after_ms }))) => {
-                            deadline = Some(Instant::now() + Duration::from_millis(ready_after_ms));
+                            let due = Instant::now() + Duration::from_millis(ready_after_ms);
+                            deadline = Some(deadline.map_or(due, |current: Instant| current.min(due)));
                         }
                         Ok(Ok(Some(Claim::Dispatch { run, id, work }))) => {
                             self.route_admission(Admission { run, id, work, receipt: None }, &mut run_actors).await;
@@ -516,6 +533,39 @@ fn send_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guard (SYN-6434): a `source.register` commit nudges the ticker, so a
+    /// `source.registered` signal wake fires without waiting for an unrelated commit.
+    /// Dropping `Command::SourceRegister(_)` from the `Admission` arm fails this.
+    #[test]
+    fn source_register_nudges_the_ticker() -> Result<()> {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "version": 1, "run": "r", "command": {
+                "op": "source.register", "source": "eval-source", "plugin": "rex",
+                "dialect": "eval", "dialect_version": 1, "schema_ref": "eval.schema",
+                "transport": "push", "bounds": {"max_payload_bytes": 256},
+                "facts": {}, "streams": {}, "views": ["score"]
+            }
+        }))?;
+        assert!(matches!(CommitWake::for_request(&request), Some(CommitWake::Admission)));
+        Ok(())
+    }
+
+    /// Guard (SYN-6427): a Hillclimb campaign revision nudges the ticker. Its first revision
+    /// registers `native-hillclimb` (the launch), so the Advisor's `source.registered` setup wake
+    /// fires at once, not on the next unrelated commit. Dropping `Command::HillclimbCampaign(_)`
+    /// from the `Admission` arm fails this.
+    #[test]
+    fn a_hillclimb_campaign_revision_nudges_the_ticker() -> Result<()> {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "version": 1, "run": "r", "command": {
+                "op": "hillclimb.campaign.revise", "operation": "campaign-train", "id": "hc-7",
+                "expected_revision": 0, "cohort": "train", "objective": "raise held-out score"
+            }
+        }))?;
+        assert!(matches!(CommitWake::for_request(&request), Some(CommitWake::Admission)));
+        Ok(())
+    }
 
     #[test]
     fn control_mailboxes_coalesce_and_preserve_run_and_turn_routing() -> Result<()> {

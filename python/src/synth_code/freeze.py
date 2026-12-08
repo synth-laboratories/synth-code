@@ -7,7 +7,43 @@ import json
 import math
 import os
 import tempfile
+from enum import Enum
 from pathlib import Path
+
+from .limits import LIMITS
+
+
+class FreezeRefusalCode(str, Enum):
+    """Why a freeze, dispatch or paired comparison was refused (closed set)."""
+
+    INPUT_CONFLICT = "frozen_input_conflict"
+    ARMS_REQUIRED = "freeze_arms_required"
+    ARMS_WRONG = "freeze_arms_wrong"
+    BUDGET_INVALID = "freeze_budget_invalid"
+    MANIFEST_MISSING = "freeze_manifest_missing"
+    MANIFEST_NONCANONICAL = "freeze_manifest_noncanonical"
+    INPUT_DIGEST_MISMATCH = "frozen_input_digest_mismatch"
+    UNKNOWN_ARM_OR_VERIFIER = "verifier_arm_unknown"
+    CASE_ROSTER_INVALID = "freeze_case_roster_invalid"
+    DIGEST_INVALID = "compare_digest_invalid"
+    RESULT_MISSING = "compare_result_missing"
+    VERDICT_MISMATCH = "verdict_binding_mismatch"
+    VERDICT_CASE_INVALID = "verdict_case_invalid"
+    VERDICT_SCORE_INVALID = "verdict_score_invalid"
+    VERDICT_EMPTY = "verdict_empty"
+    COHORTS_DIFFER = "compare_cohorts_differ"
+
+
+class FreezeRefused(ValueError):
+    """Typed fail-closed refusal: the caller's input is wrong or untrusted, never an internal error."""
+
+    def __init__(self, code: FreezeRefusalCode, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+    def payload(self) -> dict[str, str]:
+        return {"code": self.code.value, "service": "synth-code-cli", "stage": "freeze", "detail": self.detail}
 
 
 def digest(raw):
@@ -32,7 +68,7 @@ def fixed_file(path, data):
             os.link(tmp.name, path)
         except FileExistsError:
             if path.read_bytes() != data:
-                raise ValueError("Frozen input conflicts with existing bytes") from None
+                raise FreezeRefused(FreezeRefusalCode.INPUT_CONFLICT, "Frozen input conflicts with existing bytes") from None
     finally:
         os.unlink(tmp.name)
 
@@ -43,15 +79,15 @@ def freeze(directory, game, incumbent, policies, wheel, profile, budget, traces)
         or set(policies) != set(traces)
         or len(policies) != 2
     ):
-        raise ValueError("Two named and traced policy arms are required")
+        raise FreezeRefused(FreezeRefusalCode.ARMS_REQUIRED, "Two named and traced policy arms are required")
     allowed = {"tui", "harbor"} if game == "nethack" else {"core", "pair"}
     if set(policies) != allowed:
-        raise ValueError("Wrong arms for the comparison")
+        raise FreezeRefused(FreezeRefusalCode.ARMS_WRONG, "Wrong arms for the comparison")
     if not isinstance(budget, dict) or any(
         type(budget.get(k)) is not int or budget[k] <= 0
         for k in ("rounds", "turns", "wall_seconds", "inputs_per_seed")
     ):
-        raise ValueError("Positive common budgets are required")
+        raise FreezeRefused(FreezeRefusalCode.BUDGET_INVALID, "Positive common budgets are required")
     folder = Path(directory)
 
     def retain(path):
@@ -77,10 +113,13 @@ def freeze(directory, game, incumbent, policies, wheel, profile, budget, traces)
 
 def load_manifest(directory):
     folder = Path(directory)
-    raw = (folder / "freeze.json").read_bytes()
+    try:
+        raw = (folder / "freeze.json").read_bytes()
+    except FileNotFoundError:
+        raise FreezeRefused(FreezeRefusalCode.MANIFEST_MISSING, f"No freeze manifest at {folder}") from None
     manifest = json.loads(raw)
     if raw != canonical(manifest):
-        raise ValueError("Noncanonical freeze")
+        raise FreezeRefused(FreezeRefusalCode.MANIFEST_NONCANONICAL, "Noncanonical freeze")
     for key in [
         manifest["baseline"],
         manifest["wheel"],
@@ -93,7 +132,7 @@ def load_manifest(directory):
             or not all(c in "0123456789abcdef" for c in key)
             or digest((folder / "blobs" / key).read_bytes()) != key
         ):
-            raise ValueError("Frozen input digest mismatch")
+            raise FreezeRefused(FreezeRefusalCode.INPUT_DIGEST_MISMATCH, "Frozen input digest mismatch")
     return digest(raw), manifest
 
 
@@ -109,7 +148,9 @@ def read_verdict(path, freeze_hash, policy, cohort, evaluator):
         "split": "held_out",
     }
     if any(data.get(k) != v for k, v in expected.items()):
-        raise ValueError("Verdict differs from frozen inputs or sealed cohort")
+        raise FreezeRefused(
+            FreezeRefusalCode.VERDICT_MISMATCH, "Verdict differs from frozen inputs or sealed cohort"
+        )
     rows = {}
     for entry in data["cases"]:
         case = entry["id"]
@@ -122,15 +163,15 @@ def read_verdict(path, freeze_hash, policy, cohort, evaluator):
             or state
             not in ("scored", "compile_failed", "refused", "not_scored", "driver_error")
         ):
-            raise ValueError("Invalid or duplicate verifier case")
+            raise FreezeRefused(FreezeRefusalCode.VERDICT_CASE_INVALID, "Invalid or duplicate verifier case")
         if state == "scored":
             if type(score) not in (int, float) or not math.isfinite(score):
-                raise ValueError("Invalid measured score")
+                raise FreezeRefused(FreezeRefusalCode.VERDICT_SCORE_INVALID, "Invalid measured score")
         elif score is not None:
-            raise ValueError("A failed case cannot carry a score")
+            raise FreezeRefused(FreezeRefusalCode.VERDICT_SCORE_INVALID, "A failed case cannot carry a score")
         rows[case] = (state, score)
     if not rows:
-        raise ValueError("Empty held-out result")
+        raise FreezeRefused(FreezeRefusalCode.VERDICT_EMPTY, "Empty held-out result")
     return rows, digest(raw)
 
 
@@ -140,10 +181,10 @@ def compare(directory, cohort, evaluator, paths):
         len(h) != 64 or any(c not in "0123456789abcdef" for c in h)
         for h in (cohort, evaluator)
     ):
-        raise ValueError("Expected evaluator and cohort SHA-256")
+        raise FreezeRefused(FreezeRefusalCode.DIGEST_INVALID, "Expected evaluator and cohort SHA-256")
     policies = {"baseline": m["baseline"], **m["policies"]}
     if set(paths) != set(policies):
-        raise ValueError("Each frozen arm requires a verifier result")
+        raise FreezeRefused(FreezeRefusalCode.RESULT_MISSING, "Each frozen arm requires a verifier result")
     rows = {}
     receipts = {}
     for arm, p in policies.items():
@@ -152,7 +193,7 @@ def compare(directory, cohort, evaluator, paths):
         )
     baseline = rows["baseline"]
     if any(set(r) != set(baseline) for r in rows.values()):
-        raise ValueError("Held-out cohorts differ")
+        raise FreezeRefused(FreezeRefusalCode.COHORTS_DIFFER, "Held-out cohorts differ")
     comparisons = {}
     for arm in m["policies"]:
         pairs = [
@@ -195,6 +236,16 @@ def compare(directory, cohort, evaluator, paths):
     return report
 
 
+def case_roster_valid(seeds):
+    """A freeze case roster: 1..cap distinct non-negative integers."""
+    return (
+        isinstance(seeds, list)
+        and 1 <= len(seeds) <= LIMITS.freeze_case_ids_max
+        and all(type(n) is int and n >= 0 for n in seeds)
+        and len(set(seeds)) == len(seeds)
+    )
+
+
 def dispatch(directory, arm, cohort_path, evaluator_digest, case_ids, destination):
     """Create a trusted runner's immutable job input after policies have frozen."""
     key, m = load_manifest(directory)
@@ -204,16 +255,11 @@ def dispatch(directory, arm, cohort_path, evaluator_digest, case_ids, destinatio
         or len(evaluator_digest) != 64
         or any(c not in "0123456789abcdef" for c in evaluator_digest)
     ):
-        raise ValueError("Unknown verifier or arm")
+        raise FreezeRefused(FreezeRefusalCode.UNKNOWN_ARM_OR_VERIFIER, "Unknown verifier or arm")
     cohort = digest(Path(cohort_path).read_bytes())
     seeds = json.loads(Path(case_ids).read_bytes())
-    if (
-        not isinstance(seeds, list)
-        or not 1 <= len(seeds) <= 50000
-        or any(type(n) is not int or n < 0 for n in seeds)
-        or len(set(seeds)) != len(seeds)
-    ):
-        raise ValueError("Expected a distinct integer case roster")
+    if not case_roster_valid(seeds):
+        raise FreezeRefused(FreezeRefusalCode.CASE_ROSTER_INVALID, "Expected a distinct integer case roster")
     job = {
         "freeze_sha256": key,
         "policy_sha256": policies[arm],

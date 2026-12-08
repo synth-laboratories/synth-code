@@ -29,6 +29,10 @@ pub struct AdapterStream {
     pub after: u64,
     open: Vec<OpenMessage>,
     completed: Vec<Message>,
+    /// `completed.len()` when the current step began. A stepped turn shares one stream
+    /// across its steps, and every step's provider response numbers its messages from 0
+    /// (`StepEvent::StepStarted`); a whole-turn adapter never moves it off 0.
+    step_base: usize,
     stream_offsets: BTreeMap<StreamKey, usize>,
     text_bytes: usize,
     output_bytes: usize,
@@ -196,6 +200,12 @@ impl AdapterStream {
         Ok(Effect::Continue)
     }
 
+    /// A new step of a stepped turn begins: its provider response numbers its messages
+    /// from 0 again. Message ids stay unique across the whole turn.
+    pub(crate) fn begin_step(&mut self) {
+        self.step_base = self.completed.len();
+    }
+
     pub fn preserve_partial(&self, turn: &Turn<'_>, mut outcome: AdapterOutcome) -> AdapterOutcome {
         if let AdapterOutcome::Failed { partial, .. } = &mut outcome {
             let prior = partial.take();
@@ -317,9 +327,20 @@ impl AdapterStream {
             ensure!(*previous == message, "message_completion_conflict");
             return Ok(());
         }
+        let expected = self.completed.len() - self.step_base;
         ensure!(
-            message.index == self.completed.len() && identity(&message.message_id),
-            "invalid_message_completion_identity"
+            identity(&message.message_id),
+            "invalid_message_completion_identity: message id {:?} is not a valid identity",
+            message.message_id
+        );
+        ensure!(
+            message.index == expected,
+            "invalid_message_completion_identity: message {} has index {}, expected {expected} \
+             ({} completed in this turn, {} before this step)",
+            message.message_id,
+            message.index,
+            self.completed.len(),
+            self.step_base
         );
         self.check_prefix(&message)?;
         let existing = self

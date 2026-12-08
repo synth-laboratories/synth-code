@@ -14,7 +14,8 @@ stale = ["card"]
 
 [transitions.diff]
 sync = ["empty", "card"]
-view = ["card"]
+# `v` pages through the details, then returns to the summary card.
+view = ["card", "diff"]
 approve = ["empty", "card"]
 deny = ["empty", "card"]
 stale = ["card"]
@@ -24,3 +25,9 @@ painted_binding_required = ["view", "approve", "deny", "stale"]
 approve_key = "a"
 deny_key = "d"
 view_key = "v"
+
+# Every painted card (SYN-6441): the summary row is shown, and a line hidden below the
+# window is reachable because the next `v` reveals more (preview → details → next page).
+[paint]
+summary_required = true
+hidden_lines_reachable = true

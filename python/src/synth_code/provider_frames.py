@@ -10,6 +10,7 @@ from enum import StrEnum
 from importlib.resources import files
 from typing import TypedDict
 
+from .limits import LIMITS
 from .provider_fault import Code, Fault, ProviderFault
 from .view import sanitize_text
 
@@ -17,10 +18,10 @@ __all__ = ["AdapterBudgets", "MessagePhase", "ProviderFrames", "frame", "wire_by
 
 VERSION = 2
 # Leave room for the typed envelope when admitting serialized message text.
-RECEIPT_HEADROOM_BYTES = 8192
-TOOL_PREVIEW_LINES = 8
-TOOL_PREVIEW_LINE_BYTES = 256
-_ID_BYTES = 192
+RECEIPT_HEADROOM_BYTES = LIMITS.provider_receipt_headroom_bytes
+TOOL_PREVIEW_LINES = LIMITS.provider_tool_preview_lines
+TOOL_PREVIEW_LINE_BYTES = LIMITS.provider_tool_preview_line_bytes
+_ID_BYTES = LIMITS.provider_id_bytes_max
 _TOOL_SECRET = re.compile(
     r"(?i)(?:\b(?:authorization|[\w-]*(?:token|api[_-]?key|password|secret))"
     r"[\x22']?\s*(?:=|:)\s*(?:bearer\s+|basic\s+)?[\x22']?[^\s\x22',;]+"

@@ -15,9 +15,6 @@ use crate::{
     run_facts::{ActorRef, CauseRef},
 };
 
-const TURN_MESSAGES_MAX: u32 = 8;
-const QUEUED_MESSAGES_MAX: u64 = 32;
-const WAITING_WAKES_MAX: u64 = 8;
 
 pub(crate) struct NodeActor<'a> {
     pub(crate) run: &'a str,
@@ -51,11 +48,12 @@ impl NodeActor<'_> {
     }
 
     pub(crate) fn pending(&self, tx: &Transaction) -> Result<Vec<QueuedMessage>> {
+        let per_turn = crate::temper_config::load(tx)?.limits().messages_per_turn;
         let mut stmt = tx.prepare(
             "SELECT seq,message FROM inbox WHERE run=? AND recipient=? AND consumed IS NULL ORDER BY seq LIMIT ?",
         )?;
         Ok(stmt
-            .query_map(params![self.run, self.id, TURN_MESSAGES_MAX], |row| {
+            .query_map(params![self.run, self.id, per_turn], |row| {
                 Ok(QueuedMessage {
                     event: row.get(0)?,
                     message: row.get(1)?,
@@ -86,12 +84,13 @@ impl NodeActor<'_> {
             params![self.run, self.id],
             |row| row.get(0),
         )?;
+        let max = crate::temper_config::load(tx)?.limits().queued_messages_per_node;
         ensure!(
-            count < QUEUED_MESSAGES_MAX,
+            count < max,
             Code::AgentMailboxFull.limit(
                 Some(self.run),
                 "queued_messages_lt",
-                QUEUED_MESSAGES_MAX,
+                max,
                 count
             )
         );
@@ -114,12 +113,13 @@ impl NodeActor<'_> {
             ],
             |row| row.get(0),
         )?;
+        let max = crate::temper_config::load(tx)?.limits().waiting_wakes_per_node;
         ensure!(
-            count < WAITING_WAKES_MAX,
+            count < max,
             Code::AgentMailboxFull.limit(
                 Some(self.run),
                 "waiting_wakes_lt",
-                WAITING_WAKES_MAX,
+                max,
                 count
             )
         );

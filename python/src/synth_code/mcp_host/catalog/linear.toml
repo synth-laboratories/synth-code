@@ -1,0 +1,18 @@
+# Curated catalog entry: Linear's hosted MCP server (MCP_PLAN.md §3.5, §7.1).
+# The policy table is ours; Linear's annotations can only make a read stricter, never a write looser.
+id = "linear"
+title = "Linear"
+url = "https://mcp.linear.app/mcp"
+transport = "streamable_http"
+scopes = "read write"
+# Pass the server's own `initialize` instructions to the model (upserts, pagination, label replacement).
+instructions = "server"
+# Tools `search` returns for an empty query, so the runtime can name them in the server line.
+always_show = ["list_issues", "get_issue", "save_issue"]
+
+[policy]
+read_prefixes = ["list_", "get_", "search_"]
+read_names = ["whoami", "extract_images", "get_attachment"]
+write_prefixes = ["save_", "delete_", "create_", "share_", "unshare_", "retire_", "restore_", "prepare_"]
+write_names = ["merge_diff", "submit_diff_review", "mark_notification"]
+# Anything not matched above is a write.

@@ -12,11 +12,12 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 from .client import Client
+from .limits import LIMITS
 from .trajectory_export import JournalProjector, sync_parent
 
 __all__ = ["journal_producer_path", "journal_projection"]
 
-_POLL_SECONDS = 1.0
+_POLL_SECONDS = LIMITS.journal_poll_seconds
 
 
 def journal_producer_path(client) -> Path:

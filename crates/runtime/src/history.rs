@@ -10,8 +10,8 @@ use crate::history_contract::{
     MessagePhase, TranscriptRow, WireValue,
 };
 
-const ROWS_MAX: usize = 100;
-const PAGE_BYTES_MAX: usize = 384 * 1024;
+const ROWS_MAX: usize = engine_core::limits::HISTORY_ROWS_MAX;
+const PAGE_BYTES_MAX: usize = engine_core::limits::HISTORY_PAGE_BYTES_MAX;
 const PAGE_TEXT_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const SNAPSHOT_BYTES_MAX: usize = 2_000_000 - 1024;
 
@@ -286,6 +286,10 @@ fn display_kind(kind: &str) -> bool {
             | "wake.fired"
             | "wake.blocked"
             | "wake.superseded"
+            | "agent.notice"
+            | crate::wakes::policy::AGENT_WAKES_ARMED
+            | crate::monitors::facts::MONITOR_FIRED
+            | crate::profile_agents::applied::AGENT_PROFILE_APPLIED
     )
 }
 
@@ -789,6 +793,10 @@ mod tests {
         assert!(display_kind("effect.reconciled"));
         assert!(display_kind("wake.scheduled"));
         assert!(display_kind("machine.transition"));
+        // Guard: side-agent facts reach history (SYN-6424/6422/6425).
+        for kind in ["agent.notice", "agent_wakes.armed", "monitor.fired", "agent.profile.applied"] {
+            assert!(display_kind(kind), "{kind} is not a history display kind");
+        }
         assert!(!display_kind("effect.unsupported"));
         assert!(!display_kind("core.wake.synthetic"));
     }

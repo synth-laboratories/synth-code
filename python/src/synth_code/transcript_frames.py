@@ -133,6 +133,13 @@ class LiveSnapshot:
         return cls(sequence, part, final, decoded)
 
 
+class AppendOutcome(StrEnum):
+    APPENDED = "appended"
+    DUPLICATE = "duplicate"  # every byte already held: a replayed or rewound delta
+    CONFLICT = "conflict"  # overlaps held bytes but disagrees, or splits a UTF-8 sequence
+    GAP = "gap"  # starts past the held tail: bytes are missing
+
+
 @dataclass(slots=True)
 class PendingText:
     after: int
@@ -144,13 +151,26 @@ class PendingText:
     # committed row (a steer, a tool call) is drawn on both sides of it.
     part_after: list[int] = field(default_factory=list)
 
-    def append(self, offset: int, text: str, after: int) -> bool:
-        if self.offset != offset:
-            return False
+    def append(self, offset: int, text: str, after: int) -> AppendOutcome:
+        if offset > self.offset:
+            return AppendOutcome.GAP
+        data = text.encode("utf-8")
+        if offset < self.offset:
+            held = self.offset - offset
+            overlap = min(held, len(data))
+            tail = "".join(self.parts).encode("utf-8")[offset : offset + overlap]
+            if tail != data[:overlap]:
+                return AppendOutcome.CONFLICT
+            if overlap == len(data):
+                return AppendOutcome.DUPLICATE
+            # The overlap equals the held tail, which ends on a UTF-8 boundary, and UTF-8
+            # is self-synchronizing: the remainder always starts on a boundary of `data`.
+            data = data[overlap:]
+            text = data.decode("utf-8")
         self.parts.append(text)
         self.part_after.append(after)
-        self.offset += len(text.encode("utf-8"))
-        return True
+        self.offset += len(data)
+        return AppendOutcome.APPENDED
 
 
 class LiveTranscript:
@@ -160,6 +180,8 @@ class LiveTranscript:
         self._order = 0
         self._snapshots: dict[str, tuple[int, int]] = {}
         self._sealed: dict[str, set[tuple[str, str]]] = {}
+        # Not cleared by reset: a late delta for a finished turn must never render.
+        self._finished: set[str] = set()
         self.messages: dict[tuple[str, str], PendingText] = {}
         self.reasoning: dict[tuple[str, str], PendingText] = {}
         self.tools: dict[tuple[str, str], PendingText] = {}
@@ -179,6 +201,8 @@ class LiveTranscript:
         if kind is None:
             return
         turn = _text(frame, "turn")
+        if turn in self._finished:
+            return
         if kind is LiveStreamKind.SNAPSHOT:
             self._snapshot(turn, LiveSnapshot.decode(frame), after)
         else:
@@ -206,9 +230,13 @@ class LiveTranscript:
                 return
             pending = PendingText(after, phase, self._order)
             streams[key] = pending
-        if pending.phase != phase or not pending.append(offset, text, after):
-            # A subscriber can attach after offset zero. Only a complete durable
-            # receipt can fill the gap and provide the message or tool body.
+        if pending.phase != phase:
+            streams.pop(key)
+            return
+        if pending.append(offset, text, after) is AppendOutcome.GAP:
+            # Bytes are missing. Only a complete durable receipt can fill the gap
+            # and provide the message or tool body. A duplicate or a conflicting
+            # overlap keeps the bytes already held.
             streams.pop(key)
 
     def _snapshot(self, turn: str, snapshot: LiveSnapshot, after: int) -> None:
@@ -267,7 +295,11 @@ class LiveTranscript:
             case "turn.finished":
                 self._finish_turn(event["turn"])
 
+    def has_message(self, turn: str) -> bool:
+        return any(key[0] == turn for key in self.messages)
+
     def _finish_turn(self, turn: str) -> None:
+        self._finished.add(turn)
         self._discard_turn(turn)
         self._snapshots.pop(turn, None)
         self._sealed.pop(turn, None)

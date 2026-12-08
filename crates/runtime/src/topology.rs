@@ -201,6 +201,18 @@ pub fn spawn(
     Ok(result)
 }
 
+/// Open a subagent node delegated by a stepped agent's `delegate_subagents` call.
+pub(crate) fn delegate(
+    tx: &Transaction,
+    run: &str,
+    parent: &str,
+    id: &str,
+    goal: &str,
+    by: DelegatedBy<'_>,
+) -> Result<OpenedNode> {
+    open(tx, run, id, parent, NodeKind::Subagent, goal, Some(by))
+}
+
 fn open(
     tx: &Transaction,
     run: &str,
@@ -210,7 +222,7 @@ fn open(
     goal: &str,
     by: Option<DelegatedBy<'_>>,
 ) -> Result<OpenedNode> {
-    crate::edition::require(Some(run), crate::edition::EditionFeature::Subagents)?;
+    crate::edition::require_for_run(tx, run, crate::edition::EditionFeature::Subagents)?;
     ensure!(
         identifier(id) && identifier(parent) && !matches!(id, "core" | "side" | "swarm-dispatch"),
         DomainRefusalCode::InvalidNode.required(Some(run), "node_and_parent_identifiers")
@@ -332,9 +344,10 @@ fn parent_relation(tx: &Transaction, run: &str, parent: &str) -> Result<(i64, u8
         .ok_or_else(|| DomainRefusalCode::ParentRequired.required(Some(run), "parent_exists"))?;
     let refusal = DomainRefusalCode::ParentClosedOrDepthExhausted;
     ensure!(state == "open", refusal.required(Some(run), "parent_open"));
+    let max_depth = crate::temper_config::load(tx)?.limits().max_agent_depth;
     ensure!(
-        depth < 4,
-        refusal.limit(Some(run), "parent_depth_lt", 4, depth.into())
+        depth < max_depth,
+        refusal.limit(Some(run), "parent_depth_lt", max_depth.into(), depth.into())
     );
     Ok((opened, depth + 1))
 }
@@ -385,6 +398,7 @@ pub(crate) fn turn_settled(
     turn: &str,
     seq: i64,
     outcome: AgentStatus,
+    final_text: Option<&str>,
 ) -> Result<()> {
     if !is_open(tx, run, role)? {
         return Ok(());
@@ -395,7 +409,9 @@ pub(crate) fn turn_settled(
         |row| row.get(0),
     )?;
     if delegated {
-        close_fact(tx, run, role, seq, Some(turn), outcome, "")?;
+        let text = crate::delegation::bounded(final_text.unwrap_or_default());
+        close_fact(tx, run, role, seq, Some(turn), outcome, &text)?;
+        crate::delegation::report_settled(tx, run, role, seq, outcome, &text)?;
     } else {
         let status_after_turn = if outcome == AgentStatus::Shutdown {
             AgentStatus::Interrupted
@@ -654,6 +670,7 @@ pub fn close(
             params![run, delivered, parent, result],
         )?;
     }
+    crate::delegation::report_closed(&tx, run, id, seq, cancel, result)?;
     let mut parked = Vec::new();
     if cancel {
         let turns = tx

@@ -8,12 +8,13 @@ import re
 import subprocess
 from dataclasses import asdict, dataclass
 
+from .limits import LIMITS
 from .research_jobs import IDENTIFIER, Job, Runner, lock
 
 __all__ = ["attach", "logs", "status"]
 
 APP_ID = re.compile(r"ap-[a-zA-Z0-9]{22}")
-TIMEOUT_SECONDS = 20
+TIMEOUT_SECONDS = LIMITS.research_job_modal_timeout_seconds
 
 
 @dataclass(frozen=True, slots=True)

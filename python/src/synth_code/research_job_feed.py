@@ -7,18 +7,23 @@ import time
 from pathlib import Path
 
 from .client import Client
+from .glyph_registration import register_glyph_source
 from .pack_source import attach_source
 from .runtime_refusal import RuntimeNotRunning
 
 
 def start(client, job, turn, tool_id):
+    source = "job-" + job.identity[:32]
+    glyph_root = job.directory / "glyph"
+    glyph_root.mkdir(mode=0o700, exist_ok=True)
+    register_glyph_source(client, source, glyph_root)
     command = [
         sys.executable,
         "-m",
         __name__,
         str(client.state),
         client.run,
-        "job-" + job.identity[:32],
+        source,
         job.scope[2],
     ]
     if turn is not None:

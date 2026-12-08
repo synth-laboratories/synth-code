@@ -2,7 +2,7 @@ id = "hillclimb"
 version = "1.1.0"
 synth_api = 1
 activation = "explicit"
-permissions = ["ui_slots", "network", "subprocess", "paid_spend"]
+permissions = ["ui_slots", "network", "subprocess", "paid_spend", "docker", "build_lane"]
 
 [entrypoints]
 skill = "skill"
@@ -33,6 +33,7 @@ dialect_version = 3
 schema_ref = "hillclimb-glyph-state"
 transport = "latest_value"
 bounds = {max_payload_bytes = 32768}
+producer = "glyph"
 
 [[sources]]
 id = "hillclimb-operator"

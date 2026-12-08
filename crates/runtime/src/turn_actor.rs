@@ -111,9 +111,23 @@ impl TurnActor {
             service: dispatch.provider().id(),
             provider: dispatch.provider(),
         };
-        let stepped = (dispatch.provider() == crate::roles::DispatchProvider::Inkling)
-            .then(|| crate::step_surface::step_role(dispatch.role()))
-            .flatten();
+        let stepped = if dispatch.provider().is_stepped() {
+            let (step_run, role) = (run.clone(), dispatch.role().to_owned());
+            let resolved = crate::step_loop::StepJournal::transact(&journal, move |db| {
+                crate::step_surface::run_step_role(db, &step_run, &role)
+            })
+            .await;
+            match resolved {
+                Ok(role) => Some(role),
+                Err(error) => {
+                    let reply = settle(&journal, &run, &id, turn.step_failed(error)).await;
+                    live.end(&run, &id)?;
+                    return reply;
+                }
+            }
+        } else {
+            None
+        };
         let result = if let Some(role) = stepped {
             let mut transport =
                 |sink| crate::step_surface::adapter_transport(&turn, &directory, sink);
@@ -156,14 +170,14 @@ impl<'a> Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    /// A stepped Inkling turn's handle outside the dispatcher (a resumed turn).
-    pub(crate) fn inkling(
+    /// A stepped turn's handle outside the dispatcher (a resumed turn).
+    pub(crate) fn stepped(
         journal: &'a Journal,
         live: &'a LiveRetries,
         run: &'a str,
         id: &'a str,
+        provider: crate::roles::DispatchProvider,
     ) -> Self {
-        let provider = crate::roles::DispatchProvider::Inkling;
         Self { journal, live, run, id, service: provider.id(), provider }
     }
 
@@ -195,7 +209,11 @@ impl<'a> Turn<'a> {
     /// A stepped turn's failure: a transport error keeps its typed fault code.
     pub(crate) fn step_failed(&self, error: anyhow::Error) -> AdapterOutcome {
         match error.downcast_ref::<crate::step_transport::StepTransportError>() {
-            Some(transport) => AdapterOutcome::failure(self.fault(transport.fault_code(), transport.to_string())),
+            Some(transport) => {
+                let mut fault = self.fault(transport.fault_code(), transport.to_string());
+                fault.detail.retryable = transport.retryable();
+                AdapterOutcome::failure(fault)
+            }
             None => self.failed(error),
         }
     }

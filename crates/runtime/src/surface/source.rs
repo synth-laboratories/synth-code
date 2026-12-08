@@ -17,6 +17,7 @@ use live::Health;
 pub(crate) use live::{FrameReceipt, LiveSource};
 pub(crate) use live::{Feed, FrameRequest, HealthRequest, Notice, NoticeDelivery, SourceReceiver};
 pub(super) use live::{frame, health};
+pub(crate) use live::watch_liveness; // lane:glyphhealth
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS surface_sources(
@@ -315,6 +316,7 @@ pub(super) fn register(
     db: &mut Connection,
     run: &str,
     registration: Registration,
+    feed: &Feed,
 ) -> Result<crate::journal_reply::CommandReply> {
     ensure!(
         !registration.source.as_str().starts_with("native-")
@@ -325,6 +327,8 @@ pub(super) fn register(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let seq = register_source(&tx, run, &registration, 1)?;
     tx.commit()?;
+    // A plugin registers on every start, so this is the restart boundary.
+    feed.reset(run, &registration)?;
     Ok(SourceReceipt {
         source: registration.source,
         seq,

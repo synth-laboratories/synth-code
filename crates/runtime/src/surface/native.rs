@@ -20,9 +20,37 @@ pub(crate) const PANEL_REVISED: &str = "research.panel.revised";
 pub(crate) const NOTE_REVISED: &str = "research.note.revised";
 pub(crate) const SWARM_REQUEST: &str = "swarms.request.recorded";
 pub(crate) const SWARM_RESULT: &str = "swarms.result.recorded";
+/// lane:bridge: one owner-approved `workspace_evaluate` run, recorded at its settle (SYN-6431).
+pub(crate) const WORKSPACE_EVALUATION: &str = "workspace.evaluation.recorded";
+/// lane:advfail (SYN-6427): an owner-approved `workspace_evaluate` run that settled refused.
+pub(crate) const WORKSPACE_EVALUATION_FAILED: &str = "workspace.evaluation.failed";
+/// lane:bridge: the built-in dialect (and plugin) of [`WORKSPACE_EVALUATION`]; its first fact
+/// registers `native-workspace`, the source the evaluation's Glyph stream is also named.
+pub(crate) const WORKSPACE_DIALECT: &str = "workspace";
+
+/// Built-in dialects whose lazy registration is a launch of new work, not bookkeeping.
+const LAUNCH_DIALECTS: [&str; 2] = ["hillclimb", WORKSPACE_DIALECT]; // lane:bridge
 
 pub(crate) fn is_native_source(source: &str) -> bool {
     source.starts_with("native-")
+}
+
+/// Whether a `source.registered` payload is a new source the `source.registered` wake signal
+/// observes. A built-in `native-*` registration is the engine's own bookkeeping, made lazily by
+/// the first native fact of its dialect (e.g. seeding an agent's playbook); it is no new job or
+/// data stream, so it never wakes an agent (lane:pbdigest). The exception is a dialect whose first
+/// fact starts work: a Hillclimb campaign's first revision is its launch (SYN-6427), and the
+/// Advisor's setup wake observes that registration.
+pub(crate) fn registration_wakes(payload: &str) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Registered<'a> {
+        #[serde(borrow)]
+        source: std::borrow::Cow<'a, str>,
+    }
+    let registered: Registered<'_> =
+        serde_json::from_str(payload).context("wake_signal_source_registered_payload_invalid")?;
+    Ok(!is_native_source(&registered.source)
+        || LAUNCH_DIALECTS.iter().any(|dialect| registered.source.strip_prefix("native-") == Some(*dialect)))
 }
 
 pub(crate) fn record_kind(fact: &crate::protocol::Fact) -> &'static str {
@@ -30,6 +58,8 @@ pub(crate) fn record_kind(fact: &crate::protocol::Fact) -> &'static str {
     match fact {
         Fact::Attention => "research.attention.recorded",
         Fact::Artifact => "artifacts.publication.recorded",
+        Fact::ArtifactShare => "artifacts.share.recorded",
+        Fact::ArtifactRevoke => "artifacts.revoke.recorded",
         Fact::Index => "index.observation.recorded",
         Fact::SwarmRequest => SWARM_REQUEST,
         Fact::SwarmResult => SWARM_RESULT,
@@ -56,6 +86,7 @@ pub(crate) fn revise_kind(kind: &str) -> Result<&'static str> {
         "experiment.observation" => "experiment.observation.revised",
         "experiment.trial" => "experiment.trial.revised",
         "skill.pin" => "skill.pin.revised",
+        "agent.playbook" => "agent.playbook.revised", // lane:playbook
         _ => anyhow::bail!("native_document_kind_unregistered"),
     })
 }
@@ -185,7 +216,11 @@ fn catalog(kind: &str) -> Result<(&'static str, &'static str, BTreeMap<String, S
         "artifacts" => (
             "memory",
             "artifacts",
-            BTreeMap::from([("artifacts.publication.recorded".into(), summary_schema())]),
+            BTreeMap::from([
+                ("artifacts.publication.recorded".into(), summary_schema()),
+                ("artifacts.share.recorded".into(), summary_schema()),
+                ("artifacts.revoke.recorded".into(), summary_schema()),
+            ]),
         ),
         "swarms" => (
             "swarms",
@@ -196,6 +231,8 @@ fn catalog(kind: &str) -> Result<(&'static str, &'static str, BTreeMap<String, S
             ]),
         ),
         "hillclimb" => ("hillclimb", "hillclimb", hillclimb_schemas()),
+        "workspace" => (WORKSPACE_DIALECT, WORKSPACE_DIALECT, BTreeMap::from([(WORKSPACE_EVALUATION.into(), evaluation_schema()), (WORKSPACE_EVALUATION_FAILED.into(), evaluation_failed_schema())])), // lane:bridge lane:advfail
+        "agent" => ("subagents", "playbook", BTreeMap::from([("agent.playbook.revised".into(), document_schema())])), // lane:playbook
         _ => anyhow::bail!("native_fact_domain_unregistered"),
     };
     Ok((plugin, dialect, facts))
@@ -228,6 +265,18 @@ fn document_schema() -> Schema {
     .optional("supersedes", Schema::nullable_object())
     .optional("experiment", Schema::nullable_object())
     .closed()
+}
+
+/// lane:bridge: scores are not in the fact; they are Glyph `measurement` rows on `stream`.
+fn evaluation_schema() -> Schema {
+    Schema::object(&[("operation", Text), ("effect", Text), ("policy_sha256", Text), ("stream", Text)]).closed()
+}
+
+/// lane:advfail: the typed cause of a refused evaluation; `refusal` is the adapter's, or null.
+fn evaluation_failed_schema() -> Schema {
+    Schema::object(&[("operation", Text), ("effect", Text), ("stream", Text), ("cause", Text), ("code", Text)])
+        .optional("refusal", Schema::nullable_object())
+        .closed()
 }
 
 fn hillclimb_schemas() -> BTreeMap<String, Schema> {

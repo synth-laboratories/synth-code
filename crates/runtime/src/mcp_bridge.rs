@@ -1,0 +1,739 @@
+//! The MCP runtime bridge (MCP_PLAN.md §4.3, P2): three strict bridge tools and the
+//! host-read path.
+//!
+//! Dispatch never performs I/O. Inside the step's journal transaction it records the call's
+//! host request with its digest (`mcp_host_calls`) and answers `AwaitingHost`; the call stays
+//! `pending` in `turn_step_calls`, and `turn_steps::next_action` reports it as `AwaitHost`.
+//! The step loop then runs the host subprocess between journal phases ([`run_host_step`]),
+//! journals the result, and settles the call through `record_call_settled`. A replay finds
+//! the call settled and never re-invokes the host.
+//!
+//! The read/write class comes from the catalog pinned once per turn per server
+//! (`mcp.catalog.pinned`); a replay reads the journaled pin. A write-class `mcp_call` never
+//! reaches the host from the step loop: it becomes an `Action::McpCall` effect behind an
+//! approval card, and only delivery after approval runs the host `call` op.
+
+pub(crate) mod host;
+pub(crate) mod servers_line; // lane:mcpinteg
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{
+    json,
+    value::{RawValue, to_raw_value},
+};
+use sha2::{Digest, Sha256};
+
+use self::host::{HostOp, HostRefusal, McpHost, McpRefusalCode};
+use crate::{
+    approval_summary::{self, ApprovalSummary},
+    effect_delivery::{ProposalOrigin, file_authority::ApplyFailure},
+    files::Action,
+    journal::ProposalInput,
+    run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
+    step_loop::StepJournal,
+    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolOutput, ToolRefusalCode, effect_id, refused},
+    turn_steps::{StepKey, record_awaiting_approval, record_call_settled},
+};
+
+pub(crate) const SEARCH: &str = "mcp_search";
+pub(crate) const DESCRIBE: &str = "mcp_describe";
+pub(crate) const CALL: &str = "mcp_call";
+/// P5 read-only code mode (lane:mcprun): a script whose bound functions are the server's read tools.
+pub(crate) const RUN: &str = "mcp_run";
+/// Every bridge tool name, in registry order.
+pub(crate) const TOOL_NAMES: [&str; 4] = [SEARCH, DESCRIBE, CALL, RUN];
+
+pub(crate) const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"query":{"type":"string"},"server":{"type":["string","null"]}},"required":["query","server"],"additionalProperties":false}"#;
+pub(crate) const DESCRIBE_SCHEMA: &str = r#"{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"}},"required":["server","tool"],"additionalProperties":false}"#;
+pub(crate) const RUN_SCHEMA: &str = r#"{"type":"object","properties":{"server":{"type":"string"},"script":{"type":"string"}},"required":["server","script"],"additionalProperties":false}"#;
+pub(crate) const CALL_SCHEMA: &str = r#"{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments_json":{"type":"string"}},"required":["server","tool","arguments_json"],"additionalProperties":false}"#;
+
+/// Hits one `mcp_search` asks the host for (`limits.toml`).
+const SEARCH_RESULTS_MAX: usize = engine_core::limits::MCP_BRIDGE_SEARCH_RESULTS_MAX;
+/// Tools one pinned catalog may classify (`limits.toml`).
+const CATALOG_TOOLS_MAX: usize = engine_core::limits::MCP_BRIDGE_CATALOG_TOOLS_MAX;
+/// Bytes of one server id, tool name or query the bridge forwards (`limits.toml`).
+const NAME_BYTES_MAX: usize = engine_core::limits::MCP_BRIDGE_NAME_BYTES_MAX;
+/// Bytes of one `mcp_run` script (`mcp_run_script_bytes_max`; the host checks it again).
+const SCRIPT_BYTES_MAX: usize = 16 * 1024;
+/// Characters of the argument preview an approval card's summary shows (`limits.toml`).
+const SUMMARY_CHARS_MAX: usize = engine_core::limits::MCP_BRIDGE_CARD_PREVIEW_CHARS_MAX;
+
+pub(crate) const CATALOG_PINNED: &str = "mcp.catalog.pinned";
+pub(crate) const CALL_SETTLED: &str = "mcp.call.settled";
+
+/// Migration step `mcp_bridge_v1` (lane:mcpbridge, SYN-6466).
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS mcp_host_calls(
+    run TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('search','describe','call')),
+    request TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    role TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    cause INTEGER NOT NULL,
+    PRIMARY KEY(run,turn,step,call_id)
+);
+CREATE TABLE IF NOT EXISTS mcp_catalog_pins(
+    run TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    server TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    tools TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY(run,turn,server)
+);";
+
+/// Migration step `mcp_run_v1` (lane:mcprun): `mcp_host_calls.op` admits `run`. SQLite cannot
+/// alter a CHECK, so a journal whose table predates `run` is rebuilt once; the rows are kept.
+pub(crate) fn migrate_run_op(tx: &Transaction) -> Result<()> {
+    let sql: Option<String> = tx
+        .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='mcp_host_calls'", [], |row| row.get(0))
+        .optional()?;
+    if sql.is_none_or(|sql| sql.contains("'run'")) {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE mcp_host_calls RENAME TO mcp_host_calls_pre_run;
+         CREATE TABLE mcp_host_calls(
+             run TEXT NOT NULL,
+             turn TEXT NOT NULL,
+             step INTEGER NOT NULL,
+             call_id TEXT NOT NULL,
+             op TEXT NOT NULL CHECK(op IN ('search','describe','call','run')),
+             request TEXT NOT NULL,
+             request_digest TEXT NOT NULL,
+             workspace TEXT NOT NULL,
+             role TEXT NOT NULL,
+             actor TEXT NOT NULL,
+             cause INTEGER NOT NULL,
+             PRIMARY KEY(run,turn,step,call_id)
+         );
+         INSERT INTO mcp_host_calls SELECT * FROM mcp_host_calls_pre_run;
+         DROP TABLE mcp_host_calls_pre_run;",
+    )?;
+    Ok(())
+}
+
+/// Our read/write class for one catalog tool (the host's vetted policy, §4.4 and §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolClass {
+    Read,
+    Write,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArgs {
+    query: String,
+    server: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DescribeArgs {
+    server: String,
+    tool: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallArgs {
+    server: String,
+    tool: String,
+    arguments_json: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunArgs {
+    server: String,
+    script: String,
+}
+
+/// The journaled intent of one bridge call: what the host phase runs.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Intent {
+    Search { query: String, server: Option<String> },
+    Describe { server: String, tool: String },
+    /// `arguments` is the model's JSON object text (a raw value cannot sit in a tagged enum).
+    Call { server: String, tool: String, arguments: String },
+    /// lane:mcprun: the model's script; only its stdout and call count come back.
+    Run { server: String, script: String },
+}
+
+impl Intent {
+    const fn op(&self) -> HostOp {
+        match self {
+            Self::Search { .. } => HostOp::Search,
+            Self::Describe { .. } => HostOp::Describe,
+            Self::Call { .. } => HostOp::Call,
+            Self::Run { .. } => HostOp::Run,
+        }
+    }
+
+    fn server(&self) -> Option<&str> {
+        match self {
+            Self::Search { server, .. } => server.as_deref(),
+            Self::Describe { server, .. } | Self::Call { server, .. } | Self::Run { server, .. } => Some(server),
+        }
+    }
+
+    fn tool(&self) -> Option<&str> {
+        match self {
+            Self::Search { .. } | Self::Run { .. } => None,
+            Self::Describe { tool, .. } | Self::Call { tool, .. } => Some(tool),
+        }
+    }
+}
+
+fn bounded_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= NAME_BYTES_MAX && !name.chars().any(char::is_control)
+}
+
+fn intent(name: &str, arguments: &str) -> Option<Intent> {
+    let intent = match name {
+        SEARCH => {
+            let args: SearchArgs = serde_json::from_str(arguments).ok()?;
+            Intent::Search { query: args.query, server: args.server }
+        }
+        DESCRIBE => {
+            let args: DescribeArgs = serde_json::from_str(arguments).ok()?;
+            Intent::Describe { server: args.server, tool: args.tool }
+        }
+        CALL => {
+            let args: CallArgs = serde_json::from_str(arguments).ok()?;
+            let parsed: Box<RawValue> = serde_json::from_str(&args.arguments_json).ok()?;
+            // The model's arguments are one JSON object; the host validates it against the pin.
+            if !parsed.get().trim_start().starts_with('{') {
+                return None;
+            }
+            Intent::Call { server: args.server, tool: args.tool, arguments: parsed.get().to_owned() }
+        }
+        RUN => {
+            let args: RunArgs = serde_json::from_str(arguments).ok()?;
+            if args.script.trim().is_empty() || args.script.len() > SCRIPT_BYTES_MAX {
+                return None;
+            }
+            Intent::Run { server: args.server, script: args.script }
+        }
+        _ => return None,
+    };
+    let names_ok = intent.server().is_none_or(bounded_name) && intent.tool().is_none_or(bounded_name);
+    let query_ok = !matches!(&intent, Intent::Search { query, .. } if query.len() > NAME_BYTES_MAX);
+    (names_ok && query_ok).then_some(intent)
+}
+
+pub(crate) fn is_bridge_tool(name: &str) -> bool {
+    TOOL_NAMES.contains(&name)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Dispatch one bridge call inside the step's transaction: grant check, strict arguments,
+/// then record the host request with its digest. No I/O happens here.
+pub(crate) fn dispatch(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
+    // An edition without `mcp` never advertises the bridge tools, so a call names no tool.
+    if crate::edition::require(Some(step.run), crate::edition::EditionFeature::Mcp).is_err() {
+        return Ok(refused(ToolRefusalCode::UnknownTool));
+    }
+    if let Some(code) = crate::agent_tools::check_grant(tx, step, call.name)? {
+        return Ok(refused(code));
+    }
+    let Some(intent) = intent(call.name, call.arguments) else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0))?;
+    let role = crate::messaging::role_class(tx, step.run, step.actor)?;
+    let request = serde_json::to_string(&intent)?;
+    let digest = hex(request.as_bytes());
+    tx.execute(
+        "INSERT INTO mcp_host_calls(run,turn,step,call_id,op,request,request_digest,workspace,role,actor,cause)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(run,turn,step,call_id) DO NOTHING",
+        params![step.run, step.turn, step.step, call.call_id, intent.op().as_str(), request, digest, workspace, role, step.actor, step.cause],
+    )?;
+    Ok(ToolDispatch::AwaitingHost { digest })
+}
+
+/// The pending calls of `key` that wait for the host, in call order.
+pub(crate) fn awaiting_host(tx: &Transaction, key: &StepKey<'_>) -> Result<Vec<String>> {
+    let mut statement = tx.prepare(
+        "SELECT h.call_id FROM mcp_host_calls h JOIN turn_step_calls c USING(run,turn,step,call_id)
+         WHERE h.run=?1 AND h.turn=?2 AND h.step=?3 AND c.state=?4 ORDER BY c.ordinal",
+    )?;
+    let rows = statement.query_map(
+        params![key.run, key.turn, key.step, crate::turn_steps::CallState::Pending.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
+/// One recorded host request, owned so it crosses into the blocking host phase.
+struct HostRequest {
+    call_id: String,
+    intent: Intent,
+    workspace: PathBuf,
+    role: String,
+    actor: String,
+}
+
+/// A catalog pinned for this turn: identity, digest, and our class per tool.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Pin {
+    pub(crate) server: String,
+    pub(crate) identity: String,
+    pub(crate) digest: String,
+    pub(crate) tools: Vec<PinnedTool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PinnedTool {
+    pub(crate) name: String,
+    pub(crate) class: ToolClass,
+}
+
+impl Pin {
+    fn class(&self, tool: &str) -> Option<ToolClass> {
+        self.tools.iter().find(|pinned| pinned.name == tool).map(|pinned| pinned.class)
+    }
+}
+
+/// The host `catalog` reply fields the pin keeps; schemas and descriptions stay on the host.
+#[derive(Deserialize)]
+struct CatalogReply {
+    server: String,
+    identity: String,
+    digest: String,
+    tools: Vec<PinnedTool>,
+}
+
+/// Where the bridge starts its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostSource {
+    /// The shipped host on the provider interpreter.
+    Provider,
+    /// An explicit host program (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Explicit(McpHost),
+}
+
+impl HostSource {
+    fn resolve(&self) -> Result<McpHost, HostRefusal> {
+        match self {
+            Self::Provider => McpHost::provider(),
+            Self::Explicit(host) => Ok(host.clone()),
+        }
+    }
+}
+
+/// How one host-phase call ends.
+enum Resolution {
+    /// The model sees this `function_call_output`; `bytes` of host output were journaled.
+    Settled { output: String, server: Option<String>, tool: Option<String>, op: HostOp },
+    /// A write-class call: propose the approval-gated effect instead.
+    ProposeWrite { pin: Pin, tool: String, arguments: Box<RawValue> },
+}
+
+fn refusal_output(refusal: &HostRefusal) -> String {
+    ToolOutput::Refused { code: ToolRefusalCode::Mcp(refusal.code), refusal: None }.encode()
+}
+
+/// lane:mcprun: a `run` refusal also carries its stage and bounded cause, so the model sees the
+/// script's exception class and trimmed traceback (`mcp_run_script_error`), not just the code.
+fn run_refusal_output(refusal: &HostRefusal) -> String {
+    let code = serde_json::to_value(refusal.code).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
+    let detail = crate::effect_refusal::EffectRefusal {
+        code,
+        stage: refusal.stage.clone(),
+        cause: crate::effect_refusal::bounded_cause(&refusal.cause),
+    };
+    ToolOutput::Refused { code: ToolRefusalCode::Mcp(refusal.code), refusal: Some(detail) }.encode()
+}
+
+/// The host phase of one step: for every call awaiting the host, pin the catalog if the
+/// turn has none for its server, run the op outside any transaction, and settle.
+pub(crate) async fn run_host_step<J: StepJournal>(
+    journal: &J,
+    source: &HostSource,
+    run: &str,
+    turn: &str,
+    step: u32,
+) -> Result<()> {
+    let (owned_run, owned_turn) = (run.to_owned(), turn.to_owned());
+    let requests = journal.transact(move |db| load_requests(db, &owned_run, &owned_turn, step)).await?;
+    for request in requests {
+        let resolution = match source.resolve() {
+            Ok(host) => resolve(journal, host, run, turn, &request).await?,
+            Err(refusal) => Resolution::Settled {
+                output: refusal_output(&refusal),
+                server: request.intent.server().map(str::to_owned),
+                tool: request.intent.tool().map(str::to_owned),
+                op: request.intent.op(),
+            },
+        };
+        let (run, turn) = (run.to_owned(), turn.to_owned());
+        journal
+            .transact(move |db| {
+                let tx = db.transaction()?;
+                let key = StepKey { run: &run, turn: &turn, step };
+                match resolution {
+                    Resolution::Settled { output, server, tool, op } => {
+                        settle(&tx, &key, &request.call_id, &output, server.as_deref(), tool.as_deref(), op)?;
+                    }
+                    Resolution::ProposeWrite { pin, tool, arguments } => {
+                        propose_write(&tx, &key, &request, &pin, &tool, arguments)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+    }
+    let (run, turn) = (run.to_owned(), turn.to_owned());
+    journal
+        .transact(move |db| {
+            let tx = db.transaction()?;
+            let key = StepKey { run: &run, turn: &turn, step };
+            if crate::turn_steps::unsettled_calls(&tx, key.run, key.turn, key.step)? == 0 {
+                crate::turn_steps::close_step(&tx, &key)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+}
+
+fn load_requests(db: &mut Connection, run: &str, turn: &str, step: u32) -> Result<Vec<HostRequest>> {
+    let tx = db.transaction()?;
+    let key = StepKey { run, turn, step };
+    let mut requests = Vec::new();
+    for call_id in awaiting_host(&tx, &key)? {
+        let (request, workspace, role, actor): (String, String, String, String) = tx.query_row(
+            "SELECT request,workspace,role,actor FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+            params![run, turn, step, call_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        requests.push(HostRequest {
+            call_id,
+            intent: serde_json::from_str(&request).context("mcp_host_request_invalid")?,
+            workspace: PathBuf::from(workspace),
+            role,
+            actor,
+        });
+    }
+    tx.commit()?;
+    Ok(requests)
+}
+
+/// Run the host op off the async executor.
+async fn host_op(host: McpHost, op: HostOp, workspace: PathBuf, role: String, request: Box<RawValue>) -> Result<Result<Box<RawValue>, HostRefusal>> {
+    tokio::task::spawn_blocking(move || host.run(op, &workspace, &role, &request))
+        .await
+        .context("mcp_host_task_failed")
+}
+
+async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &str, request: &HostRequest) -> Result<Resolution> {
+    let settled = |reply: Result<Box<RawValue>, HostRefusal>| -> Result<Resolution> {
+        let output = match reply {
+            Ok(reply) => ToolOutput::Complete { output: Some(reply) }.encode(),
+            Err(refusal) if matches!(request.intent, Intent::Run { .. }) => run_refusal_output(&refusal),
+            Err(refusal) => refusal_output(&refusal),
+        };
+        Ok(Resolution::Settled {
+            output,
+            server: request.intent.server().map(str::to_owned),
+            tool: request.intent.tool().map(str::to_owned),
+            op: request.intent.op(),
+        })
+    };
+    let (workspace, role) = (request.workspace.clone(), request.role.clone());
+    match &request.intent {
+        Intent::Search { query, server } => {
+            let servers: Vec<&str> = server.iter().map(String::as_str).collect();
+            let body = to_raw_value(&json!({"query": query, "servers": servers, "limit": SEARCH_RESULTS_MAX}))?;
+            settled(host_op(host, HostOp::Search, workspace, role, body).await?)
+        }
+        Intent::Describe { server, tool } => {
+            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+                Ok(pin) => pin,
+                Err(refusal) => return settled(Err(refusal)),
+            };
+            let body = to_raw_value(&json!({"server": server, "tool": tool, "digest": pin.digest}))?;
+            settled(host_op(host, HostOp::Describe, workspace, role, body).await?)
+        }
+        Intent::Call { server, tool, arguments } => {
+            let arguments = RawValue::from_string(arguments.clone())?;
+            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+                Ok(pin) => pin,
+                Err(refusal) => return settled(Err(refusal)),
+            };
+            match pin.class(tool) {
+                // Only a tool the pin classifies as a read reaches the host without a card.
+                Some(ToolClass::Read) => {
+                    let body = to_raw_value(&json!({"server": server, "tool": tool, "arguments": arguments, "digest": pin.digest, "class": ToolClass::Read}))?;
+                    settled(host_op(host, HostOp::Call, workspace, role, body).await?)
+                }
+                Some(ToolClass::Write) => Ok(Resolution::ProposeWrite { pin, tool: tool.clone(), arguments }),
+                None => settled(Err(HostRefusal {
+                    code: McpRefusalCode::McpToolUnknown,
+                    stage: "pin".into(),
+                    cause: format!("tool {tool} is not in the pinned catalog of {server}"),
+                    retryable: false,
+                })),
+            }
+        }
+        // lane:mcprun: the host binds only the pin's read tools and enforces class, grant and
+        // trust per call inside the run; a write the script attempts refuses mcp_run_write_refused.
+        Intent::Run { server, script } => {
+            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+                Ok(pin) => pin,
+                Err(refusal) => return settled(Err(refusal)),
+            };
+            let body = to_raw_value(&json!({"server": server, "digest": pin.digest, "script": script}))?;
+            settled(host_op(host, HostOp::Run, workspace, role, body).await?)
+        }
+    }
+}
+
+/// The turn's pin for `server`: the journaled one, or a fresh `catalog` op journaled now.
+async fn pinned<J: StepJournal>(
+    journal: &J,
+    host: &McpHost,
+    run: &str,
+    turn: &str,
+    server: &str,
+    workspace: &Path,
+    role: &str,
+) -> Result<Result<Pin, HostRefusal>> {
+    let (r, t, s) = (run.to_owned(), turn.to_owned(), server.to_owned());
+    if let Some(pin) = journal.transact(move |db| read_pin(db, &r, &t, &s)).await? {
+        return Ok(Ok(pin));
+    }
+    let body = to_raw_value(&json!({"server": server, "refresh": false}))?;
+    let reply = match host_op(host.clone(), HostOp::Catalog, workspace.to_owned(), role.to_owned(), body).await? {
+        Ok(reply) => reply,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let catalog = match serde_json::from_str::<CatalogReply>(reply.get()) {
+        Ok(catalog) if catalog.server == server && catalog.tools.len() <= CATALOG_TOOLS_MAX => catalog,
+        Ok(_) => return Ok(Err(HostRefusal::host_failed("catalog", "catalog_reply_mismatch"))),
+        Err(error) => return Ok(Err(HostRefusal::host_failed("catalog", format!("catalog_reply_invalid: {error}")))),
+    };
+    let pin = Pin { server: catalog.server, identity: catalog.identity, digest: catalog.digest, tools: catalog.tools };
+    let (r, t) = (run.to_owned(), turn.to_owned());
+    let stored = journal.transact(move |db| record_pin(db, &r, &t, pin)).await?;
+    Ok(Ok(stored))
+}
+
+fn read_pin(db: &Connection, run: &str, turn: &str, server: &str) -> Result<Option<Pin>> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT identity,digest,tools FROM mcp_catalog_pins WHERE run=?1 AND turn=?2 AND server=?3",
+            params![run, turn, server],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(identity, digest, tools)| {
+        Ok(Pin { server: server.to_owned(), identity, digest, tools: serde_json::from_str(&tools)? })
+    })
+    .transpose()
+}
+
+/// Journal the turn's pin once (`mcp.catalog.pinned`); a pin already journaled wins.
+fn record_pin(db: &mut Connection, run: &str, turn: &str, pin: Pin) -> Result<Pin> {
+    let tx = db.transaction()?;
+    if let Some(existing) = read_pin(&tx, run, turn, &pin.server)? {
+        tx.commit()?;
+        return Ok(existing);
+    }
+    let cause: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(cause),0) FROM mcp_host_calls WHERE run=?1 AND turn=?2",
+        params![run, turn],
+        |row| row.get(0),
+    )?;
+    let seq = crate::journal::append_explicit(
+        &tx,
+        run,
+        CATALOG_PINNED,
+        cause,
+        // Names and classes only, never schemas (schemas come from `describe`).
+        json!({"server": pin.server, "identity": pin.identity, "digest": pin.digest, "tools": pin.tools}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Turn(turn),
+            subject: SubjectId::Turn(turn),
+            turn: Some(turn),
+            kind_version: 1,
+        },
+    )?;
+    tx.execute(
+        "INSERT INTO mcp_catalog_pins(run,turn,server,identity,digest,tools,seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![run, turn, pin.server, pin.identity, pin.digest, serde_json::to_string(&pin.tools)?, seq],
+    )?;
+    tx.commit()?;
+    Ok(pin)
+}
+
+/// Settle one host-phase call: `mcp.call.settled` carries the output digest and size only.
+fn settle(
+    tx: &Transaction,
+    key: &StepKey<'_>,
+    call_id: &str,
+    output: &str,
+    server: Option<&str>,
+    tool: Option<&str>,
+    op: HostOp,
+) -> Result<()> {
+    let cause: i64 = tx.query_row(
+        "SELECT cause FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+        params![key.run, key.turn, key.step, call_id],
+        |row| row.get(0),
+    )?;
+    crate::journal::append_explicit(
+        tx,
+        key.run,
+        CALL_SETTLED,
+        cause,
+        json!({"step": key.step, "call_id": call_id, "op": op.as_str(), "server": server, "tool": tool,
+               "output_digest": hex(output.as_bytes()), "bytes": output.len()}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Tool(call_id),
+            subject: SubjectId::Tool(call_id),
+            turn: Some(key.turn),
+            kind_version: 1,
+        },
+    )?;
+    record_call_settled(tx, key, call_id, output)
+}
+
+/// The digest-bound body of an approval-gated MCP write.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteBody {
+    pub(crate) server: String,
+    pub(crate) identity: String,
+    pub(crate) tool: String,
+    pub(crate) arguments: Box<RawValue>,
+    pub(crate) summary: serde_json::Value,
+    pub(crate) catalog_digest: String,
+    /// The role class whose grants the host enforces at delivery.
+    pub(crate) role: String,
+    pub(crate) workspace: PathBuf,
+}
+
+fn propose_write(
+    tx: &Transaction,
+    key: &StepKey<'_>,
+    request: &HostRequest,
+    pin: &Pin,
+    tool: &str,
+    arguments: Box<RawValue>,
+) -> Result<()> {
+    let identity = key.identity(tx)?;
+    let cause: i64 = tx.query_row(
+        "SELECT cause FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+        params![key.run, key.turn, key.step, request.call_id],
+        |row| row.get(0),
+    )?;
+    let id = effect_id(&identity, key.step, &request.call_id);
+    let effect = format!("mcp-call-{}", &id[..32]);
+    let summary = ApprovalSummary::McpCall {
+        server: pin.server.clone(),
+        tool: tool.to_owned(),
+        arguments: preview(arguments.get()),
+    };
+    let body = WriteBody {
+        server: pin.server.clone(),
+        identity: pin.identity.clone(),
+        tool: tool.to_owned(),
+        arguments,
+        summary: approval_summary::to_value(&summary)?,
+        catalog_digest: pin.digest.clone(),
+        role: request.role.clone(),
+        workspace: request.workspace.clone(),
+    };
+    let proposed = crate::effect_delivery::propose(
+        tx,
+        key.run,
+        ProposalInput {
+            cause,
+            origin: ProposalOrigin::Turn { id: key.turn, actor: &request.actor },
+            action: Action::McpCall,
+            before: None,
+            effect,
+            name: format!("mcp-call-{}.json", &id[..32]),
+            content: serde_json::to_string_pretty(&body)?,
+        },
+    );
+    match proposed {
+        Ok(receipt) => record_awaiting_approval(tx, key, &request.call_id, &receipt.effect),
+        Err(error) => match crate::tool_registry::effect_domain_code(&error) {
+            Some(code) => {
+                let output = ToolOutput::Refused { code, refusal: None }.encode();
+                settle(tx, key, &request.call_id, &output, Some(&pin.server), Some(tool), HostOp::Call)
+            }
+            None => Err(error),
+        },
+    }
+}
+
+/// A one-line, bounded preview of the exact arguments; the card body shows them whole.
+fn preview(arguments: &str) -> String {
+    let mut line: String = arguments.chars().filter(|c| !c.is_control()).take(SUMMARY_CHARS_MAX).collect();
+    if arguments.chars().count() > SUMMARY_CHARS_MAX {
+        line.push('…');
+    }
+    line
+}
+
+/// Delivery of an approved `Action::McpCall`: the host `call` op with the pinned digest.
+/// A pre-send refusal settles refused; anything else leaves the write in doubt, and an
+/// in-doubt write is never retried automatically (delivery reconciles it as a lookup).
+pub(crate) fn deliver(source: &HostSource, body: &str) -> Result<Box<RawValue>, ApplyFailure> {
+    let body: WriteBody = serde_json::from_str(body)
+        .context("mcp_write_body_invalid")
+        .map_err(ApplyFailure::Refused)?;
+    let host = source.resolve().map_err(|refusal| ApplyFailure::Refused(refusal.into()))?;
+    let request = to_raw_value(&json!({"server": body.server, "tool": body.tool, "arguments": body.arguments,
+                                       "digest": body.catalog_digest, "class": ToolClass::Write}))
+        .context("mcp_write_request")
+        .map_err(ApplyFailure::Refused)?;
+    match host.run(HostOp::Call, &body.workspace, &body.role, &request) {
+        Ok(reply) => Ok(reply),
+        Err(refusal) if refusal.code.pre_send() => Err(ApplyFailure::Refused(refusal.into())),
+        Err(refusal) => Err(ApplyFailure::InDoubt(refusal.into())),
+    }
+}
+
+/// The transcript target of a bridge call (`kind: "mcp"` rows): `server · tool`, or the search.
+pub(crate) fn transcript_target(name: &str, arguments: &str) -> String {
+    match intent(name, arguments) {
+        Some(Intent::Search { query, server }) => match server {
+            Some(server) => format!("{server} · search {query}"),
+            None => format!("search {query}"),
+        },
+        Some(Intent::Describe { server, tool }) => format!("{server} · describe {tool}"),
+        Some(Intent::Call { server, tool, .. }) => format!("{server} · {tool}"),
+        Some(Intent::Run { server, .. }) => format!("{server} · run"),
+        None => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[path = "mcp_bridge/tests.rs"]
+mod tests;

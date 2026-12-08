@@ -3,11 +3,40 @@
 import hashlib
 import html
 import json
+import math
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 from .rex_evidence import revision_lines
+
+
+def trial_scores(fact) -> list[float | int]:
+    """Finite numeric trial scores; anything else is not plotted."""
+    trials = fact.get("trials", []) if isinstance(fact, dict) else []
+    scores = []
+    for row in trials if isinstance(trials, list) else ():
+        if isinstance(row, dict):
+            value = row.get("reward", row.get("score"))
+            if type(value) in (float, int) and math.isfinite(value):
+                scores.append(value)
+    return scores
+
+
+def score_canvas(scores: list[float | int], nonce: str) -> str:
+    """The trial-score canvas (SYN-6297), shared by the live Rex canvas and pinned panels.
+
+    Only admitted numbers (``trial_scores``) are embedded in executable code.
+    """
+    if not scores:
+        return ""
+    return (
+        f'<canvas width="900" height="240" aria-label="Trial scores"></canvas>'
+        f'<script nonce="{nonce}">const a={json.dumps(scores, allow_nan=False)},'
+        'c=document.querySelector("canvas").getContext("2d"),lo=Math.min(...a),hi=Math.max(...a);'
+        'c.fillStyle="#29589c";a.forEach((v,i)=>{const x=10+i*880/Math.max(1,a.length-1),'
+        "y=225-210*(v-lo)/(hi-lo||1);c.beginPath();c.arc(x,y,3,0,2*Math.PI);c.fill()});</script>"
+    )
 
 
 def open_canvas(client, source, view, revision, trial=None):
@@ -31,27 +60,16 @@ def open_canvas(client, source, view, revision, trial=None):
             except (OSError, ValueError, ConnectionError):
                 self.send_error(403)
                 return
-            fact = json.loads("\n".join(lines))
-            trials = fact.get("trials", [])
-            scores = []
-            for row in trials if isinstance(trials, list) else ():
-                if isinstance(row, dict):
-                    value = row.get("reward", row.get("score"))
-                    if type(value) in (float, int):
-                        scores.append(value)
+            try:
+                fact = json.loads("\n".join(lines))
+            except ValueError:
+                self.send_error(502, "Evidence revision is not valid JSON")
+                return
+            scores = trial_scores(fact)
             title = html.escape(heading)
-            # Only admitted numbers are embedded in executable code.
             body = (
                 f"<!doctype html><meta charset=utf-8><title>{title}</title><h1>{title}</h1>"
-                + (
-                    f'<canvas width="900" height="240" aria-label="Trial scores"></canvas>'
-                    f'<script nonce="{nonce}">const a={json.dumps(scores, allow_nan=False)},'
-                    'c=document.querySelector("canvas").getContext("2d"),lo=Math.min(...a),hi=Math.max(...a);'
-                    'c.fillStyle="#29589c";a.forEach((v,i)=>{const x=10+i*880/Math.max(1,a.length-1),'
-                    "y=225-210*(v-lo)/(hi-lo||1);c.beginPath();c.arc(x,y,3,0,2*Math.PI);c.fill()});</script>"
-                    if scores
-                    else ""
-                )
+                + score_canvas(scores, nonce)
                 + "<pre>"
                 + html.escape("\n".join(lines))
                 + "</pre>"

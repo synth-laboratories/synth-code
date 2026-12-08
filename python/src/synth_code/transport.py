@@ -14,13 +14,14 @@ from select import select
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
+from .limits import LIMITS
 from .runtime_refusal import runtime_unreachable
 
-REQUEST_BYTES = 65_536
-RESPONSE_BYTES = 2_000_000
-PENDING_LIMIT = 8
-PUSH_LIMIT = 256
-PUSH_BYTES = 8_000_000
+REQUEST_BYTES = LIMITS.transport_request_bytes_max
+RESPONSE_BYTES = LIMITS.transport_response_bytes_max
+PENDING_LIMIT = LIMITS.transport_pending_max
+PUSH_LIMIT = LIMITS.transport_push_frames_max
+PUSH_BYTES = LIMITS.transport_push_bytes_max
 
 # The helper's cwd is private. Transfer the connected descriptor to the
 # parent once so the helper never reads a command or a viewer credential.
@@ -90,7 +91,7 @@ def _connect(address):
         finally:
             parent.close()
             try:
-                process.wait(timeout=1)
+                process.wait(timeout=LIMITS.transport_child_exit_seconds)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()

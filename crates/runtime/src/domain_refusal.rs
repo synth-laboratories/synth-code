@@ -50,6 +50,7 @@ domain_refusal_codes! {
     UiRevisionConflict => ("ui_revision_conflict", Admission),
     ViewRevisionConflict => ("view_revision_conflict", Admission),
     ViewRevisionExhausted => ("view_revision_exhausted", Admission),
+    ViewLayoutUnreadable => ("view_layout_unreadable", Admission),
     ViewUndoEmpty => ("view_undo_empty", Admission),
     ViewComposerProtected => ("view_composer_protected", Admission),
     ViewApprovalProtected => ("view_approval_protected", Admission),
@@ -83,15 +84,20 @@ domain_refusal_codes! {
     InvalidSwarmRequest => ("invalid_swarm_request", Request),
     CoreEditRequired => ("core_edit_required", Admission),
     WakeIdentityConflict => ("wake_identity_conflict", Admission),
+    WakeKeyEmpty => ("wake_key_empty", Request),
+    WakeRoleUnknown => ("wake_role_unknown", Admission),
+    WakeKeyReserved => ("wake_key_reserved", Request), // lane:advisorfollow
     HillclimbWakeReservationRequired => ("hillclimb_wake_reservation_required", Admission),
     UnknownNotification => ("unknown_notification", Admission),
     OpenAgentRequired => ("open_agent_required", Admission),
+    ContextDocMissing => ("context_doc_missing", Admission), // lane:context
     InvalidMessageText => ("invalid_message_text", Request),
     InvalidMessageTarget => ("invalid_message_target", Request),
     MessagePermissionDenied => ("message_permission_denied", Admission),
     TurnNotSteerable => ("turn_not_steerable", Admission),
     LegacyAgentEnvelope => ("legacy_agent_envelope", Request),
     AgentMailboxFull => ("agent_mailbox_full", Admission),
+    AgentAssignmentLimit => ("agent_assignment_limit", Admission),
     NodeRequired => ("node_required", Admission),
     TargetNotFound => ("target_not_found", Admission),
     TargetAccessDenied => ("target_access_denied", Admission),
@@ -228,12 +234,18 @@ domain_refusal_codes! {
     ViewerLimit => ("viewer_limit", Admission),
     ViewerRevoked => ("viewer_revoked", Admission),
     WakeBudgetExhausted => ("wake_budget_exhausted", Admission),
+    TemperConfigInvalid => ("temper_config_invalid", Request), // lane:limits
+    TemperConfigOutOfBounds => ("temper_config_out_of_bounds", Request), // lane:limits
     WakePredicateUnsatisfied => ("wake_predicate_unsatisfied", Admission),
     WorkerBranchRequired => ("worker_branch_required", Admission),
     WorkspaceWriteUnsupported => ("workspace_write_unsupported", Admission),
     PluginMemoryUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:memory"),
+    PluginSubagentsUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:subagents"), // lane:pubedition
     PluginSkillsUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:skills"),
     PluginHillclimbUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:hillclimb"),
+    InvalidGlyphRegistration => ("invalid_glyph_registration", Request), // lane:glyph2
+    GlyphSourceAlreadyRegistered => ("glyph_source_already_registered", Admission), // lane:glyph2
+    InvalidMemoryRead => ("invalid_memory_read", Request), // SYN-6247
 }
 
 #[derive(Debug)]

@@ -327,7 +327,7 @@ mod tests {
             .err()
             .ok_or_else(|| anyhow::anyhow!("protected tool {id} was grouped"))?;
             assert_eq!(refused.to_string(), "activity_group_routine_tool_required");
-            assert_eq!(view::committed_revision(&tx)?, None);
+            assert_eq!(view::committed_revision(&tx, "run")?, None);
         }
         let change = |tools| {
             serde_json::from_value::<engine_core::view_state::Change>(
@@ -345,7 +345,7 @@ mod tests {
             None,
         );
         assert_eq!(agent_groups.len(), 1);
-        assert_eq!(view::committed_revision(&tx)?, None);
+        assert_eq!(view::committed_revision(&tx, "run")?, None);
         let grouped = view::ui_manage_in_tx(
             &tx,
             "run",
@@ -359,7 +359,7 @@ mod tests {
             }])
         );
         tx.rollback()?;
-        assert_eq!(view::committed_revision(&db)?, None);
+        assert_eq!(view::committed_revision(&db, "run")?, None);
         Ok(())
     }
 }

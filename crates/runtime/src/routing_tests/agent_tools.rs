@@ -21,7 +21,7 @@ fn inkling_fixture() -> Result<Connection> {
     request(&mut db, json!({"op":"start"}))?;
     request(
         &mut db,
-        json!({"op":"configure","profile":{"protocol":1,"core":PROVIDER,"side":PROVIDER,"wake":"manual","turn_limit":12}}),
+        json!({"op":"configure","profile":{"protocol":1,"core":PROVIDER,"side":PROVIDER,"wake":"manual"}}),
     )?;
     reserve_provider_turn(&mut db, "core-turn", "core", PROVIDER)?;
     Ok(db)

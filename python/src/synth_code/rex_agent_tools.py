@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .limits import LIMITS
 from .native import installed_runtime
 from .research_jobs import Job
 from .rex_lua import RexLuaRefused, _binding_path, _jobs, _read_binding, _select_trial
@@ -27,6 +28,16 @@ async def _stop(process):
         except TimeoutError:
             process.kill()
             await process.wait()
+
+
+def pick_items(title, choices):
+    """The Rex picker items for `choices`; refuses a title or choice set outside the caps."""
+    if not 1 <= len(choices) <= LIMITS.rex_pick_choices_max or not all(
+        1 <= len(value) <= LIMITS.rex_pick_choice_chars_max and value.isprintable()
+        for value in [title, *choices]
+    ):
+        raise ValueError("Invalid Rex picker title or choices")
+    return [{"id": str(index), "title": value} for index, value in enumerate(choices)]
 
 
 def server(client, session, block):
@@ -90,14 +101,7 @@ def server(client, session, block):
     async def prompt_pick(title: str, choices: list[str]) -> dict:
         """Ask the Rex operator to choose one supplied option."""
         authorize()
-        if not 1 <= len(choices) <= 32 or not all(
-            1 <= len(value) <= 128 and value.isprintable()
-            for value in [title, *choices]
-        ):
-            raise ValueError("Invalid Rex picker title or choices")
-        items = [
-            {"id": str(index), "title": value} for index, value in enumerate(choices)
-        ]
+        items = pick_items(title, choices)
         process = await asyncio.create_subprocess_exec(
             "rex",
             "--autostart=false",
@@ -163,7 +167,7 @@ def server(client, session, block):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=os.environ | {"REX_BLOCK": block},
-                limit=4096,
+                limit=LIMITS.rex_tunnel_url_line_bytes_max,
             )
             try:
                 url = (

@@ -28,9 +28,9 @@ import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from enum import StrEnum
 from functools import cache
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -38,6 +38,7 @@ import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from .edition import beta_env
+from .limits import LIMITS
 from .synth_extra import SynthExtraMissing
 
 if TYPE_CHECKING:
@@ -46,9 +47,9 @@ if TYPE_CHECKING:
 __all__ = [
     "AuthorityRefusal",
     "AuthorityRefused",
+    "SynthAuthority",
     "default_credential_file",
     "sdk_error",
-    "SynthAuthority",
 ]
 
 
@@ -131,19 +132,19 @@ class SynthAuthority:
     oauth_override: str | None = None
 
     @property
-    def DEFAULT_BASE_URL(self) -> str:  # noqa: N802 - mirrors the SDK constant
+    def DEFAULT_BASE_URL(self) -> str:
         return _sdk().DEFAULT_BASE_URL
 
     @property
-    def DEFAULT_OAUTH_BASE_URL(self) -> str:  # noqa: N802
+    def DEFAULT_OAUTH_BASE_URL(self) -> str:
         return _sdk().DEFAULT_OAUTH_BASE_URL
 
     @property
-    def DEVICE_CLIENT_ID(self) -> str:  # noqa: N802
+    def DEVICE_CLIENT_ID(self) -> str:
         return _sdk().DEVICE_CLIENT_ID
 
     @property
-    def DEVICE_GRANT_TYPE(self) -> str:  # noqa: N802
+    def DEVICE_GRANT_TYPE(self) -> str:
         return _sdk().DEVICE_GRANT_TYPE
 
     @classmethod
@@ -208,7 +209,7 @@ class SynthAuthority:
         try:
             value = json.loads(text)
             if not isinstance(value, dict):
-                raise ValueError("expected object")
+                raise ValueError("expected object")  # noqa: TRY004 - a malformed payload is a ValueError the except below maps to its typed refusal
             return _records().validate_python(value, strict=True)
         except ValueError as error:
             # Never echo the content: it holds tokens. Only the error class.
@@ -249,7 +250,7 @@ class SynthAuthority:
         if record is None:
             return
         oauth = self.oauth_base(base)
-        with httpx.Client(timeout=30, follow_redirects=False) as client:
+        with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client:
             metadata = self.discover(client, oauth)
             try:
                 response = client.post(
@@ -308,7 +309,7 @@ class SynthAuthority:
                 cause="stored credential has no refresh token; sign in again",
             )
         oauth = self.oauth_base(base)
-        with httpx.Client(timeout=30, follow_redirects=False) as client:
+        with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client:
             metadata = sdk.discover(client, oauth)
             try:
                 response = client.post(

@@ -23,4 +23,6 @@ The agent can read files, count bytes, and propose file creation or
 replacement. You approve each write. Use `/exit` to detach, then run
 `synth-code --workspace "$PWD" attach` to reopen the same workspace.
 
+To let the agent use Linear or another MCP server, see [MCP servers](docs/MCP.md).
+
 [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)

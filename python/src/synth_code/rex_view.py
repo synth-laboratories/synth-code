@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from .history import events
+from .limits import LIMITS
 
 
 def show(client, seq, session, block):
@@ -42,7 +43,7 @@ def show(client, seq, session, block):
             str(seq),
         ],
         text=True,
-        timeout=10,
+        timeout=LIMITS.rex_view_attach_timeout_seconds,
     )
     return {
         "run": client.run,
@@ -120,7 +121,7 @@ def _rex_output(argv, environment, *, stage):
             ["rex", "--autostart=false", *argv],
             env=environment,
             capture_output=True,
-            timeout=8,
+            timeout=LIMITS.rex_view_cli_timeout_seconds,
             check=False,
         )
     except subprocess.TimeoutExpired as error:
@@ -346,51 +347,84 @@ def job_action(
 
 
 def _list_jobs(client, workspace: Path, anchor: dict) -> dict:
-    from .research_jobs import Job
-
+    """List owned jobs; one unreadable job directory becomes a typed error row."""
     jobs = []
-    for directory in (client.state / "research-jobs").glob("*"):
+    errors = []
+    for directory in sorted((client.state / "research-jobs").glob("*")):
         if not (directory / "rex-block.json").is_file():
             continue
+        try:
+            row = _job_row(client, workspace, anchor, directory)
+        except RexJobRefused as refusal:
+            errors.append({"directory": directory.name, **refusal.payload()})
+            continue
+        if row is not None:
+            jobs.append(row)
+    return {"jobs": sorted(jobs, key=lambda job: job["operation"]), "errors": errors}
+
+
+def _job_row(client, workspace: Path, anchor: dict, directory: Path) -> dict | None:
+    from .research_jobs import Job
+
+    try:
         request = json.loads((directory / "request.json").read_bytes())
         if (
             request["run"] != client.run
             or Path(request["workspace"]) != workspace.resolve()
         ):
-            continue
+            return None
         job = Job(client.state, client.run, workspace, request["operation"])
         if directory.resolve() != job.directory:
             raise RexJobRefused("rex_job_binding_invalid", "list")
         block = job.read("rex-block")
         if block["session_id"] != anchor["session_id"]:
-            continue
+            return None
         status = job.status()
-        jobs.append(
-            {
-                "operation": status["operation"],
-                "job": status["job"],
-                "state": status["state"],
-                **block,
-            }
-        )
-    return {"jobs": sorted(jobs, key=lambda job: job["operation"])}
+        return {
+            "operation": status["operation"],
+            "job": status["job"],
+            "state": status["state"],
+            **block,
+        }
+    except RexJobRefused:
+        raise
+    # The on-disk job record is untrusted input: any decode fault is a row refusal.
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RexJobRefused(
+            "rex_job_record_invalid", "list", cause=type(error).__name__
+        ) from error
 
 
 def _native_job_runner(anchor_block: str | None):
-    import os
-
     from .native import NativeRuntimeRefused, installed_runtime
 
-    environment = os.environ.copy()
-    if anchor_block is not None:
-        environment["REX_BLOCK"] = anchor_block
     try:
         runtime = installed_runtime()
     except NativeRuntimeRefused as error:
         raise RexJobRefused(error.code, "runtime") from error
+    return _job_runner(runtime.path, anchor_block)
+
+
+# Refusal codes are closed snake_case identifiers, never free text.
+_REFUSAL_CODE_MAX = LIMITS.rex_refusal_code_chars_max
+
+
+def _refusal_code(receipt: object, action: str) -> str:
+    """Read ``error.code`` from a failed native reply, or refuse the reply as invalid."""
+    error = receipt.get("error") if isinstance(receipt, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(code, str) or not 0 < len(code) <= _REFUSAL_CODE_MAX:
+        raise RexJobRefused("rex_job_reply_invalid", action, cause="refusal_shape")
+    return code
+
+
+def _job_runner(runtime_path: str | Path, anchor_block: str | None):
+    environment = os.environ.copy()
+    if anchor_block is not None:
+        environment["REX_BLOCK"] = anchor_block
 
     def run(action: str, directory: Path, *arguments: str):
-        command = [runtime.path, "rex-job", action, directory, *arguments]
+        command = [runtime_path, "rex-job", action, directory, *arguments]
         try:
             if action in {"tunnel", "remote-tunnel"}:
                 result = subprocess.run(command, env=environment, check=False)
@@ -398,7 +432,7 @@ def _native_job_runner(anchor_block: str | None):
                     raise SystemExit(result.returncode)
                 return None
             result = subprocess.run(
-                command, capture_output=True, env=environment, check=False, timeout=12
+                command, capture_output=True, env=environment, check=False, timeout=LIMITS.rex_view_job_action_timeout_seconds
             )
         except subprocess.TimeoutExpired as error:
             raise RexJobRefused("rex_job_in_doubt", action) from error
@@ -409,7 +443,7 @@ def _native_job_runner(anchor_block: str | None):
         except ValueError as error:
             raise RexJobRefused("rex_job_reply_invalid", action) from error
         if result.returncode:
-            raise RexJobRefused(receipt["error"]["code"], action)
+            raise RexJobRefused(_refusal_code(receipt, action), action)
         return receipt
 
     return run

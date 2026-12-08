@@ -69,11 +69,42 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::run_facts::SCHEMA)?;
     tx.execute_batch(crate::provider_approval::SCHEMA)?;
     tx.execute_batch(crate::turn_settlement::ADAPTER_CUSTODY_SCHEMA)?;
-    tx.execute_batch(crate::turn_steps::SCHEMA)?;
+    crate::turn_steps::initialize(&tx)?;
     crate::input_queue::initialize(&tx)?;
     crate::surface::initialize(&tx)?;
     tx.execute_batch(crate::history::SCHEMA)?;
     crate::history::install_job_notices(&tx)?;
+    // Migration step profile_v1 (lane:profile): versioned agent definitions.
+    tx.execute_batch(crate::profile_agents::store::SCHEMA)?;
+    // Migration step `wakes_v1` (SYN-6423): the general wake journal.
+    tx.execute_batch(crate::wakes::SCHEMA)?;
+    // lane:monitors migration step `monitors_v1` (SYN-6424).
+    tx.execute_batch(crate::monitors::SCHEMA)?;
+    // lane:context migration step `context_v1` (SYN-6435): the docs each stepped turn used.
+    tx.execute_batch(crate::turn_context::docs::SCHEMA)?;
+    // Migration step `playbooks_v1` (lane:playbook, SYN-6432).
+    tx.execute_batch(crate::playbooks::SCHEMA)?;
+    // lane:traces migration step `model_io_v1` (SYN-6433): eval-mode model I/O capture.
+    crate::model_io::initialize(&tx)?;
+    // lane:glyph migration step `glyph_v1` (SYN-6431): Glyph bridge sources, cursors, windows.
+    tx.execute_batch(crate::glyph_bridge::SCHEMA)?;
+    // lane:visualizer migration step `visualizer_v1` (SYN-6428): live side-agent panels.
+    tx.execute_batch(crate::agent_tools::panel::SCHEMA)?;
+    // Migration step `playbook2_v1` (lane:playbook2, SYN-6432): the playbook revision a turn used.
+    tx.execute_batch(crate::turn_context::docs::PLAYBOOK_SCHEMA)?;
+    // Migration step `profile_turn_limit_retired` (SYN-6436).
+    tx.execute_batch(crate::profiles::RETIRE_TURN_LIMIT)?;
+    // Migration step `glyph_lifecycle_v1` (lane:advfail, SYN-6427): a source's last run lifecycle.
+    crate::glyph_bridge::migrate_lifecycle(&tx)?;
+    // Migration step `mcp_bridge_v1` (lane:mcpbridge, SYN-6466): MCP host requests and catalog pins.
+    tx.execute_batch(crate::mcp_bridge::SCHEMA)?;
+    // Migration step `mcp_run_v1` (lane:mcprun, SYN-6466): `mcp_host_calls.op` admits `run`.
+    crate::mcp_bridge::migrate_run_op(&tx)?;
+    // Migration step `mcp_integ_v1` (lane:mcpinteg, SYN-6466): the turn's journaled MCP server line.
+    tx.execute_batch(crate::mcp_bridge::servers_line::SCHEMA)?;
+    // Migration step `step_inbox_v1` (lane:steerstep, SYN-6469): step-boundary inbox deliveries.
+    tx.execute_batch(crate::step_inbox::SCHEMA)?;
+    tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)
     if version != JOURNAL_VERSION {
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", JOURNAL_VERSION)?;

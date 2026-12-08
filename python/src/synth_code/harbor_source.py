@@ -13,6 +13,7 @@ from synth_code_plugins._sdk.contracts import Health
 from . import plugin_commands
 from .client import bound_workspace
 from .harbor_runtime_projection import project_runtime_board
+from .limits import LIMITS
 
 JOB_REFERENCE = "harbor-job:"
 _JOB = re.compile(r"[a-f0-9]{32}")
@@ -21,7 +22,7 @@ _REPLY_FIELDS = {
     "reattach": {"job", "state", "counts"},
     "follow": {"job", "rollouts", "counts"},
 }
-_SNAPSHOT_ATTEMPTS = 3
+_SNAPSHOT_ATTEMPTS = LIMITS.harbor_source_snapshot_attempts
 
 
 def live_feed(client, endpoint: str):

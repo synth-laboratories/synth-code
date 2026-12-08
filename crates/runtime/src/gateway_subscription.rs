@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     history_contract::DurableEvent, stream::PublicEvent, surface::NoticeDelivery,
-    turn_live::LiveFrame,
+    turn_live::{LiveFrame, LiveReceiver},
 };
 use serde::{Deserialize, Serialize, Serializer};
 #[expect(
@@ -197,7 +197,9 @@ impl Subscription {
         // Subscribe before reading the initial head. A change racing with this
         // snapshot remains visible to the tailer after capped backfill.
         let hints = gateway.hints.subscribe();
-        let live = (viewer.is_none() && selection.is_none()).then(|| gateway.live.subscribe());
+        let live = (viewer.is_none() && selection.is_none())
+            .then(|| gateway.live.subscribe(&run))
+            .transpose()?;
         let (live_cursor, snapshots) = if live.is_some() {
             gateway.live.snapshot(&run)?
         } else {
@@ -324,7 +326,7 @@ struct Feed {
     run: String,
     viewer: Option<String>,
     hints: watch::Receiver<()>,
-    live: Option<broadcast::Receiver<LiveFrame>>,
+    live: Option<LiveReceiver>,
     live_cursor: u64,
     snapshots: VecDeque<LiveFrame>,
     pending_live: Option<LiveFrame>,
@@ -426,7 +428,7 @@ impl Feed {
     }
 
     async fn surface_frame(&mut self, notice: crate::surface::Notice) -> Result<Option<LivePush>> {
-        if let (crate::surface::Notice::ViewChanged(_), Some(selection)) =
+        if let (crate::surface::Notice::ViewChanged { .. }, Some(selection)) =
             (&notice, &self.selection)
         {
             let view =
@@ -498,8 +500,8 @@ impl Feed {
             self.pending_live = Some(frame);
             return Ok(true);
         }
-        // Skip other runs and already snapshotted frames without letting a
-        // producer on another run monopolize this subscriber task.
+        // Skip already snapshotted frames without letting a fast producer
+        // monopolize this subscriber task.
         for _ in 0..crate::budgets::LIMITS.live_frames {
             let Some(receiver) = self.live.as_mut() else {
                 break;
@@ -618,9 +620,9 @@ async fn surface_notice(
     }
 }
 
-async fn live_frame<T: Clone>(
-    live: &mut Option<broadcast::Receiver<T>>,
-) -> Result<T, broadcast::error::RecvError> {
+async fn live_frame(
+    live: &mut Option<LiveReceiver>,
+) -> Result<LiveFrame, broadcast::error::RecvError> {
     match live {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,

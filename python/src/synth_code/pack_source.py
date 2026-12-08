@@ -14,10 +14,13 @@ from synth_code_plugins._sdk.contracts import (
     Density,
     Refusal,
     RefusalCode,
+    SourceProducer,
 )
 from synth_code_plugins._sdk.job_binding import JobAnchor
 from synth_code_plugins._sdk.push import publish
 from synth_code_plugins._sdk.tools import packs
+
+from .glyph_registration import local_glyph_path, register_glyph_source
 
 
 def attach_source(
@@ -29,6 +32,7 @@ def attach_source(
     source_spec: str | None = None,
     turn: str | None = None,
     tool_id: str | None = None,
+    journal_projection: bool = False,
 ) -> None:
     if (turn is None) != (tool_id is None):
         raise ValueError("Source launch pins require both --turn and --tool-id")
@@ -91,6 +95,9 @@ def attach_source(
         else None
     )
     with _stop_signals(), _feed_claim(client, source):
+        glyph_path = _glyph_producer_path(pack.manifest, endpoint, journal_projection)
+        if glyph_path is not None:
+            register_glyph_source(client, source, glyph_path)
         adapter = pack.follow
         if plugin == "harbor" and endpoint is not None:
             from .harbor_source import JOB_REFERENCE, live_feed
@@ -99,6 +106,19 @@ def attach_source(
                 adapter = live_feed(client, endpoint)
                 endpoint = None
         publish(client, pack, source, endpoint, adapter, anchor=anchor)
+
+
+def _glyph_producer_path(manifest, endpoint, journal_projection):
+    """The local Glyph producer path this feed follows, or ``None``.
+
+    Producers are plugin data: a source declares ``producer = "glyph"`` in its
+    ``plugin.toml``; a feed without a source specification follows the pack's first source.
+    The journal projection is excluded: the bridge would journal the journal back into itself.
+    """
+    followed = manifest.sources[0] if manifest.sources else None
+    if journal_projection or followed is None or followed.producer is not SourceProducer.GLYPH:
+        return None
+    return local_glyph_path(endpoint)
 
 
 def _stop_feed(signum, frame):

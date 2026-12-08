@@ -8,10 +8,12 @@ import ipaddress
 import json
 import os
 import stat
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
+from synth_code.limits import LIMITS
 from synth_code_plugins._sdk.contracts import (
     ContractError,
     Health,
@@ -24,6 +26,8 @@ from .canvas import canvas
 _DOCUMENT_BYTES_MAX = 256 * 1024
 _EVENT_BYTES_MAX = 64 * 1024
 _TERMINAL = frozenset({"completed", "cancelled", "failed"})
+# An SSE comment line (`: heartbeat`): the daemon is alive and has no new event.
+_COMMENT = b":"
 
 
 class Daemon:
@@ -66,7 +70,8 @@ class Daemon:
         finally:
             gateway.close()
 
-    def events(self, after: int) -> Iterator[int]:
+    def events(self, after: int) -> Iterator[int | None]:
+        """Event cursors as they arrive; ``None`` for a daemon keepalive (an SSE comment)."""
         gateway = self._connect()
         try:
             gateway.request(
@@ -89,6 +94,9 @@ class Daemon:
                     return
                 if len(line) > _EVENT_BYTES_MAX:
                     raise ValueError("Hillclimb event exceeds its frame budget")
+                if line.startswith(_COMMENT):
+                    yield None
+                    continue
                 if line.startswith(b"id:"):
                     identity = int(line[3:])
                 if not line.strip() and identity is not None:
@@ -100,7 +108,8 @@ class Daemon:
             gateway.close()
 
 
-def _project(source, gateway: Daemon, status: dict) -> bool:
+def _project(source, gateway: Daemon, status: dict) -> tuple[bool, Health]:
+    """Publish the run's snapshot; returns whether it is terminal and the health reported."""
     cursor = status["event_seq"]
     if type(cursor) is not int or not 0 <= cursor < 1 << 64:
         raise ValueError("Hillclimb status cursor is invalid")
@@ -118,8 +127,9 @@ def _project(source, gateway: Daemon, status: dict) -> bool:
             payload,
         )
     source.update(payload)
-    source.health(Health.IN_DOUBT if state == "in_doubt" else Health.CONNECTED)
-    return terminal
+    health = Health.IN_DOUBT if state == "in_doubt" else Health.CONNECTED
+    source.health(health)
+    return terminal, health
 
 
 def _recorded(source, endpoint: str) -> None:
@@ -172,7 +182,17 @@ def _recorded(source, endpoint: str) -> None:
     source.health(Health.IN_DOUBT if state == "in_doubt" else Health.STALE)
 
 
-def follow(source, endpoint: str | None) -> None:
+def follow(
+    source, endpoint: str | None, *, clock: Callable[[], float] = time.monotonic
+) -> None:
+    """Follow the daemon until its run is terminal or its stream ends.
+
+    An idle run sends no frame, so the daemon would declare the feed silent
+    (``rust_source_silent_seconds``). The Hillclimb daemon writes an SSE comment
+    while idle; each one proves it alive, and the feed re-reports its last health
+    every ``source_heartbeat_seconds``. No keepalive, no heartbeat: a dead daemon
+    still lapses STALE (or the read times out with ERROR).
+    """
     if endpoint is None:
         raise ValueError("Hillclimb requires its daemon origin")
     if urlsplit(endpoint).scheme == "file":
@@ -180,16 +200,25 @@ def follow(source, endpoint: str | None) -> None:
         return
     gateway = Daemon(endpoint)
     status = gateway.document("/v1/status")
-    if _project(source, gateway, status):
+    terminal, health = _project(source, gateway, status)
+    if terminal:
         return
+    heard = clock()
     cursor = status["event_seq"]
     for sequence in gateway.events(cursor):
+        if sequence is None:
+            if clock() - heard >= LIMITS.source_heartbeat_seconds:
+                source.health(health)
+                heard = clock()
+            continue
         if sequence <= cursor:
             continue
         status = gateway.document("/v1/status")
         if status["event_seq"] < sequence:
             raise ValueError("Hillclimb status is behind its event cursor")
-        if _project(source, gateway, status):
+        terminal, health = _project(source, gateway, status)
+        if terminal:
             return
+        heard = clock()
         cursor = status["event_seq"]
     source.health(Health.STALE)

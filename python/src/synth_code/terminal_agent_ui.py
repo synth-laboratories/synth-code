@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from hashlib import blake2s
 from uuid import uuid4
 
 from . import ui_trace
 from .job_tray import JobRow
+from .limits import LIMITS
+from .omission import fit_rows, fit_tail, more_marker
 from .view import fit_cells, sanitize_text
 
 
@@ -58,7 +59,8 @@ class AgentUi:
             if self._trace_scope is None:
                 # All attaches in a recorded session share its trace file.
                 # Independent test cases use different files even if their fixture IDs match.
-                self._trace_scope = os.environ.get(ui_trace.TRACE_PATH) or uuid4().hex
+                sink = ui_trace.installed()
+                self._trace_scope = str(sink.path) if sink is not None else uuid4().hex
             identity = f"{self._trace_scope}\x1f{event.get('run', '')}\x1f{turn}".encode()
             turn_key = blake2s(identity, digest_size=16).hexdigest()
         else:
@@ -156,7 +158,7 @@ class AgentUi:
             for text in self.presentation.get("pills", {}).values()
         ]
         if len(rows) >= limit:
-            return rows[:limit]
+            return _fit_agent_rows(rows, limit)
         target = self._tool_target("expand") or self._follow_tool()
         if target:
             preview = ()
@@ -174,14 +176,21 @@ class AgentUi:
                     rows.extend(("muted", sanitize_text(line)) for line in preview[:limit])
                     break
         follow = self.presentation.get("follow")
-        if follow and follow["kind"] == "job" and (source := host.sources.get(follow["id"])):
-            if source.pack.manifest.id == "jobs":
-                job = JobRow.project(source.fact, source.live)
-                rows.append(("status", f"Agent · {job.summary}"))
-                rows.extend(("muted", sanitize_text(line)) for line in job.tail.splitlines()[-3:])
+        if (
+            follow
+            and follow["kind"] == "job"
+            and (source := host.sources.get(follow["id"]))
+            and source.pack.manifest.id == "jobs"
+        ):
+            job = JobRow.project(source.fact, source.live)
+            rows.append(("status", f"Agent · {job.summary}"))
+            tail, earlier = fit_tail(job.tail.splitlines(), LIMITS.agent_job_tail_lines)
+            if earlier:
+                rows.append(("muted", more_marker(earlier, "earlier lines")))
+            rows.extend(("muted", sanitize_text(line)) for line in tail)
         if compact:
             rows.extend(self.panels_rows(host, width, limit - len(rows), compact=True))
-        return rows[:limit]
+        return _fit_agent_rows(rows, limit)
 
     def panels_rows(self, host, width: int, limit: int, *, compact: bool = False) -> list:
         if limit <= 0 or not self.panels:
@@ -191,9 +200,16 @@ class AgentUi:
         for panel in self.panels.values():
             if len(rows) >= limit:
                 break
-            rows.append(("status", f"Agent · {panel['view']}"))
+            # The source names what the panel shows; a view id alone ("score") does not (live16-visfix).
+            rows.append(("status", f"Agent · {panel['view']} · {panel['source']}"))
             if size == 1:
                 continue
             lines = host.single(panel["view"], panel["source"], width, size - 1, compact=compact)
             rows.extend((line.style.value, line.text) for line in lines[:size - 1])
         return rows[:limit]
+
+
+def _fit_agent_rows(rows: list, limit: int) -> list:
+    """Cap agent rows at ``limit``; the last row says how many were left out (agent_rows_max)."""
+    shown, hidden = fit_rows(rows, limit)
+    return shown + ([("muted", more_marker(hidden))] if hidden else [])

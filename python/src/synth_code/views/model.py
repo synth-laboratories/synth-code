@@ -7,6 +7,8 @@ from enum import StrEnum
 
 from synth_glyph.widgets.model import Density, Health, Style, StyledLine
 
+from synth_code.limits import LIMITS
+
 __all__ = [
     "Capture",
     "CellLine",
@@ -89,17 +91,24 @@ class ViewMount:
     consumes: CursorBinding | None = None
     emits: CursorBinding | None = None
     full_rows: int | None = None
+    # The width the view keys its layout tier on, when the host's chrome makes the panel
+    # narrower than the terminal the user sees (the full-screen source viewer).
+    tier_columns: int | None = None
 
     def __post_init__(self) -> None:
         if self.full_rows is not None and (
             type(self.full_rows) is not int or not 1 <= self.full_rows < 2**32
         ):
             raise ValueError("full_rows must be a positive 32-bit integer")
+        if self.tier_columns is not None and (
+            type(self.tier_columns) is not int or not 0 <= self.tier_columns < 2**16
+        ):
+            raise ValueError("tier_columns must be a 16-bit nonnegative integer")
 
 
 
-_MAX_MOUNTS = 32
-_MAX_CURSORS = 64
+_MAX_MOUNTS = LIMITS.plugin_host_mounts_max
+_MAX_CURSORS = LIMITS.plugin_host_layout_cursors_max
 
 
 @dataclass(frozen=True, slots=True)

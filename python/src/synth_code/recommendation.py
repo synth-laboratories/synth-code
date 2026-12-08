@@ -9,6 +9,7 @@ import re
 
 from .client import Client
 from .history import events, paired_grade_events
+from .limits import LIMITS
 from .session import latest, revise
 
 __all__ = [
@@ -124,7 +125,7 @@ def recommend_next(client: Client, turn_id: str) -> dict:
 
 def recommendation_lines(report: dict) -> list[str]:
     """Present the leading evidence, action, active correction and any recorded choice."""
-    lines = [_describe(row) for row in report["evidence"][:5]]
+    lines = [_describe(row) for row in report["evidence"][: LIMITS.recommendation_evidence_rows]]
     remaining = len(report["evidence"]) - len(lines)
     if remaining:
         lines.append(f"{remaining} more paired seeds.")

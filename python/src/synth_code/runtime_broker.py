@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -27,27 +28,34 @@ from urllib.parse import quote
 from uuid import UUID
 
 from synth_code_plugins._sdk import runtime_ops
+from synth_code_plugins._sdk.backend_process import BackendRefused
 from synth_code_plugins._sdk.runtime_ops import (
     Operation,
     RuntimeOpRefused,
+)
+from synth_code_plugins._sdk.runtime_ops import (
     RuntimeRefusalCode as Code,
 )
 
-from synth_code_plugins._sdk.backend_process import BackendRefused
-
-from .runtime_registry import Endpoint, RuntimeRecord, RuntimeRegistry, open_private_sqlite
+from .limits import LIMITS
+from .runtime_registry import (
+    Endpoint,
+    RuntimeRecord,
+    RuntimeRegistry,
+    open_private_sqlite,
+)
 from .runtime_registry import Transport as EndpointTransport
 
 __all__ = ("HttpTransport", "Reply", "RuntimeBroker", "Transport")
 
 HARBOR_API_VERSION = "2026-10-30"
-_TIMEOUT_SECONDS = 5.0
+_TIMEOUT_SECONDS = LIMITS.runtime_broker_timeout_seconds
 # Live macOS (2026-12-05): a cold Harbor submit resolves its registry dataset inline and took
 # longer than 5 s; a timeout there is a lost reply (recoverable, but avoidable).
-_SUBMIT_TIMEOUT_SECONDS = 30.0
+_SUBMIT_TIMEOUT_SECONDS = LIMITS.runtime_broker_submit_timeout_seconds
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
-_EVENTS_LIMIT = 16
-_HARBOR_PAGE_SIZE = 8
+_EVENTS_LIMIT = LIMITS.runtime_broker_events_page
+_HARBOR_PAGE_SIZE = LIMITS.runtime_broker_harbor_page_size
 
 _CLAIMED = "claimed"
 _DISPATCHED = "dispatched"
@@ -66,7 +74,7 @@ _HARBOR_STATE = {
 class Reply:
     """One HTTP reply: status and at most ``MAX_REPLY_BYTES`` of body."""
 
-    __slots__ = ("status", "body")
+    __slots__ = ("body", "status")
 
     def __init__(self, status: int, body: bytes) -> None:
         self.status = status
@@ -330,7 +338,7 @@ def _harbor_rollout(item: object, stage: str) -> dict:
     rewards = item.get("rewards")
     if type(rewards) is dict:
         numbers = [
-            v for v in rewards.values() if type(v) in (int, float) and v == v
+            v for v in rewards.values() if type(v) is int or (type(v) is float and not math.isnan(v))
         ]
         reward = rewards.get("reward")
         if type(reward) in (int, float):
@@ -376,7 +384,6 @@ class RuntimeBroker:
         Op-level refusals come back as ``status: refused`` results. Registry refusals
         (``runtime_unregistered`` / ``runtime_revoked``) and ledger failures raise.
         """
-        stage = operation.op if operation.op in runtime_ops.OPS else "operation"
         try:
             # Re-validate the whole op (closed args, forbidden identity fields, verb mapping).
             op = runtime_ops.parse_operation(operation.to_json(), pack=pack, verb=verb)

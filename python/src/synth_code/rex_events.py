@@ -4,7 +4,9 @@ import json
 import os
 import subprocess
 
-_LIMIT = 1024 * 1024
+from .limits import LIMITS
+
+_LIMIT = LIMITS.rex_events_line_bytes_max
 
 
 def observation(row, session, block):
@@ -92,7 +94,7 @@ def follow(job, session, block):
         finally:
             process.terminate()
             try:
-                process.wait(timeout=3)
+                process.wait(timeout=LIMITS.rex_events_exit_seconds)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=3)
+                process.wait(timeout=LIMITS.rex_events_exit_seconds)

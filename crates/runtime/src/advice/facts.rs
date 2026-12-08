@@ -4,7 +4,7 @@ use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::Result;
 use engine_core::Timestamp;
 use engine_core::lifecycle::{Wake, WakeChange};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -179,12 +179,21 @@ pub(crate) fn wake_fired_for_turn(
         rusqlite::params![run, scheduled],
         |row| row.get(0),
     )?;
+    let (key, role, trigger) = claimed_wake(tx, run, id, scheduled)?;
     append_explicit(
         tx,
         run,
         WAKE_FIRED,
         claim,
-        json!({"wake_id":id,"scheduled":scheduled,"turn":id,"monitor_id":monitor_id}),
+        json!({
+            "key": key,
+            "role": role,
+            "trigger": trigger,
+            "wake_id": id,
+            "scheduled": scheduled,
+            "turn": id,
+            "monitor_id": monitor_id
+        }),
         FactMetadata {
             actor: ActorRef::Engine,
             cause: CauseRef::Turn(id),
@@ -193,6 +202,47 @@ pub(crate) fn wake_fired_for_turn(
             kind_version: 1,
         },
     )
+}
+
+/// The general `wake.fired` fields of a claimed job turn `id` (the shape `wakes::fire`
+/// journals and the TUI wire validates): an advice turn keys on its comparison and is
+/// triggered by its grade; a module turn keys on its id and is triggered by `scheduled`.
+fn claimed_wake(
+    tx: &Transaction<'_>,
+    run: &str,
+    id: &str,
+    scheduled: i64,
+) -> Result<(String, String, crate::wakes::Trigger)> {
+    // The turn row is written after the claim, so the role comes from what queued it:
+    // an advice turn's input target, a module turn's job row.
+    let advice: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT grade,revision FROM advice WHERE run=?1 AND id=?2",
+            rusqlite::params![run, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (key, role, kind, seq) = match advice {
+        Some((grade, rev)) => {
+            let key = super::comparison_key(tx, run, grade, &rev)?.unwrap_or_else(|| id.to_owned());
+            let kind: String = tx.query_row(
+                "SELECT kind FROM native_domain_events WHERE run=?1 AND seq=?2",
+                rusqlite::params![run, grade],
+                |row| row.get(0),
+            )?;
+            (key, super::delivery::queued_role(tx, run, id)?, kind, grade)
+        }
+        None => {
+            let (role, kind): (String, String) = tx.query_row(
+                "SELECT m.role,e.kind FROM module_jobs m JOIN events e ON e.run=m.run AND e.seq=?3 \
+                 WHERE m.run=?1 AND m.id=?2",
+                rusqlite::params![run, id, scheduled],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            (id.to_owned(), role, kind, scheduled)
+        }
+    };
+    Ok((key, role, crate::wakes::Trigger::Signal { kind, seq }))
 }
 
 pub(crate) const EVENT_GATED_WAKE: Wake = Wake::Scheduled { at: Timestamp(0) };

@@ -7,17 +7,31 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 from . import ui_trace
-from .approvals import ApprovalQueue, ApprovalsUnavailable
-from .edition import Edition, side_agents_available
+from .activity_grouping import AUTO_GROUP_PREFIX
+from .approvals import (
+    DECIDING_LABEL,
+    ApprovalQueue,
+    ApprovalsUnavailable,
+    Decided,
+    DecisionRequest,
+    DecisionResult,
+    run_decision,
+)
+from .client import Rejected
+from .edition import Edition, SubagentsPack, side_agents_available
 from .file_edit_facts import is_file_edit
+from .input_owner import APPROVAL_KEYS
 from .job_surface import JOB_PACKS, project_job
 from .job_tray import JobRow
+from .limits import LIMITS
 from .live_job_updates import LiveJobUpdates
 from .live_turns import submit, wake_after
+from .omission import fit_rows, more_marker
 from .plugin_host import SurfaceHost
 from .rex_protocol import ProgramStatus
 from .rex_tool_selection import RexToolSelection
@@ -25,6 +39,8 @@ from .rex_view import float_tool, job_action
 from .terminal_agent_ui import AgentUi
 from .terminal_notices import DesktopNotices
 from .tool_follow import ToolAction, ToolFollow, ToolRecords
+from .ui_worker import PENDING, CallKind, Failed, UiJob, UiWorker, WorkerBusy
+from .view import InputEventKind
 from .views import Extent, Slot, ViewFrame
 from .views.tiling import WIDE_COLUMNS
 
@@ -39,7 +55,37 @@ _LAYOUT_EVENTS = {
     "effect.settled",
     "turn.finished",
 }
-_SOURCE_REQUESTS_MAX = 4
+_SOURCE_REQUESTS_MAX = LIMITS.source_snapshot_requests_max
+
+
+def hidden_mounts_notice(mount_ids: list[str]) -> str:
+    """One muted row naming the mounts the router had no room to place."""
+    noun = "mount" if len(mount_ids) == 1 else "mounts"
+    return f"{len(mount_ids)} {noun} hidden · no room at this size · {', '.join(mount_ids)}"
+
+
+def hidden_mounts_badge(mount_ids: list[str]) -> str:
+    """The header badge naming how many mounts an approval, overlay, mode or menu is hiding."""
+    noun = "mount" if len(mount_ids) == 1 else "mounts"
+    return f"{len(mount_ids)} {noun} hidden" if mount_ids else ""
+
+
+def plugin_host_notices(host: SurfaceHost) -> list[str]:
+    """Muted rows for plugin-host cuts the owner must see: refused sources and dropped receipt pins."""
+    rows = []
+    if (refused := host.last_refused) is not None:
+        noun = "source" if host.sources_refused == 1 else "sources"
+        rows.append(
+            f"{host.sources_refused} {noun} refused · {refused.code} {refused.maximum}"
+            f" · every source is mounted or pinned · latest {refused.source}"
+        )
+    if evicted := host.receipt_pins_evicted:
+        noun = "pin" if evicted == 1 else "pins"
+        rows.append(
+            f"{evicted} older tool receipt {noun} dropped"
+            f" · plugin_host_receipt_pins_max {LIMITS.plugin_host_receipt_pins_max}"
+        )
+    return rows
 
 
 def _approval_event(kind: str) -> bool:
@@ -52,10 +98,52 @@ def _approval_event(kind: str) -> bool:
     return kind.startswith(("effect.", "approval.")) or kind == "turn.finished"
 
 
-def _fetch_approvals(client) -> ApprovalQueue:
+def _fetch_approvals(client, workspace) -> ApprovalQueue:
     queue = ApprovalQueue()
-    queue.sync(client)
+    queue.sync(client, workspace)
     return queue
+
+
+@dataclass(frozen=True, slots=True)
+class _InFlightDecision:
+    """An approve/deny running on the worker, with the trace facts of the key that started it."""
+
+    request: DecisionRequest
+    job: UiJob[DecisionResult]
+    source: str
+    key: str
+    input_kind: InputEventKind
+
+
+def _inline(fn, *args, **kwargs) -> Future:
+    """Submitter that runs on the caller's thread: for headless callers and tests only."""
+    future: Future = Future()
+    try:
+        future.set_result(fn(*args, **kwargs))
+    except Exception as error:  # noqa: BLE001 - handed to UiJob.outcome, which classifies or re-raises it
+        future.set_exception(error)
+    return future
+
+
+class SnapshotFault(Enum):
+    """Why a source snapshot could not hydrate its panel."""
+
+    UNREACHABLE = "unreachable"  # the daemon request failed in transport
+    MALFORMED = "malformed"  # the daemon answered with a snapshot the host could not read
+
+
+class SnapshotFailed(RuntimeError):
+    """A source snapshot failed; its panel falls back to live frames and the owner sees why."""
+
+    code = "source_snapshot_failed"
+
+    def __init__(self, source: str, cause: OSError | ValueError | KeyError | TypeError):
+        self.fault = SnapshotFault.UNREACHABLE if isinstance(cause, OSError) else SnapshotFault.MALFORMED
+        super().__init__(
+            f"Source {source} snapshot {self.fault.value} · {type(cause).__name__}: {cause}"
+        )
+        self.source = source
+        self.cause = cause
 
 
 class TerminalExit(Enum):
@@ -64,9 +152,18 @@ class TerminalExit(Enum):
 
 class TerminalSurfaces:
     def __init__(
-        self, client, wake: Callable[[], None], host: SurfaceHost | None = None
+        self, client, wake: Callable[[], None], host: SurfaceHost | None = None, *, workspace=None,
+        worker: UiWorker | None = None,
+        subagents_pack: Callable[[], SubagentsPack] = lambda: SubagentsPack.OFF,
     ):
         self.client = client
+        # The run's subagents pack switch (SYN-6299): a pack-off public run opens no side panel.
+        self.subagents_pack = subagents_pack
+        # The terminal passes its threaded worker; without one, decisions run inline.
+        self.worker = UiWorker(_inline) if worker is None else worker
+        self._decision: _InFlightDecision | None = None
+        self._decision_message: str | None = None
+        self.workspace = workspace
         self.agent_ui = AgentUi()
         self._agent_write: Future | None = None
         self.host = (
@@ -77,10 +174,13 @@ class TerminalSurfaces:
             RexToolSelection.connect(sys.stdout) if self.program_status is not None else None
         )
         self.wake = wake
+        # Header badge while protected UI (approval, overlay, mode, slash menu) hides mounts.
+        self.hidden_badge = ""
         self._observe: Future | None = None
         self._write: Future | None = None
         self._sources: dict[str, tuple[int, Future]] = {}
         self._hydrated: set[str] = set()
+        self._sources_indexed = False
         self._dirty = False
         self._online = False
         self._epoch = 0
@@ -91,6 +191,7 @@ class TerminalSurfaces:
         self.status = ""
         self.side_panel_requested = False
         self.group_focus: str | None = None
+        self.auto_group_expanded: set[str] = set()
         self.tool_follow = ToolFollow()
         self._tool_records: ToolRecords | None = None
         self._tool_records_key = None
@@ -104,11 +205,13 @@ class TerminalSurfaces:
         self._approvals_decided = 0
         self._approvals_sync_decided = 0
         self.approvals_unavailable: ApprovalsUnavailable | None = None
+        # The latest source snapshot that failed; None once nothing has failed.
+        self.snapshot_failure: SnapshotFailed | None = None
 
     @property
     def edition(self) -> Edition:
-        # Scripted test clients predate the edition capability and are full beta clients.
-        return getattr(self.client, "edition", Edition.BETA)
+        # A client that never reported its edition gets the narrower public privileges.
+        return getattr(self.client, "edition", Edition.PUBLIC)
 
     def _request(self, op: str, **fields) -> Future:
         return wake_after(submit(self.client.send, op, **fields), self.wake)
@@ -120,6 +223,7 @@ class TerminalSurfaces:
             self.host.disconnected()
             self._job_updates.pending.clear()
             self._hydrated.clear()
+            self._sources_indexed = False
             self._online = False
             self._epoch += 1
         elif kind == "history":
@@ -131,6 +235,8 @@ class TerminalSurfaces:
                 self.host.approval_pending = True
                 self._focus_generation += 1
             self.host.seed_receipt_pins(metadata.get("tool_pins", ()))
+            if "sources" in metadata:
+                self._sources_indexed = True
             for source in metadata.get("sources", ()):
                 self.host.registration(source)
         elif kind == "caught_up":
@@ -143,11 +249,15 @@ class TerminalSurfaces:
             if is_file_edit(event):
                 return
             self.host.event(event)
+            if event["kind"] == "source.registered":
+                source_id = event.get("payload", {}).get("source")
+                if isinstance(source_id, str):
+                    self._hydrated.discard(source_id)
             if (
                 event["kind"] == "agent.panel_requested"
                 and event["payload"]["panel"] == "side_agent"
                 and self._online
-                and side_agents_available(self.edition)
+                and side_agents_available(self.edition, self.subagents_pack())
             ):
                 self.side_panel_requested = True
             if event["kind"] in _LAYOUT_EVENTS:
@@ -205,25 +315,64 @@ class TerminalSurfaces:
             return "empty"
         return "diff" if self.approvals.full else "card"
 
-    def approval_key(self, key: str, *, painted: tuple[str, str] | None, input_kind: str) -> str | None:
+    def approval_key(
+        self, key: str, *, painted: tuple[str, str] | None, input_kind: InputEventKind
+    ) -> str | None:
         """Apply a key only to the effect/digest that was actually painted."""
         card = self.approvals.focused
-        if card is None or key not in ("a", "d", "v"):
+        if card is None or key not in APPROVAL_KEYS:
             return None
         matched = painted == (card.effect, card.digest)
-        if not matched or input_kind != "key":
+        if not matched or input_kind is not InputEventKind.KEY:
             return None
         source = self._approval_state()
-        before = len(self.approvals.cards)
-        message = self.approvals.handle_key(self.client, key)
-        if len(self.approvals.cards) != before:
-            self._approvals_decided += 1
-        action = "view" if key == "v" else "stale" if len(self.approvals.cards) == before else (
-            "approve" if key == "a" else "deny"
-        )
-        ui_trace.emit("approval", action, source=source, target=self._approval_state(),
-                      key=key, painted=matched, input_kind=input_kind)
+        request = self.approvals.begin(key)
+        if isinstance(request, str):
+            return request  # refused: a decision is in flight; no state changed
+        if request is None:
+            ui_trace.emit("approval", "view", source=source, target=self._approval_state(),
+                          key=key, painted=matched, input_kind=input_kind)
+            return None
+        try:
+            job = self.worker.submit(CallKind.DAEMON, run_decision, self.client, request)
+        except WorkerBusy as busy:
+            self.approvals.deciding = None
+            return str(busy)
+        # A sync launched before this decision may still list the card: discard it.
+        self._approvals_decided += 1
+        self._decision = _InFlightDecision(request, job, source, key, input_kind)
+        settled = self._drain_decision()
+        return settled if settled is not None else self.approvals.status
+
+    def _drain_decision(self) -> str | None:
+        """Fold a finished decision into the queue; return its status line once."""
+        if self._decision is None:
+            return None
+        flight = self._decision
+        request = flight.request
+        outcome = flight.job.outcome()
+        if outcome is PENDING:
+            return None
+        self._decision = None
+        if isinstance(outcome, Failed):
+            self.approvals.deciding = None
+            message = f"{DECIDING_LABEL[request.verdict]} failed · {request.path} · {outcome}"
+        else:
+            message = self.approvals.settle(request, outcome.value)
+        # The decision changed daemon state; a sync launched while it ran may predate it.
+        self._approvals_decided += 1
+        # Classify by the daemon's typed result, not the card count: a sync may already have
+        # removed the decided card, and that approval still happened.
+        decided = not isinstance(outcome, Failed) and isinstance(outcome.value, Decided)
+        action = request.verdict.value if decided else "stale"
+        ui_trace.emit("approval", action, source=flight.source, target=self._approval_state(),
+                      key=flight.key, painted=True, input_kind=flight.input_kind)
         self._approvals_dirty = True
+        return message
+
+    def take_decision_message(self) -> str | None:
+        """The status line of a decision that finished since the last frame, if any."""
+        message, self._decision_message = self._decision_message, None
         return message
 
     def _update_approvals(self) -> None:
@@ -240,16 +389,27 @@ class TerminalSurfaces:
                 self.approvals_unavailable = error
             else:
                 self.approvals_unavailable = None
-                if queue is not None and [c.digest for c in queue.cards] != [c.digest for c in self.approvals.cards]:
+                if queue is not None and queue.cards != self.approvals.cards:
                     source = self._approval_state()
+                    # A changed queue opens on the summary card (specs/ui_approval.toml: sync
+                    # from details lands on card or empty). Keeping the details page across it
+                    # showed a peer's approval of the focused card as an unannounced diff→diff.
+                    queue.deciding = self.approvals.deciding
                     self.approvals = queue
                     ui_trace.emit("approval", "sync", source=source, target=self._approval_state())
         if self._approvals_dirty and self._approvals_sync is None:
             self._approvals_dirty = False
             self._approvals_sync_decided = self._approvals_decided
             self._approvals_sync = wake_after(
-                submit(_fetch_approvals, self.client), self.wake
+                submit(_fetch_approvals, self.client, self.workspace), self.wake
             )
+
+    def _is_unregistered_source_refusal(self, identity: str, error: Exception) -> bool:
+        return (
+            isinstance(error, Rejected)
+            and (error.refusal or {}).get("code") == "unknown_source"
+            and identity not in self.host.sources
+        )
 
     def update(self) -> None:
         for body in self._job_updates.drain(time.monotonic()):
@@ -260,6 +420,8 @@ class TerminalSurfaces:
                 future.result()
             except (OSError, ValueError, TimeoutError) as error:
                 self.status = f"Float tool · {error}"
+        if (message := self._drain_decision()) is not None:
+            self._decision_message = message
         self._update_approvals()
         if self._agent_write is not None and self._agent_write.done():
             request, self._agent_write = self._agent_write, None
@@ -292,10 +454,13 @@ class TerminalSurfaces:
                 continue
             try:
                 self.host.snapshot(future.result())
-            except (OSError, ValueError, KeyError, TypeError):
-                if identity in self.host.sources:
-                    self.host.sources[identity].reset_live()
-                    self.host.generation += 1
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if not self._is_unregistered_source_refusal(identity, error):
+                    self.snapshot_failure = SnapshotFailed(identity, error)
+                    self.status = str(self.snapshot_failure)
+                    if identity in self.host.sources:
+                        self.host.sources[identity].reset_live()
+                        self.host.generation += 1
             self._hydrated.add(identity)
         if not self._online:
             return
@@ -310,6 +475,8 @@ class TerminalSurfaces:
                 name for name, source in self.host.sources.items() if source.pack.launch_receipts
             ))
             self.program_status.update(self.host.sources, self.approval_pending)
+        if self._sources_indexed:
+            needed = {identity: None for identity in needed if identity in self.host.sources}
         self._hydrated.intersection_update(needed)
         for identity in needed:
             if len(self._sources) >= _SOURCE_REQUESTS_MAX:
@@ -355,7 +522,7 @@ class TerminalSurfaces:
         content_width = panes.core_width
         mounted_side, mounted_inline = self.compose(width, panes, view, legacy=legacy,
                                                     protected=protected)
-        agent_room = min(12, max(0, view - 4))
+        agent_room = min(LIMITS.agent_rows_max, max(0, view - 4))
         agent_prompt = None
         agent_side = agent_inline = False
         if allow_agent and agent_room and not stop_pending:
@@ -382,12 +549,13 @@ class TerminalSurfaces:
             if items is None:
                 items = live.active[current_turn].get("checklist", ())
             glyphs = {"pending": "◇", "active": "◆", "done": "✓", "failed": "✗"}
-            room = min(12, max(0, view - 5 - len(mounted_inline)))
+            room = min(LIMITS.agent_rows_max, max(0, view - 5 - len(mounted_inline)))
             if items and room:
                 agent_inline = True
+                shown, hidden = fit_rows(items, room)
                 mounted_inline = list(mounted_inline) + [("status", "Agent checklist")] + [
-                    ("detail", f"{glyphs.get(item['state'], '?')} {item['text']}") for item in items[:room]
-                ]
+                    ("detail", f"{glyphs.get(item['state'], '?')} {item['text']}") for item in shown
+                ] + ([("muted", more_marker(hidden))] if hidden else [])
         card = self.approvals.focused
         shown_card = None
         if card is not None and not inspecting:
@@ -395,8 +563,7 @@ class TerminalSurfaces:
             mounted_inline = approval_rows(
                 self.approvals, content_width, view
             )
-            if len(mounted_inline) >= 3 and mounted_inline[2][1].endswith(card.digest[:12]):
-                shown_card = (card.effect, card.digest)
+            shown_card = self.approvals.painted_binding([text for _, text in mounted_inline])
         ui_trace.emit("agent", "paint", protected=protected or self.approval_pending,
                       allow_agent=allow_agent, agent_rendered=agent_side or agent_inline)
         return mounted_side, mounted_inline, agent_prompt, shown_card
@@ -406,16 +573,34 @@ class TerminalSurfaces:
     ) -> tuple[list, list]:
         regions = {}
         wide = width >= WIDE_COLUMNS and panes.side_start is not None and not legacy
+        bottom_offset = 0
         if wide:
-            midpoint = (capacity + 1) // 2
-            regions[Slot.RIGHT_TOP] = Extent(panes.side_width, midpoint)
-            regions[Slot.RIGHT_BOTTOM] = Extent(panes.side_width, capacity - midpoint)
-        compact_rows = min(3, capacity // 3)
+            has_top = any(
+                mount.slot in {Slot.RIGHT_TOP, Slot.REX_RIGHT}
+                for mount in self.host.layout.mounts
+            )
+            has_bottom = any(
+                mount.slot in {Slot.RIGHT_BOTTOM, Slot.REX_BELOW}
+                for mount in self.host.layout.mounts
+            )
+            if has_top and has_bottom:
+                bottom_offset = (capacity + 1) // 2
+                regions[Slot.RIGHT_TOP] = Extent(panes.side_width, bottom_offset)
+                regions[Slot.RIGHT_BOTTOM] = Extent(
+                    panes.side_width, capacity - bottom_offset
+                )
+            elif has_top:
+                regions[Slot.RIGHT_TOP] = Extent(panes.side_width, capacity)
+            elif has_bottom:
+                regions[Slot.RIGHT_BOTTOM] = Extent(panes.side_width, capacity)
+        compact_rows = min(LIMITS.compact_panel_rows_max, capacity // 3)
         if compact_rows and not protected:
             regions[Slot.COMPOSER_TOP] = Extent(panes.core_width, compact_rows)
+        self.hidden_badge = ""
+        notices = [] if protected else [("muted", row) for row in plugin_host_notices(self.host)]
         if not self.host.layout.mounts:
             self.frame = None
-            return [], []
+            return [], notices
         self.frame = self.host.render(width, regions)
         side, compact = [], []
         for slot in self.frame.slots:
@@ -425,7 +610,7 @@ class TerminalSurfaces:
             elif placement.slot in {Slot.RIGHT_TOP, Slot.RIGHT_BOTTOM}:
                 target = side
                 start = placement.row + (
-                    midpoint if placement.slot == Slot.RIGHT_BOTTOM else 0
+                    bottom_offset if placement.slot == Slot.RIGHT_BOTTOM else 0
                 )
             else:
                 continue
@@ -433,7 +618,16 @@ class TerminalSurfaces:
                 target.extend([("muted", "")] * (start + len(slot.lines) - len(target)))
             for index, line in enumerate(slot.lines, start):
                 target[index] = (line.style.value, line.text)
-        return side, compact
+        if self.frame.hidden:
+            # Equal mounts can repeat under different ids, so match by object identity.
+            unplaced = {id(mount) for mount in self.frame.hidden}
+            hidden = [identity for identity, mount in self.host.mount_ids.items() if id(mount) in unplaced]
+            if protected:
+                # Protected UI owns the inline band; the header badge still says mounts are hidden.
+                self.hidden_badge = hidden_mounts_badge(hidden)
+            else:
+                compact.append(("muted", hidden_mounts_notice(hidden)))
+        return side, compact + notices
 
     def navigate(self, key: int | str) -> bool:
         if self.frame is None or self.host.approval_pending:
@@ -602,7 +796,13 @@ class TerminalSurfaces:
                 (ordered.index(self.group_focus) + step) % len(ordered)
             ]
             return True
-        if key in (10, 13, 20):
+        if key in (10, 13, 20, " "):
+            if self.group_focus.startswith(AUTO_GROUP_PREFIX):
+                if self.group_focus in self.auto_group_expanded:
+                    self.auto_group_expanded.remove(self.group_focus)
+                else:
+                    self.auto_group_expanded.add(self.group_focus)
+                return True
             group = next(
                 (
                     group
@@ -664,8 +864,10 @@ class TerminalSurfaces:
                 ],
             )
         elif words[0] == "group":
-            if not 5 <= len(words) <= 35 or len(words[3:]) != len(set(words[3:])):
-                raise ValueError("An activity group requires 2–32 distinct tool IDs")
+            tool_ids = words[3:]
+            cap = LIMITS.activity_group_tools_max
+            if not 2 <= len(tool_ids) <= cap or len(tool_ids) != len(set(tool_ids)):
+                raise ValueError(f"An activity group requires 2–{cap} distinct tool IDs")
             self.change(
                 "apply",
                 changes=[
@@ -673,7 +875,7 @@ class TerminalSurfaces:
                         "change": "group_tools",
                         "group_id": words[1],
                         "turn": words[2],
-                        "tool_ids": words[3:],
+                        "tool_ids": tool_ids,
                     }
                 ],
             )

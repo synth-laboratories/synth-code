@@ -9,6 +9,8 @@ import re
 import sys
 import time
 
+from .limits import LIMITS
+
 _SEGMENT = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
 _STATES = {"idle", "working", "blocked", "done", "error", "clear"}
 
@@ -49,7 +51,7 @@ def resume(argv, token, pid, timestamp):
         not isinstance(token, str)
         or not token
         or not isinstance(argv, (tuple, list))
-        or not 1 <= len(argv) <= 64
+        or not 1 <= len(argv) <= LIMITS.rex_resume_argv_max
         or not all(isinstance(arg, str) for arg in argv)
         or not argv[0]
         or type(pid) is not int

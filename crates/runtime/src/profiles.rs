@@ -15,7 +15,13 @@ use crate::models::Provider;
 pub const DEFAULT_ATTENTION_MIN_DELTA: f64 = 0.0;
 pub const DEFAULT_ATTENTION_NOTIFY: bool = false;
 pub const DEFAULT_ATTENTION_LIMIT: u8 = 8;
-pub const MAX_ATTENTION_LIMIT: u8 = 32;
+pub const MAX_ATTENTION_LIMIT: u8 = engine_core::limits::ATTENTION_LIMIT_MAX;
+
+/// Strip the retired `turn_limit` key from stored revisions. Nothing ever enforced it (the per-turn
+/// bound is `turn_steps::STEP_BUDGET`), so removal changes no behavior. Revision ids are kept: they
+/// name history, and nothing recomputes them from the stored config. Configure refuses the key.
+pub(crate) const RETIRE_TURN_LIMIT: &str = "UPDATE profiles SET config=json_remove(config,'$.turn_limit')
+    WHERE json_valid(config) AND json_type(config,'$.turn_limit') IS NOT NULL;";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +78,14 @@ pub enum WorkspacePermissions {
     Yolo,
 }
 
+/// A bundled pack's per-workspace switch. Closed: absence in a profile is `Off`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackSwitch {
+    Off,
+    On,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -79,9 +93,6 @@ pub struct Profile {
     pub(crate) core: Provider,
     pub(crate) side: Provider,
     pub wake: String,
-    /// Retained for compatibility with saved configuration revisions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_limit: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<AttentionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +105,16 @@ pub struct Profile {
     pub hillclimb_wake: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<WorkspacePermissions>,
+    /// Agent definitions (spec §0.1); live revisions go through `profile_agents::store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<crate::profile_agents::AgentEntry>>,
+    /// The bundled `subagents` pack (SYN-6299): absent means off, a single-agent run with no
+    /// side agent armed. `on` seeds `agents` (or the shipped defaults) at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<PackSwitch>,
+    /// Eval-mode capture (SYN-6433); absent means `trace.capture = off`. // lane:traces
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::model_io::TraceConfig>,
 }
 
 impl Profile {
@@ -103,9 +124,13 @@ impl Profile {
 
     /// Refuse the multi-agent and research surfaces the compiled edition does not offer.
     fn admit_edition(&self, run: &str) -> anyhow::Result<()> {
-        use crate::edition::{EditionFeature, require};
+        use crate::edition::{EditionFeature, require, require_with_pack};
+        // The public edition offers both with the bundled `subagents` pack on (SYN-6299).
         if self.advisor == Some(true) {
-            require(Some(run), EditionFeature::Advisor)?;
+            require_with_pack(run, EditionFeature::Advisor, self.subagents_enabled())?;
+        }
+        if self.subagents_enabled() {
+            require_with_pack(run, EditionFeature::Subagents, true)?;
         }
         if self
             .machines
@@ -121,6 +146,11 @@ impl Profile {
             require(Some(run), EditionFeature::Hillclimb)?;
         }
         Ok(())
+    }
+
+    /// Whether the `subagents` pack is on for this run (SYN-6299: off by default).
+    pub fn subagents_enabled(&self) -> bool {
+        self.subagents == Some(PackSwitch::On)
     }
 
     pub fn advisor_enabled(&self) -> bool {
@@ -218,12 +248,14 @@ pub fn configure(
             profile.protocol.into()
         )
     );
-    // Every write needs an approval, so no core may hold a standing grant.
-    ensure!(
-        profile.permissions != Some(WorkspacePermissions::Yolo),
-        DomainRefusalCode::WorkspaceWriteUnsupported
-            .required(Some(run), "workspace_write_grant_supported")
-    );
+    // Public edition enforces manual approval on every write; beta admits YOLO for core user turns.
+    if cfg!(feature = "public-edition") {
+        ensure!(
+            profile.permissions != Some(WorkspacePermissions::Yolo),
+            DomainRefusalCode::WorkspaceWriteUnsupported
+                .required(Some(run), "workspace_write_grant_supported")
+        );
+    }
     ensure!(
         !profile.core.is_retired() && !profile.side.is_retired(),
         DomainRefusalCode::ProviderRetired.required(Some(run), "profile_provider_dispatchable")
@@ -232,6 +264,16 @@ pub fn configure(
         rule.validate(run)?;
     }
     profile.admit_edition(run)?;
+    if let Some(agents) = &profile.agents {
+        // Agent definitions belong to the subagents pack; with it off they would never arm.
+        ensure!(
+            profile.subagents_enabled(),
+            DomainRefusalCode::InvalidPluginComposition.required(Some(run), "subagents_pack_on_for_agents")
+        );
+        // The registry is the tool catalog: entries naming an unknown tool refuse here too.
+        let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+        crate::profile_agents::validate(agents, &catalog)?;
+    }
     let hillclimb_wake = profile.hillclimb_wake == Some(true);
     if hillclimb_wake {
         ensure!(
@@ -386,6 +428,7 @@ pub fn configure(
             "INSERT INTO profiles VALUES(?,?,?,?)",
             params![run, seq, revision, config],
         )?;
+        crate::wakes::policy::configure_agents(&tx, run, &profile)?;
         seq
     };
     tx.commit()?;

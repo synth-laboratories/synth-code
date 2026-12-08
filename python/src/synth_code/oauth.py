@@ -16,6 +16,8 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import ValidationError
 
+from .limits import LIMITS
+
 # All 9 scopes are declared in production ConsentScopes() on https://mcp.usesynth.ai:
 # - account:usage:read authorizes GET /v1/usage/summary in `synth-code account`
 # - account:limits:read authorizes GET /v1/limits and checkout-key scope intersection
@@ -119,7 +121,7 @@ def login_pkce(
 
     with (
         HTTPServer(("127.0.0.1", 0), Callback) as server,
-        httpx.Client(timeout=30, follow_redirects=False) as client,
+        httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client,
     ):
         redirect = f"http://127.0.0.1:{server.server_port}/callback"
         metadata = sdk.discover(client, oauth)
@@ -213,7 +215,7 @@ def login_device(
 
     base = sdk.status(base_url).base_url
     oauth = sdk.oauth_base(base)
-    with httpx.Client(timeout=30, follow_redirects=False) as client:
+    with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client:
         metadata = sdk.discover(client, oauth)
         if metadata.device_authorization_endpoint is None:
             raise SynthError("This server does not offer device sign-in; use synth-code login")
@@ -238,7 +240,7 @@ def login_device(
         token_url = sdk.endpoint(metadata, "token_endpoint", oauth)
         interval = float(device.interval)
         deadline = clock() + device.expires_in
-        max_polls = max(256, math.ceil(device.expires_in / max(interval, 0.001)) + 16)
+        max_polls = max(LIMITS.oauth_device_polls_min, math.ceil(device.expires_in / max(interval, 0.001)) + 16)
         for _ in range(max_polls):
             sleep(interval)
             if clock() >= deadline:

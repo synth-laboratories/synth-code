@@ -1,4 +1,11 @@
-# Agent-message permissions. Each target selector is scoped to the current run.
+# Synth Code Temper policy. A workspace copy next to the journal overrides this default.
+#
+# Everything specific about agents lives here or in profile data, never in code (SIDE_AGENTS_SPEC.md §0.1).
+# Keys marked "enforced" are read or mirrored by the runtime today. Keys marked "planned" are declared
+# for SYN-6422/6435 and are not enforced yet. The delegation limits under [temper.roles.core] and
+# [temper.roles.subagent] are read now; a workspace copy that leaves one out gets the value shipped here.
+
+# Agent-message permissions. Each target selector is scoped to the current run.  (enforced)
 [temper.permissions.core]
 queue = ["self", "subagents", "sideagents"]
 wake = ["self", "subagents", "sideagents"]
@@ -10,6 +17,95 @@ wake = ["self"]
 interrupt = []
 
 [temper.permissions.sideagent]
-queue = ["self", "parent", "core"]
+# A side agent may queue to another side agent (Manager -> Advisor or Visualizer, SYN-6426).
+queue = ["self", "parent", "core", "sideagents"]
 wake = ["self"]
 interrupt = []
+
+# Agent-tool grants per role class (SYN-6425). A role may call only the agent tools listed here;
+# any other agent-tool call is answered with the typed refusal `tool_not_granted`. A side step is
+# offered this sideagent grant intersected with the `tools` of its agent's profile entry; an empty
+# intersection (or no entry) keeps the step tool-less (tool_choice none). queue_to is further
+# limited by the `queue` grants above and by the agent entry's `grants.queue_to`.
+# (enforced: agent_tools.rs side_tools, queue_target_granted)
+[temper.tools.core]
+allow = ["delegate_subagents", "playbook_promote", "playbook_strike", "memory_read",
+  "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
+  "mcp_search", "mcp_describe", "mcp_call", # lane:mcpbridge (SYN-6466)
+  "mcp_run", # lane:mcprun (SYN-6466)
+]
+
+[temper.tools.subagent]
+allow = ["delegate_subagents"]
+
+[temper.tools.sideagent]
+allow = [
+  "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake",
+  "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
+  "set_workflow_status", "hide_monitor", "open_side_agent_panel",
+  "playbook_append_lesson", "playbook_revise", "playbook_rollback", "playbook_strike",
+  "panel_update", # lane:visualizer
+  "hillclimb_read", "glyph_summarize", # lane:advisoragent
+  "memory_read", # lane:memory
+  "agent_revise", "agent_rollback", # lane:revise (pool only: no shipped entry lists them; an owner-authored entry grants them)
+]
+
+# Runtime-wide limits (SYN-6435, src/temper_config.rs). The values here mirror the generated
+# ceilings in limits.toml; a workspace copy may set any key between 1 (0 for subagent counts) and
+# that ceiling. A value outside its bounds is the typed error `temper_config_out_of_bounds`; an
+# unknown key is `temper_config_invalid`.
+[temper.limits]
+worker_slots = 8               # concurrent turns across all roles      (enforced: input_queue.rs)
+core_reserved_slots = 1        # always kept free for core              (enforced: input_queue.rs)
+turn_step_budget = 32          # model steps per turn                   (enforced: turn_steps.rs STEP_BUDGET)
+max_agent_depth = 4            # nesting depth of delegated agents      (enforced: topology.rs)
+messages_per_turn = 8          # inbox messages delivered per turn      (enforced: node_actor.rs)
+queued_messages_per_node = 32  #                                        (enforced: node_actor.rs)
+waiting_wakes_per_node = 8     #                                        (enforced: node_actor.rs)
+
+# Per-role settings. context_doc is the role's ambient-runtime and responsibilities doc, which is
+# placed in its context on every turn. playbook is the living heuristics doc for side agents.
+[temper.roles.core]
+context_doc = "agents/core.md"
+max_concurrent_subagents = 4   # open delegated subagents at once       (enforced: delegation.rs)
+max_subagents_per_run = 24     # subagents core delegates per run       (enforced: delegation.rs)
+subagent_step_budget = 32      # per subagent turn                      (planned)
+
+[temper.roles.subagent]
+context_doc = "agents/subagent.md"
+max_concurrent_subagents = 0   # nested delegation is off until a subagent outlives its first turn
+                               # (a node closes when its turn settles; children's results would drop)
+max_turns = 12                 # turns before it must report back       (enforced: delegation.rs)
+
+[temper.roles.manager]
+context_doc = "agents/manager.md"
+playbook = "synth_code_plugins/subagents/playbooks/manager.md"
+enabled = true
+heartbeat = "2m"               # Deadline wake while the run is active  (planned)
+skip_unchanged = true          # no model call when the digest is unchanged  (planned)
+signals = ["job.failed", "approval.pending>10m", "user.asked:manager"]
+effort = "low"
+max_monitors = 32
+budget_share = 0.05            # max share of the run's spend           (planned)
+
+[temper.roles.advisor]
+context_doc = "agents/advisor.md"
+actors = ["side"]              # the legacy paired-grade advice actor reads these docs  (enforced: turn_context/docs.rs)
+playbook = "synth_code_plugins/subagents/playbooks/advisor.md"
+enabled = true
+signals = ["grade.recorded", "eval.finished", "user.asked:advisor"]
+effort = "medium"
+max_monitors = 32
+max_monitors_per_job = 8
+budget_share = 0.05
+
+[temper.roles.visualizer]
+context_doc = "agents/visualizer.md"
+playbook = "synth_code_plugins/subagents/playbooks/visualizer.md"
+enabled = true
+heartbeat = "15m"              # tidy pass
+signals = ["source.registered", "panel.stale", "user.asked:visualizer"]
+effort = "low"
+max_monitors = 32
+max_live_panels = 4
+budget_share = 0.03

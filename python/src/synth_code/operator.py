@@ -66,13 +66,9 @@ def operator(client, workspace, command, identity=None):
     if verb == "review":
         return preview(client, rest)
     if verb in ("approve", "deny"):
-        words = rest.split()
-        if len(words) > 2:
-            raise ValueError("Expected effect and digest")
-        if len(words) == 1:
-            result = client.send(verb, effect="policy", digest=words[0])
-            return client.send("execute", effect="policy") if verb == "approve" else result
-        effect, digest = approvals.resolve_target(client, words)
+        # Every form resolves through the pending queue and re-checks the digest the owner saw;
+        # the policy effect is `/approve policy DIGEST` like any other.
+        effect, digest = approvals.resolve_target(client, rest.split(), verb)
         decide = approvals.approve if verb == "approve" else approvals.deny
         return decide(client, effect, digest)
     if verb == "steer":
@@ -113,4 +109,13 @@ def operator(client, workspace, command, identity=None):
     if verb == "publish":
         notebook, cursor = rest.split()
         return require_feature(Feature.HOSTED_ARTIFACTS).publish(client, notebook, int(cursor))
+    if verb == "pin":
+        fields = rest.split()
+        if len(fields) not in (4, 5):
+            raise ValueError("Expected notebook, panel ID, cursor, trial seq and optional trial SHA-256")
+        require_feature(Feature.HOSTED_ARTIFACTS)
+        from .panel_pin import pin_panel
+
+        notebook, panel_id, cursor, trial, *trial_sha256 = fields
+        return pin_panel(client, notebook, panel_id, int(cursor), int(trial), *trial_sha256)
     raise ValueError("Unknown command")

@@ -1,0 +1,24 @@
+[
+  {
+    "name": "advisor",
+    "role": "side",
+    "enabled": true,
+    "prompt": {"document": {"id": "agent.playbook/advisor"}},
+    "tools": ["queue_to", "notify_user", "read_journal", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "hillclimb_read", "glyph_summarize"],
+    "wake": {
+      "cadence": "none",
+      "signals": ["grade.recorded", "source.registered", "user.asked:advisor"]
+    },
+    "context": {"items": ["evidence_cohort", "hypothesis", "prior_recommendations"]},
+    "grants": {"queue_to": ["core"], "revise_others": false, "workspace_write": false, "manage_monitors": false},
+    "monitor_templates": [
+      {"launch": "hillclimb", "id": "{target}-new-best", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "new_best", "field": "train", "better": "higher"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-heldout-regressed", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "regressed", "field": "heldout", "better": "higher", "by": 0.05}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-finished", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "finished"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-failed", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "failed"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-heldout-floor", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "threshold", "field": "heldout", "op": "lt", "value": 0.1}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
+      {"launch": "watch", "id": "watch-{target}", "spec": {"source": {"type": "job", "id": "{target}"}, "condition": {"type": "finished"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
+      {"launch": "job", "id": "{target}-probe", "spec": {"source": {"type": "probe", "command": "status {target}"}, "condition": {"type": "changed"}, "every": {"type": "interval", "ms": 120000}, "debounce_ms": 0, "cooldown_ms": 120000, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}}
+    ]
+  }
+]

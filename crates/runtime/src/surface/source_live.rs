@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast::{self, Receiver, Sender, error::RecvError};
 
-const LIVE_SOURCES_MAX: usize = 128;
+pub(super) const LIVE_SOURCES_MAX: usize = engine_core::limits::LIVE_SOURCES_MAX;
 const NOTIFICATION_CAPACITY: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,14 +76,17 @@ pub(in crate::surface) fn frame(
     let outcome = accept_frame(run, &registration, &request, feed);
     if let Err(error) = &outcome
         && let Some(refusal) = error.downcast_ref::<Refusal>()
-        && refusal.code != RefusalCode::Domain(Code::SourceLiveLimit)
     {
-        let state = if refusal.code == RefusalCode::Domain(Code::SourceOffsetMismatch) {
-            Health::Stale
-        } else {
-            Health::Error
-        };
-        feed.degrade(run, &registration, state, refusal)?;
+        match refusal.code {
+            // No live slot exists to record ERROR in; panels still hear why.
+            RefusalCode::Domain(Code::SourceLiveLimit) => {
+                feed.announce_unstored(run, &registration, refusal)?;
+            }
+            RefusalCode::Domain(Code::SourceOffsetMismatch) => {
+                feed.degrade(run, &registration, Health::Stale, refusal)?;
+            }
+            _ => feed.degrade(run, &registration, Health::Error, refusal)?,
+        }
     }
     Ok(outcome?.into())
 }
@@ -169,6 +173,7 @@ fn accept_frame(
         }
     };
     source.streams.insert(request.stream.clone(), next.clone());
+    let restored = source.heard(registration, Instant::now());
     let notice = Arc::new(PublishedSource::new(
         run,
         registration,
@@ -192,6 +197,13 @@ fn accept_frame(
         },
     };
     feed.send(delivery)?;
+    if let Some(restored) = restored {
+        feed.send(Notice::Source {
+            run: run.into(),
+            source: request.source.clone(),
+            frame: Arc::new(PublishedSource::new(run, registration, restored)),
+        })?;
+    }
     Ok(FrameReceipt {
         source: request.source.clone(),
         stream: request.stream.clone(),
@@ -248,7 +260,10 @@ impl SourceReceiver {
 
 #[derive(Clone)]
 pub(crate) enum Notice {
-    ViewChanged(i64),
+    ViewChanged {
+        run: String,
+        revision: i64,
+    },
     Latest {
         revision: u64,
         run: String,
@@ -316,6 +331,65 @@ pub(crate) struct LiveSource {
     health: Health,
     streams: BTreeMap<String, StreamState>,
     refusal: Option<Refusal>,
+    /// lane:glyphhealth: when the producer was last heard; `None` until it sends anything.
+    #[serde(skip)]
+    producer: Option<Producer>,
+}
+
+/// The producer behind a live source: who it is (to publish its health without the
+/// journal) and when a frame or health report last arrived from it.
+#[derive(Clone)]
+struct Producer {
+    registration: Registration,
+    heard: Instant,
+    liveness: Liveness,
+}
+
+/// Why a source is STALE matters to what restores it: only a lapse the daemon declared
+/// (the producer went silent) is undone by the producer's next frame. A producer's own
+/// STALE report, or an offset refusal, stays until the producer says otherwise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Liveness {
+    Heard,
+    Lapsed,
+}
+
+impl LiveSource {
+    /// Record producer activity. Returns the CONNECTED health notice to publish when this
+    /// activity ends a daemon-declared lapse.
+    fn heard(&mut self, registration: &Registration, now: Instant) -> Option<PublishedKind> {
+        let lapsed = self
+            .producer
+            .as_ref()
+            .is_some_and(|producer| producer.liveness == Liveness::Lapsed);
+        self.producer = Some(Producer {
+            registration: registration.clone(),
+            heard: now,
+            liveness: Liveness::Heard,
+        });
+        (lapsed && self.health == Health::Stale).then(|| {
+            self.health = Health::Connected;
+            self.refusal = None;
+            PublishedKind::Health {
+                state: Health::Connected,
+                refusal: None,
+            }
+        })
+    }
+}
+
+/// lane:glyphhealth (SYN-6431): mark silent producers stale, once per
+/// `SOURCE_LIVENESS_SWEEP_SECONDS`, for as long as the daemon runs.
+pub(crate) async fn watch_liveness(feed: Feed) {
+    let silent = Duration::from_secs(engine_core::limits::SOURCE_SILENT_SECONDS);
+    let mut sweep =
+        tokio::time::interval(Duration::from_secs(engine_core::limits::SOURCE_LIVENESS_SWEEP_SECONDS));
+    loop {
+        sweep.tick().await;
+        if let Err(error) = feed.lapse(Instant::now(), silent) {
+            eprintln!("source_liveness_sweep_failed: {error:#}");
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -370,8 +444,11 @@ impl Feed {
         })
     }
 
-    pub(crate) fn view_changed(&self, revision: i64) -> Result<()> {
-        self.send(Notice::ViewChanged(revision))
+    pub(crate) fn view_changed(&self, run: &str, revision: i64) -> Result<()> {
+        self.send(Notice::ViewChanged {
+            run: run.into(),
+            revision,
+        })
     }
 
     fn lock_notifications(&self) -> Result<std::sync::MutexGuard<'_, Notifications>> {
@@ -384,7 +461,7 @@ impl Feed {
         let notifications = self.lock_notifications()?;
         for ((run, selection), route) in notifications.iter() {
             let visible = match &notice {
-                Notice::ViewChanged(_) => true,
+                Notice::ViewChanged { run: owner, .. } => owner == run,
                 Notice::Latest {
                     run: owner, source, ..
                 }
@@ -410,7 +487,7 @@ impl Feed {
 
     pub(crate) fn delivery(&self, notice: Notice) -> Result<Option<NoticeDelivery>> {
         match notice {
-            Notice::ViewChanged(revision) => Ok(Some(NoticeDelivery::ViewChanged(revision))),
+            Notice::ViewChanged { revision, .. } => Ok(Some(NoticeDelivery::ViewChanged(revision))),
             Notice::Source { frame, .. } => Ok(Some(NoticeDelivery::Source(frame))),
             Notice::Latest {
                 revision,
@@ -429,6 +506,37 @@ impl Feed {
         }
     }
 
+    /// Mark every CONNECTED source whose producer has been silent for at least `silent` as
+    /// STALE, and tell its panels. ERROR, IN_DOUBT and a producer-reported STALE keep their
+    /// own state and refusal. Returns how many sources lapsed.
+    pub(crate) fn lapse(&self, now: Instant, silent: Duration) -> Result<usize> {
+        let mut sources = self.lock()?;
+        let mut lapsed = 0;
+        for ((run, source), live) in sources.iter_mut() {
+            let Some(producer) = live.producer.as_mut() else { continue };
+            if live.health != Health::Connected || now.saturating_duration_since(producer.heard) < silent {
+                continue;
+            }
+            producer.liveness = Liveness::Lapsed;
+            live.health = Health::Stale;
+            live.refusal = None;
+            lapsed += 1;
+            self.send(Notice::Source {
+                run: run.clone(),
+                source: source.clone(),
+                frame: Arc::new(PublishedSource::new(
+                    run,
+                    &producer.registration,
+                    PublishedKind::Health {
+                        state: Health::Stale,
+                        refusal: None,
+                    },
+                )),
+            })?;
+        }
+        Ok(lapsed)
+    }
+
     pub(super) fn degrade(
         &self,
         run: &str,
@@ -438,6 +546,48 @@ impl Feed {
     ) -> Result<()> {
         self.set_health(run, registration, state, Some(refusal.clone()))?;
         Ok(())
+    }
+
+    /// A (re)registration starts a new plugin incarnation: drop the previous
+    /// incarnation's revisions, offsets and ERROR, and tell panels it is
+    /// unavailable until the plugin reports again.
+    pub(super) fn reset(&self, run: &str, registration: &Registration) -> Result<()> {
+        let mut sources = self.lock()?;
+        sources.remove(&(run.to_owned(), registration.source.clone()));
+        self.send(Notice::Source {
+            run: run.into(),
+            source: registration.source.clone(),
+            frame: Arc::new(PublishedSource::new(
+                run,
+                registration,
+                PublishedKind::Health {
+                    state: Health::Unavailable,
+                    refusal: None,
+                },
+            )),
+        })
+    }
+
+    /// Publish an ERROR health notice for a source that holds no live slot
+    /// (the live table is full), without storing it.
+    fn announce_unstored(
+        &self,
+        run: &str,
+        registration: &Registration,
+        refusal: &Refusal,
+    ) -> Result<()> {
+        self.send(Notice::Source {
+            run: run.into(),
+            source: registration.source.clone(),
+            frame: Arc::new(PublishedSource::new(
+                run,
+                registration,
+                PublishedKind::Health {
+                    state: Health::Error,
+                    refusal: Some(refusal.clone()),
+                },
+            )),
+        })
     }
 
     fn set_health(
@@ -456,7 +606,17 @@ impl Feed {
             },
         ));
         let mut sources = self.lock()?;
-        let live = source_state(&mut sources, run, &registration.source)?;
+        let live = match source_state(&mut sources, run, &registration.source) {
+            Ok(live) => live,
+            Err(error) => {
+                if let Some(refusal) = error.downcast_ref::<Refusal>() {
+                    self.announce_unstored(run, registration, refusal)?;
+                }
+                return Err(error);
+            }
+        };
+        // Any report from the producer is a heartbeat; its own state stands (lane:glyphhealth).
+        live.heard(registration, Instant::now());
         live.health = state;
         live.refusal = refusal;
         self.send(Notice::Source {

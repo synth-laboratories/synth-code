@@ -3,13 +3,59 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
+from uuid import uuid4
 
-from .client import Client, Rejected
-from .edition import AutoApproveUnavailable, Edition, auto_approve_available, command_available
+from . import permission_mode
+from .client import Client, Rejected, bound_workspace
+from .commands import (
+    Action,
+    AgentUi,
+    AgentUiPolicy,
+    Cancel,
+    Command,
+    CommandResult,
+    Failed,
+    FollowLink,
+    Layout,
+    Link,
+    OpenRun,
+    Operate,
+    Overlay,
+    Panel,
+    PanelGroup,
+    Research,
+    RunOpening,
+    SelectEvent,
+    Skills,
+    StatusRow,
+    Steer,
+    View,
+    Withdraw,
+)
+from .commands import (
+    CommandSpec as _Spec,
+)
+from .composer_failed import FailedAction
+from .edition import (
+    AutoApproveUnavailable,
+    Edition,
+    EditionUnavailable,
+    Feature,
+    SubagentsPack,
+    command_available,
+    require_feature,
+)
 from .history_wire import input_text, message_text
-from . import approvals, history
+from .limits import LIMITS
+from .omission import clip_bytes
+from .permission_mode import PermissionMode
+
+# A generated `/new` run id is `run-` plus this many hex digits of a uuid4: short enough to
+# type into `/resume`, wide enough (48 bits) that two runs in one store never collide.
+RUN_SUFFIX_HEX = 12
+from . import approvals, history, subscriptions
+from .notify import notify_handler
 from .operator import format_preview
 
 __all__ = [
@@ -27,100 +73,16 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True, slots=True)
-class _Spec:
-    name: str
-    arguments: str
-    description: str
-    aliases: tuple[str, ...] = ()
-    # Arguments the single-agent public edition offers, where they differ from beta's.
-    public_arguments: str | None = None
-
-    def usage(self, name: str, edition: Edition = Edition.BETA) -> str:
-        arguments = self.arguments
-        if edition is Edition.PUBLIC and self.public_arguments is not None:
-            arguments = self.public_arguments
-        return f"/{name} {arguments}" if arguments else f"/{name}"
 
 
-_COMMANDS = (
-    _Spec("help", "", "Show commands", ("commands", "?")),
-    _Spec("exit", "", "Detach from this run", ("quit", "detach")),
-    _Spec("status", "", "Show run phase and journal cursor"),
-    _Spec("model", "[AGENT [MODEL [EFFORT]]]", "Choose a model for a live agent"),
-    _Spec(
-        "service-tier",
-        "[standard|fast|ultrafast]",
-        "Choose the active model's service tier",
-    ),
-    _Spec(
-        "permissions",
-        "[manual|yolo]",
-        "Inspect or set workspace permissions",
-        ("mode",),
-    ),
-    _Spec("yolo", "", "Allow workspace writes for the core agent"),
-    _Spec("providers", "[set PROVIDER ROLE]", "Inspect accounts and assign providers"),
-    _Spec("login", "[status|synth|synth device]", "Check or connect your Synth account"),
-    _Spec("layout", "[ACTION]", "Manage mounted views"),
-    _Spec("subagents", "[open|close]", "Inspect delegated agents"),
-    _Spec("sideagents", "[open|close]", "Show or hide side agents", ("side",)),
-    _Spec("mcp", "[side]", "Open the side-agent panel"),
-    _Spec("sidebar", "", "Toggle the side-agent Temper inspector"),
-    _Spec("agents", "", "Show agents and delegated work"),
-    _Spec("context", "", "Show the active profile and latest checkpoint"),
-    _Spec("compact", "", "Checkpoint recent conversation excerpts"),
-    _Spec("settings-apply", "[ROLE]", "Apply a queued model change now"),
-    _Spec("version", "", "Show the installed Synth Code version"),
-    _Spec("new", "[RUN]", "Open a new run", ("clear",)),
-    _Spec("resume", "[RUN]", "List or open recorded runs"),
-    _Spec("trace", "", "Open the journal timeline"),
-    _Spec("back", "", "Return to the conversation"),
-    _Spec("diff", "[EFFECT]", "Review a pending edit"),
-    _Spec("event", "SEQ", "Inspect a journal event"),
-    _Spec("cause", "", "Inspect the selected event’s cause"),
-    _Spec("grade", "", "Inspect the selected panel’s grade"),
-    _Spec("constraint", "", "Inspect the selected panel’s constraint"),
-    _Spec("explain", "TURN [--seed SEED]", "Trace a turn or paired seed"),
-    _Spec("recommend", "TURN", "Rank paired evidence and suggest an experiment"),
-    _Spec("preference", "[MODE] [--note TEXT]", "Show or revise evidence order"),
-    _Spec("choose", "TURN SEED REASON", "Record the next experiment"),
-    _Spec("study", "SPEC STAGE [ROUND]", "Seed, propose, or grade a study"),
-    _Spec("trial", "", "Compare public evidence"),
-    _Spec("panel", "SEQ", "Open a decision panel"),
-    _Spec("ask", "agent|side-agent MESSAGE", "Ask a role", public_arguments="agent MESSAGE"),
-    _Spec("edit", "FILE REQUEST", "Propose a file edit"),
-    _Spec("create", "FILE REQUEST", "Propose a new file"),
-    _Spec("review", "EFFECT", "Inspect an edit receipt"),
-    _Spec("approve", "[EFFECT] [DIGEST]", "Approve and apply a matching edit"),
-    _Spec("deny", "[EFFECT] [DIGEST]", "Deny a matching edit"),
-    _Spec("approvals", "", "List pending approvals and recent decisions"),
-    _Spec("steer", "[TURN] MESSAGE", "Steer the current turn"),
-    _Spec("cancel", "[TURN]", "Cancel the current turn"),
-    _Spec("checkpoint", "SEQ SUMMARY", "Record a context checkpoint"),
-    _Spec("composition", "", "Show active capabilities"),
-    _Spec("skills", "[ACTION [NAME]]", "List or configure skills"),
-    _Spec("note", "KIND SCOPE ID REVISION TEXT", "Revise a document"),
-    _Spec("profile", "FILE", "Load a profile"),
-    _Spec("publish", "NOTEBOOK SEQ", "Publish a notebook at a journal cursor"),
-)
-_LOOKUP = {name: spec for spec in _COMMANDS for name in (spec.name, *spec.aliases)}
-
-
-@dataclass(frozen=True, slots=True)
-class Command:
-    name: str
-    rest: str
-
-
-def resolve(draft: str, edition: Edition = Edition.BETA) -> Command:
+def resolve(draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF) -> Command:
     """Resolve a slash spelling to its canonical command and argument text."""
     words = draft.split(maxsplit=1)
     if not words or not words[0].startswith("/"):
         raise ValueError("Expected a slash command")
     token = words[0][1:]
     spec = _LOOKUP.get(token)
-    if spec is None or not command_available(spec.name, edition):
+    if spec is None or not command_available(spec.name, edition, pack):
         raise ValueError(f"Unknown command /{token}. See /help.")
     rest = words[1].strip() if len(words) == 2 else ""
     if rest and not spec.arguments:
@@ -132,7 +94,7 @@ def resolve(draft: str, edition: Edition = Edition.BETA) -> Command:
             raise ValueError("Event sequence must be positive")
     if spec.name in ("new", "resume") and rest and not _identifier(rest):
         raise ValueError(f"Usage: {spec.usage(spec.name, edition)}")
-    return Command(spec.name, rest)
+    return Command(spec.name, rest, pack)
 
 
 def composition_result(receipt: dict) -> str:
@@ -181,48 +143,43 @@ def public_role(role: str | None) -> str:
     }.get(role, role)
 
 
-PERMISSION_MODES = (
-    ("manual", "Manual · Approve proposed file edits"),
-    ("yolo", "YOLO · Write and run commands in the workspace"),
-)
-
-
-def permission_modes(edition: Edition) -> tuple[tuple[str, str], ...]:
+def permission_modes(edition: Edition) -> tuple[PermissionMode, ...]:
     """Picker rows for EDITION; editions without auto-approve never offer YOLO."""
-    if auto_approve_available(edition):
-        return PERMISSION_MODES
-    return tuple(row for row in PERMISSION_MODES if row[0] != "yolo")
+    return permission_mode.available(edition)
 
 
-def permissions(client, profile, revision, mode):
-    if mode not in {"manual", "yolo"}:
-        raise ValueError("Usage: /permissions [manual|yolo]")
-    if mode == "yolo" and not auto_approve_available(getattr(client, "edition", Edition.BETA)):
+def permissions(client, profile, revision, mode: PermissionMode | str):
+    mode = mode if isinstance(mode, PermissionMode) else PermissionMode.parse(mode)
+    # A client without an edition gets public privileges (pinned in test_leftovers_tui).
+    if mode not in permission_mode.available(getattr(client, "edition", Edition.PUBLIC)):
         raise AutoApproveUnavailable()
     if client.viewer is not None:
         raise ValueError("Changing permissions requires the owner terminal")
     if not revision:
         raise ValueError("An active run profile is required")
     updated = profile.copy()
-    if mode == "yolo":
-        updated["permissions"] = mode
+    if mode is PermissionMode.YOLO:
+        updated["permissions"] = mode.value
     else:
         updated.pop("permissions", None)
     try:
         result = client.send("configure", profile=updated, expected_revision=revision)
     except Rejected as error:
-        if mode == "yolo" and "unknown field `permissions`" in str(error):
+        if mode is PermissionMode.YOLO and "unknown field `permissions`" in str(error):
             raise ValueError("YOLO requires an updated Synth Code runtime") from error
         raise
     if not result["active"]:
         raise ValueError("Permission change was not activated")
-    return "Permissions · " + ("YOLO" if mode == "yolo" else "Manual")
+    return "Permissions · " + mode.title
 
 
 def binding_detail(binding, model=None, effort=None, tier=None, *, show_provider=True):
     if binding == "inkling-2-mini":
         model_detail = " ".join(filter(None, (model or binding, tier)))
         return f"Synth / {model_detail}" if show_provider else model_detail
+    if binding == "chatgpt-subscription":
+        model_detail = " ".join(filter(None, (model or "gpt-6.2-sol", effort, tier)))
+        return f"Codex / {model_detail}" if show_provider else model_detail
     return binding if show_provider else (model or "")
 
 
@@ -234,23 +191,23 @@ def _identifier(value: str) -> bool:
     return re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value) is not None
 
 
-def menu(prefix: str = "", edition: Edition = Edition.BETA) -> tuple[str, ...]:
+def menu(prefix: str = "", edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF) -> tuple[str, ...]:
     """Return menu rows for the slash draft, including discoverable aliases."""
     token, *_ = prefix.split(maxsplit=1) or [""]
     matches = []
     for spec in _COMMANDS:
-        if not command_available(spec.name, edition):
+        if not command_available(spec.name, edition, pack):
             continue
         names = tuple(
-            name for name in (spec.name, *spec.aliases) if name.startswith(token.removeprefix("/"))
+            name for name in spec.spellings if name.startswith(token.removeprefix("/"))
         )
         if names:
             usage = " · ".join(spec.usage(name, edition) for name in names)
-            matches.append(f"{usage}  {spec.description}")
+            matches.append(f"{usage}  {spec.help}")
     return tuple(matches)
 
 
-def completions(draft, edition: Edition = Edition.BETA):
+def completions(draft, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF):
     if not draft.startswith("/") or any(ch.isspace() for ch in draft):
         return []
     prefix = draft[1:]
@@ -259,7 +216,7 @@ def completions(draft, edition: Edition = Edition.BETA):
         for name, spec in _LOOKUP.items()
         if name.startswith(prefix)
         and (prefix or name == spec.name)
-        and command_available(spec.name, edition)
+        and command_available(spec.name, edition, pack)
     ]
     return sorted(choices, key=lambda choice: (choice[0] != draft, choice[0]))
 
@@ -363,10 +320,7 @@ def _checkpoint_input(client: Client, operation: str) -> tuple[int, str]:
         if not text.strip():
             continue
         excerpt = f"#{row['seq']} {public_role(role)} · {' '.join(text.split())}".encode()
-        if len(excerpt) > 224:
-            excerpts.append(excerpt[:221].decode("utf-8", errors="ignore") + "…")
-        else:
-            excerpts.append(excerpt.decode())
+        excerpts.append(clip_bytes(excerpt.decode(), LIMITS.slash_excerpt_bytes))
         if len(excerpts) == 8:
             break
     if not excerpts:
@@ -416,30 +370,241 @@ def _diff(client: Client, effect: str) -> str:
     return format_preview(data)
 
 
+def dispatch(command: Command, client: Client) -> CommandResult:
+    """Run the command's registry handler; the terminal applies its typed result."""
+    return _LOOKUP[command.name].handler(command, client)
+
+
 def overlay(command: Command, client: Client) -> str | None:
-    """Render a local command, or defer to the terminal’s command handler."""
-    if command.name == "help":
-        return "\n".join(menu(edition=client.edition))
-    if command.name in ("status", "model", "context"):
-        status, models, checkpoint = _context(client)
-        if command.name == "model":
-            return "\n".join(["Role bindings", *models])
-        if command.name == "context":
-            return "\n".join([*status, *models, *checkpoint])
-        return "\n".join(status)
-    if command.name == "agents":
-        return _agents(client)
-    if command.name == "version":
+    """Render a local command; None when its result is not an overlay."""
+    result = dispatch(command, client)
+    return result.text if isinstance(result, Overlay) else None
+
+
+# A failed picker command keeps a journal record with its outcome.
+_RECORDED_PICKER_FAILURES = ("/model", "/providers")
+
+
+def records_failed_outcome(draft: str) -> bool:
+    return draft.split()[0] in _RECORDED_PICKER_FAILURES
+
+
+def _login(command: Command, client: Client) -> StatusRow:
+    if client.viewer is not None:
+        raise ValueError("Login requires the owner terminal")
+    return StatusRow(subscriptions.synth_login(command.rest))
+
+
+def _view(view: View):
+    def handler(_command: Command, _client: Client) -> View:
+        return view
+
+    return handler
+
+
+def _help(command: Command, client: Client) -> Overlay:
+    return Overlay("\n".join(menu(edition=client.edition, pack=command.pack)))
+
+
+def _status(_command: Command, client: Client) -> Overlay:
+    status, _, _ = _context(client)
+    return Overlay("\n".join(status))
+
+
+def model_bindings(client: Client) -> str:
+    _, models, _ = _context(client)
+    return "\n".join(["Role bindings", *models])
+
+
+def _context_overlay(_command: Command, client: Client) -> Overlay:
+    status, models, checkpoint = _context(client)
+    return Overlay("\n".join([*status, *models, *checkpoint]))
+
+
+def _agents_overlay(_command: Command, client: Client) -> Overlay:
+    return Overlay(_agents(client))
+
+
+def _version(_command: Command, _client: Client) -> Overlay:
+    try:
+        return Overlay(f"Synth Code {version('synth-code')}")
+    except PackageNotFoundError as exc:
+        raise ValueError("Synth Code package metadata is unavailable") from exc
+
+
+def _action(action: Action):
+    def handler(_command: Command, _client: Client) -> Action:
+        return action
+
+    return handler
+
+
+def _operate(command: Command, _client: Client) -> Operate:
+    return Operate(f"{command.name} {command.rest}" if command.rest else command.name)
+
+
+def _skills(command: Command, client: Client) -> Skills:
+    return Skills(_operate(command, client).text)
+
+
+def _new_run(command: Command, client: Client) -> OpenRun:
+    """No daemon call here: the terminal opens the run on its worker (SYN-6442)."""
+    return OpenRun(RunOpening.NEW, command.rest or ("run-" + uuid4().hex[:RUN_SUFFIX_HEX]))
+
+
+def _resume(command: Command, client: Client) -> Overlay | OpenRun:
+    return OpenRun(RunOpening.RESUME, command.rest) if command.rest else Overlay(resume_menu(client))
+
+
+_AGENT_UI = "agent-ui "
+
+
+def _layout(command: Command, _client: Client) -> Action | AgentUi | Layout:
+    if command.rest.startswith(_AGENT_UI):
+        policy = command.rest.removeprefix(_AGENT_UI).strip()
         try:
-            return f"Synth Code {version('synth-code')}"
-        except PackageNotFoundError as exc:
-            raise ValueError("Synth Code package metadata is unavailable") from exc
-    if command.name == "resume" and not command.rest:
-        return resume_menu(client)
-    if command.name == "diff":
-        return _diff(client, command.rest)
-    if command.name == "approvals":
-        return approvals.format_listing(approvals.listing(client, history.events(client)))
-    if command.name == "settings-apply":
-        return settings_apply(client, command.rest)
-    return None
+            return AgentUi(AgentUiPolicy(policy))
+        except ValueError:
+            raise ValueError("Expected agent-ui on, ask or off") from None
+    if command.rest == Action.RELOAD.value:
+        return Action.RELOAD
+    return Layout(command.rest)
+
+
+def _panel(command: Command, _client: Client) -> Panel:
+    if command.rest not in ("", "open", "close"):
+        raise ValueError(f"Usage: /{command.name} [open|close]")
+    group = PanelGroup.SUBAGENTS if command.name == "subagents" else PanelGroup.SIDE
+    return Panel(group, command.rest == "close")
+
+
+def _mcp(command: Command, client: Client) -> Action | Overlay | StatusRow:
+    """`/mcp` opens the server picker; `/mcp ACTION ID` runs one action (SYN-6466)."""
+    if client.viewer is not None:
+        raise ValueError("MCP requires the owner terminal")
+    try:
+        require_feature(Feature.MCP)  # the host; a scope without `mcp` refuses typed
+    except EditionUnavailable as error:
+        raise ValueError(str(error)) from error
+    from . import terminal_mcp
+    if not command.rest:
+        return Action.PICKER
+    parts = command.rest.split()
+    if len(parts) != 2:
+        raise ValueError("Usage: /mcp [login|tools|enable|disable|logout ID]")
+    grants = terminal_mcp.WorkspaceGrants(bound_workspace(client))
+    overlay, text = terminal_mcp.run(parts[0], parts[1], terminal_mcp.ModuleHost(), grants)
+    return Overlay(text) if overlay else StatusRow(text)
+
+
+def _event(command: Command, _client: Client) -> SelectEvent:
+    return SelectEvent(int(command.rest))
+
+
+def _link(link: Link):
+    def handler(command: Command, client: Client) -> FollowLink:
+        return FollowLink(link, _operate(command, client).text)
+
+    return handler
+
+
+def _research(command: Command, client: Client) -> Research:
+    return Research(_operate(command, client).text)
+
+
+def _cancel(command: Command, _client: Client) -> Cancel:
+    return Cancel(command.rest)
+
+
+def _steer(command: Command, _client: Client) -> Steer:
+    return Steer(command.rest)
+
+
+def _withdraw(command: Command, _client: Client) -> Withdraw:
+    return Withdraw(command.rest)
+
+
+def _failed(command: Command, _client: Client) -> Failed:
+    return Failed(FailedAction.parse(command.rest))
+
+
+def _diff_overlay(command: Command, client: Client) -> Overlay:
+    return Overlay(_diff(client, command.rest))
+
+
+def _approvals(_command: Command, client: Client) -> Overlay:
+    return Overlay(approvals.format_listing(approvals.listing(client, history.events(client))))
+
+
+def _settings_apply(command: Command, client: Client) -> Overlay:
+    return Overlay(settings_apply(client, command.rest))
+
+
+_COMMANDS = (
+    _Spec("help", "", "Show commands", ("commands", "?"), handler=_help),
+    _Spec("exit", "", "Detach from this run", ("quit", "detach"), destructive=True, handler=_action(Action.DETACH)),
+    _Spec("status", "", "Show run phase and journal cursor", handler=_status),
+    _Spec("model", "[AGENT [MODEL [EFFORT]]]", "Choose a model for a live agent", handler=_action(Action.PICKER)),
+    _Spec(
+        "service-tier",
+        "[standard|fast|ultrafast]",
+        "Choose the active model's service tier",
+        handler=_action(Action.PICKER),
+    ),
+    _Spec(
+        "permissions",
+        "[manual|yolo]",
+        "Inspect or set workspace permissions",
+        ("mode",),
+        handler=_action(Action.PICKER),
+    ),
+    _Spec("yolo", "", "Allow workspace writes for the core agent", handler=_action(Action.PICKER)),
+    _Spec("providers", "[set PROVIDER ROLE]", "Inspect accounts and assign providers", handler=_action(Action.PICKER)),
+    _Spec("login", "[status|synth|synth device|codex|mcp ID]", "Check or connect your Synth or Codex account", handler=_login),
+    _Spec("layout", "[ACTION]", "Manage mounted views", handler=_layout),
+    _Spec("subagents", "[open|close]", "Inspect delegated agents", handler=_panel),
+    _Spec("sideagents", "[open|close]", "Show or hide side agents", ("side",), handler=_panel),
+    _Spec("mcp", "[login|tools|enable|disable|logout ID]", "Manage MCP servers for this workspace", handler=_mcp),
+    _Spec("sidebar", "", "Toggle the side-agent Temper inspector", handler=_view(View.SIDEBAR)),
+    _Spec("agents", "", "Show agents and delegated work", handler=_agents_overlay),
+    _Spec("context", "", "Show the active profile and latest checkpoint", handler=_context_overlay),
+    _Spec("compact", "", "Checkpoint recent conversation excerpts", handler=_action(Action.COMPACT)),
+    _Spec("settings-apply", "[ROLE]", "Apply a queued model change now", handler=_settings_apply),
+    _Spec("version", "", "Show the installed Synth Code version", handler=_version),
+    _Spec("notify", "off|bell|osc9", "Alert when a turn finishes or an approval waits", handler=notify_handler),
+    _Spec("new", "[RUN]", "Open a new run", ("clear",), destructive=True, handler=_new_run),
+    _Spec("resume", "[RUN]", "List or open recorded runs", handler=_resume),
+    _Spec("trace", "", "Open the journal timeline", handler=_view(View.TRACE)),
+    _Spec("back", "", "Return to the conversation", handler=_view(View.BACK)),
+    _Spec("diff", "[EFFECT]", "Review a pending edit", handler=_diff_overlay),
+    _Spec("event", "SEQ", "Inspect a journal event", handler=_event),
+    _Spec("cause", "", "Inspect the selected event’s cause", handler=_link(Link.CAUSE)),
+    _Spec("grade", "", "Inspect the selected panel’s grade", handler=_link(Link.GRADE)),
+    _Spec("constraint", "", "Inspect the selected panel’s constraint", handler=_link(Link.CONSTRAINT)),
+    _Spec("explain", "TURN [--seed SEED]", "Trace a turn or paired seed", handler=_research),
+    _Spec("recommend", "TURN", "Rank paired evidence and suggest an experiment", handler=_research),
+    _Spec("preference", "[MODE] [--note TEXT]", "Show or revise evidence order", handler=_research),
+    _Spec("choose", "TURN SEED REASON", "Record the next experiment", handler=_research),
+    _Spec("study", "SPEC STAGE [ROUND]", "Seed, propose, or grade a study", handler=_operate),
+    _Spec("trial", "", "Compare public evidence", handler=_action(Action.TRIAL)),
+    _Spec("panel", "SEQ", "Open a decision panel", handler=_operate),
+    _Spec("ask", "agent|side-agent MESSAGE", "Ask a role", public_arguments="agent MESSAGE", handler=_operate),
+    _Spec("edit", "FILE REQUEST", "Propose a file edit", handler=_operate),
+    _Spec("create", "FILE REQUEST", "Propose a new file", handler=_operate),
+    _Spec("review", "EFFECT", "Inspect an edit receipt", handler=_operate),
+    _Spec("approve", "[EFFECT] [DIGEST]", "Approve and apply a matching edit", handler=_operate),
+    _Spec("deny", "[EFFECT] [DIGEST]", "Deny a matching edit", handler=_operate),
+    _Spec("approvals", "", "List pending approvals and recent decisions", handler=_approvals),
+    _Spec("steer", "[TURN] MESSAGE", "Steer the current turn", handler=_steer),
+    _Spec("cancel", "[TURN]", "Cancel the current turn", handler=_cancel),
+    _Spec("failed", "retry|edit|discard", "Retry, edit or discard the oldest failed input", handler=_failed),
+    _Spec("withdraw", "[N]", "Withdraw a typed-ahead prompt before it is sent", handler=_withdraw),
+    _Spec("checkpoint", "SEQ SUMMARY", "Record a context checkpoint", handler=_operate),
+    _Spec("composition", "", "Show active capabilities", handler=_operate),
+    _Spec("skills", "[ACTION [NAME]]", "List or configure skills", handler=_skills),
+    _Spec("note", "KIND SCOPE ID REVISION TEXT", "Revise a document", handler=_operate),
+    _Spec("profile", "FILE", "Load a profile", handler=_operate),
+    _Spec("publish", "NOTEBOOK SEQ", "Publish a notebook at a journal cursor", handler=_operate),
+    _Spec("pin", "NOTEBOOK PANEL CURSOR TRIAL [SHA256]", "Pin a panel with its trial receipt", handler=_operate),
+)
+_LOOKUP = {name: spec for spec in _COMMANDS for name in spec.spellings}

@@ -48,7 +48,7 @@ fn fixture(provider: &str) -> Result<Connection> {
     request(&mut db, json!({"op":"start"}))?;
     request(
         &mut db,
-        json!({"op":"configure","profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12}}),
+        json!({"op":"configure","profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"}}),
     )?;
     reserve_provider_turn(&mut db, TURN, "core", provider)?;
     Ok(db)
@@ -484,6 +484,20 @@ fn j_daemon_restart_with_open_tool_and_file_changes() -> Result<()> {
         &mut db,
         r#"{"kind":"message.completed","message_id":"msg-j0","index":0,"phase":"commentary","text":"Running tests","stream_final":true}"#,
     )?;
+    // Changed expectation (SYN-6436 follow-up): this Inkling turn was reserved and
+    // claimed but never stepped, so while its input rebuilds restart now parks it for
+    // resume instead of cancelling it. J freezes the cancel that remains when its input
+    // no longer rebuilds; the bytes are unchanged (the edit adds no fact).
+    let mut resumable = fixture("inkling-2-mini")?;
+    crate::turn_settlement::recover(&mut resumable)?;
+    let parked: String =
+        resumable.query_row("SELECT phase FROM jobs WHERE run=? AND id=?", params![RUN, TURN], |row| row.get(0))?;
+    ensure!(parked == "awaiting_approval", "a rebuildable never-stepped turn must park, got {parked}");
+    db.execute(
+        "UPDATE events SET payload=json_set(payload,'$.context_ref.sha256','gone')
+         WHERE run=?1 AND seq=(SELECT seq FROM jobs WHERE run=?1 AND id=?2)",
+        params![RUN, TURN],
+    )?;
     crate::turn_settlement::recover(&mut db)?;
     // `recover` discards the settlement reply, so J freezes no reply line.
     let actual = capture(&db, None)?;
@@ -582,7 +596,7 @@ mod step_goldens {
         // The `turn.finished` receipt_ref blob carries the same steps[] receipts.
         let finished = canonical(&crate::turn_settlement::stepped_turn_receipt(&turn)?)?;
         let expected = format!(
-            r#"{{"messages":[{done}],"model":"inkling-2-mini","provider":"inkling-2-mini","steps":[{},{}],"thread":null,"turn":"resp_1"}}"#,
+            r#"{{"messages":[{done}],"model":"inkling-2-mini","provider":"inkling-2-mini","steps":[{},{}],"thread":null,"turn":"resp_1","usage":{{"input_tokens":40,"output_tokens":10,"total_tokens":50}}}}"#,
             step(0, call, ""),
             step(1, "", done),
         );

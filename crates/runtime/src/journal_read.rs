@@ -24,6 +24,7 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::BuildWakeAuthority { .. }
                 | Command::ActiveNodes
                 | Command::Documents { .. }
+                | Command::Playbook { .. } // lane:playbook2
                 | Command::Read { .. }
                 | Command::Trace { .. }
                 | Command::Preview { .. }
@@ -80,6 +81,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 revision,
                 &after,
             )?));
+        }
+        Command::Playbook { agent } => {
+            return Ok(CommandReply::from(crate::playbooks::read::history(db, &agent)?)); // lane:playbook2
         }
         Command::Composition { requires } => {
             return Ok(CommandReply::from(crate::composition::active(
@@ -174,6 +178,30 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                     |r| r.get(0),
                 )
                 .optional()?;
+            let action_row: Option<(String, Option<String>, Option<String>)> = db
+                .query_row(
+                    "SELECT action,output,before FROM file_actions WHERE run=? AND id=?",
+                    params![run, effect],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            // lane:fixgate: a model `replace_file` pins only the revision, so show the text it pins.
+            let before = match (before, &action_row) {
+                (None, Some((raw_action, _, Some(pin)))) => pinned_original(&name, raw_action, pin),
+                (before, _) => before,
+            };
+            let (action, output) = match action_row.map(|(action, output, _)| (action, output)) {
+                Some((raw_action, raw_output)) => {
+                    let action = Some(serde_json::from_str::<String>(&raw_action)?);
+                    let output = raw_output
+                        .as_deref()
+                        .map(serde_json::from_str::<Option<Box<serde_json::value::RawValue>>>)
+                        .transpose()?
+                        .flatten();
+                    (action, output)
+                }
+                None => (None, None),
+            };
             CommandReply::from(super::EffectPreview {
                 effect,
                 name,
@@ -181,9 +209,48 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 before_content: before,
                 digest,
                 phase,
+                action,
+                output,
             })
         }
         _ => bail!("unexpected_read_dispatch"),
     };
     Ok(value)
+}
+
+/// lane:fixgate (SYN-6434, live16-onarm P2): the workspace text a model `replace_file` pins.
+///
+/// A model replace journals the file's SHA-256 revision, not its text, so the card had only
+/// the new file to show and the change sat below the clip. The daemon's cwd is the bound
+/// workspace (`main.rs`), so read the file now and return it only while its digest still
+/// equals the pin: that is exactly the text the approved write replaces. Any other state
+/// (moved, edited, unreadable) has no faithful `before`; the card then shows the proposal
+/// alone, and delivery re-checks the pin and refuses `target_revision_conflict` typed.
+fn pinned_original(name: &str, raw_action: &str, pin: &str) -> Option<String> {
+    let replace = serde_json::to_string(&crate::files::Action::Replace).ok()?;
+    if raw_action != replace {
+        return None;
+    }
+    crate::files::read(name).ok().filter(|file| file.sha256 == pin).map(|file| file.content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pinned_original;
+    use anyhow::Result;
+
+    /// The pinned original is returned only for a replace whose pin still matches the file.
+    #[test]
+    fn model_replace_preview_shows_the_pinned_original() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD.lock().map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let text = std::fs::read_to_string("Cargo.toml")?;
+        let pin = crate::files::read("Cargo.toml")?.sha256;
+        let replace = serde_json::to_string(&crate::files::Action::Replace)?;
+        let create = serde_json::to_string(&crate::files::Action::Create)?;
+        assert_eq!(pinned_original("Cargo.toml", &replace, &pin).as_deref(), Some(text.as_str()));
+        assert_eq!(pinned_original("Cargo.toml", &replace, &"0".repeat(64)), None, "a stale pin has no before");
+        assert_eq!(pinned_original("Cargo.toml", &create, &pin), None, "only a replace has a before");
+        assert_eq!(pinned_original("no-such-file.py", &replace, &pin), None);
+        Ok(())
+    }
 }

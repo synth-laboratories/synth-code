@@ -39,7 +39,7 @@ fn queued_core_input_is_delivered_as_the_current_owner_request() -> Result<()> {
     let mut db = initialize(Connection::open_in_memory()?)?;
     request(&mut db, json!({"op":"start"}))?;
     request(&mut db, json!({"op":"configure","profile":{
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","advisor":false,"turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","advisor":false
     }}))?;
     crate::input_queue::submit(&mut db, "routing", Submission {
         id: EntityId("audit".into()),
@@ -66,19 +66,64 @@ fn queued_core_input_is_delivered_as_the_current_owner_request() -> Result<()> {
 }
 
 #[test]
+fn configure_refuses_the_retired_turn_limit_field() -> Result<()> {
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op": "start"}))?;
+    let refused = wire_request(json!({
+        "op":"configure",
+        "profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual",
+                   "turn_limit":12}
+    }))
+    .err()
+    .context("configure with turn_limit unexpectedly parsed")?;
+    assert!(refused.to_string().contains("unknown field `turn_limit`"), "{refused}");
+    Ok(())
+}
+
+#[test]
+fn stored_turn_limit_revisions_migrate_and_keep_their_revision() -> Result<()> {
+    let path = std::env::temp_dir()
+        .join(format!("sc-turn-limit-migration-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut db = initialize(Connection::open(&path)?)?;
+    request(&mut db, json!({"op": "start"}))?;
+    let configured = request(
+        &mut db,
+        json!({"op":"configure",
+               "profile":{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"}}),
+    )?;
+    let revision = configured["revision"].as_str().context("revision")?.to_owned();
+    db.execute(
+        "UPDATE profiles SET config=json_set(config,'$.turn_limit',12) WHERE run='routing'",
+        [],
+    )?;
+    drop(db);
+    let db = initialize(Connection::open(&path)?)?;
+    let config: String =
+        db.query_row("SELECT config FROM profiles WHERE run='routing'", [], |row| row.get(0))?;
+    assert!(!config.contains("turn_limit"), "{config}");
+    let (active, profile) = crate::profiles::load_active(&db, "routing")?;
+    assert_eq!(active, revision);
+    assert_eq!(profile.wake, "manual");
+    drop(db);
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
 fn profile_provider_changes_compare_the_active_revision() -> Result<()> {
     let mut db = initialize(Connection::open_in_memory()?)?;
     request(&mut db, json!({"op": "start"}))?;
     let first_profile = json!({
         "op":"configure",
         "profile":{"protocol":1, "core":"inkling-2-mini", "side":"inkling-2-mini",
-                   "wake":"manual", "turn_limit":12}
+                   "wake":"manual", "attention":{"min_delta":0,"notify":false,"limit":6}}
     });
     let first = request(&mut db, first_profile.clone())?;
     let mut second_profile = json!({
         "op":"configure", "expected_revision":first["revision"],
         "profile":{"protocol":1, "core":"inkling-2-mini", "side":"inkling-2-mini",
-                   "wake":"manual", "turn_limit":8}
+                   "wake":"manual", "attention":{"min_delta":0,"notify":false,"limit":4}}
     });
     let second = request(&mut db, second_profile.clone())?;
     assert_ne!(first["revision"], second["revision"]);
@@ -213,7 +258,7 @@ fn inkling_refuses_a_model_it_does_not_serve() -> Result<()> {
 #[cfg(feature = "public-edition")]
 fn core_profile() -> FixtureReply {
     json!({"op":"configure","profile":{
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
     }})
 }
 
@@ -246,6 +291,41 @@ fn public_refuses_side_agent_spawn_but_keeps_core_model_choice() -> Result<()> {
         snapshot["model_overrides"]["core"]["model"],
         "inkling-2-mini"
     );
+    Ok(())
+}
+
+/// SYN-6299 (lane:pubedition): in the public edition a side target and a spawn are refused
+/// typed while the run's subagents pack is off, and admitted once the profile turns it on;
+/// a release scope without the pack refuses both as `edition_unavailable`.
+#[cfg(feature = "public-edition")]
+#[test]
+fn public_side_targets_and_spawn_follow_the_subagents_pack() -> Result<()> {
+    use crate::edition::{EditionFeature, Offer, assert_refused, offer};
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"start"}))?;
+    request(&mut db, core_profile())?;
+    let ask = json!({"op":"submit_input","id":"ask-side","target":"side",
+                     "parts":[{"type":"text","text":"review"}]});
+    let refused = request(&mut db, ask.clone()).err().context("pack off admitted a side target")?;
+    assert_refused(&refused, EditionFeature::Subagents);
+    let spawn = json!({"op":"spawn","id":"helper","parent":"core","kind":"subagent","goal":"review"});
+    let on = json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","subagents":"on"
+    }});
+    match offer(EditionFeature::Subagents) {
+        Offer::WithPack(_) => {
+            request(&mut db, on)?;
+            request(&mut db, ask)?;
+            request(&mut db, spawn)?;
+        }
+        Offer::Never => {
+            assert_refused(&request(&mut db, on).err().context("dropped scope admitted the pack")?,
+                           EditionFeature::Subagents);
+            assert_refused(&request(&mut db, spawn).err().context("dropped scope admitted a spawn")?,
+                           EditionFeature::Subagents);
+        }
+        Offer::Always => anyhow::bail!("public edition offers subagents outright"),
+    }
     Ok(())
 }
 
@@ -284,14 +364,22 @@ fn workspace_write_grants_and_retired_cores_are_refused() -> Result<()> {
     let mut db = initialize(Connection::open_in_memory()?)?;
     request(&mut db, json!({"op":"start"}))?;
     let mut profile = json!({
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
     });
     request(&mut db, json!({"op":"configure","profile":profile}))?;
     profile["permissions"] = json!("yolo");
-    let grant = request(&mut db, json!({"op":"configure","profile":profile}))
-        .err()
-        .context("a standing write grant was accepted")?;
-    assert_eq!(grant.to_string(), "workspace_write_unsupported");
+    #[cfg(feature = "public-edition")]
+    {
+        let grant = request(&mut db, json!({"op":"configure","profile":profile}))
+            .err()
+            .context("a standing write grant was accepted")?;
+        assert_eq!(grant.to_string(), "workspace_write_unsupported");
+    }
+    #[cfg(not(feature = "public-edition"))]
+    {
+        let granted = request(&mut db, json!({"op":"configure","profile":profile}))?;
+        assert_eq!(granted["active"], json!(true));
+    }
 
     profile["permissions"] = json!("manual");
     profile["core"] = json!("codex");
@@ -305,14 +393,40 @@ fn workspace_write_grants_and_retired_cores_are_refused() -> Result<()> {
 #[cfg(not(feature = "public-edition"))]
 #[path = "routing_tests/agent_tools.rs"]
 mod agent_tools;
+#[cfg(not(feature = "public-edition"))]
+#[path = "routing_tests/delegation.rs"]
+mod delegation;
 #[path = "routing_tests/rex_supersede.rs"]
 mod rex_supersede;
 #[path = "routing_tests/step_park.rs"]
 mod step_park;
+#[path = "routing_tests/step_restart.rs"]
+mod step_restart;
 #[path = "routing_tests/step_route.rs"]
 mod step_route;
 #[path = "routing_tests/step_steer.rs"]
 mod step_steer;
+#[path = "routing_tests/wakes.rs"]
+mod wakes; // lane:wakes
+#[path = "routing_tests/monitors.rs"]
+mod monitors; // lane:monitors
+#[path = "routing_tests/sidewake.rs"]
+mod sidewake; // lane:sidewake
+#[cfg(not(feature = "public-edition"))]
+#[path = "routing_tests/temper_limits.rs"]
+mod temper_limits; // lane:limits
+#[path = "routing_tests/glyph.rs"]
+mod glyph; // lane:glyph
+#[path = "routing_tests/memory_read.rs"]
+mod memory_read; // SYN-6247
+#[path = "routing_tests/manager.rs"]
+mod manager; // lane:manager
+#[path = "routing_tests/advisor.rs"]
+mod advisor; // lane:advisoragent
+#[path = "routing_tests/manager_planted.rs"]
+mod manager_planted; // lane:manager2
+#[path = "routing_tests/manager_revise.rs"]
+mod manager_revise; // lane:revise
 
 #[path = "receipt_goldens.rs"]
 mod receipt_goldens;
@@ -342,7 +456,7 @@ fn turn_bound_steering_does_not_requeue_pending_or_uncertain_delivery() -> Resul
         [run],
         |row| row.get(0),
     )?;
-    steering::finish(&tx, run, turn, cause)?;
+    steering::finish(&tx, run, turn, cause, crate::input_queue::TurnEnd::Settled)?;
     steering::acknowledge(&tx, run, turn, "attempted", true)?;
     assert!(steering::claim(&tx, run, turn)?.is_none());
     let terminals = tx.prepare(
@@ -368,6 +482,39 @@ fn turn_bound_steering_does_not_requeue_pending_or_uncertain_delivery() -> Resul
                 cause
             ),
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn cancelled_turn_withdraws_pending_steer() -> Result<()> {
+    use crate::turn_settlement::steering::{self, Author, Steering};
+
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"start"}))?;
+    let tx = db.transaction()?;
+    let run = "routing";
+    let turn = "stopped-turn";
+    Steering {
+        run,
+        turn,
+        operation: "pending",
+    }
+    .queue(&tx, 1, "core", "late steer", Author::Owner)?;
+    steering::finish(&tx, run, turn, 1, crate::input_queue::TurnEnd::Cancelled)?;
+    let terminal: (String, String, String) = tx.query_row(
+        "SELECT kind,json_extract(payload,'$.outcome'),json_extract(payload,'$.status')
+         FROM events WHERE run=? AND kind IN ('input.withdrawn','input.not_delivered','input.quarantined')",
+        [run],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        terminal,
+        (
+            "input.withdrawn".into(),
+            "withdrawn".into(),
+            "withdrawn".into()
+        )
     );
     Ok(())
 }
@@ -401,7 +548,7 @@ fn step_rebuild_matches_the_dispatched_turn() -> Result<()> {
     let mut db = initialize(Connection::open_in_memory()?)?;
     request(&mut db, json!({"op": "start"}))?;
     request(&mut db, json!({"op":"configure","profile":{
-        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","turn_limit":12
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"
     }}))?;
     reserve_provider_turn(&mut db, "stepped", "core", "inkling-2-mini")?;
     let reservation: i64 =
@@ -411,6 +558,7 @@ fn step_rebuild_matches_the_dispatched_turn() -> Result<()> {
         "stepped",
         "core",
         StepRole::Core,
+        &crate::turn_context::docs::instructions(&db, "routing", "stepped", StepRole::Core)?,
         "Routing fixture context",
         reservation,
     )?;
@@ -433,9 +581,9 @@ fn step_rebuild_matches_the_dispatched_turn() -> Result<()> {
 }
 
 #[test]
-fn step_role_routes_core_and_delegates_but_not_side() {
+fn step_role_routes_every_agent_role() {
     use crate::step_loop::StepRole;
-    assert_eq!(crate::step_surface::step_role("core"), Some(StepRole::Core));
-    assert_eq!(crate::step_surface::step_role("worker"), Some(StepRole::Delegate));
-    assert_eq!(crate::step_surface::step_role("side"), None);
+    assert_eq!(crate::step_surface::step_role("core"), StepRole::Core);
+    assert_eq!(crate::step_surface::step_role("worker"), StepRole::Delegate);
+    assert_eq!(crate::step_surface::step_role("side"), StepRole::Side);
 }
