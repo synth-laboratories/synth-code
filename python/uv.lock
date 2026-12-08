@@ -826,19 +826,19 @@ requires-dist = [
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "rich", specifier = "==15.0.0" },
     { name = "synth-ai", specifier = "==0.44.2" },
-    { name = "synth-glyph", specifier = ">=0.0.1,<0.1" },
+    { name = "synth-glyph", specifier = ">=0.0.2,<0.1" },
 ]
 provides-extras = ["synth", "glyph"]
 
 [[package]]
 name = "synth-glyph"
-version = "0.0.1"
+version = "0.0.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b1/a8/c8ceef8aecb4cc5d15c5ef9d510abdc5a359bfdddc1b2c5f5e3ccc3c1f01/synth_glyph-0.0.1.tar.gz", hash = "sha256:7d76dc88e96549c1a10b234dfec851307bbb192b2ff66e3b725dc12e5a99fa69", size = 678896, upload-time = "2026-12-06T04:47:10.517Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/50/0f/efca35f4114e717d9f90e173e54c73aa727fd5a8dcf32980e5d37c811927/synth_glyph-0.0.2.tar.gz", hash = "sha256:311a0267984e116c426a9a9e4ad598da79e25f01571ae32abdc338c3b449278f", size = 798794, upload-time = "2026-12-08T22:16:49.186Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/9b/83a896d3fe78d7a1f9336eb8c2b5715f113a47b0a309263d5601e5eee4db/synth_glyph-0.0.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:c4b869fe028c92abe5af8ad91e8c6d12fa9e348d1d15058bad468deb54a8dc54", size = 2054456, upload-time = "2026-12-06T04:47:05.601Z" },
-    { url = "https://files.pythonhosted.org/packages/88/89/95938df92aae517e579be90a2245ff489ddadfdcb82ab5be10c8a503de5a/synth_glyph-0.0.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:1dc2e76c4cec8943b48bc3ef72484bfaeaca6a78779ae4e5acbdffe3c5a3e613", size = 1958044, upload-time = "2026-12-06T04:47:07.487Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/26/e00b01855a16579793ef5115f29f12d872e58f9e2b77bd51c6c7349c8fea/synth_glyph-0.0.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:9494788d7ca44a05bd60060dad0acca26a943ff193e218ab687fe5674accd4a2", size = 2178016, upload-time = "2026-12-06T04:47:09.193Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/0c/73e449f7fac658bf0921582f6662420deb5046ea0863d33d287efd20c7b4/synth_glyph-0.0.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:0787308d5db0e9d74cf99d8b81427c4c539904632b378934141ca9db78395c69", size = 2195710, upload-time = "2026-12-08T22:16:44.96Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/8c/92c3ac4f3b8082676ed04411b19beafecaa38cfaa670a6e41ef3428b9614/synth_glyph-0.0.2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:8844493a77a82d2cee27fa40dbcb1de1d15d62c0f388b2e7573c4e040ac0cc5e", size = 2099907, upload-time = "2026-12-08T22:16:46.22Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/77/ac5992518eadabd8b3978dc50ba191d9d4adfeffd53e0106be56d131ae5a/synth_glyph-0.0.2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:1b16732a01ba128feed55b9a6af8c6a11ba51972f50950f7d393b3704bdce7d8", size = 2320059, upload-time = "2026-12-08T22:16:47.841Z" },
 ]
 
 [[package]]

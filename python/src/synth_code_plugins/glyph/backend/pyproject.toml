@@ -2,7 +2,7 @@
 name = "synth-code-glyph-backend"
 version = "0.0.2"
 requires-python = ">=3.11"
-dependencies = ["synth-glyph==0.0.1"]
+dependencies = ["synth-glyph==0.0.2"]
 
 [tool.uv]
 package = false

@@ -18,7 +18,8 @@ from .contracts import Permission
 
 __all__ = ["PHASES", "BackendRefused", "BuildLaneAccess", "DockerAccess", "invoke_backend", "lane_home"]
 
-_MAX_BYTES = 64 * 1024
+# 256 KiB cap (matches beta limits.backend_process_bytes_max) so compact FrameIR scenes (~80 KiB) pass.
+_MAX_BYTES = 256 * 1024
 # One approved launch's scoped Shoal grant (Hillclimb >= 0.2.1 reads it from this name).
 SCOPED_GRANT_ENV = "SHOAL_API_KEY"
 _SCOPED_GRANT_CHARS_MAX = 4096

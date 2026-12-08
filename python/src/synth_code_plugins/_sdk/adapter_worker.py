@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib
 import json
 import sys
-from itertools import islice
 
 from synth_code.views import Density, RenderContext, TieredRenderContext
 from synth_code.views.primitives import render_content
 
 from .backend_environment import PUBLIC_PACKS
+from .render_wire import encode_render_result
+
+__all__ = ["encode_render_result", "main", "render_context"]
 
 
 def render_context(args) -> RenderContext:
@@ -55,21 +57,20 @@ def main():
         args = request["arguments"]
         ctx = render_context(args)
         if pack.responsive:
-            lines = pack.responsive(args["view"], args["fact"], args["live"], ctx)
+            output = pack.responsive(args["view"], args["fact"], args["live"], ctx)
         else:
             widget = pack.present(
                 args["view"], args["fact"], args["live"], ctx.selected_key
             )
-            lines = render_content(widget, ctx)
-        result = {
-            "lines": [
-                [line.text, line.style.value, line.key]
-                for line in islice(lines, ctx.rows)
-            ]
-        }
+            output = render_content(widget, ctx)
+        result = encode_render_result(output, ctx.rows)
     else:
         raise ValueError("unknown adapter verb")
-    print(json.dumps({"version": 1, "result": result}, allow_nan=False))
+    print(
+        json.dumps(
+            {"version": 1, "result": result}, allow_nan=False, separators=(",", ":")
+        )
+    )
 
 
 if __name__ == "__main__":

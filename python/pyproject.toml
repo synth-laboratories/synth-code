@@ -19,7 +19,7 @@ dependencies = [
     "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
     "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
     "anyio==4.16.0",  # mcp_host imports it directly (SYN-6466); already locked through mcp and httpx
-    "synth-glyph>=0.0.1,<0.1"]
+    "synth-glyph>=0.0.2,<0.1"]
 
 [project.scripts]
 synth-code = "synth_code.cli:main"
