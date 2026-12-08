@@ -340,7 +340,9 @@ async fn gateway_admission_fault_after_output_is_never_resent() -> Result<()> {
         .transport(|_: StepEvent| Ok(()))
         .with_admission_backoff(Duration::from_millis(10));
     transport.set_role(StepRole::Delegate);
-    let error = transport.send(&request()?, KEY).await.expect_err("expected a fault");
+    let Err(error) = transport.send(&request()?, KEY).await else {
+        anyhow::bail!("expected a fault");
+    };
     anyhow::ensure!(matches!(
         typed(&error),
         Some(StepTransportError::Fault { output_observed: true, .. })
@@ -362,7 +364,9 @@ async fn accepted_response_id_fences_gateway_admission_replay() -> Result<()> {
     );
     let fixture = Fixture::new("gateway-admission-with-response", &body)?;
     let mut transport = fixture.transport(|_: StepEvent| Ok(()));
-    let error = transport.send(&request()?, KEY).await.expect_err("expected a fault");
+    let Err(error) = transport.send(&request()?, KEY).await else {
+        anyhow::bail!("expected a fault");
+    };
     let transport_error = typed(&error).ok_or_else(|| anyhow::anyhow!("expected a transport fault"))?;
     let fault = transport_error.engine_fault("inkling", crate::fault::Stage::Adapter, Default::default());
     anyhow::ensure!(fault.detail.shoal_response_id.as_deref() == Some("resp_accepted"));
