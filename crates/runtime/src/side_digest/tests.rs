@@ -235,14 +235,15 @@ fn refused_effects_populate_failures_with_typed_refusal_and_bounded_cause() -> R
     assert!(!digest.content.truncated);
     assert_eq!(digest.content.failures.len(), 2, "{:?}", digest.content.failures);
 
-    let Failure::Effect { seq, effect, tool, code, stage, cause } = &digest.content.failures[0] else {
+    let Failure::Effect { seq, effect, tool, error_class, stage, cause, repeat } = &digest.content.failures[0] else {
         anyhow::bail!("expected Failure::Effect, got {:?}", digest.content.failures[0]);
     };
     assert_eq!(*seq, typed_seq);
     assert_eq!(effect.as_deref(), Some("eff-eval-1"));
     assert_eq!(tool.as_deref(), Some("workspace_evaluate"));
-    assert_eq!(code.as_deref(), Some("workspace_evaluator_refused"));
+    assert_eq!(error_class.as_deref(), Some("workspace_evaluator_refused"));
     assert_eq!(stage.as_deref(), Some("evaluate"));
+    assert_eq!(*repeat, 1);
     let cause_text = cause.as_deref().ok_or_else(|| anyhow::anyhow!("missing cause"))?;
     assert_eq!(cause_text.chars().count(), TOOL_REFUSAL_CAUSE_CHARS_MAX);
     assert!(cause_text.starts_with("evaluator_exit_1: [31m "));
@@ -255,9 +256,11 @@ fn refused_effects_populate_failures_with_typed_refusal_and_bounded_cause() -> R
             seq: untyped_seq,
             effect: Some("eff-file-2".into()),
             tool: None,
-            code: Some("rejected".into()),
+            error_class: Some("rejected".into()),
             stage: None,
             cause: Some("target_already_exists: policy.py".into()),
+            // Run-wide: the refusal before the checkpoint has the same (no tool, `rejected`).
+            repeat: 2,
         }
     );
 
@@ -353,11 +356,12 @@ fn repeated_refused_workspace_evaluate_surfaces_tool_name_and_code() -> Result<(
         assert_eq!(row.result, ToolResult::Reported { outcome: ToolOutcome::Failed, exit_code: None });
     }
     assert_eq!(digest.content.failures.len(), 3);
-    for failure in &digest.content.failures {
+    for (index, failure) in digest.content.failures.iter().enumerate() {
         match failure {
-            Failure::Effect { tool, code, stage, cause: actual_cause, .. } => {
+            Failure::Effect { tool, error_class, stage, cause: actual_cause, repeat, .. } => {
+                assert_eq!(*repeat, u64::try_from(index)? + 1, "run-wide repeat count");
                 assert_eq!(tool.as_deref(), Some("workspace_evaluate"));
-                assert_eq!(code.as_deref(), Some("workspace_evaluator_refused"));
+                assert_eq!(error_class.as_deref(), Some("workspace_evaluator_refused"));
                 assert_eq!(stage.as_deref(), Some("evaluate"));
                 assert_eq!(actual_cause.as_deref(), Some(cause));
             }
@@ -367,7 +371,7 @@ fn repeated_refused_workspace_evaluate_surfaces_tool_name_and_code() -> Result<(
 
     let section = digest.context_section()?;
     assert_eq!(section.matches(r#""tool":"workspace_evaluate""#).count(), 6, "{section}");
-    assert_eq!(section.matches(r#""code":"workspace_evaluator_refused""#).count(), 3, "{section}");
+    assert_eq!(section.matches(r#""error_class":"workspace_evaluator_refused""#).count(), 3, "{section}");
     assert!(!section.contains(r#""tool":"command""#), "{section}");
     Ok(())
 }

@@ -1,31 +1,63 @@
 # Changelog
 
-## 0.0.3 (2026-12-07)
+## 0.0.3 (2026-12-08)
 
-### Side agents (`subagents` pack)
+### Side agents: Manager, Advisor and Visualizer (optional, off by default)
 
-- Bundled optional **Manager**, **Advisor**, and **Visualizer** side agents alongside the core agent (`subagents` pack, **off by default**; enable in your profile with `{ "subagents": "on" }`).
-- **Manager** monitors runs on a cadence and on failure/stall signals, sending brief steers or notices while skipping idle reviews at zero model cost.
-- **Advisor** evaluates jobs, Hillclimb results, and metric thresholds, reporting uncertainty and never recommending promotion without held-out support.
-- **Visualizer** composes and updates declarative side panels from view specs when new jobs or data streams appear.
-- Side agents share the same approval boundary, survive detach/reattach, and ship editable playbooks in the workspace.
+- Three optional side agents can run next to the core agent. They come in the bundled `subagents` pack, which is **off by default**: a new install is still a single agent. Turn it on with `"subagents": "on"` in your profile, and choose which agents run with the profile's `agents` entries.
+- **Manager** reviews the run when something may be off, such as a refused action, drift from the goal or a wait on you. Its digest groups refused actions by tool and error with a repeat count, so when the core agent keeps retrying an evaluation that is refused, the Manager sends it one short steer to change course. On a healthy run it stays silent, and a review where nothing changed is skipped without a model call.
+- **Advisor** reads results from jobs, Hillclimb runs and metric thresholds. It says what the evidence supports and suggests one next step, or none. It never suggests promoting a candidate without held-out support. It notifies you only for a listed reason, so it stays quiet on a healthy run.
+- **Visualizer** keeps the side panels current. It lays out panels from view specs when a new job or data stream appears or a panel goes stale. It writes no widget code, and it stays quiet on a healthy run.
+- Side agents work under your approvals. They can't change a file, run a write tool or run an evaluation without your approval. They reach the core agent only through their own queue and never write into its turn. Pending approvals and each agent's history survive a detach and reattach.
+- Prompts, tools, wake schedules and playbooks are profile data that you can read and change.
+- Quieter and clearer: the Manager no longer posts status chatter on a healthy run, the Advisor no longer proposes status probes you didn't ask for, a Visualizer panel names its source, and side-agent wakes and monitor checks no longer show up in the core agent's transcript. A threshold or count monitor checked on every commit no longer fires again while what it watches is unchanged.
+- Approval cards for a file replace lead with the lines that changed, code before docstrings and comments, and a long changed line is cut to its first difference so the change is visible. The core agent's instructions now tell it to ask for approval by proposing the change, not in chat.
+
+### Messages reach the core agent mid-turn
+
+- A message queued for the core agent or a delegated subagent while its turn is running (a side-agent steer, or a delegate's result) is delivered at the turn's next step, instead of waiting for the turn to end. It is delivered once, survives a restart, and is marked as data from the named sender, not from you. A delegate result that was delivered this way no longer opens an extra empty turn afterwards.
 
 ### Glyph and Hillclimb GEPA views
 
-- **Responsive 48 / 80 / 96+ column layouts** for Hillclimb GEPA runs, showing incumbent vs. challenger, held-out paired deltas and CIs, progress curves, rollouts, in-flight trials, failures, spend, subscription window, and recent lineage.
-- **Structured evidence inspector (`glyph-evidence`)** showing frontier decision rationale, parent-to-candidate policy diff, per-world paired held-out trials, failed attempt receipts, and matching Craftax rollout frames.
-- **Honest missing-data and spend reporting** (`Spend unavailable`, `Spend unknown (N unpriced ops)`, `Spend in doubt`, `No recommendation · no CI`, `In flight ?`) without coercing blank values to zero.
-- **Persistent source-view selection and scroll state** across live updates and viewer reattach, with distinct `LIVE · following` vs. `INSPECTING · <id> (Esc to follow)` header badges.
-- Bundles `synth-hillclimb` `0.2.2` (supporting explicit `shoal` origin selection).
+- Views adapt to the terminal width. At 48 columns you see run state, the key metrics and one status line. At 80 columns you also get the score curve, rollouts, trials in flight, failures, spend, the subscription window and recent lineage. From 96 columns there is a three-column layout with the Craftax rollout map.
+- An evidence inspector for a candidate or trial: the frontier decision and its reason, the policy diff from its parent, paired held-out trials with the confidence interval, failed attempts, and the matching rollout frame. A frame that falls back to the latest map is labeled as such.
+- The viewer keeps its place. Move with Up and Down, scroll with PageUp and PageDown, press Enter to inspect a trial and Esc to go back to following. The header reads `LIVE · following` or `INSPECTING · <id> (Esc to follow)`. Selection, scroll and inspection survive live updates and reattaching.
+- Spend is never shown as `$0` when it isn't known. Panels show a measured amount, `Spend unavailable`, `Spend unknown (N unpriced ops)` or `Spend in doubt`, and unknown counts show as `?`.
+- You can ask the agent to start a Hillclimb GEPA run. It mounts the view and proposes the launch, and the launch waits for your approval.
+- When a campaign the agent launched finishes, the agent is woken and reads the result with the new `hillclimb_results` tool (no approval needed). It reports the held-out mean change, the 95% confidence interval and n, the selected policy against the seed, and the spend, and recommends a next step grounded in those numbers. While the campaign is still running, the tool says so and reports no numbers. A finished source no longer shows a stale badge.
+- The selected row in the viewer carries a `›` marker, so the selection is visible without color. The Craftax map renders in the Views pane, and view state is kept per run.
+- Bundled Hillclimb is pinned to `synth-hillclimb` 0.2.2. 0.2.1 refused every Craftax launch (`invalid gateway wall policy`).
+- Runs of the upstream `gepa-ai` optimizer show in the same views. A callback adapter (`synth_code.gepa_ai_glyph`) records gepa-ai's events into a Glyph run. You get the lineage, the candidate frontier, per-example score changes with evaluator feedback, rejected and invalid proposals, and the held-out pass. gepa-ai doesn't report spend, so spend reads `Spend unavailable`. The install includes a walkthrough that replays a recorded Banking77 run. Scores are shown to 4 significant figures, the accept reason says how many cases were correct when scores are 0 or 1 (`6/7 correct over 7 cases`), the view shows an `↑↓ select · Enter inspect` hint, and an 80-column terminal shows three lineage rows.
 
-### First-class Synth and Codex subscriptions & terminal fixes
+### MCP servers (Linear first)
 
-- First-class support for both **Synth (`inkling-2-mini`)** and **Codex (`chatgpt-subscription`)** subscriptions with truthful budget/window reporting and admission retry handling.
-- Fixed Backspace handling in the TUI composer (`input_conflict` on draft edits, CSI-u / modifyOtherKeys Backspace, panel focus clearing) and added an animated braille spinner next to `Working…`.
+- The agent can use tools from MCP servers. Linear is the first curated server.
+- Connect with `synth-code mcp add linear` and `synth-code mcp login linear`. In the app, `/mcp` lists your servers with their sign-in state, tool count and whether this workspace has them on, and offers login, tools, enable, disable and logout. You can also sign in with `/login mcp linear`.
+- A server is on only in workspaces you enable and trust (`/mcp enable`, or `synth-code mcp enable`). Synth Code never loads MCP servers from a project's own config.
+- Reads run without asking. Every write (create, update, delete) shows an approval card with the exact arguments. A tool Synth Code can't classify is treated as a write.
+- Read-only code mode (`mcp_run`): the agent can write a short Python script that chains several reads, such as `linear.list_issues(team="SYN", limit=50)`, in one step. The script runs in an offline sandbox with no network, no files and no credentials (`sandbox-exec` on macOS, `bwrap` on Linux), with wall-time, CPU and call limits. Synth Code makes each call itself and checks your grants and trust every time. Only what the script prints goes back to the model. A write inside a script is refused, so every write still needs an approval card.
+- Sign-in is OAuth with PKCE in your browser. Synth Code identifies itself with a published client metadata document (CIMD) and falls back to dynamic client registration (DCR) when a server doesn't accept it. Tokens are stored in `~/.synth-code/mcp/credentials/`, readable only by you, and never enter the journal or a model request. `logout` deletes them.
+- A run with no one at the terminal never opens a sign-in. A call that needs one is refused with `mcp_auth_required`.
+- The side-agent panel moved from `/mcp side` to `/side`.
+- See [MCP servers](docs/MCP.md).
 
-### Deferred to v0.0.4
+### Subscriptions
 
-- `memory` (`pressure`, `tanha`), hosted `artifactory` (`publish`/`pin`/`artifact`/`share`/`unshare`), standalone `gepa-ai` / AR-single / AR-swarm acceptance, and Index.
+- Synth and ChatGPT / Codex subscriptions are both first-class model routes, with subscription-window and budget reporting. Sign in with `/login synth` or `/login codex`. See [Data and network](docs/NETWORK.md).
+
+### Concurrency and stability
+
+- One sign-in can run several model calls at once (up to 4), so side agents and delegated subagents no longer wait behind the core agent.
+- The core agent is no longer starved by a side agent's call when the upstream admits only one call at a time per sign-in. Synth Code learns that limit, and the core agent's call waits its turn and is then sent, instead of failing with `rate_limit_exceeded`.
+- Delegated subagents run on their own credential lane with their own spend guard. If that lane can't be set up, they use the core agent's sign-in, and the receipt says so.
+- When a call is refused because other calls in flight on the same sign-in hold the budget, it waits for one of them to settle and sends again, for up to 120 seconds. A call that already streamed output is never sent again.
+
+### Coming in 0.0.4
+
+- Memory (`synth-code memory` and the `pressure` and `tanha` packs) and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`). In 0.0.3 these commands are not in help and are refused with `edition_unavailable`.
+- Standalone `gepa-ai` panels, and the Hillclimb AR-single and AR-swarm views.
+- Advisor monitors on any source through approved probes.
+- Index.
 
 ## 0.0.2 (2026-12-05)
 

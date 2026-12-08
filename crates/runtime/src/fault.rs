@@ -30,6 +30,7 @@ fault_codes! {
     AdapterProtocol => ("adapter_protocol", "Invalid provider adapter frame"),
     AgentToolNotAvailable => ("agent_tool_not_available", "Native agent tools are retired"),
     OutputBudgetExceeded => ("output_budget_exceeded", "Turn output budget exhausted"),
+    StepBudgetExhausted => ("step_budget_exhausted", "Turn step limit reached"),
 
     AdapterStart => ("adapter_start", "Could not start provider adapter"),
     AdapterExited => ("adapter_exited", "Provider adapter exited unsuccessfully"),
@@ -43,6 +44,8 @@ fault_codes! {
     AccessDenied => ("access_denied", "Provider access denied"),
     ProviderUnavailable => ("provider_unavailable", "Provider unavailable"),
     ProviderError => ("provider_error", "Provider reported an untyped error"),
+    UpstreamProviderFundingUnavailable => ("upstream_provider_funding_unavailable", "Upstream provider funding unavailable"),
+    UpstreamProviderSpendLimitExceeded => ("upstream_provider_spend_limit_exceeded", "Upstream provider spend limit reached"),
     ProviderDisconnected => ("provider_disconnected", "Provider connection closed"),
     ProviderProtocol => ("provider_protocol", "Invalid provider response"),
     ProviderStartFailed => ("provider_start_failed", "Could not start provider"),
@@ -98,6 +101,8 @@ impl FaultCode {
             || matches!(
                 self,
                 Self::SignedOut
+                    | Self::UpstreamProviderFundingUnavailable
+                    | Self::UpstreamProviderSpendLimitExceeded
                     | Self::AccessDenied
                     | Self::ModelProviderMismatch
                     | Self::Unauthorized
@@ -128,6 +133,8 @@ pub struct ProviderFault {
     pub stage: Stage,
     pub retryable: bool,
     pub upstream_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shoal_response_id: Option<String>,
     pub cause: String,
 }
 
@@ -173,6 +180,7 @@ impl EngineFault {
                 stage,
                 retryable: code == FaultCode::JournalUnavailable,
                 upstream_status: None,
+                shoal_response_id: None,
                 cause: cause.into(),
             },
             ids,
@@ -313,6 +321,24 @@ impl std::error::Error for Refusal {}
 #[cfg(test)]
 mod tests {
     use super::{FaultCode, ProviderFault};
+
+    #[test]
+    fn upstream_funding_refusals_leave_the_provider_unpaused() {
+        for (code, label) in [
+            (
+                FaultCode::UpstreamProviderFundingUnavailable,
+                "Upstream provider funding unavailable",
+            ),
+            (
+                FaultCode::UpstreamProviderSpendLimitExceeded,
+                "Upstream provider spend limit reached",
+            ),
+        ] {
+            assert!(code.is_refusal());
+            assert!(!code.pauses_provider());
+            assert_eq!(code.label(), label);
+        }
+    }
 
     #[test]
     fn retired_provider_fault_codes_still_decode() -> anyhow::Result<()> {

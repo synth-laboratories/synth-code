@@ -166,11 +166,14 @@ impl std::error::Error for ProviderInterpreterRequired {}
 /// The typed fault for a failed resume: transport faults keep their code, a
 /// factory refusal is `AdapterStart`, an engine fault passes through.
 fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
+    if let Some(fault) = error.downcast_ref::<crate::turn_steps::StepFault>()
+        .and_then(crate::turn_steps::StepFault::budget_fault)
+    {
+        return fault;
+    }
     let ids = FaultIds::turn(run, turn);
     if let Some(transport) = error.downcast_ref::<crate::step_transport::StepTransportError>() {
-        let mut fault = EngineFault::new("engine", Stage::Settlement, transport.fault_code(), transport.to_string(), ids);
-        fault.detail.retryable = transport.retryable();
-        return fault;
+        return transport.engine_fault("engine", Stage::Settlement, ids);
     }
     if error.downcast_ref::<ProviderInterpreterRequired>().is_some() {
         return EngineFault::new("engine", Stage::Settlement, FaultCode::AdapterStart, format!("{error:#}"), ids);

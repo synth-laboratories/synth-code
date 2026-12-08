@@ -127,12 +127,19 @@ pub(crate) struct JobRow {
     pub(crate) payload: Box<serde_json::value::RawValue>,
 }
 
-/// A failure in the window: a failed job fact, a turn that settled failed, or a refused effect.
+/// A failure in the window: a failed job fact, a turn that settled failed, or a refused
+/// effect (a tool call the engine or its plugin refused after approval).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Failure {
     Job { seq: i64 },
     Turn { id: String, role: String },
+    /// An `effect.refused` fact. `tool` is the proposing call's tool (`workspace_evaluate`):
+    /// its stepped call's name, else its `effect.proposed` action. `error_class` is the
+    /// refusal's typed code, else its fault. `stage` and `cause` are the typed refusal's, one
+    /// line and bounded. `repeat` counts the refusals of this tool with this class in the whole
+    /// run through this one (3 = the third), so a retry loop spanning several reviews still
+    /// reads as one (manager playbook M-H1).
     Effect {
         seq: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,11 +147,12 @@ pub(crate) enum Failure {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        code: Option<String>,
+        error_class: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cause: Option<String>,
+        repeat: u64,
     },
 }
 

@@ -19,10 +19,11 @@ use crate::wakes::WAKE_FIRED;
 
 const JOB_FINISHED: &str = "job.finished";
 const JOB_FAILED: &str = "job.failed";
-const EFFECT_REFUSED: &str = "effect.refused";
 const TOOL_FINISHED: &str = "tool.finished";
 const TURN_FINISHED: &str = "turn.finished";
 const INPUT_RECEIVED: &str = "input.received";
+const EFFECT_PROPOSED: &str = "effect.proposed";
+const EFFECT_REFUSED: &str = "effect.refused";
 const OWNER: &str = "owner";
 const MONITOR_KEY_PREFIX: &str = "monitor:";
 /// Settled phases that mean the turn failed (not cancelled): refused or unknown outcome.
@@ -176,6 +177,8 @@ fn tool_calls(db: &Connection, run: &str, role: &str, since: i64) -> Result<Vec<
     raw.into_iter()
         .map(|(seq, role, tool, payload, stepped)| {
             let call: ToolCall = serde_json::from_str(&payload).context("side_digest_tool_row_invalid")?;
+            // A stepped call's row names its real tool (`workspace_evaluate`), not the fact's
+            // kind (`command`), so repeats of one tool read as one tool.
             let (tool, arguments_digest) = match stepped {
                 Some(stepped) => {
                     let (name, arguments): (String, String) =
@@ -246,75 +249,58 @@ fn jobs(db: &Connection, run: &str, since: i64) -> Result<Vec<JobRow>> {
         .collect()
 }
 
-/// The fields of an `effect.refused` payload the digest reads (SYN-6426, SYN-6430).
-#[derive(Deserialize)]
-struct RefusedEffectPayload {
-    #[serde(default)]
-    effect: Option<String>,
-    #[serde(default)]
-    fault: Option<String>,
-    #[serde(default)]
-    detail: Option<String>,
-    #[serde(default)]
-    refusal: Option<RefusedEffectDetail>,
-}
-
-#[derive(Deserialize)]
-struct RefusedEffectDetail {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    stage: Option<String>,
-    #[serde(default)]
-    cause: Option<String>,
-}
-
 fn bounded_field(raw: Option<&str>) -> Option<String> {
     let value = crate::effect_refusal::bounded_cause(raw?);
     (!value.is_empty()).then_some(value)
 }
 
+/// Refused effects in the window (SYN-6426, SYN-6430), each with its proposing tool, its typed
+/// error class, its typed stage and bounded cause, and its repeat count over the whole run
+/// (same tool, same class).
 fn refused_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
     let mut statement = db.prepare(
-        "SELECT e.seq,e.payload,
-         (SELECT c.name FROM turn_step_calls c
-          WHERE c.run=e.run AND c.effect_id=json_extract(e.payload,'$.effect')
-          ORDER BY c.step DESC LIMIT 1)
-         FROM events e WHERE e.run=?1 AND e.kind=?2 AND e.seq>?3
-         ORDER BY e.seq LIMIT ?4",
+        "WITH refused AS (
+             SELECT r.seq, json_extract(r.payload,'$.effect') AS effect,
+             coalesce(json_extract(r.payload,'$.refusal.code'),json_extract(r.payload,'$.fault')) AS class,
+             json_extract(r.payload,'$.refusal.stage') AS stage,
+             coalesce(json_extract(r.payload,'$.refusal.cause'),json_extract(r.payload,'$.detail')) AS cause,
+             coalesce(
+                 (SELECT nullif(trim(c.name),'') FROM turn_step_calls c
+                  WHERE c.run=r.run AND c.effect_id=json_extract(r.payload,'$.effect')
+                  ORDER BY c.step DESC LIMIT 1),
+                 (SELECT json_extract(p.payload,'$.action') FROM events p
+                  WHERE p.run=r.run AND p.kind=?2 AND json_extract(p.payload,'$.effect')=json_extract(r.payload,'$.effect')
+                  ORDER BY p.seq LIMIT 1)) AS tool
+             FROM events r WHERE r.run=?1 AND r.kind=?3)
+         SELECT a.seq,a.effect,a.tool,a.class,a.stage,a.cause,
+         (SELECT count(*) FROM refused b WHERE b.seq<=a.seq AND b.tool IS a.tool AND b.class IS a.class)
+         FROM refused a WHERE a.seq>?4 ORDER BY a.seq LIMIT ?5",
     )?;
     let raw = statement
-        .query_map(params![run, EFFECT_REFUSED, since, limit()], |r| {
+        .query_map(params![run, EFFECT_PROPOSED, EFFECT_REFUSED, since, limit()], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, u64>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    raw.into_iter()
-        .map(|(seq, payload, tool)| {
-            let refused: RefusedEffectPayload =
-                serde_json::from_str(&payload).context("side_digest_effect_refused_invalid")?;
-            let effect = bounded_field(refused.effect.as_deref());
-            let tool = bounded_field(tool.as_deref());
-            let code = refused
-                .refusal
-                .as_ref()
-                .and_then(|detail| bounded_field(detail.code.as_deref()))
-                .or_else(|| bounded_field(refused.fault.as_deref()));
-            let stage = refused
-                .refusal
-                .as_ref()
-                .and_then(|detail| bounded_field(detail.stage.as_deref()));
-            let cause = refused
-                .refusal
-                .as_ref()
-                .and_then(|detail| bounded_field(detail.cause.as_deref()))
-                .or_else(|| bounded_field(refused.detail.as_deref()));
-            Ok(Failure::Effect { seq, effect, tool, code, stage, cause })
+    Ok(raw
+        .into_iter()
+        .map(|(seq, effect, tool, class, stage, cause, repeat)| Failure::Effect {
+            seq,
+            effect: bounded_field(effect.as_deref()),
+            tool: bounded_field(tool.as_deref()),
+            error_class: bounded_field(class.as_deref()),
+            stage: bounded_field(stage.as_deref()),
+            cause: bounded_field(cause.as_deref()),
+            repeat,
         })
-        .collect()
+        .collect())
 }
 
 fn pending_approvals(db: &Connection, run: &str) -> Result<Vec<PendingApproval>> {

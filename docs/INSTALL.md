@@ -9,13 +9,13 @@ Synth Code ships wheels for two platforms:
 
 You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
-## What 0.0.1 includes
+## What 0.0.3 includes
 
-Synth Code 0.0.1 runs one agent in your workspace. The agent is Inkling, served by Synth. You sign in with your Synth account; there is no other sign-in and nothing else to install.
+Synth Code runs one core agent, Inkling, in your workspace. Inkling is served by Synth, and you sign in with your Synth account. Every file change, and every write an MCP server tool would make, waits for your approval.
 
-The agent works through four workspace tools: `read_file`, `count_bytes`, `create_file` and `replace_file`. It has no shell and cannot run commands. Every file change waits for your approval.
+Optional side agents (Manager, Advisor and Visualizer) come in the bundled `subagents` pack, which is off by default. You can also connect MCP servers, with Linear first (see [MCP servers](MCP.md)), and use a ChatGPT / Codex subscription alongside Synth (`/login codex`).
 
-Multi-agent work is not in 0.0.1. Hosted artifacts are planned for 0.0.3 and Index for 0.0.4; this build refuses those commands with `edition_unavailable`. See the [changelog](../CHANGELOG.md).
+Memory, hosted artifacts and Index are not in 0.0.3; this build refuses those commands with `edition_unavailable`. See the [changelog](../CHANGELOG.md).
 
 ## Install
 

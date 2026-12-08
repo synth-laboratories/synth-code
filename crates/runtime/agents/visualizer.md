@@ -26,6 +26,18 @@ You own the panels in the side pane. You keep the user's view of the run focused
 - your playbook;
 - this doc.
 
+## Your output
+
+- **Exactly `ok`** unless you mounted, revised or retired a panel on this wake. Your final message is shown to the
+  user as chat, so it is never a status update: not "no usable view exists", not the views you tried, not a panel
+  or monitor summary.
+- **After a panel change,** one line naming it (`mounted eval-score`).
+- **A source with no usable view** (`view_unknown` for every view, or none declared): mount nothing, arm nothing,
+  end with `ok`.
+- **Monitors only for a reason your playbook lists:** the `stale` and `shape_changed` monitors of a panel you
+  mount (the runtime creates them), a user request, or a Manager request naming the source. No `rate` monitor on a
+  healthy source.
+
 ## Your tools
 
 `panel_update` (mount, revise, retire), `monitor_*`, Glyph `summarize`/`views`, `read_journal`, and

@@ -25,7 +25,7 @@ use crate::{
     adapter_frames::{Message, MessagePhase, RetryProgress, StepFrame},
     budgets::LIMITS,
     credential_gate::{Priority, SplitLane},
-    fault::{FaultCode, ProviderFault},
+    fault::{EngineFault, FaultCode, FaultIds, ProviderFault, Stage},
     provider_session::ProviderSession,
     step_loop::{StepRole, StepTransport},
     step_receipt::{PartialStepReceipt, StepReceipt, StepRefusal},
@@ -104,8 +104,8 @@ pub(crate) enum StepTransportError {
     /// The adapter's `fault` frame, with its text-only partial receipt.
     Fault {
         fault: ProviderFault,
-        #[cfg_attr(not(test), expect(dead_code, reason = "partial text is surfaced through deltas; tests pin the decode"))]
         partial: Option<PartialStepReceipt>,
+        output_observed: bool,
     },
     /// A `fault` frame whose partial receipt is itself refused.
     PartialRefused { fault: ProviderFault, refusal: StepRefusal },
@@ -158,6 +158,17 @@ impl StepTransportError {
             _ => false,
         }
     }
+
+    pub(crate) fn engine_fault(&self, service: &str, stage: Stage, ids: FaultIds) -> EngineFault {
+        if let Self::Fault { fault, .. } | Self::PartialRefused { fault, .. } = self {
+            let mut detail = fault.clone();
+            detail.cause = self.to_string();
+            return EngineFault::from_provider(service, detail, ids);
+        }
+        let mut fault = EngineFault::new(service, stage, self.fault_code(), self.to_string(), ids);
+        fault.detail.retryable = self.retryable();
+        fault
+    }
 }
 
 impl fmt::Display for StepTransportError {
@@ -201,7 +212,10 @@ impl std::error::Error for StepTransportError {}
 /// at `call_admission`): admission stage, retryable, nothing dispatched. No other fault is
 /// re-sent here.
 fn gateway_admission_refused(fault: &ProviderFault) -> bool {
-    matches!(fault.stage, crate::fault::Stage::Admission) && fault.retryable
+    matches!(fault.stage, crate::fault::Stage::Admission)
+        && fault.code == FaultCode::ProviderUnavailable
+        && fault.retryable
+        && fault.shoal_response_id.is_none()
 }
 
 /// Spawns one adapter per step; see the module docs.
@@ -361,15 +375,19 @@ impl<S: StepSink> AdapterStepTransport<S> {
             let outcome = self.attempt(&attempt_log, &mut cancelled, sent, idempotency_key).await;
             let carve_refused = matches!(
                 &outcome,
-                Err(StepTransportError::Fault { fault, partial: None })
-                    if !self.streamed && crate::budget_settle::budget_carve_refused(fault)
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed
+                        && fault.shoal_response_id.is_none()
+                        && crate::budget_settle::budget_carve_refused(fault)
             );
             // starve (F5): an upstream single-flight hold while siblings are in flight lowers
             // the credential to the upstream's concurrency; the step re-queues at the gate.
             let held_by_siblings = matches!(
                 &outcome,
-                Err(StepTransportError::Fault { fault, partial: None })
-                    if !self.streamed && crate::credential_gate::single_flight_hold(fault)
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed
+                        && fault.shoal_response_id.is_none()
+                        && crate::credential_gate::single_flight_hold(fault)
             ) && permit.lower_to_siblings();
             if carve_refused || held_by_siblings {
                 permit.release_unsettled();
@@ -404,7 +422,8 @@ impl<S: StepSink> AdapterStepTransport<S> {
                     }
                     return Ok(receipt);
                 }
-                Err(StepTransportError::Fault { fault, .. }) if attempt < attempts && gateway_admission_refused(&fault) => {
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed && attempt < attempts && gateway_admission_refused(&fault) => {
                     eprintln!("step_gateway_admission_retry key={idempotency_key} attempt={attempt}/{attempts}: {}", fault.cause);
                     attempt += 1;
                     tokio::select! {
@@ -433,7 +452,7 @@ impl<S: StepSink> AdapterStepTransport<S> {
         let mut settled = watch.take_settle();
         if !settled && settle.is_none() && watch.siblings_in_flight() == 0 {
             // Nothing else held the grant: the refusal is final, as before budget402.
-            return Ok(Some(Err(StepTransportError::Fault { fault, partial: None })));
+            return Ok(Some(Err(StepTransportError::Fault { fault, partial: None, output_observed: false })));
         }
         let (mut wait, began) = settle.take().unwrap_or_else(|| (BudgetSettleWait::new(), time::Instant::now()));
         wait.refusals += 1;
@@ -552,7 +571,11 @@ impl<S: StepSink> AdapterStepTransport<S> {
                             return Err(StepTransportError::PartialRefused { fault, refusal });
                         }
                     };
-                    return Err(StepTransportError::Fault { fault, partial });
+                    return Err(StepTransportError::Fault {
+                        fault,
+                        partial,
+                        output_observed: self.streamed,
+                    });
                 }
                 StepFrame::MessageDelta { message_id, phase, offset, text } => {
                     self.streamed = true;

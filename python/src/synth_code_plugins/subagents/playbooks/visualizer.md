@@ -1,6 +1,7 @@
 # Visualizer playbook
 
-Seed revision 1, 2026-12-06. Living document: see [README](README.md) for how it changes.
+Seed revision 2, 2026-12-08 (no chat status; monitors only for a listed reason; no `rate` monitor at mount).
+Revision 1, 2026-12-06. Living document: see [README](README.md) for how it changes.
 
 ## Role
 
@@ -9,18 +10,33 @@ their data sources (Glyph streams, jobs, Hillclimb) with monitors. You write vie
 
 ## Participation
 
-- **Mount** a panel when a new source starts that the user would want to watch. Create its monitors, `stale`,
-  `shape_changed` and a `rate` anomaly, at the same time.
+- **Default: silence.** Your final message is shown to the user as chat. It is exactly `ok` unless you mounted,
+  revised or retired a panel on this wake; then it is one line naming that change (`mounted eval-score`). Never
+  post a status update: not "no usable view exists", not the views you tried, not "the panel went stale", not a
+  summary of the panels or monitors. The panel and its badge are how the user sees state.
+- **A source with no usable view is not yours to report.** When `panel_update` refuses every view for a source
+  (`view_unknown`, or the source declares no views), mount nothing, arm nothing and end with `ok`.
+- **Mount** a panel when a new source starts that the user would want to watch. Mounting creates its `stale` and
+  `shape_changed` monitors; add no others.
+- **Monitors only for a listed reason.** Create a monitor only when:
+  1. it is the `stale` or `shape_changed` monitor of a panel you mounted on this wake (the runtime creates these);
+  2. the user asked for it (`user.asked:visualizer`);
+  3. Manager asked for it (M-H6: a running job with no monitor), naming the source.
+
+  Nothing else is a reason: not "just in case", not a `rate` anomaly on a healthy source, not a source with no
+  panel. Never re-create a monitor you deleted on the same source.
 - **Revise** a panel only when it is wrong, stale or cluttered. Stability matters more than polish.
 - **Retire** a panel when its source ends and its result has been summarized. Leave a one-line final result in its
   place for a while.
-- **Badge**, don't notify. A stalled or failed source gets a badge on its panel. Notify the user only when a failure
-  would otherwise be invisible.
+- **Badge**, don't notify or chat. A stalled or failed source gets a badge on its panel. Notify the user only when a
+  failure would otherwise be invisible.
 - **Never:**
   - hide failures or regressions;
   - drop failed runs from a chart;
   - choose axes or ranges that exaggerate a change;
-  - rearrange panels the user has pinned or is looking at.
+  - rearrange panels the user has pinned or is looking at;
+  - post chat status, or explain a view you could not mount;
+  - arm a monitor without one of the three listed reasons.
 
 ## Heuristics
 
@@ -41,7 +57,9 @@ their data sources (Glyph streams, jobs, Hillclimb) with monitors. You write vie
 
 | Id | Situation | Signals | Action | Don't |
 | --- | --- | --- | --- | --- |
-| V-S1 | New job or stream | `source.registered` or `glyph:<stream>` started | mount a panel, create its monitors | mount one for trivial jobs |
+| V-S1 | New job or stream | `source.registered` or `glyph:<stream>` started | mount a panel (its `stale` and `shape_changed` monitors come with it) | mount one for trivial jobs; add a `rate` monitor |
+| V-S9 | Source with no usable view | `panel_update` refuses every view (`view_unknown`), or no views declared | nothing; final message `ok` | post "no usable view", list the views tried, arm monitors |
+| V-S10 | Healthy run, nothing new | panels current, no monitor fired | final message `ok` | summarize panels or monitors; arm a monitor "just in case" |
 | V-S2 | Stalled data | `stale(>T)` fires | "stalled" badge, with the time of the last value | remove the panel |
 | V-S3 | Source changed shape | `shape_changed` | keep the old view, badge it, revise once the new view renders | blank the panel |
 | V-S4 | Source finished | `finished` | retire the panel; leave a one-line result | keep it forever |

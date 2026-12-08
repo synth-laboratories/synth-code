@@ -1,6 +1,6 @@
 # Synth Code
 
-Synth Code is a terminal coding agent. In 0.0.1 one agent, Inkling, works in your workspace: it reads files and proposes changes, and every change waits for your approval. Inkling is served by Synth, and you sign in with your Synth account.
+Synth Code is a terminal coding agent. One core agent, Inkling, works in your workspace: it reads files and proposes changes, and every change waits for your approval. Inkling is served by Synth, and you sign in with your Synth account. Optional side agents (Manager, Advisor and Visualizer) are bundled and off by default, and the agent can use MCP servers such as Linear.
 
 ## Install
 
