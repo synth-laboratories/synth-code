@@ -670,3 +670,50 @@ def test_glyph_specs_wide_episode_cell_lines_round_trip_losslessly() -> None:
     assert any(isinstance(line, CellLine) for line in lines)
     _wire, decoded = _wire_round_trip(lines, limit=ctx.rows)
     assert decoded.lines == lines
+
+
+def test_backend_process_exchange_allows_80kib_frame_ir_and_refuses_over_256kib(
+    tmp_path,
+) -> None:
+    import sys
+
+    from synth_code_plugins._sdk import backend_process
+
+    assert backend_process._MAX_BYTES == 256 * 1024
+    stdin_file = tmp_path / "in.json"
+    stdin_file.write_text("{}", encoding="utf-8")
+
+    # 80,145 B compact Craftax FrameIR payload passes cleanly under the 256 KiB cap.
+    target_ok = 80_145
+    overhead = len(b'{"version":1,"result":{"blob":""}}')
+    pad_len = target_ok - overhead
+    with stdin_file.open("rb") as inp:
+        reply = backend_process._exchange(
+            [
+                sys.executable,
+                "-c",
+                f'import sys; sys.stdout.write(\'{{"version":1,"result":{{"blob":"\' + "x"*{pad_len} + \'"}}}}\')',
+            ],
+            {},
+            tmp_path,
+            inp,
+            timeout=10.0,
+        )
+    assert len(reply["blob"]) == pad_len
+
+    # 256 KiB + 1 byte is refused with response_size.
+    with stdin_file.open("rb") as inp, pytest.raises(BackendRefused) as exc_info:
+        backend_process._exchange(
+            [
+                sys.executable,
+                "-c",
+                f'import sys; sys.stdout.write("x" * {backend_process._MAX_BYTES + 1})',
+            ],
+            {},
+            tmp_path,
+            inp,
+            timeout=10.0,
+        )
+    assert exc_info.value.code == "plugin_output_invalid"
+    assert exc_info.value.stage == "read"
+    assert exc_info.value.cause == "response_size"
