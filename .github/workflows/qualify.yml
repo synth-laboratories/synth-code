@@ -50,6 +50,11 @@ jobs:
           # Android and .NET are unused by this Rust qualification lane.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30 * 1024**3, "30 GiB prebuild reserve required"'
+      - name: Install the Linux probe integration dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap netcat-openbsd
       - name: Check, test and lint the public-edition workspace
         run: |
           cargo check --workspace --locked --features synth-code-runtime/public-edition

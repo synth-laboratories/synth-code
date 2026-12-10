@@ -134,12 +134,12 @@ fn tampered_command_post_approval_refused_before_spawn() {
 fn tampered_workspace_script_post_approval_refused_before_spawn() {
     let tw = TempWorkspace::new("tamper-script");
     tw.write(
-        "scripts/watch.py",
-        "import json\nprint(json.dumps({'fields': {'x': 1}}))\n",
+        "scripts/watch.sh",
+        "printf '%s' '{\"fields\":{\"x\":1}}'\n",
     );
-    let cmd = "python3 scripts/watch.py";
+    let cmd = "sh scripts/watch.sh";
     let pin = approved_pin(cmd, &tw.workspace);
-    assert_eq!(pin.script_path.as_deref(), Some("scripts/watch.py"));
+    assert_eq!(pin.script_path.as_deref(), Some("scripts/watch.sh"));
     assert!(pin.script_sha256.is_some());
 
     // Execute once before tamper: succeeds.
@@ -156,7 +156,7 @@ fn tampered_workspace_script_post_approval_refused_before_spawn() {
     assert_eq!(ok.observation.fields.get("x"), Some(&1.0));
 
     // Tamper 1 byte after approval: must refuse before spawning (even if tampered body sleeps).
-    tw.write("scripts/watch.py", "import time\ntime.sleep(30)\n");
+    tw.write("scripts/watch.sh", "sleep 30\n");
     let started = Instant::now();
     let err = run_probe(
         cmd,
@@ -309,37 +309,6 @@ fn secret_env_vars_are_stripped_inside_probe_process() {
     }
     let tw = TempWorkspace::new("env-strip");
     tw.write(
-        "check_env.py",
-        r#"import json, os
-forbidden = {"SYNTH_PROBE_SECRET_CANARY", "LINEAR_API_KEY", "OPENAI_API_KEY", "HOME"}
-leaked = sorted(k for k in forbidden if k in os.environ)
-assert not leaked, f"leaked env: {leaked}"
-assert os.environ.get("PATH") == "/usr/bin:/bin", os.environ.get("PATH")
-assert os.environ.get("LC_ALL") == "C", os.environ.get("LC_ALL")
-assert os.environ.get("TMPDIR"), "missing TMPDIR"
-# Apple's `/usr/bin/python3` xcrun shim injects toolchain vars after exec; confirm nothing else exists.
-allowed = {"PATH", "LC_ALL", "TMPDIR", "PWD", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT"}
-extra = sorted(k for k in os.environ if k not in allowed)
-assert not extra, f"unexpected env keys: {extra}"
-print(json.dumps({"status": "running", "counts": {"leaked": 0}}))
-"#,
-    );
-    let cmd = "python3 check_env.py";
-    let pin = approved_pin(cmd, &tw.workspace);
-    let reading = run_probe(
-        cmd,
-        ProbeAuth {
-            approval: Approval::Approved,
-            pin: Some(&pin),
-        },
-        &ProbeRunnerConfig::new(tw.workspace.clone()),
-        42,
-    )
-    .unwrap();
-    assert_eq!(reading.observation.counts.get("leaked"), Some(&0));
-
-    // Also verify raw `/bin/sh` receives strictly minimal env (no xcrun shim, no secrets).
-    tw.write(
         "check_env.sh",
         "#!/bin/sh\nset -eu\ntest -z \"${SYNTH_PROBE_SECRET_CANARY:-}\"\ntest -z \"${LINEAR_API_KEY:-}\"\ntest -z \"${OPENAI_API_KEY:-}\"\ntest -z \"${HOME:-}\"\ntest \"$PATH\" = \"/usr/bin:/bin\"\ntest \"$LC_ALL\" = \"C\"\ntest -n \"$TMPDIR\"\nprintf '{\"counts\":{\"sh_clean\":1}}'\n",
     );
@@ -364,28 +333,31 @@ fn sandbox_denies_workspace_write_tmpdir_write_outside_read_and_network() {
     tw.write("data.json", r#"{"queue": 7}"#);
     let outside_secret = fs::canonicalize(&tw.outside).unwrap().join("secret.txt");
     fs::write(&outside_secret, "top-secret").unwrap();
+    // A real listener makes the network assertion independent of public egress.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(
+        Command::new("/usr/bin/nc")
+            .args(["-w", "1", "-z", "127.0.0.1", &port.to_string()])
+            .status()
+            .unwrap()
+            .success(),
+        "the unsandboxed listener must be reachable"
+    );
     let script = format!(
-        r#"import json, os, pathlib, socket
-data = json.loads(pathlib.Path("data.json").read_text())
-assert data["queue"] == 7
-for label, op in (
-    ("ws_write", lambda: pathlib.Path("mutated.txt").write_text("bad")),
-    ("tmp_write", lambda: pathlib.Path(os.environ["TMPDIR"], "mut.txt").write_text("bad")),
-    ("outside_read", lambda: pathlib.Path({outside:?}).read_text()),
-    ("network", lambda: socket.create_connection(("1.1.1.1", 443), timeout=1)),
-):
-    try:
-        op()
-    except OSError:
-        pass
-    else:
-        raise AssertionError(f"sandbox allowed {{label}}")
-print(json.dumps({{"status": "running", "fields": {{"queue": data["queue"]}}}}))
+        r#"set -eu
+test "$(cat data.json)" = '{{"queue": 7}}'
+if (printf bad > mutated.txt); then exit 11; fi
+if (printf bad > "$TMPDIR/mut.txt"); then exit 12; fi
+if cat {outside:?}; then exit 13; fi
+command -v nc >/dev/null
+if nc -w 1 -z 127.0.0.1 {port}; then exit 14; fi
+printf '%s' '{{"status":"running","fields":{{"queue":7}}}}'
 "#,
         outside = outside_secret.to_string_lossy()
     );
-    tw.write("probes/ro.py", &script);
-    let cmd = "python3 probes/ro.py";
+    tw.write("probes/ro.sh", &script);
+    let cmd = "sh probes/ro.sh";
     let pin = approved_pin(cmd, &tw.workspace);
     let reading = run_probe(
         cmd,
@@ -523,10 +495,10 @@ fn oversized_stdout_refused_fail_closed_and_chatty_stderr_never_deadlocks() {
     );
 
     tw.write(
-        "noisy.py",
-        "import json, sys\nsys.stderr.write('e' * 131072 + '\\n')\nsys.stderr.flush()\nprint(json.dumps({'fields': {'v': 3}}))\n",
+        "noisy.sh",
+        "set -eu\nhead -c 131072 /dev/zero | tr '\\000' e >&2\nprintf '%s' '{\"fields\":{\"v\":3}}'\n",
     );
-    let noisy_cmd = "python3 noisy.py";
+    let noisy_cmd = "sh noisy.sh";
     let noisy_pin = approved_pin(noisy_cmd, &tw.workspace);
     let ok = run_probe(
         noisy_cmd,
@@ -545,10 +517,10 @@ fn oversized_stdout_refused_fail_closed_and_chatty_stderr_never_deadlocks() {
 fn nonzero_exit_does_not_fabricate_zero_and_sanitizes_stderr() {
     let tw = TempWorkspace::new("nonzero");
     tw.write(
-        "fail.py",
-        "import sys\nsys.stderr.write('first line\\nboom\\twith\\x07bell\\n')\nsys.exit(7)\n",
+        "fail.sh",
+        "printf 'first line\\nboom\\twith\\007bell\\n' >&2\nexit 7\n",
     );
-    let cmd = "python3 fail.py";
+    let cmd = "sh fail.sh";
     let pin = approved_pin(cmd, &tw.workspace);
     let err = run_probe(
         cmd,

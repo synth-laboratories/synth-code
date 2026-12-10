@@ -506,22 +506,13 @@ const BRIDGE_BOOTSTRAP: &str = concat!(
 );
 
 fn resolve_python_for_bridge() -> Result<(OsString, PathBuf)> {
-    let cwd_py = std::env::current_dir()?.join("python");
-    let manifest_py = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-        .join("python");
-    let python_root = if cwd_py.join("synth_code/research_record_tools.py").is_file() {
-        cwd_py
-    } else if manifest_py.join("synth_code/research_record_tools.py").is_file() {
-        manifest_py
-    } else {
-        anyhow::bail!(
-            "missing synth_code/research_record_tools.py (cwd={}, manifest={})",
-            cwd_py.display(),
-            manifest_py.display()
-        );
-    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let python_root = manifest
+        .ancestors()
+        .take(3)
+        .flat_map(|root| [root.join("python"), root.join("python/src")])
+        .find(|root| root.join("synth_code/research_record_tools.py").is_file())
+        .with_context(|| format!("missing research_record_tools.py near {}", manifest.display()))?;
     let mut candidates: Vec<OsString> = Vec::new();
     if let Some(env_py) = std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").filter(|v| !v.is_empty()) {
         candidates.push(env_py);

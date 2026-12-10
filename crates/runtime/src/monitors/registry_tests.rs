@@ -339,10 +339,10 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
     let mut journal = journal("advisor-probe-e2e")?;
     let ws = journal.dir.join("workspace");
     std::fs::create_dir_all(ws.join("scripts"))?;
-    let script_path = ws.join("scripts/watch_queue.py");
+    let script_path = ws.join("scripts/watch_queue.sh");
     std::fs::write(
         &script_path,
-        "import json, pathlib\nprint(pathlib.Path('queue.json').read_text().strip())\n",
+        "cat queue.json\n",
     )?;
     let queue_path = ws.join("queue.json");
     std::fs::write(
@@ -355,10 +355,10 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
         tx.commit()?;
     }
 
-    let changed_spec = r#"{"source":{"type":"probe","command":"python3 scripts/watch_queue.py"},"condition":{"type":"changed"},
+    let changed_spec = r#"{"source":{"type":"probe","command":"sh scripts/watch_queue.sh"},"condition":{"type":"changed"},
         "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
         "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
-    let floor_spec = r#"{"source":{"type":"probe","command":"python3 scripts/watch_queue.py"},
+    let floor_spec = r#"{"source":{"type":"probe","command":"sh scripts/watch_queue.sh"},
         "condition":{"type":"threshold","field":"queue_depth","op":"lt","value":0.1},
         "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
         "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
@@ -377,7 +377,7 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
         };
         let body: String = tx.query_row("SELECT body FROM effects WHERE run=? AND id=?", [RUN, e1.as_str()], |r| r.get(0))?;
         let parsed: serde_json::Value = serde_json::from_str(&body)?;
-        assert_eq!(parsed["script_path"], "scripts/watch_queue.py");
+        assert_eq!(parsed["script_path"], "scripts/watch_queue.sh");
         assert!(parsed["script_sha256"].as_str().is_some_and(|s| s.len() == 64));
         // Before approval: ticker runs nothing and fires nothing.
         crate::wakes::ticker::journal_pass(&tx, 1_000)?;
@@ -437,7 +437,7 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
     }
 
     // Tamper the probe script after approval: refused fail-closed, never fires.
-    std::fs::write(&script_path, "print('{\"fields\":{\"queue_depth\":0.01}}')\n")?;
+    std::fs::write(&script_path, "printf '%s' '{\"fields\":{\"queue_depth\":0.01}}'\n")?;
     {
         let tx = journal.db.transaction()?;
         let after_tamper = crate::wakes::ticker::journal_pass(&tx, 30_000)?;

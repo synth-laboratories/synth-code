@@ -166,7 +166,7 @@ fn memory_read_journals_each_entry_with_role_commit_and_hash_once() -> Result<()
     assert_eq!(
         facts[1],
         json!({"role": ACTOR, "store": "pressure", "id": "cost-2", "scope": "user",
-               "path": root.join("pressure/cost-2.md").display().to_string(), "commit": HEAD,
+               "path": root.join("pressure/cost-2.md").canonicalize()?.display().to_string(), "commit": HEAD,
                "sha256": format!("{:x}", Sha256::digest(&bytes))})
     );
     // Guard: `once`; a replay returns the first answer and journals nothing again.

@@ -55,6 +55,8 @@ fn fixture(label: &str) -> Result<Fixture> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
+    std::fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
     let envs = dir.join("envs");
     std::fs::create_dir_all(&envs)?;
     TEST_ENVS_ROOT.with(|cell| *cell.borrow_mut() = Some(envs.clone()));
