@@ -4,18 +4,18 @@ Synth Code keeps user configuration explicit, bounded, and inspectable. Workspac
 
 ## Workspace profiles
 
-Every run stores its active JSON profile in the local journal. The packaged default profile (`starter.json`) defines these top-level keys: `protocol`, `core`, `side`, `wake`, `attention` (`min_delta`, `limit`, `notify`), and `advisor`.
+Every run stores its active JSON profile in the local journal. The public starter defines `protocol`, `core`, `side`, `wake`, `attention` (`min_delta`, `limit`, `notify`), `advisor`, `subagents`, and `machines`.
 
 ```sh
-synth-code profile init       # write a starter profile into the workspace
-synth-code profile show       # print the active resolved profile
-synth-code profile revert     # restore the previous profile revision
+synth-code profile init       # write the starter and back up any existing profile file
+synth-code profile show       # print the resolved workspace profile or packaged default
+synth-code profile revert     # restore the previous profile file when a backup exists
 ```
 
-You can also apply a specific profile file directly with `synth-code configure path/to/profile.json` or `/profile path/to/profile.json` inside the terminal.
+For an existing run, apply a specific profile with `synth-code configure path/to/profile.json` or `/profile path/to/profile.json` inside the terminal. Start a fresh run with `synth-code open --profile path/to/profile.json`.
 
 - Bundled plugins are discovered strictly from the installed `synth-code` distribution; user-written plugin installation is not part of v0.0.4.
-- Manage explicit isolated packs with `synth-code plugins status|enable|disable|undo|call <pack>`.
+- Inspect or change a pack with `synth-code plugins status PACK`, `synth-code plugins enable PACK`, `synth-code plugins disable PACK`, or `synth-code plugins undo PACK`. Invoke a pack's verb with `synth-code plugins call PACK VERB`. Follow any approval prompt before executing a pack change.
 - Toggle default-on side agents with `synth-code side-agents status|on|off [--state DIR] [--json]`, or open/close the panel in-app with `/sideagents open|close`.
 
 ## Workspace instructions (`AGENTS.md`)
@@ -47,9 +47,9 @@ From the CLI, pass `--provider`, `--model`, and `--effort` to `synth-code open`.
 
 ## MCP servers and skills
 
-- **Add, authenticate, and enable:** run `synth-code mcp add <id|url|cmd>`, `synth-code mcp login <id>`, and enable per workspace via `/mcp enable <id>` or `synth-code mcp enable <id>`. A repo's `synth-code.toml` alone never activates a server without your trust record in `~/.synth-code/mcp/trust.json`.
+- **Add, authenticate, and enable:** register a catalog server with `synth-code mcp add linear`, an HTTP server with `synth-code mcp add --id ID --url URL`, or a stdio server with `synth-code mcp add --id ID --stdio COMMAND`. For an HTTP server that uses OAuth, sign in with `synth-code mcp login ID`. Enable the server in the current workspace with `/mcp enable ID` or `synth-code mcp enable ID`. A repo's `synth-code.toml` alone never activates a server without your trust record in `~/.synth-code/mcp/trust.json`.
 - **Reads vs. writes:** read tools run directly (including sandboxed read-only chaining via `mcp_run`); write tools and unclassified tools pause on an approval card. See [MCP servers](MCP.md) and [Data and network](NETWORK.md) for details.
-- **Headless server:** start or reuse a workspace daemon with `synth-code serve` (`--foreground` under a supervisor) and attach stdio MCP clients with `synth-code mcp serve`. Standalone side-agent MCP access is exposed via `synth-code serve-mcp`.
+- **Headless server:** start or reuse a workspace run with `synth-code serve` and attach stdio MCP clients with `synth-code mcp serve`. Use `synth-code serve --foreground` to run only the daemon under a supervisor. For standalone side-agent MCP, use an explicit review run, such as `synth-code --run review-draft serve-mcp`.
 - **Skills and guides:** inspect bundled and workspace skills with `synth-code skills <dir>`, `synth-code skill list`, and `/skills`. Persistent `skill pin` / `skill unpin` mutations remain beta-only (`edition_unavailable`).
 - **Download a Synth skill:** run `synth-code skill download NAME --commit COMMIT --sha256 SHA256` with the full public release commit and the matching entry in `extensions/SHA256SUMS`. Verify the pin source before installing. The download is read-only from the Synth repository and refuses modified bytes. Read the installed guide with `synth-code skill show NAME`, `/skills read NAME`, or the MCP skill reader. The verified cache works offline.
 - **Download a Synth pack:** use `synth-code plugins download NAME --commit COMMIT --sha256 SHA256` with the corresponding public release commit and `extensions/SHA256SUMS` entry. The Paired Review pack provides a read-only card. Read its guide with `synth-code skill show paired-review`, then attach the comparison source from the owner CLI.
@@ -76,6 +76,39 @@ from the provider response and reuse the existing launch stream with
 receipt. Use `synth-code managed-run river-discovery RECEIPT --sha256 SHA256`
 to inspect recorded discovery and credential availability at discovery time.
 Reading these receipts makes no provider requests.
+
+## TracePress model analysis
+
+TracePress uses local rules by default. To approve a bounded model pass from an
+already signed-in Synth Code installation with an active inference grant, name
+the trace scope, model and maximum number of model calls explicitly.
+
+Install the optional upstream TracePress and DSPy dependencies in the same
+Python environment as Synth Code, then explicitly enable the pack as usual.
+
+```bash
+python -m pip install 'synth-code[tracepress]==0.0.4'
+```
+
+The model route uses upstream TracePress 0.2.7. It maps each retained step
+and reduces once per source. Choose a source that fits the explicit call
+budget. The local rule route remains available with the standard installation.
+The model proposes findings. TracePress publishes a finding only when its quote
+matches the source step and the recorded failure supports the proposed category.
+The analysis counts unsupported proposals and unconfirmed recorded failures as
+insufficient evidence. Inspect the native step and grade for those cases.
+
+```bash
+python -m synth_code_plugins.tracepress analyze ./run --root . \
+  --provider synth-shoal --model inkling-2-mini --max-model-calls 4 \
+  --cache-dir ./tracepress-cache
+```
+
+The hosted model receives bounded, redacted step excerpts from the chosen
+scope. Review that scope before using it with private traces. The inference
+grant's budget still applies. Model findings cite verified steps and leave
+native grades intact. Unchanged traces reuse cached findings. Usage reports
+cover the current run's uncached model calls.
 
 ## Side-agent playbooks
 
@@ -104,7 +137,7 @@ Selected defaults:
 | `mcp_run_script_bytes_max` | `16384` bytes | Read-only MCP script size cap |
 | `rex_lua_request_bytes_max` | `4096` bytes | Rex Lua bridge JSON request cap |
 
-List or stop detached workspace runtimes at any time with `synth-code runtimes` and `synth-code runtimes stop [--idle | --all] [--force]`.
+List detached workspace runtimes with `synth-code runtimes`. To stop one, use `synth-code runtimes stop --workspace "$PWD"`. Use `synth-code runtimes stop --idle` for idle runtimes or `synth-code runtimes stop --all` for every runtime with no work in flight. Add `--force` to include active work.
 
 ## Rex Lua setup
 
@@ -114,8 +147,10 @@ Synth Code bundles `synth_code.lua` and optional lab helpers for arranging and n
 
 ```sh
 synth-code rex setup          # install or refresh the opt-in synth_code.lua helper
-synth-code rex lab-install    # install the lab Lua helpers (use `rex lab-lua` to emit Lua to stdout)
+synth-code rex lab-install    # install the lab Lua helpers
 ```
+
+Use `synth-code rex lab-lua` to print the lab Lua to stdout.
 
 - **Platform scope:** this setup documents the **macOS** desktop path for in-pane status, resume and lab actions.
 - **Attach to Rex:** use the global `--rex-server` option to select a Rex socket when reattaching. The terminal keeps the selected server when it opens or reloads panes.
@@ -124,3 +159,28 @@ synth-code rex lab-install    # install the lab Lua helpers (use `rex lab-lua` t
 - **Unrelated policies:** auto-approve (`/yolo`) and session approval grants remain beta-only in public v0.0.4; every write waits for an explicit owner decision.
 
 See also [Install](INSTALL.md) · [MCP servers](MCP.md) · [Data and network](NETWORK.md) · [Security](../SECURITY.md)
+
+## Author and reopen a local Glyph recipe
+
+`synth-code glyph-recipe schema recording.ndjson --cursor 12` shows the fields,
+declared units, and up to three observations at that cursor. Use the recording's
+stable observation key and evidence reference when writing a
+`synth.glyph-recipe.v1` JSON view. The base recipe fields are `recipe_id`,
+`title`, `source_path`, `key_field`, `reference_field`, and `select`,
+alongside the `schema` identifier.
+
+```sh
+synth-code glyph-recipe preview recording.ndjson --cursor 12 --view recipe.json
+synth-code glyph-recipe save recording.ndjson --cursor 12 --view recipe.json \
+  --question "Which samples meet the baseline?" --output revision-1.json
+synth-code glyph-recipe reopen recording.ndjson --view revision-1.json
+```
+
+After revising the recipe for a new question, save to a new file with
+`--previous revision-1.json`. The revision pins the recording bytes and cursor
+and links the prior revision. Pass `--select ID` to retain a selected
+observation and receive its evidence citation. A separate reader can reopen
+the saved view against the original recording or transfer it to a different
+recording with `--transfer --cursor N`. Transfer uses the new recording's
+observation keys and measurements. Pass `--plain --width 80` for terminal
+output. These commands read saved local data and make no provider calls.

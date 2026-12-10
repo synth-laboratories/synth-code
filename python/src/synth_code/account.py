@@ -376,8 +376,8 @@ def _account_usage_records(
         raise_for_response,
     )
 
-    # The pinned SDK model drops this newer field. Read one response on the SDK's
-    # authenticated async transport and validate its page with the pinned model.
+    # Read one response on the SDK's authenticated transport. Preserve funding
+    # provenance and its refusal code across SDK models that omit or validate it.
     transport = sdk._async._transport
     operation = "listUsageRecords"
 
@@ -403,7 +403,17 @@ def _account_usage_records(
             ) from error
         raise_for_response(response)
         try:
-            return UsageRecordPage.model_validate_json(response.content), response.json()
+            raw = response.json()
+            items = raw.get("items") if isinstance(raw, dict) else None
+            if isinstance(items, list):
+                for entry in items:
+                    if isinstance(entry, dict):
+                        coverage = entry.get("platform_covered")
+                        if coverage is not None and type(coverage) is not bool:
+                            raise AccountPayloadError(
+                                "usage_records_coverage_invalid", uncertain=False
+                            )
+            return UsageRecordPage.model_validate_json(response.content), raw
         except (ValidationError, ValueError) as error:
             raise ResponseContractError(
                 local_problem("response_contract_invalid", operation),
@@ -419,10 +429,10 @@ def _account_usage_records(
         if raw["record_id"] != entry["record_id"]:
             raise AccountPayloadError("usage_records_identity_mismatch", uncertain=False)
         coverage = raw.get("platform_covered")
-        if coverage is not None and type(coverage) is not bool:
-            raise AccountPayloadError("usage_records_coverage_invalid", uncertain=False)
         if "platform_covered" in raw:
             entry["platform_covered"] = coverage
+        else:
+            entry.pop("platform_covered", None)
         entry["funding_source"] = {True: "covered", False: "ordinary", None: "unreported"}[coverage]
     return result
 

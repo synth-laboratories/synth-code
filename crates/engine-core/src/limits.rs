@@ -25,6 +25,12 @@ pub const PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS: u64 = 2;
 /// Longest one admission attempt waits for a credential in-flight slot; same bound as provider_admission_wait_seconds.
 /// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
 pub const PROVIDER_CREDENTIAL_WAIT_SECONDS: u64 = 60;
+/// Absolute local admission deadline across safe retries for one Inkling step.
+/// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_INKLING_WAIT_SECONDS: u64 = 480;
+/// Longest an Inkling waiter queues without another actual permit grant.
+/// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_INKLING_STALL_SECONDS: u64 = 180;
 /// Prompt and steer size accepted by the engine input queue.
 /// bytes, product, at limit: typed_refusal. crates/engine-core/src/input_queue.rs (STEER_INLINE_BYTES_MAX)
 pub const INPUT_BYTES_MAX: usize = 2_048;

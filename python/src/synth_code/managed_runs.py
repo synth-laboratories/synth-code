@@ -661,7 +661,15 @@ class ManagedRunRecord(_StrictRecord):
             raise _err(ManagedRunErrorCode.MISSING_RECEIPT, "confirm_cancel requires terminal_confirmed")
         if receipt.generation != self.generation:
             raise _err(ManagedRunErrorCode.STALE_GENERATION, "cancel receipt generation mismatch")
-        return replace(self, state=ManagedRunState.CANCELLED, generation=self.generation + 1, updated_at_utc=updated_at_utc, cancel_receipt=receipt, reason_code="cancelled_confirmed", settlement_receipt=self.settlement_receipt if settlement_receipt is None else settlement_receipt)
+        cost, unavail = self.cost_usd_micros, self.unavailable_cost_reason
+        if settlement_receipt is not None and settlement_receipt.cost_usd_micros is not None:
+            cost, unavail = settlement_receipt.cost_usd_micros, None
+        return replace(
+            self, state=ManagedRunState.CANCELLED, generation=self.generation + 1,
+            updated_at_utc=updated_at_utc, cancel_receipt=receipt,
+            reason_code="cancelled_confirmed", cost_usd_micros=cost, unavailable_cost_reason=unavail,
+            settlement_receipt=self.settlement_receipt if settlement_receipt is None else settlement_receipt,
+        )
 
     def mark_in_doubt(self, *, expected_generation: int, updated_at_utc: str, reason_code: str) -> ManagedRunRecord:
         self._guard(expected_generation, ManagedRunState.IN_DOUBT)

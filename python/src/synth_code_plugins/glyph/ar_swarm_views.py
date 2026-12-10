@@ -502,6 +502,12 @@ def _render_joined_evidence(
     ):
         line = f"{label}: {val}" if val else f"{label}: unavailable"
         yield from _wrap_line(StyledLine(line, Style.NORMAL if val else Style.MUTED), columns)
+    if worker:
+        for label, key in (("Harbor trial", "harbor_trial_id"), ("Containers rollout", "container_rollout_id")):
+            if isinstance(identity := worker.get(key), str):
+                yield from _wrap_line(StyledLine(f"{label}: {identity}", Style.MUTED), columns)
+        for ref in worker.get("producer_refs") or ():
+            yield from _wrap_line(StyledLine(f"Producer: {ref}", Style.MUTED), columns)
     merged_sources = worker.get("merged_sources") if worker else None
     if isinstance(merged_sources, list) and merged_sources:
         dedup = " (deduplicated)" if "harbor" in merged_sources and "synth_containers" in merged_sources else ""

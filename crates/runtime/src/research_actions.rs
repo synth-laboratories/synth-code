@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::{EffectPhase, OperationId};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     json,
@@ -38,6 +38,7 @@ use crate::{
 const LAUNCH: &str = "hillclimb_launch";
 const MOUNT: &str = "glyph_mount";
 const EVALUATE: &str = "workspace_evaluate";
+const COMPARE: &str = "workspace_compare";
 const ENABLE_PACK: &str = "enable_pack";
 const SCRIPT: &str = crate::script_launch::TOOL;
 const VIEW_SPEC: &str = "synth-code-view.toml";
@@ -54,6 +55,8 @@ fn deliver_timeout(action: &Action) -> Duration {
         _ => RESEARCH_DELIVER_TIMEOUT,
     }
 }
+
+const COMPARE_SCHEMA: &str = r#"{"type":"object","properties":{"handle":{"type":"string","pattern":"^pack-call-[a-f0-9]{32}$"}},"required":["handle"],"additionalProperties":false}"#;
 
 const EVALUATE_SCHEMA: &str = r#"{
     "type":"object",
@@ -83,6 +86,7 @@ pub(crate) fn capabilities() -> Capabilities {
         Action::HillclimbLaunch,
         Action::GlyphMount,
         Action::WorkspaceEvaluate,
+        Action::WorkspaceCompare,
         Action::EnablePack,
         Action::ScriptLaunch,
     ]
@@ -93,6 +97,7 @@ pub(crate) fn capabilities() -> Capabilities {
             ("hillclimb", "launch") => "hillclimb.launch",
             ("glyph", "mount") => "glyph.mount",
             ("workspace", "evaluate") => "workspace.evaluate",
+            ("workspace", "compare") => "workspace.compare",
             ("script", "launch") => "script.launch",
             _ => "pack.enable",
         };
@@ -112,6 +117,7 @@ fn identity(action: &Action) -> (&'static str, &'static str, &'static str) {
         Action::HillclimbLaunch => ("hillclimb", "launch", "paid_spend"),
         Action::GlyphMount => ("glyph", "mount", "native_approval"),
         Action::WorkspaceEvaluate => ("workspace", "evaluate", "native_approval"),
+        Action::WorkspaceCompare => ("workspace", "compare", "native_approval"),
         Action::EnablePack => ("pack", "enable", "native_approval"),
         Action::ScriptLaunch => ("script", "launch", "native_approval"),
         _ => unreachable!("only research actions have a pack approval"),
@@ -131,6 +137,7 @@ pub(crate) fn for_tool(name: &str) -> Option<Action> {
         LAUNCH => Some(Action::HillclimbLaunch),
         MOUNT => Some(Action::GlyphMount),
         EVALUATE => Some(Action::WorkspaceEvaluate),
+        COMPARE => Some(Action::WorkspaceCompare),
         ENABLE_PACK => Some(Action::EnablePack),
         SCRIPT => Some(Action::ScriptLaunch),
         _ => None,
@@ -142,6 +149,7 @@ pub(crate) fn definitions() -> Result<Vec<FunctionTool>> {
         (crate::guides::TOOL, crate::guides::TOOL_DESCRIPTION, crate::guides::TOOL_SCHEMA),
         (ENABLE_PACK, "Request owner approval to enable a bundled pack and materialize its isolated backend environment (e.g. glyph, hillclimb, harbor, containers, pressure, tanha). Safe to call before glyph_mount or hillclimb_launch: completes immediately with already_enabled: true if already enabled and ready.", ENABLE_PACK_SCHEMA),
         (LAUNCH, "Request owner approval to launch the prepared Hillclimb request. Use ar-single or ar-swarm only when the user selects experimental autoresearch. Call enable_pack for hillclimb if not yet enabled, and first mount Glyph for the same request SHA-256. Read the original workspace request. The following filename is a private launch argument, not a workspace path. Pass request as `craftax-<first 16 lowercase hex chars of request_sha256>.toml`, the full 64-hex request_sha256, and maximum USD cap. For a follow-up from an inspected comparison, include its launch_evidence as review; the owner approval pins that episode to the request. For staging Craftax runs, set `shoal = \"staging\"` inside `[affordances.target.tasks.native_craftax]` (never top-level). Right after launch succeeds, unless monitor_list already shows monitors for the mounted `craftax-...` source (e.g. from Advisor), call monitor_create for `finished` and `failed` (`source: {\"type\":\"hillclimb\",\"run\":\"<source>\"}`, `every: {\"type\":\"on_commit\"}`, `expires: {\"type\":\"after_fire\"}`, `retention: \"run_scoped\"`) so you wake on settlement.", LAUNCH_SCHEMA),
+        (COMPARE, "Request explicit owner approval for the exact local comparison the owner prepared from selected evidence. Pass only the prepared opaque handle. The supervisor checks its frozen worktree and evaluator, zero spend, paired counts and wall cap. Inspecting a result never runs it again.", COMPARE_SCHEMA),
         (EVALUATE, "Request owner approval to evaluate the current policy on the training split in an offline workspace sandbox. Use read_file for evaluate.py, policy.py and task.json. After an approved edit, read policy.py again and wait for its result before calling this tool. Copy the full SHA-256 values from the read results.", EVALUATE_SCHEMA),
         (MOUNT, "ONLY for launching a staged Hillclimb .toml request (requires both glyph and hillclimb enabled and ready). For local offline evals or already-registered Glyph sources, use workspace_evaluate, glyph_summarize, or queue_to(role=\"visualizer\", ...) instead. Request owner approval to mount Glyph for the staged request SHA-256 (any top-level workspace .toml matching request_sha256 is auto-staged; for staging Craftax runs set `shoal = \"staging\"` inside `[affordances.target.tasks.native_craftax]`). Call enable_pack for glyph and hillclimb if not yet enabled. First create synth-code-view.toml and read it back for its exact SHA-256. The panel waits for the approved launch.", MOUNT_SCHEMA),
         (SCRIPT, crate::script_launch::DESCRIPTION, crate::script_launch::SCHEMA),
@@ -480,12 +488,160 @@ pub(crate) fn pack_disabled_refusal(pack: &str, stage: &str) -> ToolDispatch {
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompareHandle {
+    handle: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompareScope {
+    request_sha256: String,
+    operation: String,
+    selection_revision: String,
+    task_sha256: String,
+    baseline_sha256: String,
+    candidate_sha256: String,
+    evaluator_sha256: String,
+    development_pairs: u64,
+    heldout_pairs: u64,
+    max_trials: u64,
+    max_wall_seconds: u64,
+    max_cost_usd_micros: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedComparison {
+    schema: String,
+    scope: String,
+    arguments: CompareScope,
+}
+
+fn propose_comparison(
+    tx: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+) -> Result<ToolDispatch> {
+    let Ok(CompareHandle { handle }) = serde_json::from_str(call.arguments) else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    if !handle
+        .strip_prefix("pack-call-")
+        .is_some_and(|id| hex_digest(id, 32))
+    {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    }
+    // Only the owner Record command writes facts; normal model notes and source
+    // publications cannot establish this authority.
+    let fact_id = format!("compare-ready-{handle}");
+    let retained: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT input,seq FROM facts WHERE run=? AND id=? AND seq<?",
+            params![step.run, fact_id, step.cause],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((stored, authorization_event)) = retained else {
+        return Ok(refused_with(
+            ToolRefusalCode::ToolArgumentsInvalid,
+            EffectRefusal {
+                code: "comparison_handle_unavailable".to_owned(),
+                stage: "prepare".to_owned(),
+                cause: "Prepare the selected comparison in this session before asking Core to submit it.".to_owned(),
+            },
+        ));
+    };
+    let Ok((kind, selected_event, summary)) =
+        serde_json::from_str::<(String, i64, String)>(&stored)
+    else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    let Ok(prepared) = serde_json::from_str::<PreparedComparison>(&summary) else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| {
+        row.get(0)
+    })?;
+    let scope = scope_digest(&workspace, &state_directory(tx)?, step.run, "workspace")?;
+    let args = &prepared.arguments;
+    let operation_bytes = serde_json::to_vec(&["workspace-compare", args.operation.as_str()])?;
+    let digest = format!("{:x}", Sha256::digest(operation_bytes));
+    let pairs = args.development_pairs.checked_add(args.heldout_pairs);
+    if kind != "core.decision"
+        || prepared.schema != "synth.workspace-comparison.prepared.v1"
+        || prepared.scope != scope
+        || handle != format!("pack-call-{}", &digest[..32])
+        || selected_event <= 0
+        || selected_event >= authorization_event
+        || !crate::journal::identifier(&args.operation)
+        || args.max_cost_usd_micros != 0
+        || args.max_wall_seconds == 0
+        || !pairs.is_some_and(|count| count <= args.max_trials)
+        || args.development_pairs == 0
+        || args.heldout_pairs == 0
+        || ![
+            &args.request_sha256,
+            &args.selection_revision,
+            &args.task_sha256,
+            &args.baseline_sha256,
+            &args.candidate_sha256,
+            &args.evaluator_sha256,
+        ]
+        .iter()
+        .all(|value| hex_digest(value, 64))
+    {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    }
+    let body = json!({
+        "pack":"workspace","verb":"compare","approval":"native_approval","scope":scope,
+        "arguments":args,"authorization_event":authorization_event,
+    });
+    let existing: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT body,digest,phase FROM effects WHERE run=? AND id=?",
+            params![step.run, handle],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((original, digest, phase)) = existing {
+        if serde_json::from_str::<serde_json::Value>(&original)? != body {
+            return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+        }
+        return complete(&json!({"effect":handle,"digest":digest,"phase":phase,"existing":true}));
+    }
+    let receipt = crate::effect_delivery::propose(
+        tx,
+        step.run,
+        ProposalInput {
+            cause: step.cause,
+            origin: ProposalOrigin::Turn {
+                id: step.turn,
+                actor: step.actor,
+            },
+            action: Action::WorkspaceCompare,
+            before: None,
+            effect: handle,
+            name: "bounded-comparison.json".to_owned(),
+            content: serde_json::to_string(&body)?,
+        },
+    )?;
+    Ok(ToolDispatch::AwaitingApproval {
+        effect_id: receipt.effect,
+        digest: receipt.digest,
+    })
+}
+
 pub(crate) fn propose(
     tx: &Transaction,
     step: &StepContext<'_>,
     call: &ToolCall<'_>,
     action: Action,
 ) -> Result<ToolDispatch> {
+    if action == Action::WorkspaceCompare {
+        return propose_comparison(tx, step, call);
+    }
     if action == Action::EnablePack {
         return propose_enable_pack(tx, step, call);
     }

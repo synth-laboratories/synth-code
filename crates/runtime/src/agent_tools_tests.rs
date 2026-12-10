@@ -779,7 +779,7 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
     )?;
     let context = step("advisor", journal.cause);
 
-    // Reproduces luna-sims-b-6f41 advisor-04 key-echo typo: "source_id": "source_id".
+    // A combined citation is not a source ID. The refusal offers an exact pair for reuse.
     let typo_notice = json!({
         "verdict": "revise",
         "resonance": 0.25,
@@ -788,7 +788,7 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
             "kind": "requirement",
             "status": "fail",
             "location": "Opening sentence",
-            "source_id": "source_id",
+            "source_id": "brief@release-spec/r2",
             "source_revision": "release-spec/r2",
             "reason": "Draft says GA while brief requires preview.",
         }],
@@ -805,7 +805,9 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
     assert_eq!(code, ToolRefusalCode::EvidenceRefInvalid);
     assert_eq!(refusal.code, "verifier_citation_invalid");
     assert_eq!(refusal.stage, "notify_user");
-    assert!(refusal.cause.contains("brief@release-spec/r2"), "{}", refusal.cause);
+    let (_, pair) = refusal.cause.split_once("Example: ").ok_or_else(|| anyhow::anyhow!("citation example missing"))?;
+    let citation = serde_json::from_str::<WireJson>(pair)?;
+    assert_eq!(citation, json!({"source_id":"brief","source_revision":"release-spec/r2"}));
     assert_eq!(count(&tx, "agent.notice")?, 0);
 
     // Mismatched revision on an otherwise valid source_id is refused inline.
@@ -817,7 +819,7 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
             "kind": "requirement",
             "status": "fail",
             "location": "Opening sentence",
-            "source_id": "brief",
+            "source_id": "evaluation",
             "source_revision": "unread/revision",
             "reason": "Draft says GA while brief requires preview.",
         }],
@@ -828,7 +830,8 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
         &context,
         &call("v2", "notify_user", &json!({"text": bad_rev.to_string(), "level": "warning"}).to_string()),
     )?;
-    assert!(matches!(bad_rev_dispatch, ToolDispatch::RefusedWith { code: ToolRefusalCode::EvidenceRefInvalid, .. }));
+    assert!(matches!(bad_rev_dispatch, ToolDispatch::RefusedWith { code: ToolRefusalCode::EvidenceRefInvalid, refusal }
+        if refusal.cause.contains(r#"{"source_id":"evaluation","source_revision":"evaluation/r7"}"#)));
     assert_eq!(count(&tx, "agent.notice")?, 0);
 
     // Self-corrected notice citing brief and recorded tanha standard passes cleanly.
@@ -841,8 +844,8 @@ fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
                 "kind": "requirement",
                 "status": "fail",
                 "location": "Opening sentence",
-                "source_id": "brief",
-                "source_revision": "release-spec/r2",
+                "source_id": citation["source_id"],
+                "source_revision": citation["source_revision"],
                 "reason": "Draft says GA while brief requires preview.",
             },
             {

@@ -34,6 +34,8 @@ TRACEPRESS_SCHEMA = "synth.tracepress-report.v1"
 STEP_REF_SCHEMA = "synth.tracepress-step-ref.v1"
 GLYPH_PAYLOAD_SCHEMA = "synth.tracepress-glyph.v1"
 ANALYZER_VERSION = "1.0.0"
+SHOAL_PROVIDER_ROUTE = "synth-shoal"
+MAX_MODEL_CALLS = 32
 
 
 class TracePressErrorCode(StrEnum):
@@ -55,6 +57,10 @@ class TracePressErrorCode(StrEnum):
     INVALID_SCOPE = "invalid_scope"
     APPROVAL_REQUIRED = "approval_required"
     CACHE_CORRUPT = "cache_corrupt"
+    MODEL_CALL_LIMIT = "model_call_limit"
+    MODEL_DEPENDENCY_MISSING = "model_dependency_missing"
+    MODEL_REQUEST_FAILED = "model_request_failed"
+    MODEL_RESPONSE_INVALID = "model_response_invalid"
 
 
 class TracePressError(ValueError):

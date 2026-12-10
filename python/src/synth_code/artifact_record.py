@@ -24,6 +24,8 @@ REVOKE_KIND = "artifacts.revoke"
 class ArtifactRefusalCode(StrEnum):
     PUBLICATION_MISSING = "artifact_publication_missing"
     PUBLICATION_MALFORMED = "artifact_publication_malformed"
+    BRIEF_CUSTODY_INVALID = "artifact_brief_custody_invalid"
+    HOSTED_SIGN_IN_REQUIRED = "artifact_hosted_sign_in_required"
     SHARE_FACT_MALFORMED = "artifact_share_fact_malformed"
     # The selected publication is an older revision; only the current one can be shared.
     REVISION_STALE = "artifact_revision_stale"

@@ -13,6 +13,7 @@ from .artifact_record import (
     SHARE_KIND,
     ArtifactRefusalCode,
     ArtifactRefused,
+    ChildRevision,
     PublicationRecord,
     ShareFact,
     ShareState,
@@ -138,7 +139,68 @@ def publish(client, notebook, cursor):
     return publish_content(client, notebook, cursor, public_panel(client, cursor), "Paired research evidence")
 
 
-def publish_content(client, notebook, cursor, content: str, description: str):
+def publish_brief(client, notebook, cursor):
+    """Publish the exact retained brief selected by an owner-only native receipt."""
+    from synth_ai.auth import status
+
+    from .brief_store import BriefStore
+    from .hosted_client import HostedRoute, hosted_route
+
+    if client.viewer is not None:
+        raise ArtifactRefused(ArtifactRefusalCode.BRIEF_CUSTODY_INVALID, "select_brief", "owner_required")
+    if not notebook or notebook != notebook.strip() or any(not char.isprintable() for char in notebook):
+        raise ArtifactRefused(ArtifactRefusalCode.BRIEF_CUSTODY_INVALID, "select_brief", "notebook_required")
+    try:
+        event = client.event(cursor)
+        intent = event["payload"]
+        selected = intent["receipt"]
+        if (
+            event["kind"] != "glyph.view_intent.resolved"
+            or intent["run_id"] != client.run
+            or intent["action"] != "export_brief"
+            or intent["outcome"] != "dispatched"
+        ):
+            raise ValueError("not an exported brief")
+        stored, brief = BriefStore(client.state / "glyph-briefs").get_by_id(selected["brief_id"])
+        if brief.brief_id != intent["intent_id"] or brief.proof_sha256 != selected["brief_sha256"]:
+            raise ValueError("brief proof differs from native custody")
+    except (KeyError, OSError, ValueError) as error:
+        raise ArtifactRefused(
+            ArtifactRefusalCode.BRIEF_CUSTODY_INVALID, "select_brief", "retained_export_required"
+        ) from error
+    if hosted_route() is HostedRoute.SIGNED_IN and not status().authenticated:
+        raise ArtifactRefused(
+            ArtifactRefusalCode.HOSTED_SIGN_IN_REQUIRED, "authorize_brief", "signed_in_customer_required"
+        )
+    approval = json.dumps(
+        {
+            "action": "publish_insight_brief",
+            "notebook": notebook,
+            "brief_id": brief.brief_id,
+            "proof_sha256": stored.proof_sha256,
+            "content_sha256": stored.content_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    approval_id = "glyph-brief-approval-" + hashlib.sha256(approval.encode()).hexdigest()
+    decision = client.send("record", id=approval_id, kind="core.decision", cause=cursor, summary=approval)
+    approved = client.event(decision["seq"])
+    if (
+        approved["kind"] != "source.fact"
+        or approved["actor_ref"] != {"kind": "owner"}
+        or approved["cause"] != cursor
+        or approved["payload"].get("kind") != "research.decision.recorded"
+        or approved["payload"].get("payload", {}).get("summary") != approval
+    ):
+        raise ArtifactRefused(ArtifactRefusalCode.BRIEF_CUSTODY_INVALID, "authorize_brief", "owner_approval_mismatch")
+    return publish_content(
+        client, notebook, approved["seq"], brief.canonical_bytes.decode("utf-8"),
+        "Glyph InsightBrief", kind="markdown",
+    ) | {"brief_id": brief.brief_id, "brief_proof_sha256": stored.proof_sha256}
+
+
+def publish_content(client, notebook, cursor, content: str, description: str, *, kind="html"):
     """Publish ``content`` as one immutable hosted revision and journal it (cause = cursor).
 
     The journal record links the newest earlier publication of ``notebook`` as its parent.
@@ -149,11 +211,26 @@ def publish_content(client, notebook, cursor, content: str, description: str):
             uuid.NAMESPACE_URL, f"synth-code/{notebook}/{client.run}/{cursor}/{digest}"
         )
     )
+    latest = latest_publication(client, notebook)
     with customer() as sdk:
+        parent = latest if kind == "markdown" else None
+        while parent is not None:
+            prior = parent.record
+            if prior.cursor == cursor and prior.sha256 == digest:
+                verify(sdk, prior, content.encode())
+                return json.loads(prior.summary()) | {"seq": parent.seq}
+            lineage = prior.lineage
+            if not isinstance(lineage, ChildRevision):
+                break
+            if lineage.parent_seq >= parent.seq:
+                raise ArtifactRefused(
+                    ArtifactRefusalCode.PUBLICATION_MALFORMED, "journal_read", "invalid_parent_sequence"
+                )
+            parent = publication_at(client, lineage.parent_seq)
         artifact = sdk.artifacts.create_artifact(
             notebook,
             f"Run {client.run} · {cursor}",
-            "html",
+            kind,
             content,
             description,
             idempotency_key=key,
@@ -169,7 +246,7 @@ def publish_content(client, notebook, cursor, content: str, description: str):
             revision=revision.revision_id,
             sha256=digest,
             cursor=cursor,
-            lineage=lineage_after(latest_publication(client, notebook)),
+            lineage=lineage_after(latest),
         )
         verify(sdk, record, content.encode())
     summary = record.summary()

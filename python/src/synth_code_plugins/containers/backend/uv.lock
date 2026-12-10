@@ -275,11 +275,11 @@ provides-extras = ["finite-recorder", "harbor-serve", "native-harbor", "native-h
 
 [[package]]
 name = "synth-glyph"
-version = "0.0.3"
+version = "0.0.5"
 source = { registry = "wheelhouse" }
 wheels = [
-    { path = "synth_glyph-0.0.3-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:0badcc5076799693a2c1b2ce086ecd1dc469279a4e8bd2c94cfa5c9791ceef48" },
-    { path = "synth_glyph-0.0.3-py3-none-macosx_11_0_arm64.whl", hash = "sha256:814fb8024106805cce0ce4944ab0027099399b41f117f9cd43eec6099c9351ed" },
+    { path = "synth_glyph-0.0.5-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:c87c5f70d80897659261715ccaa201cca10aec2d07c2cc02dc2564f53ccb5b72" },
+    { path = "synth_glyph-0.0.5-py3-none-macosx_11_0_arm64.whl", hash = "sha256:64a490e0dc1748055a81a1f05ba678662784710c17f267957ac45e2b72c2e6d8" },
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from synth_code_plugins._sdk import runtime_ops
 from synth_code_plugins._sdk.backend_environment import (
+    INLINE_APPROVAL_PACKS,
     PUBLIC_PACKS,
     bundled_backend,
     ensure_environment,
@@ -333,7 +334,7 @@ def parsers(sub):
     download.add_argument("--sha256", required=True, help="SHA-256 from the Synth release lock")
     for action in ("enable", "disable", "undo", "status", "call"):
         command = actions.add_parser(action)
-        command.add_argument("pack", choices=PUBLIC_PACKS)
+        command.add_argument("pack", choices=PUBLIC_PACKS + INLINE_APPROVAL_PACKS)
         if action == "call":
             command.add_argument("verb")
             command.add_argument("--arguments", default="{}")
@@ -834,6 +835,61 @@ def status_arguments_valid(values):
     )
 
 
+def inline_pack_status(client, pack, *, previous=None):
+    """Read explicit native owner approval for this run and these installed pack bytes."""
+    from synth_code_plugins._sdk.backend_environment import inline_pack_digest
+
+    if client.viewer is not None:
+        raise BackendRefused("plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required")
+    digest = inline_pack_digest(pack)
+    if previous is None:
+        previous = _latest(client, pack)
+    setting = json.loads(previous["content"]) if previous else {}
+    enabled = setting == {"pack": pack, "enabled": True, "digest": digest}
+    return {"pack": pack, "enabled": enabled,
+            "status": "active" if enabled else "approval_required", "digest": digest}
+
+
+def _inline_pack_action(client, pack, action, *, verb, arguments):
+    client.send("start")
+    scan = _scan_setting_events(client, pack)
+    committed, order, candidates, _, terminal = scan
+    previous = _setting(client, pack, committed[-1]) if committed else None
+    status = inline_pack_status(client, pack, previous=previous)
+    name = f"synth-plugin-{pack}.json"
+    if action == "status":
+        return status
+    if action == "undo":
+        return _undo(client, pack, previous)
+    if action == "disable":
+        if status["enabled"]:
+            return _propose(client, name, {"pack": pack, "enabled": False}, previous)
+        return status
+    if action == "enable":
+        if status["enabled"]:
+            return status
+        proposed = {"pack": pack, "enabled": True, "digest": status["digest"]}
+        for sequence, origin, effect, *_ in reversed(candidates):
+            if sequence <= order or origin != "owner" or effect in terminal:
+                continue
+            preview = client.send("preview", effect=effect)
+            if preview.get("content") == _encoded(proposed) and preview["phase"] in ("proposed", "approved"):
+                return {"status": "approval_required", "effect": effect, "digest": preview["digest"]}
+        return _propose(client, name, proposed, previous)
+    if not status["enabled"]:
+        raise BackendRefused("plugin_disabled", "dispatch", "approved_enable_required")
+    from synth_code_plugins._sdk.tools import packs
+
+    try:
+        values = json.loads(arguments)
+        if verb != "status" or not status_arguments_valid(values):
+            raise ValueError
+    except (TypeError, ValueError, RecursionError) as error:
+        raise BackendRefused("plugin_request_invalid", "validate", "declared_schema") from error
+    adapter = packs(include={pack})[pack]
+    return adapter.manage(client, verb, values["source"]).result
+
+
 def run(
     client,
     workspace,
@@ -862,6 +918,8 @@ def run(
             credential_file=credential_file,
             effect=effect,
         )
+    if pack in INLINE_APPROVAL_PACKS and client.viewer is None:
+        return _inline_pack_action(client, pack, plugin_action, verb=verb, arguments=arguments)
     if pack not in PUBLIC_PACKS or client.viewer is not None:
         raise BackendRefused(
             "plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required"

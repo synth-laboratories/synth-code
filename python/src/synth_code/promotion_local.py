@@ -28,7 +28,13 @@ from .research_events import research_event
 from .workflow_runtime import CommittedEvent, WorkflowLedger, WorkspacePolicy
 from .workspace_evaluator import _read
 
-__all__ = ["record_local_review_decision", "run_local_promotion"]
+__all__ = [
+    "LocalPromotionRefused",
+    "correct_local_review",
+    "present_local_review",
+    "record_local_review_decision",
+    "run_local_promotion",
+]
 
 SCHEMA = "synth.hillclimb.local-candidate-completion.v1"
 SOURCE = "local-craftax-development"
@@ -36,6 +42,14 @@ RUNNER = "craftax-scenario-actions.v1"
 IRON = "collect_iron"
 CAP = LIMITS.hillclimb_glyph_heldout_pairs_max
 SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+class LocalPromotionRefused(ValueError):
+    """An expected refusal of local promotion input or custody."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code.partition(":")[0]
+        super().__init__(code)
 
 
 def _encoded(value: Any) -> bytes:
@@ -71,14 +85,19 @@ def _validate_actions(raw: object, vocabulary: set[str], maximum: int) -> list[s
             not isinstance(action, str) or action not in vocabulary for action in raw
         )
     ):
-        raise ValueError("local_promotion_invalid_action_roster")
+        raise LocalPromotionRefused("local_promotion_invalid_action_roster")
     return raw
 
 
 def _candidate_actions(data: bytes, vocabulary: set[str], maximum: int) -> list[str]:
     # This producer owns its evaluator. Candidate Python remains data and
     # cannot monkeypatch reward/achievement collection or the scenario runner.
-    statements = ast.parse(data, filename="policy.py").body
+    try:
+        statements = ast.parse(data, filename="policy.py").body
+    except (SyntaxError, ValueError, RecursionError) as error:
+        raise LocalPromotionRefused(
+            "local_promotion_invalid_candidate_syntax"
+        ) from error
     if (
         statements
         and isinstance(statements[0], ast.Expr)
@@ -93,8 +112,14 @@ def _candidate_actions(data: bytes, vocabulary: set[str], maximum: int) -> list[
         or not isinstance(statements[0].targets[0], ast.Name)
         or statements[0].targets[0].id != "ACTIONS"
     ):
-        raise ValueError("local_promotion_requires_literal_actions_policy")
-    return _validate_actions(ast.literal_eval(statements[0].value), vocabulary, maximum)
+        raise LocalPromotionRefused("local_promotion_requires_literal_actions_policy")
+    try:
+        actions = ast.literal_eval(statements[0].value)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise LocalPromotionRefused(
+            "local_promotion_requires_literal_actions_policy"
+        ) from error
+    return _validate_actions(actions, vocabulary, maximum)
 
 
 def _dev_task(task_bytes: bytes) -> tuple[dict, list[int], list[str], set[str], int]:
@@ -107,10 +132,10 @@ def _dev_task(task_bytes: bytes) -> tuple[dict, list[int], list[str], set[str], 
         or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in train)
         or len(set(train)) != len(train)
     ):
-        raise ValueError("local_promotion_invalid_development_seed_roster")
+        raise LocalPromotionRefused("local_promotion_invalid_development_seed_roster")
     sealed = task["seeds"].get("heldout", ())
     if set(train).intersection(sealed):
-        raise ValueError("local_promotion_development_sealed_seed_overlap")
+        raise LocalPromotionRefused("local_promotion_development_sealed_seed_overlap")
     maximum = task["max_actions"]
     vocabulary = task["vocabulary"]
     if (
@@ -122,7 +147,7 @@ def _dev_task(task_bytes: bytes) -> tuple[dict, list[int], list[str], set[str], 
         or not vocabulary
         or any(not isinstance(action, str) or not action for action in vocabulary)
     ):
-        raise ValueError("local_promotion_invalid_evaluator_task")
+        raise LocalPromotionRefused("local_promotion_invalid_evaluator_task")
     vocab = set(vocabulary)
     incumbent = _validate_actions(task["incumbent"], vocab, maximum)
     return fixture, sorted(train), incumbent, vocab, maximum
@@ -130,7 +155,9 @@ def _dev_task(task_bytes: bytes) -> tuple[dict, list[int], list[str], set[str], 
 
 def _scenario(engine: Path, request: dict) -> dict:
     if sys.platform != "linux":
-        raise ValueError("local_promotion_evaluator_requires_linux_bubblewrap")
+        raise LocalPromotionRefused(
+            "local_promotion_evaluator_requires_linux_bubblewrap"
+        )
     command = [
         "/usr/bin/bwrap",
         "--unshare-all",
@@ -162,7 +189,7 @@ def _scenario(engine: Path, request: dict) -> dict:
         output.seek(0)
         data = output.read(LIMITS.promotion_local_trace_bytes_max + 1)
     if len(data) > LIMITS.promotion_local_trace_bytes_max:
-        raise ValueError("local_promotion_engine_trace_exceeds_bound")
+        raise LocalPromotionRefused("local_promotion_engine_trace_exceeds_bound")
     return json.loads(data)
 
 
@@ -201,7 +228,9 @@ def _observe(
             and private.get("truncated") is not True
         )
     ):
-        raise ValueError(f"local_promotion_episode_incomplete:{policy}:seed-{seed}")
+        raise LocalPromotionRefused(
+            f"local_promotion_episode_incomplete:{policy}:seed-{seed}"
+        )
     reward = Measurement.measured(private["total_reward"])
     trace = _encoded({"request": request, "response": response})
     trace_hash = _digest(trace)
@@ -220,7 +249,7 @@ def _observe(
 
 def _require_workspace(client: Any, workspace: Path) -> None:
     if Path(client.send("describe")["target"]).resolve() != workspace.resolve():
-        raise ValueError("local_promotion_attachment_workspace_mismatch")
+        raise LocalPromotionRefused("local_promotion_attachment_workspace_mismatch")
 
 
 def _native_fact(
@@ -237,7 +266,7 @@ def _native_fact(
         or public["run"] != client.run
         or public["payload"]["summary"] != summary
     ):
-        raise ValueError("local_promotion_native_fact_mismatch")
+        raise LocalPromotionRefused("local_promotion_native_fact_mismatch")
     return seq, fact
 
 
@@ -245,35 +274,42 @@ def run_local_promotion(
     client: Any,
     workspace: Path,
     ledger: WorkflowLedger,
-    policy: WorkspacePolicy,
+    policy: WorkspacePolicy | None,
     *,
     task: Path,
     candidate: Path,
     scenario: Path,
     scenario_sha256: str,
     cause: int,
+    route: str | None = None,
 ) -> dict:
     """Evaluate one complete local development pair set, then admit its committed fact."""
     _require_workspace(client, workspace)
     definition = ledger.get_revision(ledger.active_revision())
+    workspace_id = definition.origin.get("workspace_id")
     if (
         definition.workflow_id != PROMOTION_WORKFLOW_SLUG
-        or definition.origin.get("workspace_id") != policy.workspace_id
+        or not workspace_id
+        or (policy is not None and workspace_id != policy.workspace_id)
+        or (policy is None and route is None)
     ):
-        raise ValueError("local_promotion_requires_saved_workspace_review")
+        raise LocalPromotionRefused("local_promotion_requires_saved_workspace_review")
     if not SHA256.fullmatch(scenario_sha256):
-        raise ValueError("local_promotion_scenario_pin_required")
+        raise LocalPromotionRefused("local_promotion_scenario_pin_required")
     if not task.resolve().is_relative_to(
         workspace.resolve()
     ) or not candidate.resolve().is_relative_to(workspace.resolve()):
-        raise ValueError("local_promotion_inputs_outside_workspace")
+        raise LocalPromotionRefused("local_promotion_inputs_outside_workspace")
     maximum = LIMITS.workspace_evaluator_input_bytes_max
     fixture, seeds, baseline, vocabulary, action_limit = _dev_task(_read(task, maximum))
-    candidate_bytes = _read(candidate, maximum)
+    try:
+        candidate_bytes = _read(candidate, maximum)
+    except (OSError, ValueError) as error:
+        raise LocalPromotionRefused("local_promotion_invalid_candidate_file") from error
     actions = _candidate_actions(candidate_bytes, vocabulary, action_limit)
     scenario_bytes = _read(scenario, LIMITS.workspace_evaluator_grader_bytes_max)
     if _digest(scenario_bytes) != scenario_sha256:
-        raise ValueError("local_promotion_scenario_pin_mismatch")
+        raise LocalPromotionRefused("local_promotion_scenario_pin_mismatch")
     evaluator = _digest(
         _encoded(
             {
@@ -295,7 +331,8 @@ def run_local_promotion(
         _encoded(
             {
                 "owner_run": client.run,
-                "workspace": policy.workspace_id,
+                "workspace": workspace_id,
+                **({"route": route} if route is not None else {}),
                 "evaluator": evaluator,
                 "baseline": baseline_sha256,
                 "candidate": candidate_sha256,
@@ -324,14 +361,19 @@ def run_local_promotion(
                 or type(row.achievements.get("iron")) is not bool
                 for row in rows
             ):
-                raise ValueError("local_promotion_saved_completion_mismatch")
+                raise LocalPromotionRefused("local_promotion_saved_completion_mismatch")
             for row in rows:
                 trace_sha = row.trace_ref.removeprefix("sha256:")
                 if not SHA256.fullmatch(trace_sha):
-                    raise ValueError("local_promotion_saved_trace_locator_invalid")
-                trace = _read(root / "traces" / f"{trace_sha}.json", LIMITS.promotion_local_trace_bytes_max)
+                    raise LocalPromotionRefused(
+                        "local_promotion_saved_trace_locator_invalid"
+                    )
+                trace = _read(
+                    root / "traces" / f"{trace_sha}.json",
+                    LIMITS.promotion_local_trace_bytes_max,
+                )
                 if _digest(trace) != trace_sha:
-                    raise ValueError("local_promotion_saved_trace_changed")
+                    raise LocalPromotionRefused("local_promotion_saved_trace_changed")
                 trace_document = json.loads(trace)
                 private = trace_document["response"]["state"]["private"]
                 seed = int(row.seed_id)
@@ -348,7 +390,9 @@ def run_local_promotion(
                     or private["total_reward"] != row.reward.value
                     or (IRON in private["achievements"]) != row.achievements["iron"]
                 ):
-                    raise ValueError("local_promotion_saved_measurement_mismatch")
+                    raise LocalPromotionRefused(
+                        "local_promotion_saved_measurement_mismatch"
+                    )
     else:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root, prefix=".scenario-") as directory:
@@ -406,7 +450,11 @@ def run_local_promotion(
         "paired_seeds": len(seeds),
         "candidate_policy_sha256": candidate_sha256,
     }
+    if route is not None:
+        payload.update(schema=SCHEMA, ledger=route)
     seq, fact = _native_fact(client, run, "experiment.observation", cause, payload)
+    if policy is None:
+        return {"native_event_seq": seq, "completion": str(completion)}
     timestamp = int(datetime.fromisoformat(fact["at"]).timestamp())
     event = CommittedEvent(
         workspace_id=policy.workspace_id,
@@ -442,14 +490,16 @@ def record_local_review_decision(
         OwnerDecisionKind.RETAIN_BASELINE,
         OwnerDecisionKind.RECORD_INCONCLUSIVE,
     ):
-        raise ValueError("local_promotion_confirmation_requires_separate_approved_job")
+        raise LocalPromotionRefused(
+            "local_promotion_confirmation_requires_separate_approved_job"
+        )
     admitted = ledger.open_run(workflow_run_id)
     if (
         admitted.event_source != SOURCE
         or admitted.source_run_id != client.run
         or admitted.event_seq is None
     ):
-        raise ValueError("local_promotion_decision_source_mismatch")
+        raise LocalPromotionRefused("local_promotion_decision_source_mismatch")
     executor = PromotionReviewExecutor(ledger)
     review = executor.inspect_review(workflow_run_id)
     body = {
@@ -475,4 +525,201 @@ def record_local_review_decision(
             actor="owner",
             recorded_at_seconds=int(datetime.fromisoformat(fact["at"]).timestamp()),
         )
+    _publish_panel(client, ledger, workflow_run_id, mount=False)
     return {"native_decision_seq": seq, "receipt": review, "experiments_launched": 0}
+
+
+def _retained_review(
+    client: Any, ledger: WorkflowLedger, workflow_run_id: str
+) -> tuple[dict, dict, int, str]:
+    """Bind presentation to the exact developer-only completion in the owner journal."""
+    admitted = ledger.open_run(workflow_run_id)
+    if (
+        admitted.event_source != SOURCE
+        or admitted.source_run_id != client.run
+        or admitted.event_seq is None
+    ):
+        raise LocalPromotionRefused("local_promotion_presentation_source_mismatch")
+    fact = research_event(client.event(admitted.event_seq))
+    if fact["kind"] != "experiment.observation" or fact["run"] != client.run:
+        raise LocalPromotionRefused("local_promotion_native_fact_mismatch")
+    summary = json.loads(fact["payload"]["summary"])
+    body = _completion(ledger, summary)
+    review = PromotionReviewExecutor(ledger).inspect_review(workflow_run_id)
+    if (
+        body["evaluator_revision"] != review["evaluator_revision"]
+        or body["candidate_policy_sha256"] != review["candidate_policy_sha256"]
+        or review["hillclimb_run_id"] != body["local_run"]
+    ):
+        raise LocalPromotionRefused("local_promotion_saved_completion_mismatch")
+    return body, review, admitted.event_seq, summary["completion_sha256"]
+
+
+def _completion(ledger: WorkflowLedger, summary: dict) -> dict:
+    local_run = summary["local_run"]
+    identity = local_run.removeprefix("local-")
+    if not local_run.startswith("local-") or not SHA256.fullmatch(identity):
+        raise LocalPromotionRefused("local_promotion_saved_completion_mismatch")
+    raw = _read(
+        ledger.root / "local_candidates" / f"{identity}.json",
+        LIMITS.promotion_local_trace_bytes_max,
+    )
+    body = json.loads(raw)
+    if (
+        _digest(raw) != summary["completion_sha256"]
+        or body["schema"] != SCHEMA
+        or body["status"] != "completed"
+        or body["split"] != "dev"
+        or body["local_run"] != local_run
+        or body["evaluator_revision"] != summary["evaluator_revision"]
+        or body["candidate_policy_sha256"] != summary["candidate_policy_sha256"]
+    ):
+        raise LocalPromotionRefused("local_promotion_saved_completion_mismatch")
+    return body
+
+
+def _publish_panel(
+    client: Any,
+    ledger: WorkflowLedger,
+    workflow_run_id: str,
+    *,
+    mount: bool,
+) -> dict | None:
+    from synth_code_plugins._sdk.pack import SourcePublisher
+    from synth_code_plugins._sdk.tools import PackLoadError, packs
+
+    source = f"local-review-{_digest(workflow_run_id.encode())[:32]}"
+    layout = client.send("ui_manage", action="observe", args={})
+    mounted = any(item["source_id"] == source for item in layout["layout"]["mounts"])
+    if not mounted and not mount:
+        return None
+    try:
+        pack = packs(include={"glyph"}).get("glyph")
+    except PackLoadError as error:
+        raise LocalPromotionRefused("local_promotion_glyph_unavailable") from error
+    if pack is None:
+        raise LocalPromotionRefused("local_promotion_glyph_unavailable")
+    body, review, observation, completion_sha256 = _retained_review(
+        client, ledger, workflow_run_id
+    )
+    withdrawn = set(review["coverage"]["withdrawn_seeds"])
+    for item in review["affected_findings"]:
+        if item.startswith("seed:"):
+            withdrawn.add(item.split(":", 2)[1])
+    rows = []
+    for baseline, candidate in zip(body["baseline"], body["candidate"], strict=True):
+        rows.append(
+            {
+                "seed": baseline["seed_id"],
+                "reward": [baseline["reward"]["value"], candidate["reward"]["value"]],
+                "iron": [
+                    baseline["achievements"]["iron"]["value"],
+                    candidate["achievements"]["iron"]["value"],
+                ],
+            }
+        )
+    decision = (
+        review["owner_decisions"][-1]["kind"]
+        if review["owner_decisions"]
+        else "unrecorded"
+    )
+    details = {
+        "workflow_run_id": workflow_run_id,
+        "observation_seq": observation,
+        "completion_sha256": completion_sha256,
+        "candidate": body["candidate_policy_sha256"],
+        "revision": body["evaluator_revision"],
+        "verdict": review["verdict"],
+        "input_status": review["input_status"],
+        "decision": decision,
+        "pairs": rows,
+        "withdrawn_seeds": sorted(withdrawn),
+    }
+    payload = {
+        "run": body["local_run"],
+        "status": "completed",
+        "spec": {},
+        "map": [],
+        "ended": 0,
+        "planned": 0,
+        "judged": 0,
+        "queued": 0,
+        "running": 0,
+        "trials": [],
+        "metrics": [],
+        "local_review": details,
+    }
+    publisher = SourcePublisher(client, pack, "glyph", identity=source)
+    publisher.register()
+    snapshot = client.send("source.snapshot", source=source)
+    latest = snapshot.get("facts", {}).get("state", {}).get("fact", {})
+    if latest.get("payload") != payload:
+        identity = _digest(_encoded([latest.get("id"), payload]))
+        publisher.fact(f"local-review-{identity}", payload)
+    if not mounted:
+        current = client.send("ui_manage", action="observe", args={})
+        client.send(
+            "ui_manage",
+            action="apply",
+            args={
+                "expected_revision": current["revision"],
+                "changes": [
+                    {
+                        "change": "mount",
+                        "mount": {
+                            "id": source,
+                            "source_id": source,
+                            "view_id": "glyph-local-review",
+                            "slot": "right.top",
+                            "density": "full",
+                        },
+                    }
+                ],
+            },
+        )
+    return {"source": source, "view": "glyph-local-review", "review": details}
+
+
+def present_local_review(
+    client: Any, workspace: Path, ledger: WorkflowLedger, workflow_run_id: str
+) -> dict | None:
+    _require_workspace(client, workspace)
+    return _publish_panel(client, ledger, workflow_run_id, mount=True)
+
+
+def correct_local_review(
+    client: Any,
+    workspace: Path,
+    ledger: WorkflowLedger,
+    *,
+    workflow_run_id: str,
+    seed_ids: list[str],
+    reason: str,
+) -> dict:
+    _require_workspace(client, workspace)
+    body, _, observation, _ = _retained_review(client, ledger, workflow_run_id)
+    seeds = sorted(set(seed_ids))
+    if not seeds or not set(seeds).issubset(
+        str(seed) for seed in body["observed_paired_seeds"]
+    ):
+        raise LocalPromotionRefused(
+            "local_promotion_correction_seed_not_in_development"
+        )
+    if not reason.strip():
+        raise LocalPromotionRefused("local_promotion_correction_reason_required")
+    data = {"workflow_run_id": workflow_run_id, "seeds": seeds, "reason": reason}
+    identity = f"correction-{_digest(_encoded(data))}"
+    seq, _ = _native_fact(client, identity, "experiment.observation", observation, data)
+    executor = PromotionReviewExecutor(ledger)
+    corrected = executor.withdraw_or_correct_observation(
+        workflow_run_id=workflow_run_id,
+        seed_ids=seeds,
+        reason=reason,
+        replacement_event_seq=seq,
+    )
+    _publish_panel(client, ledger, workflow_run_id, mount=False)
+    return {
+        "native_correction_seq": seq,
+        "receipt": corrected,
+        "experiments_launched": 0,
+    }

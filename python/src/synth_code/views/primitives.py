@@ -60,6 +60,7 @@ class TieredRenderContext(RenderContext):
     comparison: dict | None = None
     review_criterion: str | None = None
     review_checks: dict | None = None
+    inspecting: bool = False
 
     def __post_init__(self) -> None:
         if self.tier_columns is not None and (

@@ -395,7 +395,10 @@ def open_step(
         raise TracePressError(TracePressErrorCode.INVALID_LIMITS, "context_window", "must be int >= 0")
     clamped = min(context_window, limits.max_context_window)
     truncated = clamped < context_window
-    parsed = read_trace_file(root_dir, step_ref.trace_path, limits=limits, oversize_policy=OversizePolicy.REFUSE)
+    parsed = read_trace_file(
+        root_dir, step_ref.trace_path, limits=limits, oversize_policy=OversizePolicy.REFUSE,
+        trial_id=step_ref.trial_id,
+    )
     if step_ref.step_index >= len(parsed.steps):
         raise TracePressError(
             TracePressErrorCode.STEP_NOT_FOUND,

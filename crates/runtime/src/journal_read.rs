@@ -209,7 +209,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 .optional()?;
             // lane:fixgate: a model `replace_file` pins only the revision, so show the text it pins.
             let before = match (before, &action_row) {
-                (None, Some((raw_action, _, Some(pin)))) => pinned_original(&name, raw_action, pin),
+                (None, Some((raw_action, _, Some(pin)))) => {
+                    pinned_original(db, run, &name, raw_action, pin)?
+                }
                 (before, _) => before,
             };
             let (action, output) = match action_row.map(|(action, output, _)| (action, output)) {
@@ -291,37 +293,60 @@ fn ensure_owner_source_view(db: &Connection, run: &str, source: &str, view_id: &
 
 /// lane:fixgate (SYN-6434, live16-onarm P2): the workspace text a model `replace_file` pins.
 ///
-/// A model replace journals the file's SHA-256 revision, not its text, so the card had only
-/// the new file to show and the change sat below the clip. The daemon's cwd is the bound
-/// workspace (`main.rs`), so read the file now and return it only while its digest still
-/// equals the pin: that is exactly the text the approved write replaces. Any other state
-/// (moved, edited, unreadable) has no faithful `before`; the card then shows the proposal
-/// alone, and delivery re-checks the pin and refuses `target_revision_conflict` typed.
-fn pinned_original(name: &str, raw_action: &str, pin: &str) -> Option<String> {
-    let replace = serde_json::to_string(&crate::files::Action::Replace).ok()?;
-    if raw_action != replace {
-        return None;
+/// Read the approved revision from the run's blob store. Older proposals
+/// may lack a stored snapshot, so fall back only to a matching current file.
+fn pinned_original(
+    db: &Connection,
+    run: &str,
+    name: &str,
+    raw_action: &str,
+    pin: &str,
+) -> Result<Option<String>> {
+    if raw_action != serde_json::to_string(&crate::files::Action::Replace)? {
+        return Ok(None);
     }
-    crate::files::read(name).ok().filter(|file| file.sha256 == pin).map(|file| file.content)
+    let stored: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT b.body FROM run_blobs r JOIN blobs b USING(sha256)
+             WHERE r.run=? AND r.sha256=? AND length(b.body)<=?",
+            params![run, pin, engine_core::limits::GENERATED_FILE_BYTES_MAX],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = stored {
+        return Ok(String::from_utf8(bytes).ok());
+    }
+    Ok(crate::files::read(name).ok().filter(|file| file.sha256 == pin).map(|file| file.content))
 }
 
 #[cfg(test)]
 mod tests {
     use super::pinned_original;
     use anyhow::Result;
+    use rusqlite::Connection;
 
-    /// The pinned original is returned only for a replace whose pin still matches the file.
+    /// Stored originals are run scoped. Legacy previews need a matching workspace file.
     #[test]
     fn model_replace_preview_shows_the_pinned_original() -> Result<()> {
         let _cwd = crate::step_loop::tests::CWD.lock().map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE runs(run TEXT PRIMARY KEY); INSERT INTO runs VALUES('test'), ('another');")?;
+        db.execute_batch(crate::blobs::SCHEMA)?;
         let text = std::fs::read_to_string("Cargo.toml")?;
         let pin = crate::files::read("Cargo.toml")?.sha256;
         let replace = serde_json::to_string(&crate::files::Action::Replace)?;
         let create = serde_json::to_string(&crate::files::Action::Create)?;
-        assert_eq!(pinned_original("Cargo.toml", &replace, &pin).as_deref(), Some(text.as_str()));
-        assert_eq!(pinned_original("Cargo.toml", &replace, &"0".repeat(64)), None, "a stale pin has no before");
-        assert_eq!(pinned_original("Cargo.toml", &create, &pin), None, "only a replace has a before");
-        assert_eq!(pinned_original("no-such-file.py", &replace, &pin), None);
+        assert_eq!(pinned_original(&db, "test", "Cargo.toml", &replace, &pin)?.as_deref(), Some(text.as_str()));
+        assert_eq!(pinned_original(&db, "test", "Cargo.toml", &replace, &"0".repeat(64))?, None, "a stale pin has no before");
+        assert_eq!(pinned_original(&db, "test", "Cargo.toml", &create, &pin)?, None, "only a replace has a before");
+        let tx = db.transaction()?;
+        let archived = crate::blobs::put(&tx, "test", b"original workspace policy\n")?;
+        tx.commit()?;
+        assert_eq!(
+            pinned_original(&db, "test", "no-such-file.py", &replace, &archived.sha256)?.as_deref(),
+            Some("original workspace policy\n")
+        );
+        assert_eq!(pinned_original(&db, "another", "no-such-file.py", &replace, &archived.sha256)?, None);
         Ok(())
     }
 

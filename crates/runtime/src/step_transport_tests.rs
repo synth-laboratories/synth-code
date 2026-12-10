@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::Context;
+
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 const KEY: &str = "loop-run/turn-1/step-0";
@@ -83,6 +85,38 @@ fn describe(event: StepEvent) -> String {
 
 fn typed(error: &anyhow::Error) -> Option<&StepTransportError> {
     error.downcast_ref::<StepTransportError>()
+}
+
+#[tokio::test]
+async fn step_transport_reports_waiting_before_provider_request() -> Result<()> {
+    let fixture = Fixture::new("queued-progress", &echo(&receipt(KEY, "")))?;
+    let (notice, received) = tokio::sync::oneshot::channel();
+    let mut notice = Some(notice);
+    let mut progress = Vec::new();
+    let provider = crate::roles::DispatchProvider::Inkling;
+    let mut transport = fixture.transport(|event: StepEvent| {
+        if let StepEvent::Progress { label } = event {
+            progress.push(label);
+            if let Some(sender) = notice.take() {
+                let _ = sender.send(());
+            }
+        }
+        Ok(())
+    }).with_provider(provider).with_inkling_max_in_flight(1);
+    let credential = format!("{}:{}", transport.program.to_string_lossy(), provider.id());
+    let lane = crate::credential_gate::STEP_CREDENTIALS.lane_key(&credential, transport.role);
+    let permit = crate::credential_gate::STEP_CREDENTIALS.admit_with_limit(&lane, transport.priority, 1).await?;
+    let payload = request()?;
+    let (result, waited) = tokio::join!(transport.send(&payload, KEY), async {
+        let received = time::timeout(Duration::from_secs(3), received).await;
+        drop(permit);
+        received
+    });
+    waited??;
+    result?;
+    drop(transport);
+    assert_eq!(progress, ["Waiting for an available provider slot…", "Sending provider request…"]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -186,10 +220,48 @@ async fn step_transport_cancel_kills_process_group() -> Result<()> {
     let begun = std::time::Instant::now();
     let error = transport.send(&request()?, KEY).await.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
     canceller.await?;
-    anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::Cancelled)), "{error:#}");
+    anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::ShoalCancellationUnknown { response_id: None })), "{error:#}");
     anyhow::ensure!(begun.elapsed() < Duration::from_secs(10));
     time::sleep(Duration::from_secs(3)).await;
     anyhow::ensure!(!Path::new(&marker).exists(), "adapter descendant survived cancellation");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_waits_for_shoal_confirmation_after_acceptance() -> Result<()> {
+    let accepted = r#"{"version":2,"kind":"shoal.accepted","response_id":"resp_queued"}"#;
+    let queued = r#"{"version":2,"kind":"turn.progress","label":"Queued at Shoal"}"#;
+    let confirmed = r#"{"version":2,"kind":"fault","fault":{"code":"cancel_requested","stage":"provider","retryable":false,"upstream_status":null,"cause":"shoal_cancel_confirmed","shoal_response_id":"resp_queued"}}"#;
+    let body = format!(
+        "confirm() {{\n{}\nexit 0\n}}\ntrap confirm USR1\n{}\n{}\nwhile :; do sleep 0.05; done",
+        echo(confirmed),
+        echo(accepted),
+        echo(queued),
+    );
+    let fixture = Fixture::new("cancel-at-shoal", &body)?;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut started = Some(started_tx);
+    let mut transport = fixture.transport(move |event: StepEvent| {
+        if matches!(event, StepEvent::Progress { .. }) {
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
+        }
+        Ok(())
+    });
+    let cancel = transport.cancel_handle();
+    let canceller = tokio::spawn(async move {
+        let _ = started_rx.await;
+        cancel.cancel();
+    });
+    let error = transport.send(&request()?, KEY).await.expect_err("expected cancellation");
+    canceller.await?;
+    let Some(StepTransportError::Fault { fault, .. }) = typed(&error) else {
+        anyhow::bail!("expected a confirmed provider cancellation: {error:#}");
+    };
+    anyhow::ensure!(fault.code == FaultCode::CancelRequested);
+    anyhow::ensure!(fault.cause == "shoal_cancel_confirmed");
+    anyhow::ensure!(fault.shoal_response_id.as_deref() == Some("resp_queued"));
     Ok(())
 }
 
@@ -1068,4 +1140,96 @@ async fn single_flight_requeue_past_bound_returns_typed_exhausted_error() -> Res
     anyhow::ensure!(error.to_string().contains("single_flight_requeue_exhausted"), "{error:#}");
     anyhow::ensure!(fixture.runs() == 1, "runs={}", fixture.runs());
     Ok(())
+}
+
+#[tokio::test]
+async fn queued_agents_share_one_adapter_slot_and_cancel_without_dispatch() -> Result<()> {
+    // These turns share the same provider program and credential. The core
+    // adapter echoes progress and waits for an explicit release signal.
+    const CORE_KEY: &str = "run/core-turn/step-0";
+    const SIDE_KEY: &str = "run/side-turn/step-0";
+    const DELEGATE_KEY: &str = "run/delegate-turn/step-0";
+    let body = format!(
+        "case \"$request\" in\n\
+         *'{CORE_KEY}'*)\n{}\n\
+         while [ ! -f \"$(dirname \"$0\")/release-core\" ]; do sleep 0.01; done\n{}\n;;\n\
+         *'{SIDE_KEY}'*) touch \"$(dirname \"$0\")/side-dispatched\"; exit 91 ;;\n\
+         *'{DELEGATE_KEY}'*) {}\n;;\n\
+         *) exit 92 ;;\n\
+         esac",
+        echo(&delta(0, "core started")),
+        echo(&receipt(CORE_KEY, "")),
+        echo(&receipt(DELEGATE_KEY, "")),
+    );
+    let fixture = Fixture::new("agent-contention", &body)?;
+    let adapter_logs = fixture.state.join("adapters");
+    let core_request = to_agent_request(CORE_KEY)?;
+    let side_request = to_agent_request(SIDE_KEY)?;
+    let delegate_request = to_agent_request(DELEGATE_KEY)?;
+    let (core_started, core_progress) = tokio::sync::oneshot::channel();
+    let mut core_started = Some(core_started);
+    let mut core = fixture.transport(move |event: StepEvent| {
+        if let StepEvent::MessageDelta { .. } = event {
+            core_started.take().context("duplicate core progress")?.send(())
+                .map_err(|()| anyhow::anyhow!("core progress not observed"))?;
+        }
+        Ok(())
+    }).with_inkling_max_in_flight(1);
+    let (side_queued, side_progress) = tokio::sync::oneshot::channel();
+    let mut side_queued = Some(side_queued);
+    let mut side = fixture.transport(move |event: StepEvent| {
+        if let StepEvent::Progress { .. } = event {
+            side_queued.take().context("side turn dispatched after cancellation")?.send(())
+                .map_err(|()| anyhow::anyhow!("side queue progress not observed"))?;
+        }
+        Ok(())
+    }).with_inkling_max_in_flight(1);
+    let (delegate_queued, delegate_progress) = tokio::sync::oneshot::channel();
+    let mut delegate_queued = Some(delegate_queued);
+    let mut delegate = fixture.transport(move |event: StepEvent| {
+        if let StepEvent::Progress { .. } = event {
+            if let Some(queued) = delegate_queued.take() {
+                queued.send(()).map_err(|()| anyhow::anyhow!("delegate queue progress not observed"))?;
+            }
+        }
+        Ok(())
+    }).with_inkling_max_in_flight(1);
+    core.set_role(StepRole::Core);
+    side.set_role(StepRole::Side);
+    delegate.set_role(StepRole::Delegate);
+    let side_cancel = side.cancel_handle();
+    let launch_agents = async {
+        core_progress.await?;
+        let control = async {
+            side_progress.await?;
+            delegate_progress.await?;
+            assert_eq!(std::fs::read_dir(&adapter_logs)?.count(), 1, "queued agents started adapters");
+            side_cancel.cancel();
+            std::fs::write(fixture.state.join("release-core"), b"")?;
+            anyhow::Ok(())
+        };
+        let (side, delegate, controlled) = tokio::join!(
+            side.send(&side_request, SIDE_KEY),
+            delegate.send(&delegate_request, DELEGATE_KEY),
+            control,
+        );
+        controlled?;
+        let error = side.err().context("cancelled side turn returned a receipt")?;
+        assert!(matches!(typed(&error), Some(StepTransportError::Cancelled)), "{error:#}");
+        anyhow::Ok(delegate?)
+    };
+    let (core, delegate) = time::timeout(Duration::from_secs(8), async {
+        tokio::join!(core.send(&core_request, CORE_KEY), launch_agents)
+    }).await?;
+    assert_eq!(core?.request_idempotency_key, CORE_KEY);
+    assert_eq!(delegate?.request_idempotency_key, DELEGATE_KEY);
+    assert_eq!(std::fs::read_dir(adapter_logs)?.count(), 2);
+    assert!(!fixture.state.join("side-dispatched").exists());
+    Ok(())
+}
+
+fn to_agent_request(key: &str) -> Result<Box<RawValue>> {
+    Ok(serde_json::value::to_raw_value(&serde_json::json!({
+        "version": 3, "kind": "step", "idempotency_key": key,
+    }))?)
 }

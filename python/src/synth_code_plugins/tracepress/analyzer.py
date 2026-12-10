@@ -41,6 +41,7 @@ from .contracts import (
     TracePressErrorCode,
     UsageSummary,
 )
+from .policy import MAX_MODEL_CALLS, SHOAL_PROVIDER_ROUTE
 from .reader import ParsedTrace, discover_targets, read_trace_file, resolve_root
 from .redact import clip_text, redact_text
 
@@ -77,6 +78,7 @@ def _compute_report_digest(
     native_grades: dict[str, float],
     clusters: Sequence[FailureCluster],
     findings: Sequence[Finding],
+    insufficient: int = 0,
 ) -> str:
     canonical = {
         "model": scope.model,
@@ -100,6 +102,8 @@ def _compute_report_digest(
         "clusters": [c.to_dict() for c in clusters],
         "findings": [f.to_dict() for f in findings],
     }
+    if insufficient:
+        canonical["insufficient_model_evidence"] = insufficient
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -110,8 +114,28 @@ def analyze_traces(
     cache_dir: Path | None = None,
     map_hook: MapHook | None = None,
     now: float | None = None,
+    max_model_calls: int | None = None,
 ) -> AnalysisReport:
     """Run bounded map/reduce TracePress diagnosis over saved traces inside ``scope.root_dir``."""
+    upstream_proxy = scope.provider_route == SHOAL_PROVIDER_ROUTE
+    upstream_map = None
+    if upstream_proxy:
+        from synth_code.shoal import STEP_MODEL
+
+        from .shoal_map import ShoalMap
+
+        if (
+            map_hook is not None or scope.model != STEP_MODEL or not scope.redact_exports
+            or type(max_model_calls) is not int or not 1 <= max_model_calls <= MAX_MODEL_CALLS
+        ):
+            raise TracePressError(
+                TracePressErrorCode.APPROVAL_REQUIRED, SHOAL_PROVIDER_ROUTE,
+                f"Select {STEP_MODEL}, keep redaction enabled, and explicitly cap model calls at 1–{MAX_MODEL_CALLS}.",
+            )
+        upstream_map = ShoalMap(max_model_calls)
+        map_hook = upstream_map
+    elif max_model_calls is not None:
+        raise TracePressError(TracePressErrorCode.INVALID_SCOPE, "max_model_calls", f"Requires {SHOAL_PROVIDER_ROUTE}.")
     _, root_resolved = resolve_root(scope.root_dir)
     clock = time.time() if now is None else now
     targets = discover_targets(root_resolved, scope.targets, limits=scope.limits)
@@ -192,39 +216,49 @@ def analyze_traces(
     all_findings: list[Finding] = []
     all_secrets: list[str] = []
     cache_hits = cache_misses = tokens_in = tokens_out = 0
-    measured_tokens = False
+    measured_inputs = measured_outputs = True
+    model_calls_observed = False
+    insufficient = 0
     for parsed in parsed_traces:
         key = make_cache_key(
             content_sha256=parsed.content_sha256,
             trace_path=parsed.rel_path,
-            prompt_version=scope.prompt_version,
+            prompt_version=(f"{scope.prompt_version}:tracepress-0.2.7:corroborated-v2" if upstream_proxy else scope.prompt_version),
             model=scope.model,
             provider_route=scope.provider_route,
             limits=scope.limits,
             redact_exports=scope.redact_exports,
+            provenance=provenance,
+            native_grade=parsed.native_grade,
+            grader_evidence_ref=parsed.steps[0].grader_evidence_ref if parsed.steps else None,
         )
         cached = cache.get(key) if cache is not None else None
+        rejected = 0
         if cached is not None:
             cache_hits += 1
-            file_findings, file_secrets, tin, tout = cached.findings, cached.redacted_kinds, cached.tokens_in, cached.tokens_out
+            file_findings, file_secrets = cached.findings, cached.redacted_kinds
+            rejected = cached.insufficient
         else:
             cache_misses += 1
-            if map_hook is not None:
+            if map_hook is not None and parsed.steps:
                 raw_findings, tin, tout = map_hook(parsed, scope)
+                rejected = upstream_map.insufficient if upstream_map is not None else 0
                 file_findings, file_secrets = tuple(raw_findings), ()
+                model_calls_observed = True
+                measured_inputs &= tin is not None
+                measured_outputs &= tout is not None
+                tokens_in += tin or 0
+                tokens_out += tout or 0
             else:
                 file_findings, file_secrets = classify_steps(
                     parsed.steps, limits=scope.limits, redact_exports=scope.redact_exports, model=scope.model
                 )
                 tin = tout = None
             if cache is not None:
-                cache.put(key, CachedMapResult(file_findings, file_secrets, tin, tout))
+                cache.put(key, CachedMapResult(file_findings, file_secrets, tin, tout, rejected))
+        insufficient += rejected
         all_findings.extend(file_findings)
         all_secrets.extend(file_secrets)
-        if tin is not None or tout is not None:
-            measured_tokens = True
-            tokens_in += tin or 0
-            tokens_out += tout or 0
 
     all_findings.sort(
         key=lambda f: (
@@ -252,17 +286,22 @@ def analyze_traces(
         StageProgress(StageName.REDUCE, StageStatus.COMPLETED, len(final_findings), len(final_findings)),
         StageProgress(StageName.PROJECT, StageStatus.COMPLETED, len(clusters), len(clusters)),
     )
-    usage = (
-        UsageSummary(tokens_in, tokens_out, tokens_in + tokens_out, None, "cost_not_reported_by_map_hook", scope.model, scope.provider_route)
-        if measured_tokens
-        else UsageSummary(
-            model=scope.model,
-            provider_route=scope.provider_route,
-            unavailable_reason="model_usage_unreported" if map_hook is not None else "offline_deterministic_no_model_calls",
-        )
+    usage = UsageSummary(
+        input_tokens=tokens_in if model_calls_observed and measured_inputs else None,
+        output_tokens=tokens_out if model_calls_observed and measured_outputs else None,
+        total_tokens=tokens_in + tokens_out if model_calls_observed and measured_inputs and measured_outputs else None,
+        model=scope.model,
+        provider_route=scope.provider_route,
+        unavailable_reason=(
+            "offline_deterministic_no_model_calls" if map_hook is None else
+            "no_uncached_model_calls" if not model_calls_observed else
+            "model_usage_partial_or_unreported" if not (measured_inputs and measured_outputs) else
+            "cost_not_reported_by_map_hook"
+        ),
     )
     digest = _compute_report_digest(
-        scope=scope, provenance=provenance, coverage=coverage, native_grades=native_grades, clusters=clusters, findings=final_findings
+        scope=scope, provenance=provenance, coverage=coverage, native_grades=native_grades, clusters=clusters, findings=final_findings,
+        insufficient=insufficient,
     )
     return AnalysisReport(
         report_digest=digest,
@@ -281,6 +320,7 @@ def analyze_traces(
         findings=final_findings,
         redacted_secret_kinds=tuple(dict.fromkeys(all_secrets)),
         warnings=tuple(warnings),
+        insufficient_model_evidence=insufficient,
     )
 
 

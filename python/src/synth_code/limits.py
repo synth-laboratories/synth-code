@@ -749,6 +749,34 @@ class Limits:
     studio_milestone_query_seconds: float = 0.25
     # chars, display, at limit: omit_decoration. studio_pane.py
     studio_attempt_prefix_chars: int = 8
+    # bytes, resource, at limit: typed_refusal. contributor_drill.py
+    contributor_callback_receipt_bytes_max: int = 524288
+    # bytes, resource, at limit: typed_refusal. native_workspace_comparison.py
+    workspace_comparison_request_bytes_max: int = 24576
+    # count, resource, at limit: typed_refusal. resource_plan.py
+    resource_plan_history_transitions_max: int = 32
+    # bytes, resource, at limit: typed_refusal. shoal_cancellation.py
+    shoal_cancel_response_bytes_max: int = 65536
+    # seconds, resource, at limit: typed_refusal. shoal_cancellation.py
+    shoal_cancel_timeout_seconds: int = 2
+    # bytes, resource, at limit: typed_refusal. visuals_cli.py
+    visuals_snapshot_bytes_max: int = 1048576
+    # rows, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_origin_events_max: int = 128
+    # seconds, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_snapshot_timeout_seconds: float = 1.0
+    # seconds, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_origin_query_timeout_seconds: float = 0.25
+    # count, resource, at limit: paginate. workflow_native.py
+    workflow_explanation_pages_max: int = 32
+    # count, resource, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_policy_steps_max: int = 32
+    # seconds, resource, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_socket_timeout_seconds: float = 2.0
+    # chars, product, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_scope_digest_chars: int = 24
+    # chars, product, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_checkpoint_digest_chars: int = 32
 
 
 LIMITS: Final = Limits()

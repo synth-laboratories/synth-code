@@ -266,6 +266,7 @@ def resolve_view_intent(
     outcome: str,
     refusal_code: str | None = None,
     approval_digest: str | None = None,
+    approval_seq: int | None = None,
     receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a terminal ``glyph.view_intent.resolve`` custody transition for ``client.run``."""
@@ -284,6 +285,8 @@ def resolve_view_intent(
         body["refusal_code"] = refusal_code
     if approval_digest is not None:
         body["approval_digest"] = approval_digest
+    if approval_seq is not None:
+        body["approval_seq"] = approval_seq
     return client.send("glyph.view_intent.resolve", **body)
 
 

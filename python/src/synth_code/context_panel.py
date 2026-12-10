@@ -685,6 +685,7 @@ def _subagent_lines(model: ContextModel, width: int) -> list[Line]:
 
 _PLUGIN_MARKS = {
     "ready": ("●", "task-running"),
+    "owner_approved": ("●", "task-running"),
     "environment_missing": ("◐", "error"),
     "off": ("○", "muted"),
     "edition_unavailable": ("·", "muted"),
@@ -694,6 +695,7 @@ _PLUGIN_MARKS = {
 }
 _PLUGIN_STATES = {
     "ready": "on",
+    "owner_approved": "on · owner approved",
     "environment_missing": "on · environment missing",
     "off": "off · needs approval",
     "edition_unavailable": "not in this edition",

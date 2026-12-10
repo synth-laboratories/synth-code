@@ -129,17 +129,38 @@ def parser(command):
     p_run.add_argument("ledger", type=Path)
     p_run.add_argument("--bundle", type=Path, required=True)
     p_run.add_argument("--policy-file", type=Path, required=True)
-    p_local = verbs.add_parser("promotion-local", help="Evaluate a local Craftax candidate on development seeds and admit its complete receipt")
-    p_local.add_argument("ledger", type=Path)
-    for field in ("policy-file", "task", "candidate", "scenario"):
-        p_local.add_argument(f"--{field}", type=Path, required=True)
-    p_local.add_argument("--scenario-sha256", required=True)
-    p_local.add_argument("--cause", type=int, default=1)
+    p_arm = verbs.add_parser("promotion-arm", help="Run the saved review on the next local candidate completion")
+    p_arm.add_argument("ledger", type=Path)
+    p_arm.add_argument("--policy-file", type=Path, required=True)
+    p_arm.add_argument("--cause", type=int, default=1)
+    p_arm.add_argument("--replace-arm-seq", type=int)
+    p_arm.add_argument("--replace-arm-sha256")
+    p_status = verbs.add_parser("promotion-status", help="Inspect the next-candidate arm")
+    p_status.add_argument("ledger", type=Path)
+    p_deliver = verbs.add_parser("promotion-deliver", help="Resume delivery of an already committed candidate")
+    p_deliver.add_argument("ledger", type=Path)
+    p_local = verbs.add_parser("promotion-local", help="Evaluate a local Craftax candidate and explicitly admit its receipt")
+    p_local.add_argument("--policy-file", type=Path, required=True)
+    p_evaluate = verbs.add_parser("promotion-evaluate", help="Evaluate a local Craftax candidate and deliver its completion")
+    for evaluation in (p_local, p_evaluate):
+        evaluation.add_argument("ledger", type=Path)
+        for field in ("task", "candidate", "scenario"):
+            evaluation.add_argument(f"--{field}", type=Path, required=True)
+        evaluation.add_argument("--scenario-sha256", required=True)
+        evaluation.add_argument("--cause", type=int, default=1)
     p_decision = verbs.add_parser("promotion-decision", help="Record an owner decision on a retained local candidate review")
     p_decision.add_argument("ledger", type=Path)
     p_decision.add_argument("--workflow-run-id", required=True)
     p_decision.add_argument("--kind", required=True, choices=("retain_baseline", "record_inconclusive"))
     p_decision.add_argument("--rationale", required=True)
+    p_present = verbs.add_parser("promotion-present", help="Open retained development evidence in Glyph")
+    p_present.add_argument("ledger", type=Path)
+    p_present.add_argument("--workflow-run-id", required=True)
+    p_correct = verbs.add_parser("promotion-correct", help="Withdraw a development observation from a retained local review")
+    p_correct.add_argument("ledger", type=Path)
+    p_correct.add_argument("--workflow-run-id", required=True)
+    p_correct.add_argument("--seed", action="append", required=True)
+    p_correct.add_argument("--reason", required=True)
     p_diff = verbs.add_parser("preview-diff", help="Side-effect-free dual-revision preview on retained events")
     _preview_diff_arguments(p_diff)
     adopt = verbs.add_parser("adopt", help="Adopt a previewed workflow revision at explicit boundary")
@@ -944,25 +965,73 @@ def _run_workspace_verb(verb: str, args: Mapping[str, Any]) -> dict[str, Any]:
 
 def run(client, args, *, workspace: Path | None = None):
     verb = args["verb"]
-    if verb in {"promotion-local", "promotion-decision"}:
+    if verb in {
+        "promotion-arm", "promotion-status", "promotion-evaluate", "promotion-deliver", "promotion-local",
+        "promotion-decision", "promotion-present", "promotion-correct",
+    }:
         if workspace is None:
             raise ReviewWorkflowRefused("workflow_workspace_required", verb, "An attached workspace is required.")
-        from .promotion_local import record_local_review_decision, run_local_promotion
+        from .promotion_admission import (
+            arm_next_candidate, deliver_candidate, promotion_guard, promotion_status, routing_key,
+        )
+        from .promotion_local import (
+            _require_workspace,
+            LocalPromotionRefused,
+            correct_local_review,
+            present_local_review,
+            record_local_review_decision,
+            run_local_promotion,
+        )
         from .promotion_review import OwnerDecisionKind
         from .workflow_runtime import WorkflowLedger
 
         ledger = WorkflowLedger(args["ledger"])
-        if verb == "promotion-decision":
-            return record_local_review_decision(
-                client, workspace, ledger, workflow_run_id=args["workflow_run_id"],
-                kind=OwnerDecisionKind(args["kind"]), rationale=args["rationale"],
-            )
-        return run_local_promotion(
-            client, workspace, ledger, _parse_policy(_read_json(args["policy_file"])),
-            task=args["task"], candidate=args["candidate"], scenario=args["scenario"],
-            scenario_sha256=args["scenario_sha256"], cause=args["cause"],
-        )
+        try:
+            if verb == "promotion-present":
+                return present_local_review(client, workspace, ledger, args["workflow_run_id"])
+            if verb == "promotion-correct":
+                return correct_local_review(
+                    client, workspace, ledger, workflow_run_id=args["workflow_run_id"],
+                    seed_ids=args["seed"], reason=args["reason"],
+                )
+            if verb == "promotion-decision":
+                return record_local_review_decision(
+                    client, workspace, ledger, workflow_run_id=args["workflow_run_id"],
+                    kind=OwnerDecisionKind(args["kind"]), rationale=args["rationale"],
+                )
+            _require_workspace(client, workspace)
+            if verb == "promotion-status":
+                return promotion_status(client, ledger)
+            with promotion_guard(ledger):
+                if verb == "promotion-deliver":
+                    return deliver_candidate(client, ledger)
+                policy = None
+                if verb != "promotion-evaluate":
+                    policy = _parse_policy(_read_json(args["policy_file"]))
+                if verb == "promotion-arm":
+                    return arm_next_candidate(
+                        client, workspace, ledger, policy, cause=args["cause"],
+                        replace_seq=args["replace_arm_seq"], replace_sha256=args["replace_arm_sha256"],
+                    )
+                automatic = verb == "promotion-evaluate"
+                completion = run_local_promotion(
+                    client, workspace, ledger, policy,
+                    task=args["task"], candidate=args["candidate"], scenario=args["scenario"],
+                    scenario_sha256=args["scenario_sha256"], cause=args["cause"],
+                    route=routing_key(ledger) if automatic else None,
+                )
+                if automatic:
+                    return completion | deliver_candidate(client, ledger)
+                return completion
+        except LocalPromotionRefused as error:
+            raise ReviewWorkflowRefused(error.code, verb, str(error)) from error
     if verb in _LEDGER_VERBS:
+        if verb in {"save-workflow", "pause", "resume", "admit", "promotion-init", "promotion-run", "adopt", "revert"}:
+            from .promotion_admission import promotion_guard
+            from .workflow_runtime import WorkflowLedger
+
+            with promotion_guard(WorkflowLedger(args["ledger"])):
+                return _run_ledger_verb(verb, args)
         return _run_ledger_verb(verb, args)
     if verb in _WORKSPACE_VERBS:
         return _run_workspace_verb(verb, args)

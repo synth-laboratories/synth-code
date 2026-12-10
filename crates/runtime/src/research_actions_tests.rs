@@ -738,3 +738,70 @@ fn followup_approval_pins_the_selected_row_and_budget() -> Result<()> {
     assert!(body["arguments"].get("review").is_none());
     Ok(())
 }
+
+#[test]
+fn sealed_comparison_requires_owner_fact_and_reuses_proposal() -> Result<()> {
+    let mut fixture = fixture("sealed-comparison")?;
+    let tx = fixture.db.transaction()?;
+    let operation = "match-1";
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&["workspace-compare", operation])?)
+    );
+    let handle = format!("pack-call-{}", &hash[..32]);
+    let arguments = json!({"handle":handle}).to_string();
+    let tool = call("compare", "workspace_compare", &arguments);
+    let scope = super::scope_digest(
+        fixture.dir.to_str().context("workspace_utf8")?,
+        &fixture.dir,
+        RUN,
+        "workspace",
+    )?;
+    let missing = super::propose(
+        &tx,
+        &core_step(fixture.cause),
+        &tool,
+        Action::WorkspaceCompare,
+    )?;
+    assert!(matches!(missing, ToolDispatch::RefusedWith { .. }));
+    let revision = "a".repeat(64);
+    let summary = json!({
+        "schema":"synth.workspace-comparison.prepared.v1","scope":scope,
+        "arguments":{
+            "operation": operation,"selection_revision":revision,"request_sha256":revision,
+            "task_sha256":revision,"baseline_sha256":revision,"candidate_sha256":revision,
+            "evaluator_sha256":revision,"development_pairs":2,"heldout_pairs":2,
+            "max_trials":4,"max_wall_seconds":5,"max_cost_usd_micros":0,
+        }
+    })
+    .to_string();
+    let fact_id = format!("compare-ready-{handle}");
+    let authorization = append_test_fact(
+        &tx,
+        RUN,
+        "research.decision.recorded",
+        fixture.cause,
+        Empty {},
+    )?;
+    tx.execute(
+        "INSERT INTO facts VALUES(?,?,?,?)",
+        params![
+            RUN,
+            fact_id,
+            serde_json::to_string(&("core.decision", fixture.cause, summary))?,
+            authorization
+        ],
+    )?;
+    let answered = append_test_fact(&tx, RUN, "run.started", authorization, Empty {})?;
+    let proposed = super::propose(&tx, &core_step(answered), &tool, Action::WorkspaceCompare)?;
+    assert!(matches!(proposed, ToolDispatch::AwaitingApproval { .. }));
+    let duplicate = super::propose(&tx, &core_step(answered), &tool, Action::WorkspaceCompare)?;
+    assert!(matches!(duplicate, ToolDispatch::Completed { .. }));
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM effects WHERE run=? AND id=?",
+        params![RUN, handle],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
+}

@@ -23,6 +23,7 @@ from .manifest import load_manifest
 from .release_gate import gate_manifest
 
 PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers", "pressure", "tanha")
+INLINE_APPROVAL_PACKS = ("dspy", "tracepress")
 DEFAULT_ON_PACKS = ("glyph", "pressure", "tanha")
 
 
@@ -33,6 +34,31 @@ class Backend:
     module: str
     manifest: object
     files: dict[str, Path]
+
+
+def inline_pack_digest(pack: str) -> str:
+    """Verify a shipped in-process pack against the installed wheel RECORD."""
+    if pack not in INLINE_APPROVAL_PACKS:
+        raise BackendRefused("plugin_not_bundled", "discover", "inline_pack_id")
+    package = ("synth_code_plugins", pack)
+    entries = distribution("synth-code").files or ()
+    digest = hashlib.sha256()
+    manifest = False
+    for item in sorted(entries, key=str):
+        if tuple(item.parts[:2]) != package or item.suffix == ".pyc":
+            continue
+        path = Path(item.locate())
+        if ".." in item.parts or path.is_symlink() or not path.is_file() or not item.hash or item.hash.mode != "sha256":
+            raise BackendRefused("plugin_integrity_failed", "discover", "unverified_inline_input")
+        with path.open("rb") as stream:
+            checksum = base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest()).rstrip(b"=").decode()
+        if checksum != item.hash.value:
+            raise BackendRefused("plugin_integrity_failed", "discover", "record_hash")
+        digest.update(str(item).encode() + b"\0" + checksum.encode() + b"\0")
+        manifest |= item.name == "plugin.toml"
+    if not manifest:
+        raise BackendRefused("plugin_not_bundled", "discover", "inline_manifest")
+    return digest.hexdigest()
 
 
 def bundled_backend(pack: str) -> Backend:

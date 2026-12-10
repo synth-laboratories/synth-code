@@ -125,6 +125,7 @@ struct Queue {
     foreground_granted: u8,
     /// Permits released so far (budget402): a settle may free hold a refused carve needed.
     settles: u64,
+    last_grant: Option<tokio::time::Instant>,
     /// The upstream's own per-credential concurrency, learned from a single-flight hold
     /// refused while siblings were in flight (starve). `None` until one is seen or once
     /// additive recovery probes back to `max_in_flight` (SYN-6598).
@@ -149,6 +150,7 @@ impl Queue {
             side: VecDeque::new(),
             foreground_granted: 0,
             settles: 0,
+            last_grant: None,
             upstream_max: None,
             lowered_at: None,
             clean_settles_since_lower: 0,
@@ -235,6 +237,7 @@ impl Queue {
         }
         class.pop_front();
         self.in_flight += 1;
+        self.last_grant = Some(tokio::time::Instant::now());
         if priority == Priority::Foreground {
             // Only a grant that passes a waiting side agent spends the burst; a Core
             // streak with no side waiter must not pre-spend it (SYN-6430).
@@ -428,31 +431,40 @@ impl Waiter {
         }
     }
 
-    async fn acquire(&self) -> CredentialPermit {
+    async fn acquire(
+        &self,
+        began: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+        stall: Duration,
+    ) -> Option<CredentialPermit> {
         loop {
             let changed = self.slot.changed.notified();
             tokio::pin!(changed);
             // Register before observing the queue so a concurrent release cannot be lost.
             changed.as_mut().enable();
-            let (granted, wake_more) = {
-                let mut queue = self
-                    .slot
-                    .queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+            let (granted, wake_more, expires) = {
+                let mut queue = self.slot.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let progress = queue.last_grant.map_or(began, |grant| began.max(grant));
+                let expires = deadline.min(progress + stall);
+                if tokio::time::Instant::now() >= expires {
+                    return None;
+                }
                 let granted = queue.grant(self.priority, &self.token);
                 let wake_more = granted
                     && queue.in_flight < queue.capacity()
                     && (!queue.foreground.is_empty() || !queue.side.is_empty());
-                (granted, wake_more)
+                (granted, wake_more, expires)
             };
             if granted {
                 if wake_more {
                     self.slot.changed.notify_waiters();
                 }
-                return CredentialPermit { slot: Arc::clone(&self.slot), settles: true };
+                return Some(CredentialPermit { slot: Arc::clone(&self.slot), settles: true });
             }
-            changed.await;
+            tokio::select! {
+                () = changed => {}
+                () = tokio::time::sleep_until(expires) => {}
+            }
         }
     }
 }
@@ -552,11 +564,24 @@ impl CredentialGate {
 
     /// Admit up to `max_in_flight` concurrent calls on `credential`, preserving fair
     /// foreground-burst and side-yield ordering once saturated.
+    #[cfg(test)]
+
     pub(crate) async fn admit_with_limit(
         &self,
         credential: &str,
         priority: Priority,
         max_in_flight: usize,
+    ) -> Result<CredentialPermit, CredentialWaitExpired> {
+        self.admit_before(credential, priority, max_in_flight, None).await
+    }
+
+    /// A retry may change lanes, but keeps the original Inkling admission deadline.
+    pub(crate) async fn admit_before(
+        &self,
+        credential: &str,
+        priority: Priority,
+        max_in_flight: usize,
+        inkling_deadline: Option<tokio::time::Instant>,
     ) -> Result<CredentialPermit, CredentialWaitExpired> {
         let limit = max_in_flight.max(1);
         let (slot, raised) = {
@@ -582,15 +607,15 @@ impl CredentialGate {
             Priority::Foreground => PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS,
             Priority::Side => 1,
         };
-        let waiter = Waiter::new(slot, priority);
-        for _ in 0..attempts {
-            if let Ok(permit) = tokio::time::timeout(self.wait, waiter.acquire()).await {
-                return Ok(permit);
-            }
-        }
-        Err(CredentialWaitExpired {
-            waited: self.wait.saturating_mul(u32::from(attempts)),
-            attempts,
+        let began = tokio::time::Instant::now();
+        let total = self.wait.saturating_mul(u32::from(attempts));
+        let (deadline, stall) = match inkling_deadline {
+            Some(deadline) => (deadline, Duration::from_secs(engine_core::limits::PROVIDER_CREDENTIAL_INKLING_STALL_SECONDS)),
+            None => (began + total, total),
+        };
+        Waiter::new(slot, priority).acquire(began, deadline, stall).await.ok_or_else(|| CredentialWaitExpired {
+            waited: inkling_deadline.map_or(total, |_| began.elapsed()),
+            attempts: if inkling_deadline.is_some() { 1 } else { attempts },
         })
     }
 }

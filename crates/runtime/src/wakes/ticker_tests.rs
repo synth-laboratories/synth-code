@@ -4,6 +4,7 @@ use anyhow::Context;
 use crate::monitors::model::Monitor;
 use crate::profile_agents::LaunchKind;
 use crate::side_judge::{Launch, setup_plan};
+use engine_core::lifecycle::Input;
 use rusqlite::params;
 use serde_json::json;
 

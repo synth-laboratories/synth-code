@@ -156,7 +156,7 @@ class StudioUnavailable:
 
     kind: str
     reason: str = "studio_unavailable"
-    detail: str = "synth_glyph.studio 0.0.3 unavailable"
+    detail: str = "synth_glyph.studio unavailable"
     status: Literal["studio_unavailable"] = "studio_unavailable"
     run: str = ""
     seed: str = ""

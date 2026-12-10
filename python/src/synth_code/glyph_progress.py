@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -54,9 +54,17 @@ RUN_ENV = "SYNTH_CODE_SCRIPT_RUN"
 OUTPUT_DIR_ENV = "SYNTH_CODE_OUTPUT_DIR"
 
 class Lifecycle(StrEnum):
+    QUEUED = "queued"
     RUNNING = "running"
+    PAUSED = "paused"
+    CANCELLING = "cancelling"
+    IN_DOUBT = "in_doubt"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+_TERMINAL_LIFECYCLES = frozenset({Lifecycle.COMPLETED, Lifecycle.FAILED, Lifecycle.CANCELLED})
 
 
 class RunClosed(RuntimeError):
@@ -143,12 +151,27 @@ class OptimizerRun:
 
     def start(self, fields: dict[str, Any] | None = None) -> None:
         """Open the producer, write the run row and the first ``running`` snapshot."""
+        self._begin()
+        self.progress(fields or {})
+
+    def _begin(self) -> None:
         if self._writer is not None:
             raise RunClosed("glyph_progress_already_started")
         self.root.mkdir(parents=True, exist_ok=True)
         self._writer = Writer(self.root, self.run_id)
         self._writer.run(self.run_id, self._run_body)
-        self.progress(fields or {})
+
+    def replay_snapshot(
+        self, lifecycle: Lifecycle, fields: dict[str, Any], measurements: Iterable[tuple[str, int, str]]
+    ) -> None:
+        """Publish one retained state, including its finality, without inferring a state transition."""
+        self._begin()
+        for name, value, unit in measurements:
+            self.measure(name, value, unit)
+        writer = self._open()
+        self._snapshot(lifecycle, fields)
+        if lifecycle in _TERMINAL_LIFECYCLES:
+            writer.finalize(self.run_id, {"finality": "sealed"})
 
     def progress(self, fields: dict[str, Any]) -> None:
         """Write a ``running`` snapshot with ``fields``."""
@@ -202,7 +225,7 @@ class OptimizerRun:
     def _open(self) -> Writer:
         if self._writer is None:
             raise RunClosed("glyph_progress_not_started")
-        if self._lifecycle in (Lifecycle.COMPLETED, Lifecycle.FAILED):
+        if self._lifecycle in _TERMINAL_LIFECYCLES:
             raise RunClosed("glyph_progress_run_closed")
         return self._writer
 

@@ -260,6 +260,9 @@ _SWARM_WORKER = record(
     sandbox_id=_optional(text(128)),
     hypothesis=_optional(text(_REASON_CHARS_MAX)),
     merged_sources=_optional(sequence({"enum": ["harbor", "hillclimb", "synth_containers"]}, 4)),
+    producer_refs=_optional(sequence(text(96), 8)),
+    harbor_trial_id=_optional(text(64)),
+    container_rollout_id=_optional(text(64)),
 )
 
 _CHECKPOINT_CANCELLATION = record(

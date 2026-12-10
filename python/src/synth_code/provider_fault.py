@@ -14,6 +14,7 @@ class Code(StrEnum):
     ACCESS_DENIED = "access_denied"
     API_KEY_SPEND_LIMIT_EXCEEDED = "api_key_spend_limit_exceeded"
     BAD_REQUEST = "bad_request"
+    CANCEL_REQUESTED = "cancel_requested"
     BIO_POLICY = "bio_policy"
     CONTEXT_WINDOW_EXCEEDED = "context_window_exceeded"
     CYBER_POLICY = "cyber_policy"
@@ -41,6 +42,7 @@ class Code(StrEnum):
     PROVIDER_RETIRED = "provider_retired"
     PROVIDER_START_FAILED = "provider_start_failed"
     PROVIDER_UNAVAILABLE = "provider_unavailable"
+    QUEUE_DEADLINE_EXCEEDED = "queue_deadline_exceeded"
     QUOTA = "quota"
     RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
     RESPONSE_STREAM_CONNECTION_FAILED = "response_stream_connection_failed"
@@ -117,6 +119,7 @@ _ENTITLEMENT = {
         Code.PROVIDER_UNAVAILABLE,
     ),
     "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    "queue_deadline_exceeded": Code.QUEUE_DEADLINE_EXCEEDED,
     # Shoal's codes for a model supplier's 429. The throttle was already re-sent (shoal.py
     # `UPSTREAM_THROTTLES`) when it reaches here; Shoal replays a same-key re-send, so it is
     # not retryable. A usage limit is not a throttle and is never retried.

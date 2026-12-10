@@ -2,13 +2,13 @@
 
 Synth Code is a terminal coding agent for researchers backed by a Rust/Temper runtime that owns turns, tool calls, approvals, monitors, and the durable journal. Core and side agents (**Manager**, **Advisor**, and **Visualizer**) wait for your approval before making writes or paid launches.
 
-- **Providers and default-on side agents:** Inkling runs via Synth (`/login synth`) and GPT runs via your ChatGPT sign-in (`/login codex`). Side agents are **on by default** and run on Inkling through your Synth plan by default, with GPT through ChatGPT also fully supported (`/providers set synth|codex core|side|both`, `/model`, or toggle via `synth-code side-agents on|off|status`).
-- **Glyph visual views:** Responsive terminal views (targeting `synth-glyph` 0.0.3) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
+- **Providers and default-on side agents:** Inkling runs via Synth (`/login synth`) and GPT runs via your ChatGPT sign-in (`/login codex`). Side agents are **on by default** and use Inkling through your Synth plan. Use `/providers set codex side` to route side agents through ChatGPT, `/model` to select a model, or `synth-code side-agents off` to disable side agents.
+- **Glyph visual views:** Responsive terminal views (targeting `synth-glyph` 0.0.5) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
 - **Rex Lua pane controls:** Opt-in pane navigation and layouts via `synth-code rex setup` (macOS desktop status and resume), constrained to read-only bridge actions.
 - **Bundled plugin packs:** `harbor`, `hillclimb`, `containers`, `jobs`, `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai` (alongside `core`, `glyph`, and `subagents`).
 - **Approved Python jobs:** Core can propose DSPy and gepa-ai jobs as confined scripts. Approval binds the exact script and inputs by SHA-256.
 - **Research records, memory, and walkthroughs:** Cross-session research records, structured finished-result walkthroughs, local memory (`synth-code memory`, `pressure`, `tanha`), saved review workflows (`synth-code review-workflow`), local resource review (pause and dispute), and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`).
-- **MCP server and host:** Connect external MCP servers such as Linear (with sandboxed read-only `mcp_run` chaining), drive a workspace session over stdio with `synth-code mcp serve`, inspect Glyph Studio panels as the workspace owner, or run the standalone side-agent MCP server (`synth-code serve-mcp`).
+- **MCP server and host:** Connect external MCP servers such as Linear (with sandboxed read-only `mcp_run` chaining), drive a workspace session over stdio with `synth-code mcp serve`, inspect Glyph Studio panels as the workspace owner, or run a standalone side-agent MCP session with `synth-code --run review-draft serve-mcp`.
 - **Idle runtime management:** Detached workspace runtimes exit automatically once idle and can be inspected or stopped with `synth-code runtimes` and `synth-code runtimes stop`.
 
 ## Install
@@ -25,7 +25,7 @@ uv tool install synth-code
 synth-code login --device --with-inkling --ceiling-micros 1000000
 ```
 
-Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. This example sets a $1.00 ceiling. Inside the app, use `/login synth` for Synth (Inkling) or `/login codex` for ChatGPT (GPT).
+Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. This example sets a $1.00 ceiling. The CLI defaults to $0.05 if you omit the flag. Paid funding requires `--allow-paid`. Inside the app, use `/login synth` for Synth (Inkling) or `/login codex` for ChatGPT (GPT).
 
 ## Run
 

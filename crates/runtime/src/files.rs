@@ -200,12 +200,16 @@ pub fn read(name: &str) -> Result<ReadFile<'_>> {
 }
 
 pub(super) fn ensure_revision(dir: &File, leaf: &CStr, expected: &str) -> Result<()> {
+    read_revision(dir, leaf, expected).map(|_| ())
+}
+
+pub(super) fn read_revision(dir: &File, leaf: &CStr, expected: &str) -> Result<Vec<u8>> {
     let data = read_at(dir, leaf)?;
     ensure!(
         format!("{:x}", Sha256::digest(&data)) == expected,
         DomainRefusalCode::TargetRevisionConflict.required(None, "target_revision_matches")
     );
-    Ok(())
+    Ok(data)
 }
 
 fn read_at(dir: &File, leaf: &CStr) -> Result<Vec<u8>> {
@@ -378,6 +382,7 @@ pub enum Action {
     HillclimbLaunch,
     GlyphMount,
     WorkspaceEvaluate,
+    WorkspaceCompare,
     /// An approval-gated bundled pack enablement; delivery verifies the pack and materializes its env.
     EnablePack,
     /// An approval-gated agent profile change (SIDE_AGENTS_SPEC §0.1); delivery stages it.
@@ -397,7 +402,7 @@ impl Action {
     pub(crate) fn is_research(&self) -> bool {
         matches!(
             self,
-            Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::EnablePack | Self::ScriptLaunch
+            Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::WorkspaceCompare | Self::EnablePack | Self::ScriptLaunch
         )
     }
 

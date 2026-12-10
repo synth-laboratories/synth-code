@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -43,6 +44,8 @@ _micros_per_usd, _bps_max, _ascii_ctrl, _ascii_del, _c1_ctrl_end = 1_000_000, 10
 
 _ANSI = ("\x1b", "\x9b", "\x9d")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_GLYPH_WORKSPACE_PREFIX = "glyph/"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$")
 _LINEAR_ID_RE = re.compile(r"^[A-Z]{2,10}-[1-9][0-9]{0,7}$")
@@ -234,7 +237,14 @@ def _re_match(pattern: re.Pattern[str], value: Any, label: str, desc: str) -> st
     return value
 
 
+def _is_canonical_uuid(value: Any) -> bool:
+    return isinstance(value, str) and _UUID_RE.fullmatch(value) is not None
+
+
 def _ident(value: Any, label: str) -> str:
+    # Validated machine identifiers may contain numeric UUID groups that resemble card digits.
+    if _is_canonical_uuid(value):
+        return value
     return _re_match(_ID_RE, _text(value, label, max_len=_ID_MAX), label, "valid identifier")
 
 
@@ -302,7 +312,13 @@ class ProjectScope(_StrictRecord):
     project_id: str
 
     def __post_init__(self) -> None:
-        _each(self, "scope", _ident, "workspace_id", "project_id")
+        if not (
+            isinstance(self.workspace_id, str)
+            and self.workspace_id.startswith(_GLYPH_WORKSPACE_PREFIX)
+            and _is_canonical_uuid(self.workspace_id.removeprefix(_GLYPH_WORKSPACE_PREFIX))
+        ):
+            _ident(self.workspace_id, "scope.workspace_id")
+        _ident(self.project_id, "scope.project_id")
 
     def matches(self, other: ProjectScope) -> bool:
         return self.workspace_id == other.workspace_id and self.project_id == other.project_id
@@ -694,12 +710,14 @@ class ResourceDispute(_StrictRecord):
 
 def _read_nofollow(path: Path) -> str:
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return ""
     except OSError as exc:
         raise _err(DisputeErrorCode.UNSAFE_PATH, f"cannot safely open {path.name}: {exc}") from exc
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _err(DisputeErrorCode.UNSAFE_PATH, "dispute store must be a regular file")
         raw = os.read(fd, _STORE_MAX_BYTES + 1)
     finally:
         os.close(fd)
@@ -775,7 +793,10 @@ class DisputeStore:
                 return dispute.head_sha256
             if len(dispute.events) == len(prior.events):
                 raise _err(DisputeErrorCode.STALE_VERSION, "event count did not advance")
-        _atomic_write(self._path, _read_nofollow(self._path) + _canon(dispute.to_dict()) + "\n")
+        updated = _read_nofollow(self._path) + _canon(dispute.to_dict()) + "\n"
+        if len(updated.encode("utf-8")) > _STORE_MAX_BYTES or updated.count("\n") > _STORE_MAX_LINES:
+            raise _err(DisputeErrorCode.STORAGE_CORRUPT, "dispute store write exceeds its budget")
+        _atomic_write(self._path, updated)
         return dispute.head_sha256
 
     def list_disputes(self, *, scope: ProjectScope) -> tuple[ResourceDispute, ...]:

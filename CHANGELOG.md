@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.0.4 (Unreleased)
+## 0.0.4 (2026-12-10)
+
+Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
 
 ### Default-on side agents and provider routing
 
 - Side agents (**Manager**, **Advisor**, and **Visualizer**) are now enabled by default and run on **Inkling** through your Synth plan (`/login synth`), with **GPT** through your ChatGPT sign-in (`/login codex`) also supported for core, side, or both roles (`/providers set synth|codex core|side|both`, `/model`). Manage the preference from the CLI with `synth-code side-agents status|on|off`.
-- Added the standalone side-agent MCP server (`synth-code serve-mcp`) and draft verification (`synth-code verify-draft`).
+- Added standalone side-agent MCP and draft verification. Use an explicit review run, such as `synth-code --run review-draft serve-mcp` or `synth-code --run verify-draft-example verify-draft REQUEST.json`.
 
 ### Bundled plugin packs and TracePress diagnosis
 
@@ -22,9 +24,9 @@
 ### Glyph views, Rex Lua, MCP and runtime hygiene
 
 - MCP owner connections can discover and inspect Glyph Studio panels from the same workspace, run and state directory. An explicit socket selection is available via `--glyph-panel`.
-- Enabled Glyph autoresearch views (`ar-single`, `ar-swarm`) alongside evaluation, optimizer, and evidence inspection views (targeting `synth-glyph` 0.0.3).
+- Enabled Glyph autoresearch views (`ar-single`, `ar-swarm`) alongside evaluation, optimizer, and evidence inspection views (targeting `synth-glyph` 0.0.5).
 - Documented workspace customization in [Customize](docs/CUSTOMIZE.md), covering profiles, `AGENTS.md`, provider routing, MCP, playbooks, compiled limits, and Rex Lua setup for macOS desktop status and resume.
-- Added automatic idle exit for detached workspace runtimes and the `synth-code runtimes` (`stop --idle | --all | --force`) management command.
+- Added automatic idle exit for detached workspace runtimes. Inspect them with `synth-code runtimes`, or stop a single workspace with `synth-code runtimes stop --workspace "$PWD"`. Stop idle runtimes with `synth-code runtimes stop --idle`, or all runtimes with no work in flight using `synth-code runtimes stop --all`. Add `--force` to include active work.
 
 - Added the DSPy and gepa-ai agent skills, their operator guides, and the TracePress guide. Core can request owner approval to run a confined Python script and read its results.
 

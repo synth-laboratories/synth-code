@@ -132,7 +132,7 @@ class WorkloadMismatch(ValueError):
     """A Glyph journal does not declare the workload required by its consumer."""
 
 
-def _authoritative_snapshot(projection, kind: str, label: str):
+def _authoritative_snapshot_event(projection, kind: str, label: str):
     """Fold run-scoped authoritative snapshots by the originating monotonic cursor."""
     latest = None
     for event in projection["extensions"]:
@@ -153,6 +153,11 @@ def _authoritative_snapshot(projection, kind: str, label: str):
                 raise ValueError(f"Conflicting {label} producers at cursor {cursor}")
             if event["seq"] > latest["seq"]:
                 latest = event
+    return latest
+
+
+def _authoritative_snapshot(projection, kind: str, label: str):
+    latest = _authoritative_snapshot_event(projection, kind, label)
     return latest["body"] if latest is not None else None
 
 
@@ -767,7 +772,7 @@ def _eval_projection(projection: dict) -> dict:
 
 
 def project_board(
-    path: Path, *, required_workload: str | None = None
+    path: Path, *, required_workload: str | None = None, include_resource_receipt: bool = False
 ) -> tuple[str, dict]:
     from synth_glyph.cli import project
 
@@ -799,6 +804,24 @@ def project_board(
         if profile == "ar-swarm"
         else None
     )
+    resource_receipt = None
+    if include_resource_receipt:
+        receipt_kind = {
+            "gepa": "hillclimb:progress",
+            "gepa-ai": "hillclimb:progress",
+            "ar-single": "hillclimb:ar-single",
+            "ar-swarm": "hillclimb:ar-swarm",
+        }.get(profile)
+        if receipt_kind is not None:
+            event = _authoritative_snapshot_event(projection, receipt_kind, "Optimizer resource")
+            run_record = projection["records"].get(projection["run_id"])
+            if event is not None and run_record is not None and event["producer_id"] == run_record["owner"]:
+                resource_receipt = {
+                    "event_id": event["event_id"],
+                    "producer_id": event["producer_id"],
+                    "workload": profile,
+                    "source": receipt_kind,
+                }
     eval_board = _eval_projection(projection) if profile == "eval" else None
     if profile == "gepa" and (
         hillclimb is not None
@@ -830,6 +853,7 @@ def project_board(
     capture_steps = extract_episode_steps(projection) if profile != "eval" and has_capture else None
     return profile, {
         "run": projection["run_id"],
+        **({"resource_receipt": resource_receipt} if resource_receipt is not None else {}),
         **{key: board[key] for key in COUNTS},
         "metrics": [*extra_metrics, *metrics][:64],
         "map": map_rows,

@@ -654,8 +654,7 @@ fn owner_view_public_side_roster_tracks_active_version_and_opt_out() -> Result<(
         journal::read(&db, request(Command::OwnerView { checkpoint_id: None }))?.into_wire()
     };
     let mut profile: crate::profiles::Profile =
-        serde_json::from_str(include_str!("../profiles/starter.json"))?;
-    profile.subagents = Some(crate::profiles::PackSwitch::On);
+        serde_json::from_str(include_str!("../../../python/src/synth_code/starter.json"))?;
     db.execute(
         "INSERT INTO profiles VALUES(?1,?2,'side-roster',?3)",
         rusqlite::params![RUN, view()?["cursor"].as_i64(), serde_json::to_string(&profile)?],
@@ -787,6 +786,8 @@ fn owner_view_context_lists_latest_turn_docs_per_role_and_turn_documents() -> Re
         assert_eq!(state(pack), Some(serde_json::json!(expected)), "{pack}: unexpected default activation state");
     }
     assert_eq!(state("core"), Some(serde_json::json!("not_enableable")));
+    assert_eq!(state("dspy"), Some(serde_json::json!("off")));
+    assert_eq!(state("tracepress"), Some(serde_json::json!("off")));
     let glyph = plugins.iter().find(|plugin| plugin["name"] == "glyph").context("glyph plugin")?;
     assert_eq!(glyph["guide"], "glyph");
     assert!(glyph["guides"].as_array().is_some_and(|guides| guides.iter().any(|guide| guide == "glyph-views")));

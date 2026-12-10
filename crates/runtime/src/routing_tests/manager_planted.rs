@@ -777,8 +777,8 @@ fn stepped_tool_row_names_the_real_tool() -> Result<()> {
     })
 }
 
-/// SYN-6640 wake pair. The plant executes the production wake transaction without
-/// running dispatch. The healthy twin consumes that exact queued input through claim.
+/// A fired wake waits while its role already has an active turn. Once that turn
+/// settles, the healthy control admits that same queued input.
 #[test]
 fn machinery_wake_queue_and_claim_have_distinct_receipts() -> Result<()> {
     const NAME: &str = "journal::routing_tests::manager_planted::machinery_wake_queue_and_claim_have_distinct_receipts";
@@ -793,6 +793,18 @@ fn machinery_wake_queue_and_claim_have_distinct_receipts() -> Result<()> {
             tx.commit()?;
             Ok(())
         }).await?;
+        h.journal.transact(|db| {
+            crate::input_queue::submit(db, RUN, Submission {
+                id: EntityId("manager-already-running".into()),
+                target: EntityId(ROLE.into()),
+                parts: vec![Part::Text { text: "Check the carried decision.".into() }],
+                expected_turn_id: None,
+                cause_seq: None,
+            })?;
+            Ok(())
+        }).await?;
+        let active = crate::journal_actor::claim(&h.journal).await?;
+        assert!(active.is_some(), "expected the first Manager input to reserve a turn");
         emit(&h.journal, "job.failed", json!({"id": "eval-job"})).await?;
         let id = h.journal.transact(|db| {
             let tx = db.transaction()?;
@@ -815,6 +827,10 @@ fn machinery_wake_queue_and_claim_have_distinct_receipts() -> Result<()> {
         };
         assert_eq!(count_for("input.queued")?, 1);
         assert_eq!(count_for("input.admitted")?, 0);
+        assert!(crate::journal_actor::claim(&h.journal).await?.is_none());
+        assert_eq!(count_for("input.admitted")?, 0);
+        let (settled, _) = run_claimed_input(&h.journal, active, &[]).await?;
+        assert_eq!(settled, "manager-already-running");
         assert!(crate::journal_actor::claim(&h.journal).await?.is_some());
         assert_eq!(count_for("input.admitted")?, 1);
         Ok(())

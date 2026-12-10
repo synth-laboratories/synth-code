@@ -249,6 +249,7 @@ def review_result_for(client: Client, identity: str, role: Role) -> dict[str, ob
     deliveries = []
     outcome = None
     observed_provider = None
+    usage = None
     failure = None
     if result is not None:
         for event in events(client, after=receipt["input"]["message_seq"]):
@@ -260,6 +261,14 @@ def review_result_for(client: Client, identity: str, role: Role) -> dict[str, ob
                     raise ValueError("Review finished under a different side role")
                 outcome = finished["outcome"]
                 observed_provider = finished["provider"]
+                counts = finished.get("usage")
+                if isinstance(counts, dict):
+                    observed = {
+                        key: value
+                        for key in ("input_tokens", "output_tokens", "cached_input_tokens", "total_tokens")
+                        if type(value := counts.get(key)) is int and value >= 0
+                    }
+                    usage = observed or None
                 if fault := finished.get("fault"):
                     failure = {
                         key: fault[key] for key in ("code", "stage", "retryable")
@@ -276,6 +285,7 @@ def review_result_for(client: Client, identity: str, role: Role) -> dict[str, ob
         "receipt": receipt["input"],
         "outcome": outcome,
         "provider": observed_provider,
+        "usage": usage,
         "failure": failure,
         "deliveries": deliveries,
     }

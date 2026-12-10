@@ -32,6 +32,7 @@ from . import craftax_host, plugin_commands
 from .client import Client, Rejected
 from .history import events
 from .limits import LIMITS
+from .research_events import research_event
 
 __all__ = ["MountLiveness", "mount_liveness", "readback", "verify_dispatch"]
 
@@ -45,6 +46,7 @@ _ACTIONS = {
     ("hillclimb", "launch"): ("hillclimb_launch", "paid_spend"),
     ("glyph", "mount"): ("glyph_mount", "native_approval"),
     ("workspace", "evaluate"): ("workspace_evaluate", "native_approval"),
+    ("workspace", "compare"): ("workspace_compare", "native_approval"),
     ("script", "launch"): ("script_launch", "native_approval"),  # lane:scriptlaunch SYN-6629
 }
 
@@ -102,19 +104,51 @@ def verify_dispatch(
             )
         expected_action = label[0]
         expected_target = None
-    rows = {
-        row["kind"]: row
-        for row in events(client)
-        if row["payload"].get("effect") == effect
-        and row["kind"] in {"effect.proposed", "effect.approved", "effect.dispatching"}
+    authorization = intent.get("authorization_event")
+    comparison = expected_action == "workspace_compare"
+    expected_preparation = {
+        "schema": "synth.workspace-comparison.prepared.v1",
+        "scope": intent.get("scope"),
+        "arguments": intent.get("arguments"),
     }
+    rows = {}
+    prepared = None
+    for row in events(client):
+        if row["seq"] == authorization:
+            prepared = research_event(row)
+        if row["payload"].get("effect") == effect and row["kind"] in {
+            "effect.proposed", "effect.approved", "effect.dispatching",
+        }:
+            rows[row["kind"]] = row
     proposed, approved, dispatched = (
         rows.get(kind, {})
         for kind in ("effect.proposed", "effect.approved", "effect.dispatching")
     )
     dispatch_id = dispatched.get("payload", {}).get("op_id")
+    proposer = {"kind": "agent", "id": "core"}
+    if comparison and "authorization_event" not in intent:
+        proposer = {"kind": "owner"}
+    elif "authorization_event" in intent:
+        from .research_jobs import encode
+
+        if (
+            not comparison
+            or type(authorization) is not int
+            or prepared is None
+            or prepared["kind"] != "core.decision"
+            or prepared["actor_ref"] != {"kind": "owner"}
+            or type(prepared["cause"]) is not int
+            or not 0 < prepared["cause"] < authorization < proposed.get("seq", 0)
+            or prepared["payload"] != {
+                "id": f"compare-ready-{effect}",
+                "summary": encode(expected_preparation).decode(),
+            }
+        ):
+            raise BackendRefused(
+                "plugin_approval_invalid", "dispatch", "owner_comparison_preparation_required"
+            )
     if (
-        proposed.get("actor_ref") != {"kind": "agent", "id": "core"}
+        proposed.get("actor_ref") != proposer
         or proposed["payload"].get("action") != expected_action
         or (expected_target is not None and proposed["payload"].get("target") != expected_target)
         or approved.get("actor_ref") != {"kind": "owner"}
@@ -781,6 +815,10 @@ def _deliver(
             result = {"effect": effect, "run_id": run_id, "launch": launch}
             if "review" in intent:
                 result["review"] = intent["review"]
+        elif (pack, verb) == ("workspace", "compare"):
+            from .native_workspace_comparison import launch
+
+            result = launch(client, workspace, effect, operation, args)
         elif (pack, verb) == ("workspace", "evaluate"):
             from .workspace_evaluation_glyph import Split, write_evaluation
             from .workspace_evaluator import run_evaluator

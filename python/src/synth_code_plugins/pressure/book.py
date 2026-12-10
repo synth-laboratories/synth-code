@@ -90,4 +90,3 @@ def _listed(item: ResolvedEntry, replaced: dict[EntryId, EntryId]) -> Listed:
     successor = replaced.get(item.entry.id)
     state = RecordState.CURRENT if successor is None else RecordState.SUPERSEDED
     return Listed(item, PressureRecord.from_entry(item.entry), state, successor)
-

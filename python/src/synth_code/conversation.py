@@ -67,6 +67,15 @@ def turn_failure_label(data):
             return "Gateway reservation still settling a prior call"
         if cause == "upstream_rate_limit_exceeded":
             return "Upstream inference rate limit reached"
+        cancel_labels = {
+            "shoal_cancel_confirmed": "Shoal confirmed cancellation",
+            "shoal_cancel_already_finished": "Shoal request already finished",
+            "shoal_cancel_pending": "Shoal cancellation pending",
+            "shoal_cancel_refused": "Shoal refused cancellation",
+            "shoal_cancel_unconfirmed": "Shoal cancellation unconfirmed",
+        }
+        if cause in cancel_labels:
+            return cancel_labels[cause]
         if cause == "max_tool_calls_exceeded":
             return "Inkling tool-call budget exhausted"
         return fault["label"]

@@ -69,13 +69,16 @@ def _command(snapshot: Path, split: str) -> list[str]:
 
 
 def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
-                  owner_grader: Path | None = None, owner_heldout: bool = False) -> dict:
+                  owner_grader: Path | None = None, owner_heldout: bool = False,
+                  comparison_split: tuple[str, tuple[int, ...]] | None = None,
+                  baseline: bool = False) -> dict:
     """Copy the approved inputs and execute them with filesystem and network isolation."""
     try:
         snapshot = receipt_root / "inputs"
         snapshot.mkdir(mode=0o700)
         for filename, field in _INPUTS:
-            contents = _read(workspace / filename, LIMITS.workspace_evaluator_input_bytes_max)
+            source = "baseline.py" if baseline and filename == "policy.py" else filename
+            contents = _read(workspace / source, LIMITS.workspace_evaluator_input_bytes_max)
             if hashlib.sha256(contents).hexdigest() != arguments[field]:
                 raise ValueError(f"evaluator_input_revision_changed:{filename}")
             if filename == "task.json" and not owner_heldout:
@@ -83,11 +86,25 @@ def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
                 if not isinstance(task, dict):
                     raise ValueError("evaluator_task_not_object")
                 seeds = task.get("seeds")
-                if isinstance(seeds, dict):
+                if comparison_split is not None:
+                    role, approved_seeds = comparison_split
+                    if not isinstance(seeds, dict) or set(seeds) != {"train"}:
+                        raise ValueError("comparison_task_requires_training_seeds_only")
+                    training = seeds["train"]
+                    if role == "train" and (
+                        not isinstance(training, list)
+                        or any(type(seed) is not int for seed in training)
+                        or sorted(training) != list(approved_seeds)
+                    ):
+                        raise ValueError("comparison_training_seeds_changed")
+                    task["seeds"] = {role: approved_seeds}
+                elif isinstance(seeds, dict):
                     seeds.pop("heldout", None)
                 contents = json.dumps(task, allow_nan=False).encode()
             (snapshot / filename).write_bytes(contents)
         grader = owner_grader if owner_heldout else os.environ.get("SYNTH_CODE_WORKSPACE_GRADER")
+        if comparison_split is not None:
+            grader = None
         if grader:
             # The daemon operator supplies this dependency; model arguments carry no executable paths.
             source = Path(grader)
@@ -98,15 +115,20 @@ def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
             target.write_bytes(_read(source, LIMITS.workspace_evaluator_grader_bytes_max))
             target.chmod(0o500)
         split = "both" if owner_heldout else "train"
+        if comparison_split is not None:
+            split = comparison_split[0]
         snapshot_real = snapshot.resolve()
         with tempfile.TemporaryFile(dir=receipt_root) as output, tempfile.TemporaryFile(dir=receipt_root) as errors:
             with subprocess.Popen(_command(snapshot_real, split), cwd=snapshot_real, env={"LC_ALL": "C"},
-                                  stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True) as process:
+                                  stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=comparison_split is None) as process:
                 try:
                     status = process.wait(timeout=LIMITS.workspace_evaluator_timeout_seconds)
                 except subprocess.TimeoutExpired:
                     try:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        if comparison_split is None:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
                     except ProcessLookupError:
                         process.wait()
                     raise ValueError("evaluator_timeout") from None
@@ -121,12 +143,12 @@ def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
             if len(data) > LIMITS.workspace_evaluator_output_bytes_max:
                 raise ValueError("evaluator_output_too_large")
             result = json.loads(data)
-            if not isinstance(result, dict) or not isinstance(result.get("train"), dict):
+            if not isinstance(result, dict) or not isinstance(result.get("train" if owner_heldout else split), dict):
                 raise ValueError("evaluator_training_result_missing")  # noqa: TRY004 - a malformed payload is a ValueError the except below maps to its typed refusal
         if owner_heldout:
             if not isinstance(result.get("heldout"), dict):
                 raise ValueError("evaluator_heldout_result_missing")
             return result
-        return {"policy_sha256": arguments["policy_sha256"], "split": "train", "result": result["train"]}
+        return {"policy_sha256": arguments["policy_sha256"], "split": split, "result": result[split]}
     except (OSError, ValueError) as error:
         raise BackendRefused("workspace_evaluator_refused", "evaluate", str(error)) from error

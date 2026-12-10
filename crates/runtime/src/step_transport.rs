@@ -32,6 +32,7 @@ use crate::{
 };
 
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CREDENTIAL_QUEUE_NOTICE_DELAY: Duration = Duration::from_millis(250);
 
 /// A streaming step frame, forwarded to the surface in adapter order.
 #[derive(Clone, Debug)]
@@ -129,6 +130,7 @@ pub(crate) enum StepTransportError {
     Surface { cause: String },
     IdleTimeout { seconds: u64 },
     Cancelled,
+    ShoalCancellationUnknown { response_id: Option<String> },
     Exited { status: String },
     Incomplete,
     IdempotencyKeyMismatch { expected: String, actual: String },
@@ -150,7 +152,7 @@ impl StepTransportError {
             }
             Self::AgentToolNotAvailable => FaultCode::AgentToolNotAvailable,
             Self::IdleTimeout { .. } => FaultCode::Deadline,
-            Self::Cancelled => FaultCode::CancelRequested,
+            Self::Cancelled | Self::ShoalCancellationUnknown { .. } => FaultCode::CancelRequested,
             Self::Exited { .. } => FaultCode::AdapterExited,
             Self::Incomplete => FaultCode::Incomplete,
         }
@@ -174,11 +176,21 @@ impl StepTransportError {
         | Self::SingleFlightExhausted { fault, .. } = self
         {
             let mut detail = fault.clone();
-            detail.cause = self.to_string();
-            return EngineFault::from_provider(service, detail, ids);
+            if fault.code != FaultCode::CancelRequested {
+                detail.cause = self.to_string();
+            }
+            let mut result = EngineFault::from_provider(service, detail, ids);
+            if fault.code == FaultCode::CancelRequested {
+                result.in_doubt = !matches!(fault.cause.as_str(), "shoal_cancel_confirmed" | "shoal_cancel_already_finished");
+            }
+            return result;
         }
         let mut fault = EngineFault::new(service, stage, self.fault_code(), self.to_string(), ids);
         fault.detail.retryable = self.retryable();
+        if let Self::ShoalCancellationUnknown { response_id } = self {
+            fault.detail.shoal_response_id = response_id.clone();
+            fault.in_doubt = true;
+        }
         fault
     }
 }
@@ -213,6 +225,7 @@ impl fmt::Display for StepTransportError {
             Self::Surface { cause } => write!(f, "step_surface: {cause}"),
             Self::IdleTimeout { seconds } => write!(f, "step_adapter_idle: no frame in {seconds}s"),
             Self::Cancelled => f.write_str("step_cancelled"),
+            Self::ShoalCancellationUnknown { .. } => f.write_str("shoal_cancel_unconfirmed"),
             Self::Exited { status } => write!(f, "step_adapter_exited: {status}"),
             Self::Incomplete => f.write_str("step_adapter_incomplete: no terminal step.receipt"),
             Self::IdempotencyKeyMismatch { expected, actual } => write!(
@@ -389,6 +402,9 @@ impl<S: StepSink> AdapterStepTransport<S> {
             Priority::Foreground => engine_core::limits::PROVIDER_GATEWAY_ADMISSION_ATTEMPTS,
             Priority::Side => engine_core::limits::PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS,
         };
+        let inkling_deadline = (self.provider == crate::roles::DispatchProvider::Inkling).then(|| {
+            time::Instant::now() + Duration::from_secs(engine_core::limits::PROVIDER_CREDENTIAL_INKLING_WAIT_SECONDS)
+        });
         let mut attempt = 1;
         let mut started = false;
         // budget402: set once a carve is refused with siblings in flight.
@@ -397,18 +413,31 @@ impl<S: StepSink> AdapterStepTransport<S> {
         let mut sends: u32 = 0;
         loop {
             let lane = gate.lane_key(&credential, self.role);
-            let permit = tokio::select! {
+            let admission = gate.admit_before(&lane, self.priority, max_in_flight, inkling_deadline);
+            tokio::pin!(admission);
+            let (admitted, waited) = tokio::select! {
                 biased;
                 _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
-                admitted = gate.admit_with_limit(&lane, self.priority, max_in_flight) => {
-                    admitted.map_err(StepTransportError::CredentialBusy)?
+                admitted = &mut admission => (admitted, false),
+                () = time::sleep(CREDENTIAL_QUEUE_NOTICE_DELAY) => {
+                    self.admission_progress("Waiting for an available provider slot…")?;
+                    let admitted = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
+                        admitted = &mut admission => admitted,
+                    };
+                    (admitted, true)
                 }
             };
+            let permit = admitted.map_err(StepTransportError::CredentialBusy)?;
             if !started {
                 self.sink
                     .event(StepEvent::StepStarted)
                     .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })?;
                 started = true;
+            }
+            if waited {
+                self.admission_progress("Sending provider request…")?;
             }
             // Each adapter gets its own stderr log (the log is created exclusively).
             sends += 1;
@@ -586,6 +615,12 @@ impl<S: StepSink> AdapterStepTransport<S> {
         }
     }
 
+    fn admission_progress(&mut self, label: &str) -> Result<(), StepTransportError> {
+        self.sink
+            .event(StepEvent::Progress { label: label.to_owned() })
+            .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })
+    }
+
     async fn exchange(
         &mut self,
         session: &mut ProviderSession,
@@ -605,12 +640,18 @@ impl<S: StepSink> AdapterStepTransport<S> {
             .map_err(|_| StepTransportError::Write { cause: "stdin write timed out".to_owned() })?
             .map_err(|error| StepTransportError::Write { cause: error.to_string() })?;
         let mut reader = StepReader::default();
+        let mut accepted_response = None;
         loop {
             let frame = tokio::select! {
                 biased;
                 changed = cancelled.changed() => {
                     if changed.is_err() || *cancelled.borrow() {
-                        return Err(StepTransportError::Cancelled);
+                        return Err(match accepted_response {
+                            Some(response_id) => cancel_shoal(session, &mut reader, response_id).await,
+                            None if self.provider == crate::roles::DispatchProvider::Inkling =>
+                                StepTransportError::ShoalCancellationUnknown { response_id: None },
+                            None => StepTransportError::Cancelled,
+                        });
                     }
                     continue;
                 }
@@ -632,6 +673,20 @@ impl<S: StepSink> AdapterStepTransport<S> {
                 });
             };
             let event = match frame {
+                StepFrame::ShoalAccepted { response_id } => {
+                    if self.provider != crate::roles::DispatchProvider::Inkling
+                        || accepted_response.is_some()
+                        || !response_id.starts_with("resp_")
+                        || !(6..=128).contains(&response_id.len())
+                        || !response_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+                    {
+                        return Err(StepTransportError::Protocol {
+                            cause: "invalid_shoal_acceptance_identity".to_owned(),
+                        });
+                    }
+                    accepted_response = Some(response_id);
+                    continue;
+                }
                 StepFrame::StepReceipt(receipt) => {
                     if receipt.request_idempotency_key != idempotency_key {
                         return Err(StepTransportError::IdempotencyKeyMismatch {
@@ -679,6 +734,9 @@ impl<S: StepSink> AdapterStepTransport<S> {
                             cause: "retry_notification_without_retry_authority".to_owned(),
                         });
                     }
+                    if progress.state == Some(crate::adapter_frames::RetryState::UpstreamThrottle) {
+                        accepted_response = None;
+                    }
                     StepEvent::Retrying { fault, progress }
                 }
             };
@@ -687,6 +745,41 @@ impl<S: StepSink> AdapterStepTransport<S> {
                 .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })?;
         }
     }
+}
+
+async fn cancel_shoal(
+    session: &mut ProviderSession,
+    reader: &mut StepReader,
+    response_id: String,
+) -> StepTransportError {
+    if let Ok(pid) = i32::try_from(session.pid) {
+        // SAFETY: the positive PID belongs to this unreaped, per-step adapter child.
+        if pid > 1 && unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 {
+            let result = time::timeout(Duration::from_secs(3), async {
+                while let Ok(Some(frame)) = reader.next(&mut session.output).await {
+                    match frame {
+                        StepFrame::Fault { fault, partial_receipt } => return Some((fault, partial_receipt)),
+                        StepFrame::StepReceipt(_) | StepFrame::ShoalAccepted { .. } | StepFrame::Retrying { .. } => break,
+                        _ => {}
+                    }
+                }
+                None
+            }).await;
+            if let Ok(Some((fault, partial_receipt))) = result {
+                if fault.code == FaultCode::CancelRequested
+                    && fault.shoal_response_id.as_deref() == Some(response_id.as_str())
+                {
+                    let partial = match partial_receipt.as_ref().map(PartialStepReceipt::from_partial) {
+                        None => None,
+                        Some(Ok(partial)) => Some(partial),
+                        Some(Err(refusal)) => return StepTransportError::PartialRefused { fault, refusal },
+                    };
+                    return StepTransportError::Fault { fault, partial, output_observed: true };
+                }
+            }
+        }
+    }
+    StepTransportError::ShoalCancellationUnknown { response_id: Some(response_id) }
 }
 
 impl<S: StepSink> StepTransport for AdapterStepTransport<S> {

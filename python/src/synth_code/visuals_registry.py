@@ -69,8 +69,9 @@ _ENTRY_KEYS = frozenset({
     "schema", "visual_id", "title", "kind", "status", "workspace_id", "run_id",
     "source_id", "view_id", "revision", "origin_conversation_id",
     "render_receipt_sha256", "source_sha256", "socket_path",
-    "created_at_ns", "last_opened_at_ns", "link_group", "tags",
+    "created_at_ns", "last_opened_at_ns", "link_group", "tags", "origin_run_started_sha256",
 })
+_ENTRY_OPT = frozenset({"origin_run_started_sha256"})
 
 class ClientScope(StrEnum):
     READ_ONLY = "read_only"
@@ -472,6 +473,7 @@ class VisualEntry:
     link_group: str = ""
     tags: tuple[str, ...] = ()
     schema: str = VISUAL_ENTRY_SCHEMA
+    origin_run_started_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema != VISUAL_ENTRY_SCHEMA:
@@ -486,6 +488,8 @@ class VisualEntry:
             _req_nonneg_int(getattr(self, nm), nm)
         if self.origin_conversation_id is not None:
             _req_slug(self.origin_conversation_id, "origin_conversation_id")
+        if self.origin_run_started_sha256 is not None:
+            _req_sha256(self.origin_run_started_sha256, "origin_run_started_sha256")
         if self.render_receipt_sha256 is not None:
             _req_sha256(self.render_receipt_sha256, "render_receipt_sha256")
         if self.status is VisualStatus.SEALED and self.render_receipt_sha256 is None:
@@ -505,7 +509,7 @@ class VisualEntry:
 
     @classmethod
     def from_dict(cls, raw: Any) -> VisualEntry:
-        m = _exact_keys(raw, _ENTRY_KEYS, "visual_entry")
+        m = _exact_keys(raw, _ENTRY_KEYS, "visual_entry", opt=_ENTRY_OPT)
         try:
             kind, status = VisualKind(m["kind"]), VisualStatus(m["status"])
         except ValueError as exc:
@@ -522,7 +526,7 @@ class VisualReopenReceipt:
     revision: int
     reopened_at_ns: int
     render_receipt_sha256: str | None
-    origin_conversation_closed: bool
+    origin_conversation_closed: bool | None
 
 class VisualsRegistry:
     """Standalone Visuals Registry surviving originating chat closure."""
@@ -583,7 +587,7 @@ class VisualsRegistry:
             raise RegistryError(RegistryErrorCode.RENDER_RECEIPT_MISMATCH, f"{visual_id}:digest_mismatch")
         updated = replace(cur, last_opened_at_ns=ts)
         self._entries[visual_id] = updated
-        closed = cur.origin_conversation_id is not None and cur.origin_conversation_id in self._closed_conversations
+        closed = True if cur.origin_conversation_id in self._closed_conversations else None
         return VisualReopenReceipt(updated.visual_id, updated.workspace_id, updated.status, updated.revision, ts, actual or updated.render_receipt_sha256, closed)
 
     def authorize_cursor_command(

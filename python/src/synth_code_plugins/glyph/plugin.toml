@@ -82,3 +82,16 @@ consumes = ["trial"]
 panel = "glyph-panel"
 density = "full"
 primitive = "metrics"
+
+
+[[views]]
+id = "glyph-local-review"
+panel = "glyph-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "glyph-resources"
+panel = "glyph-panel"
+density = "full"
+primitive = "metrics"

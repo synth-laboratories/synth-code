@@ -56,7 +56,30 @@ from ._recipe_eval import (
 SAVED_VIEW_SCHEMA = "synth.glyph-saved-view.v1"
 _SAVED_VIEW_KEYS = frozenset({"schema", "view", "view_sha256", "provenance", "envelope_sha256"})
 _PROVENANCE_KEYS = frozenset({"run", "seed", "revision"})
-_OPTIONAL_PROVENANCE_KEYS = frozenset({"panel"})
+_OPTIONAL_PROVENANCE_KEYS = frozenset({"panel", "authoring"})
+_AUTHORING_KEYS = frozenset({"question", "cursor", "recording_sha256", "parent_sha256", "selected_key"})
+
+
+def _authoring_provenance(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping) or set(raw) != _AUTHORING_KEYS:
+        raise RecipeHostError("invalid_authoring_provenance", "invalid recipe authoring context")
+    cursor = raw["cursor"]
+    if type(cursor) is not int or cursor < 0:
+        raise RecipeHostError("invalid_cursor", "authoring cursor must be non-negative")
+    result = {"question": _clean_text(raw["question"], "question"),
+              "cursor": cursor, "selected_key": raw["selected_key"]}
+    if result["selected_key"] is not None:
+        result["selected_key"] = _clean_text(result["selected_key"], "selected_key")
+    for key in ("recording_sha256", "parent_sha256"):
+        value = raw[key]
+        if key == "parent_sha256" and value is None:
+            result[key] = None
+            continue
+        if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+            raise RecipeHostError("invalid_authoring_provenance", f"invalid {key}")
+        result[key] = value
+    return result
+
 
 __all__ = [
     "DEFAULT_SURFACES",
@@ -107,7 +130,7 @@ def _spec_kind(spec: Mapping[str, Any]) -> str:
     return str(spec["kind"]) if spec.get("schema") == STUDIO_VIEW_SCHEMA else "recipe"
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> str:
+def _atomic_write_json(path: Path, payload: Mapping[str, Any], *, exclusive: bool = False) -> str:
     target = Path(path)
     try:
         st = target.lstat()
@@ -130,7 +153,14 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> str:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(os.fspath(tmp_path), os.fspath(target))
+        if exclusive:
+            try:
+                os.link(tmp_path, target)
+            except FileExistsError as error:
+                raise RecipeHostError("recipe_revision_exists", f"{target} already exists") from error
+            tmp_path.unlink()
+        else:
+            os.replace(tmp_path, target)
         try:
             dir_fd = os.open(os.fspath(target.parent), os.O_RDONLY)
             try:
@@ -600,6 +630,7 @@ def save_authored_view(
     origin_seed: str = "",
     origin_revision: int | None = None,
     panel: str | None = None,
+    authoring: Mapping[str, Any] | None = None,
 ) -> SavedViewReceipt:
     """Atomically persist a validated Recipe or StudioView with origin run/seed/revision provenance."""
     if isinstance(source, RecipeHost):
@@ -616,6 +647,8 @@ def save_authored_view(
     provenance: dict[str, Any] = {"run": run_clean, "seed": seed_clean, "revision": rev}
     if panel_clean is not None:
         provenance["panel"] = panel_clean
+    if authoring is not None:
+        provenance["authoring"] = _authoring_provenance(authoring)
     vsha = _sha256(_canon(spec))
     unsigned = {
         "schema": SAVED_VIEW_SCHEMA,
@@ -625,7 +658,7 @@ def save_authored_view(
     }
     env_sha = _sha256(_canon(unsigned))
     envelope = {**unsigned, "envelope_sha256": env_sha}
-    _atomic_write_json(Path(path), envelope)
+    _atomic_write_json(Path(path), envelope, exclusive=authoring is not None)
     return SavedViewReceipt(
         path=os.fspath(Path(path)),
         view_id=_spec_id(spec),
@@ -664,6 +697,8 @@ def _validate_saved_envelope(doc: Any) -> dict[str, Any]:
     norm_prov["revision"] = rev
     if "panel" in prov:
         norm_prov["panel"] = _clean_text(prov["panel"], "provenance.panel", max_len=128)
+    if "authoring" in prov:
+        norm_prov["authoring"] = _authoring_provenance(prov["authoring"])
     spec = validate_authored_view(doc["view"])
     vsha = _sha256(_canon(spec))
     if doc["view_sha256"] != vsha:
@@ -860,7 +895,7 @@ def verify_authored_view(
             selected_key=None, studio_loader=studio_loader,
         )
         if studio_spec and not anchor.visible_rows and any("studio_unavailable" in txt for txt in anchor.plain_by_width.values()):
-            raise RecipeHostError("studio_unavailable", "synth_glyph.studio 0.0.3 unavailable")
+            raise RecipeHostError("studio_unavailable", "synth_glyph.studio unavailable")
         checks.append(VerificationCheck("unit_safety", True, "ok", f"units={dict(anchor.units)}"))
     except RecipeHostError as exc:
         checks.append(VerificationCheck("unit_safety", False, exc.code, exc.detail))

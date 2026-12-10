@@ -489,6 +489,7 @@ def _installed_version(launcher: Path) -> str:
 
 def install_release(
     version: str | None, *, state: Path | None = None, workspace: Path | None = None,
+    expected_previous: Path | None = None,
 ) -> None:
     _platform()
     screen = Screen.stdout()
@@ -500,6 +501,8 @@ def install_release(
     root = _root()
     bin_dir = Path(_run_uv(uv, ["tool", "dir", "--bin"]))
     with _lock(root, exclusive=True):
+        if expected_previous is not None and (root / "current").resolve() != expected_previous:
+            raise InstallRefused("update_release_changed", "activate", "The managed release changed while awaiting consent")
         previous = _previous(root, bin_dir)
         installed = _installed_version(previous / "bin" / PACKAGE) if previous is not None else None
         if installed == release.version:
@@ -756,7 +759,7 @@ def _refresh_notice() -> None:
         _write_notice(cache, notice)
 
 
-def update_notice(version: str, *, offline: bool = False) -> str | None:
+def _available_release(version: str, *, offline: bool) -> str | None:
     try:
         config = _config()
         if offline or config.get("offline") or not config.get("update_notice", True):
@@ -772,14 +775,37 @@ def update_notice(version: str, *, offline: bool = False) -> str | None:
         return None
     latest = notice.get("latest")
     if latest and VERSION.fullmatch(version) and _version_key(latest) > _version_key(version):
+        return latest
+    return None
+
+
+def update_notice(version: str, *, offline: bool = False) -> str | None:
+    if latest := _available_release(version, offline=offline):
         return f"Synth Code {latest} available · synth-code update"
     return None
 
 
-def startup(version: str, *, offline: bool) -> None:
+def _managed_launcher(entrypoint: Path) -> tuple[Path, Path] | None:
+    root = _root()
+    current = root / "current"
+    try:
+        if not current.is_symlink() or entrypoint.readlink() != current / "bin" / PACKAGE:
+            return None
+        generation = current.resolve(strict=True)
+        if not generation.is_relative_to(root / "versions") or not entrypoint.is_file():
+            return None
+    except OSError:
+        return None
+    return entrypoint, generation
+
+
+def startup(
+    version: str, *, offline: bool, state: Path | None = None, workspace: Path | None = None,
+    entrypoint: Path | None = None, offer_managed: bool = False,
+) -> Path | None:
     screen = Screen.stdout()
     if not screen.tty:
-        return
+        return None
     try:
         cache = _cache()
         cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -790,9 +816,33 @@ def startup(version: str, *, offline: bool) -> None:
             screen.heading(version, "loading…")
     except OSError:
         pass
-    notice = update_notice(version, offline=offline)
-    if notice:
-        screen.line(notice)
+    latest = _available_release(version, offline=offline)
+    if latest is None:
+        return None
+    managed = None
+    if offer_managed and state is not None and workspace is not None and entrypoint is not None:
+        if sys.stdin.isatty() and ".dev" not in latest:
+            managed = _managed_launcher(entrypoint)
+    if managed is None:
+        screen.line(f"Synth Code {latest} available · synth-code update")
+        return None
+    launcher, generation = managed
+    if not _try_consent(f"Install Synth Code {latest} and reopen this workspace?", yes=False):
+        return None
+    try:
+        install_release(latest, state=state, workspace=workspace, expected_previous=generation)
+    except InstallRefused as refusal:
+        print_refusal(refusal)
+        if refusal.code != "update_release_changed":
+            return None
+    except OSError as error:
+        code = "disk_full" if error.errno == errno.ENOSPC else "install_io_failed"
+        print_refusal(InstallRefused(code, "filesystem", "Could not write the managed installation"))
+        return None
+    except subprocess.TimeoutExpired:
+        print_refusal(InstallRefused("install_probe_timeout", "verify", "The staged launcher did not respond"))
+        return None
+    return launcher
 
 
 def update(*, version: str | None, rollback: bool, state: Path, workspace: Path, offline: bool) -> None:

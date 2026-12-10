@@ -15,6 +15,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from synth_code.limits import LIMITS
+
 __all__ = [
     "AR_EVIDENCE_SCHEMA", "MAX_BOARD_CHANNELS", "MAX_BOARD_CHANNEL_LINES", "MAX_CHANNELS_PER_ATTEMPT",
     "MAX_CHANNEL_LINES", "MAX_CHANNEL_LINE_CHARS", "MAX_CHANNEL_READ_BYTES", "MAX_EXPERIMENTS",
@@ -266,6 +268,8 @@ class JoinedAttemptEvidence:
     usage: AttemptUsage
     merged_sources: tuple[str, ...]
     container_rollout_id: str | None = None
+    producer_refs: tuple[str, ...] = ()
+    harbor_trial_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,6 +278,7 @@ class JoinedAttemptEvidence:
             "output_channels": [ch.to_dict() for ch in self.output_channels],
             "usage": self.usage.to_dict(), "merged_sources": list(self.merged_sources),
             "container_rollout_id": self.container_rollout_id,
+            "producer_refs": list(self.producer_refs), "harbor_trial_id": self.harbor_trial_id,
         }
 
 
@@ -469,6 +474,7 @@ def _normalize_record(raw: Mapping[str, Any], *, expected_run_id: str) -> dict[s
     )
     return {
         "source": source,
+        "producer_ref": _optional_id(raw.get("producer_ref"), MAX_ID_CHARS),
         "attempt_id": _optional_id(raw.get("attempt_id") or raw.get("trial_id"), MAX_SHORT_ID_CHARS),
         "linked_trial": _optional_id(raw.get("harbor_trial_id") or raw.get("parent_attempt_id"), MAX_SHORT_ID_CHARS),
         "rollout_id": _optional_id(raw.get("container_rollout_id") or raw.get("delegated_attempt_id") or raw.get("rollout_id"), MAX_SHORT_ID_CHARS),
@@ -484,28 +490,46 @@ def _normalize_record(raw: Mapping[str, Any], *, expected_run_id: str) -> dict[s
 
 
 def _records_share_attempt(group: dict[str, Any], rec: dict[str, Any]) -> bool:
-    r_trial = rec["linked_trial"] or (rec["attempt_id"] if rec["source"] != "synth_containers" else None)
-    if group["harbor_attempt_id"] and r_trial and r_trial != group["harbor_attempt_id"]:
+    if rec["producer_ref"] or group["producer_refs"]:
+        if not rec["producer_ref"] or not group["producer_refs"] or any(
+            group[key] != rec[key] for key in ("experiment_id", "worker_id", "lane", "step")
+        ):
+            return False
+        trial = rec["linked_trial"] if rec["source"] == "synth_containers" else rec["attempt_id"]
+        known_trial = group["harbor_attempt_id"] or group["linked_harbor_trial_id"]
+        return bool(
+            (trial and trial == known_trial)
+            or (rec["rollout_id"] and rec["rollout_id"] in group["rollout_ids"])
+        )
+    trial = rec["linked_trial"]
+    if trial is None and rec["source"] != "synth_containers":
+        trial = rec["attempt_id"]
+    exact_trial = trial is not None and trial in group["attempt_ids"]
+    exact_rollout = rec["rollout_id"] is not None and rec["rollout_id"] in group["rollout_ids"]
+    if not (exact_trial or exact_rollout):
         return False
-    if (rec["attempt_id"] and rec["attempt_id"] in group["attempt_ids"]) or (rec["linked_trial"] and rec["linked_trial"] in group["attempt_ids"]):
-        return True
-    if (rec["rollout_id"] and rec["rollout_id"] in group["rollout_ids"]) or (rec["attempt_id"] and rec["attempt_id"] in group["rollout_ids"]):
-        return True
-    cross = rec["source"] not in group["sources"]
-    if cross and rec["sandbox_id"] and group["sandbox_id"] == rec["sandbox_id"]:
-        return True
-    return bool(cross and rec["lane"] and group["lane"] == rec["lane"] and (group["step"] is None or rec["step"] is None or group["step"] == rec["step"]))
+    known_trial = group["harbor_attempt_id"] or group["linked_harbor_trial_id"]
+    if any(
+        group[key] is not None and rec[key] is not None and group[key] != rec[key]
+        for key in ("experiment_id", "lane", "step")
+    ) or (known_trial is not None and trial is not None and known_trial != trial):
+        raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "attempt identity crosses settlements")
+    return True
 
 
 def _merge_record_into_group(target: dict[str, Any], rec: dict[str, Any]) -> None:
     src = rec["source"]
+    if rec["producer_ref"]:
+        target["producer_refs"].add(rec["producer_ref"])
     if src == "harbor" and rec["attempt_id"]:
         target["harbor_attempt_id"] = rec["attempt_id"]
     if rec["attempt_id"]:
-        target["attempt_ids"].add(rec["attempt_id"])
+        if src != "synth_containers":
+            target["attempt_ids"].add(rec["attempt_id"])
         if target["primary_attempt_id"] is None or src == "harbor":
             target["primary_attempt_id"] = rec["attempt_id"]
     if rec["linked_trial"]:
+        target["linked_harbor_trial_id"] = target["linked_harbor_trial_id"] or rec["linked_trial"]
         target["attempt_ids"].add(rec["linked_trial"])
         target["primary_attempt_id"] = target["primary_attempt_id"] or rec["linked_trial"]
     if rec["rollout_id"]:
@@ -530,6 +554,7 @@ def _merge_record_into_group(target: dict[str, Any], rec: dict[str, Any]) -> Non
 
 def _new_group() -> dict[str, Any]:
     return {
+        "producer_refs": set(), "linked_harbor_trial_id": None,
         "sources": set(), "attempt_ids": set(), "rollout_ids": set(), "verdicts": {}, "usage": AttemptUsage(),
         "channels": (), "replay_conflict": False,
         **dict.fromkeys(("harbor_attempt_id", "primary_attempt_id", "experiment_id", "sandbox_id", "worker_id", "lane", "step", "hypothesis", "container_rollout_id")),
@@ -548,10 +573,15 @@ def deduplicate_execution_records(records: Sequence[Mapping[str, Any]], *, sourc
     groups: list[dict[str, Any]] = []
     dedup_containers = 0
     for rec in normalized:
-        if (target := next((g for g in groups if _records_share_attempt(g, rec)), None)) is None:
+        matches = [group for group in groups if _records_share_attempt(group, rec)]
+        if len(matches) > 1:
+            raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "attempt matches multiple settlements")
+        if matches:
+            target, = matches
+            if rec["source"] == "synth_containers" and (target["sources"] & {"harbor", "hillclimb"}):
+                dedup_containers += 1
+        else:
             groups.append(target := _new_group())
-        elif rec["source"] == "synth_containers" and (target["sources"] & {"harbor", "hillclimb"}):
-            dedup_containers += 1
         _merge_record_into_group(target, rec)
     entries: list[JoinedAttemptEvidence] = []
     for idx, g in enumerate(groups[:MAX_EXPERIMENTS]):
@@ -559,9 +589,11 @@ def deduplicate_execution_records(records: Sequence[Mapping[str, Any]], *, sourc
         lane, wid = g["lane"], g["worker_id"]
         if wid is None and lane is not None:
             wid = match["worker"] if (match := _WORKER_TAG.match(lane)) else lane
-        key = (g["primary_attempt_id"] or lane or wid or g["experiment_id"] or g["sandbox_id"] or f"attempt-{idx + 1}")[:MAX_SHORT_ID_CHARS]
+        key = (g["primary_attempt_id"] or g["container_rollout_id"] or lane or wid or g["experiment_id"] or g["sandbox_id"] or f"attempt-{idx + 1}")[:MAX_SHORT_ID_CHARS]
         ident = QualifiedIdentity(source_id, run_id, g["experiment_id"], g["primary_attempt_id"], g["sandbox_id"], wid, lane)
-        entries.append(JoinedAttemptEvidence(key, g["step"], ident, g["hypothesis"], verdict, g["channels"], g["usage"], tuple(sorted(g["sources"])), g["container_rollout_id"]))
+        entries.append(JoinedAttemptEvidence(key, g["step"], ident, g["hypothesis"], verdict, g["channels"], g["usage"], tuple(sorted(g["sources"])), g["container_rollout_id"], tuple(sorted(g["producer_refs"]))[:8],
+            g["harbor_attempt_id"] or g["linked_harbor_trial_id"],
+        ))
     result = tuple(sorted(entries, key=lambda e: (e.step is None, e.step or 0, e.identity.lane or "", e.row_key)))
     tally = {s: sum(e.verifier_verdict.verdict is s for e in result) for s in VerifierStatus}
     return result, AttemptCounts(len(result), *(tally[s] for s in VerifierStatus), dedup_containers)
@@ -613,21 +645,8 @@ def _hypotheses_by_tag(checkpoint: Mapping[str, Any] | None) -> tuple[dict[str, 
     return hypotheses, policy_by_tag
 
 
-def _discover_slot_channels(run_dir: Path, slot_tag: str) -> list[dict[str, Any]]:
-    work_root = run_dir / "work" / slot_tag
-    if not work_root.is_dir() or work_root.is_symlink():
-        return []
-    try:
-        with os.scandir(work_root) as entries:
-            trials = sorted(e.name for e in entries if e.name.endswith("_trial") and e.is_dir(follow_symlinks=False))[:2]
-    except OSError:
-        return []
-    found = [ch for tr in trials for name, tail in _SLOT_CHANNELS if (ch := read_bounded_channel(run_dir, ("work", slot_tag, tr, *tail), name)).state is not ChannelState.UNAVAILABLE]
-    return [ch.to_dict() for ch in found[:MAX_CHANNELS_PER_ATTEMPT]]
-
-
 def _hillclimb_records_from_run(
-    run_dir: Path, run_id: str, events: Sequence[dict[str, Any]], checkpoint: Mapping[str, Any] | None, receipt: Mapping[str, Any] | None,
+    run_id: str, events: Sequence[dict[str, Any]], checkpoint: Mapping[str, Any] | None, receipt: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
     hypotheses, policy_by_tag = _hypotheses_by_tag(checkpoint)
     flags, tok_rec = (checkpoint or {}).get("flags"), (receipt or {}).get("tokens_used")
@@ -679,9 +698,109 @@ def _hillclimb_records_from_run(
         if slot["usage"].get("wall_ms") is None and (ws := _strict_float(o.get("wall_seconds"), "outcome.wall_seconds")) is not None and ws >= 0:
             slot["usage"]["wall_ms"] = round(ws * 1000)
     return [
-        {**slot, "usage": ({**slot["usage"], "reason_code": tok_reason} if tok_reason and not any(slot["usage"].get(k) is not None for k in _USAGE_FIELDS) else dict(slot["usage"])), "output_channels": _discover_slot_channels(run_dir, tag)}
-        for tag, slot in slots.items()
+        {**slot, "usage": ({**slot["usage"], "reason_code": tok_reason} if tok_reason and not any(slot["usage"].get(k) is not None for k in _USAGE_FIELDS) else dict(slot["usage"]))}
+        for slot in slots.values()
     ]
+
+
+def _producer_channels(root: Path, worker: str, layout: object, trial: str) -> list[dict[str, Any]]:
+    if layout == "local":
+        verifier = ("work", worker, "logs", "verifier")
+        token, _, _ = _open_no_follow_bytes(root, (*verifier, "trial_id.txt"), MAX_ID_CHARS)
+        if token is None or token.decode("utf-8", errors="replace").strip() != trial:
+            return []
+        channels = [
+            read_bounded_channel(root, (*verifier, *tail[1:]), name)
+            for name, tail in _SLOT_CHANNELS if tail[0] == "verifier"
+        ]
+    elif isinstance(layout, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", layout):
+        trial_path = ("work", worker, f"{layout}_trial")
+        raw, _, _ = _open_no_follow_bytes(root, (*trial_path, "result.json"), MAX_CHANNEL_READ_BYTES)
+        result = _parse_json_obj(raw) if raw is not None else None
+        if (
+            result is None or type(result.get("schema_version")) is not int
+            or result["schema_version"] != 1 or result.get("id") != trial
+        ):
+            return []
+        channels = [
+            read_bounded_channel(root, (*trial_path, *tail), name)
+            for name, tail in (
+                ("verifier/stdout", ("verifier", "test-stdout.txt")),
+                ("verifier/stderr", ("verifier", "test-stderr.txt")),
+                *_SLOT_CHANNELS[2:],
+            )
+        ]
+    else:
+        return []
+    return [channel.to_dict() for channel in channels if channel.state is not ChannelState.UNAVAILABLE]
+
+
+def _settled_producer_records(
+    root: Path, events: Sequence[dict[str, Any]], run_id: str,
+) -> tuple[list[dict[str, Any]], set[tuple[str, int]]]:
+    records: list[dict[str, Any]] = []
+    bound: set[tuple[str, int]] = set()
+    locations: dict[tuple[str, str], tuple[str, int, str]] = {}
+    harbor_rollouts: dict[str, str] = {}
+    sequences: set[int] = set()
+    for event in events:
+        evidence = event.get("attempt_evidence")
+        if event.get("kind") != "settled" or evidence is None:
+            continue
+        if not isinstance(evidence, Mapping) or evidence.get("schema") != "hillclimb.attempt-evidence.v1":
+            continue
+        worker = evidence.get("worker")
+        experiment = evidence.get("experiment_id")
+        step, seq = evidence.get("step"), event.get("seq")
+        attempts = evidence.get("attempts")
+        if (
+            event.get("run_id") != run_id or evidence.get("run_id") != run_id
+            or not isinstance(worker, str) or _optional_id(worker, MAX_SHORT_ID_CHARS) != worker
+            or worker != event.get("slot_tag") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", worker)
+            or not isinstance(experiment, str) or _optional_id(experiment, MAX_SHORT_ID_CHARS) != experiment
+            or experiment != event.get("policy_id")
+            or type(step) is not int or step < 0 or step != event.get("step")
+            or type(seq) is not int or seq < 1 or seq in sequences
+            or not isinstance(attempts, list) or not 1 <= len(attempts) <= MAX_EXPERIMENTS
+        ):
+            raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "producer evidence is not bound to its settlement")
+        sequences.add(seq)
+        for attempt in attempts:
+            if not isinstance(attempt, Mapping):
+                raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "invalid producer attempt")
+            source = attempt.get("source")
+            trial, rollout = attempt.get("harbor_trial_id"), attempt.get("rollout_id")
+            if (
+                source not in ("harbor", "synth_containers")
+                or (source == "harbor" and (trial is None or rollout is not None))
+                or (source == "synth_containers" and rollout is None)
+                or any(
+                    value is not None and (not isinstance(value, str) or _optional_id(value, MAX_SHORT_ID_CHARS) != value)
+                    for value in (trial, rollout)
+                )
+            ):
+                raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "producer attempt lacks exact references")
+            coordinate = (worker, step, experiment)
+            for namespace, ref in (("harbor", trial), ("synth_containers", rollout)):
+                if ref is not None and locations.setdefault((namespace, ref), coordinate) != coordinate:
+                    raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "producer reference reused by another settlement")
+            if trial is not None and rollout is not None and harbor_rollouts.setdefault(trial, rollout) != rollout:
+                raise EvidenceJoinError(EvidenceJoinCode.INVALID_RECORD, "Harbor trial bound to multiple rollouts")
+            records.append({
+                "source": source, "run_id": run_id, "lane": worker, "worker_id": worker,
+                "experiment_id": experiment, "step": step,
+                "attempt_id": trial if source == "harbor" else rollout,
+                "harbor_trial_id": trial if source == "synth_containers" else None,
+                "rollout_id": rollout, "sandbox_id": attempt.get("sandbox_id"),
+                "status": attempt.get("status"), "reward": attempt.get("reward"),
+                "exit_code": attempt.get("exit_code"),
+                "usage": attempt.get("usage"),
+                "producer_ref": f"events.jsonl:seq:{seq}",
+                "output_channels": _producer_channels(root, worker, attempt.get("channel_layout"), trial)
+                if source == "harbor" and trial is not None else (),
+            })
+            bound.add((worker, step))
+    return records, bound
 
 
 def join_ar_run_evidence(
@@ -708,8 +827,15 @@ def join_ar_run_evidence(
         raise EvidenceJoinError(EvidenceJoinCode.RUN_IDENTITY_MISMATCH, f"multiple run_ids: {sorted(observed)}")
     else:
         run_id = next(iter(observed), run_dir.name)
+    producer_records, producer_slots = _settled_producer_records(run_dir, events, run_id)
+    legacy = _hillclimb_records_from_run(run_id, events, checkpoint, receipt)
+    legacy_by_slot = {(record["lane"], record["step"]): record for record in legacy}
+    for record in producer_records:
+        slot = legacy_by_slot.get((record["lane"], record["step"]), {})
+        record["hypothesis"] = slot.get("hypothesis")
     combined = [
-        *_hillclimb_records_from_run(run_dir, run_id, events, checkpoint, receipt),
+        *(record for record in legacy if (record["lane"], record["step"]) not in producer_slots),
+        *producer_records,
         *({"source": "harbor", **dict(r)} for r in harbor_records),
         *({"source": "synth_containers", **dict(r)} for r in container_records),
     ]
@@ -733,14 +859,19 @@ def resolve_worker_evidence(joined: JoinedRunEvidence, selected_key: str | None)
     if not joined.entries or selected_key is None:
         return joined.entries[0] if joined.entries else None
     for getter in (lambda e: e.row_key, lambda e: e.identity.attempt_id, lambda e: e.identity.lane, lambda e: e.identity.experiment_id, lambda e: e.identity.sandbox_id, lambda e: e.identity.worker_id, lambda e: e.container_rollout_id):
-        if (found := next((e for e in joined.entries if getter(e) == selected_key), None)) is not None:
-            return found
+        matches = [entry for entry in joined.entries if getter(entry) == selected_key]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
     return None
 
 
 def match_swarm_worker(workers: Sequence[Mapping[str, Any]], selected: str) -> dict[str, Any] | None:
     """Match a Glyph AR-swarm worker dict by id, attempt_id, lane, experiment_id, or sandbox_id."""
-    return next((dict(w) for f in ("id", "attempt_id", "lane", "experiment_id", "sandbox_id") for w in workers if w.get(f) == selected), None)
+    for field in ("id", "attempt_id", "lane", "experiment_id", "sandbox_id"):
+        matches = [worker for worker in workers if worker.get(field) == selected]
+        if matches:
+            return dict(matches[0]) if len(matches) == 1 else None
+    return None
 
 
 def to_worker_evidence_fields(entry: JoinedAttemptEvidence) -> dict[str, Any]:
@@ -750,6 +881,9 @@ def to_worker_evidence_fields(entry: JoinedAttemptEvidence) -> dict[str, Any]:
         "hypothesis": entry.hypothesis, "verifier_verdict": entry.verifier_verdict.to_dict(),
         "output_channels": [ch.to_dict(max_lines=MAX_BOARD_CHANNEL_LINES, max_chars=MAX_BOARD_LINE_CHARS) for ch in entry.output_channels[:MAX_BOARD_CHANNELS]],
         "usage": entry.usage.to_dict(), "merged_sources": list(entry.merged_sources),
+        **({"producer_refs": list(entry.producer_refs)} if entry.producer_refs else {}),
+        **({"harbor_trial_id": entry.harbor_trial_id} if entry.harbor_trial_id else {}),
+        **({"container_rollout_id": entry.container_rollout_id} if entry.container_rollout_id else {}),
     }
 
 
@@ -758,7 +892,12 @@ def attach_evidence_to_snapshot(snapshot: dict[str, Any], joined: JoinedRunEvide
     enriched: list[dict[str, Any]] = []
     matched: set[str] = set()
     for w in snapshot.get("workers") or ():
-        entry = (resolve_worker_evidence(joined, w["attempt_id"]) if w.get("attempt_id") else None) or resolve_worker_evidence(joined, w.get("id")) or (resolve_worker_evidence(joined, w["lane"]) if w.get("lane") else None)
+        if attempt := w.get("attempt_id"):
+            matches = [entry for entry in joined.entries if entry.identity.attempt_id == attempt]
+            entry = matches[0] if len(matches) == 1 else None
+        else:
+            key = w.get("id") or w.get("lane")
+            entry = resolve_worker_evidence(joined, key) if key is not None else None
         if entry is not None:
             matched.add(entry.row_key)
         enriched.append({**w, **to_worker_evidence_fields(entry)} if entry is not None else dict(w))
@@ -766,7 +905,7 @@ def attach_evidence_to_snapshot(snapshot: dict[str, Any], joined: JoinedRunEvide
         if e.row_key not in matched:
             score = e.verifier_verdict.reward if e.verifier_verdict.reward_state == "measured" else None
             enriched.append({"id": e.row_key, "role": "worker", "status": e.verifier_verdict.verdict.value, "lane": e.identity.lane, "best_score": score, **to_worker_evidence_fields(e)})
-    return {**snapshot, "source_id": joined.source_id, "evidence_counts": joined.counts.to_dict(), "content_sha256": joined.content_sha256, "workers": enriched}
+    return {**snapshot, "source_id": joined.source_id, "evidence_counts": joined.counts.to_dict(), "content_sha256": joined.content_sha256, "workers": enriched[:LIMITS.glyph_ar_board_items_max]}
 
 
 def build_rex_evidence_snapshot(joined: JoinedRunEvidence, *, revision: int, selected_key: str | None = None) -> dict[str, Any]:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -36,14 +36,17 @@ from .bounded_comparison import (
     check_budget_envelope,
     classify_comparison_outcome,
     validate_confirmation_split,
+    validate_measurement_binding,
 )
 from .brief_store import (
     INSIGHT_BRIEF_SCHEMA,
     Audience,
     AuthorKind,
+    BriefErrorCode,
     BriefStore,
     BriefStoreError,
     EvidenceKind,
+    StoredBriefReceipt,
     compute_brief_proof_sha256,
 )
 from .cohort_selection import (
@@ -307,11 +310,12 @@ def _build_comparison_brief(
         "operation_id": descriptor.operation_id,
         "preview_digest_sha256": descriptor.preview_digest_sha256,
         "status": status,
-        "classification": None if report is None else report.classification.value,
+        "classification": None if report is None else report.revision_sha256,
+        "discovery": None if discovery is None else asdict(discovery),
+        "confirmation": None if confirmation is None else asdict(confirmation),
     }
     unsigned: dict[str, Any] = {
         "schema": INSIGHT_BRIEF_SCHEMA,
-        "brief_id": f"cmp-{descriptor.operation_id}",
         "title": title,
         "created_at_ns": created_at_ns,
         "author": {"kind": AuthorKind.AGENT.value, "identity": "core"},
@@ -379,7 +383,32 @@ def _build_comparison_brief(
         ],
         "replay_command": f"synth-code review-selection bounded-compare --operation {descriptor.operation_id}",
     }
+    semantic_body = {key: value for key, value in unsigned.items() if key != "created_at_ns"}
+    unsigned["brief_id"] = f"cmp-{canonical_digest(semantic_body)}"
     return {**unsigned, "proof_sha256": compute_brief_proof_sha256(unsigned)}
+
+
+def _retain_comparison_brief(
+    store: BriefStore, signed: dict[str, Any], now_ns: int
+) -> StoredBriefReceipt:
+    brief_id = signed["brief_id"]
+    try:
+        receipt, prior = store.get_by_id(brief_id)
+    except BriefStoreError as exc:
+        if exc.code is not BriefErrorCode.NOT_FOUND:
+            raise
+        try:
+            return store.put(signed, now_ns=now_ns)
+        except BriefStoreError as race:
+            if race.code is not BriefErrorCode.CONFLICT:
+                raise
+            receipt, prior = store.get_by_id(brief_id)
+
+    current = {key: value for key, value in signed.items() if key != "proof_sha256"}
+    current["created_at_ns"] = prior.created_at_ns
+    if compute_brief_proof_sha256(current) != receipt.proof_sha256:
+        raise BriefStoreError(BriefErrorCode.CONFLICT, brief_id)
+    return receipt
 
 
 def run_bounded_comparison(
@@ -494,8 +523,17 @@ def run_bounded_comparison(
             grant_remaining_micros=eff_grant_micros,
             grant_max_wall_seconds=eff_grant_wall,
         )
-        _check_measurement_compat(discovery_measurement, "discovery_measurement", metric, checkpoint.execution_mode)
-        _check_measurement_compat(confirmation_measurement, "confirmation_measurement", metric, checkpoint.execution_mode)
+        if (discovery_measurement is None) != (confirmation_measurement is None):
+            raise BoundedComparisonRunnerError(
+                ComparisonRefusalCode.INVALID_SCHEMA.value,
+                "supply both discovery_measurement and confirmation_measurement together",
+            )
+        validate_measurement_binding(
+            descriptor, discovery_measurement, discovery_split, label="discovery_measurement"
+        )
+        validate_measurement_binding(
+            descriptor, confirmation_measurement, confirmation_split, label="confirmation_measurement"
+        )
         active_coord = BoundedComparisonCoordinator() if coordinator is None else coordinator
         preview = active_coord.preview(descriptor)
         status = str(preview["status"])
@@ -533,8 +571,13 @@ def run_bounded_comparison(
                 "supply both discovery_measurement and confirmation_measurement together",
             )
         if discovery_measurement is not None and confirmation_measurement is not None:
-            _check_measurement_compat(discovery_measurement, "discovery_measurement", metric, checkpoint.execution_mode)
-            _check_measurement_compat(confirmation_measurement, "confirmation_measurement", metric, checkpoint.execution_mode)
+            validate_measurement_binding(
+                descriptor, discovery_measurement, discovery_split, label="discovery_measurement"
+            )
+            validate_measurement_binding(
+                descriptor, confirmation_measurement, confirmation_split,
+                label="confirmation_measurement",
+            )
             report = classify_comparison_outcome(
                 discovery_measurement,
                 confirmation_measurement,
@@ -566,7 +609,7 @@ def run_bounded_comparison(
             confirmation=confirmation_measurement,
             created_at_ns=ts,
         )
-        stored = brief_store.put(signed_brief, now_ns=ts)
+        stored = _retain_comparison_brief(brief_store, signed_brief, ts)
     except (ComparisonRefused, CohortRefused, SelectionError, BriefStoreError) as exc:
         raise BoundedComparisonRunnerError(exc.code.value, exc.detail) from exc
 
@@ -649,14 +692,6 @@ def _parse_measurement(raw: Any) -> SplitMeasurement:
         paired_count=d["paired_count"], total_count=d["total_count"],
         execution_mode_observed=mode, replicate_deltas=tuple(d.get("replicate_deltas", ())),
     )
-
-
-def _check_measurement_compat(m: SplitMeasurement | None, label: str, metric: str, mode: ExecutionMode) -> None:
-    if m is not None and (m.metric != metric or m.execution_mode_observed is not mode):
-        raise BoundedComparisonRunnerError(
-            ComparisonRefusalCode.INCOMPARABLE.value,
-            f"{label} metric or execution_mode is incompatible",
-        )
 
 
 def _parse_hypothesis(raw: Any) -> RivalHypothesis:

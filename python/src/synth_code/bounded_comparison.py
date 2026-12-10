@@ -472,6 +472,39 @@ class SplitMeasurement:
             _req_finite(item, "replicate_delta")
 
 
+def validate_measurement_binding(
+    descriptor: ComparisonDescriptor,
+    measurement: SplitMeasurement | None,
+    split: SplitManifest | None,
+    *,
+    label: str,
+) -> None:
+    """Bind a measured aggregate to the split and evaluator authorized by the preview."""
+    if measurement is None:
+        return
+    if (
+        split is None
+        or measurement.split_id != split.split_id
+        or measurement.split_role is not split.role
+        or measurement.total_count != len(split.seed_ids)
+    ):
+        raise ComparisonRefused(
+            ComparisonRefusalCode.INCOMPARABLE,
+            f"{label} does not match the planned split and seed count.",
+        )
+    if (
+        measurement.evaluator_id != descriptor.evaluator_id
+        or measurement.evaluator_sha256 != descriptor.evaluator_sha256
+        or measurement.metric != descriptor.metric
+        or unit_compatibility(descriptor.unit, measurement.unit) is not None
+        or measurement.execution_mode_observed is not descriptor.checkpoint.execution_mode
+    ):
+        raise ComparisonRefused(
+            ComparisonRefusalCode.INCOMPARABLE,
+            f"{label} does not match the planned evaluator, metric, unit, or execution mode.",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ClassificationReport:
     """Explicit classification of discovery vs held-out confirmation plus hypothesis adjudication."""
@@ -977,6 +1010,20 @@ def execute_public_bounded_comparison(
                 stage="artifact_preflight",
                 cause=f"artifact_digest_mismatch:{artifacts.evaluator_path}",
             )
+    if (discovery_measurement is None) != (confirmation_measurement is None):
+        raise ComparisonRefused(
+            ComparisonRefusalCode.INVALID_SCHEMA,
+            "Provide both discovery_measurement and confirmation_measurement together.",
+            stage="classification",
+            cause="incomplete_measurement_pair",
+        )
+    validate_measurement_binding(
+        descriptor, discovery_measurement, descriptor.discovery_split, label="discovery_measurement"
+    )
+    validate_measurement_binding(
+        descriptor, confirmation_measurement, descriptor.confirmation_split,
+        label="confirmation_measurement",
+    )
     active = BoundedComparisonCoordinator() if coordinator is None else coordinator
     active.preview(descriptor)
 
@@ -1012,13 +1059,6 @@ def execute_public_bounded_comparison(
         dispatch_fn=_dispatch,
     )
     report: ClassificationReport | None = None
-    if (discovery_measurement is None) != (confirmation_measurement is None):
-        raise ComparisonRefused(
-            ComparisonRefusalCode.INVALID_SCHEMA,
-            "Provide both discovery_measurement and confirmation_measurement together.",
-            stage="classification",
-            cause="incomplete_measurement_pair",
-        )
     if discovery_measurement is not None and confirmation_measurement is not None:
         report = classify_comparison_outcome(
             discovery_measurement,

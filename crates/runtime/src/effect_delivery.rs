@@ -98,7 +98,7 @@ pub(crate) fn approve_yolo(
 #[cfg(not(feature = "public-edition"))]
 pub(crate) fn approve_granted(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
     let effect = FileEffect::read(transaction, run, id)?;
-    if effect.state != Effect::Proposed {
+    if effect.state != Effect::Proposed || effect.action == crate::files::Action::WorkspaceCompare {
         return Ok(false);
     }
     store::append_policy_approve(transaction, &effect, crate::approval_grants::GRANT_ACTOR)?;

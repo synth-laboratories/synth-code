@@ -201,6 +201,7 @@ pub(super) fn prepare(
         Action::HillclimbLaunch
         | Action::GlyphMount
         | Action::WorkspaceEvaluate
+        | Action::WorkspaceCompare
         | Action::EnablePack
         | Action::ScriptLaunch => anyhow::bail!("research_effect_requires_research_authority"),
         Action::AgentProfile | Action::MonitorProbe | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),

@@ -1633,6 +1633,14 @@ mod tests {
             Ok(serde_json::to_value(crate::journal::read(&tx, request)?)?)
         };
         assert_eq!(preview()?["restore_sha256"], restore);
+        let pinned: Vec<u8> = tx.query_row(
+            "SELECT b.body FROM run_blobs r JOIN blobs b USING(sha256)
+             WHERE r.run=? AND r.sha256=?",
+            rusqlite::params![RUN, before],
+            |row| row.get(0),
+        )?;
+        assert_eq!(pinned, std::fs::read("Cargo.toml")?);
+        assert_eq!(preview()?["before_content"], String::from_utf8(pinned)?);
         tx.execute("UPDATE effects SET phase='denied' WHERE run=?1 AND id='unapplied'", [RUN])?;
         assert!(preview()?.get("restore_sha256").is_none());
         assert_eq!(crate::files::read("Cargo.toml")?.sha256, before);

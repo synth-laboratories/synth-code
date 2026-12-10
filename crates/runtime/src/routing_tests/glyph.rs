@@ -806,3 +806,87 @@ mod dspy_glyph;
 #[cfg(not(feature = "public-edition"))]
 #[path = "gepa_ai_glyph.rs"]
 mod gepa_ai_glyph;
+
+
+/// Use an independently recorded actor from the adopted Glyph corpus.
+fn machinery_actor_prefix() -> Result<(String, String, String)> {
+    let lines = ARCHIVE.lines().skip(11).take(5).collect::<Vec<_>>();
+    let [state, request, attempt, finish, judgment] = lines.as_slice() else {
+        anyhow::bail!("missing alternate actor fixture");
+    };
+    let kinds = [*state, *request, *attempt, *finish, *judgment]
+        .map(|line| serde_json::from_str::<Value>(line).map(|value| value["kind"].clone()));
+    for (kind, expected) in kinds.into_iter().zip(["state", "request", "attempt", "finish", "judgment"]) {
+        assert_eq!(kind?, expected);
+    }
+    Ok((format!("{state}\n{request}\n{attempt}\n"), format!("{finish}\n"), format!("{judgment}\n")))
+}
+
+#[test]
+fn manager_machinery_running_stream_fault_and_control_use_native_ticker() -> Result<()> {
+    let (prefix, _, _) = machinery_actor_prefix()?;
+    for healthy in [false, true] {
+        let dir = scratch(if healthy { "moving-control" } else { "moving-fault" })?;
+        let file = dir.join("alternate-actor.ndjson");
+        let mut db = configured(Connection::open_in_memory()?)?;
+        append(&file, &prefix)?;
+        let tx = db.transaction()?;
+        glyph_bridge::register(&tx, RUN, &Registration {
+            stream: STREAM.into(),
+            endpoint: file.clone(),
+            window_ms: Some(100),
+            stall_ms: Some(1_000),
+        })?;
+        tx.commit()?;
+        pass(&mut db, 1_000)?;
+        assert_eq!(of_kind(&events(&db)?, Kind::AttemptStarted).len(), 1);
+        if healthy {
+            let attempt: Value = serde_json::from_str(prefix.lines().last().context("attempt row")?)?;
+            let mut measurement = attempt.clone();
+            measurement["kind"] = json!("measurement");
+            measurement["seq"] = json!(3);
+            measurement["body"] = json!({"name":"test_score","value":{"kind":"measured","value":0.8}});
+            append(&file, &format!("{measurement}\n"))?;
+            pass(&mut db, 1_900)?;
+        }
+        pass(&mut db, 2_001)?;
+        let facts = events(&db)?;
+        assert!(of_kind(&facts, Kind::AttemptFinished).is_empty());
+        assert_eq!(of_kind(&facts, Kind::SourceStalled).len(), usize::from(!healthy));
+        assert_eq!(of_kind(&facts, Kind::Metric).len(), usize::from(healthy));
+        std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn manager_machinery_finished_grade_fault_and_control_use_native_fold() -> Result<()> {
+    let (prefix, finish, judgment) = machinery_actor_prefix()?;
+    for healthy in [false, true] {
+        let dir = scratch(if healthy { "grade-control" } else { "grade-fault" })?;
+        let file = dir.join("alternate-actor.ndjson");
+        let mut db = configured(Connection::open_in_memory()?)?;
+        append(&file, &prefix)?;
+        append(&file, &finish)?;
+        register(&mut db, &file)?;
+        pass(&mut db, 1_000)?;
+        let facts = events(&db)?;
+        assert!(of_kind(&facts, Kind::Judgment).is_empty());
+        let finished = of_kind(&facts, Kind::AttemptFinished);
+        let [attempt] = finished.as_slice() else { anyhow::bail!("expected one finished attempt"); };
+        assert_eq!(attempt["values"]["termination"], "completed");
+        if healthy {
+            append(&file, &judgment)?;
+        }
+        pass(&mut db, 62_000)?;
+        let facts = events(&db)?;
+        let grades = of_kind(&facts, Kind::Judgment);
+        assert_eq!(grades.len(), usize::from(healthy));
+        if let [grade] = grades.as_slice() {
+            assert_eq!(grade["ids"]["attempt"], attempt["ids"]["subject"]);
+            assert!(grade["values"]["value"].is_number());
+        }
+        std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
+}

@@ -315,6 +315,16 @@ def run_studio_pane(
     status = ""
     client = Client(custody.state, custody.run) if custody is not None else None
     workspace_id = GlyphPanelMounts.from_cli(client, custody.workspace, ()).workspace_id if custody else None
+    from . import studio_counter_fork, studio_host_intents
+    source_path = Path(source).resolve()
+    source_root = source_path if source_path.is_dir() else source_path.parent
+    if source_path.name == "records.sqlite" and source_root.name == "kernel":
+        source_root = source_root.parent
+    pending = None
+    restoring = False
+
+    def approval_prompt(payload: Mapping[str, Any]) -> str:
+        return "Approve restored pair ($0)? y/N" if "fork_quote" in payload else "Approve Pressure? y/N"
 
     def _render(snapshot: Any, state: StudioState, _width: int, _height: int) -> Any:
         nonlocal painted_milestones, painted_source_revision
@@ -339,19 +349,96 @@ def run_studio_pane(
         return replace(scene, footer_right=status) if status else scene
 
     def _on_key(event, state: StudioState) -> bool:
-        nonlocal status
+        nonlocal status, pending, restoring
         selection = state.selected
-        if (event.key != "enter" or selection is None or selection.section_id != _MILESTONE_SECTION
-                or client is None or workspace_id is None):
+        key = event.key
+        hosted_action = studio_host_intents.HOTKEYS.get(key)
+        if client is None or workspace_id is None:
             return False
+        if pending is not None and key in {"p", "f"}:
+            status = "Restored pair receipt pending" if restoring else approval_prompt(pending[0].payload)
+            return True
+        if pending is not None and key in {"y", "n", "esc", "escape"}:
+            request = pending
+            try:
+                current = restoring
+                if (
+                    not restoring and key == "y" and selection is not None and selection in state.visible_targets
+                    and selection.section_id == _MILESTONE_SECTION and selection.key in painted_milestones
+                ):
+                    evidence = data_source.poll()
+                    milestone = painted_milestones[selection.key]
+                    if "fork_quote" in request[0].payload:
+                        quote = studio_counter_fork.quote(client, custody.workspace, pid, milestone)
+                        milestone = milestone | {"fork_quote": quote}
+                    else:
+                        frame = studio_host_intents.pressure_frame(source_root, db_path, milestone)
+                        milestone = milestone | {"pressure_frame": frame}
+                    current = (
+                        not evidence.stale and evidence.status == "live"
+                        and evidence.revision == request[0].source_revision
+                        and milestone == request[0].payload
+                    )
+                restoring = current and "fork_quote" in request[0].payload
+                result = studio_host_intents.finish(
+                    client, custody.workspace, pid, source_root, db_path, request,
+                    approve=current,
+                )
+                pending = None
+                restoring = False
+                completion = "Restored pair complete" if "fork_quote" in request[0].payload else "Pressure recorded"
+                label = result.get("refusal_code", completion)
+                status = f"{label.replace('_', ' ')} · #{result['seq']}"
+            except (OSError, Rejected, ValueError):
+                status = "Restored pair receipt pending" if restoring else "Intent receipt unavailable"
+            return True
+        if key != "enter" and hosted_action is None:
+            return False
+        if selection is None or selection.section_id != _MILESTONE_SECTION:
+            if hosted_action is None:
+                return False
+            status = "No milestone selected"
+            return True
         evidence = data_source.poll()
         if (selection not in state.visible_targets or selection.key not in painted_milestones
                 or evidence.stale or evidence.status != "live"
                 or evidence.revision != painted_source_revision):
             status = "Milestone evidence changed"
             return True
+        milestone = painted_milestones[selection.key]
+        if hosted_action is not None:
+            try:
+                if key == "p":
+                    frame = studio_host_intents.pressure_frame(source_root, db_path, milestone)
+                    milestone = milestone | {"pressure_frame": frame}
+                if key == "f":
+                    quote = studio_counter_fork.quote(client, custody.workspace, pid, milestone)
+                    if quote is not None:
+                        milestone = milestone | {"fork_quote": quote}
+                request = studio_host_intents.begin(client, workspace_id, pid, painted_source_revision,
+                                                    milestone, hosted_action)
+                if (key == "p" or "fork_quote" in milestone) and request[2].get("resolved_seq") is None:
+                    pending = request
+                    status = approval_prompt(milestone)
+                    return True
+                result = studio_host_intents.finish(client, custody.workspace, pid, source_root, db_path, request)
+                label = result.get("refusal_code")
+                if label is None:
+                    if key == "b":
+                        label = "Brief stored"
+                    elif key == "p":
+                        label = "Pressure recorded"
+                    elif key == "f":
+                        label = "Restored pair complete"
+                    elif result["receipt"].get("attachment_status") == "queued_for_active_turn":
+                        label = "Queued for active turn"
+                    else:
+                        label = "Handoff staged"
+                status = f"{result.get('brief_claim', label.replace('_', ' '))} · #{result['seq']}"
+            except (OSError, Rejected, ValueError):
+                status = "Intent receipt unavailable"
+            return True
         try:
-            milestone = painted_milestones[selection.key]
             seq = _inspect_milestone(client, workspace_id, pid, selection.key,
                                      milestone, painted_source_revision)
         except OSError:

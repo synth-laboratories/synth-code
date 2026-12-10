@@ -460,6 +460,7 @@ def listen(
         "workspace": str(workspace),
         "token": token,
         "selection_capture": capture_selection,
+        "launcher": listener_launcher(launcher),
     }
     # Keep command and arguments separate. The token binds listener events to
     # this exact invocation when a listener is replaced for the same pane.
@@ -500,18 +501,12 @@ def listen(
     return {"session": session, "block": block, "stopped": True}
 
 
-def _select_trial(client: Client, session: str, block: str, url: str) -> dict:
-    match = _LINK.fullmatch(url)
-    if match is None:
-        raise RexLuaRefused(
-            "malformed_trial_uri", "link", "Expected a revision-pinned Synth trial URI"
-        )
-    run, trial, revision = match.groups()
+def verified_trial_fact(client: Client, run: str, trial: str, sequence: int) -> tuple[str, dict]:
+    """Resolve an exact trial coordinate through the listener's owned journal."""
     if run != client.run:
         raise RexLuaRefused(
             "foreign_run", "link", "Trial URI targets a different Synth Code run"
         )
-    sequence = int(revision)
     if sequence > 2**63 - 1:
         raise RexLuaRefused(
             "malformed_trial_uri", "link", "Trial revision is out of range"
@@ -545,6 +540,55 @@ def _select_trial(client: Client, session: str, block: str, url: str) -> dict:
             "link",
             "Revision does not belong to the linked trial",
         )
+
+    return source, body
+
+
+def _lab_initial_coordinate(client: Client, target: Any):
+    from .rex_lab import Coordinate
+
+    if target is not None:
+        coordinate = Coordinate.from_payload(target, stage="open")
+        verified_trial_fact(client, coordinate.run_id, coordinate.trial_id, coordinate.revision)
+        return coordinate
+
+    layout = client.send("ui_manage", action="observe", args={})["layout"]
+    selected = next((c["key"] for c in layout.get("cursors", ()) if c["channel"] == "trial"), None)
+    mounted = dict.fromkeys(mount["source_id"] for mount in layout.get("mounts", ()))
+    candidates = []
+    for source in mounted:
+        source_snapshot = client.send("source.snapshot", source=source)
+        state = source_snapshot.get("facts", {}).get("state") or {}
+        fact = state.get("fact") or {}
+        body = fact.get("payload")
+        sequence = state.get("seq")
+        if not isinstance(body, dict) or type(sequence) is not int:
+            continue
+        raw_trials = body.get("trials")
+        trial_ids = {
+            row["id"] for row in raw_trials if isinstance(row, dict) and isinstance(row.get("id"), str)
+        } if isinstance(raw_trials, list) else set()
+        if isinstance(body.get("trial_id"), str):
+            trial_ids.add(body["trial_id"])
+        for trial in trial_ids:
+            if selected is None or trial == selected:
+                candidates.append(Coordinate(client.run, trial, sequence))
+    if len(candidates) != 1:
+        raise RexLuaRefused("cursor_state_missing", "state", "Select a retained trial before opening the Rex lab")
+    coordinate = candidates[0]
+    verified_trial_fact(client, coordinate.run_id, coordinate.trial_id, coordinate.revision)
+    return coordinate
+
+
+def _select_trial(client: Client, session: str, block: str, url: str) -> dict:
+    match = _LINK.fullmatch(url)
+    if match is None:
+        raise RexLuaRefused(
+            "malformed_trial_uri", "link", "Expected a revision-pinned Synth trial URI"
+        )
+    run, trial, revision = match.groups()
+    sequence = int(revision)
+    source, _ = verified_trial_fact(client, run, trial, sequence)
 
     layout = client.send("ui_manage", action="observe", args={})
     view = _evidence_view(layout["layout"], run, source)
@@ -901,6 +945,7 @@ def bridge(
         LAB_BRIDGE_ACTIONS,
         REX_LAB_CONTRACT_SCHEMA,
         LabStateStore,
+        RexLabRefused,
         dispatch_lab_action,
     )
 
@@ -910,13 +955,30 @@ def bridge(
     ):
         run_digest = hashlib.sha256(str(binding["run"]).encode("utf-8")).hexdigest()
         store = LabStateStore(Path(binding["state"]) / f"{run_digest}.rex-lab.json")
-        return dispatch_lab_action(
-            store,
-            request,
-            session_id=session,
-            block_id=block,
-            expected_token=binding["token"] if "token" in request else None,
+        expected_token = binding["token"] if "token" in request else None
+        if "token" in request and request["token"] != expected_token:
+            raise RexLabRefused("stale_listener", "scope", "Stale Rex listener binding")
+        initial_active = None
+        if raw_action == "lab_open":
+            try:
+                store.read()
+            except RexLabRefused as error:
+                if error.code != "cursor_state_missing":
+                    raise
+                with Client(Path(binding["state"]), binding["run"], binding["version"]) as client:
+                    initial_active = _lab_initial_coordinate(client, request.get("target"))
+        receipt = dispatch_lab_action(
+            store, request, session_id=session, block_id=block,
+            expected_token=expected_token, initial_active=initial_active,
         )
+        if receipt["action"] in {"lab_open", "lab_compare"} and not receipt.get("idempotent_replay", False):
+            from .rex_lab_cli import _pane_specs_from_receipt
+
+            receipt = {**receipt, "layout_commands": _pane_specs_from_receipt(
+                receipt, session_id=session, block_id=block, state_dir=Path(binding["state"]),
+                cli_argv=binding.get("launcher") or listener_launcher(None),
+            )}
+        return receipt
     if request.get("action") == "select_tool":
         from .rex_tool_selection import stage_tool_click
 

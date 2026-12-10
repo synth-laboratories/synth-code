@@ -14,7 +14,6 @@ from synth_code.limits import LIMITS
 from synth_code_plugins._sdk.contracts import Health
 from synth_code_plugins._sdk.pack import SourcePublisher, load_pack
 from synth_code_plugins._sdk.records import COUNT, NUMBER, record, sequence, text
-from synth_code_plugins._sdk.research_overview import overview
 
 from .analyzer import MapHook, analyze_traces, classify_steps, compare_traces
 from .cache import AnalysisCache, CachedMapResult, make_cache_key
@@ -57,6 +56,7 @@ from .glyph_view import (
     present,
     register_tracepress_marks,
     render_report_text,
+    responsive,
 )
 from .normalize import redact_text
 from .reader import (
@@ -178,6 +178,28 @@ _CLUSTER = record(
     count=COUNT,
     severity=text(16),
 )
+_OPENED_STEP = record(
+    ("event", "kind", "step_index", "output"),
+    event=text(96),
+    kind=text(64),
+    step_index=COUNT,
+    output=text(320),
+    exit_code=NUMBER,
+)
+_STAGE = record(
+    ("name", "status", "processed", "total"),
+    name=text(16),
+    status=text(16),
+    processed=COUNT,
+    total=COUNT,
+)
+_OPENED_GRADER = record(
+    ("path", "status", "output"),
+    path=text(192),
+    status=text(32),
+    output=text(192),
+    native_grade=NUMBER,
+)
 _FINDING = record(
     ("id", "category", "status", "title", "step_uri", "line_number", "byte_offset"),
     id=text(64),
@@ -189,6 +211,9 @@ _FINDING = record(
     byte_offset=COUNT,
     native_grade=NUMBER,
     excerpt=text(160),
+    opened_step=_OPENED_STEP,
+    opened_grader=_OPENED_GRADER,
+    inspection_fault=text(64),
 )
 STATE = record(
     (
@@ -222,6 +247,8 @@ STATE = record(
     cache_hits=COUNT,
     cache_misses=COUNT,
     total_tokens=COUNT,
+    insufficient_model_evidence=COUNT,
+    stages=sequence(_STAGE, len(StageName)),
     finding_count=COUNT,
     critical_count=COUNT,
     clusters=sequence(_CLUSTER, DEFAULT_LIMITS.max_state_clusters),
@@ -233,5 +260,5 @@ PACK = load_pack(
     {"tracepress-state": STATE, "finding-key": text(64)},
     present,
     follow,
-    responsive=overview("tracepress-overview", present, layout),
+    responsive=responsive,
 )

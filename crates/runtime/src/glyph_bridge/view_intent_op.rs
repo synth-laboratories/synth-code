@@ -33,6 +33,7 @@ const SLUG_BYTES_MAX: usize = 128;
 const PANEL_ID_BYTES_MAX: usize = 64;
 const PAYLOAD_BYTES_MAX: usize = 16_384;
 const SHA256_HEX_LEN: usize = 64;
+const HANDOFF_BYTES_MAX: usize = 4 * 1024;
 
 /// Idempotent SQLite projection enforcing per-run `idempotency_key` custody uniqueness.
 pub(crate) const SCHEMA: &str = "
@@ -181,6 +182,8 @@ pub(crate) struct ResolveRequest {
     pub(crate) refusal_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) approval_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_seq: Option<i64>,
     #[serde(default)]
     pub(crate) receipt: JsonObject,
 }
@@ -226,6 +229,8 @@ struct ResolvedFact<'a> {
     refusal_code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_seq: Option<i64>,
     receipt: &'a JsonObject,
     resolution_sha256: &'a str,
 }
@@ -239,6 +244,8 @@ struct ResolvedDigestBasis<'a> {
     outcome: ViewIntentOutcome,
     refusal_code: Option<&'a str>,
     approval_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_seq: Option<i64>,
     receipt: &'a JsonObject,
 }
 
@@ -253,6 +260,8 @@ struct RecordReceipt<'a> {
     run_id: &'a str,
     payload_sha256: &'a str,
     seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_seq: Option<i64>,
     replayed: bool,
 }
 
@@ -340,19 +349,19 @@ pub(crate) fn record(db: &mut Connection, run: &str, request: &RecordRequest) ->
     let tier = request.action.approval_tier();
 
     let tx = db.transaction()?;
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<(String, i64, Option<i64>)> = tx
         .query_row(
-            "SELECT payload_sha256, received_seq FROM glyph_view_intents_v1
+            "SELECT payload_sha256, received_seq, resolved_seq FROM glyph_view_intents_v1
              WHERE run=?1 AND idempotency_key=?2",
             params![run, &request.idempotency_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (seq, replayed) = if let Some((prior_sha, prior_seq)) = existing {
+    let (seq, replayed, resolved_seq) = if let Some((prior_sha, prior_seq, resolved_seq)) = existing {
         if prior_sha != payload_sha256 {
             return Err(conflict(run, "view_intent_idempotency_payload_matches"));
         }
-        (prior_seq, true)
+        (prior_seq, true, resolved_seq)
     } else {
         let cause: i64 =
             tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [run], |r| r.get(0))?;
@@ -397,7 +406,7 @@ pub(crate) fn record(db: &mut Connection, run: &str, request: &RecordRequest) ->
                 seq,
             ],
         )?;
-        (seq, false)
+        (seq, false, None)
     };
     tx.commit()?;
     CommandReply::encoded(&RecordReceipt {
@@ -410,6 +419,7 @@ pub(crate) fn record(db: &mut Connection, run: &str, request: &RecordRequest) ->
         run_id: &request.run_id,
         payload_sha256: &payload_sha256,
         seq,
+        resolved_seq,
         replayed,
     })
 }
@@ -447,20 +457,21 @@ pub(crate) fn resolve(
         outcome: request.outcome,
         refusal_code: request.refusal_code.as_deref(),
         approval_digest: request.approval_digest.as_deref(),
+        approval_seq: request.approval_seq,
         receipt: &request.receipt,
     })?;
     let resolution_sha256 = sha256_hex(basis.get().as_bytes());
 
     let tx = db.transaction()?;
-    let prior: Option<(String, String, String, Option<i64>, Option<String>)> = tx
+    let prior: Option<(String, String, String, Option<i64>, Option<String>, i64, String)> = tx
         .query_row(
-            "SELECT intent_id, action, panel_id, resolved_seq, resolution_sha256
+            "SELECT intent_id, action, panel_id, resolved_seq, resolution_sha256, received_seq, payload_sha256
              FROM glyph_view_intents_v1 WHERE run=?1 AND idempotency_key=?2",
             params![run, &request.idempotency_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
         )
         .optional()?;
-    let Some((intent_id, action, panel_id, resolved_seq, prior_res_sha)) = prior else {
+    let Some((intent_id, action, panel_id, resolved_seq, prior_res_sha, received_seq, payload_sha)) = prior else {
         return Err(invalid(run, "view_intent_recorded_first"));
     };
     if intent_id != request.intent_id
@@ -468,6 +479,29 @@ pub(crate) fn resolve(
         || panel_id != request.panel_id
     {
         return Err(conflict(run, "view_intent_identity_matches_recorded"));
+    }
+    if resolved_seq.is_none()
+        && (request.approval_seq.is_some()
+            || request.approval_digest.is_some()
+            || (request.outcome != ViewIntentOutcome::Refused && request.action.requires_approval()))
+    {
+        let expected = sha256_hex(format!("glyph-view-intent-approval-v1:{payload_sha}:{received_seq}").as_bytes());
+        let approved = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM events e JOIN fact_metadata m USING (run, seq)
+                WHERE e.run=?1 AND e.seq=?2 AND e.cause=?3 AND e.kind='source.fact'
+                  AND json_extract(m.actor,'$.kind')='owner'
+                  AND json_extract(e.payload,'$.source')='native-research'
+                  AND json_extract(e.payload,'$.kind')='research.decision.recorded'
+                  AND json_extract(e.payload,'$.payload.id')=?4
+                  AND json_extract(e.payload,'$.payload.summary')=?5)",
+            params![run, request.approval_seq, received_seq, format!("glyph-approval-{expected}"), expected],
+            |row| row.get::<_, bool>(0),
+        )?;
+        check(
+            approved && request.approval_digest.as_deref() == Some(expected.as_str()),
+            "view_intent_owner_approval_required",
+        )?;
     }
     let (seq, replayed) = if let (Some(existing_seq), Some(existing_sha)) = (resolved_seq, prior_res_sha) {
         if existing_sha != resolution_sha256 {
@@ -487,6 +521,7 @@ pub(crate) fn resolve(
             outcome: request.outcome,
             refusal_code: request.refusal_code.as_deref(),
             approval_digest: request.approval_digest.as_deref(),
+            approval_seq: request.approval_seq,
             receipt: &request.receipt,
             resolution_sha256: &resolution_sha256,
         };
@@ -504,6 +539,53 @@ pub(crate) fn resolve(
                 kind_version: 1,
             },
         )?;
+        if let Some(packet) = request.receipt.get("turn_attachment") {
+            check(
+                request.action == ViewIntentAction::AskAgent
+                    && request.outcome == ViewIntentOutcome::Admitted,
+                "view_intent_attachment_requires_ask_agent",
+            )?;
+            let packet_bytes = serde_json::to_string(packet)?;
+            check(packet_bytes.len() <= HANDOFF_BYTES_MAX, "view_intent_attachment_size")?;
+            let packet: serde_json::Value = serde_json::from_str(&packet_bytes)?;
+            let original: serde_json::Value = serde_json::from_str(&tx.query_row(
+                "SELECT payload FROM events WHERE run=? AND seq=? AND kind=?",
+                params![run, received_seq, RECEIVED_KIND],
+                |row| row.get::<_, String>(0),
+            )?)?;
+            let turn = original["payload"]["handoff_turn"].as_str().unwrap_or_default();
+            check(
+                valid_slug(turn)
+                    && packet["payload"] == original["payload"]
+                    && packet["source_revision"] == original["source_revision"]
+                    && packet["intent_id"].as_str() == Some(request.intent_id.as_str())
+                    && packet["target"]["run_id"].as_str() == Some(run)
+                    && packet["action"].as_str() == Some(request.action.as_str())
+                    && packet["schema"].as_str() == Some("synth.glyph-handoff-packet.v1"),
+                "view_intent_attachment_custody",
+            )?;
+            let active = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t JOIN jobs j USING(run,id)
+                 WHERE t.run=? AND t.id=? AND t.role='core' AND t.result IS NULL
+                     AND j.phase IN ('running','awaiting_approval'))",
+                params![run, turn],
+                |row| row.get::<_, bool>(0),
+            )?;
+            check(active, "view_intent_attachment_turn_closed")?;
+            let pending = tx.query_row(
+                "SELECT COUNT(*) FROM glyph_turn_input_v1 WHERE run=? AND turn=? AND consumed IS NULL",
+                params![run, turn],
+                |row| row.get::<_, usize>(0),
+            )?;
+            check(
+                pending < engine_core::limits::STEP_INBOX_MESSAGES,
+                "view_intent_attachment_queue_full",
+            )?;
+            tx.execute(
+                "INSERT INTO glyph_turn_input_v1(run,turn,seq,message) VALUES(?,?,?,?)",
+                params![run, turn, seq, packet_bytes],
+            )?;
+        }
         tx.execute(
             "UPDATE glyph_view_intents_v1
              SET resolved_seq=?3, resolution_sha256=?4, outcome=?5

@@ -182,6 +182,9 @@ def build_viewer_argv(
     baseline: Coordinate | None = None,
     pack: str | None = None,
     source: Path | str | None = None,
+    session_id: str | None = None,
+    block_id: str | None = None,
+    pane_id: str | None = None,
 ) -> list[str]:
     """Build a strictly delimited argv sequence carrying validated lab coordinates."""
     if not cli_argv or not all(isinstance(w, str) and w and not _has_control_chars(w) for w in cli_argv):
@@ -207,12 +210,19 @@ def build_viewer_argv(
         "--state",
         resolved_state,
         "rex-view",
-        mode,
+        "studio" if mode == "studio" else "pane",
         "--width",
         str(width_cols),
         "--idempotency-key",
         idempotency_key,
     ]
+    if mode != "studio":
+        argv.extend(["--mode", mode])
+        if session_id is not None or block_id is not None:
+            session_id, block_id = _scope(session_id, block_id)
+            argv.extend(["--anchor-session", session_id, "--anchor-block", block_id])
+        if pane_id is not None:
+            argv.extend(["--pane-id", validate_identifier(pane_id, "pane_id", stage="layout")])
     if mode == "studio":
         assert pack is not None and source is not None
         argv.extend(["--pack", pack, "--source", str(source)])
@@ -290,6 +300,8 @@ def layout_plan(
     worker_ids: Sequence[str] = (),
     cli_argv: Sequence[str] = ("synth-code",),
     state_dir: Path = Path("state"),
+    receipt_idempotency_key: str | None = None,
+    receipt_pane_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Compute a deterministic responsive Rex layout plan across target terminal widths."""
     session_id, block_id = _scope(session_id, block_id)
@@ -342,6 +354,9 @@ def layout_plan(
     else:
         raise RexLabRefused("layout_not_applicable", "layout", f"Action {action.value!r} has no split layout")
 
+    if receipt_idempotency_key is not None:
+        idem = receipt_idempotency_key
+
     panes = []
     for idx, (role, raw_label, coord, pstatus, direction, mode, base) in enumerate(entries):
         label = fit_cells(raw_label, width_cols)
@@ -353,6 +368,9 @@ def layout_plan(
             width_cols=width_cols,
             idempotency_key=idem,
             baseline=base,
+            session_id=session_id,
+            block_id=block_id,
+            pane_id=receipt_pane_ids[idx] if receipt_pane_ids else None,
         )
         panes.append(
             {

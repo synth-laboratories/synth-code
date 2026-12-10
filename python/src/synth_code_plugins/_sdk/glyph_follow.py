@@ -22,6 +22,10 @@ from .contracts import Health
 __all__ = ("GlyphSourceError", "follow_glyph", "latest_run_snapshot", "producer_signature")
 
 _POLL_SECONDS = LIMITS.source_heartbeat_seconds / 10
+_DECLARATION_WAIT_SECONDS = (
+    LIMITS.script_launch_env_install_seconds_max + LIMITS.script_launch_timeout_seconds_max
+)
+_SCRIPT_TERMINAL = frozenset({"completed", "failed", "in_doubt", "cancelled"})
 
 
 class GlyphSourceError(ValueError):
@@ -33,13 +37,22 @@ def latest_run_snapshot(fold: dict[str, Any], workload: str, label: str) -> dict
     run = fold.get("run_id")
     if run is None:
         return None
-    if fold["records"][run]["body"].get("workload") != workload:
-        raise GlyphSourceError(f"Glyph run is not a {label}")
     kind = f"{workload}:progress"
-    snapshots = [
-        extension for extension in fold["extensions"]
-        if extension["subject"] == run and extension["kind"] == kind
-    ]
+    rows = [extension for extension in fold["extensions"] if extension["subject"] == run]
+    snapshots = [extension for extension in rows if extension["kind"] == kind]
+    record = fold["records"].get(run)
+    if record is None:
+        # script_launch's supervisor may publish preparation before the optimizer declares the run.
+        preparing = all(
+            extension["kind"] == "script:progress"
+            and extension["body"].get("lifecycle") not in _SCRIPT_TERMINAL
+            for extension in rows
+        )
+        if preparing and rows and not fold["records"]:
+            return None
+        raise GlyphSourceError(f"{label} Glyph run declaration is missing")
+    if record["body"].get("workload") != workload:
+        raise GlyphSourceError(f"Glyph run is not a {label}")
     if not snapshots:
         return None
     # The fold does not keep write order; the one producer's seq does.
@@ -68,14 +81,19 @@ def follow_glyph(
     path = Path(endpoint).resolve(strict=True)
     if not path.is_dir():
         raise GlyphSourceError(f"{label} endpoint must be a Glyph directory")
-    run = previous = signature = None
+    run = previous = signature = waiting_since = None
     heartbeat = 0.0
     remaining = polls
     while remaining is None or remaining > 0:
         current = producer_signature(path)
         # No producer file yet: the producer has not started its run.
-        if current and current != signature and (data := project_state(path)) is not None:
+        data = None
+        if current and current != signature:
+            data = project_state(path)
             signature = current
+            if run is None and waiting_since is None:
+                waiting_since = time.monotonic()
+        if data is not None:
             raw = json.dumps(data, sort_keys=True, allow_nan=False).encode()
             if len(raw) > payload_max:
                 raise GlyphSourceError(f"{label} snapshot exceeds the source byte bound")
@@ -89,6 +107,9 @@ def follow_glyph(
                 source.fact(f"{source.job_key}-{sha256(raw).hexdigest()[:32]}", data)
                 source.update(data)
                 previous = raw
+        if run is None and waiting_since is not None:
+            if time.monotonic() - waiting_since >= _DECLARATION_WAIT_SECONDS:
+                raise GlyphSourceError(f"{label} Glyph run declaration timed out")
         if run is not None and time.monotonic() >= heartbeat:
             source.health(Health.CONNECTED)
             heartbeat = time.monotonic() + LIMITS.source_heartbeat_seconds

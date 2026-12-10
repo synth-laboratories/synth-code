@@ -39,12 +39,14 @@ DELIVERY_UNCERTAIN_TITLE = DELIVERY_UNCERTAIN_LEAD
 _GLYPH_MOUNT = "glyph_mount"
 _HILLCLIMB_LAUNCH = "hillclimb_launch"
 _WORKSPACE_EVALUATE = "workspace_evaluate"
+_WORKSPACE_COMPARE = "workspace_compare"
 _ENABLE_PACK = "enable_pack"
 _SCRIPT_LAUNCH = "script_launch"  # lane:scriptlaunch SYN-6629
 _RESEARCH_APPROVALS = {
     _HILLCLIMB_LAUNCH: "paid spend",
     _GLYPH_MOUNT: "mount panel",
     _WORKSPACE_EVALUATE: "evaluate policy",
+    _WORKSPACE_COMPARE: "compare local policies",
     _ENABLE_PACK: "enable pack",
     _SCRIPT_LAUNCH: "run script",
 }
@@ -469,7 +471,12 @@ class ApprovalCard:
         if self.source_action == _READ_EXTERNAL:
             return read_external_lines(self.content)
         if self.before is None:
-            return [visible(line) for line in self.content.split("\n")]
+            proposed = [visible(line) for line in self.content.split("\n")]
+            if self.source_action == _REPLACE:
+                return ["Original revision unavailable", *proposed]
+            return proposed
+        if self.before == self.content:
+            return ["No changes to the original revision"]
         return [
             visible(line)
             for line in difflib.unified_diff(
@@ -503,6 +510,8 @@ class ApprovalCard:
         flag = f" · {CONTROL_FLAG}" if self.hidden else ""
         if self.fault is None and self.source_action == _WORKSPACE_EVALUATE:
             return evaluate_summary(self.content) + flag
+        if self.fault is None and self.source_action == _WORKSPACE_COMPARE:
+            return "Compare local policies on development and holdout" + flag
         if self.fault is None and self.source_action == _HILLCLIMB_LAUNCH:
             return launch_summary(self.content) + flag
         if self.fault is None and self.source_action == _GLYPH_MOUNT:
@@ -534,6 +543,21 @@ class ApprovalCard:
             pinned = [(name, self.argument(field)) for name, field in _EVALUATE_INPUTS]
             if all(digest is not None for _, digest in pinned):
                 return [visible(f"{name} · sha256 {digest[:HASH_SHOWN]}…") for name, digest in pinned]
+        if self.fault is None and self.source_action == _WORKSPACE_COMPARE:
+            try:
+                scope = json.loads(self.content)["arguments"]
+                limits = ("development_pairs", "heldout_pairs", "max_trials", "max_wall_seconds")
+                if scope["max_cost_usd_micros"] == 0 and all(type(scope[key]) is int for key in limits):
+                    return [
+                        f"Development {scope['development_pairs']} pairs · holdout {scope['heldout_pairs']} pairs",
+                        f"Max {scope['max_trials']} trials · {scope['max_wall_seconds']} s · $0",
+                        *[visible(f"{label} · sha256 {digest[:HASH_SHOWN]}…") for label, key in (
+                            ("Baseline", "baseline_sha256"), ("Candidate", "candidate_sha256"),
+                            ("Evaluator", "evaluator_sha256"),
+                        ) if (digest := self.argument(key)) is not None],
+                    ]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
         if (
             self.fault is None
             and self.source_action == _GLYPH_MOUNT

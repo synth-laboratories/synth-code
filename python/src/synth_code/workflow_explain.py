@@ -9,6 +9,7 @@ from time import time
 from typing import Any
 
 from .limits import LIMITS
+from .workflow_native import explain_native_review, native_review_overlay
 from .workflow_runtime import (
     AdmissionStatus,
     CommittedEvent,
@@ -41,7 +42,9 @@ __all__ = [
     "adopt_previewed_revision",
     "diff_revisions",
     "explain_event",
+    "explain_native_review",
     "explain_run_record",
+    "native_review_overlay",
     "preview_revision_pair",
     "request_alternative_run",
     "revert_to_revision",

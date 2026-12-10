@@ -17,7 +17,7 @@ from synth_code.view_intent import (
     ViewIntent,
     ViewIntentRouter,
 )
-from synth_code.views import Density, Metric, Metrics, Pill, Table, TableRow
+from synth_code.views import Density, Metric, Metrics, Pill, Style, StyledLine, Table, TableRow
 from synth_code.views.comparison import comparison_lines
 from synth_code.views.primitives import render_content
 from synth_code.visuals_registry import VisualEntry, VisualsRegistry
@@ -38,6 +38,8 @@ from .eval_schemas import (
     validate_eval_board,
 )
 from .host_proxy import GlyphHostMCPProxy
+from .optimizer_resources import project_optimizer_resources
+from .resource_views import render_resource_spec
 from .recipe_host import (
     SAVED_VIEW_SCHEMA,
     STUDIO_VIEW_SCHEMA,
@@ -150,6 +152,19 @@ _AR_SNAPSHOTS.update(ar_single=validate_ar_single, ar_swarm=validate_ar_swarm)  
 
 def present(view, fact, frame, selected, *, highlight_measurement=False):
     data = fact | frame
+    if view == "glyph-local-review":
+        review = data.get("local_review")
+        if not review:
+            return Pill("Local development review", "Unavailable")
+        rows = []
+        withdrawn = set(review["withdrawn_seeds"])
+        for pair in review["pairs"]:
+            iron = " → ".join("yes" if attained else "no" for attained in pair["iron"])
+            baseline, candidate = pair["reward"]
+            seed = pair["seed"]
+            label = f"{seed} · withdrawn" if seed in withdrawn else seed
+            rows.append(TableRow((label, str(baseline), str(candidate), iron), key=seed))
+        return Table(("Seed", "Baseline", "Candidate", "Iron"), tuple(rows))
     if view == "glyph-pill":
         ended = data.get("ended", "—")
         planned = data.get("planned", "—")
@@ -181,6 +196,28 @@ def present(view, fact, frame, selected, *, highlight_measurement=False):
 
 
 def responsive(view, fact, frame, context):
+    if view == "glyph-local-review" and (review := (fact | frame).get("local_review")):
+        state = review["input_status"].replace("_", " ")
+        verdict = review["verdict"].replace("_", " ")
+        decision = review["decision"].replace("_", " ")
+        summary = [
+            StyledLine("Local development review", Style.HEADING),
+            StyledLine(f"{verdict} · {state}"),
+            StyledLine(f"Decision · {decision}"),
+        ]
+        yield from summary[:context.rows]
+        if context.rows > len(summary):
+            yield from render_content(
+                present(view, fact, frame, context.selected_key),
+                replace(context, rows=context.rows - len(summary)),
+            )
+        return
+    if view == "glyph-resources":
+        yield from islice(
+            render_resource_spec(fact | frame, context, compact=context.density is Density.COMPACT),
+            context.rows,
+        )
+        return
     if view == "glyph-evidence":
         data = fact | frame
         yield from render_evidence(data, context)
@@ -219,7 +256,10 @@ def responsive(view, fact, frame, context):
 
 def read_board(path, *, required_workload=None):
     path = Path(path)
-    profile, data = project_board(path, required_workload=required_workload)
+    profile, data = project_board(
+        path, required_workload=required_workload, include_resource_receipt=True
+    )
+    resource_receipt = data.pop("resource_receipt", None)
     if "hillclimb" in data:
         progress = data["hillclimb"]
         history_keys = _OPTIMIZER_HISTORY["properties"]
@@ -274,6 +314,10 @@ def read_board(path, *, required_workload=None):
             validate(data["run"], data[key])
     if "eval" in data:
         validate_eval_board(data["run"], data["eval"])
+    if resource_receipt is not None:
+        projected = project_optimizer_resources(data, resource_receipt)
+        if projected is not None:
+            data["resource_view"] = projected.to_dict()
     return {"spec": read_spec(path, profile), **data}
 
 
@@ -293,6 +337,7 @@ def follow(source, endpoint, *, required_workload=None):
             payload.pop("episode_steps", None)
             payload.pop("map_rollout", None)
             payload.pop("trial_maps", None)
+            payload.pop("resource_view", None)
         if previous is None:
             source.bind_job(payload["run"], {"run": payload["run"]})
             source.health(Health.CONNECTED)
@@ -555,6 +600,8 @@ _BOARD_SCHEMA_V2 = {
         "episode_steps": {"type": "object"},
         "map_rollout": text(95),
         "trial_maps": {"type": "object"},
+        "local_review": {"type": "object"},
+        "resource_view": {"type": "object"},
     },
 }
 

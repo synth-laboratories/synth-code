@@ -11,13 +11,12 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .glyph_progress import OptimizerRun
+from .glyph_progress import Lifecycle, OptimizerRun
 from .limits import LIMITS
 from .managed_runs import (
     ManagedRunError,
     ManagedRunErrorCode,
     ManagedRunRecord,
-    ManagedRunState,
     discover_river_readonly,
 )
 
@@ -147,31 +146,18 @@ def publish(observation: RunObservation, glyph: Path | None = None) -> dict:
     producer = OptimizerRun.at(
         glyph, _WORKLOAD, run_body={"provider": record.provider.value}
     )
+    measurements = [
+        (f"{record.provider.value}.{item.unit.value}.{item.name}", item.value, item.unit.value)
+        for item in record.measurements
+        if item.value is not None and item.value <= _EXACT_GLYPH_INTEGER_MAX
+    ]
+    if record.cost_usd_micros is not None and record.cost_usd_micros <= _EXACT_GLYPH_INTEGER_MAX:
+        measurements.append((f"{record.provider.value}.cost_usd_micros", record.cost_usd_micros, "usd_micros"))
+    lifecycle = Lifecycle(record.state.value)
+    if record.reason_code is not None or lifecycle is Lifecycle.FAILED:
+        data["reason"] = record.reason_code or "provider_reported_failure"
     try:
-        producer.start(data)
-        for measurement in record.measurements:
-            if (
-                measurement.value is not None
-                and measurement.value <= _EXACT_GLYPH_INTEGER_MAX
-            ):
-                producer.measure(
-                    f"{record.provider.value}.{measurement.unit.value}.{measurement.name}",
-                    measurement.value,
-                    measurement.unit.value,
-                )
-        if (
-            record.cost_usd_micros is not None
-            and record.cost_usd_micros <= _EXACT_GLYPH_INTEGER_MAX
-        ):
-            producer.measure(
-                f"{record.provider.value}.cost_usd_micros",
-                record.cost_usd_micros,
-                "usd_micros",
-            )
-        if record.state is ManagedRunState.COMPLETED:
-            producer.complete(data)
-        elif record.state is ManagedRunState.FAILED:
-            producer.fail(data, "provider_reported_failure")
+        producer.replay_snapshot(lifecycle, data, measurements)
     finally:
         producer.close()
     return {"glyph_run": str(producer.run_id), **data}

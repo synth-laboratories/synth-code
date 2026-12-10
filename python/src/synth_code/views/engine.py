@@ -65,7 +65,6 @@ _RETAINED_HARBOR_STATUSES = frozenset(
 def _retained_result(mount: ViewMount, content: Content | None) -> bool:
     # Every view of a finished campaign or Harbor job shows the same durable fact: a terminal
     # source stops changing by design, so no view badges it stale or unavailable (live16-gepa11).
-    del mount
     if not isinstance(content, Payload):
         return False
     if content.plugin == "harbor":
@@ -75,6 +74,8 @@ def _retained_result(mount: ViewMount, content: Content | None) -> bool:
         )
     if content.plugin != "glyph" or not content.fact.get("run"):
         return False
+    if mount.view_id == "glyph-local-review" and content.fact.get("status") == "completed":
+        return isinstance(content.fact.get("local_review"), Mapping)
     progress = content.fact.get("hillclimb")
     if isinstance(progress, Mapping):
         lifecycle = progress.get("lifecycle")
@@ -249,7 +250,9 @@ class ViewEngine:
             if len(wrapped) < rows:
                 criterion = tuple(StyledLine(line, Style.HEADING) for line in wrapped)
                 rows -= len(criterion)
-        if mount.tier_columns is None and mount.comparison is None and not (mount.review_criterion or mount.review_checks):
+        if mount.tier_columns is None and mount.comparison is None and not (
+            mount.review_criterion or mount.review_checks or mount.inspecting_comparison
+        ):
             context = RenderContext(placement.density, placement.columns, rows, selected)
         else:
             context = TieredRenderContext(
@@ -261,6 +264,7 @@ class ViewEngine:
                 mount.comparison,
                 review_criterion=mount.review_criterion,
                 review_checks=mount.review_checks,
+                inspecting=mount.inspecting_comparison,
             )
         renderer = self._renderers.get(mount.view_id, render_content)
         frame_ir: Mapping[str, Any] | None = None

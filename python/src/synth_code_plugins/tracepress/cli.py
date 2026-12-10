@@ -15,13 +15,18 @@ from typing import TextIO
 from .analyzer import analyze_traces, compare_traces
 from .contracts import (
     DEFAULT_LIMITS,
+    AnalysisReport,
     AnalysisScope,
+    Finding,
     OversizePolicy,
     StepRef,
+    StepWindow,
     TracePressError,
+    TracePressErrorCode,
 )
 from .glyph_view import build_glyph_payload, pack_state_payload, render_report_text
-from .reader import open_step
+from .reader import open_step, read_trace_file
+from .redact import clip_text, redact_text
 
 __all__ = ("build_parser", "main")
 
@@ -36,10 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     an = sub.add_parser("analyze", help="Analyze saved trace files or run directories.")
     an.add_argument("targets", nargs="+", help="Trace files or directories inside --root.")
     an.add_argument("--root", required=True, help="Authoritative scope root directory.")
-    an.add_argument("--model", default=None, help="Optional model label (OpenRouter forbidden).")
+    an.add_argument("--model", default=None, help="Model to use for an explicitly authorized provider route.")
     an.add_argument("--provider", default="synth-local-offline", help="Synth Code provider route.")
+    an.add_argument("--max-model-calls", type=int, help="Explicit cap for the hosted model pass.")
     an.add_argument("--prompt-version", default="v1", help="Prompt/spec version for cache keying.")
     an.add_argument("--cache-dir", default=None, help="Directory for content-addressed map cache.")
+    an.add_argument("--open-finding", type=int, help="Open the cited step for this one-based finding number.")
     an.add_argument("--format", choices=("json", "text", "glyph"), default="json")
     an.add_argument("--glyph-inactive", action="store_true", help="Emit degraded plain-text payload.")
     an.add_argument("--stale-after-seconds", type=float, default=None)
@@ -71,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _write_snapshot(destination: Path, payload: dict[str, object]) -> None:
     encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True).encode("utf-8")
+    if len(encoded) > DEFAULT_LIMITS.max_state_payload_bytes:
+        raise TracePressError(
+            TracePressErrorCode.FILE_TOO_LARGE, destination.name, "TracePress snapshot exceeds the source byte bound.",
+        )
     parent = destination.parent.resolve(strict=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tp-snap-", suffix=".tmp", dir=parent)
     tmp_path = Path(tmp_name)
@@ -88,6 +99,69 @@ def _write_snapshot(destination: Path, payload: dict[str, object]) -> None:
 
 def _dump_json(stream: TextIO, payload: object) -> None:
     stream.write(json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + "\n")
+
+
+def _open_verified_finding(
+    finding: Finding, report: AnalysisReport, scope: AnalysisScope, *, context_window: int = 2,
+) -> StepWindow:
+    step_ref = finding.step_ref
+    window = open_step(step_ref, root_dir=scope.root_dir, limits=scope.limits, context_window=context_window)
+    source = next((row for row in report.coverage if row.path == step_ref.trace_path), None)
+    if source is None or source.content_sha256 != window.source_sha256:
+        raise TracePressError(
+            TracePressErrorCode.STEP_NOT_FOUND, step_ref.uri(), "Trace bytes changed after analysis.",
+        )
+    return window
+
+
+def _inspection_snapshot(
+    report: AnalysisReport, scope: AnalysisScope, opened: StepWindow | None,
+) -> dict[str, object]:
+    snapshot = pack_state_payload(report, limits=scope.limits)
+    report_rows = report.findings[:scope.limits.max_state_findings]
+    if not report_rows:
+        return snapshot
+    rows = snapshot["findings"]
+    coverage = {source.path: source.content_sha256 for source in report.coverage}
+    graders: dict[str, dict[str, object]] = {}
+    for finding, row in zip(report_rows, rows, strict=True):
+        try:
+            window = opened if opened is not None and opened.target_ref == finding.step_ref else (
+                _open_verified_finding(finding, report, scope, context_window=0)
+            )
+        except TracePressError as error:
+            row["inspection_fault"] = error.code.value
+            continue
+        record = window.target_record
+        row["opened_step"] = {
+            "event": clip_text(window.target_ref.event_id or "", 96),
+            "kind": clip_text(record["kind"], 64),
+            "step_index": window.target_ref.step_index,
+            "output": clip_text(record["error"] or record["text"] or record["preview"], 320),
+            "exit_code": record["exit_code"],
+        }
+        path = finding.grader_evidence_ref
+        if path is None or coverage.get(path) is None:
+            continue
+        if path not in graders:
+            try:
+                grader = read_trace_file(scope.root_dir, path, limits=scope.limits)
+                if (grader.content_sha256 != coverage[path] or grader.source_format != "harbor_result"
+                        or len(grader.steps) != 1):
+                    raise TracePressError(
+                        TracePressErrorCode.STEP_NOT_FOUND, path, "Grader bytes changed after analysis.",
+                    )
+                observed, = grader.steps
+                detail = redact_text(observed.error or "")[0]
+                graders[path] = {
+                    "path": clip_text(path, 192), "status": clip_text(observed.status or "", 32),
+                    "output": clip_text(detail, 192), "native_grade": grader.native_grade,
+                }
+            except TracePressError:
+                graders[path] = {}
+        if graders[path]:
+            row["opened_grader"] = graders[path]
+    return snapshot
 
 
 def _run_analyze(args: argparse.Namespace, stdout: TextIO) -> int:
@@ -111,15 +185,31 @@ def _run_analyze(args: argparse.Namespace, stdout: TextIO) -> int:
         fail_on_missing=args.fail_on_missing,
     )
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
-    report = analyze_traces(scope, cache_dir=cache_dir)
+    report = analyze_traces(scope, cache_dir=cache_dir, max_model_calls=args.max_model_calls)
+    step_window = None
+    if args.open_finding is not None:
+        index = args.open_finding - 1
+        if not 0 <= index < len(report.findings):
+            raise TracePressError(
+                TracePressErrorCode.STEP_NOT_FOUND, str(args.open_finding),
+                "Finding number is outside this report.",
+            )
+        step_window = _open_verified_finding(report.findings[index], report, scope)
     if args.snapshot_out:
-        _write_snapshot(Path(args.snapshot_out), pack_state_payload(report, limits=limits))
+        _write_snapshot(Path(args.snapshot_out), _inspection_snapshot(report, scope, step_window))
     if args.format == "text":
         stdout.write(render_report_text(report, glyph_active=not args.glyph_inactive))
+        if step_window is not None:
+            stdout.write(f"\nStep {step_window.target_ref.uri()}\n{step_window.target_record['preview']}\n")
     elif args.format == "glyph":
-        _dump_json(stdout, build_glyph_payload(report, glyph_active=not args.glyph_inactive))
+        _dump_json(stdout, build_glyph_payload(
+            report, glyph_active=not args.glyph_inactive, step_window=step_window,
+        ))
     else:
-        _dump_json(stdout, report.to_dict())
+        payload = report.to_dict()
+        if step_window is not None:
+            payload["selected_step"] = step_window.to_dict()
+        _dump_json(stdout, payload)
     return 0
 
 

@@ -238,7 +238,9 @@ pub(crate) fn propose(
         bytes <= MAX_EDIT_BYTES,
         DomainRefusalCode::EditTooLarge.limit(Some(run), "edit_bytes_lte", MAX_EDIT_BYTES, bytes)
     );
-    if action.is_research() {
+    if !(action == Action::WorkspaceCompare && matches!(&origin, ProposalOrigin::Owner))
+        && action.is_research()
+    {
         ensure!(
             matches!(&origin, ProposalOrigin::Turn { actor, .. } if *actor == "core"),
             code.required(Some(run), "research_effect_requires_core_turn")
@@ -309,7 +311,10 @@ pub(crate) fn propose(
     // Execution re-checks the pin, covering a change between approval and the write.
     if let (ProposalOrigin::Turn { .. }, Some(pin)) = (&origin, &before) {
         let (directory, leaf) = crate::files::target(&name)?;
-        crate::files::ensure_revision(&directory, &leaf, pin)?;
+        let original = crate::files::read_revision(&directory, &leaf, pin)?;
+        if action == Action::Replace {
+            crate::blobs::put(transaction, run, &original)?;
+        }
     }
     let seq: u64 = transaction.query_row(
         "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE run=?",

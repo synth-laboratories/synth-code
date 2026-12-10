@@ -48,6 +48,7 @@ from .edition import (
     EditionUnavailable,
     Feature,
     SubagentsPack,
+    feature_available,
     require_feature,
     side_agents_available,
 )
@@ -797,8 +798,14 @@ def _run_terminal(
                     if active_mode is None and not panels.focused
                     else []
                 )
-            if key == curses.KEY_F6 and last_workflow_inspection and active_mode is None:
-                overlay, overlay_command, detail_offset = last_workflow_inspection, "Workflow inspection", 0
+            if key == curses.KEY_F6 and active_mode is None:
+                if selected and pending is None and client.viewer is None and feature_available(Feature.REVIEW_WORKFLOW):
+                    from .workflow_explain import native_review_overlay
+
+                    pending = submit_waking(native_review_overlay, client, selected, journal.cursor)
+                    pending_command = "Workflow inspection"
+                elif last_workflow_inspection:
+                    overlay, overlay_command, detail_offset = last_workflow_inspection, "Workflow inspection", 0
                 continue
             if key == 12:
                 force_redraw = True

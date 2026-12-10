@@ -188,6 +188,7 @@ def read_sidecar_readonly(
     if target.suffix.lower() in (".jsonl", ".ndjson"):
         rows: list[dict[str, Any]] = []
         units: dict[str, str] = {}
+        schema_fields: set[str] = set()
         rec_id = f"rec-{digest[:12]}"
         max_cur = 0
         for line_no, line in enumerate(text.splitlines(), 1):
@@ -208,6 +209,12 @@ def read_sidecar_readonly(
             if isinstance(ev.get("units"), Mapping):
                 units.update({str(k): _clean_text(v, f"units[{k}]", allow_empty=True) for k, v in ev["units"].items()})
             if ev.get("kind") == "schema":
+                declared = ev.get("schema_fields", [])
+                if not isinstance(declared, list) or len(declared) > 256:
+                    raise RecipeHostError("invalid_schema_fields", f"{target}:{line_no}: invalid schema fields")
+                schema_fields.update(_ident(field, "schema_fields") for field in declared)
+                if len(schema_fields) > 256:
+                    raise RecipeHostError("invalid_schema_fields", "too many schema fields")
                 continue
             body = ev["body"] if isinstance(ev.get("body"), Mapping) else ev
             rows.append({k: v for k, v in body.items() if k != "units"})
@@ -215,6 +222,7 @@ def read_sidecar_readonly(
             "recording_id": rec_id,
             "cursor": max_cur if cursor is None else cursor,
             "units": units,
+            "schema_fields": sorted(schema_fields),
             "rows": rows,
             "source_sha256": digest,
             "source_file": os.fspath(target),
@@ -1007,5 +1015,3 @@ class HostPreviewReceipt:
     receipt_sha256: str
     mark_kind: str | None = None
     view_kind: str = "recipe"
-
-

@@ -23,7 +23,7 @@ from . import downloaded_extensions
 from .extension_downloads import DownloadRefused
 from .limits import LIMITS
 
-__all__ = ("CATALOG", "download", "installed", "load")
+__all__ = ("CATALOG", "download", "installed", "load", "owner_view")
 
 # The engine admits only these reviewed source identities. A pack file can describe
 # a view and guide but cannot add Python entrypoints, tools, or process permissions.
@@ -130,6 +130,26 @@ def load(name: str) -> Pack:
         follow=_follow,
         launch_receipts=False,
     )
+
+
+def owner_view(registration, source: str, view: str) -> Pack | None:
+    """Resolve the reviewed local card from an authenticated native registration."""
+    name = registration.get("plugin")
+    if name not in CATALOG or registration.get("source") != source:
+        return None
+    pack = load(name)
+    declared = pack.manifest.sources[0]
+    if (
+        view not in registration.get("views", ())
+        or view not in {item.id for item in pack.manifest.views}
+        or (
+            registration.get("dialect"),
+            registration.get("dialect_version"),
+            registration.get("schema_ref"),
+        ) != (declared.dialect, declared.dialect_version, declared.schema_ref)
+    ):
+        return None
+    return pack
 
 
 def _present(view, fact, frame, selected):

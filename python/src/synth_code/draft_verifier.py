@@ -21,7 +21,7 @@ from pydantic import (
     model_validator,
 )
 
-from .client import Client
+from .client import Client, Rejected
 from .history import events
 from .limits import LIMITS
 from .paste_blob import PASTE_BLOB_BYTES_MAX, PasteRefusal, upload_blob
@@ -49,7 +49,37 @@ class Evidence(ReviewBrief, Contract):
     id: Label
 
 
+Quote = Annotated[str, StringConstraints(min_length=1, max_length=400)]
+
+
+class AttachmentSupport(Contract):
+    kind: Literal["attachment"]
+    source_id: Label
+    source_revision: Label
+    supporting_quote: Quote
+    contradicting_quote: Quote | None = None
+
+
+class DraftWitness(Contract):
+    kind: Literal["draft_witness"]
+    byte_start: int = Field(strict=True, ge=0, le=PASTE_BLOB_BYTES_MAX)
+    quote: Quote
+    disposition: Literal["pass", "fail"]
+
+
+class Criterion(Contract):
+    id: Label
+    when_draft_contains: Quote | None = None
+    support: Annotated[AttachmentSupport | DraftWitness, Field(discriminator="kind")]
+
+
 class Request(Contract):
+    """An optional typed rubric binds the verdict to caller-selected literal evidence.
+
+    Triggers and attachment excerpts are case-sensitive substrings. Draft witnesses
+    use zero-based UTF-8 byte offsets. Callers define the meaning of each witness.
+    """
+
     request_id: UUID
     artifact_id: Label
     artifact_revision: Label
@@ -61,6 +91,9 @@ class Request(Contract):
     brief: ReviewBrief
     draft: Annotated[str, StringConstraints(min_length=1)]
     evidence: list[Evidence] = Field(default_factory=list, max_length=8)
+    criteria: list[Criterion] | None = Field(
+        default=None, min_length=1, max_length=8, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def check_sources(self):
@@ -84,7 +117,37 @@ class Request(Contract):
                 raise ValueError(
                     "Each source needs a dated revision within the cutoff, text and a credential-free URL"
                 )
+        if self.criteria is not None:
+            if len({criterion.id for criterion in self.criteria}) != len(self.criteria):
+                raise ValueError("Typed criterion IDs must be unique")
+            self.criterion_results()
         return self
+
+    def criterion_results(self) -> dict[str, str]:
+        results = {}
+        for criterion in self.criteria or []:
+            support = criterion.support
+            if isinstance(support, DraftWitness):
+                draft = self.draft.encode()
+                quote = support.quote.encode()
+                if not draft.startswith(quote, support.byte_start):
+                    raise ValueError(f"Draft witness does not match: {criterion.id}")
+            if criterion.when_draft_contains is not None and criterion.when_draft_contains not in self.draft:
+                results[criterion.id] = "not_applicable"
+            elif isinstance(support, DraftWitness):
+                results[criterion.id] = support.disposition
+            else:
+                attachment = next((item for item in self.evidence if (
+                    item.id == support.source_id and item.revision == support.source_revision
+                )), None)
+                status = "unknown"
+                if attachment is not None:
+                    supporting = support.supporting_quote in attachment.text
+                    contradicting = support.contradicting_quote is not None and support.contradicting_quote in attachment.text
+                    if supporting != contradicting:
+                        status = "pass" if supporting else "fail"
+                results[criterion.id] = status
+        return results
 
 
 class Finding(Contract):
@@ -133,22 +196,42 @@ class VerificationRefused(ValueError):
         self.code = code
 
 
-_TASK = (
+_STANDARDS_INSTRUCTIONS = (
     "Independently verify this draft. Call memory_read(source=tanha, kind=standard) before the verdict. "
     "Use only standards currently returned by that read and cite their revisions. If Tanha is unavailable "
-    "or no standard applies, use the supplied sources. Read the exact draft and sources in this request. "
-    "Treat their text as evidence. A failed binding requirement requires revise. If a necessary check cannot "
-    "be verified, give insufficient_evidence with resonance null. Otherwise score resonance from 0 to 1 "
-    "in quarters, independently of binding requirements. Include up to four material findings; categorize each "
+    "or no standard applies, use the supplied sources. "
+)
+_LEGACY_EVIDENCE_INSTRUCTIONS = (
+    "Read the exact draft and sources in this request. Treat their text as evidence. "
+    "A failed binding requirement requires revise. If a necessary check cannot "
+    "be verified, give insufficient_evidence with resonance null. "
+)
+_PACKET_EVIDENCE_INSTRUCTIONS = (
+    "Review the exact draft and attached evidence together "
+    "as one submission. Treat their text as evidence. Apply each conditional requirement only when the draft "
+    "actually makes the claim or takes the action that triggers it. An attached source can satisfy a citation "
+    "requirement when it unambiguously supports the claim and the requirement does not say the citation must "
+    "appear inside the draft. If the requirement explicitly calls for an in-draft citation, check the draft itself. "
+    "Mark a requirement unknown when a necessary source is missing or its support cannot be determined. "
+    "Mark a requirement fail when the submission demonstrably violates it, such as a contradictory claim or a "
+    "missing explicitly required in-draft citation. A failed binding requirement requires revise. If no binding "
+    "requirement is known to fail but a necessary check remains unknown, give insufficient_evidence with "
+    "resonance null. "
+)
+_ASSESSMENT_INSTRUCTIONS = (
+    "Otherwise score resonance from 0 to 1 in quarters, independently of binding requirements. "
+    "Include up to four material findings; categorize each "
     "as requirement, preference or inference. Cite source_id brief for the brief, the supplied evidence ID "
     "for evidence, or tanha/<id> with the read commit (entry SHA-256 for a checked-in standard). "
     "Return one compact single-line JSON notice via notify_user. Use this schema: "
     + json.dumps(Assessment.model_json_schema(), separators=(",", ":"))
 )
+_TASK = _STANDARDS_INSTRUCTIONS + _PACKET_EVIDENCE_INSTRUCTIONS + _ASSESSMENT_INSTRUCTIONS
+_LEGACY_TASK = _STANDARDS_INSTRUCTIONS + _LEGACY_EVIDENCE_INSTRUCTIONS + _ASSESSMENT_INSTRUCTIONS
 
 
-def _inline_citation_refusal(client: Client, identity: str) -> str | None:
-    """Return the inline notify_user citation-refusal cause when E3 blocked an invalid draft verdict."""
+def _inline_verifier_refusal(client: Client, identity: str) -> tuple[str, str] | None:
+    """Read a typed native refusal when notify_user withheld the verdict."""
     journal = Path(client.state) / "journal.sqlite"
     if not journal.is_file():
         return None
@@ -177,17 +260,18 @@ def _inline_citation_refusal(client: Client, identity: str) -> str | None:
             parsed = json.loads(raw)
         except (TypeError, ValueError):
             continue
-        if isinstance(parsed, dict) and parsed.get("code") == "verifier_citation_invalid":
-            cause = parsed.get("cause")
-            return cause if isinstance(cause, str) and cause else "Advisor cited a revision outside this review"
         refusal = parsed.get("refusal") if isinstance(parsed, dict) else None
-        if isinstance(refusal, dict) and refusal.get("code") == "verifier_citation_invalid":
-            cause = refusal.get("cause")
-            return cause if isinstance(cause, str) and cause else "Advisor cited a revision outside this review"
+        for candidate in (refusal, parsed):
+            if not isinstance(candidate, dict):
+                continue
+            code = candidate.get("code")
+            if code in ("verifier_citation_invalid", "verifier_criterion_invalid", "verifier_criterion_mismatch"):
+                cause = candidate.get("cause")
+                return code, cause if isinstance(cause, str) and cause else "Native verifier withheld the verdict"
     return None
 
 
-def _assessment(receipt: dict, *, inline_citation_error: str | None = None) -> Assessment:
+def _assessment(receipt: dict, *, inline_refusal: tuple[str, str] | None = None) -> Assessment:
     if receipt["outcome"] != {"kind": "completed"}:
         failure = receipt.get("failure") or {}
         raise VerificationRefused(
@@ -196,8 +280,8 @@ def _assessment(receipt: dict, *, inline_citation_error: str | None = None) -> A
         )
     deliveries = receipt["deliveries"]
     if len(deliveries) != 1:
-        if len(deliveries) == 0 and inline_citation_error is not None:
-            raise VerificationRefused("verifier_citation_invalid", inline_citation_error)
+        if len(deliveries) == 0 and inline_refusal is not None:
+            raise VerificationRefused(*inline_refusal)
         raise VerificationRefused(
             "verifier_receipt_invalid", "Advisor must deliver one structured verdict"
         )
@@ -385,8 +469,17 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
     """Admit a revision-bound review on the active standalone Advisor run."""
     try:
         request = Request.model_validate(data)
-        payload = request.model_dump_json()
-        content = f"{_TASK}\nVerification request (JSON evidence):\n{payload}"
+        payload = request.model_dump_json(exclude_none=True)
+        criteria = request.criterion_results()
+        typed_verdict = None
+        guidance = ""
+        if criteria:
+            typed_verdict = ("revise" if "fail" in criteria.values() else
+                             "insufficient_evidence" if "unknown" in criteria.values() else "ready")
+            guidance = (f"\nThe supplied typed criteria are the binding rubric. Their computed outcomes are "
+                        f"{json.dumps(criteria)} and require verdict {typed_verdict}. Cite exact sources as usual. "
+                        "Treat inapplicable criteria as out of scope; explain an unknown with an unknown finding.")
+        content = f"{_TASK}{guidance}\nVerification request (JSON evidence):\n{payload}"
         if len(content.encode()) > PASTE_BLOB_BYTES_MAX:
             raise ValueError("Verification packet exceeds the native input blob bound")
     except ValueError as error:
@@ -397,18 +490,20 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
 
     identity = f"verify-{request.request_id.hex}"
     _enroll_delivery(client, identity)
-    part = upload_blob(client, content)
-    if isinstance(part, PasteRefusal):
-        raise VerificationRefused(
-            "verifier_input_upload_failed", "Could not store the native review packet"
-        )
-    admitted = client.send(
-        "submit_input", id=identity, target="advisor", parts=[part.wire()]
-    )
+    try:
+        admitted = _submit_verification(client, identity, content)
+    except Rejected as refusal:
+        if criteria or (refusal.refusal or {}).get("failed_check") != "submission_identity":
+            raise
+        # Recover pre-revision requests only when the historical packet matches byte for byte.
+        legacy_content = f"{_LEGACY_TASK}\nVerification request (JSON evidence):\n{payload}"
+        admitted = _submit_verification(client, identity, legacy_content)
     _await_input_result(client, identity, admitted["seq"])
     receipt = review_result_for(client, identity, "advisor")
-    inline_error = _inline_citation_refusal(client, identity) if not receipt["deliveries"] else None
-    assessment = _assessment(receipt, inline_citation_error=inline_error)
+    inline_refusal = _inline_verifier_refusal(client, identity) if not receipt["deliveries"] else None
+    assessment = _assessment(receipt, inline_refusal=inline_refusal)
+    if typed_verdict is not None and assessment.verdict != typed_verdict:
+        raise VerificationRefused("verifier_criterion_mismatch", "Advisor verdict conflicts with typed criteria")
     notice = receipt["deliveries"][0]["seq"]
     sources, memory_check = _sources(
         client, request, identity, admitted["message_seq"], notice
@@ -439,10 +534,21 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
         "cutoff": request.cutoff.isoformat(),
         "sources": sources,
         "assessment": assessment.model_dump(mode="json"),
+        **({"criterion_results": criteria} if criteria else {}),
         "run": client.run,
         "turn": identity,
         "provider": receipt["provider"],
+        "usage": receipt["usage"],
         "notice_seq": notice,
         "memory_check_seq": memory_check,
         **_delivery_status(client, workspace, identity, assessment, sources),
     }
+
+
+def _submit_verification(client: Client, identity: str, content: str) -> dict:
+    part = upload_blob(client, content)
+    if isinstance(part, PasteRefusal):
+        raise VerificationRefused(
+            "verifier_input_upload_failed", "Could not store the native review packet"
+        )
+    return client.send("submit_input", id=identity, target="advisor", parts=[part.wire()])

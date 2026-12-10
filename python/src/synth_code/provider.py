@@ -199,6 +199,12 @@ def infer_shoal_step(request, infer_step):
         match event.get("type"):
             case "response.created":
                 turn = event["response"]["id"]
+            case "synth_code.shoal_accepted":
+                emit(frame("shoal.accepted", response_id=event["response_id"]))
+            case "synth_code.shoal_queued":
+                emit(frame("turn.progress", label="Queued at Shoal"))
+            case "synth_code.shoal_dispatched":
+                emit(frame("turn.progress", label="Shoal dispatched request"))
             case "response.output_text.delta" if event.get("delta") != "":
                 # Inkling opens each call step with an empty text delta; reserving a message
                 # for it would surface a blank assistant message. Text starts at its first byte.
@@ -333,7 +339,17 @@ async def adapter():
             from .shoal import infer_step, supervisor_custody
 
             custody = supervisor_custody(parent_pid=initial_ppid, watch_stdio=True)
-            return infer_shoal_step(request, partial(infer_step, has_custody=custody))
+            import signal
+
+            from .shoal_cancellation import Requested, interrupt
+
+            previous = signal.signal(signal.SIGUSR1, interrupt)
+            try:
+                return infer_shoal_step(request, partial(infer_step, has_custody=custody))
+            except Requested as cancellation:
+                raise ProviderFault(Fault(Code.CANCEL_REQUESTED, "shoal_cancel_unconfirmed")) from cancellation
+            finally:
+                signal.signal(signal.SIGUSR1, previous)
         if request["provider"] == "inkling-2-mini":
             from .shoal import infer_turn, supervisor_custody
 

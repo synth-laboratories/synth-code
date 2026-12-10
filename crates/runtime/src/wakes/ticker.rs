@@ -9,10 +9,9 @@ use std::collections::BTreeMap;
 
 use rusqlite::OptionalExtension;
 
-use crate::monitors::evaluate::{comparison_key, evidence_digest, supporting_cause_seq};
-use crate::monitors::facts::RevisionDelivery;
+use crate::monitors::evaluate::{comparison_key, evidence_digest};
 use crate::monitors::model::{
-    Condition, MeasurementState, Observation, ObservationRefused, ProbeObservationError,
+    MeasurementState, Observation, ObservationRefused, ProbeObservationError,
     ProducerDisposition, Source, SourceEvidenceRef, SourceStatus,
 };
 use crate::monitors::probe_runner::{
@@ -24,9 +23,12 @@ use crate::monitors::store::{
 use crate::monitors::tick::{Observe as MonitorObserve, ObservedReading};
 use crate::{Journal, advice::jobs::Claim};
 use crate::turn_actor::JobPhase; // lane:roles
-use engine_core::lifecycle::Input;
 use engine_core::limits::MONITOR_NAME_CHARS_MAX;
 use serde_json::Value;
+
+#[path = "ticker_occurrences.rs"]
+mod occurrences;
+use occurrences::{live_sources, monitor_runs, reconcile_occurrences};
 
 /// The driver's clock. The ticker is the only reader; tests inject time.
 pub(crate) trait Observe: Send + Sync {
@@ -274,149 +276,6 @@ fn parse_u64_slot(raw: Option<&Value>) -> (Option<u64>, MeasurementState) {
 fn non_empty_text(raw: Option<&Value>) -> Option<String> {
     let text = raw.and_then(Value::as_str)?.trim();
     (!text.is_empty()).then(|| text.to_owned())
-}
-
-/// Reconcile retained non-deleted, non-superseded Hillclimb occurrences against their bound
-/// producer source inside the ticker transaction. Keeps queued deliveries aligned with late
-/// valid evidence (including across restart and after `after_fire` expiry), exposes post-admission
-/// amendments without spawning telemetry-only turns, and settles `in_doubt` -> `failed` cleanly.
-fn reconcile_occurrences(
-    tx: &rusqlite::Transaction<'_>,
-    run: &str,
-    observed_ms: i64,
-    observed_at: u64,
-    pass: &mut super::Pass,
-) -> Result<()> {
-    let sources = JournalSources { tx, run, observed_at };
-    for occ in crate::monitors::store::list_active_occurrences(tx, run)? {
-        let Source::Hillclimb { run: target } = &occ.monitor.spec.source else {
-            continue;
-        };
-        let reading = sources.hillclimb_reading(target)?;
-        let mut obs = reading.observation;
-        if obs.check().is_err() || obs.status == SourceStatus::Unknown {
-            continue;
-        }
-        if obs.measurement_state.get("held_out_ci") == Some(&MeasurementState::Invalid)
-            && occ.current_snapshot.fields.contains_key("held_out_ci_low")
-        {
-            continue;
-        }
-        let cause_seq = supporting_cause_seq(&occ.monitor.spec.condition, &obs).or(reading.cause_seq);
-        if let (Some(seq), Some(source_evidence)) = (cause_seq, obs.source_evidence.as_mut()) {
-            source_evidence.fact_seq = Some(seq);
-        }
-        let new_evidence_digest = evidence_digest(&obs);
-        if new_evidence_digest == occ.current_evidence_digest {
-            continue;
-        }
-        let new_comparison_key = comparison_key(&occ.monitor.spec.condition, &obs);
-        let is_failure_resolution = matches!(occ.monitor.spec.condition, Condition::Failed {})
-            && matches!(occ.current_disposition, Some(ProducerDisposition::InDoubt))
-            && matches!(obs.producer_disposition, Some(ProducerDisposition::Failed));
-        if !is_failure_resolution && new_comparison_key != occ.current_comparison_key {
-            continue;
-        }
-        let queued = crate::input_queue::is_queued(tx, run, &occ.active_input_id)?;
-        let (delivery, emit_wake, next_resolution_delivered) = if is_failure_resolution && queued {
-            (RevisionDelivery::QueuedSupersededByResolution, true, true)
-        } else if is_failure_resolution && !occ.resolution_delivered {
-            (RevisionDelivery::ResolutionNotice, true, true)
-        } else if queued {
-            (RevisionDelivery::QueuedRefreshed, true, occ.resolution_delivered)
-        } else {
-            (RevisionDelivery::AmendedAfterAdmission, false, occ.resolution_delivered)
-        };
-        let next_revision = occ.evidence_revision.saturating_add(1);
-        let revised_seq = crate::monitors::facts::record_evidence_revised(
-            tx,
-            run,
-            &occ,
-            next_revision,
-            &obs,
-            reading.evidence_ref.as_deref(),
-            cause_seq,
-            occ.current_disposition.as_ref(),
-            is_failure_resolution,
-            delivery,
-            observed_at,
-        )?;
-        let (active_wake_seq, active_input_id) = if emit_wake {
-            let payload = super::MonitorPayload {
-                monitor: occ.monitor.clone(),
-                snapshot: obs.clone(),
-                observed_at,
-                occurrence_id: Some(occ.occurrence_id.clone()),
-                monitor_fact_seq: Some(occ.initial_monitor_fact_seq),
-                revision_fact_seq: Some(revised_seq),
-                evidence_revision: Some(next_revision),
-                supersedes_wake_seq: queued.then_some(occ.active_wake_seq),
-                evidence_ref: reading.evidence_ref.clone(),
-                edit_cause_seq: None,
-                disposition_resolved: is_failure_resolution.then_some(true),
-            };
-            let (wake, new_input_id) = super::revise_monitor_wake(
-                tx,
-                run,
-                &occ.owner_role,
-                &occ.monitor_id,
-                &occ.active_input_id,
-                payload,
-                observed_ms,
-            )?;
-            let wake_seq = wake.seq;
-            pass.fired.push(wake);
-            (wake_seq, new_input_id)
-        } else {
-            (occ.active_wake_seq, occ.active_input_id.clone())
-        };
-        crate::monitors::store::update_occurrence_revision(
-            tx,
-            run,
-            &occ,
-            next_revision,
-            revised_seq,
-            active_wake_seq,
-            &active_input_id,
-            &new_evidence_digest,
-            &new_comparison_key,
-            &obs,
-            next_resolution_delivered,
-            observed_at,
-            is_failure_resolution,
-        )?;
-    }
-    Ok(())
-}
-
-/// Whether any run has a monitor to evaluate, a queued occurrence awaiting evidence updates,
-/// or a Glyph source still being followed.
-fn live_sources(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM monitors_v1)
-             OR EXISTS(
-                 SELECT 1 FROM monitor_occurrences_v1 o
-                 JOIN input_queue q ON q.run=o.run AND q.id=o.active_input_id
-                 WHERE o.deleted=0 AND o.superseded=0 AND q.status=?2
-                   AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=o.run)
-             )
-             OR EXISTS(SELECT 1 FROM glyph_sources WHERE state != ?1)",
-        rusqlite::params![crate::glyph_bridge::State::Ended.as_str(), Input::Queued.phase()],
-        |row| row.get(0),
-    )?)
-}
-
-fn monitor_runs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>> {
-    let mut statement = tx.prepare(
-        "SELECT run FROM monitors_v1
-         UNION
-         SELECT o.run FROM monitor_occurrences_v1 o
-         WHERE o.deleted=0 AND o.superseded=0
-           AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=o.run)
-         ORDER BY run",
-    )?;
-    let runs = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-    Ok(runs)
 }
 
 /// The lifecycle, provenance, and optional Glyph-backed Hillclimb metrics read from a source's

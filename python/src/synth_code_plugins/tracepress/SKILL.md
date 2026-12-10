@@ -24,7 +24,7 @@ Enable the explicit `tracepress` pack to diagnose failed agent runs from saved t
    - Python: `analyze_traces(scope, cache_dir=...)`
    - Reruns on unchanged trace digests reuse the cache when `prompt_version`, `model`, `provider_route`, and limits match.
 3. **Inspect missing or stale data first**: check `coverage[].status` (`fresh`, `stale`, `missing`, `corrupt`, `oversized`). Do not treat missing sources or `None` usage/duration fields as zero.
-4. **Jump directly to evidence**: every finding carries a verified `step_ref` (`trace_path`, `run_id`, `trial_id`, `episode_id`, `step_index`, `event_id`, `line_number`, `byte_offset`). Never cite an uncited claim. Open the step with:
+4. **Jump directly to evidence**: add `--open-finding 1` to `analyze` to include the first finding’s verified step in the same command. Every finding carries a verified `step_ref` (`trace_path`, `run_id`, `trial_id`, `episode_id`, `step_index`, `event_id`, `line_number`, `byte_offset`). Never cite an uncited claim. Open the step with:
    - CLI: `python -m synth_code_plugins.tracepress open-step --root <dir> --trace-path <rel> --step-index <i> --line-number <l> --byte-offset <o> --context-window 2`
    - Python: `open_step(finding.step_ref, root_dir=..., context_window=2)`
 5. **Diff failed vs healthy runs**: run `compare <failed> <healthy> --root <dir>` (or `compare_traces`) to pinpoint the earliest divergence step and reward delta.

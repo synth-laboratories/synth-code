@@ -17,6 +17,7 @@ from .contracts import (
     DEFAULT_LIMITS,
     AnalysisLimits,
     Finding,
+    FindingProvenance,
     TracePressError,
     TracePressErrorCode,
 )
@@ -34,6 +35,7 @@ class CachedMapResult:
     redacted_kinds: tuple[str, ...]
     tokens_in: int | None
     tokens_out: int | None
+    insufficient: int = 0
 
 
 def make_cache_key(
@@ -45,6 +47,9 @@ def make_cache_key(
     provider_route: str,
     limits: AnalysisLimits,
     redact_exports: bool,
+    provenance: FindingProvenance = FindingProvenance.DETERMINISTIC_RULE,
+    native_grade: float | None = None,
+    grader_evidence_ref: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 cache key bound to trace content and spec."""
     material = {
@@ -56,6 +61,9 @@ def make_cache_key(
         "provider_route": provider_route,
         "limits": limits.fingerprint(),
         "redact_exports": redact_exports,
+        "provenance": provenance.value,
+        "native_grade": native_grade,
+        "grader_evidence_ref": grader_evidence_ref,
     }
     encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -145,6 +153,7 @@ class AnalysisCache:
             "redacted_kinds": list(result.redacted_kinds),
             "tokens_in": result.tokens_in,
             "tokens_out": result.tokens_out,
+            "insufficient": result.insufficient,
         }
         encoded = json.dumps(
             payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
@@ -194,4 +203,7 @@ def _decode_entry(name: str, expected_key: str, raw: bytes) -> CachedMapResult:
         raise TracePressError(TracePressErrorCode.CACHE_CORRUPT, name, "invalid tokens_in")
     if tokens_out is not None and (type(tokens_out) is not int or tokens_out < 0):
         raise TracePressError(TracePressErrorCode.CACHE_CORRUPT, name, "invalid tokens_out")
-    return CachedMapResult(findings, redacted, tokens_in, tokens_out)
+    insufficient = doc.get("insufficient", 0)
+    if type(insufficient) is not int or insufficient < 0:
+        raise TracePressError(TracePressErrorCode.CACHE_CORRUPT, name, "invalid insufficient evidence count")
+    return CachedMapResult(findings, redacted, tokens_in, tokens_out, insufficient)

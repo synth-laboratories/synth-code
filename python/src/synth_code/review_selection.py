@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from . import cohort_advisor, contributor_drill
 from .bounded_comparison_runner import (
     RUN_BOUNDED_COMPARISON_TOOL_SCHEMA,
     BoundedComparisonRunnerError,
@@ -70,6 +71,16 @@ INPUT_FIELDS = ("evaluator_sha256", "policy_sha256", "task_sha256")
 
 def parser(command):
     verbs = command.add_subparsers(dest="selection_verb", required=True)
+    contributor_drill.parsers(verbs)
+    advisor = verbs.add_parser("stage-advisor", help="Stage an exact cohort question for Advisor")
+    advisor.add_argument("file", type=Path)
+    advisor.add_argument("--revision", required=True)
+    advisor.add_argument("question")
+    open_advisor = verbs.add_parser("open-advisor", help="Open an authorized Advisor draft")
+    open_advisor.add_argument("--source", required=True)
+    open_advisor.add_argument("--receipt", required=True, type=int)
+    open_advisor.add_argument("--packet", required=True)
+
 
     def selection_verb(name: str, help_text: str):
         verb = verbs.add_parser(name, help=help_text)
@@ -98,9 +109,17 @@ def parser(command):
     compare.add_argument("--baseline", required=True, type=int, help="Baseline evaluation event")
     compare.add_argument("--candidate", required=True, type=int, help="Candidate evaluation event")
     compare.add_argument("--metric", required=True)
-    bounded = selection_verb("bounded-compare", "Run a bounded matched comparison from a request file")
-    bounded.add_argument("--request", type=Path, required=True)
-    bounded.add_argument("--brief-store", type=Path, required=True)
+    bounded = verbs.add_parser("bounded-compare", help="Run or read back a bounded matched comparison")
+    bounded.add_argument("file", type=Path, nargs="?")
+    source = bounded.add_mutually_exclusive_group(required=True)
+    source.add_argument("--request", type=Path)
+    source.add_argument("--operation", help="Read back the retained native operation")
+    bounded.add_argument("--present", action="store_true", help="Open an existing settled comparison in Glyph")
+    bounded.add_argument("--brief-store", type=Path, help="Render a retained request without launching")
+    owner_decision = bounded.add_mutually_exclusive_group()
+    owner_decision.add_argument("--prepare-for-core", action="store_true", help="Seal a request for Core to propose for owner approval")
+    owner_decision.add_argument("--approve-digest", help="Approve and dispatch the exact native preview digest")
+    owner_decision.add_argument("--deny-digest", help="Deny the exact native preview digest")
 
 
 def refuse(code: str, detail: str):
@@ -154,6 +173,9 @@ def capture(client, panel: str, sequence: int, episodes: list[str]) -> dict:
         "run": client.run,
         "panel": panel,
         "layout_revision": layout["revision"],
+        "panel_contract_sha256": digest(
+            {"view_id": mount.get("view_id"), "comparison": spec}
+        ),
         "source": fact["source"],
         "event": sequence,
         "fact_sha256": digest(fact),
@@ -178,6 +200,12 @@ def read_selection(client, path: Path) -> dict:
     observed = capture(
         client, saved["panel"], saved["event"], [row["episode"] for row in saved["selected"]]
     )
+    if "panel_contract_sha256" in saved:
+        # Other mounts can advance the layout while this pinned contract stays the same.
+        observed["layout_revision"] = saved["layout_revision"]
+    else:
+        # Legacy selections only pinned the whole layout revision.
+        del observed["panel_contract_sha256"]
     if observed != saved:
         refuse(
             "review_selection_stale",
@@ -453,9 +481,48 @@ def compare(client, selection, args):
 
 def run(client, args):
     verb = args["selection_verb"]
+    if verb in {"stage-advisor", "open-advisor"}:
+        try:
+            return (cohort_advisor.stage if verb == "stage-advisor" else cohort_advisor.read)(client, args)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            return refuse("advisor_draft_refused", str(error))
+
+    if verb in {"contributors", "compare-contributors", "freeze-finding", "correct-finding", "open-finding"}:
+        try:
+            return contributor_drill.run(client, args)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            code = getattr(error, "code", "cohort_input_refused")
+            return refuse(code, str(error))
     if verb == "capture":
         selection = capture(client, args["panel"], args["receipt"], args["episode"])
         return store(args["file"], selection)
+    if verb == "bounded-compare":
+        from . import native_workspace_comparison
+
+        approve, deny = args["approve_digest"], args["deny_digest"]
+        try:
+            if args["operation"] is not None:
+                if args["prepare_for_core"] or any(value is not None for value in (approve, deny, args["file"], args["brief_store"])):
+                    raise ValueError("Readback takes only the retained operation ID.")
+                readback = native_workspace_comparison.present if args["present"] else native_workspace_comparison.inspect
+                return readback(client, args["operation"])
+            if args["present"]:
+                raise ValueError("Opening a comparison requires its retained operation ID.")
+            if args["file"] is None:
+                raise ValueError("A new comparison requires a captured selection file.")
+            selection = read_selection(client, args["file"])
+            if args["brief_store"] is not None:
+                if args["prepare_for_core"] or approve is not None or deny is not None:
+                    raise ValueError("A render-only request cannot decide a native effect.")
+                payload = json.loads(args["request"].read_text(encoding="utf-8"))
+                return dispatch_run_bounded_comparison(payload, brief_store=BriefStore(args["brief_store"]))
+            return native_workspace_comparison.run(
+                client, selection, args["request"], approve, deny, prepare_for_core=args["prepare_for_core"],
+            )
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            if getattr(error, "refusal", None):
+                raise
+            return refuse("native_comparison_refused", str(error))
     selection = read_selection(client, args["file"])
     if verb == "show":
         return selection
@@ -463,9 +530,6 @@ def run(client, args):
         return submit(client, selection, args, evaluate=verb == "follow-up")
     if verb == "decide":
         return decide(client, selection, args)
-    if verb == "bounded-compare":
-        payload = json.loads(args["request"].read_text(encoding="utf-8"))
-        return dispatch_run_bounded_comparison(payload, brief_store=BriefStore(args["brief_store"]))
     return compare(client, selection, args)
 
 

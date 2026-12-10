@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from synth_code.cells import wrap_cells
 from synth_code.views import Card, Pill, Style, StyledLine, Table, TableRow
+from synth_code.views.primitives import TieredRenderContext
 from synth_code_plugins._sdk.research_overview import (
     completion,
     field,
     heading,
     observation,
+    overview,
     value,
 )
 
@@ -34,6 +37,7 @@ __all__ = (
     "present",
     "register_tracepress_marks",
     "render_report_text",
+    "responsive",
 )
 
 SPAN_MARK_KIND = "tracepress.span_timeline"
@@ -48,6 +52,8 @@ def _overall_status(report: AnalysisReport) -> str:
         return "findings_detected"
     if any(c.status is not SourceStatus.FRESH for c in report.coverage):
         return "degraded_sources"
+    if report.insufficient_model_evidence:
+        return "insufficient_evidence"
     return "healthy"
 
 
@@ -247,6 +253,12 @@ def pack_state_payload(
         "cache_hits": report.cache_hits,
         "cache_misses": report.cache_misses,
         "total_tokens": report.usage.total_tokens,
+        "insufficient_model_evidence": report.insufficient_model_evidence,
+        "stages": [
+            {"name": stage.stage.value, "status": stage.status.value,
+             "processed": stage.items_processed, "total": stage.items_total}
+            for stage in report.stages
+        ],
         "finding_count": len(report.findings),
         "critical_count": len(report.critical_findings()),
         "clusters": [
@@ -303,6 +315,9 @@ def present(view: str, fact: Mapping[str, Any], frame: Mapping[str, Any], select
 
 def layout(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str | None]]:
     """Responsive overview panel lines rendered via ``_sdk.research_overview.overview``."""
+    if isinstance(ctx, TieredRenderContext) and ctx.inspecting:
+        yield from _inspection(data, ctx)
+        return
     yield heading(f"◇ TracePress  ·  {data.get('status', 'empty')}  ·  {data.get('provenance', '—')}")
     yield field("Sources", completion(data.get("sources_parsed"), data.get("sources_total"), ctx.columns))
     yield field(
@@ -315,6 +330,12 @@ def layout(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str 
         f"{value(data.get('cache_hits'))} hits  {value(data.get('cache_misses'))} misses  "
         f"tokens {value(data.get('total_tokens'))}",
     )
+    if insufficient := data.get("insufficient_model_evidence"):
+        yield field("Insufficient evidence", value(insufficient))
+    if stages := data.get("stages"):
+        summary = " · ".join(f"{stage['name']} {stage['status']}" for stage in stages)
+        for line in wrap_cells(f"Stages  {summary}", ctx.columns):
+            yield line, Style.NORMAL, None
     clusters = data.get("clusters", ())
     if clusters:
         top = max(c["count"] for c in clusters)
@@ -334,6 +355,49 @@ def layout(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str 
             yield field("Native grade", value(row.get("native_grade")))
             if row.get("excerpt"):
                 yield field("Evidence", row["excerpt"])
+
+
+def _inspection(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str | None]]:
+    row = next((finding for finding in data.get("findings", ()) if finding["id"] == ctx.selected_key), None)
+    if row is None:
+        yield heading("Step unavailable")
+        return
+    step = row.get("opened_step")
+    if step is None:
+        yield heading("Step unavailable")
+        yield field("Reason", row.get("inspection_fault", "no verified step in retained report"))
+        return
+    yield heading("Verified trace step")
+    for line in wrap_cells(row["step_uri"], ctx.columns):
+        yield line, Style.NORMAL, None
+    yield field("Position", f"step {step['step_index']} · line {row['line_number']} · byte {row['byte_offset']}")
+    yield field("Event", f"{step['event']} · {step['kind']}")
+    if step.get("exit_code") is not None:
+        yield field("Exit code", value(step["exit_code"]))
+    for line in wrap_cells(step["output"], ctx.columns):
+        yield line, Style.NORMAL, None
+    yield heading("Grader evidence")
+    grader = row.get("opened_grader")
+    if grader is None:
+        yield field("Status", "unavailable")
+        return
+    for line in wrap_cells(grader["path"], ctx.columns):
+        yield line, Style.NORMAL, None
+    yield field("Native grade", value(grader.get("native_grade")))
+    if grader["status"]:
+        yield field("Status", grader["status"])
+    for line in wrap_cells(grader["output"], ctx.columns):
+        yield line, Style.NORMAL, None
+
+
+_render_overview = overview("tracepress-overview", present, layout)
+_render_finding = overview("tracepress-findings", present, _inspection)
+
+
+def responsive(view: str, fact: Mapping[str, Any], frame: Mapping[str, Any], ctx: Any):
+    if view == "tracepress-findings" and isinstance(ctx, TieredRenderContext) and ctx.inspecting:
+        return _render_finding(view, fact, frame, ctx)
+    return _render_overview(view, fact, frame, ctx)
 
 
 def build_cluster_bar_mark(

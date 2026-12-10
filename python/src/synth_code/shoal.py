@@ -232,7 +232,7 @@ def opener() -> request.OpenerDirector:
     return request.build_opener(SameOrigin(), request.HTTPSHandler(context=tls_context()))
 
 
-def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clock=monotonic):
+def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clock=monotonic, response_id=None):
     if response.headers.get_content_type() != "text/event-stream":
         body = response.read(line_bytes + 1)
         if len(body) > line_bytes:
@@ -242,12 +242,24 @@ def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clo
     event_size = 0
     pieces = []
     deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
+    queued = False
 
     def consume():
-        nonlocal deadline
+        nonlocal deadline, queued
         event = json.loads(b"\n".join(pieces))
         kind = event.get("type")
         delta = event.get("delta")
+        envelope = event.get("response")
+        if response_id is not None and isinstance(envelope, dict) and envelope.get("id") == response_id:
+            if kind == "response.created" and envelope.get("status") == "queued":
+                queued = True
+                if on_event is not None:
+                    on_event({"type": "synth_code.shoal_queued"})
+            elif kind == "response.in_progress" and queued:
+                queued = False
+                deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
+                if on_event is not None:
+                    on_event({"type": "synth_code.shoal_dispatched"})
         if kind in _PROGRESS_DELTAS and isinstance(delta, str) and delta:
             deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
         if on_event is not None:
@@ -703,6 +715,8 @@ def _admitted(data, key, *, origin, token, opener, budgets, on_delta, on_event, 
 
 
 def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event):
+    from .shoal_cancellation import Requested, cancel
+
     req = request.Request(
         origin.rstrip("/") + "/v1/responses",
         data=json.dumps(data).encode(),
@@ -718,17 +732,24 @@ def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event)
             response_id = (
                 raw_response_id
                 if isinstance(raw_response_id, str)
-                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_response_id)
+                and re.fullmatch(r"resp_[A-Za-z0-9_-]{1,123}", raw_response_id)
                 else None
             )
             try:
+                if response_id is not None and on_event is not None:
+                    on_event({"type": "synth_code.shoal_accepted", "response_id": response_id})
                 result = response_body(
                     response,
                     on_delta,
                     on_event,
                     line_bytes=budgets.provider_line_bytes,
                     stream_bytes=budgets.adapter_stdout_bytes,
+                    response_id=response_id,
                 )
+            except Requested as interruption:
+                if response_id is None:
+                    raise
+                raise cancel(origin, token, response_id, opener) from interruption
             except ShoalError as failure:
                 failure.response_started = True
                 failure.shoal_response_id = response_id

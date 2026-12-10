@@ -293,6 +293,8 @@ pub(crate) enum StepFrame {
     },
     #[serde(rename = "reasoning.summary")]
     ReasoningSummary { item: String, text: String },
+    #[serde(rename = "shoal.accepted")]
+    ShoalAccepted { response_id: String },
     #[serde(rename = "turn.progress")]
     Progress { label: String },
     #[serde(rename = "retrying", alias = "turn.retrying")]

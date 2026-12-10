@@ -356,6 +356,31 @@ def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
     return report_id, Path(f"<unwritable:{report_id}.log>")
 
 
+def _add_glyph_recipe_arguments(parser) -> None:
+    commands = parser.add_subparsers(dest="recipe_action", required=True)
+    for action in ("schema", "preview", "save", "reopen"):
+        command = commands.add_parser(action)
+        command.add_argument("recording", type=Path)
+        command.add_argument("--cursor", type=int, required=action != "reopen")
+        if action == "schema":
+            command.add_argument("--source-path", default="rows")
+            continue
+        command.add_argument("--view", type=Path, required=True)
+        command.add_argument("--select")
+        command.add_argument("--width", type=int, action="append")
+        command.add_argument("--surface", default="shell")
+        if action != "save":
+            command.add_argument("--plain", action="store_true")
+        if action == "save":
+            command.add_argument("--question", required=True)
+            command.add_argument("--output", type=Path, required=True)
+            command.add_argument("--previous", type=Path)
+        elif action == "reopen":
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--transfer", action="store_true")
+            mode.add_argument("--finding", type=Path)
+
+
 def main(*, launcher=None):
     try:
         return _main(launcher=launcher)
@@ -579,6 +604,7 @@ def _main(*, launcher):
     attach = subs.add_parser("attach")
     attach.add_argument("--view")
     attach.add_argument("--event", type=int)
+    _add_glyph_recipe_arguments(subs.add_parser("glyph-recipe", help="Author or reopen a local Glyph recipe"))
     source_feed = subs.add_parser("source-feed")
     source_feed.add_argument("plugin")
     source_feed.add_argument("source")
@@ -841,6 +867,7 @@ def _main(*, launcher):
     sub = subs.add_parser("publish")
     sub.add_argument("notebook")
     sub.add_argument("cursor", type=int)
+    sub.add_argument("--brief", action="store_true", help="Publish a retained Glyph InsightBrief")
     sub = subs.add_parser("pin", help="Pin a panel's view state and trial receipt as a hosted revision")
     sub.add_argument("notebook")
     sub.add_argument("panel_id")
@@ -862,6 +889,14 @@ def _main(*, launcher):
         require_feature(Feature.REVIEW_WORKFLOW).parser(
             subs.add_parser("review-workflow", help="Save, preview, revise, replay and explain a Temper review")
         )
+    resource_plan = subs.add_parser("resource-plan", help="Inspect a native compute plan and its receipts")
+    resource_plan.add_argument("effect")
+    resource_plan.add_argument("--previous", help="Compare an earlier denied or stale plan")
+    resource_plan.add_argument("--width", type=int, help="Render the plan at this width instead of JSON")
+    resource_plan.add_argument("--mount-event", type=int, help="Read the matching Glyph mount observation")
+    from .resource_dispute_cli import parser as resource_dispute_parser
+
+    resource_dispute_parser(subs.add_parser("resource-dispute", help="Review a local resource receipt"))
     subs.add_parser("archive-artifact", help="Archive a hosted artifact's catalog entry").add_argument("seq", type=int)
     subs.add_parser("restore-artifact", help="Restore a hosted artifact catalog entry").add_argument("seq", type=int)
     # Research commands exist only where the edition ships them; elsewhere argparse
@@ -899,6 +934,9 @@ def _main(*, launcher):
     sub.add_argument("--ttl", type=int, default=3600)
     sub = subs.add_parser("purge-diagnostics")
     sub.add_argument("directory", type=Path)
+    from . import visuals_cli
+
+    visuals_cli.register_parser(subs.add_parser("visuals", help="Retain and reopen Glyph snapshots"))
     # Commands whose feature this edition omits are not registered, so neither usage,
     # choices nor help names them; _refuse_omitted_command already refused them typed.
     # The memory commands are never registered when omitted: their modules may be absent.
@@ -910,6 +948,27 @@ def _main(*, launcher):
     if trace_path is not None and args.get("op") != "export":
         ui_trace.install(ui_trace.TraceFile(trace_path.resolve()))
     export_ui_trace = trace_path if args.get("op") == "export" else None
+    if args["op"] == "visuals":
+        from .visuals_registry import RegistryError
+
+        if args["viewer_key"] is not None:
+            raise CliInputError("viewer_read_only", "Visuals Registry requires local owner scope")
+        workspace = _resolve_workspace(args["workspace"])
+        state = args["state"] or state_for(workspace)
+        try:
+            if args["visuals_action"] == "serve-counter":
+                from .studio_counter_fork import launch_counter_producer
+
+                with Client(state.resolve(), args["run"], args["version"]) as client:
+                    launch_counter_producer(client, workspace, args["source_dir"], args["panel_id"],
+                                            args["seed"], args["checkpoint_count"], args["target"])
+                return
+            print(json.dumps(visuals_cli.run(args, workspace=workspace, state=state), ensure_ascii=True))
+        except RegistryError as error:
+            raise CliInputError(error.code.value, error.detail) from error
+        except (OSError, ValueError) as error:
+            raise CliInputError("visuals_input_refused", str(error)) from error
+        return
     if args["op"] == "update":
         if args["viewer_key"] is not None:
             parser.error("update requires owner scope")
@@ -919,6 +978,19 @@ def _main(*, launcher):
             version=args["version"], rollback=args["rollback"],
             state=state, workspace=workspace, offline=offline,
         )
+        return
+    if args["op"] == "glyph-recipe":
+        from synth_code_plugins.glyph.recipe_cli import run as run_recipe
+        from synth_code_plugins.glyph.recipe_host import RecipeHostError
+
+        if args["viewer_key"] is not None:
+            raise CliInputError("viewer_read_only", "Glyph recipe authoring requires local owner scope")
+        try:
+            print(run_recipe(args))
+        except RecipeHostError as error:
+            raise CliInputError(error.code, str(error)) from error
+        except (OSError, ValueError) as error:
+            raise CliInputError("recipe_input_refused", str(error)) from error
         return
     if args["op"] == "memory":
         return memory_cli.run(args, workspace=_resolve_workspace(args["workspace"]))
@@ -1011,7 +1083,8 @@ def _dispatch_owner(
         op = "attach"
     op = op or "open"
     serving_mcp = op == "mcp" and args.get("mcp_action") == "serve"
-    if client.viewer is not None and not serving_mcp and op not in (
+    opens_advisor_draft = op == "review-selection" and args.get("selection_verb") == "open-advisor"
+    if client.viewer is not None and not serving_mcp and not opens_advisor_draft and op not in (
         "rpc",
         "follow",
         "query",
@@ -1264,6 +1337,29 @@ def _dispatch_owner(
 
         print(json.dumps(review_selection.run(client, args)))
         return
+    if op == "resource-plan":
+        from .resource_plan import ResourcePlanError, read_plan, render_plan
+
+        width = args.pop("width")
+        try:
+            with client:
+                result = read_plan(client, **args)
+            rendered = render_plan(result, width) if width is not None else json.dumps(result, ensure_ascii=False)
+        except ResourcePlanError as error:
+            raise CliInputError(error.code, str(error), ids={"effect": args["effect"]}) from error
+        print(rendered)
+        return
+    if op == "resource-dispute":
+        from . import resource_dispute_cli
+        from .resource_dispute import ResourceDisputeError
+
+        try:
+            with client:
+                result = resource_dispute_cli.run(client, args)
+        except ResourceDisputeError as error:
+            raise CliInputError(error.code.value, error.detail, ids={"source": args["source"]}) from error
+        print(json.dumps(result, ensure_ascii=False))
+        return
     if op == "review-workflow":
         workflow = require_feature(Feature.REVIEW_WORKFLOW)
         from .workflow_runtime import WorkflowError
@@ -1272,6 +1368,8 @@ def _dispatch_owner(
             result = workflow.run(client, args, workspace=workspace)
         except WorkflowError as error:
             raise CliInputError(error.code.value, error.detail, ids=error.context) from error
+        except workflow.ReviewWorkflowRefused as error:
+            raise CliInputError(error.code, error.detail, ids={"stage": error.stage}) from error
         print(json.dumps(result))
         return
     if research is not None and op in research.COMMANDS:
@@ -1339,10 +1437,17 @@ def _dispatch_owner(
         raise AutoApproveUnavailable()
     opened_workspace = op == "open"
     if opened_workspace and sys.stdout.isatty():
-        from .native import NativeRuntimeRefused, product_version
+        from .native import NativeRuntimeRefused, channel, product_version
 
         try:
-            installer.startup(product_version(), offline=offline)
+            installed_version = product_version()
+            updated_launcher = installer.startup(
+                installed_version, offline=offline, state=client.state, workspace=workspace,
+                entrypoint=Path(sys.argv[0]).absolute(),
+                offer_managed=launcher is None and channel(installed_version) == "stable",
+            )
+            if updated_launcher is not None:
+                os.execv(updated_launcher, [str(updated_launcher), *sys.argv[1:]])
         except NativeRuntimeRefused:
             pass  # Explicit source-tree launchers can lack distribution metadata.
         if (notice := runtimes.startup_notice(workspace)) is not None:
@@ -1546,6 +1651,7 @@ def _dispatch_owner(
             extract_legacy_open_args,
             is_lab_open_invocation,
             run_lab_cli,
+            run_lab_pane,
             run_studio_cli,
         )
         from .rex_lua import RexLuaRefused
@@ -1554,6 +1660,8 @@ def _dispatch_owner(
         action = args["action"]
         as_json = bool(args.get("as_json"))
         try:
+            if action == "pane":
+                return run_lab_pane(args, state_dir=client.state)
             if action in LAB_CLI_ACTIONS and (action != "open" or is_lab_open_invocation(args)):
                 receipt = run_lab_cli(action, args, state_dir=client.state, launcher=launcher)
                 emit_lab_result(receipt, as_json=as_json)
@@ -1611,7 +1719,14 @@ def _dispatch_owner(
         return
     if op == "publish":
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
-        print(json.dumps(artifacts.publish(client, **args)))
+        from .artifact_record import ArtifactRefused
+
+        publish = artifacts.publish_brief if args.pop("brief", False) else artifacts.publish
+        try:
+            print(json.dumps(publish(client, **args)))
+        except ArtifactRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
         return
     if op == "pin":
         require_feature(Feature.HOSTED_ARTIFACTS)

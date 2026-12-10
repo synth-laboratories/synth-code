@@ -115,6 +115,15 @@ def attach_source(
             if plugin in PUBLIC_PACKS:
                 raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
         raise ValueError(f"Unknown bundled pack {plugin}")
+    from synth_code.edition import BUILD_EDITION, Edition
+    from synth_code_plugins._sdk.backend_environment import INLINE_APPROVAL_PACKS
+
+    if BUILD_EDITION is Edition.PUBLIC and plugin in INLINE_APPROVAL_PACKS:
+        from .plugin_commands import inline_pack_status
+        from synth_code_plugins._sdk.backend_process import BackendRefused
+
+        if not inline_pack_status(client, plugin)["enabled"]:
+            raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
     pack = available[plugin]
     if source_spec is not None:
         manifest = pack.manifest

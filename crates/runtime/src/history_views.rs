@@ -228,6 +228,8 @@ fn guides(db: &Connection, run: &str) -> Result<Vec<GuideEntry>> {
 enum PluginState {
     /// Enabled and its backend environment is materialized and sealed.
     Ready,
+    /// Owner approved an inline adapter that needs no separate backend environment.
+    OwnerApproved,
     /// Enabled, but its backend environment is missing or unsealed.
     EnvironmentMissing,
     /// No committed enable: the owner must approve `enable_pack` (or `plugins enable`).
@@ -263,12 +265,17 @@ fn plugin_states(db: &Connection, run: &str) -> Result<Vec<PluginEntry>> {
     names
         .into_iter()
         .map(|pack| {
-            let state = match pack_activation::eligibility(run, pack) {
-                PackEligibility::Unknown => PluginState::NotEnableable,
-                PackEligibility::EditionUnavailable => PluginState::EditionUnavailable,
-                PackEligibility::Admitted if !pack_activation::is_enabled(db, run, pack)? => PluginState::Off,
-                PackEligibility::Admitted if pack_activation::is_ready(db, run, pack)? => PluginState::Ready,
-                PackEligibility::Admitted => PluginState::EnvironmentMissing,
+            let state = match (
+                pack_activation::owner_inline_approval(db, run, pack)?,
+                pack_activation::eligibility(run, pack),
+            ) {
+                (Some(true), _) => PluginState::OwnerApproved,
+                (Some(false), _) => PluginState::Off,
+                (None, PackEligibility::Unknown) => PluginState::NotEnableable,
+                (None, PackEligibility::EditionUnavailable) => PluginState::EditionUnavailable,
+                (None, PackEligibility::Admitted) if !pack_activation::is_enabled(db, run, pack)? => PluginState::Off,
+                (None, PackEligibility::Admitted) if pack_activation::is_ready(db, run, pack)? => PluginState::Ready,
+                (None, PackEligibility::Admitted) => PluginState::EnvironmentMissing,
             };
             let shipped: Vec<&'static str> =
                 crate::guides::catalog().filter(|guide| guide.pack == pack).map(|guide| guide.name).collect();

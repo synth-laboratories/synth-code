@@ -24,6 +24,8 @@ to ChatGPT inside the app with `/login codex` and assign providers with
 `/providers set synth|codex core|side|both`. See the
 [install guide](docs/INSTALL.md) for account and platform details.
 
+Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
+
 ## What ships in 0.0.4
 
 - **Default-on side agents** with Manager, Advisor, and Visualizer running next
@@ -32,7 +34,7 @@ to ChatGPT inside the app with `/login codex` and assign providers with
 - **Approval-gated local workspace and tool execution**, durable reattach
   (`synth-code --workspace "$PWD" attach`), local resource review (pause and
   dispute), and saved Temper review workflows (`synth-code review-workflow`).
-- **Glyph visual views** (`synth-glyph` 0.0.3 compatible) adapting across 48-,
+- **Glyph visual views** (`synth-glyph` 0.0.5 compatible) adapting across 48-,
   80-, and 96-column widths, including autoresearch (`ar-single`, `ar-swarm`),
   evaluation, evidence inspection, and optimizer views.
 - **Rex Lua pane controls** via `synth-code rex setup` (macOS desktop status
@@ -47,7 +49,7 @@ to ChatGPT inside the app with `/login codex` and assign providers with
   `artifact`, `share`, `unshare`).
 - **MCP support:** connect external MCP servers (Linear curated) with read-only
   sandboxed `mcp_run`, drive Synth Code headlessly via `synth-code mcp serve`,
-  or expose side agents via `synth-code serve-mcp`. Owner connections can inspect
+  or expose side agents via `synth-code --run review-draft serve-mcp`. Owner connections can inspect
   Glyph Studio panels. See
   [MCP servers](docs/MCP.md).
 - **Idle runtime management:** workspace runtimes exit automatically after idle

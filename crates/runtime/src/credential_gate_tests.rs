@@ -396,3 +396,16 @@ async fn lower_to_siblings_without_sibling_is_noop() -> anyhow::Result<()> {
     drop(solo);
     Ok(())
 }
+
+#[tokio::test]
+async fn inkling_admission_keeps_the_deadline_when_a_retry_changes_lanes() -> anyhow::Result<()> {
+    let gate = CredentialGate::new(Duration::from_secs(1));
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_millis(30);
+    let first = gate.admit_before("original", Priority::Foreground, 1, Some(deadline)).await?;
+    drop(first);
+    tokio::time::sleep_until(deadline).await;
+    assert!(gate.admit_before("split", Priority::Foreground, 1, Some(deadline)).await.is_err());
+    assert!(gate.admit_with_limit("split", Priority::Foreground, 1).await.is_ok());
+    Ok(())
+}

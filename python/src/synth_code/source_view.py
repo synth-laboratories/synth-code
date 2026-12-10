@@ -1,4 +1,4 @@
-"""Read-only curses surface for a Rex pane granted one source and one view."""
+"""Read-only curses surface for scoped Rex panes and owner-only local cards."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -909,6 +909,24 @@ def render_frame(
     )
 
 
+_RESOURCE_VIEW = "glyph-resources"
+
+
+def _with_resource_disputes(pack, client):
+    from .resource_dispute_cli import attach_disputes
+
+    render = pack.responsive
+    if render is None:
+        return pack
+
+    def scoped(view, fact, live, context):
+        if view == _RESOURCE_VIEW and "resource_view" in fact:
+            fact = attach_disputes(client.state, client.run, fact)
+        return render(view, fact, live, context)
+
+    return replace(pack, responsive=scoped)
+
+
 def open_source_view(
     client,
     source: str,
@@ -919,7 +937,7 @@ def open_source_view(
     panel: str | None = None,
     instance_id: str | None = None,
 ) -> None:
-    if client.viewer is None:
+    if client.viewer is None and (revision is not None or trial is not None):
         raise ValueError("A scoped viewer key is required")
     if trial is not None and revision is None:
         raise ValueError("Trial evidence requires a pinned revision")
@@ -933,10 +951,21 @@ def open_source_view(
     state = client.send("source.snapshot", source=source, view_id=view_id)
     from .edition import BUILD_EDITION, Edition
 
-    if BUILD_EDITION is Edition.PUBLIC:
+    if client.viewer is None:
+        from .downloaded_packs import owner_view
+
+        pack = owner_view(state["registration"], source, view_id)
+        if pack is None:
+            raise ValueError("A scoped viewer key is required")
+        if view_id == _RESOURCE_VIEW:
+            pack = _with_resource_disputes(pack, client)
+        host = SurfaceHost((pack,))
+    elif BUILD_EDITION is Edition.PUBLIC:
         from synth_code_plugins._sdk.public_adapter import scoped_render_pack
 
         pack = scoped_render_pack(client, source, view_id, state)
+        if pack is not None and view_id == _RESOURCE_VIEW:
+            pack = _with_resource_disputes(pack, client)
         host = SurfaceHost((pack,)) if pack is not None else SurfaceHost()
     else:
         host = SurfaceHost()
@@ -984,6 +1013,8 @@ def _render(
     linked_rows = set()
     view_state = load_view_state(client.state, client.run, source, view_id, panel, instance_id=instance_id)
     last_frame = RenderedSourceFrame("", "brand", (), (), (), 0, 0)
+    if view_id == _RESOURCE_VIEW:
+        from .resource_dispute_cli import dispute_revision
     while True:
         for envelope in subscription.drain():
             kind = envelope["type"]
@@ -1038,7 +1069,8 @@ def _render(
         if size is not None and size != screen.getmaxyx():
             curses.resize_term(*size)
         height, width = screen.getmaxyx()
-        signature = height, width, host.generation, scoped, error, view_state.key_tuple()
+        resource_revision = dispute_revision(client.state, client.run) if view_id == _RESOURCE_VIEW else None
+        signature = height, width, host.generation, scoped, error, view_state.key_tuple(), resource_revision
         if signature != last:
             last_frame = render_frame(host, source, view_id, scoped, height, width, view_state, panel)
             linked_rows = _paint_frame(

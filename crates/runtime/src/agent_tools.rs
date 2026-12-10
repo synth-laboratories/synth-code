@@ -21,6 +21,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod draft_criteria;
+
 use crate::{
     journal::append_explicit,
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
@@ -441,6 +443,8 @@ struct DraftVerifyPacket {
     brief: DraftVerifyBrief,
     #[serde(default)]
     evidence: Vec<DraftVerifyEvidence>,
+    draft: Option<String>,
+    criteria: Option<Vec<draft_criteria::Criterion>>,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +456,13 @@ struct DraftVerifyBrief {
 struct DraftVerifyEvidence {
     id: String,
     revision: String,
+    #[serde(default)]
+    text: String,
+}
+
+struct DraftReviewContext {
+    sources: std::collections::BTreeMap<String, String>,
+    typed_verdict: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -522,7 +533,7 @@ struct StructuredNotice {
 fn load_draft_review_sources(
     tx: &Transaction,
     step: &StepContext<'_>,
-) -> Result<std::result::Result<Option<std::collections::BTreeMap<String, String>>, ToolDispatch>> {
+) -> Result<std::result::Result<Option<DraftReviewContext>, ToolDispatch>> {
     let payload: Option<String> = tx
         .query_row(
             "SELECT payload FROM events WHERE run=?1 AND kind='input.received' \
@@ -568,6 +579,17 @@ fn load_draft_review_sources(
             "bound draft verification packet could not be parsed for inline citation check",
         )));
     };
+    let typed_verdict = match &packet.criteria {
+        Some(criteria) => match packet.draft.as_deref().ok_or("typed criteria require a draft")
+            .and_then(|draft| draft_criteria::verdict(criteria, draft, &packet.evidence))
+        {
+            Ok(verdict) => Some(verdict),
+            Err(cause) => return Ok(Err(notice_refusal(
+                ToolRefusalCode::NoticeTextInvalid, "verifier_criterion_invalid", cause,
+            ))),
+        },
+        None => None,
+    };
     let mut allowed = std::collections::BTreeMap::new();
     allowed.insert("brief".to_owned(), packet.brief.revision.trim().to_owned());
     for item in packet.evidence {
@@ -602,12 +624,12 @@ fn load_draft_review_sources(
             allowed.insert(format!("tanha/{id}"), revision);
         }
     }
-    Ok(Ok(Some(allowed)))
+    Ok(Ok(Some(DraftReviewContext { sources: allowed, typed_verdict })))
 }
 
 fn validate_draft_assessment_notice(
     trimmed: &str,
-    allowed: &std::collections::BTreeMap<String, String>,
+    review: &DraftReviewContext,
 ) -> Option<ToolDispatch> {
     let notice = match serde_json::from_str::<DraftAssessmentNotice>(trimmed) {
         Ok(parsed) => parsed,
@@ -619,6 +641,13 @@ fn validate_draft_assessment_notice(
             ));
         }
     };
+    let allowed = &review.sources;
+    if let Some(expected) = review.typed_verdict {
+        if notice.verdict != expected {
+            return Some(notice_refusal(ToolRefusalCode::NoticeTextInvalid,
+                "verifier_criterion_mismatch", format!("Typed criteria require verdict {expected:?}")));
+        }
+    }
     if !matches!(notice.verdict.as_str(), "ready" | "revise" | "insufficient_evidence")
         || !matches!(notice.confidence.as_str(), "low" | "medium" | "high")
         || notice.findings.is_empty()
@@ -634,11 +663,6 @@ fn validate_draft_assessment_notice(
     let mut req_fail = false;
     let mut req_unknown = false;
     let mut any_unknown = false;
-    let valid_sources = allowed
-        .iter()
-        .map(|(id, rev)| format!("{id}@{rev}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     for (idx, finding) in notice.findings.iter().enumerate() {
         if !matches!(finding.kind.as_str(), "requirement" | "preference" | "inference")
             || !matches!(finding.status.as_str(), "pass" | "fail" | "unknown")
@@ -662,22 +686,23 @@ fn validate_draft_assessment_notice(
         }
         let sid = finding.source_id.trim();
         let rev = finding.source_revision.trim();
-        match allowed.get(sid) {
-            None => {
-                return Some(notice_refusal(
-                    ToolRefusalCode::EvidenceRefInvalid,
-                    "verifier_citation_invalid",
-                    format!("finding[{idx}] cites unknown source_id {sid:?}; valid sources: {valid_sources}"),
-                ));
+        let source = allowed.get_key_value(sid);
+        if source.is_none_or(|(_, expected)| expected != rev) {
+            let field = if source.is_some() { "source_revision" } else { "source_id" };
+            let mut cause = format!(
+                "finding[{idx}] invalid {field}. Copy source_id and source_revision as separate fields."
+            );
+            let example = source
+                .or_else(|| allowed.iter().find(|(_, expected)| expected.as_str() == rev))
+                .or_else(|| allowed.get_key_value("brief"));
+            if let Some((id, revision)) = example {
+                let pair = json!({"source_id": id, "source_revision": revision}).to_string();
+                let guidance = format!("{cause} Example: {}", pair.replace(' ', "\\u0020"));
+                if crate::effect_refusal::bounded_cause(&guidance) == guidance {
+                    cause = guidance;
+                }
             }
-            Some(expected) if expected != rev => {
-                return Some(notice_refusal(
-                    ToolRefusalCode::EvidenceRefInvalid,
-                    "verifier_citation_invalid",
-                    format!("finding[{idx}] source_revision {rev:?} does not match {sid}@{expected}"),
-                ));
-            }
-            Some(_) => {}
+            return Some(notice_refusal(ToolRefusalCode::EvidenceRefInvalid, "verifier_citation_invalid", cause));
         }
     }
     let valid_score = matches!(notice.resonance, Some(score) if [0.0, 0.25, 0.5, 0.75, 1.0].contains(&score));

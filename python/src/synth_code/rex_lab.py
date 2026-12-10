@@ -569,11 +569,20 @@ def _handle_secondary(
         nxt, synced = _handle_sync_cursor(state, {"coordinate": coord.to_dict()}, session_id, block_id, caps)
         return nxt, {**synced, "action": action.value, "click_transport": transport, "physical_cmd_click": dict(PHYSICAL_CMD_CLICK_GAP)}
     if action is LabAction.PANE_CLOSED:
-        deny_unknown_fields(request, frozenset({"schema", "action", "token", "pane_id"}), stage="cleanup")
+        deny_unknown_fields(request, frozenset({"schema", "action", "token", "pane_id", "idempotency_key"}), stage="cleanup")
         pane_id = validate_identifier(request.get("pane_id"), "pane_id", stage="cleanup")
-        remaining = tuple(p for p in state.panes if p.pane_id != pane_id and p.block_id != pane_id)
+        effect = request.get("idempotency_key")
+        if effect is not None:
+            effect = validate_idempotency_key(effect, stage="cleanup")
+        remaining = tuple(
+            pane for pane in state.panes if
+            (pane.pane_id != pane_id and pane.block_id != pane_id)
+            or (effect is not None and pane.idempotency_key != effect)
+        )
         removed = len(state.panes) - len(remaining)
-        follow = None if pane_id == "follow.active" or not any(p.pane_id == "follow.active" for p in remaining) else state.follow
+        follow = state.follow
+        if removed and not any(p.pane_id == "follow.active" for p in remaining):
+            follow = None
         nxt = replace(state, panes=remaining, follow=follow, generation=state.generation + (1 if removed else 0))
         return nxt, {"schema": REX_LAB_CONTRACT_SCHEMA, "action": action.value, "pane_id": pane_id, "removed": removed, "remaining_panes": len(remaining)}
     if action is LabAction.REATTACH:
@@ -627,6 +636,7 @@ def dispatch_lab_action(
     session_id: str,
     block_id: str,
     capabilities: CapabilitySnapshot | None = None,
+    initial_active: Coordinate | None = None,
     expected_token: str | None = None,
 ) -> dict[str, Any]:
     """Validate and execute one versioned Rex Lua research-lab bridge request."""
@@ -652,7 +662,12 @@ def dispatch_lab_action(
         raise RexLabRefused("unsupported_action", "decode", f"Unknown lab action {raw_action!r}") from exc
     caps = capabilities if capabilities is not None else default_capability_snapshot()
     with store.locked():
-        state = store.read()
+        try:
+            state = store.read()
+        except RexLabRefused as error:
+            if error.code != "cursor_state_missing" or action is not LabAction.OPEN or initial_active is None:
+                raise
+            state = LabState(active=initial_active)
         if action is LabAction.OPEN:
             nxt, receipt = _handle_open(state, request, session_id, block_id, caps)
         elif action is LabAction.FOLLOW:

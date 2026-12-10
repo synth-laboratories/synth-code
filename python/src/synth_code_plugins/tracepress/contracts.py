@@ -413,6 +413,7 @@ class AnalysisReport:
     findings: tuple[Finding, ...]
     redacted_secret_kinds: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    insufficient_model_evidence: int = 0
     schema: str = TRACEPRESS_SCHEMA
     overwrites_native_grade: bool = field(default=False)
 
@@ -447,4 +448,5 @@ class AnalysisReport:
             "findings": [f.to_dict() for f in self.findings],
             "redacted_secret_kinds": list(self.redacted_secret_kinds),
             "warnings": list(self.warnings),
+            "insufficient_model_evidence": self.insufficient_model_evidence,
         }

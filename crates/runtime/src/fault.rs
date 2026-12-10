@@ -35,6 +35,7 @@ fault_codes! {
     AdapterStart => ("adapter_start", "Could not start provider adapter"),
     AdapterExited => ("adapter_exited", "Provider adapter exited unsuccessfully"),
     Deadline => ("deadline", "Turn timed out"),
+    QueueDeadlineExceeded => ("queue_deadline_exceeded", "Shoal queue wait expired"),
     Incomplete => ("incomplete", "Provider returned an incomplete result"),
     DaemonRestarted => ("daemon_restarted", "Harness restarted during the turn"),
     CancelRequested => ("cancel_requested", "Turn stopped"),

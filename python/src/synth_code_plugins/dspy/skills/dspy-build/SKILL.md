@@ -2,7 +2,7 @@
 name: dspy-build
 description: Build a DSPy program, compile it as an approved background script with CompilationTrace, and wake on finished, failed or a new best score.
 audience: agent
-tools: [create_file, replace_file, read_file, credential_list, script_launch, monitor_list, monitor_create, script_result]
+tools: [create_file, replace_file, read_file, credential_list, script_launch, monitor_list, monitor_create, monitor_delete, script_result]
 ---
 
 # Build and compile a DSPy program
@@ -108,6 +108,14 @@ Change only `id` and `condition` for the other three:
 - `{"type": "failed"}`
 - `{"type": "new_best", "field": "best_validation_pct", "better": "higher"}`
 - `{"type": "threshold", "field": "evaluations_failed", "op": "gt", "value": 0}`
+
+For a long-running compile, add a separate stall monitor on the same Glyph
+stream. Use `{"type": "stale", "after_ms": 120000}` with
+`"every": {"type": "interval", "ms": 5000}` and `"expires": {"type": "after_fire"}`.
+Choose a stall threshold shorter than the approved compile timeout and longer
+than a normal evaluation. When it wakes, check `script_result` before reporting a
+stall. If compilation has settled, report its actual lifecycle and delete any
+remaining stall monitor with `monitor_delete`.
 
 ## 5. Report
 

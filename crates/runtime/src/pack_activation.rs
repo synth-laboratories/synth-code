@@ -279,6 +279,19 @@ pub(crate) const ENABLEABLE_PACKS: &[&str] = &[
     "tanha",
 ];
 
+/// Shipped in-process adapters enabled by an owner settings effect. They do
+/// not use the isolated backend or add a Core `enable_pack` grant.
+const OWNER_INLINE_PACKS: &[&str] = &["dspy", "tracepress"];
+
+/// Journal-backed owner approval for an inline pack. The CLI verifies the
+/// current installed wheel RECORD before using the granted adapter.
+pub(crate) fn owner_inline_approval(db: &Connection, run: &str, pack: &str) -> Result<Option<bool>> {
+    if !OWNER_INLINE_PACKS.contains(&pack) || !PUBLIC_BUNDLED_PACKS.contains(&pack) {
+        return Ok(None);
+    }
+    Ok(Some(active_render_digest(db, run, pack)?.is_some()))
+}
+
 /// Whether `pack` can be enabled through `enable_pack` in the compiled edition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackEligibility {
@@ -675,6 +688,34 @@ mod tests {
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn inline_owner_approval_tracks_enable_and_disable_without_core_grant() -> Result<()> {
+        let mut fixture = fixture("owner-inline")?;
+        for (index, pack) in OWNER_INLINE_PACKS.iter().enumerate() {
+            assert_eq!(eligibility(RUN, pack), PackEligibility::Unknown);
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+
+            let effect = format!("pack-setting-inline-enable-{index}");
+            record_owner_setting(&mut fixture.db, pack, &effect, true, 10)?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+            fixture.db.execute(
+                "UPDATE effects SET body=?1 WHERE run=?2 AND id=?3",
+                params![
+                    json!({"pack": pack, "enabled": true, "digest": "a".repeat(64)}).to_string(),
+                    RUN,
+                    effect,
+                ],
+            )?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(true));
+
+            let disable = format!("pack-setting-inline-disable-{index}");
+            record_owner_setting(&mut fixture.db, pack, &disable, false, 20)?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+        }
+        assert_eq!(owner_inline_approval(&fixture.db, RUN, "glyph")?, None);
         Ok(())
     }
 

@@ -56,11 +56,21 @@ def _verify_directory(path: Path, *, private: bool) -> None:
 
 
 def studio_socket_for(client: Client, workspace: Path, panel_id: str) -> Path:
-    panel_id = validate_panel_id(panel_id)
-    directory = _socket_directory(_workspace_id(client, workspace))
+    path = _studio_socket_location(client, workspace, panel_id)
+    directory = path.parent
     directory.mkdir(mode=0o700, exist_ok=True)
     _verify_directory(directory, private=True)
-    return directory / panel_id
+    return path
+
+
+def _studio_socket_location(client: Client, workspace: Path, panel_id: str) -> Path:
+    return _socket_directory(_workspace_id(client, workspace)) / validate_panel_id(panel_id)
+
+
+def existing_studio_socket(client: Client, workspace: Path, panel_id: str) -> Path:
+    path = _studio_socket_location(client, workspace, panel_id)
+    _verify_directory(path.parent, private=True)
+    return path
 
 
 @contextmanager

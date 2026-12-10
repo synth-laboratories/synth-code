@@ -291,7 +291,7 @@ pub(crate) fn record_workspace_tools_started(
         let (kind, target) = match call.name.as_str() {
             "read_file" | "count_bytes" => ("read", call.name.as_str()),
             "create_file" | "replace_file" => ("patch", call.name.as_str()),
-            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "enable_pack" | "script_launch" => {
+            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare" | "enable_pack" | "script_launch" => {
                 ("command", call.name.as_str())
             }
             name if crate::mcp_bridge::is_bridge_tool(name) => { // lane:mcpbridge

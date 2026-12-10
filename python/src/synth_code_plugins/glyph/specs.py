@@ -239,8 +239,6 @@ def _best_against_seed(progress) -> StyledLine:
     if best is None and progress.get("selected_dev") is not None:
         label, best = "Selected dev", progress["selected_dev"]
     if best is None:
-        if _warming_up(progress):
-            return StyledLine("Awaiting first rollout result", Style.MUTED)
         return StyledLine("Development score unavailable", Style.MUTED)
     if seed is None:
         return StyledLine(f"{label} {_measurement(best)}", Style.MUTED)
@@ -939,11 +937,6 @@ def render_spec(data, context, *, compact: bool):
                 if progress.get("decision_counts") or _diagnosed_outcome(progress):
                     continue
             if field == "in flight" and progress.get("in_flight") is None and _diagnosed_outcome(progress):
-                continue
-            if _warming_up(progress) and (
-                field == "held-out" and progress.get("held_out") is None
-                or field in {"failures", "in flight"} and progress.get(field.replace(" ", "_")) is None
-            ):
                 continue
             if field == "subscription window" and progress.get("subscription_window") is None:
                 continue

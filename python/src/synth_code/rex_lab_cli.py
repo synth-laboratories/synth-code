@@ -145,6 +145,18 @@ def register_lab_parsers(rex_view: argparse._SubParsersAction[argparse.ArgumentP
     rex_compare.add_argument("--require-atomic-close", action="store_true")
     rex_compare.add_argument("--apply", action="store_true", help="Apply split panes (requires --socket)")
 
+    pane = rex_view.add_parser("pane", help="Render a leased Rex lab pane")
+    pane.add_argument("--anchor-session", required=True)
+    pane.add_argument("--anchor-block", required=True)
+    pane.add_argument("--pane-id", required=True)
+    pane.add_argument("--mode", choices=("open", "follow", "compare_active", "compare_pin", "worker"), required=True)
+    pane.add_argument("--width", type=int, required=True)
+    pane.add_argument("--idempotency-key", required=True)
+    pane.add_argument("--baseline-run")
+    pane.add_argument("--baseline-trial")
+    pane.add_argument("--baseline-rev", type=int)
+    pane.add_argument("coordinates", nargs=3)
+
     rex_studio = rex_view.add_parser("studio", help="Open a read-tier Glyph Studio domain pack pane")
     rex_studio.add_argument("--pack", required=True, choices=STUDIO_PACK_NAMES)
     rex_studio.add_argument("--source", required=True, type=Path)
@@ -335,6 +347,8 @@ def _pane_specs_from_receipt(
             pinned=pinned,
             cli_argv=cli_argv,
             state_dir=state_dir,
+            receipt_idempotency_key=receipt["idempotency_key"],
+            receipt_pane_ids=tuple(pane["pane_id"] for pane in receipt["panes"]),
         )
         return list(plan["panes"])
     coord = Coordinate.from_payload(receipt["coordinate"], stage="layout")
@@ -354,6 +368,8 @@ def _pane_specs_from_receipt(
         worker_ids=workers,
         cli_argv=cli_argv,
         state_dir=state_dir,
+        receipt_idempotency_key=receipt["idempotency_key"],
+        receipt_pane_ids=tuple(pane["pane_id"] for pane in receipt["panes"]),
     )
     return list(plan["panes"])
 
@@ -483,6 +499,94 @@ def run_lab_cli(
             cli_argv=cli_argv,
         )
     return receipt
+
+
+def run_lab_pane(args: Mapping[str, Any], *, state_dir: Path) -> None:
+    """Read a verified trial card while the originating Rex listener owns its lease."""
+    import curses
+    import hashlib
+    import signal
+
+    from .rex_evidence import _project_pinned_trial
+    from .rex_lab import LabStateStore, PaneStatus, dispatch_lab_action, pane_osc7501_marker
+    from .view import fit_cells, run_curses
+
+    session, block = _scope(args["anchor_session"], args["anchor_block"])
+    lease_path = rex_lua._binding_path(session, block)
+    bound = rex_lua._read_binding(lease_path)
+    if Path(bound["state"]).resolve() != state_dir.resolve():
+        raise RexLabRefused("foreign_state", "scope", "Pane state differs from the owned Rex listener")
+    coordinate = Coordinate.from_payload(_open_positional_target(args["coordinates"]), stage="pane")
+    run = bound["run"]
+    mode = args["mode"]
+    digest = hashlib.sha256(run.encode("utf-8")).hexdigest()
+    store = LabStateStore(state_dir / f"{digest}.rex-lab.json")
+    state = store.read()
+    pane_id, effect = args["pane_id"], args["idempotency_key"]
+    if not any(pane.pane_id == pane_id and pane.coordinate == coordinate and pane.idempotency_key == effect
+               for pane in state.panes):
+        raise RexLabRefused("pane_not_owned", "scope", "Coordinate is not in the owned Rex lab arrangement")
+
+    with Client(state_dir, run, bound["version"]) as client:
+        def card(active):
+            source, body = rex_lua.verified_trial_fact(client, active.run_id, active.trial_id, active.revision)
+            _, details = _project_pinned_trial(body, active.trial_id)
+            heading = f"{active.trial_id} · {source} · r{active.revision}"
+            return heading, tuple(json.dumps(details, indent=2, ensure_ascii=True).splitlines())
+
+        title, lines = card(coordinate)
+
+        def paint(screen):
+            nonlocal coordinate, title, lines
+            # The shared curses runner restores terminal modes on unwind and installs
+            # its own signal handlers before entering this painter.
+            signal.signal(signal.SIGHUP, rex_lua._raise_interrupt)
+            signal.signal(signal.SIGTERM, rex_lua._raise_interrupt)
+            scroll = 0
+            screen.timeout(500)
+            while True:
+                current = rex_lua._read_binding(lease_path)
+                if current["token"] != bound["token"]:
+                    raise RexLabRefused("stale_listener", "scope", "Originating Rex listener changed")
+                if mode in {"open", "follow", "worker"}:
+                    following = store.read().follow
+                    if following and following.enabled and following.coordinate != coordinate:
+                        coordinate = following.coordinate
+                        title, lines = card(coordinate)
+                        scroll = 0
+                height, width = screen.getmaxyx()
+                screen.erase()
+                if height > 1 and width > 1:
+                    screen.addstr(0, 0, fit_cells(title, width - 1))
+                    for row, line in enumerate(lines[scroll:scroll + max(0, height - 2)], 1):
+                        screen.addstr(row, 0, fit_cells(line, width - 1))
+                screen.refresh()
+                key = screen.getch()
+                if key in (3, 4, 27, ord("q")):
+                    return
+                if key == curses.KEY_DOWN:
+                    scroll = min(scroll + 1, max(0, len(lines) - max(1, height - 2)))
+                elif key == curses.KEY_UP:
+                    scroll = max(0, scroll - 1)
+
+        status = PaneStatus.WAITING if mode == "compare_pin" else PaneStatus.WORKING
+        print(pane_osc7501_marker(status, f"rexlab/{mode}", title=title), end="", flush=True)
+        try:
+            run_curses(paint, state_dir=state_dir)
+        except KeyboardInterrupt:
+            return
+        finally:
+            try:
+                lease = rex_lua._read_binding(lease_path)
+            except RexLuaRefused as error:
+                if error.code != "listener_required":
+                    raise
+                lease = None
+            if lease is not None and lease["token"] == bound["token"]:
+                dispatch_lab_action(store, {
+                    "schema": REX_LAB_CONTRACT_SCHEMA, "action": "lab_pane_closed",
+                    "pane_id": pane_id, "idempotency_key": effect,
+                }, session_id=session, block_id=block)
 
 
 def run_studio_cli(

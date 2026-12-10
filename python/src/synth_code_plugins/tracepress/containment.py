@@ -75,9 +75,9 @@ def _relative_parts(root_abs: Path, root_resolved: Path, target: Path | str) -> 
     else:
         rel = candidate
     parts = rel.parts
-    if parts == (".",):
+    if not parts:
         return ()
-    if not parts or any(part in ("", ".", "..") for part in parts):
+    if any(part in ("", ".", "..") for part in parts):
         raise TracePressError(
             TracePressErrorCode.PATH_OUTSIDE_ROOT,
             raw_str,
