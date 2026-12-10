@@ -509,7 +509,9 @@ mod drift_and_owner_tests {
         let edited = "# Advisor\n\n## Heuristics\n\n- **A-H1.** Edited after turn one.\n\n## Scenarios\n\n## Lessons\n";
         std::fs::write(&ws_file, edited)?;
         let after = store::current_or_seed_with_warning(&tx, at, "advisor")?.map_err(|r| anyhow::anyhow!("{r}"))?;
-        let warning = after.workspace_warning.expect("expected drift warning after post-turn edit");
+        let warning = after
+            .workspace_warning
+            .ok_or_else(|| anyhow::anyhow!("expected drift warning after post-turn edit"))?;
         assert_eq!(warning.code, store::WORKSPACE_PLAYBOOK_DIVERGED);
         assert_eq!(warning.agent, "advisor");
         assert_eq!(warning.latched_revision, 1);
@@ -522,7 +524,9 @@ mod drift_and_owner_tests {
             &step,
             &ToolCall { call_id: "c-drift", name: "playbook_append_lesson", arguments: &args },
         )?;
-        let settled = dispatch.settled_output().expect("append_lesson settles immediately");
+        let settled = dispatch
+            .settled_output()
+            .ok_or_else(|| anyhow::anyhow!("append_lesson did not settle immediately"))?;
         let payload: serde_json::Value = serde_json::from_str(&settled)?;
         assert_eq!(payload["output"]["warning"]["code"], store::WORKSPACE_PLAYBOOK_DIVERGED);
         assert_eq!(payload["output"]["warning"]["latched_revision"], 1);

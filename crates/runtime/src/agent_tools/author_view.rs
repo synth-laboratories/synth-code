@@ -611,9 +611,9 @@ mod tests {
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn wrap_args(view: &Value) -> Args {
-        let raw = RawValue::from_string(serde_json::to_string(view).expect("serialize view")).expect("raw");
-        let digest = sha256_hex(canonical(&raw).expect("canonical").get().as_bytes());
+    fn wrap_args(view: &Value) -> Result<Args> {
+        let raw = RawValue::from_string(serde_json::to_string(view)?)?;
+        let digest = sha256_hex(canonical(&raw)?.get().as_bytes());
         let payload = json!({
             "view_id": "studio-diff-1",
             "question": "Which seeds lost collect_wood?",
@@ -634,7 +634,7 @@ mod tests {
                 "blob_relative_path": format!("blobs/22/{SHA_B}.json")
             }
         });
-        serde_json::from_value(payload).expect("args")
+        Ok(serde_json::from_value(payload)?)
     }
 
     fn assert_arrays_have_items(node: &Value) {
@@ -657,8 +657,8 @@ mod tests {
     }
 
     #[test]
-    fn studio_view_v1_validates_and_fails_closed() {
-        let schema: Value = serde_json::from_str(SCHEMA_JSON).expect("valid schema json");
+    fn studio_view_v1_validates_and_fails_closed() -> Result<()> {
+        let schema: Value = serde_json::from_str(SCHEMA_JSON)?;
         assert_arrays_have_items(&schema);
 
         let valid = json!({
@@ -673,7 +673,8 @@ mod tests {
                 "rollout_refs": {"17": ["17/harvest.json", "17/idle.json"]}
             }
         });
-        let parsed = validate_args(&wrap_args(&valid)).expect("valid studio view accepted");
+        let parsed = validate_args(&wrap_args(&valid)?)
+            .ok_or_else(|| anyhow::anyhow!("valid studio view was refused"))?;
         assert_eq!(parsed.id, "wood-diff");
         assert_eq!(parsed.presentation, Presentation::Paired);
         assert_eq!(parsed.source_fields, vec!["achievement_diff"]);
@@ -685,7 +686,11 @@ mod tests {
             json!({"schema": STUDIO_VIEW_SCHEMA, "view_id": "s4", "title": "Bad ref pair", "kind": "achievement_diff", "params": {"rollout_refs": {"17": ["only-one"]}}}),
             json!({"schema": "synth.glyph-unknown.v1", "view_id": "s5", "title": "Bad schema", "kind": "achievement_diff", "params": {}}),
         ] {
-            assert!(validate_args(&wrap_args(&invalid)).is_none(), "expected refusal for {invalid}");
+            assert!(
+                validate_args(&wrap_args(&invalid)?).is_none(),
+                "expected refusal for {invalid}"
+            );
         }
+        Ok(())
     }
 }

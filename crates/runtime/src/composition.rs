@@ -855,8 +855,10 @@ mod tests {
                 "action": {"kind": "wake", "role": "core"}
             }]
         }))?;
-        let error = require_one_review("review", &machine).unwrap_err();
-        let refusal = error.downcast_ref::<Refusal>().expect("typed review refusal");
+        let Err(error) = require_one_review("review", &machine) else {
+            anyhow::bail!("expected the foreign workflow action to be refused");
+        };
+        let refusal = error.downcast::<Refusal>()?;
         assert_eq!(refusal.code, RefusalCode::Domain(DomainRefusalCode::InvalidMachineEffect));
         assert_eq!(refusal.failed_check, "workflow_requires_one_review");
         Ok(())

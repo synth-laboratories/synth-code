@@ -160,7 +160,10 @@ fn source_view_args_bind_stable_distinct_instance_id_per_operation() -> anyhow::
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let flag_pos = args.iter().position(|arg| arg == "--instance").expect("--instance flag");
+    let flag_pos = args
+        .iter()
+        .position(|arg| arg == "--instance")
+        .ok_or_else(|| anyhow::anyhow!("Rex launch arguments are missing --instance"))?;
     assert_eq!(args.get(flag_pos + 1).map(String::as_str), Some(instance_a.as_str()));
     Ok(())
 }

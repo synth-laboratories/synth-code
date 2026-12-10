@@ -459,7 +459,9 @@ fn native_advisor_review_outcome_replays_across_calls_and_stays_quiet() -> Resul
                                   "record":"third"}]})
     .to_string();
     let denied = finish_review(&tx, &third_step, &ToolCall { name: "finish_review", call_id: "full", arguments: &args });
-    let error = denied.expect_err("mailbox at capacity");
+    let Err(error) = denied else {
+        anyhow::bail!("expected a refusal for a mailbox at capacity");
+    };
     assert_eq!(
         crate::tool_registry::effect_refusal_code(&error),
         ToolRefusalCode::Domain(DomainRefusalCode::AgentMailboxFull),

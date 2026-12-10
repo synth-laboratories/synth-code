@@ -129,7 +129,9 @@ fn public_pack_off_run_is_granted_no_agent_tool() -> Result<()> {
 #[test]
 fn queue_to_happy_path_refusal_and_replay() -> Result<()> {
     let mut policy: toml::Table = toml::from_str(&side_granted_policy()?)?;
-    policy["temper"]["tools"]["core"]["allow"].as_array_mut().unwrap()
+    policy["temper"]["tools"]["core"]["allow"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("Core tool grant fixture must be an array"))?
         .retain(|name| name.as_str() != Some("queue_to"));
     let mut journal = journal("queue", Some(&toml::to_string(&policy)?))?;
     let tx = journal.db.transaction()?;

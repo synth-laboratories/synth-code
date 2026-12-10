@@ -336,8 +336,10 @@ fn sandbox_denies_workspace_write_tmpdir_write_outside_read_and_network() {
     // A real listener makes the network assertion independent of public egress.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Resolve distro alternatives before entering the sandbox, which omits /etc.
+    let netcat = fs::canonicalize("/usr/bin/nc").expect("resolve the netcat fixture");
     assert!(
-        Command::new("/usr/bin/nc")
+        Command::new(&netcat)
             .args(["-w", "1", "-z", "127.0.0.1", &port.to_string()])
             .status()
             .unwrap()
@@ -350,11 +352,16 @@ test "$(cat data.json)" = '{{"queue": 7}}'
 if (printf bad > mutated.txt); then exit 11; fi
 if (printf bad > "$TMPDIR/mut.txt"); then exit 12; fi
 if cat {outside:?}; then exit 13; fi
-command -v nc >/dev/null
-if nc -w 1 -z 127.0.0.1 {port}; then exit 14; fi
+test -x {netcat:?}
+if {netcat:?} -w 1 -z 127.0.0.1 {port}; then
+    exit 14
+else
+    test "$?" -eq 1
+fi
 printf '%s' '{{"status":"running","fields":{{"queue":7}}}}'
 "#,
-        outside = outside_secret.to_string_lossy()
+        outside = outside_secret.to_string_lossy(),
+        netcat = netcat.to_string_lossy(),
     );
     tw.write("probes/ro.sh", &script);
     let cmd = "sh probes/ro.sh";

@@ -4,7 +4,7 @@
 use super::store::{self, Approval};
 use crate::profile_agents::{ToolCatalog, store as profiles};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRegistry, ToolSurface};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, Transaction, params};
 use std::path::PathBuf;
 
@@ -574,7 +574,8 @@ fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_
         )?;
         let pass = crate::wakes::ticker::journal_pass(&tx, 1_000)?;
         assert_eq!(pass.fired.len(), 1);
-        let before = store::load(&tx, RUN, "floor")?.expect("stored monitor");
+        let before = store::load(&tx, RUN, "floor")?
+            .context("monitor missing before identical update")?;
         assert_eq!(before.state.fire_count, 1);
 
         // Cross-owner replay is refused before equality check.
@@ -584,7 +585,7 @@ fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_
         // Owner replay of the identical spec returns `applied` and triggers zero new facts or wakes.
         let same = output(dispatch(&tx, "advisor", seq, "u3", "monitor_update", &args("floor", watch_spec))?)?;
         assert_eq!(same["output"], serde_json::json!({"status": "applied", "id": "floor"}));
-        assert_eq!(store::load(&tx, RUN, "floor")?.expect("stored monitor"), before);
+        assert_eq!(store::load(&tx, RUN, "floor")?.as_ref(), Some(&before));
         assert!(crate::wakes::ticker::journal_pass(&tx, 2_000)?.fired.is_empty());
         assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 1);
         tx.commit()?;
@@ -594,11 +595,14 @@ fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_
     // Reopen the SQLite journal (simulated restart) and replay the identical update again.
     let mut reopened = crate::journal::open(&journal.dir)?;
     let tx = reopened.transaction()?;
-    let before_reopen = store::load(&tx, RUN, "floor")?.expect("stored monitor after restart");
+    let before_reopen = store::load(&tx, RUN, "floor")?.context("monitor missing after restart")?;
     let edit_step_cause = crate::journal::append_test_fact(&tx, RUN, "test.step", source_seq, serde_json::json!({}))?;
     let same_after = output(dispatch(&tx, "advisor", edit_step_cause, "u4", "monitor_update", &args("floor", watch_spec))?)?;
     assert_eq!(same_after["output"], serde_json::json!({"status": "applied", "id": "floor"}));
-    assert_eq!(store::load(&tx, RUN, "floor")?.expect("after identical update"), before_reopen);
+    assert_eq!(
+        store::load(&tx, RUN, "floor")?.as_ref(),
+        Some(&before_reopen)
+    );
     assert!(crate::wakes::ticker::journal_pass(&tx, 3_000)?.fired.is_empty());
     assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 1);
     assert_eq!(count(&tx, crate::wakes::WAKE_FIRED)?, 1);
@@ -624,7 +628,10 @@ fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_
 
     // Deleting the monitor prevents any later revision or delivery.
     let listed = output(dispatch(&tx, "advisor", edit_step_cause, "u6", "monitor_list", "{}")?)?;
-    assert!(!listed["output"]["occurrences"].as_array().expect("occurrences").is_empty());
+    let occurrences = listed["output"]["occurrences"]
+        .as_array()
+        .context("monitor list missing its occurrences array")?;
+    assert!(!occurrences.is_empty());
     let deleted = output(dispatch(&tx, "advisor", edit_step_cause, "u7", "monitor_delete", r#"{"id":"floor"}"#)?)?;
     assert_eq!(deleted["output"]["status"], "applied", "{deleted}");
     let later_seq = crate::journal::append_test_fact(

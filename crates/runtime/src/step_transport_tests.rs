@@ -254,8 +254,11 @@ async fn cancellation_waits_for_shoal_confirmation_after_acceptance() -> Result<
         let _ = started_rx.await;
         cancel.cancel();
     });
-    let error = transport.send(&request()?, KEY).await.expect_err("expected cancellation");
+    let response = transport.send(&request()?, KEY).await;
     canceller.await?;
+    let Err(error) = response else {
+        anyhow::bail!("expected cancellation after provider acceptance");
+    };
     let Some(StepTransportError::Fault { fault, .. }) = typed(&error) else {
         anyhow::bail!("expected a confirmed provider cancellation: {error:#}");
     };
