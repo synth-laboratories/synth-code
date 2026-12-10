@@ -10,7 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::advice::facts::{ConfigField, ConfigScope, config_changed, rule_paused};
-use crate::models::Provider;
+use crate::models::{Provider, SideModelBinding};
 
 pub const DEFAULT_ATTENTION_MIN_DELTA: f64 = 0.0;
 pub const DEFAULT_ATTENTION_NOTIFY: bool = false;
@@ -239,6 +239,16 @@ pub fn configure(
     profile: Profile,
     expected_revision: Option<&str>,
 ) -> Result<ConfigureReceipt> {
+    configure_with_initial_models(db, run, profile, expected_revision, &[])
+}
+
+pub(crate) fn configure_with_initial_models(
+    db: &mut Connection,
+    run: &str,
+    profile: Profile,
+    expected_revision: Option<&str>,
+    initial_side_models: &[SideModelBinding],
+) -> Result<ConfigureReceipt> {
     ensure!(
         profile.protocol == 1,
         DomainRefusalCode::InvalidProfile.limit(
@@ -317,6 +327,10 @@ pub fn configure(
             |row| row.get::<_, String>(0),
         )
         .optional()?;
+    ensure!(
+        initial_side_models.is_empty() || prev.is_none(),
+        DomainRefusalCode::StaleProfileRevision.required(Some(run), "initial_side_models_require_new_run")
+    );
     if let Some(expected) = expected_revision {
         ensure!(
             prev.as_deref() == Some(expected),
@@ -429,6 +443,7 @@ pub fn configure(
             params![run, seq, revision, config],
         )?;
         crate::wakes::policy::configure_agents(&tx, run, &profile)?;
+        crate::models::apply_initial_side_models(&tx, run, profile.side, initial_side_models)?;
         seq
     };
     tx.commit()?;
@@ -475,6 +490,128 @@ mod tests {
             negative.validate("test").is_err(),
             "negative min_delta must fail"
         );
+        Ok(())
+    }
+
+    struct TempJournal {
+        dir: std::path::PathBuf,
+        db: Connection,
+    }
+
+    impl Drop for TempJournal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn open_test_journal(label: &str, run: &str) -> Result<TempJournal> {
+        let dir = std::env::temp_dir().join(format!(
+            "profiles-f3-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO runs VALUES(?)", [run])?;
+        tx.execute("INSERT INTO run_state VALUES(?,'active')", [run])?;
+        crate::journal::append_test_fact(&tx, run, "run.started", 0, json!({}))?;
+        tx.commit()?;
+        Ok(TempJournal { dir, db })
+    }
+
+    fn profile_with_agents(subagents: Option<&str>, prompt_text: &str, tool: &str, cadence_s: u64) -> Result<Profile> {
+        let mut raw = json!({
+            "protocol": 1,
+            "core": "inkling-2-mini",
+            "side": "inkling-2-mini",
+            "wake": "decision",
+            "advisor": subagents == Some("on"),
+            "agents": [{
+                "name": "scout",
+                "role": "side",
+                "enabled": true,
+                "prompt": {"inline": {"text": prompt_text}},
+                "tools": [tool, "queue_to"],
+                "wake": {
+                    "cadence": {"every": {"seconds": cadence_s}},
+                    "signals": ["user.asked:scout", "grade.recorded"]
+                },
+                "context": {"items": ["goal"]},
+                "grants": {
+                    "queue_to": ["core"],
+                    "revise_others": false,
+                    "workspace_write": false
+                }
+            }]
+        });
+        if let Some(switch) = subagents {
+            raw["subagents"] = json!(switch);
+        }
+        Ok(serde_json::from_value(raw)?)
+    }
+
+    #[test]
+    fn agents_entries_require_subagents_pack_and_reject_unknown_tools() -> Result<()> {
+        let run = "profiles-f3-refuse";
+        let mut tj = open_test_journal("refuse", run)?;
+
+        let without_pack = profile_with_agents(None, "Watch regressions.", "read_journal", 120)?;
+        let err = configure(&mut tj.db, run, without_pack, None)
+            .err()
+            .context("agents without subagents=on must refuse")?;
+        let refusal = err
+            .downcast_ref::<crate::fault::Refusal>()
+            .context("expected typed fault::Refusal")?;
+        assert_eq!(refusal.failed_check, "subagents_pack_on_for_agents");
+
+        let unknown_tool = profile_with_agents(Some("on"), "Watch regressions.", "nonexistent_tool", 120)?;
+        let err = configure(&mut tj.db, run, unknown_tool, None)
+            .err()
+            .context("agents naming an unknown tool must refuse")?;
+        let agent_err = err
+            .downcast_ref::<crate::profile_agents::AgentRefusal>()
+            .context("expected typed AgentRefusal")?;
+        assert_eq!(agent_err.code(), "unknown_tool");
+        Ok(())
+    }
+
+    #[test]
+    fn agents_entries_with_prompt_tools_and_wake_persist_seed_and_stage() -> Result<()> {
+        use crate::profile_agents::{Cadence, PromptSource, WakeSignal};
+
+        let run = "profiles-f3-apply";
+        let mut tj = open_test_journal("apply", run)?;
+
+        let initial = profile_with_agents(Some("on"), "Track held-out drift.", "read_journal", 120)?;
+        let receipt = configure(&mut tj.db, run, initial, None)?;
+        ensure!(receipt.active, "configured profile must become active");
+
+        let (_rev, stored) = load_active(&tj.db, run)?;
+        let stored_agents = stored.agents.context("stored profile must retain agents")?;
+        assert_eq!(stored_agents.len(), 1);
+        assert_eq!(stored_agents[0].prompt, PromptSource::Inline { text: "Track held-out drift.".into() });
+        assert_eq!(stored_agents[0].tools, vec!["read_journal".to_owned(), "queue_to".to_owned()]);
+        assert_eq!(stored_agents[0].wake.cadence, Cadence::Every { seconds: 120 });
+        assert_eq!(
+            stored_agents[0].wake.signals,
+            vec![WakeSignal("user.asked:scout".into()), WakeSignal("grade.recorded".into())]
+        );
+
+        crate::wakes::policy::seed(&tj.db, run)?;
+        let active = crate::profile_agents::store::active(&tj.db, run)?
+            .context("seeded agent set must exist")?;
+        assert_eq!(active.agents, stored_agents);
+
+        let updated = profile_with_agents(Some("on"), "Check floor variance.", "read_file", 180)?;
+        let receipt2 = configure(&mut tj.db, run, updated, Some(&receipt.revision))?;
+        ensure!(receipt2.active, "updated profile must become active");
+        let working = crate::profile_agents::store::working(&tj.db, run)?;
+        assert_eq!(working.agents[0].prompt, PromptSource::Inline { text: "Check floor variance.".into() });
+        assert_eq!(working.agents[0].tools, vec!["read_file".to_owned(), "queue_to".to_owned()]);
+        assert_eq!(working.agents[0].wake.cadence, Cadence::Every { seconds: 180 });
         Ok(())
     }
 }

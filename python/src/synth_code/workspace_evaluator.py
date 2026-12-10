@@ -49,13 +49,14 @@ def _read(path: Path, maximum: int) -> bytes:
 def _command(snapshot: Path, split: str) -> list[str]:
     python = Path(sys.executable).resolve(strict=True)
     prefix = Path(sys.base_prefix).resolve(strict=True)
+    snapshot_real = snapshot.resolve()
     entrypoint = [str(python), "-I", "-S", "-B", "-c", _BOOTSTRAP, split]
     if sys.platform == "darwin":
-        return ["/usr/bin/sandbox-exec", "-D", f"python={prefix}", "-D", f"snapshot={snapshot}",
+        return ["/usr/bin/sandbox-exec", "-D", f"python={prefix}", "-D", f"snapshot={snapshot_real}",
                 "-p", _MAC_PROFILE, *entrypoint]
     if sys.platform == "linux":
         command = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
-                   "--dev", "/dev", "--proc", "/proc", "--ro-bind", str(snapshot), "/eval",
+                   "--dev", "/dev", "--proc", "/proc", "--ro-bind", str(snapshot_real), "/eval",
                    "--chdir", "/eval", "--clearenv", "--setenv", "LC_ALL", "C"]
         system = ("/usr", "/bin", "/lib", "/lib64")
         for path in system:
@@ -97,8 +98,9 @@ def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
             target.write_bytes(_read(source, LIMITS.workspace_evaluator_grader_bytes_max))
             target.chmod(0o500)
         split = "both" if owner_heldout else "train"
+        snapshot_real = snapshot.resolve()
         with tempfile.TemporaryFile(dir=receipt_root) as output, tempfile.TemporaryFile(dir=receipt_root) as errors:
-            with subprocess.Popen(_command(snapshot.resolve(), split), cwd=snapshot, env={"LC_ALL": "C"},
+            with subprocess.Popen(_command(snapshot_real, split), cwd=snapshot_real, env={"LC_ALL": "C"},
                                   stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True) as process:
                 try:
                     status = process.wait(timeout=LIMITS.workspace_evaluator_timeout_seconds)

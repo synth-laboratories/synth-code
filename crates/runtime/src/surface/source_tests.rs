@@ -49,7 +49,7 @@ async fn source_status_frames_project_live_state() -> Result<()> {
     )?;
     assert_eq!(
         frame(&db, "run", update, &feed)?.into_wire()?,
-        json!({"source":"job","stream":"status","state":{
+        json!({"source":"job","generation":1,"stream":"status","state":{
             "mode":"latest_value","revision":3,"payload":{"count":2}
         }}),
     );
@@ -58,7 +58,7 @@ async fn source_status_frames_project_live_state() -> Result<()> {
         projected_source(feed.delivery(subscriber.receive().await?)?)?,
         Some(
             json!({"kind":"source.frame","run":"run","source":"job","plugin":"fixture",
-            "dialect":"status","dialect_version":1,"stream":"status","frame":{
+            "dialect":"status","dialect_version":1,"generation":1,"stream":"status","frame":{
                 "mode":"latest_value","revision":3,"payload":{"count":2}
             }})
         ),
@@ -69,7 +69,8 @@ async fn source_status_frames_project_live_state() -> Result<()> {
     assert_eq!(
         connected,
         json!({"kind":"source.health","run":"run","source":"job","plugin":"fixture",
-            "dialect":"status","dialect_version":1,"state":"connected","refusal":null}),
+            "dialect":"status","dialect_version":1,"generation":1,"health_revision":1,
+            "state":"connected","refusal":null}),
     );
     assert_eq!(
         projected_source(feed.delivery(subscriber.receive().await?)?)?,
@@ -170,10 +171,17 @@ fn refusal_check(error: &anyhow::Error) -> Option<&'static str> {
 async fn re_registration_resets_a_restarted_plugins_live_state() -> Result<()> {
     let names = ["job".to_owned()];
     let (mut db, mut registrations) = live_fixture("rex", &names)?;
-    let registration = registrations.remove(0);
+    let mut registration = registrations.remove(0);
     let feed = Feed::default();
     let source = registration.source.clone();
     frame(&db, "run", latest("job", 5)?, &feed)?;
+    // Identical same-connection retry preserves live state instead of clearing it (item 3.4).
+    let retry_reg = registration.clone();
+    register(&mut db, "run", retry_reg, &feed)?;
+    assert_eq!(
+        serde_json::to_value(feed.snapshot("run", &source)?)?["streams"]["status"]["revision"],
+        json!(5)
+    );
     // The restarted plugin counts from 1 again; without a reset it is stale forever.
     let stale = frame(&db, "run", latest("job", 1)?, &feed).err().context("old incarnation")?;
     assert_eq!(refusal_check(&stale), Some("source_revision_gt"));
@@ -182,6 +190,7 @@ async fn re_registration_resets_a_restarted_plugins_live_state() -> Result<()> {
         json!("error")
     );
     let mut subscriber = feed.subscribe("run", Some(&source))?;
+    registration.claim_epoch = true;
     register(&mut db, "run", registration, &feed)?;
     // The reset notice is already queued, so a zero deadline only rules out silence.
     let reset = tokio::time::timeout(std::time::Duration::ZERO, subscriber.receive())
@@ -301,5 +310,49 @@ async fn a_heartbeat_keeps_a_producer_live_and_reported_states_never_lapse_or_au
         json!("stale"),
         "a frame overrode the producer's own STALE report"
     );
+    Ok(())
+}
+
+#[test]
+fn separate_connection_registration_fences_outgoing_publisher() -> Result<()> {
+    let names = ["job".to_owned()];
+    let (mut db, mut registrations) = live_fixture("rex", &names)?;
+    let mut first = registrations.remove(0);
+    first.connection_id = Some(10);
+    let source = first.source.clone();
+    let feed = Feed::default();
+    let r1 = serde_json::to_value(register(&mut db, "run", first.clone(), &feed)?)?;
+    assert_eq!(r1["generation"], json!(1));
+    let mut f1 = latest("job", 7)?;
+    f1.connection_id = Some(10);
+    frame(&db, "run", f1, &feed)?;
+    let mut h1 = reported("job", "connected")?;
+    h1.connection_id = Some(10);
+    health(&db, "run", h1, &feed)?;
+    // Same-connection identical retry keeps generation 1, stream rev 7, and connected health.
+    let retry = serde_json::to_value(register(&mut db, "run", first, &feed)?)?;
+    assert_eq!(retry["generation"], json!(1));
+    let snap_retry = serde_json::to_value(feed.snapshot("run", &source)?)?;
+    assert_eq!(snap_retry["health"], json!("connected"));
+    assert_eq!(snap_retry["streams"]["status"]["revision"], json!(7));
+    // Distinct connection advances generation 2 and fences un-fenced frames from connection 10.
+    let mut replacement = live_fixture("rex", &names)?.1.remove(0);
+    replacement.connection_id = Some(20);
+    let r2 = serde_json::to_value(register(&mut db, "run", replacement, &feed)?)?;
+    assert_eq!(r2["generation"], json!(2));
+    let mut f2 = latest("job", 1)?;
+    f2.connection_id = Some(20);
+    frame(&db, "run", f2, &feed)?;
+    let mut h2 = reported("job", "connected")?;
+    h2.connection_id = Some(20);
+    health(&db, "run", h2, &feed)?;
+    let mut late = latest("job", 8)?;
+    late.connection_id = Some(10);
+    let refused = frame(&db, "run", late, &feed).err().context("outgoing connection must be fenced")?;
+    assert_eq!(refusal_check(&refused), Some("source_generation_eq"));
+    let snap_after = serde_json::to_value(feed.snapshot("run", &source)?)?;
+    assert_eq!(snap_after["health"], json!("connected"));
+    assert_eq!(snap_after["generation"], json!(2));
+    assert_eq!(snap_after["streams"]["status"]["revision"], json!(1));
     Ok(())
 }

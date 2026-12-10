@@ -6,6 +6,7 @@ mod delegation;
 mod grants;
 pub(crate) mod native;
 mod schema;
+pub(crate) mod paired;
 mod source;
 pub(crate) mod view;
 

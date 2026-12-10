@@ -181,11 +181,28 @@ pub fn wake_delivery(
     context: &str,
 ) -> Result<(String, Option<Cohort>)> {
     let woken: Wake = serde_json::from_str(payload).context("read scheduled advice wake")?;
+    let typed = role == "advisor" && crate::agent_tools::side_tools(tx, run, role)?
+        .iter().any(|tool| tool == "finish_review");
     // The decision-JSON instruction is the legacy anonymous actor's contract only. A
     // profile agent acts through its typed tools, described by its own profile docs
     // (§0.1); asking it for JSON made the live Advisor drop its steer (SYN-6469).
     let ask = if role == delivery::ADVICE_ROLE {
         format!(" {PROMPT}")
+    } else if let Some(standards) = crate::agent_tools::memory::grade_standards(tx, run, id, role)? {
+        let snapshot = standards.snapshot;
+        let priority = if standards.empty {
+            "There is no active scoped standard. Choose the primary panel from the current research question. Identify the outcome the researcher asked about and lead with the producer that measures it. If the requested causal comparison is missing, show the observed outcome and describe the missing comparison."
+        } else {
+            "Use an applicable scoped standard to choose the first question. If none applies, use the outcome named in the current research question."
+        };
+        let delivery = if typed {
+            "Close this grade review with finish_review. Use recommend to queue one action, no_change to close quietly, or abstain with the missing evidence."
+        } else {
+            "Deliver an actionable finding to Core with queue_to before finishing the review."
+        };
+        format!(" Current scoped standards for this review (approved memory snapshot): {snapshot}. {priority} Discover available producers with glyph_summarize({{}}) and inspect unfamiliar fields as needed. {delivery} Lead with the panel that answers that first question. Cite the producer, fact sequence, episode ID, and the original trace or receipt reference from that same row. Include the measured values and units. Ask one question that panel can answer. Put missing evidence or future experiments in a separate sentence. If another producer is essential, say what observation links the two and which panel answers the priority question first.")
+    } else if typed {
+        " Close this grade review with finish_review. Use recommend to queue one evidence-backed action, no_change to close quietly, or abstain with the missing evidence.".into()
     } else {
         String::new()
     };
@@ -212,8 +229,18 @@ pub fn wake_delivery(
     if let Some(pair) = woken.pair {
         let constraint = woken.constraint.context("missing_wake_constraint")?;
         let snap = cohort(tx, run, rev, constraint, &pair)?;
+        let research_question = if role != delivery::ADVICE_ROLE {
+            let question: Option<String> = tx.query_row(
+                "SELECT substr(json_extract(payload,'$.summary'),1,2048) FROM native_domain_events
+                 WHERE run=? AND seq=? AND kind='tanha.constraint.recorded'",
+                params![run, constraint], |row| row.get(0),
+            ).optional()?.flatten();
+            question.map(|text| format!(" Research question (constraint {constraint}): {text}.")).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let text = format!(
-            "{context} Authoritative committed cohort snapshot at claim time (evaluate coverage across all grades here, not just the initial trigger grade): {}.{ask}",
+            "{context}{research_question} Authoritative committed cohort snapshot at claim time (evaluate coverage across all grades here, not just the initial trigger grade): {}.{ask}",
             serde_json::to_string(&snap)?
         );
         return Ok((text, Some(snap)));
@@ -373,12 +400,25 @@ where
     let result = ProviderReply::deserialize(result).context("read completed advice reply")?;
     let provider = result.provider;
     let provider_turn = result.turn;
-    let agent_turn = tx.query_row(
+    let role: String = tx.query_row(
         "SELECT role FROM turns WHERE run=?1 AND id=?2",
         params![run, id],
         |r| r.get::<_, String>(0),
-    )? != delivery::ADVICE_ROLE;
-    if agent_turn && result.reason.is_none() {
+    )?;
+    if role != delivery::ADVICE_ROLE && result.reason.is_none() {
+        if role == "advisor" && crate::agent_tools::side_tools(tx, run, &role)?
+            .iter().any(|tool| tool == "finish_review")
+            && crate::review_handoff::mark_incomplete(tx, run, id, &role, seq)?
+        {
+            return jobs::complete::<()>(
+                tx, jobs::Queue::Advice, run, id, seq,
+                jobs::Completion::Failed {
+                    code: "advisor_review_incomplete",
+                    detail: "Advisor ended the grade review without a committed outcome",
+                    fault: (),
+                },
+            ).map(drop);
+        }
         return settle_agent(tx, run, id, seq, result.last_message());
     }
     let d = match parse_decision(result) {

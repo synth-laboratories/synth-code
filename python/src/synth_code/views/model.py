@@ -46,10 +46,10 @@ __all__ = [
 
 RGB = tuple[int, int, int]
 FRAME_IR_SCHEMA = "synth.glyph-frame-ir.v1"
-MAX_LINE_SPANS = 256
-_MAX_FRAME_IR_DEPTH = 64
-_MAX_FRAME_IR_ITEMS = 32_768
-_MAX_FRAME_IR_TEXT_LEN = 2048
+MAX_LINE_SPANS = LIMITS.view_line_spans_max
+_MAX_FRAME_IR_DEPTH = LIMITS.view_frame_ir_depth_max
+_MAX_FRAME_IR_ITEMS = LIMITS.view_frame_ir_items_max
+_MAX_FRAME_IR_TEXT_LEN = LIMITS.view_frame_ir_text_chars_max
 _ANSI_INTRODUCERS = ("\x1b", "\x9b", "\x9d")
 _FRAME_IR_SCENE_KEYS = frozenset(
     {
@@ -354,6 +354,24 @@ class Cursor:
     key: str
 
 
+# A pair cursor ``<left>|<right>`` asks a consuming view to compare ``right`` against ``left``
+# (the Hillclimb case compare). Row keys never hold the separator; a view that keys its own rows
+# by single ids highlights the pair's ``right`` side (``pair_selection``).
+PAIR_SEPARATOR = "|"
+
+
+def pair_cursor(left: str, right: str) -> str:
+    """The cursor value pairing ``right`` with the anchor ``left``; consumers validate it."""
+    return f"{left}{PAIR_SEPARATOR}{right}"
+
+
+def pair_selection(key: str | None) -> str | None:
+    """The row a cursor selects in a single-id table: a pair's right side, else ``key``."""
+    if key is None or PAIR_SEPARATOR not in key:
+        return key
+    return key.rpartition(PAIR_SEPARATOR)[2] or None
+
+
 @dataclass(frozen=True, slots=True)
 class CursorBinding:
     channel: str
@@ -371,6 +389,10 @@ class ViewMount:
     # The width the view keys its layout tier on, when the host's chrome makes the panel
     # narrower than the terminal the user sees (the full-screen source viewer).
     tier_columns: int | None = None
+    comparison: dict | None = None
+    inspecting_comparison: bool = False
+    review_criterion: str | None = None
+    review_checks: dict | None = None
 
     def __post_init__(self) -> None:
         if self.full_rows is not None and (

@@ -12,15 +12,51 @@ use crate::monitors::tick::FiredMonitor;
 pub(crate) struct MonitorPayload {
     /// The monitor that fired, as stored (`id`, `owner_role`, then its spec fields).
     pub(crate) monitor: Monitor,
-    /// The observation whose condition held.
+    /// The observation whose condition held (or its latest valid evidence revision).
     pub(crate) snapshot: Observation,
     /// When the ticker pass observed it, in milliseconds.
     pub(crate) observed_at: u64,
+    /// Stable occurrence identity binding the wake (and any queued evidence refresh) to one fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) occurrence_id: Option<String>,
+    /// Journal sequence of the originating immutable `monitor.fired` fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) monitor_fact_seq: Option<i64>,
+    /// Journal sequence of the `monitor.evidence.revised` fact when this wake carries a revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision_fact_seq: Option<i64>,
+    /// 1-based evidence revision within `occurrence_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence_revision: Option<u64>,
+    /// Prior queued `wake.fired` sequence replaced by this revision for the same occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supersedes_wake_seq: Option<i64>,
+    /// Compact provenance locator (`source:<id>/state@<seq>` or probe URI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence_ref: Option<String>,
+    /// Resetting operator edit cause sequence when an edit triggered this fire directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edit_cause_seq: Option<i64>,
+    /// Set when an `in_doubt` failure notice resolved to a confirmed `failed` disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disposition_resolved: Option<bool>,
 }
 
 impl From<FiredMonitor> for MonitorPayload {
     fn from(fired: FiredMonitor) -> Self {
-        Self { monitor: fired.monitor, snapshot: fired.snapshot, observed_at: fired.observed_at_ms }
+        Self {
+            monitor: fired.monitor,
+            snapshot: fired.snapshot,
+            observed_at: fired.observed_at_ms,
+            occurrence_id: None,
+            monitor_fact_seq: None,
+            revision_fact_seq: None,
+            evidence_revision: Some(1),
+            supersedes_wake_seq: None,
+            evidence_ref: fired.evidence_ref,
+            edit_cause_seq: fired.edit_cause_seq,
+            disposition_resolved: None,
+        }
     }
 }
 

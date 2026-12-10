@@ -34,7 +34,11 @@ pub(crate) struct ListArgs {}
 pub(crate) enum MonitorToolOutput {
     Applied { id: String },
     Refused { refusal: MonitorRefusal },
-    Listed { monitors: Vec<store::StoredMonitor> },
+    Listed {
+        monitors: Vec<store::StoredMonitor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        occurrences: Vec<store::MonitorOccurrence>,
+    },
 }
 
 /// Who may change a monitor someone else owns.
@@ -56,17 +60,31 @@ pub(crate) fn monitor_create(tx: &Transaction, run: &str, actor: &str, args: Cre
     Ok(applied(monitor.id.clone(), store::create(tx, run, &monitor)?))
 }
 
-pub(crate) fn monitor_update(tx: &Transaction, run: &str, actor: &str, manage: Manage, args: CreateArgs) -> Result<MonitorToolOutput> {
-    Ok(applied(args.id.clone(), store::update(tx, run, actor, manage == Manage::Any, &args.id, &args.spec)?))
+pub(crate) fn monitor_update_with_cause(
+    tx: &Transaction,
+    run: &str,
+    actor: &str,
+    manage: Manage,
+    args: CreateArgs,
+    edit_cause: Option<i64>,
+) -> Result<MonitorToolOutput> {
+    Ok(applied(
+        args.id.clone(),
+        store::update_with_cause(tx, run, actor, manage == Manage::Any, &args.id, &args.spec, edit_cause)?,
+    ))
 }
 
 pub(crate) fn monitor_delete(tx: &Transaction, run: &str, actor: &str, manage: Manage, args: DeleteArgs) -> Result<MonitorToolOutput> {
     Ok(applied(args.id.clone(), store::delete(tx, run, actor, manage == Manage::Any, &args.id)?))
 }
 
-/// Every role may list (Core and Manager see all monitors, spec §2.1).
+/// Every role may list (Core and Manager see all monitors, spec §2.1), including retained
+/// delivery occurrences so amended post-admission evidence stays visible after expiry.
 pub(crate) fn monitor_list(tx: &Transaction, run: &str, _args: ListArgs) -> Result<MonitorToolOutput> {
-    Ok(MonitorToolOutput::Listed { monitors: store::list(tx, run)? })
+    Ok(MonitorToolOutput::Listed {
+        monitors: store::list(tx, run)?,
+        occurrences: store::list_occurrences(tx, run)?,
+    })
 }
 
 /// The caller's `manage_monitors` grant, read from its entry in the applied agent set.
@@ -106,7 +124,7 @@ fn update_handler(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>)
     match probe::update_gate(tx, step.run, step.actor, manage, &args.id, &args.spec)? {
         Err(refusal) => settle(Ok(MonitorToolOutput::Refused { refusal })),
         Ok(Gate::Approval { command, owner }) => probe::propose(tx, step, call, ProbeOp::Update, &args.id, &args.spec, command, owner),
-        Ok(Gate::Direct) => settle(monitor_update(tx, step.run, step.actor, manage, args)),
+        Ok(Gate::Direct) => settle(monitor_update_with_cause(tx, step.run, step.actor, manage, args, Some(step.cause))),
     }
 }
 
@@ -130,7 +148,7 @@ pub(crate) const CREATE: LaneTool = LaneTool {
 
 pub(crate) const UPDATE: LaneTool = LaneTool {
     name: "monitor_update",
-    description: "Replace the spec of monitor `id`. Its evaluator state resets. Another agent's monitor needs the manage_monitors grant.",
+    description: "Replace the spec of monitor `id`. Identical updates are a no-op that preserve state; schedule or presentation edits preserve delivery state; source or condition edits reset the evaluation baseline. Another agent's monitor needs the manage_monitors grant.",
     parameters: CREATE_SCHEMA,
     handler: update_handler,
 };
@@ -172,6 +190,7 @@ pub(crate) const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{
  ]},
  "condition":{"anyOf":[
   {"type":"object","properties":{"type":{"enum":["changed","shape_changed","finished","failed"]}},"required":["type"],"additionalProperties":false},
+  {"type":"object","properties":{"type":{"const":"outcome"},"disposition":{"enum":["completed","cancelled","failed","in_doubt"]}},"required":["type","disposition"],"additionalProperties":false},
   {"type":"object","properties":{"type":{"const":"stale"},"after_ms":{"type":"integer","minimum":0}},"required":["type","after_ms"],"additionalProperties":false},
   {"type":"object","properties":{"type":{"const":"threshold"},"field":{"type":"string"},"op":{"enum":["gt","ge","lt","le"]},"value":{"type":"number"}},"required":["type","field","op","value"],"additionalProperties":false},
   {"type":"object","properties":{"type":{"const":"new_best"},"field":{"type":"string"},"better":{"enum":["higher","lower"]}},"required":["type","field","better"],"additionalProperties":false},

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
+import math
+import os
 import sys
 
 from .edition import Edition, EditionUnavailable, Feature, require_feature
@@ -63,7 +66,42 @@ def _core_status_context(request):
     return context
 
 
+def _retrying(stream, event) -> None:
+    """Frame an admission-backoff or supplier-throttle retry (`shoal.RETRYING_EVENT`) for the
+    runtime: a typed, retryable rate limit carrying attempt count and any backoff timing."""
+    state = event.get("state")
+    stage = "admission" if state == "admission_backoff" else "provider"
+    raw_cause = event.get("cause")
+    cause = raw_cause if isinstance(raw_cause, str) and raw_cause else event["code"]
+    fields: dict[str, object] = {
+        "attempt": event["attempt"],
+        "fault": Fault(
+            Code.RATE_LIMIT_EXCEEDED,
+            cause,
+            event.get("upstream_status"),
+            retryable=True,
+            stage=stage,
+        ).wire(),
+    }
+    if isinstance(state, str) and state:
+        fields["state"] = state
+    retry_after = event.get("retry_after_seconds", event.get("delay_seconds"))
+    if (
+        isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and math.isfinite(retry_after)
+        and retry_after >= 0
+    ):
+        fields["retry_after_seconds"] = float(retry_after)
+    retry_at = event.get("retry_at")
+    if isinstance(retry_at, str) and retry_at:
+        fields["retry_at"] = retry_at
+    stream.send("retrying", **fields)
+
+
 def infer_shoal_turn(request, infer_turn):
+    from .shoal import RETRYING_EVENT
+
     stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
     turn = None
 
@@ -78,6 +116,11 @@ def infer_shoal_turn(request, infer_turn):
 
     def on_event(event):
         nonlocal turn
+        if event.get("type") == RETRYING_EVENT:
+            # The throttled attempt produced no output; the re-send opens a new response.
+            turn = None
+            _retrying(stream, event)
+            return
         match event.get("type"):
             case "response.created":
                 turn = event["response"]["id"]
@@ -126,7 +169,7 @@ def infer_shoal_step(request, infer_step):
     Streams message deltas, then returns the single terminal `step.receipt` frame.
     Function calls are reported, never executed; Rust owns dispatch and the journal.
     """
-    from .shoal import StepInvalid
+    from .shoal import RETRYING_EVENT, StepInvalid
 
     stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
     turn = None
@@ -148,6 +191,11 @@ def infer_shoal_step(request, infer_step):
 
     def on_event(event):
         nonlocal turn
+        if event.get("type") == RETRYING_EVENT:
+            # The throttled attempt produced no output or call; the re-send opens a new response.
+            turn = None
+            _retrying(stream, event)
+            return
         match event.get("type"):
             case "response.created":
                 turn = event["response"]["id"]
@@ -246,6 +294,7 @@ def infer_shoal_step(request, infer_step):
 
 
 async def adapter():
+    initial_ppid = os.getppid()
     reader = asyncio.StreamReader(limit=AdapterBudgets.resolve({}).adapter_line_bytes)
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
@@ -281,26 +330,35 @@ async def adapter():
 
             return infer_shoal_step(request, infer_codex_step)
         if request["provider"] == "inkling-2-mini" and request.get("kind") == "step":
-            from .shoal import infer_step
+            from .shoal import infer_step, supervisor_custody
 
-            return infer_shoal_step(request, infer_step)
+            custody = supervisor_custody(parent_pid=initial_ppid, watch_stdio=True)
+            return infer_shoal_step(request, partial(infer_step, has_custody=custody))
         if request["provider"] == "inkling-2-mini":
-            from .shoal import infer_turn
+            from .shoal import infer_turn, supervisor_custody
 
+            custody = supervisor_custody(parent_pid=initial_ppid, watch_stdio=True)
             request = request | {"context": _core_status_context(request)}
-            return infer_shoal_turn(request, infer_turn)
+            return infer_shoal_turn(request, partial(infer_turn, has_custody=custody))
         raise ValueError("Unsupported provider")
     finally:
         transport.close()
 
 
 def _emit_fault(error: Exception) -> None:
+    from .shoal import AttemptCustodyLost
+
     while isinstance(error, BaseExceptionGroup):
         error = error.exceptions[0]
     fault_frame = frame("fault", fault=exception_fault(error).wire())
     if isinstance(error, ProviderFault) and error.partial_receipt is not None:
         fault_frame["partial_receipt"] = error.partial_receipt
-    emit(fault_frame)
+    try:
+        emit(fault_frame)
+    except BrokenPipeError:
+        if isinstance(error, AttemptCustodyLost) or isinstance(error.__cause__, AttemptCustodyLost):
+            return
+        raise
 
 
 def main():

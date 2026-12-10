@@ -41,6 +41,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        crate::pack_activation::TEST_PREFERENCE_DIR.with(|cell| cell.borrow_mut().take());
         TEST_ENVS_ROOT.with(|cell| cell.borrow_mut().take());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -287,13 +288,108 @@ fn enable_pack_proposes_then_completes_already_enabled_and_unblocks_launch_and_m
         approve_and_settle_enable_pack(&mut f.db, &f.envs, &glyph_effect, &glyph_digest, "glyph", &"c".repeat(64))?;
 
         let tx = f.db.transaction()?;
-        let mounted = registry.dispatch(&tx, &core_step(f.cause), &call("m1", "glyph_mount", &mount_args))?;
-        assert!(matches!(mounted, ToolDispatch::AwaitingApproval { .. }), "{mounted:?}");
+        let duplicate = registry.dispatch(&tx, &core_step(f.cause), &call("duplicate", "glyph_mount", &mount_args))?;
+        assert!(matches!(duplicate, ToolDispatch::RefusedWith { code: ToolRefusalCode::ResearchLaunchAlreadyExists, .. }));
+        let fresh_args = json!({"request_sha256": "e".repeat(64), "view_spec_sha256": spec_sha}).to_string();
+        let mounted = registry.dispatch(&tx, &core_step(f.cause), &call("m1", "glyph_mount", &fresh_args))?;
+        let ToolDispatch::AwaitingApproval { effect_id: mount_id, .. } = mounted else {
+            anyhow::bail!("expected mount approval, got {mounted:?}");
+        };
+        let dispatch: i64 = tx.query_row("SELECT MAX(seq) FROM events WHERE run=?", [RUN], |row| row.get(0))?;
+        append_explicit(&tx, RUN, "effect.refused", dispatch,
+            json!({"effect": mount_id, "dispatch_seq": dispatch,
+                   "refusal": {"code":"plugin_disabled","stage":"mount","cause":"approved_glyph_enable_required"}}),
+            FactMetadata { actor: ActorRef::Engine, cause: CauseRef::Effect(&mount_id),
+                subject: SubjectId::Effect(&mount_id), turn: Some(TURN), kind_version: 1 })?;
+        assert!(!crate::pack_activation::is_ready(&tx, RUN, "glyph")?);
+        assert!(crate::pack_activation::is_ready(&tx, RUN, "hillclimb")?);
+        let refresh = registry.dispatch(&tx, &core_step(f.cause), &call("eg2", "enable_pack", r#"{"pack":"glyph"}"#))?;
+        let ToolDispatch::AwaitingApproval { effect_id, digest } = refresh else {
+            anyhow::bail!("expected a fresh pack approval, got {refresh:?}");
+        };
         tx.commit()?;
+        approve_and_settle_enable_pack(&mut f.db, &f.envs, &effect_id, &digest, "glyph", &"d".repeat(64))?;
+        assert!(crate::pack_activation::is_ready(&f.db, RUN, "glyph")?);
         Ok(())
     })();
     std::env::set_current_dir(previous_cwd)?;
     glyph_result
+}
+
+#[test]
+fn default_on_glyph_seal_admits_glyph_mount_without_manual_enable() -> Result<()> {
+    let mut f = fixture("default-on-glyph-mount")?;
+    crate::pack_activation::TEST_PREFERENCE_DIR
+        .with(|cell| *cell.borrow_mut() = Some(f.dir.join("user-state")));
+    let digest = "f".repeat(64);
+    std::fs::create_dir_all(f.envs.join(&digest))?;
+    std::fs::write(f.envs.join(format!("{digest}.sha256")), "seal\n")?;
+    let mut seals = std::collections::BTreeMap::new();
+    seals.insert(
+        "glyph".to_owned(),
+        crate::default_pack_seals::DefaultPackSeal::Sealed { digest },
+    );
+    crate::default_pack_seals::write_seals_in(&f.dir, &seals)?;
+
+    let request_bytes = b"schema = \"synth.run.request.v2\"\n";
+    let spec_bytes = b"name = \"Craftax\"\n";
+    std::fs::write(f.dir.join("request.toml"), request_bytes)?;
+    std::fs::write(f.dir.join("synth-code-view.toml"), spec_bytes)?;
+    let mount_args = json!({
+        "request_sha256": format!("{:x}", Sha256::digest(request_bytes)),
+        "view_spec_sha256": format!("{:x}", Sha256::digest(spec_bytes)),
+    })
+    .to_string();
+    let registry = ToolRegistry::for_edition();
+    let previous_cwd = std::env::current_dir()?;
+    std::env::set_current_dir(&f.dir)?;
+    let outcome = (|| -> Result<()> {
+        assert!(crate::pack_activation::is_ready(&f.db, RUN, "glyph")?);
+        assert!(!crate::pack_activation::is_ready(&f.db, RUN, "hillclimb")?);
+        // Glyph ready alone fails closed until hillclimb is also enabled and sealed.
+        {
+            let tx = f.db.transaction()?;
+            let blocked = registry.dispatch(&tx, &core_step(f.cause), &call("m-no-hc", "glyph_mount", &mount_args))?;
+            assert!(matches!(blocked, ToolDispatch::RefusedWith { code: ToolRefusalCode::PackNotEnabled, .. }), "{blocked:?}");
+            let wire: WireJson = serde_json::from_str(&blocked.settled_output().context("settled")?)?;
+            assert!(wire["refusal"]["cause"].as_str().is_some_and(|c| c.contains("enable_pack") && c.contains("hillclimb")), "{wire}");
+        }
+        let (hc_effect, hc_digest) = {
+            let tx = f.db.transaction()?;
+            let proposed = registry.dispatch(&tx, &core_step(f.cause), &call("ehc-default", "enable_pack", r#"{"pack":"hillclimb"}"#))?;
+            let ToolDispatch::AwaitingApproval { effect_id, digest } = proposed else {
+                anyhow::bail!("expected AwaitingApproval for hillclimb, got {proposed:?}");
+            };
+            tx.commit()?;
+            (effect_id, digest)
+        };
+        approve_and_settle_enable_pack(&mut f.db, &f.envs, &hc_effect, &hc_digest, "hillclimb", &"e".repeat(64))?;
+        let tx = f.db.transaction()?;
+        let dispatched = registry.dispatch(&tx, &core_step(f.cause), &call("m-default", "glyph_mount", &mount_args))?;
+        assert!(matches!(dispatched, ToolDispatch::AwaitingApproval { .. }), "{dispatched:?}");
+        drop(tx);
+
+        // An explicit Glyph opt-out in the state directory still blocks glyph_mount.
+        std::fs::write(
+            f.dir.join(crate::pack_activation::PREFERENCE_FILENAME),
+            json!({
+                "schema": crate::pack_activation::PREFERENCE_SCHEMA,
+                "enabled": false,
+                "disabled_packs": ["glyph", "subagents"],
+                "updated_at": "2026-12-09T14:00:00Z",
+                "app_version": "0.0.4",
+                "updated_by": "owner"
+            })
+            .to_string(),
+        )?;
+        assert!(!crate::pack_activation::is_ready(&f.db, RUN, "glyph")?);
+        let tx = f.db.transaction()?;
+        let refused_mount = registry.dispatch(&tx, &core_step(f.cause), &call("m-off", "glyph_mount", &mount_args))?;
+        assert!(matches!(refused_mount, ToolDispatch::RefusedWith { code: ToolRefusalCode::PackNotEnabled, .. }), "{refused_mount:?}");
+        Ok(())
+    })();
+    std::env::set_current_dir(previous_cwd)?;
+    outcome
 }
 
 /// The gepa11 terminal fact (seq 144), trimmed to the fields `hillclimb_results` projects plus
@@ -418,12 +514,21 @@ fn hillclimb_results_projects_the_launched_campaign_and_replays_its_recorded_out
 
     {
         let tx = f.db.transaction()?;
-        append_test_fact(&tx, RUN, "source.fact", f.cause, hillclimb_fact(producer, "running", json!(null)))?;
+        let mut fact = hillclimb_fact(producer, "running", json!(null));
+        fact["payload"]["hillclimb"]["last_observation"] = json!({
+            "event_seq": 42, "observed_at": 1700000123.0, "phase": "materialize",
+            "candidate": "candidate-a", "disposition": "frontier_accepted"
+        });
+        append_test_fact(&tx, RUN, "source.fact", f.cause, fact)?;
         tx.commit()?;
     }
     let running = results(&registry, &mut f.db, f.cause, "running")?;
     assert_eq!(running[0]["state"], "running");
     assert_eq!(running[0]["terminal"], false);
+    assert_eq!(running[0]["progress"]["phase"], json!(null));
+    assert_eq!(running[0]["progress"]["last_observation"]["phase"], "materialize");
+    assert_eq!(running[0]["progress"]["last_observation"]["event_seq"], 42);
+    assert_eq!(running[0]["progress"]["last_observation"]["candidate"], "candidate-a");
     assert_eq!(running[0]["progress"]["held_out"], json!(null), "no measurement is null, never 0");
 
     let terminal_seq = {
@@ -439,20 +544,74 @@ fn hillclimb_results_projects_the_launched_campaign_and_replays_its_recorded_out
     assert_eq!(done[0]["producer_run"], producer);
     let progress = &done[0]["progress"];
     assert_eq!(progress["fact_seq"], terminal_seq);
+    assert_eq!(progress["phase"], json!(null));
+    assert_eq!(progress["last_observation"], running[0]["progress"]["last_observation"]);
+    assert_eq!(progress["last_observation_fact_seq"], running[0]["progress"]["fact_seq"]);
     assert_eq!(progress["held_out"], json!({"mean_delta": 0.0523, "ci_low": -0.0344, "ci_high": 0.1389, "ci_method": "paired_t_95_gepa_live_v1", "pairs": 2}));
     assert_eq!(progress["paired_policies"]["selected"], "sha256:seed");
     assert_eq!(progress["spend_micros"], 1902);
     assert_eq!(progress["rollouts_completed"], 7);
     assert!(progress.get("map").is_none() && progress.get("observed_dev_curve").is_none());
 
-    // Replay: the same call returns its recorded output even after newer facts land.
-    {
+    // A second launch can fail even while the winning producer remains readable.
+    let failed_producer = "01a25393-ffeb-7ca3-950a-dbbf2dc25f87";
+    let failed_sha = "d".repeat(64);
+    let failed_args = json!({"algorithm": "gepa", "request": format!("craftax-{}.toml", &failed_sha[..16]),
+        "request_sha256": failed_sha, "cost_usd_max": "1.00"}).to_string();
+    let failure_seq = {
         let tx = f.db.transaction()?;
-        append_test_fact(&tx, RUN, "source.fact", f.cause, hillclimb_fact(producer, "failed", json!(null)))?;
+        let ToolDispatch::AwaitingApproval { effect_id, .. } = registry.dispatch(
+            &tx, &core_step(f.cause), &call("l2", "hillclimb_launch", &failed_args),
+        )? else {
+            anyhow::bail!("second launch did not propose");
+        };
+        tx.execute("UPDATE effects SET phase=?1 WHERE run=?2 AND id=?3",
+            params![EffectPhase::Succeeded.as_str(), RUN, effect_id])?;
+        append_test_fact(&tx, RUN, "view.mounted", f.cause,
+            json!({"plugin": "glyph", "source": "craftax-src", "producer_run": failed_producer, "request_sha256": failed_sha}))?;
+        let mut fact = hillclimb_fact(failed_producer, "in_doubt", json!(null));
+        let effect_id = format!("{failed_producer}/32/0");
+        fact["payload"]["hillclimb"] = json!({
+            "lifecycle": "in_doubt", "reason": format!("wire cost unavailable for {effect_id}"), "failures": 1,
+            "failure_receipt": {
+                "producer_run": failed_producer, "effect_id": effect_id,
+                "request_sha256": "e".repeat(64), "receipt_sha256": "f".repeat(64),
+                "role": "reflective_proposer", "failure_class": "transport", "attempts": 1,
+                "detail": "HTTP status 502 Bad Gateway: upstream transport failed",
+            },
+            "failed_attempts": [{"reason": "assertion failed", "world": "world-1"}],
+            "spend_state": "in_doubt",
+        });
+        let seq = append_test_fact(&tx, RUN, "source.fact", f.cause, fact)?;
         tx.commit()?;
-    }
+        seq
+    };
     assert_eq!(results(&registry, &mut f.db, f.cause, "running")?, running, "a replayed call is journal-deterministic");
-    assert_eq!(results(&registry, &mut f.db, f.cause, "later")?[0]["state"], "failed");
+    let latest = results(&registry, &mut f.db, f.cause, "later")?;
+    assert_eq!(latest[0], done[0]);
+    assert_eq!(latest[1]["state"], "in_doubt");
+    let failure = &latest[1]["progress"];
+    assert_eq!(failure["fact_seq"], failure_seq);
+    assert_eq!(failure["reason"], format!("wire cost unavailable for {failed_producer}/32/0"));
+    assert_eq!(failure["failure_receipt"]["producer_run"], failed_producer);
+    assert_eq!(failure["failure_receipt"]["attempts"], 1);
+    assert_eq!(failure["failure_receipt"]["detail"], "HTTP status 502 Bad Gateway: upstream transport failed");
+    assert_eq!(failure["last_observation"], json!(null));
+    assert_eq!(failure["last_observation_fact_seq"], json!(null));
+    assert_eq!(failure["failed_attempts"][0]["world"], "world-1");
+    assert_eq!(failure["held_out"], json!(null));
+    assert_eq!(failure["spend_micros"], json!(null));
+    assert_eq!(failure["spend_state"], "in_doubt");
+    for (producer_run, expected) in [(producer, &latest[0]), (failed_producer, &latest[1])] {
+        let request = serde_json::from_value(json!({
+            "version": crate::protocol::WIRE_VERSION, "run": RUN,
+            "command": {"op": "hillclimb.results", "producer_run": producer_run},
+        }))?;
+        // The reader pool already provides a consistent journal snapshot.
+        let reader = f.db.unchecked_transaction()?;
+        let wire = crate::journal::read(&reader, request)?.into_wire()?;
+        assert_eq!(wire["campaigns"], json!([expected]));
+    }
     Ok(())
 }
 
@@ -536,5 +695,46 @@ fn a_terminal_campaign_wakes_core_once_through_the_ticker() -> Result<()> {
     assert_eq!(inputs.len(), 1, "one Core input per launch: {inputs:?}");
     assert_eq!(inputs[0].1, "core");
     assert!(inputs[0].2.contains("hillclimb_results") && inputs[0].2.contains("completed"), "{}", inputs[0].2);
+    Ok(())
+}
+
+#[test]
+fn followup_approval_pins_the_selected_row_and_budget() -> Result<()> {
+    let mut f = fixture("review-followup")?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let (effect, digest) = {
+        let tx = f.db.transaction()?;
+        let ToolDispatch::AwaitingApproval { effect_id, digest } = registry.dispatch(
+            &tx, &core_step(f.cause), &call("enable", "enable_pack", r#"{"pack":"hillclimb"}"#)
+        )? else { anyhow::bail!("enable approval missing") };
+        tx.commit()?;
+        (effect_id, digest)
+    };
+    approve_and_settle_enable_pack(&mut f.db, &f.envs, &effect, &digest, "hillclimb", &"b".repeat(64))?;
+    let tx = f.db.transaction()?;
+    let seq = append_test_fact(&tx, RUN, "source.fact", f.cause, json!({
+        "source":"survey", "kind":"sample", "plugin":"rex",
+        "payload":{"observations":[{"id":"A1"},{"id":"A2"},{"id":"ambiguous"},{"id":"ambiguous"}]}
+    }))?;
+    let review = json!({"run":RUN,"source":"survey","event":seq,"rows":["sample","observations"],
+        "identity":"id","episode":"A2"});
+    let mut args = json!({"algorithm":"gepa","request":"craftax-aaaaaaaaaaaaaaaa.toml",
+        "request_sha256":"a".repeat(64),"cost_usd_max":"0.05","review":review});
+    for (key, value) in [("run", json!("elsewhere")), ("episode", json!("missing")),
+                         ("episode", json!("ambiguous")), ("source", json!("other")), ("event", json!(f.cause))] {
+        args["review"][key] = value;
+        let refusal = registry.dispatch(&tx, &core_step(f.cause), &call("bad", "hillclimb_launch", &args.to_string()))?;
+        assert_eq!(refusal, refused(ToolRefusalCode::ToolArgumentsInvalid));
+        args["review"] = review.clone();
+    }
+    let ToolDispatch::AwaitingApproval { effect_id, .. } = registry.dispatch(
+        &tx, &core_step(f.cause), &call("followup", "hillclimb_launch", &args.to_string())
+    )? else { anyhow::bail!("follow-up requires owner approval") };
+    let raw: String = tx.query_row("SELECT body FROM effects WHERE run=? AND id=?", params![RUN,effect_id], |r| r.get(0))?;
+    let body: WireJson = serde_json::from_str(&raw)?;
+    assert_eq!(body["review"], review);
+    assert_eq!(body["approval"], "paid_spend");
+    assert_eq!(body["arguments"]["cost_usd_max"], "0.05");
+    assert!(body["arguments"].get("review").is_none());
     Ok(())
 }

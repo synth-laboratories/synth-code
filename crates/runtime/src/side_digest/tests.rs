@@ -5,9 +5,13 @@ use anyhow::Result;
 use engine_core::limits::TOOL_REFUSAL_CAUSE_CHARS_MAX;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json, value::RawValue};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::{DIGEST_ROWS_MAX, Failure, ToolOutcome, ToolResult, build, content_hash};
+use super::{
+    DIGEST_ROWS_MAX, Failure, SOURCE_FACT_FIELDS_MAX, SOURCE_FACTS_MAX, ToolOutcome, ToolResult,
+    build, content_hash,
+};
 use crate::adapter_frames::{Tool, ToolOutcome as AdapterToolOutcome};
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -195,6 +199,42 @@ fn stepped_workspace_evaluate_tool_row_uses_real_tool_name() -> Result<()> {
     Ok(())
 }
 
+/// Successful evaluation uses a command-shaped tool fact but retains the evaluator name.
+#[test]
+fn completed_workspace_evaluate_is_named_in_manager_digest() -> Result<()> {
+    let mut journal = open_journal("completed-evaluation")?;
+    let tx = journal.db.transaction()?;
+    let key = StepKey { run: RUN, turn: CORE_TURN, step: 0 };
+    let call = StepCall {
+        call_id: "call-eval-complete".to_owned(),
+        name: "workspace_evaluate".to_owned(),
+        arguments: r#"{"policy":"policy.py"}"#.to_owned(),
+    };
+    let calls = std::slice::from_ref(&call);
+    record_requested(&tx, &key, journal.reservation, &raw(r#"{"step":0,"input":[]}"#)?)?;
+    record_answered(&tx, &key, &raw(r#"{"turn":"resp_0"}"#)?, &[], calls)?;
+    record_workspace_tools_started(&tx, &key, "core", journal.reservation, calls)?;
+    record_awaiting_approval(&tx, &key, &call.call_id, "eff-eval-complete")?;
+    record_call_settled(&tx, &key, &call.call_id, r#"{"status":"complete"}"#)?;
+    close_step(&tx, &key)?;
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    let [evaluation] = digest.content.tool_calls.as_slice() else {
+        anyhow::bail!("expected one finished evaluation: {:?}", digest.content.tool_calls);
+    };
+    assert_eq!(evaluation.tool.as_deref(), Some("workspace_evaluate"));
+    assert_eq!(
+        evaluation.result,
+        ToolResult::Reported { outcome: ToolOutcome::Completed, exit_code: None },
+    );
+    assert!(digest.content.failures.is_empty());
+    let section = digest.context_section()?;
+    assert!(section.contains(r#""tool":"workspace_evaluate""#), "{section}");
+    assert!(!section.contains(r#""tool":"command""#), "{section}");
+    Ok(())
+}
+
 /// SYN-6426 / SYN-6430: `effect.refused` events in the window populate `Content.failures`
 /// with typed code, stage, linked tool name, and one-line bounded cause; events at or before
 /// `since_seq` are excluded; `Content::quiet()` clears them so the digest gate sees the change.
@@ -373,5 +413,170 @@ fn repeated_refused_workspace_evaluate_surfaces_tool_name_and_code() -> Result<(
     assert_eq!(section.matches(r#""tool":"workspace_evaluate""#).count(), 6, "{section}");
     assert_eq!(section.matches(r#""error_class":"workspace_evaluator_refused""#).count(), 3, "{section}");
     assert!(!section.contains(r#""tool":"command""#), "{section}");
+    Ok(())
+}
+
+fn heldout_source_fact(last_row: Value) -> Value {
+    json!({
+        "source": "swarm-confirmation",
+        "plugin": "rex",
+        "dialect": "heldout-verification",
+        "dialect_version": 1,
+        "id": "heldout",
+        "kind": "measurement",
+        "payload": {
+            "search_phase": "completed",
+            "verification": {
+                "worlds": [
+                    {"episode": "w12826", "baseline_reward": 0.375, "candidate_reward": 0.875},
+                    {"episode": "w12832", "baseline_reward": 0.25, "candidate_reward": 0.75},
+                    {"episode": "w12836", "baseline_reward": 0.25, "candidate_reward": 0.75},
+                    last_row,
+                ]
+            }
+        }
+    })
+}
+
+/// SYN-6640: `source.fact` entries surface in `Content.source_facts` so a faulted held-out
+/// measurement (either explicit `null` or an omitted metric key relative to peer rows) hashes
+/// and serializes distinctly from its all-measured healthy twin without coercing to `0.0`.
+#[test]
+fn source_facts_distinguish_faulted_null_and_absent_metrics_from_healthy_twin() -> Result<()> {
+    let mut healthy_j = open_journal("source-fact-healthy")?;
+    let tx = healthy_j.db.transaction()?;
+    let pre = append_fact(
+        &tx,
+        "source.fact",
+        healthy_j.reservation,
+        heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "candidate_reward": 0.875})),
+        None,
+    )?;
+    let healthy_seq = append_fact(
+        &tx,
+        "source.fact",
+        healthy_j.reservation,
+        heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "candidate_reward": 0.875})),
+        None,
+    )?;
+    tx.commit()?;
+
+    let mut null_j = open_journal("source-fact-null")?;
+    let tx = null_j.db.transaction()?;
+    append_fact(&tx, "source.fact", null_j.reservation, heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "candidate_reward": 0.875})), None)?;
+    append_fact(
+        &tx,
+        "source.fact",
+        null_j.reservation,
+        heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "candidate_reward": null, "error": "timeout"})),
+        None,
+    )?;
+    tx.commit()?;
+
+    let mut absent_j = open_journal("source-fact-absent")?;
+    let tx = absent_j.db.transaction()?;
+    append_fact(&tx, "source.fact", absent_j.reservation, heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "candidate_reward": 0.875})), None)?;
+    append_fact(
+        &tx,
+        "source.fact",
+        absent_j.reservation,
+        heldout_source_fact(json!({"episode": "w12838", "baseline_reward": 0.375, "error": "timeout"})),
+        None,
+    )?;
+    tx.commit()?;
+
+    let healthy = build(&healthy_j.db, RUN, MANAGER, pre, "mgr-1", None)?;
+    let with_null = build(&null_j.db, RUN, MANAGER, pre, "mgr-1", None)?;
+    let with_absent = build(&absent_j.db, RUN, MANAGER, pre, "mgr-1", None)?;
+
+    assert_eq!(healthy.content.source_facts.len(), 1);
+    let h_row = &healthy.content.source_facts[0];
+    assert_eq!(h_row.seq, healthy_seq);
+    assert_eq!(h_row.source.as_deref(), Some("swarm-confirmation"));
+    assert_eq!(h_row.dialect.as_deref(), Some("heldout-verification"));
+    assert_eq!(h_row.phase.as_deref(), Some("completed"));
+    assert_eq!(h_row.row_count, Some(4));
+    assert!(h_row.unmeasured_fields.is_empty());
+
+    let expected_missing = BTreeMap::from([("candidate_reward".to_owned(), 1)]);
+    for faulted in [&with_null, &with_absent] {
+        assert_eq!(faulted.content.source_facts.len(), 1);
+        assert_eq!(faulted.content.source_facts[0].row_count, Some(4));
+        assert_eq!(faulted.content.source_facts[0].unmeasured_fields, expected_missing);
+        assert!(!faulted.content.source_facts[0].fields_truncated);
+        assert_ne!(faulted.hash()?, healthy.hash()?);
+        let section = faulted.context_section()?;
+        assert!(section.contains(r#""unmeasured_fields":{"candidate_reward":1}"#), "{section}");
+        assert!(!section.contains("0.0"), "{section}");
+    }
+    assert_ne!(healthy.hash()?, content_hash(&healthy.content.quiet())?);
+    assert!(healthy.content.quiet().source_facts.is_empty());
+    Ok(())
+}
+
+/// `Content.source_facts` keeps only the newest `SOURCE_FACTS_MAX` rows in ascending `seq` order,
+/// flags `Content.truncated`, and caps `unmeasured_fields` at `SOURCE_FACT_FIELDS_MAX`.
+#[test]
+fn source_facts_respect_fact_and_field_bounds() -> Result<()> {
+    let mut journal = open_journal("source-fact-bounds")?;
+    let tx = journal.db.transaction()?;
+    let mut seqs = Vec::new();
+    for index in 0..(SOURCE_FACTS_MAX + 3) {
+        let mut row = serde_json::Map::new();
+        if index == SOURCE_FACTS_MAX + 2 {
+            for field in 0..(SOURCE_FACT_FIELDS_MAX + 2) {
+                row.insert(format!("m{field:02}"), Value::Null);
+            }
+        }
+        seqs.push(append_fact(
+            &tx,
+            "source.fact",
+            journal.reservation,
+            json!({
+                "source": "swarm-confirmation",
+                "dialect": "heldout-verification",
+                "kind": "measurement",
+                "payload": {"status": "ok", "rows": [Value::Object(row)]},
+            }),
+            None,
+        )?);
+    }
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    assert!(digest.content.truncated);
+    let got_seqs: Vec<i64> = digest.content.source_facts.iter().map(|row| row.seq).collect();
+    assert_eq!(got_seqs, seqs[3..]);
+    let last = digest.content.source_facts.last().ok_or_else(|| anyhow::anyhow!("missing row"))?;
+    assert_eq!(last.status.as_deref(), Some("ok"));
+    assert_eq!(last.unmeasured_fields.len(), SOURCE_FACT_FIELDS_MAX);
+    assert!(last.fields_truncated);
+    Ok(())
+}
+
+/// Non-measurement flat `source.fact` entries (such as seeded playbooks with `supersedes: null`)
+/// appear without flagging metadata nulls as unmeasured metrics.
+#[test]
+fn flat_non_measurement_source_fact_null_is_not_flagged_as_unmeasured() -> Result<()> {
+    let mut journal = open_journal("source-fact-playbook")?;
+    let tx = journal.db.transaction()?;
+    append_fact(
+        &tx,
+        "source.fact",
+        journal.reservation,
+        json!({
+            "source": "native-playbook",
+            "dialect": "playbook",
+            "kind": "agent.playbook.revised",
+            "payload": {"operation": "seed", "supersedes": null},
+        }),
+        None,
+    )?;
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    assert_eq!(digest.content.source_facts.len(), 1);
+    assert_eq!(digest.content.source_facts[0].source.as_deref(), Some("native-playbook"));
+    assert!(digest.content.source_facts[0].unmeasured_fields.is_empty());
     Ok(())
 }

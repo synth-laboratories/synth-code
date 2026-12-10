@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,9 +18,12 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 from .backend_process import BackendRefused
+from .contracts import Activation
 from .manifest import load_manifest
+from .release_gate import gate_manifest
 
 PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers", "pressure", "tanha")
+DEFAULT_ON_PACKS = ("glyph", "pressure", "tanha")
 
 
 @dataclass(frozen=True)
@@ -80,8 +84,17 @@ def bundled_backend(pack: str) -> Backend:
     for name in ("plugin.toml", "backend/pyproject.toml", "backend/uv.lock"):
         if name not in files:
             raise BackendRefused("plugin_backend_absent", "discover", f"{pack}/{name}")
-    manifest = load_manifest(files["plugin.toml"].read_text())
-    if manifest.id != pack or manifest.activation.value != "explicit":
+    # The host lists what the isolated adapter's pack declares: release-gated panels withheld.
+    # Bundled side-agent companion backends may declare disableable `default_on` once their
+    # locked backend spec passes integrity verification above; `always` is always refused so no
+    # isolated backend pack becomes un-disableable (SYN-6645).
+    manifest = gate_manifest(load_manifest(files["plugin.toml"].read_text())).manifest
+    allowed_activations = (
+        frozenset({Activation.EXPLICIT, Activation.DEFAULT_ON})
+        if pack in DEFAULT_ON_PACKS
+        else frozenset({Activation.EXPLICIT})
+    )
+    if manifest.id != pack or manifest.activation not in allowed_activations:
         raise BackendRefused("plugin_manifest_invalid", "discover", "activation")
     project = tomllib.loads(files["backend/pyproject.toml"].read_text())
     module = (
@@ -97,22 +110,29 @@ def bundled_backend(pack: str) -> Backend:
     return Backend(pack, digest.hexdigest(), module, manifest, files)
 
 
-# CPython's bytecode cache: running the env's interpreter writes `__pycache__/*.pyc` beside
-# the sources (live14-gepa2 finding 2). The seal ignores exactly these regular files; the
-# worker never reads them (`-X pycache_prefix`, backend_process). A sourceless `.pyc`
-# elsewhere is an importable module and stays sealed, as does anything else in a cache dir.
+# CPython's bytecode cache: running the env's interpreter writes `__pycache__/*.pyc`
+# atomically via `__pycache__/*.pyc.<id>` temp files (live14-gepa2 finding 2, SYN-6594).
+# The seal ignores exactly these regular files; the worker never reads them
+# (`-X pycache_prefix`, backend_process). A sourceless `.pyc` elsewhere is an importable
+# module and stays sealed, as does anything else in a cache dir.
 _BYTECODE_CACHE_DIR = "__pycache__"
-_BYTECODE_SUFFIX = ".pyc"
+_BYTECODE_CACHE_RE = re.compile(r".+\.pyc(?:\.[0-9]+)?\Z")
+_BYTECODE_TEMP_RE = re.compile(r".+\.pyc\.[0-9]+\Z")
 
 
 def _bytecode_cache(entry, root) -> bool:
-    return (
-        entry.suffix == _BYTECODE_SUFFIX
-        and entry.parent.name == _BYTECODE_CACHE_DIR
-        and _BYTECODE_CACHE_DIR in entry.relative_to(root).parts[:-1]
-        and not entry.is_symlink()
-        and entry.is_file()
-    )
+    if (
+        entry.parent.name != _BYTECODE_CACHE_DIR
+        or _BYTECODE_CACHE_DIR not in entry.relative_to(root).parts[:-1]
+        or _BYTECODE_CACHE_RE.fullmatch(entry.name) is None
+    ):
+        return False
+    try:
+        mode = entry.lstat().st_mode
+    except FileNotFoundError:
+        # CPython's atomic replace removes the transient `.pyc.<digits>` between rglob and lstat.
+        return _BYTECODE_TEMP_RE.fullmatch(entry.name) is not None
+    return stat.S_ISREG(mode)
 
 
 def _tree_hash(root):
@@ -141,6 +161,8 @@ def _tree_hash(root):
 
 def verified_environment(backend, root):
     seal = root / (backend.digest + ".sha256")
+    if seal.is_symlink():
+        raise BackendRefused("plugin_integrity_failed", "verify", "seal_link")
     if not seal.is_file():
         return False
     env = root / backend.digest
@@ -192,7 +214,7 @@ def _stage_companions(project: Path, wheelhouse: Path) -> None:
             )
 
 
-def ensure_environment(backend, root):
+def ensure_environment(backend, root, *, offline: bool = False):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = root / backend.digest
     seal = root / (backend.digest + ".sha256")
@@ -222,6 +244,7 @@ def ensure_environment(backend, root):
                 clean = {
                     "HOME": staging,
                     "XDG_CACHE_HOME": str(stage / "cache"),
+                    "UV_CACHE_DIR": str(stage / "cache"),
                     "PATH": str(Path(sys.executable).resolve().parent)
                     + ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
                     "UV_PROJECT_ENVIRONMENT": str(env),
@@ -244,7 +267,11 @@ def ensure_environment(backend, root):
                         "--no-python-downloads",
                         requirement,
                     ],
-                    env={"HOME": str(Path.home()), "PATH": clean["PATH"]},
+                    env={
+                        "HOME": str(Path.home()),
+                        "PATH": clean["PATH"],
+                        "UV_CACHE_DIR": str(stage / "cache"),
+                    },
                     cwd=stage,
                     capture_output=True,
                     timeout=10,
@@ -259,19 +286,26 @@ def ensure_environment(backend, root):
                     raise BackendRefused(
                         "plugin_python_unavailable", "build", requirement
                     )
-                built = subprocess.run(
+                sync_command = [
+                    uv,
+                    "sync",
+                    "--frozen",
+                    "--no-dev",
+                    "--no-build",
+                    "--no-install-project",
+                ]
+                if offline:
+                    sync_command.append("--offline")
+                sync_command.extend(
                     [
-                        uv,
-                        "sync",
-                        "--frozen",
-                        "--no-dev",
-                        "--no-build",
-                        "--no-install-project",
                         "--python",
                         str(interpreter),
                         "--project",
                         str(project),
-                    ],
+                    ]
+                )
+                built = subprocess.run(
+                    sync_command,
                     cwd=stage,
                     env=clean,
                     stdin=subprocess.DEVNULL,
@@ -293,6 +327,15 @@ def ensure_environment(backend, root):
                 adapter = project / (backend.module + ".py")
                 if adapter.is_file():
                     shutil.copyfile(adapter, site / adapter.name)
+                # The wheel RECORD and backend digest already bind these pack-local
+                # companion modules. Install them with the entry point before sealing.
+                for source in sorted(project.glob(f"synth_{backend.pack}_*.py")):
+                    if source != adapter:
+                        with (
+                            source.open("rb") as contents,
+                            (site / source.name).open("xb") as companion,
+                        ):
+                            shutil.copyfileobj(contents, companion)
                 module_path = site.joinpath(*backend.module.split("."))
                 if (
                     not module_path.with_suffix(".py").is_file()

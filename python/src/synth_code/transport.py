@@ -28,7 +28,7 @@ PUSH_BYTES = LIMITS.transport_push_bytes_max
 _CONNECT = """
 import array, socket, sys
 with socket.socket(fileno=int(sys.argv[1])) as control, socket.socket(socket.AF_UNIX) as engine:
-    engine.settimeout(3)
+    engine.settimeout(float(sys.argv[3]))
     try:
         engine.connect(sys.argv[2])
     except OSError as error:
@@ -44,7 +44,7 @@ with socket.socket(fileno=int(sys.argv[1])) as control, socket.socket(socket.AF_
 def connect(address):
     """Connect to the runtime socket, or raise its typed ``RuntimeUnreachable`` refusal."""
     try:
-        return _connect(address)
+        return connect_socket(address)
     except OSError as error:
         refusal = runtime_unreachable(address, error)
         if refusal is error:
@@ -52,13 +52,14 @@ def connect(address):
         raise refusal from error
 
 
-def _connect(address):
+def connect_socket(address, *, timeout=3.0):
+    """Connect to a workspace socket, preserving OS errors for lifecycle callers."""
     path = os.fspath(address)
     # Use the absolute path: concurrent clients may attach to different states.
     if len(os.fsencode(path)) < 103:
         channel = socket.socket(socket.AF_UNIX)
         try:
-            channel.settimeout(3)
+            channel.settimeout(timeout)
             channel.connect(path)
             return channel
         except OSError:
@@ -68,13 +69,13 @@ def _connect(address):
     parent, child = socket.socketpair()
     with parent, child:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", _CONNECT, str(child.fileno()), address.name],
+            [sys.executable, "-I", "-c", _CONNECT, str(child.fileno()), address.name, str(timeout)],
             cwd=address.parent,
             pass_fds=(child.fileno(),),
         )
         child.close()
         descriptors = array.array("i")
-        parent.settimeout(4)
+        parent.settimeout(timeout)
         try:
             status, ancillary, _, _ = parent.recvmsg(32, socket.CMSG_SPACE(descriptors.itemsize))
             for level, kind, data in ancillary:
@@ -97,7 +98,9 @@ def _connect(address):
                 process.wait()
         if status == b"0" and len(descriptors) == 1:
             os.set_inheritable(descriptors[0], False)
-            return socket.socket(fileno=descriptors[0])
+            channel = socket.socket(fileno=descriptors[0])
+            channel.settimeout(timeout)
+            return channel
         for descriptor in descriptors:
             os.close(descriptor)
         if status and status.isdigit() and status != b"0":

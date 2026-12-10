@@ -41,6 +41,10 @@ ENTRYPOINTS = ("synth-code", "synth-code-daemon")
 WHEEL_NATIVE = "synth_code/native/"
 RUNTIME = "synth-code-runtime"
 DAY_SECONDS = 86_400
+# The v2 journal header shared by the current runtime and the supported rollback baseline.
+# Keep this in sync with src/history_startup.rs; the bootstrap also runs standalone.
+JOURNAL_VERSION = 2
+JOURNAL_APPLICATION_ID = 0x53594332
 # Caps and timeouts. This file ships standalone and cannot import synth_code.limits;
 # each constant mirrors a `source = "installer"` entry in limits.toml (installer_<name>),
 # and tests/test_limits.py fails when they differ.
@@ -531,7 +535,7 @@ def rollback_release(state: Path, workspace: Path) -> None:
             raise InstallRefused("rollback_unavailable", "rollback", "No previous installation is available")
         target = previous.resolve(strict=True)
         _verify_launcher(target / "bin" / PACKAGE)
-        with _quiet_workspaces(state, workspace):
+        with _quiet_workspaces(state, workspace, rollback=True):
             _activate(root / "current", target)
     Screen.stdout().progress("Restored previous release", done=True)
 
@@ -617,7 +621,7 @@ def _stop_daemon(state: Path, target: Path) -> None:
 
 
 @contextmanager
-def _quiet_workspaces(explicit: Path | None, workspace: Path | None):
+def _quiet_workspaces(explicit: Path | None, workspace: Path | None, *, rollback: bool = False):
     try:
         with ExitStack() as cleanup:
             states = _state_paths(explicit)
@@ -632,6 +636,15 @@ def _quiet_workspaces(explicit: Path | None, workspace: Path | None):
                 cleanup.callback(database.close)
                 database.execute("BEGIN IMMEDIATE")
                 _busy(database)
+                if rollback:
+                    journal_version, = database.execute("PRAGMA user_version").fetchone()
+                    application_id, = database.execute("PRAGMA application_id").fetchone()
+                    if journal_version != JOURNAL_VERSION or application_id != JOURNAL_APPLICATION_ID:
+                        raise InstallRefused(
+                            "rollback_journal_schema_unsupported", "quiesce",
+                            f"Rollback requires a Synth Code v2 journal. Found SQLite user_version "
+                            f"{journal_version} and application_id {application_id:#x}.",
+                        )
                 if state == selected:
                     binding = database.execute("SELECT target FROM binding WHERE id=1").fetchone()
                     if binding is None or Path(binding[0]).resolve() != workspace:
@@ -644,7 +657,10 @@ def _quiet_workspaces(explicit: Path | None, workspace: Path | None):
                         try:
                             fcntl.flock(writer, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError as cause:
-                            raise InstallRefused("update_other_workspace_active", "quiesce", "Another workspace daemon is active") from cause
+                            raise InstallRefused(
+                                "update_other_workspace_active", "quiesce",
+                                "Another workspace runtime is running. See them: synth-code runtimes; stop them: synth-code runtimes stop --all",
+                            ) from cause
             if selected is not None and selected_target is not None:
                 _stop_daemon(selected, selected_target)
             yield
@@ -679,7 +695,10 @@ def bootstrap() -> None:
             screen.line("Open a new terminal to apply PATH changes.")
         else:
             screen.line(f"Add {bin_dir} to PATH to run Synth Code.")
-    Screen.stdout().line("synth-code login --device\nsynth-code --workspace .")
+    Screen.stdout().line(
+        "synth-code login --device --with-inkling --ceiling-micros 1000000\n"
+        'synth-code --workspace "$PWD"'
+    )
 
 
 def _version_key(version: str) -> tuple:

@@ -74,6 +74,16 @@ class PanelBadge(StrEnum):
     DATA_STALLED = "data_stalled"
 
 
+class SideTurnPhase(StrEnum):
+    RUNNING = "running"
+    STOPPING = "stopping"
+    AWAITING_APPROVAL = "awaiting_approval"
+    COMPLETE = "complete"
+    CANCELLED = "cancelled"
+    REFUSED = "refused"
+    UNKNOWN = "unknown"
+
+
 class FrameType(StrEnum):
     EVENT = "event"
     LIVE = "live"
@@ -266,6 +276,22 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             opt_text(payload, "tool_id", "payload.tool_id")
             text(payload, "path", "payload.path")
             opt_text(payload, "rename_to", "payload.rename_to", limit=None)
+        case "step.answered":
+            calls = payload.get("function_calls")
+            if not isinstance(calls, list):
+                raise WireError(WireFault.WRONG_TYPE, "payload.function_calls")
+            if calls:
+                if not isinstance(calls[0], Mapping):
+                    raise WireError(WireFault.WRONG_TYPE, "payload.function_calls.0")
+                ident(calls[0], "name", "payload.function_calls.0.name")
+            if (receipt := opt_obj(payload, "receipt", "payload.receipt")) is not None:
+                if (messages := receipt.get("messages")) is not None:
+                    if not isinstance(messages, list):
+                        raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages")
+                    if messages:
+                        if not isinstance(messages[-1], Mapping):
+                            raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages.last")
+                        text(messages[-1], "text", "payload.receipt.messages.last.text")
         case "turn.finished":
             outcome = obj(payload, "outcome", "payload.outcome")
             text(outcome, "kind", "payload.outcome.kind", limit=IDENTIFIER_MAX)
@@ -315,6 +341,8 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             text(payload, "from", "payload.from", limit=IDENTIFIER_MAX)
             text(payload, "text", "payload.text")
             choice(payload, "level", "payload.level", NoticeLevel)
+        case "tool.approval_pending":
+            ident(payload, "effect_id", "payload.effect_id")
         case "wake.fired":
             # wakes.rs fire: {key, role, trigger: {deadline: {at_ms}} | {signal: {kind, seq}}, observed_at}.
             ident(payload, "key", "payload.key")
@@ -336,6 +364,14 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             text(payload, "owner", "payload.owner", limit=IDENTIFIER_MAX)
             text(obj(payload, "condition", "payload.condition"), "type", "payload.condition.type",
                  limit=IDENTIFIER_MAX)
+            obj(payload, "evidence", "payload.evidence")
+        case "monitor.evidence.revised":
+            # monitors/facts.rs record_evidence_revised: immutable revision amending one occurrence.
+            ident(payload, "occurrence_id", "payload.occurrence_id")
+            ident(payload, "monitor_id", "payload.monitor_id")
+            text(payload, "owner", "payload.owner", limit=IDENTIFIER_MAX)
+            integer(payload, "monitor_fact_seq", "payload.monitor_fact_seq", low=1)
+            integer(payload, "evidence_revision", "payload.evidence_revision", low=2)
             obj(payload, "evidence", "payload.evidence")
         case "panel.updated":
             # agent_tools/panel.rs apply: {op, panel_id, monitors, call}; mount and revise also
@@ -412,6 +448,25 @@ def _history(body: Mapping[str, Any]) -> None:
     integer(history, "cursor", "history.cursor", low=0)
     text(history, "run", "history.run", limit=IDENTIFIER_MAX)
     opt_obj(state, "workflow_event", "state.workflow_event")
+    if clocks := opt_obj(state, "open_tool_clocks", "state.open_tool_clocks"):
+        for seq in clocks:
+            timestamp(clocks, seq, f"state.open_tool_clocks.{seq}")
+    if (activity := state.get("side_activity")) is not None:
+        if not isinstance(activity, list):
+            raise WireError(WireFault.WRONG_TYPE, "state.side_activity")
+        if len(activity) > 64:
+            raise WireError(WireFault.TOO_LARGE, "state.side_activity")
+        for index, row in enumerate(activity):
+            path = f"state.side_activity.{index}"
+            if not isinstance(row, Mapping):
+                raise WireError(WireFault.WRONG_TYPE, path)
+            ident(row, "role", f"{path}.role")
+            ident(row, "turn", f"{path}.turn")
+            choice(row, "phase", f"{path}.phase", SideTurnPhase)
+            timestamp(row, "inference_at", f"{path}.inference_at")
+            opt_text(row, "inference_summary", f"{path}.inference_summary", limit=LIMITS.wire_side_activity_summary_chars_max)
+            opt_text(row, "model", f"{path}.model", limit=LIMITS.wire_side_activity_model_chars_max)
+            opt_text(row, "effort", f"{path}.effort", limit=LIMITS.wire_side_activity_effort_chars_max)
 
 
 _BODY: dict[FrameType, Callable[[Mapping[str, Any]], None]] = {

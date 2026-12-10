@@ -7,7 +7,7 @@ from urllib.error import URLError
 from .account_http import AdapterError
 from .limits import LIMITS
 from .omission import clip_chars
-from .shoal import ShoalError
+from .shoal import AttemptCustodyLost, ShoalError
 
 
 class Code(StrEnum):
@@ -49,6 +49,7 @@ class Code(StrEnum):
     SANDBOX_ERROR = "sandbox_error"
     SERVER_OVERLOADED = "server_overloaded"
     SESSION_BUDGET_EXCEEDED = "session_budget_exceeded"
+    SIDE_ROUTE_BUDGET_EXHAUSTED = "side_route_budget_exhausted"
     SIGNED_OUT = "signed_out"
     THREAD_ROLLBACK_FAILED = "thread_rollback_failed"
     TOO_MANY_DENIALS = "too_many_denials"
@@ -116,6 +117,11 @@ _ENTITLEMENT = {
         Code.PROVIDER_UNAVAILABLE,
     ),
     "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    # Shoal's codes for a model supplier's 429. The throttle was already re-sent (shoal.py
+    # `UPSTREAM_THROTTLES`) when it reaches here; Shoal replays a same-key re-send, so it is
+    # not retryable. A usage limit is not a throttle and is never retried.
+    "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
     "usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
     "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
     "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
@@ -181,22 +187,66 @@ class ProviderFault(RuntimeError):
         super().__init__(self.fault.cause)
 
 
+_SIGN_IN_HINT = {
+    **dict.fromkeys(
+        (
+            "interactive_account_grant_required",
+            "shoal_inference_grant_required",
+            "shoal_session_expired",
+            "inference_grant_expired",
+        ),
+        "/login synth or synth-code login --with-inkling",
+    ),
+    **dict.fromkeys(
+        (
+            "codex_auth_missing",
+            "codex_auth_invalid",
+            "codex_auth_expired",
+        ),
+        "/login codex",
+    ),
+}
+
+
 def _http_fault(base: str, status: int | None, cause: str) -> Fault:
     """Classify by the refusal's base code; fall back to the HTTP status."""
     classification = _ENTITLEMENT.get(base)
     if classification is None:
         classification = _HTTP.get(status, Code.PROVIDER_ERROR)
+    hint = _SIGN_IN_HINT.get(base)
+    formatted_cause = f"{cause} ({hint})" if hint and hint not in cause else cause
     return Fault(
         classification,
-        clip_chars(cause, LIMITS.provider_fault_cause_chars),
+        clip_chars(formatted_cause, LIMITS.provider_fault_cause_chars),
         status,
         retryable=base in _RETRYABLE,
     )
 
 
+def side_route_fault(fault: Fault) -> Fault:
+    """Keep a side-step budget refusal out of the provider-wide pause path."""
+    if fault.code in {
+        Code.QUOTA,
+        Code.SESSION_BUDGET_EXCEEDED,
+        Code.USAGE_LIMIT_EXCEEDED,
+        Code.API_KEY_SPEND_LIMIT_EXCEEDED,
+        Code.PROJECT_SPEND_LIMIT_EXCEEDED,
+        Code.ORGANIZATION_SPEND_LIMIT_EXCEEDED,
+    }:
+        return replace(fault, code=Code.SIDE_ROUTE_BUDGET_EXHAUSTED, retryable=False)
+    return fault
+
+
 def exception_fault(error: Exception) -> Fault:
     if isinstance(error, ProviderFault):
         return error.fault
+    if isinstance(error, AttemptCustodyLost):
+        return Fault(
+            Code.INTERRUPTED,
+            clip_chars(f"{error.code}: {error.reason}", LIMITS.provider_fault_cause_chars),
+            stage="adapter",
+            retryable=False,
+        )
     if isinstance(error, ShoalError):
         if not error.response_started and (error.code, error.stage) in _GATEWAY_ADMISSION_REFUSALS:
             # Refused at Gateway call admission: nothing dispatched; the runtime re-sends it.

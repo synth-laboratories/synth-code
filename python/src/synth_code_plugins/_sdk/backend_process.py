@@ -14,12 +14,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from synth_code.limits import LIMITS
+
 from .contracts import Permission
 
 __all__ = ["PHASES", "BackendRefused", "BuildLaneAccess", "DockerAccess", "invoke_backend", "lane_home"]
 
-# 256 KiB cap (matches beta limits.backend_process_bytes_max) so compact FrameIR scenes (~80 KiB) pass.
-_MAX_BYTES = 256 * 1024
+_MAX_BYTES = LIMITS.backend_process_bytes_max
 # One approved launch's scoped Shoal grant (Hillclimb >= 0.2.1 reads it from this name).
 SCOPED_GRANT_ENV = "SHOAL_API_KEY"
 _SCOPED_GRANT_CHARS_MAX = 4096
@@ -33,15 +34,20 @@ PHASES = ("plan", "project")
 
 # A worker's own refusal sentence, carried as ``detail``: bounded and printable only.
 _DETAIL_CHARS = 240
+_NEXT_ACTION_CHARS = 400
 _UNPRINTABLE = re.compile(r"[^\x20-\x7e]")
 
 
 class BackendRefused(ValueError):
     """Typed plugin refusal. ``detail`` is the worker's bounded reason, or None when it gave none."""
 
-    def __init__(self, code: str, stage: str, cause: str, detail: str | None = None):
+    def __init__(
+        self, code: str, stage: str, cause: str, detail: str | None = None,
+        next_action: str | None = None,
+    ):
         super().__init__(f"{stage}: {code} ({cause})")
         self.code, self.stage, self.cause, self.detail = code, stage, cause, detail
+        self.next_action = next_action
 
     def payload(self):
         payload = {
@@ -50,7 +56,11 @@ class BackendRefused(ValueError):
             "stage": self.stage,
             "cause": self.cause,
         }
-        return payload if self.detail is None else payload | {"detail": self.detail}
+        if self.detail is not None:
+            payload["detail"] = self.detail
+        if self.next_action is not None:
+            payload["next_action"] = self.next_action
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +150,14 @@ def _linked_prefixes(python: Path) -> list[Path]:
     return prefixes
 
 
+def _worker_next_action(reported: dict) -> str | None:
+    """The worker's fix-it ``next_action`` as one bounded printable line; None when absent."""
+    action = reported.get("next_action")
+    if not isinstance(action, str) or not action.strip():
+        return None
+    return _UNPRINTABLE.sub("?", action.strip())[:_NEXT_ACTION_CHARS]
+
+
 def _command(
     python,
     base,
@@ -156,12 +174,18 @@ def _command(
     network = Permission.NETWORK in permissions
     spawn = Permission.SUBPROCESS in permissions
     if sys.platform == "darwin":
+        # Seatbelt subpath rules match canonical kernel paths (e.g. /private/tmp, not /tmp).
+        # Resolve python's env root without dereferencing the venv's bin/python symlink itself.
+        base_real = Path(base).resolve()
+        env_root = Path(python).parent.parent.resolve()
+        private_real = Path(private).resolve()
+        state_real = Path(state).resolve()
         # Only these interpreter, dependency and system library trees are visible.
         reads = [
-            base,
-            python.parent.parent,
-            private,
-            state,
+            base_real,
+            env_root,
+            private_real,
+            state_real,
             "/System",
             "/usr/lib",
             "/usr/share",
@@ -170,7 +194,7 @@ def _command(
             "/dev/urandom",
             "/dev/random",
             bootstrap,
-            *read_paths,
+            *(Path(path).resolve() for path in read_paths),
         ]
         rules = [
             "(version 1)",
@@ -184,14 +208,14 @@ def _command(
         ]
         for path in reads:
             rules.append(f"(allow file-read* (subpath {json.dumps(str(path))}))")
-        for path in (private, state) if writable_state else (private,):
+        for path in (private_real, state_real) if writable_state else (private_real,):
             rules.append(f"(allow file-write* (subpath {json.dumps(str(path))}))")
         rules.append(
             f"(allow process-exec (literal {json.dumps(str(python.resolve()))}))"
         )
         # Every pack may serve and reach Unix sockets in its own state directory only
         # (a detached daemon's control socket); never any other path.
-        own = json.dumps(str(state))
+        own = json.dumps(str(state_real))
         rules.append(f"(allow network-bind (local unix-socket (subpath {own})))")
         rules.append(f"(allow network-outbound (remote unix-socket (subpath {own})))")
         if spawn:
@@ -199,7 +223,7 @@ def _command(
                 [
                     "(allow process-fork)",
                     '(allow file-read* (subpath "/bin") (subpath "/usr/bin"))',
-                    f"(allow process-exec (subpath {json.dumps(str(python.parent.parent))}))",
+                    f"(allow process-exec (subpath {json.dumps(str(env_root))}))",
                     '(allow process-exec (subpath "/usr/bin") (subpath "/bin"))',
                 ]
             )
@@ -229,7 +253,7 @@ def _command(
             cli, sock = json.dumps(str(build_lane.cli)), json.dumps(str(build_lane.socket))
             rules.extend(
                 [
-                    f"(allow file-read* (subpath {json.dumps(str(lane_home(state)))}))",
+                    f"(allow file-read* (subpath {json.dumps(str(lane_home(state_real)))}))",
                     f"(allow file-read* (literal {cli}))",
                     f"(allow process-exec (literal {cli}))",
                     f"(allow file-read* (literal {sock}))",
@@ -245,10 +269,10 @@ def _command(
             "-S",
             "-B",
             "-X",
-            f"pycache_prefix={private}",
+            f"pycache_prefix={private_real}",
             str(bootstrap),
             module,
-            str(python.parent.parent),
+            str(env_root),
             str(int(spawn)),
             str(int(network)),
         ]
@@ -491,6 +515,7 @@ def _exchange(command, environment, private, input_file, timeout, *, raw=False):
             "backend",
             code if safe else "worker_refusal",
             _worker_detail(reply["error"]),
+            _worker_next_action(reply["error"]),
         )
     if raw:
         return bytes(data)

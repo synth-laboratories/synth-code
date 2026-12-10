@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from uuid import uuid4
 
@@ -15,6 +17,7 @@ from .commands import (
     Cancel,
     Command,
     CommandResult,
+    Dock,
     Failed,
     FollowLink,
     Layout,
@@ -54,7 +57,7 @@ from .permission_mode import PermissionMode
 # A generated `/new` run id is `run-` plus this many hex digits of a uuid4: short enough to
 # type into `/resume`, wide enough (48 bits) that two runs in one store never collide.
 RUN_SUFFIX_HEX = 12
-from . import approvals, history, subscriptions
+from . import approvals, context_panel, history, subscriptions
 from .notify import notify_handler
 from .operator import format_preview
 
@@ -416,9 +419,13 @@ def model_bindings(client: Client) -> str:
     return "\n".join(["Role bindings", *models])
 
 
-def _context_overlay(_command: Command, client: Client) -> Overlay:
-    status, models, checkpoint = _context(client)
-    return Overlay("\n".join([*status, *models, *checkpoint]))
+def _context_dock(_command: Command, client: Client) -> Dock:
+    """`/context` docks above the composer so the conversation stays on screen."""
+    view = client.send("owner_view")
+    profile = view["profile"] if view["profile_revision"] is not None else None
+    core_model = binding_detail(profile["core"]) if profile else "unconfigured"
+    model = context_panel.gather(client.run, view, bound_workspace(client), core_model)
+    return Dock(partial(context_panel.render, model))
 
 
 def _agents_overlay(_command: Command, client: Client) -> Overlay:
@@ -532,8 +539,23 @@ def _diff_overlay(command: Command, client: Client) -> Overlay:
     return Overlay(_diff(client, command.rest))
 
 
-def _approvals(_command: Command, client: Client) -> Overlay:
-    return Overlay(approvals.format_listing(approvals.listing(client, history.events(client))))
+def _inspect_workflow(command: Command, client: Client) -> Overlay:
+    workflow = require_feature(Feature.REVIEW_WORKFLOW)
+    workspace = bound_workspace(client).resolve()
+    return Overlay(workflow.inspect_from_terminal(client, shlex.split(command.rest), workspace))
+
+
+def _save_workflow(command: Command, client: Client) -> Overlay:
+    workflow = require_feature(Feature.REVIEW_WORKFLOW)
+    workspace = bound_workspace(client).resolve()
+    return Overlay(workflow.save_from_terminal(client, shlex.split(command.rest), workspace))
+
+
+def _approvals(command: Command, client: Client) -> Overlay:
+    if command.rest.strip() in {"stop", "clear"}:
+        return Overlay(approvals.clear_grants(client))
+    listing = approvals.listing(client, history.events(client), include_effect_state=True)
+    return Overlay(approvals.format_listing(listing))
 
 
 def _settings_apply(command: Command, client: Client) -> Overlay:
@@ -544,7 +566,7 @@ _COMMANDS = (
     _Spec("help", "", "Show commands", ("commands", "?"), handler=_help),
     _Spec("exit", "", "Detach from this run", ("quit", "detach"), destructive=True, handler=_action(Action.DETACH)),
     _Spec("status", "", "Show run phase and journal cursor", handler=_status),
-    _Spec("model", "[AGENT [MODEL [EFFORT]]]", "Choose a model for a live agent", handler=_action(Action.PICKER)),
+    _Spec("model", "[AGENT|side [MODEL [EFFORT]]]", "Choose a model for an agent or all side agents", handler=_action(Action.PICKER)),
     _Spec(
         "service-tier",
         "[standard|fast|ultrafast]",
@@ -567,7 +589,7 @@ _COMMANDS = (
     _Spec("mcp", "[login|tools|enable|disable|logout ID]", "Manage MCP servers for this workspace", handler=_mcp),
     _Spec("sidebar", "", "Toggle the side-agent Temper inspector", handler=_view(View.SIDEBAR)),
     _Spec("agents", "", "Show agents and delegated work", handler=_agents_overlay),
-    _Spec("context", "", "Show the active profile and latest checkpoint", handler=_context_overlay),
+    _Spec("context", "", "Show what the agents read: docs, skills, memory", handler=_context_dock),
     _Spec("compact", "", "Checkpoint recent conversation excerpts", handler=_action(Action.COMPACT)),
     _Spec("settings-apply", "[ROLE]", "Apply a queued model change now", handler=_settings_apply),
     _Spec("version", "", "Show the installed Synth Code version", handler=_version),
@@ -577,6 +599,13 @@ _COMMANDS = (
     _Spec("trace", "", "Open the journal timeline", handler=_view(View.TRACE)),
     _Spec("back", "", "Return to the conversation", handler=_view(View.BACK)),
     _Spec("diff", "[EFFECT]", "Review a pending edit", handler=_diff_overlay),
+    _Spec("workflow", "why|preview-diff …", "Inspect workflow history or preview a revision", handler=_inspect_workflow),
+    _Spec(
+        "save-workflow",
+        "FILE --name NAME --panel ID --episode ID --receipt SEQ --on KIND --field KEY --equals JSON",
+        "Save as workflow",
+        handler=_save_workflow,
+    ),
     _Spec("event", "SEQ", "Inspect a journal event", handler=_event),
     _Spec("cause", "", "Inspect the selected event’s cause", handler=_link(Link.CAUSE)),
     _Spec("grade", "", "Inspect the selected panel’s grade", handler=_link(Link.GRADE)),
@@ -594,7 +623,7 @@ _COMMANDS = (
     _Spec("review", "EFFECT", "Inspect an edit receipt", handler=_operate),
     _Spec("approve", "[EFFECT] [DIGEST]", "Approve and apply a matching edit", handler=_operate),
     _Spec("deny", "[EFFECT] [DIGEST]", "Deny a matching edit", handler=_operate),
-    _Spec("approvals", "", "List pending approvals and recent decisions", handler=_approvals),
+    _Spec("approvals", "[stop]", "List pending approvals; stop stops session auto-approval", handler=_approvals),
     _Spec("steer", "[TURN] MESSAGE", "Steer the current turn", handler=_steer),
     _Spec("cancel", "[TURN]", "Cancel the current turn", handler=_cancel),
     _Spec("failed", "retry|edit|discard", "Retry, edit or discard the oldest failed input", handler=_failed),

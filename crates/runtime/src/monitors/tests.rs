@@ -54,6 +54,11 @@ fn obs(digest: &str, value: f64) -> Observation {
         counts: BTreeMap::new(),
         shape: "a,b".into(),
         status: SourceStatus::Running,
+        producer_disposition: None,
+        disposition_label: None,
+        source_evidence: None,
+        measurement_state: BTreeMap::new(),
+        reason: None,
     }
 }
 
@@ -139,8 +144,9 @@ fn rate_fires_when_per_second_rate_leaves_range() {
     let mut rng = Lcg(4);
     let m = monitor(Condition::Rate { field: field("score"), low: -10.0, high: 10.0 });
     let values: Vec<f64> = (0..300).map(|_| rng.value()).collect();
-    // 2 s between observations.
-    let fired = run(&m, &values.iter().map(|v| obs("d", *v)).collect::<Vec<_>>(), 2000);
+    // 2 s between observations; a new value is a new observation, so it carries a new digest.
+    let observations: Vec<Observation> = values.iter().enumerate().map(|(i, v)| obs(&i.to_string(), *v)).collect();
+    let fired = run(&m, &observations, 2000);
     assert!(!fired[0]);
     for i in 1..values.len() {
         let rate = (values[i] - values[i - 1]) / 2.0;
@@ -233,6 +239,77 @@ fn on_commit_threshold_fires_once_per_digest_and_never_storms_on_settled_state()
     assert_eq!(fired, vec![true, false, false, false, true, false]);
 }
 
+/// Every condition, built so that it holds on the observation where it can.
+fn every_condition() -> Vec<Condition> {
+    // Exhaustive on purpose: a new variant fails to compile here until it joins the storm guard.
+    let _: fn(&Condition) = |condition| match condition {
+        Condition::Changed {}
+        | Condition::Stale { .. }
+        | Condition::Threshold { .. }
+        | Condition::NewBest { .. }
+        | Condition::Regressed { .. }
+        | Condition::Rate { .. }
+        | Condition::Count { .. }
+        | Condition::ShapeChanged {}
+        | Condition::Finished {}
+        | Condition::Failed {}
+        | Condition::Outcome { .. } => (),
+    };
+    vec![
+        Condition::Changed {},
+        Condition::Stale { after_ms: 1 },
+        Condition::Threshold { field: field("score"), op: Comparison::Gt, value: 0.0 },
+        Condition::NewBest { field: field("score"), better: Better::Higher },
+        Condition::Regressed { field: field("score"), better: Better::Higher, by: 0.0 },
+        // An unchanged value has rate 0, outside [1, 2].
+        Condition::Rate { field: field("score"), low: 1.0, high: 2.0 },
+        Condition::Count { kind: "k".into(), at_least: 1 },
+        Condition::ShapeChanged {},
+        Condition::Finished {},
+        Condition::Failed {},
+        Condition::Outcome { disposition: OutcomeKind::Completed },
+    ]
+}
+
+#[test]
+fn on_commit_no_condition_refires_on_an_unchanged_observation() {
+    // Class guard for the on-commit storms: threshold fired 131 times on a settled digest,
+    // regressed 129 times, and in dspy-live-1209d the Advisor's `failed` monitor (`run_end`)
+    // fired 128 times at one digest, filling the run's input queue. A pass nudged by a fire
+    // sees the same observation again, so no condition may fire twice on one digest.
+    let mut rng = Lcg(1209);
+    for condition in every_condition() {
+        for status in [SourceStatus::Running, SourceStatus::Finished, SourceStatus::Failed] {
+            let mut m = monitor(condition.clone());
+            m.spec.source = Source::Glyph { stream: "s".into() };
+            m.spec.every = Every::OnCommit;
+            m.spec.cooldown_ms = 0;
+            m.spec.expires = Expires::RunEnd;
+            let mut settled = obs("143", 5.0);
+            settled.status = status;
+            settled.counts.insert("k".into(), 3);
+            let passes = 2 + rng.below(200) as usize;
+            let fired = run(&m, &vec![settled; passes], 1 + rng.below(5000));
+            let fires = fired.iter().filter(|f| **f).count();
+            assert!(fires <= 1, "{condition:?} {status:?} fired {fires} times over {passes} unchanged passes");
+        }
+    }
+}
+
+#[test]
+fn on_commit_terminal_status_fires_again_on_a_new_digest() {
+    // The digest guard suppresses repeats, not new evidence: a terminal stream that commits
+    // another row (a new digest) is reported once more.
+    for (condition, status) in [(Condition::Failed {}, SourceStatus::Failed), (Condition::Finished {}, SourceStatus::Finished)] {
+        let mut m = monitor(condition);
+        m.spec.source = Source::Glyph { stream: "s".into() };
+        m.spec.expires = Expires::RunEnd;
+        let ended = |digest: &str| Observation { status, ..obs(digest, 0.0) };
+        let fired = run(&m, &[obs("1", 0.0), ended("2"), ended("2"), ended("2"), ended("3"), ended("3")], 1);
+        assert_eq!(fired, vec![false, true, false, false, true, false], "{status:?}");
+    }
+}
+
 #[test]
 fn expiry_at_time_and_after_fire() {
     let mut m = monitor(Condition::Finished {});
@@ -281,7 +358,45 @@ fn unknown_fields_are_refused_by_the_schema() {
 fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(super::SCHEMA).unwrap();
+    db.execute_batch(crate::agent_tools::panel::SCHEMA).unwrap();
     db
+}
+
+#[test]
+fn a_completed_workspace_score_rejects_and_expires_a_stale_monitor() {
+    let mut monitor = monitor(Condition::Stale { after_ms: 3000 });
+    monitor.spec.source = Source::Panel { id: crate::surface::native::WORKSPACE_SCORE_SOURCE.to_owned() };
+    assert_eq!(monitor.spec.validate(), Err(SpecInvalid::SnapshotHasNoHeartbeat));
+    assert_eq!(
+        evaluate(&monitor, &MonitorState::default(), &obs("score", 20.0), 4000),
+        MonitorVerdict::Expire
+    );
+    monitor.spec.condition = Condition::ShapeChanged {};
+    assert_eq!(monitor.spec.validate(), Ok(()));
+}
+
+#[test]
+fn a_mounted_workspace_snapshot_refuses_stale_monitors_by_panel_id() {
+    let mut db = db();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec) VALUES('r','p','visualizer','live','{}')",
+        [],
+    ).unwrap();
+    let stale = monitor(Condition::Stale { after_ms: 5 });
+    let mut shape = monitor(Condition::ShapeChanged {});
+    shape.id = "shape".into();
+    store::create(&tx, "r", &stale).unwrap().unwrap();
+    store::create(&tx, "r", &shape).unwrap().unwrap();
+    tx.execute("UPDATE side_panels_v1 SET source=?1 WHERE run='r' AND panel_id='p'",
+               [crate::surface::native::WORKSPACE_SCORE_SOURCE]).unwrap();
+    let refused = Err(MonitorRefusal::Invalid { cause: SpecInvalid::SnapshotHasNoHeartbeat });
+    assert_eq!(store::create(&tx, "r", &stale).unwrap(), refused);
+    assert_eq!(store::update(&tx, "r", "visualizer", false, "shape", &stale.spec).unwrap(), refused);
+    let mut seen = Recorder::default();
+    assert!(tick(&tx, "r", 10, &mut seen).unwrap().fired.is_empty());
+    assert!(store::load(&tx, "r", &stale.id).unwrap().is_none());
+    assert_eq!(seen.0, [shape.spec.source]);
 }
 
 fn owned(id: &str, owner: &str, source: Source) -> Monitor {
@@ -487,8 +602,8 @@ fn tool_schema_variants_parse_as_create_args() {
         candidate["retention"] = retention.clone();
         serde_json::from_value::<CreateArgs>(serde_json::json!({"id":"m","spec":candidate})).unwrap();
     }
-    // 7 sources + 10 conditions + 2 cadences + 3 expiries.
-    assert_eq!(checked, 22);
+    // 7 sources + 11 conditions + 2 cadences + 3 expiries.
+    assert_eq!(checked, 23);
 }
 
 /// A source whose observation folds rows: `pending` rows (values 1, 2, ...) arrive before
@@ -548,4 +663,153 @@ fn a_backlog_replays_each_row_in_order_up_to_the_bound() {
             skipped: 3,
         }]
     );
+}
+
+#[test]
+fn identical_update_preserves_state_schedule_edit_keeps_identity_and_basis_edit_resets() {
+    let mut db = db();
+    let tx = db.transaction().unwrap();
+    let base_spec = spec(
+        Source::Hillclimb { run: "hc-1".into() },
+        Condition::Threshold { field: "held_out_score".into(), op: Comparison::Lt, value: 0.1 },
+    );
+    let monitor = Monitor { id: "m".into(), owner_role: "advisor".into(), spec: base_spec.clone() };
+    store::create(&tx, "r", &monitor).unwrap().unwrap();
+    let populated = MonitorState {
+        last: Some(super::evaluate::Seen {
+            at_ms: 100,
+            digest: "t=1:h=2:d=3".into(),
+            changed_at_ms: Some(90),
+            shape: String::new(),
+            value: Some(0.07),
+        }),
+        best: Some(0.64),
+        pending_since_ms: Some(95),
+        last_fired_ms: Some(100),
+        last_fired_digest: Some("t=1:h=2:d=3".into()),
+        last_fired_comparison_key: Some("threshold:held_out_score:1".into()),
+        spec_revision: 0,
+        edit_cause_seq: None,
+        fire_count: 2,
+        latest_occurrence: None,
+        probe_retry: None,
+    };
+    store::save_state(&tx, "r", "m", &populated).unwrap();
+
+    // Non-owner is refused BEFORE equality or validation is exposed.
+    let mut invalid = base_spec.clone();
+    invalid.every = Every::Interval { ms: 0 };
+    assert_eq!(
+        store::update(&tx, "r", "visualizer", false, "m", &base_spec).unwrap(),
+        Err(MonitorRefusal::NotOwner)
+    );
+    assert_eq!(
+        store::update(&tx, "r", "visualizer", false, "m", &invalid).unwrap(),
+        Err(MonitorRefusal::NotOwner)
+    );
+
+    // Identical spec is a strict no-op preserving every field of stored state.
+    store::update(&tx, "r", "advisor", false, "m", &base_spec).unwrap().unwrap();
+    let after_same = store::load(&tx, "r", "m").unwrap().unwrap();
+    assert_eq!(after_same.state, populated);
+
+    // Schedule, presentation, expiry, and retention edits preserve delivery identity & matched state.
+    for mutate in [
+        (|s: &mut MonitorSpec| s.debounce_ms = 250) as fn(&mut MonitorSpec),
+        |s| s.cooldown_ms = 5_000,
+        |s| s.on_fire = OnFire { badge: Badge::Panel { id: "p1".into() } },
+        |s| s.expires = Expires::At { at_ms: 99_000 },
+        |s| s.retention = Retention::Pinned,
+    ] {
+        let mut edited = base_spec.clone();
+        mutate(&mut edited);
+        store::update(&tx, "r", "advisor", false, "m", &edited).unwrap().unwrap();
+        let stored = store::load(&tx, "r", "m").unwrap().unwrap();
+        assert_eq!(stored.monitor.spec, edited);
+        assert_eq!(stored.state, populated);
+    }
+
+    // Condition edit resets the evaluation baseline and bumps spec_revision + edit_cause_seq.
+    let mut changed_cond = base_spec.clone();
+    changed_cond.condition = Condition::Threshold { field: "held_out_score".into(), op: Comparison::Lt, value: 0.25 };
+    store::update_with_cause(&tx, "r", "advisor", false, "m", &changed_cond, Some(77)).unwrap().unwrap();
+    let after_cond = store::load(&tx, "r", "m").unwrap().unwrap();
+    assert_eq!(after_cond.state.fire_count, 0);
+    assert_eq!(after_cond.state.last, None);
+    assert_eq!(after_cond.state.spec_revision, 1);
+    assert_eq!(after_cond.state.edit_cause_seq, Some(77));
+
+    // Pending probe stays pending with ProbeNeedsApproval under identical replay and preserves pin.
+    let mut probe_spec = spec(Source::Probe { command: "echo ok".into() }, Condition::Changed {});
+    probe_spec.every = Every::Interval { ms: 1_000 };
+    let probe = Monitor { id: "p".into(), owner_role: "advisor".into(), spec: probe_spec.clone() };
+    assert_eq!(
+        store::create(&tx, "r", &probe).unwrap(),
+        Err(MonitorRefusal::ProbeNeedsApproval { id: "p".into() })
+    );
+    let pin = store::ProbeApprovalPin {
+        command_sha256: "abc".into(),
+        script_path: None,
+        script_sha256: None,
+    };
+    tx.execute(
+        "INSERT INTO probe_pins_v1(run,id,command_sha256,script_path,script_sha256) VALUES('r','p',?1,NULL,NULL)",
+        [&pin.command_sha256],
+    )
+    .unwrap();
+    assert_eq!(
+        store::update(&tx, "r", "advisor", false, "p", &probe_spec).unwrap(),
+        Err(MonitorRefusal::ProbeNeedsApproval { id: "p".into() })
+    );
+    assert_eq!(store::load(&tx, "r", "p").unwrap().unwrap().approval, Approval::Pending);
+    assert_eq!(store::load_probe_pin(&tx, "r", "p").unwrap(), Some(pin));
+
+    // Schedule edit (`every`) on an approved probe keeps approval and evaluator state.
+    store::approve_pinned(
+        &tx,
+        "r",
+        "p",
+        &store::ProbeApprovalPin { command_sha256: "def".into(), script_path: None, script_sha256: None },
+    )
+    .unwrap()
+    .unwrap();
+    store::save_state(&tx, "r", "p", &populated).unwrap();
+    let mut slower_probe = probe_spec.clone();
+    slower_probe.every = Every::Interval { ms: 2_000 };
+    store::update(&tx, "r", "advisor", false, "p", &slower_probe).unwrap().unwrap();
+    let after_probe_sched = store::load(&tx, "r", "p").unwrap().unwrap();
+    assert_eq!(after_probe_sched.approval, Approval::Approved);
+    assert_eq!(after_probe_sched.state, populated);
+}
+
+#[test]
+fn exact_outcome_condition_matches_only_its_disposition_and_preserves_serde_roundtrip() {
+    let cases = [
+        (Some(ProducerDisposition::Completed), SourceStatus::Finished, Some(OutcomeKind::Completed), true, false),
+        (Some(ProducerDisposition::Cancelled), SourceStatus::Finished, Some(OutcomeKind::Cancelled), true, false),
+        (Some(ProducerDisposition::Failed), SourceStatus::Failed, Some(OutcomeKind::Failed), false, true),
+        (Some(ProducerDisposition::InDoubt), SourceStatus::Failed, Some(OutcomeKind::InDoubt), false, true),
+        (Some(ProducerDisposition::Unknown("halted".into())), SourceStatus::Unknown, None, false, false),
+        (None, SourceStatus::Finished, None, true, false),
+    ];
+    let state = MonitorState::default();
+    for (disposition, status, exact, broad_finished, broad_failed) in cases {
+        if let Some(ref d) = disposition {
+            let encoded = serde_json::to_string(d).unwrap();
+            let decoded: ProducerDisposition = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(&decoded, d);
+        }
+        let mut reading = obs("d", 0.5);
+        reading.status = status;
+        reading.producer_disposition = disposition;
+        assert_eq!(holds(&Condition::Finished {}, &state, &reading, 0), broad_finished);
+        assert_eq!(holds(&Condition::Failed {}, &state, &reading, 0), broad_failed);
+        for target in [OutcomeKind::Completed, OutcomeKind::Cancelled, OutcomeKind::Failed, OutcomeKind::InDoubt] {
+            assert_eq!(
+                holds(&Condition::Outcome { disposition: target }, &state, &reading, 0),
+                exact == Some(target),
+                "target={target:?} exact={exact:?}"
+            );
+        }
+    }
 }

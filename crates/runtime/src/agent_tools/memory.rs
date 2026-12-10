@@ -3,8 +3,7 @@
 //!
 //! Sources, closed: `index` (the generated `MEMORY.md`), `pressure` (Pressure records) and
 //! `tanha` (adopted Tanha entries, one sub-folder level: `standards/`, `contracts/`, `taste/`).
-//! v0.1 reads the user scope of `$SYNTH_CODE_HOME/memory` only; project and checked-in layers
-//! stay with the Python packs.
+//! Tanha resolves project, checked-in and user entries for the journal-bound checkout.
 //!
 //! Authority: a source is readable only while its pack is enabled in this run, by the same
 //! rule the owner CLI uses (the latest delivered owner `pack-setting-*` proposal for
@@ -16,10 +15,11 @@
 //! runs through [`super::once`]: a replay returns its first answer and journals nothing again.
 //! Entries past `limits.rust_memory_read_bytes_max` are dropped, not journaled, and the result
 //! says `truncated`.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::Transaction;
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -64,6 +64,11 @@ struct Args {
 
 #[derive(Serialize)]
 struct EntryRow {
+    id: String,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_receipt_seq: Option<i64>,
+    scope: &'static str,
     key: String,
     kind: String,
     title: String,
@@ -96,6 +101,7 @@ struct ReadFact<'a> {
 
 /// One file read from disk, before it is admitted to the result.
 struct Read {
+    scope: &'static str,
     store: &'static str,
     id: String,
     path: PathBuf,
@@ -105,6 +111,14 @@ struct Read {
 /// Whether the latest authorized delivered setting for `pack` in this run enables it.
 fn pack_enabled(tx: &Transaction, run: &str, pack: &str) -> Result<bool> {
     crate::pack_activation::is_enabled(tx, run, pack)
+}
+
+/// Whether the release `memory` feature is enabled for `run`: the edition ships the memory packs
+/// (`release:memory` in `edition::PUBLIC_BUNDLED_PACKS`) and at least one of `pressure` or
+/// `tanha` is active for `run` (matches `memory_read` on `Source::Index`).
+pub(crate) fn memory_enabled(db: &Connection, run: &str) -> Result<bool> {
+    Ok(crate::pack_activation::is_enabled(db, run, "pressure")?
+        || crate::pack_activation::is_enabled(db, run, "tanha")?)
 }
 
 /// Front matter of an entry file: the closed key set of `synth_code.memory.entry`.
@@ -169,48 +183,123 @@ fn store_files(root: &Path, store: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn journal(tx: &Transaction, step: &StepContext<'_>, read: &Read, commit: &str) -> Result<()> {
+/// Identity of the turn consuming an entry, during reservation or a tool step.
+struct Reader<'a> {
+    run: &'a str,
+    turn: &'a str,
+    actor: &'a str,
+}
+
+fn journal(tx: &Transaction, reader: &Reader<'_>, read: &Read, commit: &str) -> Result<(String, i64)> {
     let sha256 = format!("{:x}", Sha256::digest(&read.bytes));
     let path = read.path.display().to_string();
-    let cause: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [step.run], |r| r.get(0))?;
-    append_explicit(
+    let cause: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [reader.run], |r| r.get(0))?;
+    let seq = append_explicit(
         tx,
-        step.run,
+        reader.run,
         MEMORY_READ_KIND,
         cause,
-        ReadFact { role: step.actor, store: read.store, id: &read.id, scope: SCOPE, path: &path, commit, sha256: &sha256 },
+        ReadFact { role: reader.actor, store: read.store, id: &read.id, scope: read.scope, path: &path, commit, sha256: &sha256 },
         FactMetadata {
-            actor: ActorRef::Agent(step.actor),
-            cause: CauseRef::Turn(step.turn),
-            subject: SubjectId::Turn(step.turn),
-            turn: Some(step.turn),
+            actor: ActorRef::Agent(reader.actor),
+            cause: CauseRef::Turn(reader.turn),
+            subject: SubjectId::Turn(reader.turn),
+            turn: Some(reader.turn),
             kind_version: 1,
         },
     )?;
-    Ok(())
+    Ok((sha256, seq))
+}
+
+/// Match Python RepoKey.for_repo on the canonical workspace path stored in the daemon journal.
+pub(crate) fn project_key(workspace: &Path) -> Result<String> {
+    let path = workspace.to_str().context("memory_workspace_utf8")?;
+    let name = workspace.file_name().and_then(|name| name.to_str()).unwrap_or("").to_lowercase();
+    let mut base = String::new();
+    let mut invalid = false;
+    for ch in name.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-') {
+            base.push(ch);
+            invalid = false;
+        } else if !invalid {
+            base.push('-');
+            invalid = true;
+        }
+    }
+    let base = base.trim_matches('-');
+    let digest = format!("{:x}", Sha256::digest(path.as_bytes()));
+    Ok(format!("{}-{}", if base.is_empty() { "repo" } else { base }, &digest[..12]))
+}
+
+fn resolved_files(tx: &Transaction, root: &Path, store: &str)
+    -> Result<BTreeMap<PathBuf, (&'static str, PathBuf)>>
+{
+    let canonical_root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => root.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut layers = vec![(SCOPE, canonical_root.clone())];
+    if store == "tanha" {
+        let workspace: Option<String> = tx.query_row("SELECT target FROM binding WHERE id=1", [], |r| r.get(0)).optional()?;
+        if let Some(workspace) = workspace {
+            let project = project_key(Path::new(&workspace))?;
+            layers.push(("checked_in", Path::new(&workspace).join(".synth-code")));
+            layers.push(("project", canonical_root.join("projects").join(project)));
+        }
+    }
+    let mut winners = BTreeMap::new();
+    for (scope, layer) in layers {
+        let directory = layer.join(store);
+        if !directory.is_dir() {
+            continue;
+        }
+        if directory.canonicalize()? != directory {
+            continue;
+        }
+        for path in store_files(&layer, store)? {
+            let relative = path.strip_prefix(&directory)?.to_owned();
+            winners.insert(relative, (scope, path));
+        }
+    }
+    Ok(winners)
 }
 
 fn read_entries(
     tx: &Transaction,
-    step: &StepContext<'_>,
+    reader: Option<&Reader<'_>>,
     root: &Path,
     store: &'static str,
     kind: Option<&str>,
     commit: &str,
 ) -> Result<(Vec<EntryRow>, bool)> {
     let mut parsed = Vec::new();
-    for path in store_files(root, store)? {
+    for (relative, (scope, path)) in resolved_files(tx, root, store)? {
         let bytes = std::fs::read(&path).with_context(|| format!("memory_entry_unreadable: {}", path.display()))?;
         // A file the core would refuse (`memory_entry_invalid`) is not memory; skip it.
         let Some(front) = std::str::from_utf8(&bytes).ok().and_then(parse_entry) else { continue };
-        parsed.push((path, bytes, front));
+        if store == "tanha" {
+            let mut statuses = front.tags.iter().filter_map(|tag| tag.strip_prefix("status."));
+            if statuses.next() != Some("adopted") || statuses.next().is_some() {
+                continue;
+            }
+        }
+        if path.file_stem().and_then(|stem| stem.to_str()) == Some(front.id.as_str()) {
+            parsed.push((relative, scope, path, bytes, front));
+        }
     }
-    let superseded_by = |id: &str| {
-        parsed.iter().find(|(_, _, other)| other.supersedes.as_deref() == Some(id)).map(|(_, _, other)| other.id.clone())
+    let superseded_by = |entry: &Front| {
+        parsed.iter().find(|(_, _, _, _, other)| {
+            (store != "tanha" || other.kind == entry.kind) && other.supersedes.as_deref() == Some(&entry.id)
+        }).map(|(_, _, _, _, other)| other.id.clone())
     };
     let (mut rows, mut used, mut truncated) = (Vec::new(), 0usize, false);
-    for (path, bytes, front) in &parsed {
+    for (relative, scope, path, bytes, front) in &parsed {
         if kind.is_some_and(|kind| kind != front.kind) {
+            continue;
+        }
+        let successor = superseded_by(front);
+        if store == "tanha" && successor.is_some() {
             continue;
         }
         let size = front.body.len() + front.title.len();
@@ -219,23 +308,106 @@ fn read_entries(
             continue;
         }
         used += size;
-        let folder = path.parent().filter(|dir| dir != &root.join(store)).and_then(|dir| dir.file_name());
+        let folder = relative.parent().and_then(Path::file_name);
         let key = match folder {
             Some(folder) => format!("{store}/{}/{}", folder.to_string_lossy(), front.id),
             None => format!("{store}/{}", front.id),
         };
-        journal(tx, step, &Read { store, id: front.id.clone(), path: path.clone(), bytes: bytes.clone() }, commit)?;
+        let revision = if *scope == "checked_in" { "" } else { commit };
+        let (sha256, read_receipt_seq) = match reader {
+            Some(reader) => {
+                let (digest, seq) = journal(tx, reader, &Read { scope, store, id: front.id.clone(),
+                    path: path.clone(), bytes: bytes.clone() }, revision)?;
+                (digest, Some(seq))
+            }
+            None => (format!("{:x}", Sha256::digest(bytes)), None),
+        };
         rows.push(EntryRow {
+            id: front.id.clone(),
+            sha256,
+            read_receipt_seq,
+            scope,
             key,
             kind: front.kind.clone(),
             title: front.title.clone(),
             tags: front.tags.clone(),
             supersedes: front.supersedes.clone(),
-            superseded_by: superseded_by(&front.id),
+            superseded_by: successor,
             body: front.body.clone(),
         });
     }
     Ok((rows, truncated))
+}
+
+/// Resolve approved standards afresh inside the grade reservation transaction. Replay of
+/// an existing reservation reuses its context blob and records no additional reads.
+pub(crate) struct ReviewStandards {
+    pub snapshot: String,
+    pub empty: bool,
+}
+
+pub(crate) const STANDARD_SNAPSHOT: &str = "memory.standard.snapshot";
+
+#[derive(Serialize)]
+struct StandardSnapshot<'a> {
+    schema_version: u8,
+    scope: Option<String>,
+    revision: Option<&'a str>,
+    entries_digest: String,
+    empty: bool,
+    truncated: bool,
+}
+
+fn standards_digest(entries: &[EntryRow]) -> Result<String> {
+    let keys: Vec<_> = entries.iter().map(|entry| (&entry.key, entry.scope, &entry.sha256)).collect();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&keys)?)))
+}
+
+pub(crate) fn standard_snapshot_current(tx: &Transaction, run: &str, digest: &str) -> Result<bool> {
+    if !pack_enabled(tx, run, "tanha")? {
+        return Ok(false);
+    }
+    let Some(root) = memory_index::memory_root() else { return Ok(false) };
+    let (entries, truncated) = read_entries(tx, None, &root, "tanha", Some("standard"), "")?;
+    Ok(!truncated && standards_digest(&entries)? == digest)
+}
+
+pub(crate) fn standard_dependency_current(
+    tx: &Transaction, run: &str, scope: &str, id: &str, digest: &str,
+) -> Result<bool> {
+    if !pack_enabled(tx, run, "tanha")? {
+        return Ok(false);
+    }
+    let Some(root) = memory_index::memory_root() else { return Ok(false) };
+    let (entries, _) = read_entries(tx, None, &root, "tanha", Some("standard"), "")?;
+    let mut matches = entries.iter().filter(|entry| entry.scope == scope && entry.key.rsplit('/').next() == Some(id));
+    Ok(matches.next().is_some_and(|entry| entry.sha256 == digest) && matches.next().is_none())
+}
+
+pub(crate) fn grade_standards(tx: &Transaction, run: &str, turn: &str, actor: &str) -> Result<Option<ReviewStandards>> {
+    if !pack_enabled(tx, run, "tanha")?
+        || !super::side_tools(tx, run, actor)?.iter().any(|name| name == "memory_read")
+    {
+        return Ok(None);
+    }
+    let Some(root) = memory_index::memory_root() else { return Ok(None) };
+    let revision = memory_index::head_commit(&root)?;
+    let reader = Reader { run, turn, actor };
+    let (entries, truncated) = read_entries(tx, Some(&reader), &root, "tanha", Some("standard"),
+                                            revision.as_deref().unwrap_or_default())?;
+    let empty = entries.is_empty() && !truncated;
+    if super::side_tools(tx, run, actor)?.iter().any(|name| name == "finish_review") {
+        let scope = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0)).optional()?;
+        let cause = tx.query_row("SELECT MAX(seq) FROM events WHERE run=?", [run], |row| row.get(0))?;
+        append_explicit(tx, run, STANDARD_SNAPSHOT, cause, StandardSnapshot {
+            schema_version: 1, scope, revision: revision.as_deref(), entries_digest: standards_digest(&entries)?, empty, truncated,
+        }, FactMetadata {
+            actor: ActorRef::Agent(actor), cause: CauseRef::Turn(turn), subject: SubjectId::Turn(turn),
+            turn: Some(turn), kind_version: 1,
+        })?;
+    }
+    let snapshot = serde_json::to_string(&Output::Tanha { revision, entries, truncated })?;
+    Ok(Some(ReviewStandards { snapshot, empty }))
 }
 
 fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
@@ -252,6 +424,7 @@ fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
     if !enabled {
         return Ok(refused(ToolRefusalCode::MemoryPackDisabled));
     }
+    let reader = Reader { run: step.run, turn: step.turn, actor: step.actor };
     once(tx, step, call, |_| {
         let Some(root) = memory_index::memory_root() else {
             return complete(&match args.source {
@@ -269,19 +442,20 @@ fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Output::Index { revision, text: None },
                     Err(error) => return Err(error).with_context(|| format!("memory_index_unreadable: {}", path.display())),
                     // The index is bounded at write (`memory_index_bytes_max`), well under BYTES.
+                    Ok(bytes) if memory_index::legacy_shared_index(&bytes) => Output::Index { revision, text: None },
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
-                        journal(tx, step, &Read { store: "memory", id: "MEMORY".into(), path, bytes }, &commit)?;
+                        journal(tx, &reader, &Read { scope: SCOPE, store: "memory", id: "MEMORY".into(), path, bytes }, &commit)?;
                         Output::Index { revision, text: Some(text) }
                     }
                 }
             }
             Source::Pressure => {
-                let (entries, truncated) = read_entries(tx, step, &root, "pressure", args.kind.as_deref(), &commit)?;
+                let (entries, truncated) = read_entries(tx, Some(&reader), &root, "pressure", args.kind.as_deref(), &commit)?;
                 Output::Pressure { revision, entries, truncated }
             }
             Source::Tanha => {
-                let (entries, truncated) = read_entries(tx, step, &root, "tanha", args.kind.as_deref(), &commit)?;
+                let (entries, truncated) = read_entries(tx, Some(&reader), &root, "tanha", args.kind.as_deref(), &commit)?;
                 Output::Tanha { revision, entries, truncated }
             }
         };
@@ -291,7 +465,7 @@ fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
 
 pub(crate) const MEMORY_READ: LaneTool = LaneTool {
     name: "memory_read",
-    description: "Read the user's memory, read-only: `index` (MEMORY.md), `pressure` (feedback records: decisions, learnings, mistakes; superseded ones marked) or `tanha` (adopted standards, contracts and taste). Optional `kind` filters entries. Every read is journaled with its revision. Refuses memory_pack_disabled unless the source's pack is enabled.",
+    description: "Read the user's memory, read-only: `index` (MEMORY.md), `pressure` (feedback records: decisions, learnings, mistakes; superseded ones marked) or `tanha` (adopted standards, contracts and taste). Optional `kind` filters entries. For a Tanha citation use the entry's read_receipt_seq and id. Refuses memory_pack_disabled unless the source's pack is enabled.",
     parameters: MEMORY_READ_SCHEMA,
     handler: memory_read,
 };

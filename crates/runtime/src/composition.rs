@@ -18,12 +18,16 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Number, json, value::RawValue};
 use std::{cell::Cell, collections::BTreeSet};
 
+mod bindings;
 mod catalog;
+pub(crate) use bindings::bind_workflow;
 pub use catalog::{ActiveComposition, Requirement, Unavailable, active, installed_capabilities};
 
 pub const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS agent_boxes(run TEXT,id INTEGER,owner TEXT,event TEXT,definition TEXT,PRIMARY KEY(run,id));
 CREATE TABLE IF NOT EXISTS machines(run TEXT,name TEXT,revision TEXT,state TEXT,count INTEGER,definition TEXT,PRIMARY KEY(run,name));
+CREATE TABLE IF NOT EXISTS workflow_replays(run TEXT,revision TEXT,event INTEGER,definition TEXT,receipt INTEGER,PRIMARY KEY(run,revision,event));
+CREATE TABLE IF NOT EXISTS workspace_workflow_bindings(workspace TEXT,name TEXT,revision TEXT,definition TEXT,active INTEGER,PRIMARY KEY(workspace,name));
 CREATE TABLE IF NOT EXISTS module_jobs(run TEXT,id TEXT,role TEXT,cause INTEGER,revision TEXT,state TEXT,PRIMARY KEY(run,id));";
 const BASE: &[&str] = &[
     "research",
@@ -52,7 +56,7 @@ impl Machine {
             match &mut rule.action {
                 Action::Message { recipient, .. } => *recipient = role(recipient).to_owned(),
                 Action::Wake { role: target } => *target = role(target).to_owned(),
-                Action::Panel { .. } => {}
+                Action::Panel { .. } | Action::Review { .. } => {}
             }
         }
     }
@@ -97,7 +101,7 @@ enum PredicateScalar {
 impl Rule {
     fn matches(
         &self,
-        tx: &Transaction<'_>,
+        tx: &Connection,
         kind: &str,
         state: &str,
         data: &RawValue,
@@ -131,6 +135,7 @@ enum Action {
     Message { recipient: String, text: String },
     Wake { role: String },
     Panel { text: String },
+    Review { mount: Box<engine_core::view_state::Mount> },
 }
 pub(crate) fn source_kind(kind: &str) -> &str {
     match kind {
@@ -277,6 +282,12 @@ pub fn validate(run: &str, modules: &[Machine], plugins: Option<&[String]>) -> R
                     );
                     None
                 }
+                Action::Review { mount } => {
+                    ensure!(mount.mounted_by.is_none()
+                        && mount.comparison.as_ref().is_some_and(|spec| spec.valid()),
+                        code.required(run, "owner_review_has_valid_episode_comparison"));
+                    None
+                }
                 Action::Panel { text } => Some(text),
             };
             if let Some(text) = text {
@@ -311,9 +322,9 @@ thread_local! {
     static REACTION_DEPTH: Cell<ReactionDepth> = Cell::new(ReactionDepth::default());
 }
 
-pub fn fire(tx: &Transaction<'_>, run: &str, kind: &str, event: i64, raw: &str) -> Result<()> {
+fn trigger<'a>(kind: &'a str, raw: &'a str) -> Result<Option<(&'a str, &'a RawValue)>> {
     if kind != "source.fact" && !source(kind) {
-        return Ok(());
+        return Ok(None);
     }
     #[derive(Deserialize)]
     struct Envelope<'a> {
@@ -325,15 +336,105 @@ pub fn fire(tx: &Transaction<'_>, run: &str, kind: &str, event: i64, raw: &str) 
     let (kind, data) = if kind == "source.fact" {
         let envelope: Envelope<'_> = serde_json::from_str(raw)?;
         if !native::is_native_source(envelope.source) {
-            return Ok(());
+            return Ok(None);
         }
         (source_kind(envelope.kind), envelope.payload)
     } else {
         (source_kind(kind), serde_json::from_str::<&RawValue>(raw)?)
     };
     if !source(kind) || !reactive(kind, data)? {
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some((kind, data)))
+}
+
+#[derive(Serialize)]
+pub(crate) struct TriggerPreview<'a> {
+    event: i64,
+    state: &'a str,
+    next_state: &'a str,
+    action: Option<&'a Action>,
+    reason: &'static str,
+}
+
+/// Evaluate one historical event from the proposed workflow's initial state without applying effects.
+pub(crate) fn preview_trigger<'a>(
+    db: &Connection,
+    run: &str,
+    machine: &'a Machine,
+    event: i64,
+) -> Result<TriggerPreview<'a>> {
+    use crate::edition::{EDITION, Edition, EditionFeature, require};
+    require(Some(run), EditionFeature::ReviewWorkflow)?;
+    if matches!(EDITION, Edition::Public) {
+        require_one_review(run, machine)?;
+    }
+    let (_, profile) = crate::profiles::load_active(db, run)?;
+    validate(run, std::slice::from_ref(machine), profile.plugins.as_deref())?;
+    let (kind, raw): (String, String) = db.query_row(
+        "SELECT kind,payload FROM events WHERE run=? AND seq=?",
+        params![run, event],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut preview = TriggerPreview { event, state: &machine.initial, next_state: &machine.initial,
+        action: None, reason: "ineligible_event" };
+    if let Some((kind, data)) = trigger(&kind, &raw)? {
+        preview.reason = "no_matching_rule";
+        for rule in &machine.transitions {
+            if rule.matches(db, kind, &machine.initial, data)? {
+                preview.next_state = &rule.to;
+                preview.action = Some(&rule.action);
+                preview.reason = "matched";
+                break;
+            }
+        }
+    }
+    Ok(preview)
+}
+
+fn require_one_review(run: &str, machine: &Machine) -> Result<()> {
+    ensure!(
+        matches!(machine.transitions.as_slice(), [Rule { action: Action::Review { .. }, .. }]),
+        DomainRefusalCode::InvalidMachineEffect.required(Some(run), "workflow_requires_one_review")
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReviewReceipt { seq: i64 }
+
+/// Replay one saved review through the native predicate and mount path. Retries reuse its receipt.
+pub(crate) fn replay_workflow(tx: &Transaction, run: &str, machine: &Machine, revision: &str, event: i64) -> Result<ReviewReceipt> {
+    use crate::edition::{EditionFeature, require};
+    require(Some(run), EditionFeature::ReviewWorkflow)?;
+    ensure!(revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()), "invalid_workflow_revision");
+    require_one_review(run, machine)?;
+    let definition = serde_json::to_string(machine)?;
+    if let Some((stored, seq)) = tx.query_row(
+        "SELECT definition,receipt FROM workflow_replays WHERE run=? AND revision=? AND event=?",
+        params![run, revision, event], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    ).optional()? {
+        ensure!(stored == definition, "workflow_revision_conflict");
+        return Ok(ReviewReceipt {seq});
+    }
+    let preview = preview_trigger(tx, run, machine, event)?;
+    let reason = match preview.action {
+        Some(Action::Review { mount }) => crate::surface::view::review_mount(tx, run, mount)?.unwrap_or("mounted"),
+        _ => preview.reason,
+    };
+    let seq = append_explicit(tx, run, "workflow.reviewed", event,
+        json!({"revision": revision, "machine": machine.name, "event": event, "reason": reason, "trigger": preview}),
+        FactMetadata { actor: ActorRef::Owner, cause: CauseRef::System("workflow_replay"),
+            subject: SubjectId::Machine(&machine.name), turn: None, kind_version: 1 })?;
+    tx.execute("INSERT INTO workflow_replays(run,revision,event,definition,receipt) VALUES(?,?,?,?,?)",
+        params![run, revision, event, definition, seq])?;
+    Ok(ReviewReceipt { seq })
+}
+
+pub fn fire(tx: &Transaction<'_>, run: &str, kind: &str, event: i64, raw: &str) -> Result<()> {
+    let Some((kind, data)) = trigger(kind, raw)? else {
+        return Ok(());
+    };
     REACTION_DEPTH.with(|current| {
         let depth = current.get();
         let Some(next) = depth.descend() else {
@@ -347,7 +448,8 @@ pub fn fire(tx: &Transaction<'_>, run: &str, kind: &str, event: i64, raw: &str) 
                 .into());
         };
         current.set(next);
-        let result = react(tx, run, kind, event, data);
+        let result = react(tx, run, kind, event, data)
+            .and_then(|()| bindings::fire_bound_reviews(tx, run, kind, event, data));
         current.set(depth);
         result
     })
@@ -436,6 +538,13 @@ fn react(tx: &Transaction, run: &str, kind: &str, event: i64, data: &RawValue) -
             }
             continue;
         }
+        if let Action::Review { mount } = &rule.action
+            && let Some(reason) = crate::surface::view::review_mount(tx, run, mount)?
+        {
+            facts::machine_transition(tx, run, event, &name, &state, &state,
+                MachineAction::Block, None, json!({"profile": rev, "source": event, "reason": reason}))?;
+            continue;
+        }
         let previous = Composition::Active {
             step: EntityId(state.clone()),
         };
@@ -451,7 +560,7 @@ fn react(tx: &Transaction, run: &str, kind: &str, event: i64, data: &RawValue) -
         )?;
         let action = match &rule.action {
             Action::Message { .. } => MachineAction::Message,
-            Action::Panel { .. } => MachineAction::Panel,
+            Action::Panel { .. } | Action::Review { .. } => MachineAction::Panel,
             Action::Wake { .. } => MachineAction::Wake,
         };
         let seq = facts::machine_transition(
@@ -486,6 +595,7 @@ fn react(tx: &Transaction, run: &str, kind: &str, event: i64, data: &RawValue) -
                     params![run, msg, recipient, text],
                 )?;
             }
+            Action::Review { .. } => {} // The mount and transition share this transaction.
             Action::Panel { text } => {
                 native::append(
                     tx,
@@ -519,63 +629,86 @@ fn react(tx: &Transaction, run: &str, kind: &str, event: i64, data: &RawValue) -
     Ok(())
 }
 pub(crate) fn claim(db: &mut Connection) -> Result<Option<jobs::Claim>> {
-    let row=db.query_row(&format!("SELECT run,id,role,cause FROM module_jobs m WHERE state=?1 AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=m.run) AND NOT EXISTS(SELECT 1 FROM jobs j JOIN turns t USING(run,id) WHERE j.run=m.run AND t.role=m.role AND j.phase IN ({})) ORDER BY rowid LIMIT 1", crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL),params![JobLifecycle::Ready.phase()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).optional()?;
-    let Some((run, id, role, cause)) = row else {
-        return Ok(None);
+    // Prioritize Core, then monitor wakes, then FIFO rowid, skipping rows blocked on worker
+    // capacity so queued delegated subagents never head-of-line starve a monitor wake (SYN-6598).
+    let candidates: Vec<(String, String, String, i64)> = {
+        let mut stmt = db.prepare(&format!(
+            "SELECT m.run,m.id,m.role,m.cause FROM module_jobs m
+             LEFT JOIN events e ON e.run=m.run AND e.seq=m.cause
+             WHERE m.state=?1
+               AND NOT EXISTS(SELECT 1 FROM endings endg WHERE endg.run=m.run)
+               AND NOT EXISTS(SELECT 1 FROM jobs j JOIN turns t USING(run,id)
+                              WHERE j.run=m.run AND t.role=m.role AND j.phase IN ({}))
+             ORDER BY
+               CASE
+                 WHEN m.role='core' THEN 0
+                 WHEN e.kind='monitor.fired' OR json_extract(e.payload,'$.origin')='monitor' THEN 1
+                 ELSE 2
+               END,
+               m.rowid",
+            crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL
+        ))?;
+        stmt.query_map(params![JobLifecycle::Ready.phase()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    match crate::roles::turn(db, &run, &id, &role, cause) {
-        Err(error) if crate::journal_contention(&error) => Err(error),
-        Err(error)
-            if error
-                .downcast_ref::<crate::fault::Refusal>()
-                .is_some_and(|refusal| {
-                    refusal.code == crate::fault::RefusalCode::WorkerCapacity
-                }) =>
-        {
-            Ok(None)
-        }
-        Ok(crate::roles::TurnReservation::Dispatch(work)) => {
-            Ok(Some(jobs::Claim::Dispatch { run, id, work }))
-        }
-        other => {
-            let reason = other
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "reservation_exists".into());
-            let tx = db.transaction()?;
-            let paused = jobs::pause(&tx, jobs::Queue::Module, &run, &id, cause, &reason, true)?;
-            facts::wake_disposition(
-                &tx,
-                &run,
-                paused,
-                &id,
-                facts::EVENT_GATED_WAKE,
-                facts::WakeDisposition::Block,
-                json!({"reason":reason}),
-            )?;
-            if let Some(machine) = invocation(&tx, &run, cause)? {
-                let state = Composition::Active {
-                    step: EntityId(machine.clone()),
-                };
-                let next = state.advance(&CompositionChange::Block)?;
-                facts::machine_transition(
+    for (run, id, role, cause) in candidates {
+        match crate::roles::turn(db, &run, &id, &role, cause) {
+            Err(error) if crate::journal_contention(&error) => return Err(error),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::fault::Refusal>()
+                    .is_some_and(|refusal| {
+                        refusal.code == crate::fault::RefusalCode::WorkerCapacity
+                    }) =>
+            {
+                continue;
+            }
+            Ok(crate::roles::TurnReservation::Dispatch(work)) => {
+                return Ok(Some(jobs::Claim::Dispatch { run, id, work }));
+            }
+            other => {
+                let reason = other
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "reservation_exists".into());
+                let tx = db.transaction()?;
+                let paused = jobs::pause(&tx, jobs::Queue::Module, &run, &id, cause, &reason, true)?;
+                facts::wake_disposition(
                     &tx,
                     &run,
                     paused,
-                    &machine,
-                    state.phase(),
-                    next.phase(),
-                    MachineAction::Block,
-                    None,
-                    json!({"id":id,"reason":reason}),
+                    &id,
+                    facts::EVENT_GATED_WAKE,
+                    facts::WakeDisposition::Block,
+                    json!({"reason":reason}),
                 )?;
+                if let Some(machine) = invocation(&tx, &run, cause)? {
+                    let state = Composition::Active {
+                        step: EntityId(machine.clone()),
+                    };
+                    let next = state.advance(&CompositionChange::Block)?;
+                    facts::machine_transition(
+                        &tx,
+                        &run,
+                        paused,
+                        &machine,
+                        state.phase(),
+                        next.phase(),
+                        MachineAction::Block,
+                        None,
+                        json!({"id":id,"reason":reason}),
+                    )?;
+                }
+                tx.commit()?;
+                return Ok(Some(jobs::Claim::Retry {
+                    retry_admission: true,
+                }));
             }
-            tx.commit()?;
-            Ok(Some(jobs::Claim::Retry {
-                retry_admission: true,
-            }))
         }
     }
+    Ok(None)
 }
 
 fn invocation(tx: &Transaction<'_>, run: &str, source: i64) -> Result<Option<String>> {
@@ -709,6 +842,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_workflow_refuses_arbitrary_machine_actions() -> Result<()> {
+        use crate::fault::{Refusal, RefusalCode};
+
+        let machine: Machine = serde_json::from_value(json!({
+            "name": "foreign-action", "goal": "Trigger a wake", "initial": "ready",
+            "limit": 1, "requires": [],
+            "transitions": [{
+                "from": "ready", "to": "used", "on": "experiment.observation",
+                "action": {"kind": "wake", "role": "core"}
+            }]
+        }))?;
+        let error = require_one_review("review", &machine).unwrap_err();
+        let refusal = error.downcast_ref::<Refusal>().expect("typed review refusal");
+        assert_eq!(refusal.code, RefusalCode::Domain(DomainRefusalCode::InvalidMachineEffect));
+        assert_eq!(refusal.failed_check, "workflow_requires_one_review");
+        Ok(())
+    }
 
     #[test]
     fn composition_predicate_preserves_scalar_equality_and_rejects_compounds() -> Result<()> {

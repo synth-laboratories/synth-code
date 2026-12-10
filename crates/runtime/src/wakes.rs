@@ -9,7 +9,9 @@
 //! `wake.fired` fact and queues it as an input to its role, so a restart never
 //! fires it twice and the ticker's claim picks it up under the input-queue rules.
 
+mod idle_cadence;
 pub(crate) mod condition;
+pub(crate) mod delivery;
 pub(crate) mod monitor_payload;
 pub(crate) mod policy;
 pub(crate) mod rearm;
@@ -38,7 +40,29 @@ CREATE TABLE IF NOT EXISTS wakes(
     after_seq INTEGER NOT NULL,
     due_ms INTEGER,
     PRIMARY KEY(run,role,key));
-CREATE INDEX IF NOT EXISTS wakes_live ON wakes(state,due_ms);";
+CREATE INDEX IF NOT EXISTS wakes_live ON wakes(state,due_ms);
+CREATE TABLE IF NOT EXISTS wake_deliveries(
+    schema_version INTEGER NOT NULL DEFAULT 1 CHECK(schema_version=1),
+    run TEXT NOT NULL REFERENCES runs,
+    role TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    trigger_seq INTEGER NOT NULL,
+    wake_key TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    activation_key TEXT,
+    disposition TEXT NOT NULL CHECK(disposition IN ('queued','completed','superseded','role_removed','deduplicated')),
+    wake_seq INTEGER,
+    input_id TEXT,
+    observed_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    detail TEXT,
+    PRIMARY KEY(run,role,condition,trigger_seq));
+CREATE INDEX IF NOT EXISTS wake_deliveries_activation
+    ON wake_deliveries(run,role,activation_key)
+    WHERE activation_key IS NOT NULL AND disposition IN ('queued','completed');
+CREATE INDEX IF NOT EXISTS wake_deliveries_role_open
+    ON wake_deliveries(run,role,disposition)
+    WHERE disposition='queued';";
 
 /// The journaled kind of a fired wake: an input to its role.
 pub(crate) const WAKE_FIRED: &str = "wake.fired";
@@ -46,6 +70,9 @@ pub(crate) const WAKE_FIRED: &str = "wake.fired";
 /// Input-id prefix of a fired wake's queued input; the suffix is the `wake.fired`
 /// seq, so each firing is one input. Distinct from the advisor's reserved `wake-`.
 pub(crate) const WOKEN_INPUT_PREFIX: &str = "woken-";
+
+/// Wake key emitted when `messaging::deliver` queues an `agent.message` to an enabled side agent.
+pub(crate) const MESSAGE_KEY: &str = "message";
 
 /// Durable wake lifecycle. `Armed` is a signal wake whose event matched and that
 /// now waits out a delay (`approval.pending` over N minutes).
@@ -169,9 +196,15 @@ pub(crate) fn register_after(
     Ok(())
 }
 
-/// A role leaving the run's agent set clears its pending wakes, so it is never woken again.
-pub(crate) fn clear_role(tx: &Transaction<'_>, run: &str, role: &str) -> Result<usize> {
-    Ok(tx.execute(
+/// A role leaving the run's agent set clears its pending wakes and records `role_removed`
+/// on any still-queued or in-flight wake deliveries so nothing is left orphaned.
+pub(crate) fn clear_role(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    observed_ms: i64,
+) -> Result<usize> {
+    let cleared = tx.execute(
         "UPDATE wakes SET state=? WHERE run=? AND role=? AND state IN (?,?)",
         params![
             WakeState::Cleared.as_str(),
@@ -180,7 +213,9 @@ pub(crate) fn clear_role(tx: &Transaction<'_>, run: &str, role: &str) -> Result<
             WakeState::Live.as_str(),
             WakeState::Armed.as_str()
         ],
-    )?)
+    )?;
+    delivery::mark_role_removed(tx, run, role, observed_ms)?;
+    Ok(cleared)
 }
 
 /// An ended run clears its wakes, so a sleeping role costs nothing afterwards.
@@ -202,10 +237,14 @@ pub(crate) fn clear_run(tx: &Transaction<'_>, run: &str) -> Result<usize> {
 /// turn has settled are first re-armed by their agent's policy ([`rearm`]).
 pub(crate) fn tick(tx: &Transaction<'_>, observed_ms: i64) -> Result<Pass> {
     let mut fired = Vec::new();
+    delivery::mark_completed(tx, observed_ms)?;
     policy::start_runs(tx, observed_ms)?;
     rearm::settled(tx, observed_ms)?;
     for row in pending(tx)? {
         if let Some(trigger) = evaluate(tx, &row, observed_ms)? {
+            if idle_cadence::skip(tx, &row, &trigger, observed_ms)? {
+                continue;
+            }
             fired.push(fire(tx, row, trigger, observed_ms)?);
         }
     }
@@ -284,6 +323,15 @@ fn evaluate(tx: &Transaction<'_>, row: &Row, observed_ms: i64) -> Result<Option<
         {
             return skip_answered(tx, row, &trigger, observed_ms);
         }
+        let encoded = row.condition.encode()?;
+        let (trigger_seq, _) = delivery::trigger_identity(&trigger, row.after_seq);
+        if delivery::exists(tx, &row.run, &row.role, &encoded, trigger_seq)? {
+            tx.execute(
+                "UPDATE wakes SET state=? WHERE run=? AND role=? AND key=?",
+                params![WakeState::Fired.as_str(), row.run, row.role, row.key],
+            )?;
+            return Ok(None);
+        }
         return Ok(Some(trigger));
     }
     let Condition::Signal { source } = &row.condition else {
@@ -293,7 +341,7 @@ fn evaluate(tx: &Transaction<'_>, row: &Row, observed_ms: i64) -> Result<Option<
         return Ok(None);
     }
     let latest = latest_seq(tx, &row.run)?;
-    let matched = first_match(tx, &row.run, row.after_seq, source)?;
+    let matched = first_match(tx, row, source, observed_ms)?;
     match (matched, source.delay_ms()) {
         (Some((seq, kind)), None) => Ok(Some(Trigger::Signal { kind, seq })),
         (Some((seq, _)), Some(delay)) => {
@@ -312,10 +360,14 @@ fn evaluate(tx: &Transaction<'_>, row: &Row, observed_ms: i64) -> Result<Option<
 /// domain facts (grades) are journaled as `source.fact`; their own kind is matched.
 fn first_match(
     tx: &Transaction<'_>,
-    run: &str,
-    after_seq: i64,
+    wake: &Row,
     source: &SignalSource,
+    observed_ms: i64,
 ) -> Result<Option<(i64, String)>> {
+    let run = wake.run.as_str();
+    let role = wake.role.as_str();
+    let after_seq = wake.after_seq;
+    let encoded_condition = wake.condition.encode()?;
     let kinds = serde_json::to_string(source.event_kinds())?;
     let mut statement = tx.prepare(
         "SELECT seq,kind,payload,role FROM (
@@ -339,10 +391,74 @@ fn first_match(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let entry = if *source == SignalSource::MonitorableSource {
+        let entry = crate::profile_agents::store::active(tx, run)?
+            .and_then(|set| set.agents.into_iter().find(|agent| agent.name == role));
+        let Some(entry) = entry else { return Ok(None) };
+        Some(entry)
+    } else {
+        None
+    };
     for (seq, kind, payload, turn_role) in rows {
-        if source.matches(&payload, turn_role.as_deref())?
-            && (source.delay_ms().is_none()
-                || stale_card::card_state(tx, run, seq)? == stale_card::CardState::Pending)
+        if let Some(entry) = &entry {
+            let launch = crate::side_judge::registered_launch(&serde_json::from_str(&payload)?);
+            if !launch.is_some_and(|launch| entry.monitor_templates.iter().any(|t| t.launch == launch.kind)) {
+                continue;
+            }
+        }
+        if !source.matches(&payload, turn_role.as_deref())?
+            || !policy::allows_signal(&wake.role, &wake.key, source, &payload)?
+        {
+            continue;
+        }
+        if delivery::exists(tx, run, role, &encoded_condition, seq)? {
+            continue;
+        }
+        if matches!(source, SignalSource::UserAsked { .. })
+            && crate::input_queue::is_direct_request(tx, run, role, seq)?
+        {
+            let direct_id = delivery::direct_input_id(tx, run, role, seq)?;
+            delivery::record_skipped(
+                tx,
+                &delivery::NewDelivery {
+                    run,
+                    role,
+                    condition: &encoded_condition,
+                    trigger_seq: seq,
+                    wake_key: &wake.key,
+                    trigger_kind: &kind,
+                    activation_key: None,
+                    observed_at: observed_ms,
+                },
+                delivery::DeliveryDisposition::Superseded,
+                direct_id.as_deref(),
+                "direct_owner_request",
+            )?;
+            continue;
+        }
+        if let Some(activation) = delivery::registration_activation_key(source, &payload)?
+            && delivery::has_sibling_registration_delivery(tx, run, role, &activation, &kind)?
+        {
+            delivery::record_skipped(
+                tx,
+                &delivery::NewDelivery {
+                    run,
+                    role,
+                    condition: &encoded_condition,
+                    trigger_seq: seq,
+                    wake_key: &wake.key,
+                    trigger_kind: &kind,
+                    activation_key: Some(&activation),
+                    observed_at: observed_ms,
+                },
+                delivery::DeliveryDisposition::Deduplicated,
+                None,
+                "logical_source_activation",
+            )?;
+            continue;
+        }
+        if source.delay_ms().is_none()
+            || stale_card::card_state(tx, run, seq)? == stale_card::CardState::Pending
         {
             return Ok(Some((seq, kind)));
         }
@@ -404,10 +520,22 @@ fn advance(tx: &Transaction<'_>, row: &Row, latest: i64) -> Result<()> {
 }
 
 fn fire(tx: &Transaction<'_>, row: Row, trigger: Trigger, observed_ms: i64) -> Result<FiredWake> {
+    let encoded_condition = row.condition.encode()?;
+    let next_after_seq = match &trigger {
+        Trigger::Signal { seq, .. } => row.after_seq.max(*seq),
+        Trigger::Deadline { .. } | Trigger::Monitor(_) => row.after_seq,
+    };
+    let activation_key = match (&row.condition, &trigger) {
+        (Condition::Signal { source }, Trigger::Signal { seq, .. }) => {
+            delivery::activation_key_for_event(tx, &row.run, source, *seq)?
+        }
+        _ => None,
+    };
     let changed = tx.execute(
-        "UPDATE wakes SET state=? WHERE run=? AND role=? AND key=? AND state=?",
+        "UPDATE wakes SET state=?, after_seq=? WHERE run=? AND role=? AND key=? AND state=?",
         params![
             WakeState::Fired.as_str(),
+            next_after_seq,
             row.run,
             row.role,
             row.key,
@@ -421,27 +549,118 @@ fn fire(tx: &Transaction<'_>, row: Row, trigger: Trigger, observed_ms: i64) -> R
         row.role,
         row.key
     );
-    emit(tx, row.run, row.role, row.key, trigger, observed_ms)
+    let (fired, input_id) = emit(tx, row.run, row.role, row.key, trigger, observed_ms)?;
+    let (trigger_seq, trigger_kind) = delivery::trigger_identity(&fired.trigger, fired.seq);
+    delivery::record_queued(
+        tx,
+        &delivery::NewDelivery {
+            run: &fired.run,
+            role: &fired.role,
+            condition: &encoded_condition,
+            trigger_seq,
+            wake_key: &fired.key,
+            trigger_kind,
+            activation_key: activation_key.as_deref(),
+            observed_at: observed_ms,
+        },
+        fired.seq,
+        input_id.as_deref(),
+    )?;
+    Ok(fired)
 }
 
-/// Wake `role` for a fired monitor through the same journal + input path as any wake;
-/// the monitor's tick state commits in this transaction, so it fires once.
-pub(crate) fn fire_monitor(
+/// Wake `role` when `messaging::deliver` queues an `agent.message` at `msg_seq`, coalescing
+/// while an unclaimed `message` wake input is already queued for `(run, role)`.
+pub(crate) fn fire_message(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    msg_seq: i64,
+    observed_ms: i64,
+) -> Result<Option<FiredWake>> {
+    let already_queued: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM input_queue q
+             JOIN events e ON e.run = q.run AND e.seq = q.message_seq
+             WHERE q.run = ?1 AND q.target = ?2 AND q.status = ?3
+               AND e.kind = ?4 AND json_extract(e.payload, '$.key') = ?5
+         )",
+        params![
+            run,
+            role,
+            engine_core::lifecycle::Input::Queued.phase(),
+            WAKE_FIRED,
+            MESSAGE_KEY,
+        ],
+        |row| row.get(0),
+    )?;
+    if already_queued {
+        return Ok(None);
+    }
+    emit(
+        tx,
+        run.to_owned(),
+        role.to_owned(),
+        MESSAGE_KEY.to_owned(),
+        Trigger::Signal {
+            kind: "agent.message".to_owned(),
+            seq: msg_seq,
+        },
+        observed_ms,
+    )
+    .map(|(fired, _)| Some(fired))
+}
+
+/// Wake `role` for a fired monitor through the same journal + input path as any wake,
+/// returning both the committed `wake.fired` record and its queued input id.
+pub(crate) fn fire_monitor_with_input(
     tx: &Transaction<'_>,
     run: &str,
     role: &str,
     monitor_id: &str,
     payload: MonitorPayload,
     observed_ms: i64,
-) -> Result<FiredWake> {
-    emit(
+) -> Result<(FiredWake, Option<String>)> {
+    let source_json = serde_json::to_string(&payload.monitor.spec.source)?;
+    emit_inner(
         tx,
         run.to_owned(),
         role.to_owned(),
         format!("monitor:{monitor_id}"),
         Trigger::Monitor(Box::new(payload)),
         observed_ms,
+        SupersedeTarget::MonitorSource(source_json),
     )
+}
+
+/// Emit a replacement or resolution wake bound to an existing occurrence, superseding only
+/// `prior_input_id` when it is still queued.
+pub(crate) fn revise_monitor_wake(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    monitor_id: &str,
+    prior_input_id: &str,
+    payload: MonitorPayload,
+    observed_ms: i64,
+) -> Result<(FiredWake, String)> {
+    let (fired, input_id) = emit_inner(
+        tx,
+        run.to_owned(),
+        role.to_owned(),
+        format!("monitor:{monitor_id}"),
+        Trigger::Monitor(Box::new(payload)),
+        observed_ms,
+        SupersedeTarget::InputId(prior_input_id.to_owned()),
+    )?;
+    let input_id = input_id.unwrap_or_else(|| TurnIdentity::Woken.input(fired.seq).0);
+    Ok((fired, input_id))
+}
+
+enum SupersedeTarget {
+    WakeKey,
+    MonitorSource(String),
+    InputId(String),
 }
 
 fn emit(
@@ -451,7 +670,19 @@ fn emit(
     key: String,
     trigger: Trigger,
     observed_ms: i64,
-) -> Result<FiredWake> {
+) -> Result<(FiredWake, Option<String>)> {
+    emit_inner(tx, run, role, key, trigger, observed_ms, SupersedeTarget::WakeKey)
+}
+
+fn emit_inner(
+    tx: &Transaction<'_>,
+    run: String,
+    role: String,
+    key: String,
+    trigger: Trigger,
+    observed_ms: i64,
+    supersede: SupersedeTarget,
+) -> Result<(FiredWake, Option<String>)> {
     struct Row {
         run: String,
         role: String,
@@ -460,19 +691,25 @@ fn emit(
     let row = Row { run, role, key };
     let cause = match &trigger {
         Trigger::Signal { seq, .. } if *seq > 0 => *seq,
+        Trigger::Monitor(payload) if payload.monitor_fact_seq.is_some_and(|seq| seq > 0) => {
+            payload.monitor_fact_seq.unwrap_or(0)
+        }
         _ => latest_seq(tx, &row.run)?,
     };
     if crate::advice::is_comparison_key(&row.key) {
         // An advice wake becomes its reserved advice turn (or a typed drop); the
         // turn's claim journals its one `wake.fired`, as before.
         let seq = crate::advice::delivery::fire(tx, &row.run, &row.key, cause)?;
-        return Ok(FiredWake {
-            run: row.run,
-            role: row.role,
-            key: row.key,
-            trigger,
-            seq,
-        });
+        return Ok((
+            FiredWake {
+                run: row.run,
+                role: row.role,
+                key: row.key,
+                trigger,
+                seq,
+            },
+            None,
+        ));
     }
     let woken = json!({
         "key": row.key,
@@ -499,11 +736,35 @@ fn emit(
         },
     )?;
     let (input_id, input_cause) = TurnIdentity::Woken.input(seq);
+    match supersede {
+        SupersedeTarget::WakeKey => {
+            // A monitor fire is a snapshot and a deadline a reminder, so the newest fire subsumes
+            // a still-queued older one. A signal fire names one distinct event (an owner question
+            // to a side agent, a registered source, a failed job), so every signal fire stays
+            // queued (SYN-6629).
+            if !matches!(trigger, Trigger::Signal { .. }) {
+                crate::input_queue::supersede_queued_wakes(tx, &row.run, &row.role, &row.key)?;
+            }
+        }
+        SupersedeTarget::MonitorSource(source_json) => {
+            let superseded = crate::input_queue::supersede_queued_monitor_wakes(
+                tx,
+                &row.run,
+                &row.role,
+                &row.key,
+                &source_json,
+            )?;
+            crate::monitors::store::mark_occurrences_superseded_by_inputs(tx, &row.run, &superseded)?;
+        }
+        SupersedeTarget::InputId(prior_id) => {
+            crate::input_queue::supersede_input(tx, &row.run, &prior_id)?;
+        }
+    }
     crate::input_queue::enqueue_engine(
         tx,
         &row.run,
         Submission {
-            id: EntityId(input_id),
+            id: EntityId(input_id.clone()),
             target: EntityId(row.role.clone()),
             parts: vec![Part::Text {
                 text: crate::side_judge::woken_text(tx, &row.run, &row.role, woken)?, // lane:advisoragent
@@ -513,13 +774,16 @@ fn emit(
         },
         input_cause,
     )?;
-    Ok(FiredWake {
-        run: row.run,
-        role: row.role,
-        key: row.key,
-        trigger,
-        seq,
-    })
+    Ok((
+        FiredWake {
+            run: row.run,
+            role: row.role,
+            key: row.key,
+            trigger,
+            seq,
+        },
+        Some(input_id),
+    ))
 }
 
 fn latest_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {
@@ -534,105 +798,5 @@ fn latest_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {
 
 
 #[cfg(test)]
-mod identity_tests {
-    use super::TurnIdentity;
-
-    #[test]
-    fn advice_identity_keeps_reserved_turn_id_and_advice_wake_cause() {
-        assert_eq!(TurnIdentity::Woken.input(41), ("woken-41".to_owned(), 41));
-        assert_eq!(
-            TurnIdentity::Advice { grade: 7, wake: 9 }.input(41),
-            ("wake-7".to_owned(), 9),
-            "an advice-keyed wake must not take the wake.fired seq or a woken- id"
-        );
-    }
-}
-
-#[cfg(test)]
-mod register_after_tests {
-    use super::{Condition, SignalSource, first_match, register, register_after};
-    use anyhow::{Result, ensure};
-    use rusqlite::Connection;
-
-    const GRADE: Condition = Condition::Signal {
-        source: SignalSource::GradeRecorded,
-    };
-
-    /// A minimal journal: run start at seq 1, the triggering paired grade at seq 2.
-    fn journal_with_grade() -> Result<(Connection, i64)> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE runs(id TEXT PRIMARY KEY);
-             CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,payload TEXT);
-             CREATE TABLE fact_metadata(run TEXT,seq INTEGER,turn TEXT);
-             CREATE TABLE turns(run TEXT,id TEXT,role TEXT);
-             INSERT INTO runs VALUES('r');
-             INSERT INTO events VALUES('r',1,'run.started','{}'),
-                                      ('r',2,'experiment.paired_grade.recorded','{}');",
-        )?;
-        db.execute_batch(super::SCHEMA)?;
-        Ok((db, 2))
-    }
-
-    fn stored_match(db: &mut Connection) -> Result<Option<i64>> {
-        Ok(stored_kind_match(db)?.map(|(seq, _)| seq))
-    }
-
-    fn stored_kind_match(db: &mut Connection) -> Result<Option<(i64, String)>> {
-        let tx = db.transaction()?;
-        let after: i64 =
-            tx.query_row("SELECT after_seq FROM wakes WHERE run='r' AND key='k'", [], |r| {
-                r.get(0)
-            })?;
-        first_match(&tx, "r", after, &SignalSource::GradeRecorded)
-    }
-
-    /// Guard: `register_after(trigger - 1)` matches the already-committed trigger,
-    /// while plain `register` (start = latest seq) does not. Making
-    /// `register_after` ignore its `after_seq` fails the first assertion.
-    #[test]
-    fn register_after_matches_the_committed_trigger() -> Result<()> {
-        let (mut db, trigger) = journal_with_grade()?;
-        {
-            let tx = db.transaction()?;
-            register_after(&tx, "r", "side", "k", &GRADE, trigger - 1)?;
-            tx.commit()?;
-        }
-        ensure!(stored_match(&mut db)? == Some(trigger), "trigger grade must match");
-
-        let (mut db, _) = journal_with_grade()?;
-        {
-            let tx = db.transaction()?;
-            register(&tx, "r", "side", "k", &GRADE)?;
-            tx.commit()?;
-        }
-        ensure!(stored_match(&mut db)?.is_none(), "plain register starts after latest seq");
-        Ok(())
-    }
-
-    /// Guard (owner decision H): `grade.recorded` matches a hillclimb grade too, and
-    /// the match names the kind that matched. Restricting `event_kinds()` to the
-    /// paired kind fails the first assertion.
-    #[test]
-    fn grade_recorded_matches_a_hillclimb_grade() -> Result<()> {
-        let (mut db, _) = journal_with_grade()?;
-        db.execute("INSERT INTO events VALUES('r',3,'hillclimb.grade.recorded','{}')", [])?;
-        {
-            let tx = db.transaction()?;
-            register_after(&tx, "r", "side", "k", &GRADE, 2)?;
-            tx.commit()?;
-        }
-        ensure!(
-            stored_kind_match(&mut db)? == Some((3, "hillclimb.grade.recorded".to_owned())),
-            "a hillclimb grade must match grade.recorded"
-        );
-        db.execute("INSERT INTO events VALUES('r',4,'job.finished','{}')", [])?;
-        {
-            let tx = db.transaction()?;
-            register_after(&tx, "r", "side", "k", &GRADE, 3)?;
-            tx.commit()?;
-        }
-        ensure!(stored_match(&mut db)?.is_none(), "the kind set is closed");
-        Ok(())
-    }
-}
+#[path = "wakes/wakes_tests.rs"]
+mod tests;

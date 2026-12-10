@@ -7,12 +7,13 @@
 //! turn until `step_wake::settle_step_effect` records the owner's verdict.
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::{
     roles::DispatchProvider,
+    run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
     step_receipt::{AdmittedStep, ExpectedStep, StepReceipt, StepsTurnReceipt, admit_step},
     tool_registry::{FunctionTool, StepContext, ToolCall, ToolDispatch, ToolRegistry},
     turn_steps::{
@@ -107,6 +108,31 @@ struct StepRequest<'a> {
     max_output_tokens: u32,
 }
 
+/// Use the adapter's current credential observation for each call. A later step
+/// can retry after sign-in without a daemon restart or a stale negative cache.
+fn side_credential_refusal(turn: &StepTurn<'_>, error: anyhow::Error) -> anyhow::Error {
+    use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+    use crate::step_transport::StepTransportError;
+
+    if turn.role != StepRole::Side {
+        return error;
+    }
+    let Some(StepTransportError::Fault {
+        fault, partial: None, output_observed: false,
+    }) = error.downcast_ref::<StepTransportError>() else {
+        return error;
+    };
+    if fault.code != FaultCode::SignedOut || !matches!(fault.stage, Stage::Admission) {
+        return error;
+    }
+    let mut detail = fault.clone();
+    detail.cause = format!(
+        "side_route_credential_missing: role '{}' on route '{}': {}",
+        turn.actor, turn.provider.id(), fault.cause,
+    );
+    EngineFault::from_provider("daemon", detail, FaultIds::turn(turn.run, turn.turn)).into()
+}
+
 /// Sends one step request to a fresh adapter process and returns its terminal
 /// `step.receipt`. Streaming frames are surfaced by the implementation; a fault
 /// frame is an `Err`. Cancellation kills the adapter and returns `Err`.
@@ -159,7 +185,6 @@ pub(crate) trait StepJournal {
 
 #[cfg(not(feature = "public-edition"))]
 pub(crate) fn step_call_settled(db: &Connection, run: &str, effect_id: &str) -> Result<bool> {
-    use rusqlite::OptionalExtension as _;
     let state: Option<String> = db
         .query_row(
             "SELECT state FROM turn_step_calls WHERE run=?1 AND effect_id=?2 LIMIT 1",
@@ -253,6 +278,82 @@ pub(crate) enum StepLoopOutcome {
 /// The operation name journaled on effects denied by a between-steps cancel.
 const STEP_CANCEL_OPERATION: &str = "step_loop.cancel";
 
+const ADVISOR_REVIEW_RETRY: &str = "advisor.review.retry_requested";
+const CORE_HANDOFF_RETRY: &str = "advisor.handoff.retry_requested";
+const ADVISOR_REVIEW_RETRY_INSTRUCTION: &str = concat!(
+    "Your prior final response left this grade review incomplete. Call finish_review now with a typed outcome. ",
+    "For recommend, send action and evidence. Copy the episode ID or receipt from the producer payload. ",
+    "If a refusal named an evidence index, correct that entry or omit it when the remaining citations support the action. ",
+    "For an adopted Tanha standard use its read_receipt_seq and id, which appear on the entry. ",
+    "Reserve reason for abstain and omit decision when abstaining. Use evidence already available in this turn. ",
+    "If the available evidence is insufficient, use abstain with the reason. A chat response cannot record the outcome.",
+);
+const CORE_HANDOFF_RETRY_INSTRUCTION: &str = concat!(
+    "Your prior final response left a forwarded Advisor recommendation without a disposition. ",
+    "Call resolve_handoff for the original delivered message sequence using your actual disposition and a short reason. ",
+    "Omit request_seq. The runtime binds the request. Do not forward the message again or claim a downstream effect.",
+);
+
+fn review_retry(tx: &Transaction<'_>, turn: &StepTurn<'_>) -> Result<Option<u32>> {
+    let kind = match turn.actor {
+        "advisor" if crate::review_handoff::uses_typed_finish(tx, turn.run, turn.turn)? => ADVISOR_REVIEW_RETRY,
+        "core" if crate::handoff_disposition::has_unresolved_forward(tx, turn.run, turn.turn)? => CORE_HANDOFF_RETRY,
+        _ => return Ok(None),
+    };
+    let (last_step, answered_seq): (u32, i64) = tx.query_row(
+        "SELECT step,answered_seq FROM turn_steps WHERE run=? AND turn=? ORDER BY step DESC LIMIT 1",
+        params![turn.run, turn.turn],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let next_step = last_step + 1;
+    let budget = crate::temper_config::load(tx)?.limits().turn_step_budget;
+    if next_step >= budget {
+        return Ok(None);
+    }
+    let scheduled: Option<u32> = tx.query_row(
+        "SELECT json_extract(e.payload,'$.next_step') FROM events e JOIN fact_metadata m USING(run,seq)
+         WHERE e.run=? AND m.turn=? AND e.kind=?",
+        params![turn.run, turn.turn, kind],
+        |row| row.get(0),
+    ).optional()?;
+    if let Some(scheduled) = scheduled {
+        return Ok((scheduled == next_step).then_some(next_step));
+    }
+    if kind == ADVISOR_REVIEW_RETRY {
+        let terminal: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN fact_metadata m USING(run,seq)
+             WHERE e.run=? AND m.turn=? AND e.kind IN (?,?))",
+            params![turn.run, turn.turn, crate::review_handoff::FINISHED, crate::review_handoff::INCOMPLETE],
+            |row| row.get(0),
+        )?;
+        if terminal {
+            return Ok(None);
+        }
+    }
+    let payload = if kind == ADVISOR_REVIEW_RETRY {
+        serde_json::json!({"schema_version":1,"review_id":turn.turn,"next_step":next_step})
+    } else {
+        serde_json::json!({"schema_version":1,"core_turn":turn.turn,"next_step":next_step})
+    };
+    crate::journal::append_explicit(
+        tx, turn.run, kind, answered_seq, payload,
+        FactMetadata {
+            actor: ActorRef::Engine, cause: CauseRef::Turn(turn.turn),
+            subject: SubjectId::Turn(turn.turn), turn: Some(turn.turn), kind_version: 1,
+        },
+    )?;
+    Ok(Some(next_step))
+}
+
+fn is_review_retry(tx: &Transaction<'_>, key: &StepKey<'_>, kind: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e JOIN fact_metadata m USING(run,seq)
+         WHERE e.run=? AND m.turn=? AND e.kind=? AND json_extract(e.payload,'$.next_step')=?)",
+        params![key.run, key.turn, kind, key.step],
+        |row| row.get(0),
+    )?)
+}
+
 /// Drive the turn until it finishes, parks on approval, or is cancelled; resumable
 /// at any point. `cancelled` is checked before each step send and each call dispatch.
 /// The check is a sync closure evaluated between journal phases, never across an
@@ -267,11 +368,19 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
     let phase = Phase { turn: std::sync::Arc::new(OwnedStepTurn::new(turn)), registry: registry.clone() };
     loop {
         let shared = phase.clone();
+        let allow_repair = !cancelled();
         let action = journal
             .transact(move |db| {
                 let turn = shared.turn.view();
                 let tx = db.transaction()?;
                 let action = next_action(&tx, turn.run, turn.turn)?;
+                let action = if allow_repair && matches!(action, NextAction::Finished)
+                    && let Some(step) = review_retry(&tx, &turn)?
+                {
+                    NextAction::BuildNextStep { step }
+                } else {
+                    action
+                };
                 tx.commit()?;
                 Ok(action)
             })
@@ -302,6 +411,12 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
             NextAction::AwaitApproval { effect_ids, .. } => {
                 #[cfg(not(feature = "public-edition"))]
                 if auto_approve_effects(journal, &phase, &effect_ids, cancelled).await? {
+                    journal.calls_committed();
+                    continue;
+                }
+                // SYN-6659: cards a session grant covers apply now; the rest wait for the owner.
+                #[cfg(not(feature = "public-edition"))]
+                if crate::approval_grants::apply_in_turn(journal, turn.run, &effect_ids, cancelled).await? {
                     journal.calls_committed();
                     continue;
                 }
@@ -372,7 +487,6 @@ async fn auto_approve_effects<J: StepJournal>(
 
 #[cfg(not(feature = "public-edition"))]
 fn turn_workspace_write(db: &Connection, turn: &StepTurn<'_>) -> Result<bool> {
-    use rusqlite::OptionalExtension as _;
     if turn.role != StepRole::Core || turn.actor != "core" {
         return Ok(false);
     }
@@ -477,7 +591,16 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         let servers = if tools.iter().any(|tool| crate::mcp_bridge::is_bridge_tool(tool.name)) { crate::mcp_bridge::servers_line::journaled(&tx, turn.run, turn.turn)? } else { None }; // lane:mcpinteg
         let tools = crate::mcp_bridge::servers_line::offered(tools, servers.as_deref()); // lane:fixgate
         let tool_choice = if tools.is_empty() { "none" } else { "auto" };
-        let instructions = servers.map_or_else(|| turn.instructions.to_owned(), |line| format!("{}\n\n{line}", turn.instructions));
+        let mut instructions = servers.map_or_else(|| turn.instructions.to_owned(), |line| format!("{}\n\n{line}", turn.instructions));
+        let correction = match turn.actor {
+            "advisor" if is_review_retry(&tx, &key, ADVISOR_REVIEW_RETRY)? => Some(ADVISOR_REVIEW_RETRY_INSTRUCTION),
+            "core" if is_review_retry(&tx, &key, CORE_HANDOFF_RETRY)? => Some(CORE_HANDOFF_RETRY_INSTRUCTION),
+            _ => None,
+        };
+        if let Some(correction) = correction {
+            instructions.push_str("\n\n");
+            instructions.push_str(correction);
+        }
         let wire_model = match turn.provider {
             DispatchProvider::Inkling if turn.model == crate::step_receipt::STEP_MODEL => None,
             _ => Some(turn.model),
@@ -509,7 +632,10 @@ async fn run_step<J: StepJournal, T: StepTransport>(
     .await?;
     let turn = phase.turn.view();
     transport.set_role(turn.role);
-    let receipt = transport.send(&request, &requested.idempotency_key).await?;
+    let receipt = transport
+        .send(&request, &requested.idempotency_key)
+        .await
+        .map_err(|error| side_credential_refusal(&turn, error))?;
     let admitted = admit_step(
         receipt,
         &ExpectedStep {

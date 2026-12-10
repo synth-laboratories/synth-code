@@ -60,6 +60,7 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::topology::SCHEMA)?;
     tx.execute_batch(crate::agent_tools_legacy::SCHEMA)?;
     tx.execute_batch(crate::hillclimb::SCHEMA)?;
+    tx.execute_batch(crate::agent_tools::evidence::SCHEMA)?;
     tx.execute_batch(crate::composition::SCHEMA)?;
     tx.execute_batch(crate::stream::SCHEMA)?;
     tx.execute_batch(crate::compaction::SCHEMA)?;
@@ -105,6 +106,9 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     // Migration step `step_inbox_v1` (lane:steerstep, SYN-6469): step-boundary inbox deliveries.
     tx.execute_batch(crate::step_inbox::SCHEMA)?;
     tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)
+    tx.execute_batch(crate::glyph_bridge::view_intent_op::SCHEMA)?; // SYN-6551
+    tx.execute_batch(crate::agent_tools::author_view::SCHEMA)?; // SYN-6504
+    tx.execute_batch(crate::agent_tools::bounded_comparison::SCHEMA)?; // SYN-6506
     if version != JOURNAL_VERSION {
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", JOURNAL_VERSION)?;

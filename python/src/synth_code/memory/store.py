@@ -1,0 +1,198 @@
+"""Typed read/write/list over one store subfolder, with ownership and compare-and-swap.
+
+Resolution order, lowest precedence first: user (`<home>/<store>/`), checked-in
+(`<repo>/.synth-code/tanha/`, read-only, tanha only), project
+(`<home>/projects/<repo-key>/<store>/`). A higher scope's entry with the same id wins.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..limits import LIMITS
+from .entry import Entry, EntryId, decode_entry, encode_entry
+from .errors import (
+    MemoryAccessDenied,
+    MemoryConflict,
+    MemoryEntryInvalid,
+    MemoryEntryNotFound,
+    MemoryEntryTooLarge,
+    MemoryStage,
+)
+from .git_repo import CommitId, MemoryRepo
+from .journal import MemoryRead, ReadSink
+from .paths import MemoryHome, Scope, StoreName
+from .redact import SecretKind, redact
+
+__all__ = [
+    "ExpectAbsent",
+    "ExpectCommit",
+    "Expectation",
+    "MemoryStore",
+    "ResolvedEntry",
+    "WriteReceipt",
+    "open_store",
+]
+
+_PRECEDENCE: tuple[Scope, ...] = (Scope.USER, Scope.CHECKED_IN, Scope.PROJECT)
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectAbsent:
+    """The writer believes the entry does not exist yet in the target scope."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectCommit:
+    """The writer read the entry at this commit; refuse if it moved since."""
+
+    commit: CommitId
+
+
+Expectation = ExpectAbsent | ExpectCommit
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedEntry:
+    entry: Entry
+    store: StoreName
+    scope: Scope
+    path: Path
+    # None for checked-in entries, which live in the project repo, not the memory repo.
+    commit: CommitId | None
+    # The store sub-folder the entry lives in (`research/experiments/`); None at the store root.
+    folder: StoreName | None = None
+
+    @property
+    def key(self) -> str:
+        """`<store>/<id>` or `<store>/<folder>/<id>`: the entry's name in listings and the index."""
+        middle = "" if self.folder is None else f"{self.folder}/"
+        return f"{self.store}/{middle}{self.entry.id}"
+
+    def expect(self) -> Expectation:
+        return ExpectAbsent() if self.commit is None else ExpectCommit(self.commit)
+
+
+@dataclass(frozen=True, slots=True)
+class WriteReceipt:
+    store: StoreName
+    id: EntryId
+    scope: Scope
+    path: Path
+    commit: CommitId
+    redacted: tuple[SecretKind, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryStore:
+    """One store, opened by one plugin. Reads are open; writes need ownership."""
+
+    home: MemoryHome
+    store: StoreName
+    owner: str
+    sink: ReadSink | None = None
+    # Optional sub-folder inside the store (`research/experiments/`, `research/<investigation>/`).
+    folder: StoreName | None = None
+
+    @property
+    def repo(self) -> MemoryRepo:
+        return MemoryRepo(self.home.root)
+
+    def _guard_write(self, scope: Scope) -> Path:
+        if self.owner != self.store.value:
+            raise MemoryAccessDenied(
+                MemoryStage.GUARD, f"plugin {self.owner!r} may not write store {self.store.value!r}")
+        directory = self._dir(scope)
+        if directory is None or not self.home.writable(scope):
+            raise MemoryAccessDenied(MemoryStage.GUARD, f"scope {scope} is not writable for {self.store.value!r}")
+        return directory
+
+    def _resolve(self, directory: Path, scope: Scope, entry_id: EntryId) -> ResolvedEntry | None:
+        path = directory / entry_id.filename
+        if not path.is_file():
+            return None
+        entry = decode_entry(path.read_text(encoding="utf-8"), source=str(path))
+        if entry.id != entry_id:
+            raise MemoryEntryInvalid(MemoryStage.DECODE, f"{path}: id {entry.id} does not match file name")
+        commit = None if scope is Scope.CHECKED_IN else self.repo.last_commit(path)
+        return ResolvedEntry(entry, self.store, scope, path, commit, self.folder)
+
+    def _dir(self, scope: Scope) -> Path | None:
+        directory = self.home.store_dir(self.store, scope)
+        if directory is None or self.folder is None:
+            return directory
+        return directory / self.folder.value
+
+    def _layers(self) -> list[tuple[Scope, Path]]:
+        return [(scope, d) for scope in _PRECEDENCE if (d := self._dir(scope)) is not None]
+
+    def get(self, entry_id: EntryId, *, scope: Scope | None = None) -> ResolvedEntry | None:
+        """The winning entry (or the one in `scope`), not journaled: use `read` for turn input."""
+        layers = [(s, d) for s, d in self._layers() if scope is None or s is scope]
+        found = None
+        for layer_scope, directory in layers:
+            found = self._resolve(directory, layer_scope, entry_id) or found
+        return found
+
+    def read(self, entry_id: EntryId) -> ResolvedEntry:
+        """Read for a turn: resolves overrides and journals the path and commit."""
+        found = self.get(entry_id)
+        if found is None:
+            raise MemoryEntryNotFound(MemoryStage.READ, f"{self.store.value}/{entry_id} not found")
+        if self.sink is not None:
+            self.sink.record(MemoryRead.of(found))
+        return found
+
+    def list(self) -> tuple[ResolvedEntry, ...]:
+        merged: dict[EntryId, ResolvedEntry] = {}
+        for scope, directory in self._layers():
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.md")):
+                resolved = self._resolve(directory, scope, EntryId(path.stem))
+                if resolved is not None:
+                    merged[resolved.entry.id] = resolved
+        return tuple(sorted(merged.values(), key=lambda r: r.entry.id.value))
+
+    def walk(self) -> tuple[ResolvedEntry, ...]:
+        """`list()` of the store root, then of each sub-folder one level down, in name order."""
+        if self.folder is not None:
+            return self.list()
+        folders = sorted({
+            child.name
+            for _, directory in self._layers() if directory.is_dir()
+            for child in directory.iterdir() if child.is_dir() and not child.name.startswith(".")
+        })
+        nested = (MemoryStore(self.home, self.store, self.owner, self.sink, StoreName(name)).list()
+                  for name in folders)
+        return self.list() + tuple(resolved for group in nested for resolved in group)
+
+    def write(self, entry: Entry, expect: Expectation, *, scope: Scope = Scope.USER) -> WriteReceipt:
+        directory = self._guard_write(scope)
+        text, kinds = redact(encode_entry(entry))
+        if len(text.encode()) > LIMITS.memory_entry_bytes_max:
+            raise MemoryEntryTooLarge(
+                MemoryStage.ENCODE, f"entry is {len(text.encode())} bytes; cap {LIMITS.memory_entry_bytes_max}")
+        path = directory / entry.id.filename
+        with self.repo.locked():
+            actual = self.repo.last_commit(path) if path.exists() else None
+            match expect:
+                case ExpectAbsent() if path.exists():
+                    raise MemoryConflict(MemoryStage.COMMIT, f"{path.name} already exists",
+                                         expected=None, actual=str(actual) if actual else None)
+                case ExpectCommit(commit) if actual != commit:
+                    raise MemoryConflict(MemoryStage.COMMIT, f"{path.name} changed since {commit}",
+                                         expected=str(commit), actual=str(actual) if actual else None)
+            directory.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            where = self.store.value if self.folder is None else f"{self.store.value}/{self.folder.value}"
+            message = f"{where}: {'record' if isinstance(expect, ExpectAbsent) else 'revise'} {entry.id}"
+            commit = self.repo.commit((path,), message)
+        return WriteReceipt(self.store, entry.id, scope, path, commit, kinds)
+
+
+def open_store(
+    home: MemoryHome, store: str, *, owner: str, sink: ReadSink | None = None, folder: str | None = None,
+) -> MemoryStore:
+    return MemoryStore(home, StoreName(store), owner, sink, None if folder is None else StoreName(folder))

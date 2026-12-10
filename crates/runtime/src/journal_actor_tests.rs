@@ -202,6 +202,7 @@ fn queued_approval_keeps_its_place_between_append_groups() -> Result<()> {
         Command::Approve {
             effect: "effect".into(),
             digest: digest.clone(),
+            scope: Default::default(),
         },
         record("after-approval", 5),
     ];
@@ -421,6 +422,7 @@ fn seeded_approvals() -> Result<TestDirectory> {
         Command::Approve {
             effect: "e2".into(),
             digest: create_digest("two.txt", "bb")?,
+            scope: Default::default(),
         },
         Command::Deny {
             effect: "e3".into(),
@@ -547,7 +549,11 @@ fn approvals_list_reads_unattached_run_with_paging_and_refusals() -> Result<()> 
     assert_eq!(decisions.len(), 2);
     assert_eq!(decisions[0]["effect_id"], "e2");
     assert_eq!(decisions[0]["decision"], "approved");
+    assert_eq!(decisions[0]["effect_state"]["phase"], "approved");
+    assert_eq!(decisions[0]["effect_state"]["seq"], decisions[0]["seq"]);
+    assert!(decisions[0]["effect_state"]["reason"].is_null());
     assert_eq!(decisions[1]["decision"], "denied");
+    assert_eq!(decisions[1]["effect_state"]["phase"], "denied");
     assert_eq!(decisions[1]["actor"], "local_owner");
     assert!(all["next_after"].is_null());
     let recent = list(None, 1)?;
@@ -636,5 +642,154 @@ fn owner_view_context_usage_preserves_report_source_and_unknown_counts() -> Resu
     assert_eq!(report["cached_tokens"], 0);
     assert_eq!(report["output_tokens"], 9);
     assert!(report["reasoning_tokens"].is_null());
+    Ok(())
+}
+
+#[cfg(feature = "public-edition")]
+#[test]
+fn owner_view_public_side_roster_tracks_active_version_and_opt_out() -> Result<()> {
+    let directory = seeded_approvals()?;
+    let db = Connection::open(directory.0.join("journal.sqlite"))?;
+    let view = || -> Result<_> {
+        journal::read(&db, request(Command::OwnerView { checkpoint_id: None }))?.into_wire()
+    };
+    let mut profile: crate::profiles::Profile =
+        serde_json::from_str(include_str!("../profiles/starter.json"))?;
+    profile.subagents = Some(crate::profiles::PackSwitch::On);
+    db.execute(
+        "INSERT INTO profiles VALUES(?1,?2,'side-roster',?3)",
+        rusqlite::params![RUN, view()?["cursor"].as_i64(), serde_json::to_string(&profile)?],
+    )?;
+
+    let before_seed = view()?;
+    let agents = before_seed["side_agents"].as_array().context("side agents")?;
+    let names: Vec<_> = agents.iter().map(|agent| agent["name"].as_str()).collect();
+    assert_eq!(names, [Some("manager"), Some("advisor"), Some("visualizer")]);
+    assert_eq!(agents[0]["heartbeat"], "120s");
+    assert_eq!(agents[0]["playbook"], "agent.playbook/manager");
+    assert!(agents[1]["signals"].as_array().context("advisor signals")?.iter()
+        .all(|signal| signal != "grade.recorded"));
+    assert!(crate::profile_agents::store::active(&db, RUN)?.is_none());
+
+    crate::wakes::policy::seed(&db, RUN)?;
+    profile.agents = Some(Vec::new());
+    let save = |profile: &crate::profiles::Profile| -> Result<()> {
+        db.execute(
+            "UPDATE profiles SET config=?1 WHERE run=?2",
+            rusqlite::params![serde_json::to_string(profile)?, RUN],
+        )?;
+        Ok(())
+    };
+    save(&profile)?;
+    assert_eq!(view()?["side_agents"], before_seed["side_agents"]);
+
+    profile.subagents = Some(crate::profiles::PackSwitch::Off);
+    save(&profile)?;
+    assert_eq!(view()?["side_agents"], serde_json::json!([]));
+
+    let mut viewer = request(Command::OwnerView { checkpoint_id: None });
+    viewer.viewer = Some("roster-viewer".to_owned());
+    assert!(journal::read(&db, viewer).is_err());
+    Ok(())
+}
+
+#[test]
+fn owner_view_context_lists_latest_turn_docs_per_role_and_turn_documents() -> Result<()> {
+    let directory = seeded_approvals()?;
+    let db = Connection::open(directory.0.join("journal.sqlite"))?;
+    let view = || -> Result<_> {
+        journal::read(&db, request(Command::OwnerView { checkpoint_id: None }))?.into_wire()
+    };
+    let initial = view()?;
+    assert_eq!(initial["context_docs"], serde_json::json!([]));
+    assert_eq!(initial["context_documents"], serde_json::json!([]));
+    let agents = initial["side_agents"].as_array().context("side agents")?;
+    if crate::edition::EDITION == crate::edition::Edition::Public {
+        // This run has no enabled side-agent profile.
+        assert!(agents.is_empty(), "unconfigured run listed side agents: {agents:?}");
+    } else {
+        let advisor = agents.iter().find(|agent| agent["name"] == "advisor").context("shipped advisor")?;
+        assert_eq!(advisor["enabled"], true);
+        assert_eq!(advisor["effort"], "medium");
+        let planned = advisor["planned"].as_array().context("planned keys")?;
+        assert!(planned.iter().any(|key| key == "effort"), "unenforced keys are named: {planned:?}");
+        assert_eq!(advisor["context_doc"], "agents/advisor.md");
+        assert!(advisor["signals"].as_array().is_some_and(|signals| !signals.is_empty()));
+    }
+
+    for (sha, body) in [("old", "old core doc"), ("core", "core doc body"), ("play", "lessons")] {
+        db.execute("INSERT INTO blobs(sha256,body) VALUES(?1,?2)", rusqlite::params![sha, body.as_bytes()])?;
+    }
+    for (turn, ord, kind, role, path, origin, sha, state) in [
+        ("t-old", 0, "role_doc", "core", "agents/core.md", "pack", Some("old"), "used"),
+        // Read during t-old, while it was core's latest turn.
+        ("t-old", 1, "guide", "core", "synth_code_plugins/glyph/skills/glyph-views/SKILL.md", "pack", Some("old"), "read"),
+        ("t-new", 0, "role_doc", "core", "agents/core.md", "workspace", Some("core"), "used"),
+        ("t-new", 1, "memory_index", "core", "MEMORY.md", "memory", None, "context_doc_missing"),
+        ("t-adv", 0, "playbook", "advisor", "agent.playbook/advisor", "journal", Some("play"), "used"),
+    ] {
+        db.execute(
+            "INSERT INTO turn_context_docs VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![RUN, turn, ord, kind, role, path, origin, sha, state],
+        )?;
+    }
+    db.execute("INSERT INTO turn_context_playbooks VALUES(?1,'t-adv','advisor',3)", [RUN])?;
+    db.execute(
+        "INSERT INTO documents(scope,id,rev,kind,body,run,seq) VALUES(?1,'skill-rex',1,'skill.pin','{\"skill\":\"rex\"}',?1,1)",
+        [RUN],
+    )?;
+    db.execute(
+        "INSERT INTO documents(scope,id,rev,kind,body,run,seq) VALUES(?1,'skill-gone',1,'skill.pin','unpinned',?1,1)",
+        [RUN],
+    )?;
+
+    let context = view()?;
+    let docs = context["context_docs"].as_array().context("context docs")?;
+    assert_eq!(docs.len(), 3, "only each role's latest turn: {docs:?}");
+    assert_eq!(docs[0]["role"], "core");
+    assert_eq!(docs[0]["origin"], "workspace");
+    assert_eq!(docs[0]["bytes"], 13);
+    assert_eq!(docs[1]["kind"], "memory_index");
+    assert_eq!(docs[1]["state"], "context_doc_missing");
+    assert!(docs[1]["bytes"].is_null());
+    assert_eq!(docs[2]["role"], "advisor");
+    assert_eq!(docs[2]["revision"], 3);
+    let documents = context["context_documents"].as_array().context("context documents")?;
+    assert_eq!(documents.len(), 1, "unpinned skills never reach a turn: {documents:?}");
+    assert_eq!(documents[0]["id"], "skill-rex");
+    assert_eq!(documents[0]["kind"], "skill.pin");
+    assert_eq!(documents[0]["bytes"], 15);
+    let subagents = &context["subagents"];
+    assert_eq!(subagents["max_concurrent"], 4, "shipped [temper.roles.core]: {subagents}");
+    assert_eq!(subagents["max_per_run"], 24);
+    assert_eq!(subagents["max_turns"], 12);
+    assert_eq!(subagents["nested_concurrent"], 0);
+    assert_eq!(subagents["context_doc"], "agents/subagent.md");
+    // SYN-6628: the guide catalog with run-wide reads, and every bundled pack's real state.
+    let guides = context["guides"].as_array().context("guides")?;
+    assert_eq!(guides.len(), crate::guides::catalog().count());
+    let read: Vec<_> = guides.iter().filter(|guide| guide["read"] == true).map(|guide| guide["name"].clone()).collect();
+    assert_eq!(read, ["glyph-views"], "a guide read in an earlier turn stays read this run");
+    let views = guides.iter().find(|guide| guide["name"] == "glyph-views").context("glyph-views")?;
+    assert_eq!(views["bytes"], crate::guides::find("glyph-views").context("catalog")?.bytes());
+    assert_eq!(views["pack"], "glyph");
+    assert_eq!((views["audience"].as_str(), views["tools"].as_array().is_some_and(|tools| !tools.is_empty())), (Some("agent"), true));
+    let jobs = guides.iter().find(|guide| guide["name"] == "jobs").context("jobs")?;
+    assert_eq!((jobs["audience"].as_str(), jobs["read"].as_bool()), (Some("operator"), Some(false)), "operator guides stay listed for the owner");
+    let plugins = context["plugins"].as_array().context("plugins")?;
+    let state = |name: &str| plugins.iter().find(|plugin| plugin["name"] == name).map(|plugin| plugin["state"].clone());
+    for pack in crate::pack_activation::offered_packs() {
+        let expected = if crate::pack_activation::DEFAULT_ON_PACKS.contains(&pack) {
+            "environment_missing"
+        } else {
+            "off"
+        };
+        assert_eq!(state(pack), Some(serde_json::json!(expected)), "{pack}: unexpected default activation state");
+    }
+    assert_eq!(state("core"), Some(serde_json::json!("not_enableable")));
+    let glyph = plugins.iter().find(|plugin| plugin["name"] == "glyph").context("glyph plugin")?;
+    assert_eq!(glyph["guide"], "glyph");
+    assert!(glyph["guides"].as_array().is_some_and(|guides| guides.iter().any(|guide| guide == "glyph-views")));
+    assert!(!plugins.iter().any(|plugin| plugin["name"] == "temper"), "the runtime is no plugin");
     Ok(())
 }

@@ -127,3 +127,52 @@ pill = ["ended", "planned"]
 48 = []
 80 = ["score-curve", "lineage", "frontier"]
 96 = ["score-curve", "lineage", "frontier"]
+
+[eval]
+name = "Eval"
+overview = true
+focus = "eval"
+icon = "◈"
+role = "brand"
+pill = ["ended", "planned", "judged"]
+[eval.tiers]
+48 = ["ended", "planned", "judged"]
+80 = ["ended", "planned", "judged", "mean reward"]
+96 = ["ended", "planned", "judged", "mean reward"]
+[eval.widgets]
+48 = []
+80 = []
+96 = []
+# release:autoresearch
+# AR-single/AR-swarm specs: v0.0.4 (SYN-6466); the public export drops lines tagged release:autoresearch.
+[ar-single]  # release:autoresearch
+name = "Hillclimb AR-single"  # release:autoresearch
+overview = true  # release:autoresearch
+focus = "ar-single"  # release:autoresearch
+icon = "◈"  # release:autoresearch
+role = "brand"  # release:autoresearch
+pill = ["stage", "incumbent"]  # release:autoresearch
+[ar-single.tiers]  # release:autoresearch
+48 = ["stage", "hypothesis", "incumbent", "pending decision", "held-out"]  # release:autoresearch
+80 = ["stage", "hypothesis", "incumbent", "pending decision", "plan status", "critic disposition", "consult escalations", "held-out", "meters"]  # release:autoresearch
+96 = ["stage", "hypothesis", "incumbent", "pending decision", "plan status", "critic disposition", "consult escalations", "held-out", "meters"]  # release:autoresearch
+[ar-single.widgets]  # release:autoresearch
+48 = []  # release:autoresearch
+80 = ["critic-review", "experiment-ledger"]  # release:autoresearch
+96 = ["project-timeline", "critic-review", "experiment-ledger"]  # release:autoresearch
+# release:autoresearch
+[ar-swarm]  # release:autoresearch
+name = "Hillclimb AR-swarm"  # release:autoresearch
+overview = true  # release:autoresearch
+focus = "ar-swarm"  # release:autoresearch
+icon = "❖"  # release:autoresearch
+role = "brand"  # release:autoresearch
+pill = ["incumbent", "awaiting researcher"]  # release:autoresearch
+[ar-swarm.tiers]  # release:autoresearch
+48 = ["incumbent", "blocked work", "awaiting researcher", "held-out"]  # release:autoresearch
+80 = ["incumbent", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
+96 = ["incumbent", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
+[ar-swarm.widgets]  # release:autoresearch
+48 = []  # release:autoresearch
+80 = ["swarm-dock", "report-feed"]  # release:autoresearch
+96 = ["swarm-dock", "cross-member-frontier", "report-feed", "provider-health"]  # release:autoresearch

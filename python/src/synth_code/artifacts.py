@@ -1,0 +1,375 @@
+"""Publish an explicit, bounded evidence selection and verify its immutable revision."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import uuid
+
+from .artifact_record import (
+    PUBLICATION_KIND,
+    REVOKE_KIND,
+    SHARE_KIND,
+    ArtifactRefusalCode,
+    ArtifactRefused,
+    PublicationRecord,
+    ShareFact,
+    ShareState,
+    latest_publication,
+    lineage_after,
+    publication_at,
+    share_status,
+)
+from .history import events
+from .hosted_client import customer
+from .limits import LIMITS
+from .report import report
+from .research_events import research_event
+
+_PAIR_IDENTITY = ("metric", "split", "baseline_hash", "candidate_hash")
+_PAIR_FIELDS = (*_PAIR_IDENTITY, "seed", "baseline", "candidate", "disposition")
+_PANEL_FIELDS = ("choice", "delta", "grade", "visual")
+_COMPARISON_MAX = LIMITS.artifact_comparison_events_max
+STALE_REVISION_HINT = "Publish the selected revision as a new artifact before sharing"
+
+
+def _at_cursor(client, cursor):
+    row = next(events(client, after=cursor - 1, until=cursor), None)
+    if row is None or row["seq"] != cursor or row["run"] != client.run:
+        return None
+    return research_event(row)
+
+
+def _selection(client, cursor):
+    if type(cursor) is not int or cursor < 1:
+        raise ValueError("A positive source cursor is required")
+    panel = _at_cursor(client, cursor)
+    if panel is None or panel["kind"] != "research.panel.revised":
+        raise ValueError("Select a research panel revision")
+    grade_cursor = panel["payload"].get("grade")
+    if type(grade_cursor) is not int or not 0 < grade_cursor < cursor:
+        raise ValueError("Missing public grade")
+    grade = _at_cursor(client, grade_cursor)
+    if grade is None or grade["kind"] != "experiment.paired_grade":
+        raise ValueError("Missing public grade")
+    pair = grade["payload"]["pair"]
+    if pair["split"] != "public":
+        raise ValueError("Missing public grade")
+    selected = []
+    for raw in events(client, until=grade_cursor):
+        if raw["run"] != client.run:
+            raise ValueError("Comparison event belongs to another run")
+        row = research_event(raw)
+        if row["kind"] != grade["kind"] or row["cause"] != grade["cause"]:
+            continue
+        data = row["payload"]
+        if data.get("profile") == grade["payload"].get("profile") and all(
+            data["pair"][key] == pair[key] for key in _PAIR_IDENTITY
+        ):
+            selected.append(
+                {
+                    "run": client.run,
+                    "seq": row["seq"],
+                    "kind": row["kind"],
+                    "cause": None,
+                    "payload": {
+                        "pair": {key: data["pair"][key] for key in _PAIR_FIELDS}
+                    },
+                }
+            )
+            if len(selected) > _COMPARISON_MAX:
+                raise ValueError("Selected comparison is too large")
+    selected.append(
+        {
+            "run": client.run,
+            "seq": cursor,
+            "kind": panel["kind"],
+            "cause": grade_cursor,
+            "payload": {
+                key: panel["payload"][key]
+                for key in _PANEL_FIELDS
+                if key in panel["payload"]
+            },
+        }
+    )
+    return selected, panel["payload"].get("summary")
+
+
+def selected_events(client, cursor):
+    selected, _ = _selection(client, cursor)
+    return selected
+
+
+def public_panel(client, cursor):
+    selected = selected_events(client, cursor)
+    content = report(selected)
+    if len(content.encode()) > 256 * 1024:
+        raise ValueError("Panel exceeds the hosted revision limit")
+    return content
+
+
+def panel_view(client, cursor, html=False):
+    rows, summary = _selection(client, cursor)
+    raw = report(rows)
+    if html:
+        return raw
+    key = hashlib.sha256(raw.encode()).hexdigest()
+    panel = rows[-1]["payload"]
+    lines = [
+        f"{client.run} · event {cursor} · {panel.get('visual') or 'paired_scores'}",
+        f"SHA-256 {key}",
+    ]
+    for e in rows[:-1]:
+        pair = e["payload"]["pair"]
+        if panel.get("visual") == "measurement_status":
+            lines.append(f"{pair['seed']}  {pair['disposition']}")
+        else:
+            show = lambda v: "not scored" if v is None else f"{v:g}"
+            lines.append(
+                f"{pair['seed']}  {show(pair['baseline'])} → {show(pair['candidate'])}  {pair['disposition']}"
+            )
+    if summary:
+        lines.append(summary)
+    return "\n".join(lines)
+
+
+def publish(client, notebook, cursor):
+    return publish_content(client, notebook, cursor, public_panel(client, cursor), "Paired research evidence")
+
+
+def publish_content(client, notebook, cursor, content: str, description: str):
+    """Publish ``content`` as one immutable hosted revision and journal it (cause = cursor).
+
+    The journal record links the newest earlier publication of ``notebook`` as its parent.
+    """
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    key = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL, f"synth-code/{notebook}/{client.run}/{cursor}/{digest}"
+        )
+    )
+    with customer() as sdk:
+        artifact = sdk.artifacts.create_artifact(
+            notebook,
+            f"Run {client.run} · {cursor}",
+            "html",
+            content,
+            description,
+            idempotency_key=key,
+        )
+        revision = next(
+            (r for r in artifact.revisions if r.digest_sha256 == digest), None
+        )
+        if artifact.notebook_id != notebook or revision is None:
+            raise ValueError("Hosted revision does not match the selected panel")
+        record = PublicationRecord(
+            notebook=notebook,
+            artifact=artifact.artifact_id,
+            revision=revision.revision_id,
+            sha256=digest,
+            cursor=cursor,
+            lineage=lineage_after(latest_publication(client, notebook)),
+        )
+        verify(sdk, record, content.encode())
+    summary = record.summary()
+    receipt = client.send("record", id=key, kind=PUBLICATION_KIND, cause=cursor, summary=summary)
+    return json.loads(summary) | receipt
+
+
+def verify(sdk, record: PublicationRecord, expected=None):
+    body = sdk.artifacts.get_artifact_bytes(
+        record.artifact,
+        revision_id=record.revision,
+        digest_sha256=record.sha256,
+    )
+    if hashlib.sha256(body).hexdigest() != record.sha256 or (
+        expected is not None and body != expected
+    ):
+        raise ValueError("Hosted panel byte mismatch")
+    return body
+
+
+def fetch(client, seq):
+    record = publication_at(client, seq).record
+    with customer() as sdk:
+        return verify(sdk, record).decode()
+
+
+def set_archived(client, seq: int, *, archived: bool) -> dict:
+    """Condition a catalog change on the owning run's exact hosted publication."""
+    from synth_ai.errors import ConflictError, NotFoundError
+
+    record = publication_at(client, seq).record
+    with customer() as sdk:
+        read = getattr(sdk.artifacts, "get_artifact_lifecycle", None)
+        change = getattr(sdk.artifacts, "set_artifact_lifecycle", None)
+        if not callable(read) or not callable(change):
+            raise ArtifactRefused(
+                ArtifactRefusalCode.LIFECYCLE_UNAVAILABLE,
+                "artifact_lifecycle",
+                "The installed Synth SDK does not expose hosted archive and restore",
+            )
+        try:
+            current = read(record.artifact)
+            if current.artifact_id != record.artifact:
+                raise ArtifactRefused(
+                    ArtifactRefusalCode.LIFECYCLE_RECEIPT_INVALID,
+                    "artifact_lifecycle",
+                    "Hosted lifecycle belongs to a different artifact",
+                )
+            if (current.revision_id, current.digest_sha256) != (record.revision, record.sha256):
+                raise ArtifactRefused(
+                    ArtifactRefusalCode.REVISION_STALE,
+                    "artifact_lifecycle",
+                    "Select the current hosted publication before changing its catalog state",
+                )
+            updated = change(
+                record.artifact,
+                revision_id=record.revision,
+                expected_generation=current.generation,
+                archived=archived,
+            )
+        except NotFoundError as refusal:
+            if refusal.code == "route_not_found":
+                raise ArtifactRefused(
+                    ArtifactRefusalCode.LIFECYCLE_UNAVAILABLE,
+                    "artifact_lifecycle",
+                    "The hosted service has no artifact lifecycle route",
+                ) from refusal
+            if refusal.code != "artifact_not_found":
+                raise
+            raise ArtifactRefused(
+                ArtifactRefusalCode.PUBLICATION_MISSING,
+                "artifact_lifecycle",
+                "The selected hosted artifact is unavailable in this scope",
+            ) from refusal
+        except ConflictError as refusal:
+            if refusal.code not in (ArtifactRefusalCode.REVISION_STALE, ArtifactRefusalCode.LIFECYCLE_STALE):
+                raise
+            raise ArtifactRefused(
+                ArtifactRefusalCode(refusal.code),
+                "artifact_lifecycle",
+                "The hosted revision or catalog state changed before the transition",
+                hint="Read the current publication and retry explicitly",
+            ) from refusal
+    generation = current.generation + (current.archived is not archived)
+    if (
+        (updated.artifact_id, updated.revision_id, updated.digest_sha256)
+        != (record.artifact, record.revision, record.sha256)
+        or updated.archived is not archived
+        or updated.generation != generation
+    ):
+        raise ArtifactRefused(
+            ArtifactRefusalCode.LIFECYCLE_RECEIPT_INVALID,
+            "artifact_lifecycle",
+            "Hosted lifecycle receipt differs from the requested transition",
+        )
+    return updated.model_dump(mode="json")
+
+
+def share(client, seq, *, revoke=False):
+    """Grant or revoke the org share of one publication and journal the change.
+
+    The journaled ``artifacts.share``/``artifacts.revoke`` fact (cause = the publication) is
+    what a restarted daemon reads back through ``share_status``.
+    """
+    record = publication_at(client, seq).record
+    journaled = share_status(client, seq)
+    with customer() as sdk:
+        artifact = sdk.artifacts.get_artifact(record.artifact)
+        selected = next(
+            (
+                rev
+                for rev in artifact.revisions
+                if rev.revision_id == record.revision and rev.digest_sha256 == record.sha256
+            ),
+            None,
+        )
+        if artifact.notebook_id != record.notebook or selected is None:
+            raise ValueError("Scoped artifact revision unavailable")
+        if revoke:
+            if artifact.share and not artifact.share.revoked:
+                grant = sdk.artifacts.revoke_artifact_share(
+                    artifact.artifact_id, share_id=artifact.share.share_id
+                )
+                fact = ShareFact(seq, grant.share_id, str(grant.scope), None)
+            elif journaled.state is ShareState.SHARED and journaled.fact is not None:
+                # Revoked out of band: record it so the journal matches the hosted state.
+                fact = ShareFact(seq, journaled.fact.share_id, journaled.fact.scope, None)
+            else:
+                return {"scope": "org", "revoked": True, "url": None}
+            kind, revoked = REVOKE_KIND, True
+        else:
+            grant = _verified_share(sdk, artifact, selected, record)
+            fact = ShareFact(seq, grant.share_id, str(grant.scope), grant.url)
+            kind, revoked = SHARE_KIND, grant.revoked
+    if journaled.state is not (
+        ShareState.REVOKED if kind == REVOKE_KIND else ShareState.SHARED
+    ) or journaled.fact != fact:
+        client.send(
+            "record",
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"synth-code/{kind}/{seq}/{fact.share_id}")),
+            kind=kind,
+            cause=seq,
+            summary=fact.summary(),
+        )
+    return {"scope": fact.scope, "revoked": revoked, "url": fact.url}
+
+
+def _verified_share(sdk, artifact, selected, record):
+    """Return an org share that resolves to the selected revision's exact bytes.
+
+    An existing share is reused only when it still resolves to those bytes. A new
+    share is minted only for the current revision; one that does not resolve is
+    revoked and refused rather than handed out.
+    """
+    from synth_ai.errors import NotFoundError
+
+    def resolves(grant):
+        try:
+            asset = sdk.artifacts.resolve_artifact_share(grant.share_id)
+        except NotFoundError:
+            return False
+        return (
+            asset.artifact_id == artifact.artifact_id
+            and asset.revision_id == record.revision
+            and asset.digest_sha256 == record.sha256
+            and hashlib.sha256(
+                base64.b64decode(asset.content_b64, validate=True)
+            ).hexdigest()
+            == record.sha256
+        )
+
+    previous = artifact.share
+    if (
+        previous
+        and not previous.revoked
+        and str(previous.scope) == "org"
+        and resolves(previous)
+    ):
+        return previous
+    if selected.revision != artifact.current_revision:
+        raise ArtifactRefused(
+            ArtifactRefusalCode.REVISION_STALE,
+            "share_select_revision",
+            f"revision {selected.revision} is not current revision {artifact.current_revision}",
+            hint=STALE_REVISION_HINT,
+        )
+    previous_id = previous.share_id if previous else "first"
+    key = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"{artifact.artifact_id}/{record.revision}/verified-org/{previous_id}",
+        )
+    )
+    grant = sdk.artifacts.share_artifact(
+        artifact.artifact_id, scope="org", idempotency_key=key
+    )
+    if grant.revoked or not resolves(grant):
+        if not grant.revoked and grant.share_id != previous_id:
+            sdk.artifacts.revoke_artifact_share(
+                artifact.artifact_id, share_id=grant.share_id
+            )
+        raise ValueError("Share did not resolve the published revision")
+    return grant

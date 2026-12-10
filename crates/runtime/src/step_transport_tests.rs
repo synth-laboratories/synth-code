@@ -476,7 +476,9 @@ printf '%s\n' "$request" >> "$base/completed"
     let completed = std::fs::read_to_string(fixture.state.join("completed"))?;
     let lines: Vec<_> = completed.lines().collect();
     anyhow::ensure!(
-        lines == [r#"{"marker":"other"}"#, r#"{"marker":"retryer"}"#],
+        lines.len() == 2
+            && lines[0].contains(r#""marker":"other""#)
+            && lines[1].contains(r#""marker":"retryer""#),
         "expected other to finish during retryer backoff: {lines:?}"
     );
     Ok(())
@@ -966,7 +968,26 @@ async fn a_single_flight_hold_with_a_sibling_in_flight_resends_after_it_releases
     anyhow::ensure!(fixture.runs() == 2, "runs {}", fixture.runs());
     anyhow::ensure!(receipt.budget_wait.is_none(), "a hold is not a budget wait: {:?}", receipt.budget_wait);
     let requests = fixture.requests()?;
-    anyhow::ensure!(requests[0] == requests[1], "nothing was dispatched, so the same frame is re-sent: {requests:?}");
+    anyhow::ensure!(
+        requests[0].contains("\"fail_fast_single_flight\":true"),
+        "first attempt with sibling in flight must carry fail_fast_single_flight:true: {requests:?}"
+    );
+    anyhow::ensure!(
+        !requests[1].contains("fail_fast_single_flight"),
+        "resend sent alone after sibling settled omits fail_fast_single_flight: {requests:?}"
+    );
+    let first_raw: std::collections::BTreeMap<String, Box<RawValue>> = serde_json::from_str(&requests[0])?;
+    let second_raw: std::collections::BTreeMap<String, Box<RawValue>> = serde_json::from_str(&requests[1])?;
+    let first_fields: Vec<(&str, &str)> = first_raw
+        .iter()
+        .filter(|(k, _)| k.as_str() != "fail_fast_single_flight")
+        .map(|(k, v)| (k.as_str(), v.get()))
+        .collect();
+    let second_fields: Vec<(&str, &str)> = second_raw
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.get()))
+        .collect();
+    anyhow::ensure!(first_fields == second_fields, "semantic step fields must remain identical: {requests:?}");
     Ok(())
 }
 
@@ -1022,5 +1043,29 @@ async fn a_per_conversation_hold_never_lowers_the_credential() -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("the credential was lowered by a per-conversation hold"))??;
     drop((sibling, second));
+    Ok(())
+}
+
+/// SYN-6598 negative control: when single-flight requeue budget is exhausted, the transport
+/// returns a typed `SingleFlightExhausted` error instead of retrying unboundedly.
+#[tokio::test]
+async fn single_flight_requeue_past_bound_returns_typed_exhausted_error() -> Result<()> {
+    let fixture = budget_fixture("hold-exhausted", &echo(SINGLE_FLIGHT_HOLD))?;
+    let sibling = fixture.sibling().await?;
+    let mut transport = fixture
+        .transport(|_: StepEvent| Ok(()))
+        .with_single_flight_requeue_max(0);
+    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY))
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected single_flight_requeue_exhausted"))?;
+    drop(sibling);
+    let Some(StepTransportError::SingleFlightExhausted { fault, requeues }) = typed(&error) else {
+        anyhow::bail!("expected SingleFlightExhausted, got: {error:#}");
+    };
+    anyhow::ensure!(fault.code == FaultCode::RateLimitExceeded && fault.cause == "rate_hold", "{fault:?}");
+    anyhow::ensure!(*requeues == 1, "requeues={requeues}");
+    anyhow::ensure!(error.to_string().contains("single_flight_requeue_exhausted"), "{error:#}");
+    anyhow::ensure!(fixture.runs() == 1, "runs={}", fixture.runs());
     Ok(())
 }

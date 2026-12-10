@@ -149,7 +149,7 @@ const SCHEDULE_WAKE_SCHEMA: &str = r#"{"type":"object","properties":{
 "condition":{"anyOf":[
  {"type":"object","properties":{"kind":{"const":"deadline"},"at_ms":{"type":"integer"}},"required":["kind","at_ms"],"additionalProperties":false},
  {"type":"object","properties":{"kind":{"const":"signal"},"source":{"anyOf":[
-  {"type":"object","properties":{"source":{"enum":["job_finished","job_failed","grade_recorded","source_registered","panel_stale"]}},"required":["source"],"additionalProperties":false},
+  {"type":"object","properties":{"source":{"enum":["job_finished","job_failed","grade_recorded","paired_evidence","source_registered","panel_stale"]}},"required":["source"],"additionalProperties":false},
   {"type":"object","properties":{"source":{"enum":["turn_settled","user_asked"]},"role":{"type":"string"}},"required":["source","role"],"additionalProperties":false},
   {"type":"object","properties":{"source":{"const":"approval_pending"},"minutes":{"type":"integer","minimum":0}},"required":["source","minutes"],"additionalProperties":false}
  ]}},"required":["kind","source"],"additionalProperties":false}

@@ -4,6 +4,7 @@ use crate::domain_refusal::DomainRefusalCode;
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::journal_reply::CommandReply;
+use sha2::{Digest, Sha256};
 
 pub(crate) fn is_read(request: &Request) -> bool {
     request.viewer.is_some()
@@ -15,6 +16,7 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::GetInput { .. }
                 | Command::GetInputResult { .. }
                 | Command::ReadBlob { .. }
+                | Command::PreviewTrigger { .. }
                 | Command::Composition { .. }
                 | Command::SourceSnapshot(_)
                 | Command::SourceEvents(_)
@@ -23,6 +25,7 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::ApprovalsList { .. }
                 | Command::BuildWakeAuthority { .. }
                 | Command::ActiveNodes
+                | Command::HillclimbResults { .. }
                 | Command::Documents { .. }
                 | Command::Playbook { .. } // lane:playbook2
                 | Command::Read { .. }
@@ -85,6 +88,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
         Command::Playbook { agent } => {
             return Ok(CommandReply::from(crate::playbooks::read::history(db, &agent)?)); // lane:playbook2
         }
+        Command::PreviewTrigger { machine, event } => {
+            return CommandReply::encoded(&crate::composition::preview_trigger(db, run, &machine, event)?);
+        }
         Command::Composition { requires } => {
             return Ok(CommandReply::from(crate::composition::active(
                 db, run, &requires,
@@ -112,6 +118,11 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 db, run, &id,
             )?));
         }
+        Command::HillclimbResults { producer_run } => {
+            return Ok(CommandReply::from(crate::campaign_read::read(
+                db, run, producer_run.as_deref(),
+            )?));
+        }
         Command::ActiveNodes => {
             return Ok(CommandReply::from(crate::topology::active_nodes(
                 db, run, None,
@@ -126,6 +137,7 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
             )?));
         }
         Command::SourceEvents(events) => {
+            ensure_owner_source_view(db, run, events.source.as_str(), events.view_id.as_str())?;
             return crate::stream::source_page(
                 db,
                 run,
@@ -135,6 +147,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
             );
         }
         Command::SourceSnapshot(lookup) => {
+            if let Some(view_id) = lookup.view_id.as_ref() {
+                ensure_owner_source_view(db, run, lookup.source.as_str(), view_id.as_str())?;
+            }
             return crate::surface::source_snapshot(db, run, &lookup);
         }
         Command::ReadBlob {
@@ -161,16 +176,23 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
             )?));
         }
         Command::Preview { effect } => {
-            let (name, content, digest, phase): (String, String, String, String) = db
+            let (name, content, digest, phase, cursor): (String, String, String, String, u64) = db
                 .query_row(
-                    "SELECT name,body,digest,phase FROM effects WHERE run=? AND id=?",
+                    "SELECT name,body,digest,phase,cursor FROM effects WHERE run=? AND id=?",
                     params![run, effect],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?
                 .ok_or_else(|| {
                     DomainRefusalCode::UnknownEffect.required(Some(run), "effect_exists")
                 })?;
+            let op_id: Option<String> = db
+                .query_row(
+                    "SELECT operation FROM effect_delivery WHERE run=? AND id=?",
+                    params![run, effect],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let before: Option<String> = db
                 .query_row(
                     "SELECT original FROM edit_inputs WHERE run=? AND id=? AND name=?",
@@ -202,6 +224,17 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 }
                 None => (None, None),
             };
+            let restore_sha256 = if action.as_deref() == Some("replace") && db.query_row(
+                r#"SELECT EXISTS(SELECT 1 FROM effects e JOIN file_actions f USING(run,id)
+                   WHERE e.run=?1 AND e.id<>?2 AND e.name=?3 AND e.body=?4 AND e.phase='succeeded'
+                     AND f.action IN ('"create"','"replace"'))"#,
+                params![run, effect, name, content],
+                |row| row.get::<_, bool>(0),
+            )? {
+                Some(format!("{:x}", Sha256::digest(content.as_bytes())))
+            } else {
+                None
+            };
             CommandReply::from(super::EffectPreview {
                 effect,
                 name,
@@ -210,12 +243,50 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 digest,
                 phase,
                 action,
+                restore_sha256,
                 output,
+                op_id,
+                cursor: Some(cursor),
             })
         }
         _ => bail!("unexpected_read_dispatch"),
     };
     Ok(value)
+}
+
+#[derive(serde::Deserialize)]
+struct RegisteredSourceViews {
+    #[serde(default)]
+    views: Vec<String>,
+}
+
+fn ensure_owner_source_view(db: &Connection, run: &str, source: &str, view_id: &str) -> Result<()> {
+    let raw: String = db
+        .query_row(
+            "SELECT registration FROM surface_sources WHERE run=?1 AND source=?2",
+            params![run, source],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            DomainRefusalCode::UnknownSource.check(
+                Some(run),
+                "source_registered",
+                crate::fault::CheckValue::Flag(true),
+                crate::fault::CheckValue::Text(source.into()),
+            )
+        })?;
+    let registered: RegisteredSourceViews = serde_json::from_str(&raw)?;
+    ensure!(
+        registered.views.iter().any(|declared| declared == view_id),
+        DomainRefusalCode::InvalidViewState.check(
+            Some(run),
+            "source_view_registered",
+            crate::fault::CheckValue::Flag(true),
+            crate::fault::CheckValue::Text(view_id.into()),
+        )
+    );
+    Ok(())
 }
 
 /// lane:fixgate (SYN-6434, live16-onarm P2): the workspace text a model `replace_file` pins.
@@ -251,6 +322,53 @@ mod tests {
         assert_eq!(pinned_original("Cargo.toml", &replace, &"0".repeat(64)), None, "a stale pin has no before");
         assert_eq!(pinned_original("Cargo.toml", &create, &pin), None, "only a replace has a before");
         assert_eq!(pinned_original("no-such-file.py", &replace, &pin), None);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_source_view_check_refuses_unknown_source_and_undeclared_view() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runs(run TEXT PRIMARY KEY);
+             CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE fact_metadata(run TEXT,seq INTEGER,kind_version INTEGER,actor TEXT,turn TEXT,subject TEXT,cause TEXT,PRIMARY KEY(run,seq));
+             INSERT INTO runs VALUES('roles');
+             INSERT INTO events VALUES('roles',4,'source.registered',1,'{}');",
+        )?;
+        crate::surface::initialize(&db)?;
+        db.execute(
+            "INSERT INTO surface_sources VALUES('roles','batched-pairs',?,4)",
+            [r#"{"views":["glyph-job"]}"#],
+        )?;
+        super::ensure_owner_source_view(&db, "roles", "batched-pairs", "glyph-job")?;
+
+        let missing_source = super::ensure_owner_source_view(&db, "roles", "mistyped", "glyph-job")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected unknown_source"))?;
+        let source_refusal = missing_source
+            .downcast_ref::<crate::fault::Refusal>()
+            .ok_or_else(|| anyhow::anyhow!("expected typed refusal"))?;
+        assert_eq!(
+            source_refusal.code,
+            crate::fault::RefusalCode::Domain(super::DomainRefusalCode::UnknownSource)
+        );
+        assert_eq!(source_refusal.failed_check, "source_registered");
+
+        let missing_view = super::ensure_owner_source_view(&db, "roles", "batched-pairs", "mistyped-view")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected source_view_registered refusal"))?;
+        let view_refusal = missing_view
+            .downcast_ref::<crate::fault::Refusal>()
+            .ok_or_else(|| anyhow::anyhow!("expected typed refusal"))?;
+        assert_eq!(
+            view_refusal.code,
+            crate::fault::RefusalCode::Domain(super::DomainRefusalCode::InvalidViewState)
+        );
+        assert_eq!(view_refusal.failed_check, "source_view_registered");
+        assert!(matches!(
+            view_refusal.actual,
+            crate::fault::CheckValue::Text(ref text) if text == "mistyped-view"
+        ));
         Ok(())
     }
 }

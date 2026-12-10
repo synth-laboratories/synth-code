@@ -7,7 +7,8 @@ from types import MappingProxyType
 from . import slash
 from .commands import OpenRun, RunOpening, RunRefusal, RunRefused, SwitchRun
 from .operator import preview
-from .session import starter
+from .session import configure_new_run, starter
+from .side_agents_preference import apply_to_starter_profile, preference_state_dir_for
 
 
 def command_result(client, pending, command):
@@ -39,7 +40,10 @@ def switch_run(opening: OpenRun, client, client_type) -> SwitchRun | RunRefused:
             return RunRefused(RunRefusal.RUN_EXISTS, opening.run)
         with client_type(client.state, opening.run, client.version) as fresh:
             fresh.send("start")
-            fresh.send("configure", profile=starter())
+            profile = apply_to_starter_profile(
+                starter(), state_dir=preference_state_dir_for(client.state)
+            )
+            configure_new_run(fresh, profile)
     return SwitchRun(opening.run)
 
 

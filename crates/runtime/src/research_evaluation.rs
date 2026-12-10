@@ -15,14 +15,14 @@
 //! runtime degrades with an older effect process that writes no rows.
 use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::OperationId;
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-use crate::surface::native::WORKSPACE_EVALUATION;
+use crate::surface::native::{WORKSPACE_EVALUATION, WORKSPACE_SCORE_SOURCE};
 
 /// The Glyph stream every evaluation of a run writes: the same id as its native source.
 pub(crate) const STREAM: &str = "native-workspace";
@@ -45,6 +45,14 @@ struct Settled {
 #[derive(Deserialize)]
 struct Evaluation {
     policy_sha256: String,
+    #[serde(default)]
+    result: TrainingScore,
+}
+
+#[derive(Default, Deserialize)]
+struct TrainingScore {
+    mean_reward: Option<f64>,
+    delta_vs_incumbent: Option<f64>,
 }
 
 /// Why a settled evaluation's scores did not reach the stream.
@@ -88,7 +96,7 @@ pub(crate) fn record_evaluation(
             return fault(tx, run, effect, cause, operation, GlyphFault::StreamRefused, &format!("{refused:#}"));
         }
     }
-    crate::surface::native::append(
+    let recorded = crate::surface::native::append(
         tx,
         run,
         WORKSPACE_EVALUATION,
@@ -99,6 +107,52 @@ pub(crate) fn record_evaluation(
         }),
         ActorRef::Agent("core"),
         None,
+    )?;
+    let score = settled.evaluation.result;
+    if let Some(mean_reward) = score.mean_reward {
+        crate::surface::native::record_workspace_score(
+            tx, run, recorded, &operation.0, mean_reward, score.delta_vs_incumbent,
+        )?;
+    }
+    Ok(())
+}
+
+/// Preserve the last trial and project a separate score for the exact policy bytes just saved.
+pub(crate) fn record_saved_policy(
+    tx: &Transaction<'_>,
+    run: &str,
+    cause: i64,
+    operation: &OperationId,
+    content: &str,
+) -> Result<()> {
+    let prior: Option<String> = tx.query_row(
+        "SELECT json_extract(e.payload,'$.payload') FROM surface_fact_heads h
+         JOIN events e ON e.run=h.run AND e.seq=h.seq
+         WHERE h.run=? AND h.source=? AND h.kind='state'",
+        params![run, WORKSPACE_SCORE_SOURCE],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(prior) = prior else { return Ok(()); };
+    let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let matched: Option<String> = tx.query_row(
+        "SELECT json_extract(f.output,'$.evaluation.result') FROM file_actions f
+         JOIN effects e USING(run,id)
+         WHERE e.run=? AND e.phase='succeeded' AND f.action=?
+           AND json_extract(f.output,'$.evaluation.policy_sha256')=?
+         ORDER BY e.cursor DESC LIMIT 1",
+        params![run, serde_json::to_string(&crate::files::Action::WorkspaceEvaluate)?, digest],
+        |row| row.get(0),
+    ).optional()?.flatten();
+    let score = matched.map(|raw| serde_json::from_str::<TrainingScore>(&raw)).transpose()?.unwrap_or_default();
+    let mut state: serde_json::Value = serde_json::from_str(&prior)?;
+    let metrics = state["metrics"].as_array_mut().context("workspace_score_metrics_missing")?;
+    metrics.retain(|metric| !matches!(metric["name"].as_str(), Some("Saved policy reward" | "Saved policy delta")));
+    metrics.push(json!({"name":"Saved policy reward", "value":score.mean_reward}));
+    if let Some(delta) = score.delta_vs_incumbent {
+        metrics.push(json!({"name":"Saved policy delta", "value":delta}));
+    }
+    crate::surface::native::record_workspace_score_state(
+        tx, run, cause, &operation.0, ActorRef::Engine, state,
     )?;
     Ok(())
 }

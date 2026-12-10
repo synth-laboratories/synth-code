@@ -38,6 +38,8 @@ class AgentPanelView(Protocol):
     detail: bool
     offset: int
 
+    def restore_snapshot(self, profile: dict, activity: list[dict]) -> None: ...
+    def roster_rows(self, width: int, side_models: dict[str, str] | None = None) -> tuple: ...
     def observe(self, event: dict) -> None: ...
     def observe_live(self, frame: dict) -> None: ...
     def open(self, group: str | None, *, finding: bool = False) -> None: ...
@@ -48,8 +50,9 @@ class AgentPanelView(Protocol):
     def load_playbook(self, history: Any) -> None: ...
     def pick_revision(self, step: int, *, older: bool) -> None: ...
     def unread(self, key: str) -> bool: ...
-    def rows(self, events, width: int, capacity: int, advisor_model: str = "") -> list: ...
+    def rows(self, events, width: int, capacity: int, advisor_model: str = "", *, side_models: dict[str, str] | None = None) -> list: ...
     def title(self) -> str: ...
+    def side_summary(self) -> str: ...
     def subagent_summary(self) -> str: ...
 
 
@@ -69,6 +72,12 @@ class SingleAgentPanels:
         self.focused = False
         self.detail = False
         self.offset = 0
+
+    def restore_snapshot(self, profile: dict, activity: list[dict]) -> None:
+        return None
+
+    def roster_rows(self, width: int, side_models: dict[str, str] | None = None) -> tuple:
+        return ()
 
     def observe(self, event: dict) -> None:
         return None
@@ -102,11 +111,14 @@ class SingleAgentPanels:
     def unread(self, key: str) -> bool:
         return False
 
-    def rows(self, events, width: int, capacity: int, advisor_model: str = "") -> list:
+    def rows(self, events, width: int, capacity: int, advisor_model: str = "", *, side_models: dict[str, str] | None = None) -> list:
         return [("muted", "This edition runs a single agent")]
 
     def title(self) -> str:
         return "Agent"
+
+    def side_summary(self) -> str:
+        return ""
 
     def subagent_summary(self) -> str:
         return ""

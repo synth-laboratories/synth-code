@@ -1,6 +1,7 @@
 ---
 name: glyph-emit
 description: Emit Glyph records from research jobs.
+audience: operator
 ---
 
 # Emit Glyph records

@@ -28,7 +28,7 @@ from synth_code_plugins._sdk.backend_process import BackendRefused
 from synth_code_plugins._sdk.contracts import ContractError
 from synth_code_plugins._sdk.public_adapter import owner
 
-from . import plugin_commands
+from . import craftax_host, plugin_commands
 from .client import Client, Rejected
 from .history import events
 from .limits import LIMITS
@@ -45,6 +45,7 @@ _ACTIONS = {
     ("hillclimb", "launch"): ("hillclimb_launch", "paid_spend"),
     ("glyph", "mount"): ("glyph_mount", "native_approval"),
     ("workspace", "evaluate"): ("workspace_evaluate", "native_approval"),
+    ("script", "launch"): ("script_launch", "native_approval"),  # lane:scriptlaunch SYN-6629
 }
 
 
@@ -247,7 +248,8 @@ def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict
         raise BackendRefused(
             "glyph_view_invalid", "mount", "approved_view_spec_schema"
         ) from error
-    source = f"craftax-{request_sha256[:32]}"
+    panel_id = f"craftax-{request_sha256[:32]}"
+    source = f"craftax-{request_sha256[:16]}-{UUID(run_id).hex}"
     feed = _start_feed(client, workspace, run, output, hillclimb, source, run_id)
     try:
         _wait_for_source(client, source, run_id, feed)
@@ -261,12 +263,13 @@ def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict
                     {
                         "change": "mount",
                         "mount": {
-                            "id": source,
+                            "id": panel_id,
                             "source_id": source,
                             "view_id": _VIEW,
                             "slot": "right.top",
                             "density": "full",
                             "full_rows": LIMITS.research_actions_glyph_full_rows,
+                            **{field: arguments[field] for field in ("review_criterion", "review_checks") if field in arguments},
                         },
                     }
                 ],
@@ -377,6 +380,11 @@ def resume_glyph_feeds(client: Client, workspace: Path) -> None:
         if (snapshot.get("live") or {}).get("health") == "connected":
             continue
         fact = snapshot.get("facts", {}).get("state", {}).get("fact", {}).get("payload", {})
+        ar = fact.get("ar_single") or fact.get("ar_swarm") or {}
+        if fact.get("run") == run_id and ar.get("lifecycle") in {
+            "completed", "failed", "cancelled", "stopped", "in_doubt",
+        }:
+            continue
         progress = fact.get("hillclimb") or {}
         if (
             fact.get("run") == run_id
@@ -453,20 +461,34 @@ def _feed(
         )
 
 
-def _observer_timeout_seconds(dataset: Path, source: str) -> int:
-    """The observer's campaign clock: the staged request's wall plus a named margin.
+_OBSERVED_SOURCE = re.compile(r"craftax-(?:(?P<legacy>[0-9a-f]{32})|(?P<per_run>[0-9a-f]{16})-[0-9a-f]{32})")
+
+
+def _observer_request(dataset: Path, source: str) -> dict:
+    """The approved request the observer follows, verified against the mounted source.
 
     ``dataset`` is ``<scope>/runs/<run_id>``; the approved request is staged beside ``runs``
-    as ``craftax-<sha[:16]>.toml`` and the source is ``craftax-<sha[:32]>`` (``_mount``).
+    as ``craftax-<sha[:16]>.toml``. A legacy source is ``craftax-<sha[:32]>``; a per-run source
+    (``_mount``) is ``craftax-<sha[:16]>-<run uuid hex>``. Both begin with the staged digest prefix.
     """
-    digest = source.removeprefix("craftax-")
-    request = dataset.parent.parent / f"craftax-{digest[:16]}.toml"
-    try:
-        wall = tomllib.loads(request.read_text())["limits"]["wall_time_seconds_max"]
-    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
-        raise ValueError(f"Staged Hillclimb request has no wall_time_seconds_max: {request}") from error
+    match = _OBSERVED_SOURCE.fullmatch(source)
+    if match is None:
+        raise ValueError("Invalid mounted Hillclimb request digest")
+    digest = match["legacy"] or match["per_run"]
+    path = dataset.parent.parent / f"craftax-{digest[:16]}.toml"
+    with path.open("rb") as stream:
+        contents = stream.read(LIMITS.hillclimb_manifest_bytes_max + 1)
+    if len(contents) > LIMITS.hillclimb_manifest_bytes_max:
+        raise ValueError("Staged Hillclimb request exceeds its byte limit")
+    if not hashlib.sha256(contents).hexdigest().startswith(digest):
+        raise ValueError("Staged Hillclimb request differs from the mounted source")
+    return tomllib.loads(contents.decode())
+
+
+def _observer_timeout_seconds(request: dict) -> int:
+    wall = request.get("limits", {}).get("wall_time_seconds_max")
     if type(wall) is not int or wall <= 0:
-        raise ValueError(f"Invalid wall_time_seconds_max in {request}")
+        raise ValueError("Invalid staged Hillclimb wall_time_seconds_max")
     return min(wall + LIMITS.hillclimb_glyph_observer_margin_seconds, LIMITS.hillclimb_glyph_observer_timeout_max_seconds)
 
 
@@ -484,22 +506,20 @@ def _observe_and_publish(
 ) -> None:
     from .pack_source import attach_source
 
+    request = _observer_request(dataset, source)
+    algorithm = request.get("execution_override", {}).get("algorithm", "gepa")
+    ar_mode = {"autoresearch": "ar-single", "autoresearch-swarms": "ar-swarm"}.get(algorithm)
+    if ar_mode is not None:
+        module = "synth_code.temper_glyph"
+        options = ["--follow", "--mode", ar_mode]
+    else:
+        module = "synth_code.hillclimb_glyph"
+        options = ["--hillclimb-cli", str(cli)]
+        if resume:
+            options.append("--resume")
     with subprocess.Popen(
-        [
-            sys.executable,
-            "-I",
-            "-m",
-            "synth_code.hillclimb_glyph",
-            str(dataset),
-            str(output),
-            "--hillclimb-cli",
-            str(cli),
-            "--expected-run",
-            run_id,
-            "--timeout-seconds",
-            str(_observer_timeout_seconds(dataset, source)),
-            *(["--resume"] if resume else []),
-        ],
+        [sys.executable, "-I", "-m", module, str(dataset), str(output),
+         "--expected-run", run_id, "--timeout-seconds", str(_observer_timeout_seconds(request)), *options],
         stdin=subprocess.DEVNULL,
     ) as observer:
         try:
@@ -562,6 +582,9 @@ def mount_liveness(snapshot: dict, producer_run: str) -> MountLiveness:
         return MountLiveness.GONE
     if live.get("health") == "connected":
         return MountLiveness.LIVE
+    ar = payload.get("ar_single") or payload.get("ar_swarm") or {}
+    if ar and ar.get("lifecycle") != "awaiting_producer":
+        return MountLiveness.GONE
     if payload.get("hillclimb") is None:
         return MountLiveness.AWAITING_PRODUCER
     return MountLiveness.GONE
@@ -596,7 +619,7 @@ def _await_live(client: Client, source: str, producer_run: str, feed) -> None:
     raise BackendRefused("glyph_feed_unavailable", "launch", "awaiting_producer_reconnect")
 
 
-def _approved_mount(client: Client, request_sha256: str, revive=_revive_awaiting_mount) -> dict:
+def _approved_mount(client: Client, request_sha256: str, revive=_revive_awaiting_mount, *, launch_effect=None) -> dict:
     rows = list(events(client))
     by_sequence = {row["seq"]: row for row in rows}
     matching = [
@@ -606,20 +629,25 @@ def _approved_mount(client: Client, request_sha256: str, revive=_revive_awaiting
         and row["payload"].get("plugin") == "glyph"
         and row["payload"].get("request_sha256") == request_sha256
     ]
-    if len(matching) != 1:
-        raise BackendRefused(
-            "glyph_mount_required", "launch", "one_approved_mount_for_request"
+    if launch_effect is not None:
+        proposed = next(
+            (row for row in rows if row["kind"] == "effect.proposed"
+             and row["payload"]["effect"] == launch_effect), None,
         )
+        if proposed is None:
+            raise BackendRefused("glyph_mount_required", "launch", "launch_proposal_missing")
+        matching = [row for row in matching if row["seq"] < proposed["seq"]]
+    if not matching:
+        raise BackendRefused("glyph_mount_required", "launch", "one_approved_mount_for_request")
+    layout = client.send("ui_manage", action="observe", args={})["layout"]
+    visible = {view["source_id"] for view in layout["mounts"] if view["view_id"] == _VIEW}
+    matching = [row for row in matching if row["payload"]["source"] in visible]
+    if not matching:
+        raise BackendRefused("glyph_mount_required", "launch", "approved_mount_is_no_longer_present")
+    if len(matching) != 1:
+        raise BackendRefused("glyph_mount_required", "launch", "one_approved_mount_for_request")
     mount = matching[0]["payload"]
     verify_dispatch(client, mount["effect"], None)
-    layout = client.send("ui_manage", action="observe", args={})["layout"]
-    if not any(
-        view["source_id"] == mount["source"] and view["view_id"] == _VIEW
-        for view in layout["mounts"]
-    ):
-        raise BackendRefused(
-            "glyph_mount_required", "launch", "approved_mount_is_no_longer_present"
-        )
     snapshot = client.send("source.snapshot", source=mount["source"])
     match mount_liveness(snapshot, mount["producer_run"]):
         case MountLiveness.LIVE:
@@ -641,7 +669,48 @@ def _approved_mount(client: Client, request_sha256: str, revive=_revive_awaiting
     return mount
 
 
-def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
+def _supervise_craftax(state: Path, run: str, effect: str, operation: str) -> None:
+    # The host writer must survive the native adapter deadline to retain an accepted launch.
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-m", "synth_code.research_actions", "craftax-host",
+             str(state), run, effect, operation],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise BackendRefused(
+            "hillclimb_host_unavailable", "launch", "craftax_supervisor_could_not_start"
+        ) from error
+    try:
+        data, _ = process.communicate(timeout=LIMITS.craftax_supervisor_timeout_seconds)
+    except subprocess.TimeoutExpired as error:
+        if process.stdout is not None:
+            process.stdout.close()
+        raise BackendRefused(
+            "hillclimb_outcome_in_doubt", "launch", "craftax_supervisor_retains_custody"
+        ) from error
+    if process.returncode == 0:
+        return
+    if process.returncode == 2:
+        try:
+            failure = json.loads(data)
+            code, stage, cause = (failure[key] for key in ("code", "stage", "cause"))
+        except (KeyError, TypeError, ValueError):
+            raise BackendRefused(
+                "hillclimb_outcome_in_doubt", "launch", "craftax_supervisor_refusal_invalid"
+            ) from None
+        if all(isinstance(value, str) and re.fullmatch(r"[a-z_]{1,88}", value)
+               for value in (code, stage, cause)):
+            raise BackendRefused(code, stage, cause)
+    raise BackendRefused(
+        "hillclimb_outcome_in_doubt", "launch", "craftax_supervisor_acceptance_unconfirmed"
+    )
+
+
+def _deliver(
+    state: Path, run: str, effect: str, operation: str, *, host_worker: bool = False
+) -> None:
     with Client(state, run) as client:
         intent, _ = verify_dispatch(client, effect, operation)
         workspace = Path(client.send("describe")["target"])
@@ -650,28 +719,56 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
             raise BackendRefused(
                 "plugin_approval_invalid", "dispatch", "research_scope"
             )
+        selected = None
+        scope = None
+        plugins = Path.home() / ".synth-code" / "plugins"
+        if (pack, verb) == ("hillclimb", "launch"):
+            scope = plugin_commands._state_directory(plugins, intent["scope"])
+            selected = craftax_host.select(scope, workspace, args)
+        if host_worker and selected is None:
+            raise BackendRefused("plugin_approval_invalid", "launch", "native_craftax_effect_required")
+        if selected is not None and not host_worker:
+            _supervise_craftax(state, run, effect, operation)
+            return
         root = _retained(state, operation)
         root.parent.mkdir(mode=0o700, exist_ok=True)
         root.mkdir(
             mode=0o700
         )  # Exclusive claim. An interrupted effect is reconciled, never rerun.
         if (pack, verb) == ("hillclimb", "launch"):
-            mount = _approved_mount(client, args["request_sha256"])
-            launch = plugin_commands.run(
-                client,
-                workspace,
-                plugin_action="call",
-                pack=pack,
-                verb=verb,
-                arguments=json.dumps(args),
-                effect=effect,
-                research_operation=operation,
-                research_run_id=mount["producer_run"],
-            )
-            scope = plugin_commands._state_directory(
-                Path.home() / ".synth-code" / "plugins",
-                intent["scope"],
-            )
+            mount = _approved_mount(client, args["request_sha256"], launch_effect=effect)
+            if selected is not None:
+                assert scope is not None
+                activation = plugin_commands.run(
+                    client, workspace, plugin_action="status", pack="hillclimb"
+                )
+                executable = _hillclimb_executable(plugins)
+                if activation.get("status") != "active" or executable is None:
+                    raise BackendRefused("plugin_disabled", "launch", "approved_hillclimb_enable_required")
+
+                def reconfirm() -> None:
+                    current_intent, _ = verify_dispatch(client, effect, operation)
+                    current_mount = _approved_mount(client, args["request_sha256"], launch_effect=effect)
+                    if current_intent != intent or current_mount != mount:
+                        raise BackendRefused("plugin_approval_invalid", "launch", "craftax_approval_changed")
+
+                launch = craftax_host.launch(
+                    selected, executable=executable, scope=scope, arguments=args, effect=effect,
+                    run_id=mount["producer_run"], reconfirm=reconfirm,
+                )
+            else:
+                launch = plugin_commands.run(
+                    client,
+                    workspace,
+                    plugin_action="call",
+                    pack=pack,
+                    verb=verb,
+                    arguments=json.dumps(args),
+                    effect=effect,
+                    research_operation=operation,
+                    research_run_id=mount["producer_run"],
+                )
+            assert scope is not None
             operation_id = uuid5(NAMESPACE_URL, "synth-code/hillclimb/" + effect)
             binding = json.loads(
                 (scope / f".hillclimb-{operation_id}.json").read_bytes()
@@ -682,6 +779,8 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
                     "Hillclimb launch disagrees with the approved Glyph run"
                 )
             result = {"effect": effect, "run_id": run_id, "launch": launch}
+            if "review" in intent:
+                result["review"] = intent["review"]
         elif (pack, verb) == ("workspace", "evaluate"):
             from .workspace_evaluation_glyph import Split, write_evaluation
             from .workspace_evaluator import run_evaluator
@@ -694,6 +793,11 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
                 write_evaluation(state, run, operation, {Split.TRAIN: evaluation["result"]})
             except (OSError, ValueError) as error:
                 result["glyph_fault"] = f"{type(error).__name__}: {error}"
+        elif (pack, verb) == ("script", "launch"):
+            from .script_launch import start
+
+            # Credentials resolve from this process's environment (the daemon's), by name only.
+            result = {"effect": effect, **start(workspace, args, root, operation, environ=os.environ)}
         elif verb == "enable":
             if pack not in PUBLIC_PACKS or args != {"pack": pack}:
                 raise BackendRefused(
@@ -721,7 +825,20 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
 
 
 def main() -> int:
-    verb, state, run, *args = sys.argv[1:]
+    verb, *rest = sys.argv[1:]
+    if verb == "bootstrap-default-packs":
+        from .default_pack_seals import bootstrap_default_on_packs
+
+        if not rest:
+            raise ValueError("bootstrap-default-packs requires state directory")
+        state_arg, *pack_args = rest
+        try:
+            bootstrap_default_on_packs(Path(state_arg), packs=pack_args or None)
+        except BackendRefused as error:
+            print(json.dumps(error.payload()), file=sys.stderr, flush=True)
+            return 2
+        return 0
+    state, run, *args = rest
     if verb == "feed":
         workspace, dataset, output, cli, source, run_id, *options = args
         if options not in ([], ["--resume"]):
@@ -738,10 +855,13 @@ def main() -> int:
             resume=bool(options),
         )
         return 0
-    if verb != "deliver":
+    if verb not in {"deliver", "craftax-host"}:
         raise ValueError("Unknown research effect process command")
     try:
-        _deliver(Path(state), run, *args)
+        if verb == "craftax-host":
+            _deliver(Path(state), run, *args, host_worker=True)
+        else:
+            _deliver(Path(state), run, *args)
     except BackendRefused as error:
         print(json.dumps(error.payload()), flush=True)
         # A transport failure or an ambiguous Hillclimb command must be reconciled.

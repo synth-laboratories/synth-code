@@ -13,12 +13,14 @@
 //! The store seed is also reachable from the turn boundary ([`turn_version`]), so a
 //! turn that starts before the first pass still records the version it ran under.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, anyhow};
 use engine_core::lifecycle::Run as RunLifecycle;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use super::{Condition, SignalSource, latest_seq, register, rearm::CADENCE_KEY};
+use super::{Condition, SignalSource, WakeState, latest_seq, register, rearm::CADENCE_KEY};
 use crate::journal::append_explicit;
 use crate::profile_agents::{self, AgentEntry, Cadence, ToolCatalog, store};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -34,6 +36,39 @@ const MS_PER_SECOND: i64 = 1_000;
 /// The policy signal wake key for `signal` as written in profile data.
 pub(crate) fn signal_key(signal: &str) -> String {
     format!("{SIGNAL_KEY_PREFIX}{}", signal.trim())
+}
+
+/// An automatic Manager review on Core settlement needs a completion or failure.
+/// A cancelled turn remains available for cadence, explicit wakes and monitors to review.
+pub(super) fn allows_signal(
+    role: &str,
+    key: &str,
+    source: &SignalSource,
+    payload: &str,
+) -> Result<bool> {
+    if role == "manager"
+        && key.strip_prefix(SIGNAL_KEY_PREFIX) == Some("turn.settled:core")
+        && matches!(source, SignalSource::TurnSettled { role } if role == "core")
+    {
+        return Ok(!crate::turn_facts::finished_was_cancelled(payload)?);
+    }
+    if matches!(source, SignalSource::SourceRegistered | SignalSource::GlyphSourceRegistered) {
+        #[derive(serde::Deserialize)]
+        struct Registered<'a> {
+            source: &'a str,
+        }
+        let registered: Registered<'_> = serde_json::from_str(payload)?;
+        if matches!(source, SignalSource::GlyphSourceRegistered) {
+            return Ok(registered.source != crate::research_evaluation::STREAM);
+        }
+        if registered.source == crate::research_evaluation::STREAM && role == "visualizer" {
+            return Ok(false);
+        }
+        if registered.source == crate::surface::native::WORKSPACE_SCORE_SOURCE && role == "advisor" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Arm every active, configured run not yet armed, and every run whose active agent set a
@@ -62,7 +97,37 @@ pub(crate) fn start_runs(tx: &Transaction<'_>, observed_ms: i64) -> Result<Vec<S
             armed.push(run);
         }
     }
+    reconcile_removed_roles(tx, observed_ms)?;
     Ok(armed)
+}
+
+/// Settle pending wakes and open deliveries for roles removed outside a `configure` op
+/// (for example via `agent_remove`, `agent_revise`, or `agent_rollback`) once activated.
+fn reconcile_removed_roles(tx: &Transaction<'_>, observed_ms: i64) -> Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT run FROM (
+             SELECT run FROM wakes WHERE state IN (?1,?2)
+             UNION
+             SELECT run FROM wake_deliveries WHERE disposition='queued'
+         ) ORDER BY run",
+    )?;
+    let runs = statement
+        .query_map(params![WakeState::Live.as_str(), WakeState::Armed.as_str()], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run in runs {
+        let Some(active) = store::active(tx, &run)? else {
+            continue;
+        };
+        let previous = previously_armed(tx, &run)?;
+        for gone in previous.iter().filter(|old| {
+            old.enabled && !active.agents.iter().any(|agent| agent.enabled && agent.name == old.name)
+        }) {
+            super::clear_role(tx, &run, &gone.name, observed_ms)?;
+        }
+    }
+    Ok(())
 }
 
 /// What one [`start`] pass did to a run's armed wakes.
@@ -88,16 +153,17 @@ pub(crate) fn start(tx: &Transaction<'_>, run: &str, observed_ms: i64) -> Result
         .iter()
         .filter(|old| old.enabled && !enabled.iter().any(|agent| agent.name == old.name))
     {
-        super::clear_role(tx, run, &gone.name)?;
+        super::clear_role(tx, run, &gone.name, observed_ms)?;
     }
     let configured = configure_seq(tx, run)?;
     let mut registered = Vec::new();
     for agent in enabled {
-        let unchanged = previous.iter().any(|old| old == agent);
-        for (key, condition) in conditions(agent, observed_ms)? {
-            if !unchanged {
-                register_after(tx, run, &agent.name, &key, &condition, configured)?;
-            }
+        let previous_entry = previous.iter().find(|old| old.enabled && old.name == agent.name);
+        let desired = conditions(agent, observed_ms)?;
+        let desired_keys: BTreeSet<&str> = desired.iter().map(|(key, _)| key.as_str()).collect();
+        clear_dropped_policy_keys(tx, run, &agent.name, &desired_keys)?;
+        for (key, condition) in desired {
+            reconcile_condition(tx, run, agent, previous_entry, &key, &condition, configured)?;
             registered.push(json!({"role": agent.name, "key": key}));
         }
     }
@@ -140,6 +206,82 @@ fn configure_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {
     Ok(tx.query_row("SELECT max(seq) FROM profiles WHERE run=?", [run], |row| row.get(0))?)
 }
 
+/// Clear policy-managed wakes that a surviving role dropped in its new profile revision.
+fn clear_dropped_policy_keys(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    desired_keys: &BTreeSet<&str>,
+) -> Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT key FROM wakes WHERE run=?1 AND role=?2 AND state IN (?3,?4)",
+    )?;
+    let existing = statement
+        .query_map(
+            params![run, role, WakeState::Live.as_str(), WakeState::Armed.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in existing {
+        let managed = key.starts_with(SIGNAL_KEY_PREFIX) || key == CADENCE_KEY;
+        if managed && !desired_keys.contains(key.as_str()) {
+            tx.execute(
+                "UPDATE wakes SET state=?1 WHERE run=?2 AND role=?3 AND key=?4",
+                params![WakeState::Cleared.as_str(), run, role, key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Preserve an unchanged effective condition's state and cursor across profile revisions.
+fn reconcile_condition(
+    tx: &Transaction<'_>,
+    run: &str,
+    agent: &AgentEntry,
+    previous_entry: Option<&AgentEntry>,
+    key: &str,
+    condition: &Condition,
+    configured: i64,
+) -> Result<()> {
+    let existing: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT condition, state, after_seq FROM wakes WHERE run=?1 AND role=?2 AND key=?3",
+            params![run, agent.name, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let active_state = |state: &str| {
+        state == WakeState::Live.as_str()
+            || state == WakeState::Armed.as_str()
+            || state == WakeState::Fired.as_str()
+    };
+    match condition {
+        Condition::Signal { .. } => {
+            let encoded = condition.encode()?;
+            if let Some((stored_condition, state, _)) = &existing
+                && stored_condition == &encoded
+                && active_state(state)
+            {
+                return Ok(());
+            }
+            let start_after = existing
+                .map_or(configured, |(_, _, after_seq)| after_seq.max(configured));
+            register_after(tx, run, &agent.name, key, condition, start_after)?;
+        }
+        Condition::Deadline { .. } => {
+            if key == CADENCE_KEY
+                && previous_entry.is_some_and(|old| old.wake.cadence == agent.wake.cadence)
+                && existing.as_ref().is_some_and(|(_, state, _)| active_state(state))
+            {
+                return Ok(());
+            }
+            register(tx, run, &agent.name, key, condition)?;
+        }
+    }
+    Ok(())
+}
+
 /// [`register`], but a signal wake matches events committed after `after_seq`
 /// rather than after registration. A deadline is unaffected.
 fn register_after(
@@ -161,7 +303,7 @@ fn register_after(
 }
 
 /// The wakes one agent's policy registers at start: each policy signal, then its cadence.
-fn conditions(agent: &AgentEntry, observed_ms: i64) -> Result<Vec<(String, Condition)>> {
+pub(crate) fn conditions(agent: &AgentEntry, observed_ms: i64) -> Result<Vec<(String, Condition)>> {
     let mut out = Vec::new();
     for signal in &agent.wake.signals {
         let source = signal
@@ -194,13 +336,18 @@ pub(crate) fn seed(db: &Connection, run: &str) -> Result<i64> {
         return Ok(current.version);
     }
     let profile = crate::profiles::load_active(db, run)?.1;
-    let agents = match (profile.subagents_enabled(), profile.agents) {
-        (false, _) => Vec::new(),
-        (true, Some(agents)) => agents,
-        (true, None) => profile_agents::defaults()?,
-    };
+    let agents = initial_agents(&profile)?;
     let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
     store::seed(db, run, &agents, &catalog, &store::ChangeActor::User)
+}
+
+/// The roster a run would seed before its first wake tick or turn.
+pub(crate) fn initial_agents(profile: &crate::profiles::Profile) -> Result<Vec<AgentEntry>> {
+    match (profile.subagents_enabled(), profile.agents.as_ref()) {
+        (false, _) => Ok(Vec::new()),
+        (true, Some(agents)) => Ok(agents.clone()),
+        (true, None) => Ok(profile_agents::defaults()?),
+    }
 }
 
 /// SYN-6299: a configure that leaves the subagents pack on applies its agents (or seeds the
@@ -230,8 +377,22 @@ pub(crate) fn configure_agents(db: &Connection, run: &str, profile: &crate::prof
         return Ok(());
     }
     let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
+    let active_jobs: i64 = db.query_row(
+        "SELECT count(*) FROM jobs WHERE run=?1 AND phase IN (?2,?3)",
+        params![
+            run,
+            crate::turn_actor::JobPhase::Running.as_str(),
+            crate::turn_actor::JobPhase::Stopping.as_str()
+        ],
+        |row| row.get(0),
+    )?;
     if active.agents.is_empty() {
         store::apply_over_empty(db, run, agents, &catalog, &store::ChangeActor::User)?;
+    } else if active_jobs == 0 {
+        // `profiles::configure` enforces an idle boundary (zero running/stopping jobs); apply
+        // explicit roster edits immediately so `start_runs` disarms removed default-on roles
+        // before the next producer event wakes them.
+        store::apply_configured(db, run, agents, &catalog, &store::ChangeActor::User)?;
     } else {
         store::stage(
             db,

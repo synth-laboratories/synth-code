@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import (
+    context_panel,
     permission_mode,
     slash,
     terminal_commands,
@@ -24,6 +25,7 @@ from .commands import (
     Action,
     AgentUi,
     Cancel,
+    Dock,
     Failed,
     FollowLink,
     Layout,
@@ -66,9 +68,10 @@ from .mention_completion import WorkspacePaths, mention_choices
 from .model_picker import ModelPicker, ServiceTierPicker
 from .notify import NotifyChange
 from .operator import operator
-from .panel_request import panel_requests, visible_monitor
+from .panel_request import HillclimbMonitorStrip, panel_requests, visible_monitor
 from .paste_blob import DraftBlobs, PasteBuffer, pending_draft_status, upload_blob
 from .permission_mode import PermissionMode
+from .rex_panel_count import RexPanelCount
 from .run_switch import RunSwitch
 from .skills_job import SkillsJob
 from .terminal_clipboard import Clipboard, TranscriptSelection
@@ -113,8 +116,8 @@ _REVISION_KEYS = {
 
 def terminal(
     screen, client, saved, save, workspace=None, *,
-    prompt=None, development=False, scrollback=None, after_first_paint=None,
-    trial_environ: Mapping[str, str],
+    prompt=None, development=False, after_first_paint=None,
+    trial_environ: Mapping[str, str], rex_server: str | None = None,
 ):
     inp = TerminalInput(sys.stdin.fileno())
     if client.viewer is None:
@@ -125,8 +128,8 @@ def terminal(
                 inp.external_wake = (fd,)
             return _terminal(
                 screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-                terminal_layout.header_version(development=development), scrollback, after_first_paint,
-                trial_environ=trial_environ,
+                terminal_layout.header_version(development=development), after_first_paint,
+                trial_environ=trial_environ, rex_server=rex_server,
             )
     finally:
         client.terminal_policy = None
@@ -135,28 +138,30 @@ def terminal(
 
 def _terminal(
     screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-    version_label, scrollback=None, after_first_paint=None, *, clipboard_factory=Clipboard,
+    version_label, after_first_paint=None, *, clipboard_factory=Clipboard,
     trial_environ: Mapping[str, str] = terminal_commands.NO_TRIAL_INPUTS,
+    rex_server: str | None = None,
 ):
     wake = inp.wake
     with client.subscribe(wake=wake, with_history=True) as subscription:
         return _run_terminal(
             screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-            version_label, subscription, wake, scrollback, after_first_paint,
-            clipboard_factory=clipboard_factory, trial_environ=trial_environ,
+            version_label, subscription, wake, after_first_paint,
+            clipboard_factory=clipboard_factory, trial_environ=trial_environ, rex_server=rex_server,
         )
 
 
 def _run_terminal(
     screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-    version_label, subscription, wake, scrollback=None, after_first_paint=None, *,
-    clipboard_factory=Clipboard, trial_environ: Mapping[str, str],
+    version_label, subscription, wake, after_first_paint=None, *,
+    clipboard_factory=Clipboard, trial_environ: Mapping[str, str], rex_server: str | None = None,
 ):
     def submit_waking(*args, **kwargs):
         return wake_after(submit(*args, **kwargs), wake)
 
     transcript_painted = False
     footer_accounting = FooterAccounting()
+    rex_panels = RexPanelCount() if client.viewer is None else None
     preview_worker = PreviewWorker(submit_waking)
     deliveries = ComposerDelivery(saved.get("pending_inputs", []), submit_waking)
     ui_jobs = UiWorker(submit_waking)
@@ -195,8 +200,9 @@ def _run_terminal(
 
     surfaces = TerminalSurfaces(
         client, wake, workspace=Path(workspace) if workspace else None, worker=ui_jobs,
-        subagents_pack=pack,
+        subagents_pack=pack, rex_server=rex_server,
     )
+    hillclimb_monitors = HillclimbMonitorStrip()
     viewport = TerminalViewport(journal, commands, surfaces)
     workspace_paths = WorkspacePaths(Path(workspace) if workspace else None)
 
@@ -212,6 +218,9 @@ def _run_terminal(
     selected = saved.get("event", 0)
     detail_offset = saved.get("detail_offset", 0)
     overlay = ""
+    last_workflow_inspection = ""
+    # `/context` rows docked above the composer; the transcript stays in view (`Dock`).
+    dock: Dock | None = None
     tool_overlay = False
     saved_operation = saved.get("operation")
     operation = saved_operation or uuid4().hex
@@ -234,10 +243,6 @@ def _run_terminal(
             draft, caret = prompt, len(prompt)
             status = pending_draft_status(error)
         selected, trace, follow = 0, False, True
-
-    def detach():
-        if scrollback is not None:
-            scrollback.capture(journal, commands, panes.core_width)
 
     def remember_command():
         """One record per authored command: a kept draft retried under the same operation updates it."""
@@ -273,7 +278,10 @@ def _run_terminal(
 
     def apply_result(result):
         """Apply a registry command's typed result to the view; returns the status row."""
-        nonlocal overlay, selected, detail_offset, trace, follow
+        nonlocal overlay, selected, detail_offset, trace, follow, dock
+        if isinstance(result, Dock):
+            dock = result
+            return ""
         if isinstance(result, Overlay):
             overlay, selected, detail_offset = result.text, 0, 0
             return ""
@@ -304,7 +312,10 @@ def _run_terminal(
             trace, follow, overlay, selected = True, True, "", 0
         elif result is View.BACK:
             trace, follow, overlay, selected = False, True, "", 0
+            panels.open(None)
         return status
+
+    glyph_preview = surfaces.glyph_preview
 
     def input_stack():
         """This key's owners, innermost first (SYN-6439)."""
@@ -317,7 +328,9 @@ def _run_terminal(
             InputOwner.GROUP_FOCUS: surfaces.group_focus is not None,
             InputOwner.PICKER: active_mode is not None,
             InputOwner.COMPLETIONS: bool(choices) and not dismissed,
+            InputOwner.GLYPH_PREVIEW: bool(glyph_preview.opened or glyph_preview.focus),
             InputOwner.OVERLAY: bool(overlay) and not tool_overlay and overlay_command != "Job",
+            InputOwner.DOCK: dock is not None,
             InputOwner.APPROVAL: (
                 not draft and focused is not None and inline_visible
                 and shown_card == (focused.effect, focused.digest)
@@ -332,7 +345,7 @@ def _run_terminal(
     def close_owner(owner, *, interrupt=False):
         """Close one popup or view; ``owner`` comes from ``input_stack()``."""
         nonlocal overlay, overlay_command, tool_overlay, followed_job, tray_selection
-        nonlocal stop_candidate, active_mode, dismissed, selected, trace, follow
+        nonlocal stop_candidate, active_mode, dismissed, selected, trace, follow, dock
         if owner is InputOwner.SELECTION:
             selection.clear()
         elif owner is InputOwner.TOOL_DETAIL:
@@ -349,8 +362,12 @@ def _run_terminal(
             active_mode = terminal_modes.back(active_mode, finish_picker, cancel=interrupt)
         elif owner is InputOwner.COMPLETIONS:
             dismissed = True
+        elif owner is InputOwner.GLYPH_PREVIEW:
+            glyph_preview.close()
         elif owner is InputOwner.OVERLAY:
             overlay, overlay_command = "", ""
+        elif owner is InputOwner.DOCK:
+            dock = None
         elif owner is InputOwner.PANEL:
             panels.back()
         elif owner is InputOwner.EVENT_DETAIL:
@@ -438,6 +455,8 @@ def _run_terminal(
             viewport.invalidate()
         cursor, profile, profile_revision = journal.cursor, journal.profile, journal.profile_revision
         shown_monitor = visible_monitor(client, journal.workflow)
+        if journal.workflow is None:
+            shown_monitor = hillclimb_monitors.update(client, cursor, surfaces.host.layout.mounts)
         view = max(1, view - bool(shown_monitor))
         current_turn = live.current(submitted_turn)
         typed_ahead = type_ahead.entries(
@@ -446,7 +465,13 @@ def _run_terminal(
         )
         typed_rows = type_ahead_rows(typed_ahead)
         view = max(1, view - len(typed_rows))
+        docked = (
+            context_panel.fit(dock.render(content_width), view - context_panel.TRANSCRIPT_ROWS_MIN)
+            if dock is not None else []
+        )
+        view = max(1, view - len(docked))
         agent_binding, side_binding = journal.model_bindings({})
+        side_models = journal.side_model_bindings()
         shown = journal.inspect(selected, submit_waking)
         if completion_draft != draft:
             completion_draft, completion_index, dismissed = draft, 0, False
@@ -467,7 +492,7 @@ def _run_terminal(
             else None
         )
         offset = viewport.update(
-            panes, view, offset, follow=follow, trace=trace, side_binding=side_binding,
+            panes, view, offset, follow=follow, trace=trace, side_models=side_models,
             active_approval=active_approval,
         )
         projected, side = viewport.projected, viewport.side_rows
@@ -481,13 +506,21 @@ def _run_terminal(
             overlay, overlay_command, tool_overlay = "", "", False
         ui_clear = not (overlay or shown or surfaces.approval_pending or active_mode or
                         choices or picker)
+        glyph_permitted = ui_clear and not (
+            draft or panes.side_only or panels.group or trace or stop_candidate is not None
+            or paste_buffer is not None or surfaces.agent_ui.pending is not None or agent_ui == "off"
+        )
+        glyph_preview.reconcile(permitted=glyph_permitted)
         mounted_side, mounted_inline, agent_prompt, shown_card = surfaces.compose_frame(
             width, panes, view, legacy=panels.group is not None, protected=not ui_clear,
             inspecting=bool(overlay or shown or choices or picker or panes.side_only),
-            allow_agent=ui_clear and agent_ui != "off",
+            allow_agent=ui_clear and agent_ui != "off" and glyph_preview.opened is None,
             stop_pending=stop_candidate is not None, timeline=journal.timeline,
-            current_turn=current_turn, live=live,
+            current_turn=current_turn, live=live, draft_active=bool(draft),
         )
+        if glyph_permitted and surfaces.host.focus is None and tray_selection is None and surfaces.group_focus is None:
+            mounted_side = glyph_preview.decorate(mounted_side)
+            mounted_inline = glyph_preview.decorate(mounted_inline)
         view = max(1, view - len(mounted_inline))
         panels.offset = min(panels.offset, max(0, len(side) - view))
         end_offset = max(0, len(projected) - view)
@@ -506,22 +539,27 @@ def _run_terminal(
         )
         body, visible_groups, visible_tools = visible.rows, visible.groups, visible.tools
         detail_offset = visible.detail_offset
-        mode = "Event detail" if shown else "Journal" if trace else ""
+        mode = "Event detail · /back" if shown else "Journal · /back" if trace else ""
+        if glyph_preview.opened:
+            body = glyph_preview.rows(view, content_width)
+            visible_groups, visible_tools = {}, {}
         selection_frame = (offset, content_width)
         selectable = not (
             panes.side_only or overlay or shown or trace or panels.group or
             surfaces.approval_pending or active_mode is not None or picker or choices or draft
+            or glyph_preview.opened
         )
         if selectable:
             selection.paint(body, selection_frame)
         else:
             selection.clear()
         waiting_label = surfaces.approvals.waiting_label(current_turn) if current_turn else ""
+        applying_decision = bool(current_turn and surfaces.approvals.applying_decision(current_turn))
         frame_now = time.time()
         live_status = (
             live.status_line(
                 current_turn, waiting_for_approval=waiting_label, now=frame_now,
-            ) if current_turn and not (picker or choices) else ""
+            ) if current_turn and not (picker or choices or applying_decision) else ""
         )
         window = terminal_layout.follow_window(len(projected), view, offset, follow=follow)
         if indicator := window.new_rows_indicator():
@@ -539,10 +577,12 @@ def _run_terminal(
             profile, journal.models, live.active.get(current_turn), workspace, accounting,
             status=turn_status(
                 live, current_turn, journal.timeline,
-                awaiting_approval=bool(current_turn and surfaces.approvals.waiting_label(current_turn)),
+                awaiting_approval=bool(waiting_label), applying_decision=applying_decision,
                 connection=journal.connection,
+                delivery_gaps=journal.delivery_gaps,
             ),
             now=frame_now,
+            rex_panels=rex_panels.update(client, submit_waking, time.monotonic()) if rex_panels else None,
         )
         inline_visible = terminal_layout.draw(
             screen,
@@ -560,15 +600,20 @@ def _run_terminal(
             panes=panes,
             side=side if panels.group else mounted_side,
             side_offset=panels.offset if panels.group else 0,
+            roster=panels.roster_rows(panes.side_width, side_models)
+            if panes.side_start is not None and not panels.group and ui_clear else (),
             panel_title=panels.title() if panels.group else "Views",
             mounted_inline=mounted_inline,
 
             panel_group=panels.group,
             subagents=panels.subagent_summary(),
-            summary=terminal_layout.side_footer_summary(viewport.summary, client.edition, pack()),
+            summary=(
+                "" if journal.history_at is None
+                else terminal_layout.side_footer_summary(panels.side_summary(), client.edition, pack())
+            ),
             picker=picker,
             workflow=shown_monitor,
-            recipient=live_status, tray=tray, type_ahead=typed_rows, footer=footer,
+            recipient=live_status, tray=tray, type_ahead=typed_rows, dock=docked, footer=footer,
             choices=choices,
             completion_index=completion_index,
             cache=frame_cache,
@@ -576,6 +621,10 @@ def _run_terminal(
             rex_tools=surfaces.rex_tools,
             visible_tools=visible_tools,
         )
+        glyph_preview.observe_paint([
+            *(mounted_side[:panes.capacity] if panes.side_start is not None and not panels.group else ()),
+            *(mounted_inline if inline_visible else ()),
+        ] if glyph_permitted else ())
         if inline_visible:
             approval_grace.observe(shown_card)
         if transcript_painted:
@@ -592,6 +641,7 @@ def _run_terminal(
         deadlines = (
             decoder.timeout_ms(now), deliveries.timeout_ms(now),
             footer_accounting.wait_ms(now, read_accounting),
+            rex_panels.wait_ms(now) if rex_panels else None,
             1000 if tray and any(job.started_at_ns is not None for job in jobs) else None,
             surfaces.live_timeout_ms(now),
             footer.status.next_tick_ms(footer.now),
@@ -613,7 +663,7 @@ def _run_terminal(
                 if paste_origin is not None:
                     draft, caret, operation = paste_origin
                 store_view()
-                return detach()
+                return None
             if kind is InputEventKind.RESIZE:
                 sz = inp.window_size()
                 if sz is not None:
@@ -622,8 +672,12 @@ def _run_terminal(
                     curses.update_lines_cols()
                 force_redraw = True
                 shown_card = painted_stop = agent_prompt = None
+                glyph_preview.observe_paint(())
                 continue
             if kind in (InputEventKind.WHEEL_UP, InputEventKind.WHEEL_DOWN):
+                if glyph_preview.opened:
+                    glyph_preview.navigate(kind, stroke, permitted=glyph_permitted)
+                    continue
                 step = -3 if kind is InputEventKind.WHEEL_UP else 3
                 if panes.side_start is not None and stroke >= panes.side_start:
                     terminal_layout.move_panel(panels, side, view, step)
@@ -635,7 +689,10 @@ def _run_terminal(
                     if step < 0 and offset == 0:
                         journal.request_earlier(submit_waking)
                 continue
+            if glyph_preview.opened and kind in (InputEventKind.PASTE_MODE, InputEventKind.PASTE_CANCEL):
+                continue
             if kind is InputEventKind.PASTE_MODE:
+                glyph_preview.focus = None
                 paste_origin = (draft, caret, operation) if stroke else None
                 if not stroke and paste_buffer is not None and active_mode is None:
                     panels.focused = False
@@ -662,7 +719,7 @@ def _run_terminal(
                     # Nothing left to unwind: a second Ctrl+C inside the window detaches.
                     if exit_confirm.press():
                         store_view()
-                        return detach()
+                        return None
                     status = EXIT_CONFIRM_HINT
                     continue
                 if target is InputOwner.TURN:
@@ -687,7 +744,7 @@ def _run_terminal(
                         draft, caret, selected, offset, follow, detail_offset, panels.group
                     ) != prior or len(commands) != command_count:
                         store_view()
-                    return detach()
+                    return None
                 # Esc closes the innermost owner and never detaches.
                 target = input_stack().escape()
                 if target is InputOwner.DRAFT:
@@ -696,6 +753,14 @@ def _run_terminal(
                     status = "Ctrl+D or /exit detaches"
                 else:
                     close_owner(target)
+                continue
+            if glyph_preview.navigate(
+                kind, stroke, permitted=(
+                    glyph_permitted and not draft and not selection.rows
+                    and tray_selection is None and surfaces.group_focus is None
+                    and surfaces.host.focus is None
+                ),
+            ):
                 continue
             if kind is InputEventKind.PASTE_TEXT:
                 if paste_buffer is not None:
@@ -732,6 +797,9 @@ def _run_terminal(
                     if active_mode is None and not panels.focused
                     else []
                 )
+            if key == curses.KEY_F6 and last_workflow_inspection and active_mode is None:
+                overlay, overlay_command, detail_offset = last_workflow_inspection, "Workflow inspection", 0
+                continue
             if key == 12:
                 force_redraw = True
                 continue
@@ -897,7 +965,7 @@ def _run_terminal(
                 direction = 1 if key == curses.KEY_NPAGE else -1
                 terminal_layout.move_panel(panels, side, view, direction * view)
             elif key == 4:
-                return detach()
+                return None
             elif (edited := ux.composer_key(key, draft)) is not None:
                 if edited.draft != draft:
                     draft, caret, operation = edited.draft, len(edited.draft), uuid4().hex
@@ -948,6 +1016,8 @@ def _run_terminal(
                     operation = uuid4().hex
                 try:
                     slash_command = is_slash_command(draft)
+                    # Any submitted input replaces an open `/context` dock.
+                    dock = None
                     outcome = None
                     old_pending = pending
                     if not slash_command:
@@ -961,12 +1031,14 @@ def _run_terminal(
                     else:
                         command = slash.resolve(draft, client.edition, pack())
                         result = slash.dispatch(command, client)
+                        if command.name == "workflow" and isinstance(result, Overlay):
+                            last_workflow_inspection = result.text
                         if result is Action.DETACH:
                             remember_command()
                             draft, caret = "", 0
                             operation = uuid4().hex
                             store_view()
-                            return detach()
+                            return None
                         if not isinstance(result, (Overlay, FollowLink)):
                             overlay, selected = "", 0
                         if isinstance(result, AgentUi):
@@ -982,7 +1054,7 @@ def _run_terminal(
                                 else journal.research_link(shown, result.link.value)
                             )
                             detail_offset = 0
-                        elif isinstance(result, (Overlay, StatusRow, View, Layout, Panel, SelectEvent, NotifyChange)):
+                        elif isinstance(result, (Overlay, Dock, StatusRow, View, Layout, Panel, SelectEvent, NotifyChange)):
                             status = apply_result(result)
                         elif result is Action.PICKER:
                             active_mode, status, outcome = terminal_modes.open_picker(

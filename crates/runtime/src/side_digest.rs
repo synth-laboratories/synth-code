@@ -1,11 +1,11 @@
 //! A side agent's journal digest since its checkpoint (SIDE_AGENTS_SPEC.md §3.1, SYN-6426).
 //!
 //! The digest is typed run facts for one agent: other roles' turns and outcomes, tool
-//! calls, job facts and failures since the agent's checkpoint (its last settled turn),
-//! plus current state: pending approvals, spend, monitors and their recent fires, and
-//! the agent's previous notes. Its content hash is stable: positions (`since_seq`,
-//! `through_seq`) and the agent's own notes are outside it, so a quiet journal hashes
-//! the same at every heartbeat.
+//! calls, job facts and failures, and recent source facts since the agent's checkpoint
+//! (its last settled turn), plus current state: pending approvals, spend, monitors and
+//! their recent fires, and the agent's previous notes. Its content hash is stable: positions
+//! (`since_seq`, `through_seq`) and the agent's own notes are outside it, so a quiet journal
+//! hashes the same at every heartbeat.
 //!
 //! Which agents get a digest and which may skip is profile data: the context recipe
 //! item [`DIGEST_ITEM`] and the wake policy's `skip_when_unchanged` ([`gate`]).
@@ -15,6 +15,8 @@ pub(crate) mod gate;
 pub(crate) mod spend;
 #[cfg(test)]
 mod tests;
+
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,10 @@ pub(crate) const CORE_ROLE: &str = "core";
 pub(crate) const GOAL_BYTES_MAX: usize = engine_core::limits::SIDE_DIGEST_GOAL_BYTES_MAX;
 /// Final text bytes per turn row (limits.toml `rust_side_digest_turn_text_bytes_max`).
 pub(crate) const TURN_TEXT_BYTES_MAX: usize = engine_core::limits::SIDE_DIGEST_TURN_TEXT_BYTES_MAX;
+/// Maximum recent `source.fact` summaries carried in one digest window (SYN-6640).
+pub(crate) const SOURCE_FACTS_MAX: usize = 16;
+/// Maximum distinct unmeasured field counts kept per `source.fact` summary (SYN-6640).
+pub(crate) const SOURCE_FACT_FIELDS_MAX: usize = 8;
 
 /// Text cut to a byte bound on a char boundary; `truncated` says the source was longer.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -227,6 +233,31 @@ pub(crate) struct MonitorFire {
     pub(crate) key: String,
 }
 
+/// Bounded summary of a `source.fact` journal entry in the window (SYN-6640).
+///
+/// Explicit JSON `null` values and keys omitted relative to peer object rows are counted as
+/// unmeasured — never coerced to `0.0`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct SourceFactRow {
+    pub(crate) seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dialect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) row_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unmeasured_fields: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fields_truncated: bool,
+}
+
 /// The agent's previous review notes.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -248,7 +279,8 @@ pub(crate) struct Content {
     pub(crate) budget: BudgetState,
     pub(crate) monitors: Vec<MonitorRow>,
     pub(crate) monitor_fires: Vec<MonitorFire>,
-    /// Any list hit [`DIGEST_ROWS_MAX`]; page the rest with `read_journal`.
+    pub(crate) source_facts: Vec<SourceFactRow>,
+    /// Any list hit its digest row bound; page the rest with `read_journal`.
     pub(crate) truncated: bool,
 }
 
@@ -261,6 +293,7 @@ impl Content {
             jobs: Vec::new(),
             failures: Vec::new(),
             monitor_fires: Vec::new(),
+            source_facts: Vec::new(),
             truncated: false,
             ..self.clone()
         }

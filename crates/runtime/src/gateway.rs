@@ -6,7 +6,14 @@ use serde::Serialize;
     reason = "the gateway carries serialized request replies to the Unix socket"
 )]
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixStream, unix::OwnedWriteHalf},
@@ -76,6 +83,9 @@ pub(crate) struct Described {
     runtime_sha256: &'static str,
     #[serde(rename = "agentActions")]
     agent_actions: crate::research_actions::Capabilities,
+    /// Pid, clients, idle time and work in flight, so a client can list and stop runtimes (SYN-6658).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<crate::runtime_idle::Lifecycle>,
 }
 
 static RUNTIME_SHA256: std::sync::OnceLock<std::result::Result<String, String>> =
@@ -103,13 +113,20 @@ pub(crate) struct Subscribed {
     after: u64,
 }
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 struct Gateway {
+    connection_id: u64,
+    /// Set once the peer sends anything but `describe`. A describe-only probe (`synth-code
+    /// runtimes`, the session-start notice) is not a client and must not restart the idle clock.
+    client: Arc<AtomicBool>,
     actor: Journal,
     scoped: bool,
     runs: RunSupervisors,
     live: LiveRetries,
     hints: CommitHints,
+    bootstrap_done: tokio::sync::watch::Receiver<bool>,
 }
 
 pub(crate) async fn serve(
@@ -119,17 +136,23 @@ pub(crate) async fn serve(
     runs: RunSupervisors,
     live: LiveRetries,
     hints: CommitHints,
-) {
+    bootstrap_done: tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let client = Arc::new(AtomicBool::new(false));
     let gateway = Gateway {
+        connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+        client: client.clone(),
         actor,
         scoped,
         runs,
         live,
         hints,
+        bootstrap_done,
     };
     if let Err(error) = gateway.connect(stream).await {
         eprintln!("gateway_connection_closed: {error}");
     }
+    client.load(Ordering::Relaxed)
 }
 
 impl Gateway {
@@ -141,7 +164,10 @@ impl Gateway {
         };
         if frame.version != 2 {
             let result = match frame.request {
-                Ok((_, Incoming::Command(request))) => self.dispatch(request).await,
+                Ok((_, Incoming::Command(request))) => {
+                    self.note_client(matches!(request.command, Command::Describe));
+                    self.dispatch(request).await
+                }
                 Ok(_) => Err(invalid_request("legacy_command", FaultIds::default()).into()),
                 Err(error) => Err(error),
             };
@@ -209,6 +235,13 @@ impl Gateway {
         Ok(())
     }
 
+    /// Marks this connection a client unless the request was a `describe` probe.
+    fn note_client(&self, describe: bool) {
+        if !describe {
+            self.client.store(true, Ordering::Relaxed);
+        }
+    }
+
     async fn receive(
         &self,
         frame: Frame,
@@ -244,6 +277,7 @@ impl Gateway {
             let refusal = invalid_request("request_id_not_in_flight", FaultIds::default());
             return write(writer, command_reply(Some(id), Err(refusal.into()))).await;
         }
+        self.note_client(matches!(&request, Incoming::Command(command) if matches!(command.command, Command::Describe)));
         match request {
             Incoming::Gateway {
                 run,
@@ -319,7 +353,19 @@ impl Gateway {
         Ok(Subscribed { after }.into())
     }
 
-    async fn dispatch(&self, request: Request) -> Result<CommandReply> {
+    async fn dispatch(&self, mut request: Request) -> Result<CommandReply> {
+        match &mut request.command {
+            Command::SourceRegister(registration) => {
+                registration.connection_id = Some(self.connection_id);
+            }
+            Command::SourceFrame(frame) => {
+                frame.connection_id = Some(self.connection_id);
+            }
+            Command::SourceHealth(health) => {
+                health.connection_id = Some(self.connection_id);
+            }
+            _ => {}
+        }
         if self.scoped || request.viewer.is_some() {
             check_scope(
                 &request.run,
@@ -351,7 +397,11 @@ impl Gateway {
             return Err(invalid_request("surface_protocol_v2", run_ids(&request.run)).into());
         }
         if let Command::Describe = request.command {
-            return describe();
+            return describe(crate::runtime_idle::lifecycle().await);
+        }
+        if !*self.bootstrap_done.borrow() {
+            let mut wait = self.bootstrap_done.clone();
+            let _ = wait.wait_for(|done| *done).await;
         }
         if let Command::SourceSnapshot(lookup) = &request.command {
             let source = lookup.source.clone();
@@ -370,6 +420,19 @@ impl Gateway {
                 }
             });
             return Ok(snapshot.into());
+        }
+        if let Command::GetInputResult { .. } = &request.command {
+            let run = request.run.clone();
+            let reply = call(&self.actor, Dispatch::Request(request), false).await?;
+            let CommandReply::InputResult(mut receipt) = reply else {
+                anyhow::bail!("invalid_input_result_reply");
+            };
+            if !receipt.has_result()
+                && let Some(turn) = receipt.admitted_turn()
+            {
+                receipt.attempt_state = self.live.retry_status(&run, turn)?;
+            }
+            return Ok(receipt.into());
         }
         let turn = match &request.command {
             Command::Turn { id, .. } => Some((request.run.clone(), id.clone())),
@@ -556,12 +619,13 @@ fn initialize(client_version: &str, capabilities: &[String], scoped: bool) -> Re
     .into())
 }
 
-fn describe() -> Result<CommandReply> {
+fn describe(lifecycle: Option<crate::runtime_idle::Lifecycle>) -> Result<CommandReply> {
     Ok(Described {
+        lifecycle,
         versions: [1, 2],
         retention: "local_until_removed",
         target: std::env::current_dir()?,
-        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","initialize","subscribe","ui_manage","source.register","glyph.register","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority"],
+        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority"],
         plugins: &["research","memory","skills","swarms","hillclimb"],
         manifests: [hillclimb::manifest()],
         capabilities: composition::installed_capabilities(),
@@ -722,7 +786,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let expected = format!("{:x}", Sha256::digest(std::fs::read(std::env::current_exe()?)?));
         assert_eq!(runtime_sha256()?, expected);
-        let reply = response(describe());
+        let reply = response(describe(None));
         assert_eq!(reply["result"]["runtimeSha256"], expected.as_str());
         Ok(())
     }

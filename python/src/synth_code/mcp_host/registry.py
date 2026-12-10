@@ -16,6 +16,7 @@ Workspace enablement and per-role grants live in `<workspace>/synth-code.toml` (
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tomllib
@@ -82,18 +83,27 @@ class CatalogEntry:
     always_show: tuple[str, ...] = ()
 
 
+SUPPORTED_TRANSPORTS: Final = frozenset({"streamable_http", "stdio"})
+
+
 @dataclass(frozen=True, slots=True)
 class ServerDef:
     id: str
-    url: str
+    url: str = ""
     transport: str = "streamable_http"
     catalog: str | None = None
     scopes: str | None = None
     client_id: str | None = None
     callback_port: int | None = None
+    argv: tuple[str, ...] = ()
+    env_map: tuple[str, ...] = ()
+    account: str | None = None
+    sandbox: bool = True
 
     @property
     def identity(self) -> str:
+        if self.transport == "stdio":
+            return "stdio:" + json.dumps(list(self.argv), separators=(",", ":"), ensure_ascii=True)
         return self.url
 
 
@@ -154,6 +164,10 @@ class Home:
     def state(self) -> Path:
         return self.root / "state"
 
+    @property
+    def admin_policy(self) -> Path:
+        return self.root / "admin_policy.toml"
+
     def private_dir(self, path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
         os.chmod(path, DIR_MODE)
@@ -201,19 +215,50 @@ def _check_id(server_id: str) -> None:
 
 
 def load(home: Home, server_id: str) -> ServerDef:
+    from .stdio_sandbox import validate_argv, validate_env_map
+
     _check_id(server_id)
     path = home.servers / f"{server_id}.toml"
     if not path.is_file():
         raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"no server {server_id!r}; run `synth-code mcp add`")
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    transport = raw.get("transport", "streamable_http")
+    if transport not in SUPPORTED_TRANSPORTS:
+        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"unsupported transport {transport!r}")
+    sandbox = raw.get("sandbox", True)
+    if type(sandbox) is not bool:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'sandbox' must be bool")
+    account = raw.get("account")
+    if account is not None and (not isinstance(account, str) or not account.strip()):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'account' must be a non-empty string")
+    if transport == "stdio":
+        raw_argv = raw.get("argv")
+        if not isinstance(raw_argv, list):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"stdio server {server_id!r} requires list 'argv'")
+        argv = validate_argv(tuple(raw_argv))
+        raw_env = raw.get("env_map", [])
+        if not isinstance(raw_env, list):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"stdio server {server_id!r} field 'env_map' must be a list")
+        env_map = validate_env_map(tuple(raw_env))
+        url = ""
+    else:
+        url = raw.get("url", "")
+        if not isinstance(url, str) or not url:
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} requires 'url'")
+        argv = ()
+        env_map = ()
     return ServerDef(
         id=server_id,
-        url=raw["url"],
-        transport=raw.get("transport", "streamable_http"),
+        url=url,
+        transport=transport,
         catalog=raw.get("catalog"),
         scopes=raw.get("scopes"),
         client_id=raw.get("client_id"),
         callback_port=raw.get("callback_port"),
+        argv=argv,
+        env_map=env_map,
+        account=account,
+        sandbox=sandbox,
     )
 
 
@@ -224,25 +269,45 @@ def all_servers(home: Home) -> list[ServerDef]:
 
 
 def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, (tuple, list)):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     text = str(value)
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def save(home: Home, server: ServerDef) -> Path:
+    from .stdio_sandbox import validate_argv, validate_env_map
+
     _check_id(server.id)
-    if not server.url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-        raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, "server URL must be https (or loopback http)")
+    if server.transport not in SUPPORTED_TRANSPORTS:
+        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"unsupported transport {server.transport!r}")
+    if server.transport == "stdio":
+        argv = validate_argv(server.argv)
+        env_map = validate_env_map(server.env_map)
+        fields: dict[str, object] = {
+            "transport": server.transport,
+            "argv": argv,
+            "env_map": env_map if env_map else None,
+            "catalog": server.catalog,
+            "sandbox": server.sandbox if not server.sandbox else None,
+        }
+    else:
+        if not server.url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, "server URL must be https (or loopback http)")
+        fields = {
+            "url": server.url,
+            "transport": server.transport,
+            "catalog": server.catalog,
+            "scopes": server.scopes,
+            "client_id": server.client_id,
+            "callback_port": server.callback_port,
+            "account": server.account,
+        }
     home.private_dir(home.servers)
-    fields = {
-        "url": server.url,
-        "transport": server.transport,
-        "catalog": server.catalog,
-        "scopes": server.scopes,
-        "client_id": server.client_id,
-        "callback_port": server.callback_port,
-    }
     body = "".join(f"{k} = {_toml_value(v)}\n" for k, v in fields.items() if v is not None)
     path = home.servers / f"{server.id}.toml"
     tmp = path.with_suffix(".tmp")

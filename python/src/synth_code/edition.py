@@ -21,6 +21,7 @@ __all__ = [
     "EDITION_FIELD",
     "FEATURE_MODULES",
     "FEATURE_SKILL_ACTIONS",
+    "HILLCLIMB_AR_PANELS",
     "PUBLIC_FEATURE_SLASH_COMMANDS",
     "PUBLIC_HIDDEN_COMMANDS",
     "PUBLIC_PACK_COMMANDS",
@@ -32,6 +33,7 @@ __all__ = [
     "EditionUnavailable",
     "EditionUnknown",
     "Feature",
+    "HillclimbArPanels",
     "QualificationTwinRefused",
     "SubagentsPack",
     "auto_approve_available",
@@ -70,6 +72,7 @@ BETA_ENV_SWITCHES = frozenset(
         # Parent key that mints one approved Hillclimb launch's scoped grant (launch_grant.py).
         "SYNTH_CODE_SHOAL_PARENT_KEY_FILE",
         "SYNTH_CODE_INFERENCE_CHECKPOINT",
+        "SYNTH_CODE_INFERENCE_EFFORT",
         "SYNTH_CODE_CUSTOMER_KEY",
         "SYNTH_CODE_SWARMS_FIXTURE_ORIGIN",
         "SYNTH_CODE_HOSTED_ROUTE",
@@ -156,6 +159,7 @@ class Feature(StrEnum):
     """Beta-only surfaces whose modules the public export omits."""
 
     RESEARCH = "research"
+    REVIEW_WORKFLOW = "review_workflow"
     CAMPAIGN = "campaign"
     ITERATION = "iteration"
     HOSTED_SERVICES = "hosted_services"
@@ -165,12 +169,14 @@ class Feature(StrEnum):
     PLUGINS = "plugins"
     MEMORY = "memory"
     MCP = "mcp"  # lane:mcphost
+    SIDE_AGENTS_MCP = "side_agents_mcp"
 
 
 # The only place the terminal names a module the public export excludes. Every use goes
 # through require_feature, so the export refuses with a typed error, never ImportError.
 FEATURE_MODULES: dict[Feature, str] = {
     Feature.RESEARCH: f"{__package__}.research_cli",
+    Feature.REVIEW_WORKFLOW: f"{__package__}.review_workflow",
     Feature.CAMPAIGN: f"{__package__}.campaign",
     Feature.ITERATION: f"{__package__}.iteration",
     Feature.HOSTED_SERVICES: f"{__package__}.services",
@@ -186,6 +192,7 @@ FEATURE_MODULES: dict[Feature, str] = {
     # Memory v0.1 (SYN-6247): local memory plus the Pressure and Tanha packs' CLIs.
     Feature.MEMORY: f"{__package__}.memory",
     Feature.MCP: f"{__package__}.mcp_host",  # lane:mcphost
+    Feature.SIDE_AGENTS_MCP: f"{__package__}.side_agents_mcp",
 }
 
 
@@ -211,8 +218,12 @@ class EditionUnavailable(RuntimeError):
 # and refuse typed.
 PUBLIC_FEATURES: frozenset[Feature] = frozenset(
     {
+        Feature.HOSTED_ARTIFACTS,  # release:artifactory
+        Feature.MEMORY,  # release:memory
         Feature.MULTI_AGENT,  # release:subagents
         Feature.MCP,  # release:mcp
+        Feature.SIDE_AGENTS_MCP,  # release:side_agents_mcp
+        Feature.REVIEW_WORKFLOW,  # release:review_workflow
     }
 )
 
@@ -267,11 +278,15 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
 # (edition_unavailable) before any of the feature's modules is imported.
 FEATURE_COMMANDS: dict[str, Feature] = {
     "swarm-start": Feature.HOSTED_SERVICES,
+    "review-workflow": Feature.REVIEW_WORKFLOW,
+    "review-selection": Feature.REVIEW_WORKFLOW,
     "publish": Feature.HOSTED_ARTIFACTS,
     "pin": Feature.HOSTED_ARTIFACTS,
     "artifact": Feature.HOSTED_ARTIFACTS,
     "share": Feature.HOSTED_ARTIFACTS,
     "unshare": Feature.HOSTED_ARTIFACTS,
+    "archive-artifact": Feature.HOSTED_ARTIFACTS,
+    "restore-artifact": Feature.HOSTED_ARTIFACTS,
     "swarm-file": Feature.HOSTED_SERVICES,
     "swarm-result": Feature.HOSTED_SERVICES,
     "index": Feature.INDEX,
@@ -282,6 +297,8 @@ FEATURE_COMMANDS: dict[str, Feature] = {
     "pressure": Feature.MEMORY,
     "tanha": Feature.MEMORY,
     "mcp": Feature.MCP,  # lane:mcphost
+    "serve-mcp": Feature.SIDE_AGENTS_MCP,
+    "verify-draft": Feature.SIDE_AGENTS_MCP,
 }
 
 # `skill` actions that exist only where their feature is available: help and completions
@@ -371,9 +388,25 @@ class SubagentsPack(StrEnum):
         return cls.OFF
 
 
+# The Hillclimb AR panels (AR single, AR swarm, Temper strip and watchers, AR summary and
+# lanes) ship in v0.0.4, not v0.0.3 (owner ruling 12-07). Their code and tests stay; with the
+# switch off a build neither lists, renders, nor attaches them, while launches keep sending
+# `--experimental` for AR runs. A code constant, not an env or profile switch: flip it to ON
+# for v0.0.4. Tests pass the value as a typed argument (`synth_code_plugins.hillclimb.build_pack`).
+class HillclimbArPanels(StrEnum):
+    OFF = "off"
+    ON = "on"
+
+
+HILLCLIMB_AR_PANELS = HillclimbArPanels.OFF
+
 # Slash commands the public edition shows only where their release feature ships: a release
 # scope that drops the feature removes its PUBLIC_FEATURES line, which hides the command.
-PUBLIC_FEATURE_SLASH_COMMANDS: dict[str, Feature] = {"mcp": Feature.MCP}
+PUBLIC_FEATURE_SLASH_COMMANDS: dict[str, Feature] = {
+    "mcp": Feature.MCP,
+    "save-workflow": Feature.REVIEW_WORKFLOW,
+    "workflow": Feature.REVIEW_WORKFLOW,
+}
 
 
 def command_available(name: str, edition: Edition, pack: SubagentsPack = SubagentsPack.OFF) -> bool:

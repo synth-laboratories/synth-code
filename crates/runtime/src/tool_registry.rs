@@ -55,6 +55,12 @@ pub(crate) enum ToolRefusalCode {
     ToolNotGranted,
     /// A `notify_user` text is empty, multi-line, or over the message bound.
     NoticeTextInvalid,
+    /// An `hc://` evidence citation (in a notice, or `hillclimb_evidence`'s `ref`) does not parse
+    /// (`agent_tools/evidence_ref.rs` `EvidenceRefError`).
+    EvidenceRefInvalid,
+    /// The cited or requested Hillclimb run is not the run this Synth Code run is bound to
+    /// (Hillclimb MCP `run_out_of_scope`), or no run is bound.
+    RunOutOfScope,
     /// §0.1: the caller's agent entry does not grant this `agent_*` change (self only unless
     /// `revise_others`; callers without an entry change nothing).
     AgentChangeNotGranted,
@@ -66,12 +72,19 @@ pub(crate) enum ToolRefusalCode {
     MemoryAdoptRefused,
     /// `memory_read` names a source whose pack is not enabled in this run.
     MemoryPackDisabled,
+    /// A `research_record_*` tool call was refused by store containment, runtime bounds, or schema/log validation (SYN-6638).
+    ResearchRecordRefused,
     /// `enable_pack` named a pack outside the bundled backend packs.
     PackUnknown,
     /// `enable_pack` named a pack not shipped in this edition or release scope.
     PackUnavailable,
     /// A pack-backed action was called before its pack was enabled and materialized.
     PackNotEnabled,
+    /// `read_guide` named no shipped guide; the refusal's cause lists the valid names.
+    GuideUnknown,
+    /// `read_guide` named an operator guide (owner commands core is not offered); the cause
+    /// names the guide's audience and lists the agent guides core can read.
+    GuideOperatorOnly,
     /// The tool is advertised but this runtime cannot execute it yet.
     ToolUnavailable,
     /// `set_workflow_status` asked for `wake_on_settled`, which no Temper path schedules yet.
@@ -96,6 +109,10 @@ pub(crate) enum ToolRefusalCode {
     EffectDeliveryRefused,
     /// The research adapter refused the approved effect; the output's `refusal` says why. // lane:refusecause
     ResearchEffectRefused,
+    /// `read_file` named a `.env` / `.env.*` file: credentials cross by name only (`credential_list`). // lane:scriptlaunch
+    CredentialFileRefused,
+    /// `script_result` named a stream no `script_launch` of this run registered. // lane:scriptlaunch
+    ScriptResultUnknownStream,
     /// A workspace or effect refusal from the file or effect authority.
     #[serde(untagged)]
     Domain(DomainRefusalCode),
@@ -226,11 +243,46 @@ struct CreateArgs {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplaceArgs {
-    path: String,
-    content: String,
-    before: String,
+#[serde(untagged, deny_unknown_fields)]
+enum ReplaceArgs {
+    Content {
+        path: String,
+        content: String,
+        before: String,
+        /// The model means to discard most of the file; skips the fragment guard.
+        #[serde(default)]
+        rewrite: Option<bool>,
+    },
+    Restore { path: String, restore_sha256: String, before: String },
+}
+
+/// Files shorter than this many non-blank lines are never treated as replaced by a fragment.
+const REPLACE_FRAGMENT_MIN_LINES: usize = 20;
+/// A replacement keeping fewer than one in this many of the file's non-blank lines is a fragment.
+const REPLACE_FRAGMENT_KEEP_DIVISOR: usize = 4;
+
+/// A `replace_file` whose content keeps almost none of the current file: a model that sent
+/// only its changed lines would wipe the file on approval (dspy-live-1209b `compile.py`, 4 of
+/// 62 lines kept, presented as "a one-line change"). Refused with the counts, before any card.
+/// Only judged against the revision the model read: a stale or invalid `before` is left to
+/// `propose`, whose revision refusal tells the model to read the file again.
+fn replace_fragment(path: &str, content: &str, before: &str) -> Option<crate::effect_refusal::EffectRefusal> {
+    let current = crate::files::read(path).ok().filter(|current| current.sha256 == before)?;
+    let old: Vec<&str> = current.content.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    if old.len() < REPLACE_FRAGMENT_MIN_LINES {
+        return None;
+    }
+    let new: std::collections::HashSet<&str> = content.lines().map(str::trim_end).collect();
+    let kept = old.iter().filter(|line| new.contains(*line)).count();
+    (kept * REPLACE_FRAGMENT_KEEP_DIVISOR < old.len()).then(|| crate::effect_refusal::EffectRefusal {
+        code: "replace_file_fragment".to_owned(),
+        stage: "tool_dispatch".to_owned(),
+        cause: format!(
+            "content becomes the whole of {path}, and it keeps {kept} of the file's {} non-blank lines. \
+             Send the complete new file with every line you keep; set rewrite to true only to discard the rest on purpose.",
+            old.len()
+        ),
+    })
 }
 
 /// One Responses function-tool definition.
@@ -309,6 +361,12 @@ impl ToolRegistry {
             .collect();
         tools.extend(self.lane_definitions(&granted)?);
         if crate::research_actions::is_core(tx, key)? {
+            if let Some(queue) = tools.iter_mut().find(|tool| tool.name == "queue_to")
+                && crate::profile_agents::store::active(tx, key.run)?.is_some_and(|set|
+                    set.agents.iter().any(|entry| entry.enabled && entry.name == "visualizer"))
+            {
+                queue.description = "Queue a message to a permitted role; sending to an enabled side agent queues the message and wakes it. Visualizer is enabled: send a panel request to role visualizer with the research question, source ID and supporting receipt. For an incoming Advisor panel request, use forward_message_seq with its agent.message sequence to preserve every citation. Attach the current researcher request in request so Visualizer knows which view to open.";
+            }
             tools.extend(crate::research_actions::definitions()?);
             tools.extend(crate::campaign_read::definition(tx, key.run)?); // lane:hcread
         }
@@ -397,14 +455,23 @@ impl ToolRegistry {
         step: &StepContext<'_>,
         call: &ToolCall<'_>,
     ) -> Result<ToolDispatch> {
-        if let Some((name, content)) = crate::research_actions::skill(call.name) {
+        if call.name == crate::guides::TOOL {
             if step.actor != "core" {
                 return Ok(refused(ToolRefusalCode::UnknownTool));
             }
-            if parse::<crate::research_actions::SkillArgs>(call.arguments).is_err() {
-                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            return crate::guides::read(transaction, step, call.arguments);
+        }
+        if call.name == crate::script_launch::CREDENTIAL_LIST { // lane:scriptlaunch
+            if step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
             }
-            return complete(&serde_json::json!({ "name": name, "content": content }));
+            return recover_refusal(crate::script_launch::credential_list(transaction, call.arguments));
+        }
+        if call.name == crate::script_result::TOOL { // lane:scriptlaunch
+            if step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return recover_refusal(crate::script_result::read(transaction, step.run, call.arguments));
         }
         if let Some(action) = crate::research_actions::for_tool(call.name) {
             if step.actor != "core" {
@@ -459,10 +526,7 @@ impl ToolRegistry {
             (_, "create_file") => parse(call.arguments).map(|args: CreateArgs| {
                 propose(transaction, step, call, Action::Create, args.path, args.content, None)
             }),
-            (_, "replace_file") => parse(call.arguments).map(|args: ReplaceArgs| {
-                let ReplaceArgs { path, content, before } = args;
-                propose(transaction, step, call, Action::Replace, path, content, Some(before))
-            }),
+            (_, "replace_file") => parse(call.arguments).map(|args| replace_file(transaction, step, call, args)),
             (_, name) => anyhow::bail!("tool_registry_missing_dispatch tool={name}"),
         };
         match outcome {
@@ -579,6 +643,9 @@ fn read_file(
     call: &ToolCall<'_>,
     path: &str,
 ) -> Result<ToolDispatch> {
+    if let Some(refusal) = crate::script_launch::credential_file_refusal(path) { // lane:scriptlaunch
+        return Ok(refused_with(ToolRefusalCode::CredentialFileRefused, refusal));
+    }
     if path.starts_with('/') {
         return match crate::files::inspect_external(path)? {
             crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
@@ -679,6 +746,45 @@ pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
     Ok(encoded)
 }
 
+fn replace_file(
+    transaction: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    args: ReplaceArgs,
+) -> Result<ToolDispatch> {
+    let (path, content, before) = match args {
+        ReplaceArgs::Content { path, content, before, rewrite } => {
+            if rewrite != Some(true) && let Some(refusal) = replace_fragment(&path, &content, &before) {
+                return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
+            }
+            (path, content, before)
+        }
+        ReplaceArgs::Restore { path, restore_sha256, before } => {
+            if !crate::research_actions::hex_digest(&restore_sha256, 64) {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            }
+            let mut statement = transaction.prepare(
+                r#"SELECT e.body FROM effects e JOIN file_actions f USING(run,id)
+                   WHERE e.run=?1 AND e.name=?2 AND e.phase='succeeded'
+                     AND f.action IN ('"create"','"replace"') ORDER BY e.cursor DESC"#,
+            )?;
+            let mut rows = statement.query(rusqlite::params![step.run, path])?;
+            let mut content = None;
+            while let Some(row) = rows.next()? {
+                let body: String = row.get(0)?;
+                if format!("{:x}", Sha256::digest(body.as_bytes())) == restore_sha256 {
+                    content = Some(body);
+                    break;
+                }
+            }
+            let content = content.ok_or_else(|| DomainRefusalCode::RecordedRevisionUnavailable
+                .required(None, "recorded_workspace_revision_exists"))?;
+            (path, content, before)
+        }
+    };
+    propose(transaction, step, call, Action::Replace, path, content, Some(before))
+}
+
 fn propose(
     transaction: &Transaction,
     step: &StepContext<'_>,
@@ -714,7 +820,7 @@ fn propose(
 
 const PATH_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#;
-const REPLACE_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"before":{"type":"string"}},"required":["path","content","before"],"additionalProperties":false}"#;
+const REPLACE_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"The complete new file. Every line not in content is deleted."},"before":{"type":"string"},"rewrite":{"type":["boolean","null"],"description":"true only when you mean to discard most of the existing file; otherwise null."}},"required":["path","content","before","rewrite"],"additionalProperties":false},{"type":"object","properties":{"path":{"type":"string"},"restore_sha256":{"type":"string"},"before":{"type":"string"}},"required":["path","restore_sha256","before"],"additionalProperties":false}]}"#;
 const DELEGATE_SCHEMA: &str = r#"{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string"},"goal":{"type":"string"}},"required":["id","goal"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"#;
 const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":["object","null"],"properties":{"text":{"type":"string"},"state":{"enum":["running","waiting","done","blocked"]},"watch":{"type":"array","items":{"type":"string"}},"wake_on_settled":{"type":"boolean"}},"required":["text","state","watch","wake_on_settled"],"additionalProperties":false}},"required":["status"],"additionalProperties":false}"#;
 const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
@@ -744,13 +850,13 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "replace_file",
-        description: "Propose replacing a workspace file. before is the sha256 revision read_file returned.",
+        description: "Propose replacing a workspace file. Pass content or restore_sha256 for a revision previously applied to the same path in this run. content becomes the whole file: send every line you keep, not only the changed ones. before is the current sha256 from read_file. The owner approves either mode.",
         kind: ToolKind::Workspace,
         parameters: REPLACE_SCHEMA,
     },
     ToolSpec {
         name: "delegate_subagents",
-        description: "Queue named assignments and return their IDs immediately. Keep working after launch.",
+        description: "Queue independent assignments with the relevant inputs and requested result. Continue independent work or end your turn to await results in your inbox.",
         kind: ToolKind::Agent,
         parameters: DELEGATE_SCHEMA,
     },
@@ -780,7 +886,7 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "queue_to",
-        description: "Queue a short message to another agent (core, parent or self) within your queue grants.",
+        description: "Queue a short message to a permitted recipient by role ID. The recipient reads it on its next turn.",
         kind: ToolKind::Agent,
         parameters: crate::agent_tools::QUEUE_TO_SCHEMA,
     },
@@ -898,6 +1004,95 @@ mod tests {
 
     fn names(registry: &ToolRegistry) -> Result<Vec<&'static str>> {
         Ok(registry.definitions()?.iter().map(|tool| tool.name).collect())
+    }
+
+    /// SYN-6628: core's `read_guide` returns an agent guide's whole body and records a `read`
+    /// row on its turn; an operator guide refuses `guide_operator_only` naming its audience and
+    /// records nothing; an unknown name refuses with the agent guide names; other actors never
+    /// see the tool.
+    #[test]
+    fn read_guide_returns_the_full_guide_and_records_the_read() -> Result<()> {
+        let registry = ToolRegistry::for_edition();
+        let mut journal = journal("read-guide")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let views = crate::guides::find("glyph-views").context("glyph-views guide")?;
+        assert_eq!(views.audience(), Some(crate::guides::Audience::Agent));
+        let ToolDispatch::Completed { output_json } = registry.dispatch(&tx, &context, &call("read_guide", r#"{"name":"glyph-views"}"#))? else {
+            anyhow::bail!("read_guide must complete");
+        };
+        let output: serde_json::Value = serde_json::from_str(&output_json)?;
+        let content = output.pointer("/output/content").and_then(|value| value.as_str()).context("content")?;
+        assert_eq!(content, views.body, "the whole body, uncut");
+        let rows = |tx: &Transaction| -> Result<Vec<(String, String, String)>> {
+            Ok(tx
+                .prepare("SELECT kind,path,state FROM turn_context_docs WHERE run=?1 AND turn=?2")?
+                .query_map(rusqlite::params![RUN, context.turn], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let read = [("guide".to_owned(), views.path.to_owned(), "read".to_owned())];
+        assert_eq!(rows(&tx)?, read);
+        let jobs = crate::guides::find("jobs").context("jobs guide")?;
+        assert_eq!(jobs.audience(), Some(crate::guides::Audience::Operator));
+        let ToolDispatch::RefusedWith { code, refusal } = registry.dispatch(&tx, &context, &call("read_guide", r#"{"name":"jobs"}"#))? else {
+            anyhow::bail!("an operator guide must refuse with a cause");
+        };
+        assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::GuideOperatorOnly, "guide_operator_only"));
+        assert!(refusal.cause.contains("guide jobs has audience operator"), "{}", refusal.cause);
+        assert!(refusal.cause.contains("glyph-views"), "the cause lists readable guides: {}", refusal.cause);
+        assert_eq!(rows(&tx)?, read, "a refused operator guide records no read");
+        let ToolDispatch::RefusedWith { code, refusal } = registry.dispatch(&tx, &context, &call("read_guide", r#"{"name":"nope"}"#))? else {
+            anyhow::bail!("an unknown guide must refuse with a cause");
+        };
+        assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::GuideUnknown, "guide_unknown"));
+        assert!(refusal.cause.contains("glyph-views") && !refusal.cause.contains("jobs"), "{}", refusal.cause);
+        assert_eq!(
+            registry.dispatch(&tx, &context, &call("read_guide", r#"{"guide":"glyph-views"}"#))?,
+            refused(ToolRefusalCode::ToolArgumentsInvalid)
+        );
+        let side = StepContext { actor: "advisor", ..step(journal.cause) };
+        assert_eq!(
+            registry.dispatch(&tx, &side, &call("read_guide", r#"{"name":"glyph-views"}"#))?,
+            refused(ToolRefusalCode::UnknownTool)
+        );
+        Ok(())
+    }
+
+    /// SYN-6628: every tool an agent guide tells core to call is one core is offered, on every
+    /// registry surface the guide ships on: guides every edition ships are checked against the
+    /// public workspace-only surface and the compiled edition's, beta-only guides against the
+    /// compiled edition's. The run leaves `subagents` off (the public default), the narrowest
+    /// grant. `ui` (attached terminal) and `hillclimb_results` (hillclimb ready) are core tools
+    /// offered conditionally; pack `[tool]` verbs (`*_manage`) are never core tools.
+    #[test]
+    fn agent_guide_tools_are_core_tools_in_every_edition_they_ship_in() -> Result<()> {
+        let mut journal = journal("guide-tools")?;
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT INTO turns VALUES(?,?,'core',?,NULL)", rusqlite::params![RUN, "turn-1", journal.cause])?;
+        let profile = r#"{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"}"#;
+        tx.execute("INSERT INTO profiles(run,seq,rev,config) VALUES(?,1,'p1',?)", rusqlite::params![RUN, profile])?;
+        let key = crate::turn_steps::StepKey { run: RUN, turn: "turn-1", step: 0 };
+        let core = |registry: ToolRegistry| -> Result<Vec<&'static str>> {
+            Ok(registry
+                .step_definitions(&tx, &key, "core")?
+                .into_iter()
+                .map(|tool| tool.name)
+                .chain(["ui", crate::campaign_read::NAME])
+                .collect())
+        };
+        let edition = core(ToolRegistry::for_edition())?;
+        let public = core(ToolRegistry::new(ToolSurface::Workspace))?;
+        assert!(public.contains(&"read_guide") && public.contains(&"glyph_mount"), "{public:?}");
+        assert!(!public.iter().chain(&edition).any(|name| name.ends_with("_manage")), "pack verbs never reach core");
+        for guide in crate::guides::agent_guides() {
+            for tool in guide.tools() {
+                assert!(edition.contains(&tool), "{}: {tool} is not a core tool in this edition: {edition:?}", guide.name);
+                if guide.ships_in_every_edition() {
+                    assert!(public.contains(&tool), "{}: {tool} is not a public core tool: {public:?}", guide.name);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1021,12 +1216,30 @@ mod tests {
         assert_eq!(result["output"]["pending"], true);
         let state = serde_json::to_value(agent_ui::snapshot(&tx, RUN, revision)?)?;
         assert_eq!(state["presentation"]["panels"], serde_json::json!({}));
+        assert_eq!(state["panel_revisions"], serde_json::json!({}));
         tx.commit()?;
         assert!(agent_ui::owner(&mut journal.db, RUN, OwnerAction::Accept { expected_revision: 0 }).is_err());
         let accepted = agent_ui::owner(&mut journal.db, RUN, OwnerAction::Accept { expected_revision: revision })?.into_wire()?;
         let revision = accepted["revision"].as_i64().context("owner revision")?;
         let state = serde_json::to_value(agent_ui::snapshot(&journal.db, RUN, revision)?)?;
         assert_eq!(state["presentation"]["panels"]["job"]["view"], "jobs");
+        assert_eq!(state["panel_revisions"]["job"], revision);
+        let tx = journal.db.transaction()?;
+        let pill = format!(r#"{{"request":{{"action":"pill","expected_revision":{revision},"id":"work","text":"Working"}}}}"#);
+        assert!(matches!(registry.dispatch(&tx, &context, &call("ui", &pill))?, ToolDispatch::Completed { .. }));
+        let state = serde_json::to_value(agent_ui::snapshot(&tx, RUN, i64::MAX)?)?;
+        assert_eq!(state["panel_revisions"]["job"], revision);
+        let edited = state["revision"].as_i64().context("pill revision")?;
+        let remount = format!(r#"{{"request":{{"action":"panel","expected_revision":{edited},"id":"job","view":{{"source":"jobs","view":"jobs"}}}}}}"#);
+        assert!(matches!(registry.dispatch(&tx, &context, &call("ui", &remount))?, ToolDispatch::Completed { .. }));
+        let state = serde_json::to_value(agent_ui::snapshot(&tx, RUN, i64::MAX)?)?;
+        assert_eq!(state["panel_revisions"]["job"], revision);
+        let pending = state["revision"].as_i64().context("replacement pending revision")?;
+        tx.commit()?;
+        let accepted = agent_ui::owner(&mut journal.db, RUN, OwnerAction::Accept { expected_revision: pending })?.into_wire()?;
+        let revision = accepted["revision"].as_i64().context("replacement approval revision")?;
+        let state = serde_json::to_value(agent_ui::snapshot(&journal.db, RUN, revision)?)?;
+        assert_eq!(state["panel_revisions"]["job"], revision);
         let closed = agent_ui::owner(
             &mut journal.db, RUN, OwnerAction::Close { expected_revision: revision, id: "job".into() },
         )?.into_wire()?;
@@ -1043,6 +1256,42 @@ mod tests {
         let revision = undone["revision"].as_i64().context("undo revision")?;
         let state = serde_json::to_value(agent_ui::snapshot(&journal.db, RUN, revision)?)?;
         assert_eq!(state["presentation"]["panels"], serde_json::json!({}));
+        assert_eq!(state["panel_revisions"], serde_json::json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn native_ui_reuses_a_view_already_mounted_in_the_workspace() -> Result<()> {
+        use crate::surface::agent_ui::{self, Policy, Terminals};
+        use crate::turn_steps::StepKey;
+        use engine_core::view_state::ViewState;
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let _terminal = terminals.attach(RUN, Policy::Ask)?;
+        let mut journal = journal("ui-mounted-view")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        registry.step_definitions(&tx, &StepKey { run: RUN, turn: context.turn, step: 0 }, context.actor)?;
+        tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
+            rusqlite::params![RUN, "score-feed", r#"{"views":["glyph-status"]}"#, journal.cause])?;
+        let mut layout = ViewState::default().layout;
+        layout.mounts.push(serde_json::from_str(r#"{
+            "id":"score", "source_id":"score-feed", "view_id":"glyph-status",
+            "slot":"right.top", "density":"standard"
+        }"#)?);
+        tx.execute(
+            "INSERT INTO run_view_state(run,revision,layout) VALUES(?,?,?)",
+            rusqlite::params![RUN, 1, serde_json::to_string(&layout)?],
+        )?;
+        let args = r#"{"request":{"action":"panel","expected_revision":0,
+            "id":"duplicate","view":{"source":"score-feed","view":"glyph-status"}}}"#;
+        let ToolDispatch::Completed { output_json } = registry.dispatch(&tx, &context, &call("ui", args))? else {
+            anyhow::bail!("existing view did not return a receipt");
+        };
+        let result: WireJson = serde_json::from_str(&output_json)?;
+        assert_eq!(result["output"], serde_json::json!({"revision":0,"pending":false,"already_mounted":true}));
+        assert_eq!(serde_json::to_value(agent_ui::snapshot(&tx, RUN, i64::MAX)?)?["presentation"]["panels"],
+            serde_json::json!({}));
         Ok(())
     }
 
@@ -1054,9 +1303,16 @@ mod tests {
             serde_json::to_string(&public.definitions()?[3])?,
             concat!(
                 r#"{"type":"function","name":"replace_file","description":"Propose replacing a workspace file. "#,
-                r#"before is the sha256 revision read_file returned.","parameters":{"type":"object","properties":"#,
-                r#"{"path":{"type":"string"},"content":{"type":"string"},"before":{"type":"string"}},"#,
-                r#""required":["path","content","before"],"additionalProperties":false},"strict":true}"#
+                r#"Pass content or restore_sha256 for a revision previously applied to the same path in this run. "#,
+                r#"content becomes the whole file: send every line you keep, not only the changed ones. "#,
+                r#"before is the current sha256 from read_file. The owner approves either mode.","#,
+                r#""parameters":{"type":"object","oneOf":["#,
+                r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"The complete new file. "#,
+                r#"Every line not in content is deleted."},"before":{"type":"string"},"rewrite":{"type":["boolean","null"],"#,
+                r#""description":"true only when you mean to discard most of the existing file; otherwise null."}},"#,
+                r#""required":["path","content","before","rewrite"],"additionalProperties":false},"#,
+                r#"{"type":"object","properties":{"path":{"type":"string"},"restore_sha256":{"type":"string"},"before":{"type":"string"}},"#,
+                r#""required":["path","restore_sha256","before"],"additionalProperties":false}]},"strict":true}"#
             )
         );
         let beta = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
@@ -1253,6 +1509,9 @@ mod tests {
 
     #[test]
     fn replace_file_requires_revision_and_proposes() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
         let registry = ToolRegistry::new(ToolSurface::Workspace);
         assert_eq!(
             dispatch(&registry, "replace_file", r#"{"path":"a.txt","content":"x"}"#)?,
@@ -1264,8 +1523,26 @@ mod tests {
                 code: ToolRefusalCode::Domain(DomainRefusalCode::InvalidRevision)
             }
         );
-        let before = crate::files::read("Cargo.toml")?.sha256;
-        let arguments = format!(r#"{{"path":"Cargo.toml","content":"x","before":"{before}"}}"#);
+        let current = crate::files::read("Cargo.toml")?;
+        let before = current.sha256;
+        // Only the changed lines of a long file is a fragment: refused with the counts, no card.
+        let fragment = format!(r#"{{"path":"Cargo.toml","content":"x","before":"{before}","rewrite":null}}"#);
+        let ToolDispatch::RefusedWith { code: ToolRefusalCode::ToolArgumentsInvalid, refusal } =
+            dispatch(&registry, "replace_file", &fragment)?
+        else {
+            anyhow::bail!("a fragment replace_file was not refused");
+        };
+        assert_eq!(refusal.code, "replace_file_fragment");
+        assert!(refusal.cause.contains("keeps 0 of"), "{}", refusal.cause);
+        // The whole file with one line changed still proposes.
+        let edited = serde_json::to_string(&current.content.replacen("[package]", "[package] ", 1))?;
+        let whole = format!(r#"{{"path":"Cargo.toml","content":{edited},"before":"{before}","rewrite":null}}"#);
+        assert!(matches!(
+            dispatch(&registry, "replace_file", &whole)?,
+            ToolDispatch::AwaitingApproval { .. }
+        ));
+        // A deliberate rewrite proposes too.
+        let arguments = format!(r#"{{"path":"Cargo.toml","content":"x","before":"{before}","rewrite":true}}"#);
         assert!(matches!(
             dispatch(&registry, "replace_file", &arguments)?,
             ToolDispatch::AwaitingApproval { .. }
@@ -1305,6 +1582,60 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(proposals, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_file_proposes_only_an_applied_revision_of_the_same_path() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let mut journal = journal("restore")?;
+        let context = step(journal.cause);
+        let before = crate::files::read("Cargo.toml")?.sha256;
+        let original = "# Exact prior bytes\n[workspace]\n";
+        let restore = format!("{:x}", Sha256::digest(original.as_bytes()));
+        let tx = journal.db.transaction()?;
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES \
+             (?1,'other-path','notes.toml',?2,'d','succeeded',1), \
+             (?1,'unapplied','Cargo.toml',?2,'d','denied',2)",
+            rusqlite::params![RUN, original],
+        )?;
+        tx.execute(
+            "INSERT INTO file_actions(run,id,action) VALUES (?1,'other-path',?2),(?1,'unapplied',?2)",
+            rusqlite::params![RUN, serde_json::to_string(&Action::Replace)?],
+        )?;
+        let arguments = serde_json::json!({"path":"Cargo.toml", "before":before, "restore_sha256":restore});
+        let arguments = arguments.to_string();
+        assert_eq!(
+            registry.dispatch(&tx, &context, &call("replace_file", &arguments))?,
+            refused(ToolRefusalCode::Domain(DomainRefusalCode::RecordedRevisionUnavailable)),
+        );
+        tx.execute("UPDATE effects SET phase='succeeded' WHERE run=?1 AND id='unapplied'", [RUN])?;
+        let ToolDispatch::AwaitingApproval { effect_id, .. } =
+            registry.dispatch(&tx, &context, &call("replace_file", &arguments))?
+        else {
+            anyhow::bail!("restore must await owner approval");
+        };
+        let proposed: String = tx.query_row(
+            "SELECT body FROM effects WHERE run=?1 AND id=?2 AND phase='proposed'",
+            rusqlite::params![RUN, effect_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(proposed, original);
+        let preview = || -> Result<serde_json::Value> {
+            let request = serde_json::from_value(serde_json::json!({
+                "version":crate::protocol::WIRE_VERSION, "run":RUN,
+                "command":{"op":"preview", "effect":effect_id}
+            }))?;
+            Ok(serde_json::to_value(crate::journal::read(&tx, request)?)?)
+        };
+        assert_eq!(preview()?["restore_sha256"], restore);
+        tx.execute("UPDATE effects SET phase='denied' WHERE run=?1 AND id='unapplied'", [RUN])?;
+        assert!(preview()?.get("restore_sha256").is_none());
+        assert_eq!(crate::files::read("Cargo.toml")?.sha256, before);
         Ok(())
     }
 

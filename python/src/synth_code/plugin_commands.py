@@ -23,11 +23,19 @@ from synth_code_plugins._sdk.backend_process import BackendRefused, invoke_backe
 from synth_code_plugins._sdk.contracts import ApprovalTier, Permission
 
 from .client import Rejected
+from .default_pack_seals import read_default_on_seal
 from .history import events
 from .limits import LIMITS
+from .side_agents_preference import (
+    SideAgentsPreferenceError,
+    default_manifest_activation,
+    preference_state_dir_for,
+    resolve_pack_activation,
+)
 
 _RUNTIME_PACKS = ("containers", "harbor")
 _EFFECT_HEX = 32
+_AR_ALGORITHMS = frozenset({"ar-single", "ar-swarm"})
 
 
 # These worker refusals are emitted before the Hillclimb CLI can accept a launch.
@@ -36,7 +44,9 @@ _HILLCLIMB_PRELAUNCH_REFUSALS = frozenset({
     "hillclimb_budget_required", "hillclimb_context_invalid", "hillclimb_effect_conflict",
     "hillclimb_effect_state_unavailable", "hillclimb_optimizer_mismatch",
     "hillclimb_request_changed", "hillclimb_request_invalid", "hillclimb_request_scope",
-    "hillclimb_scope_path_too_long", "hillclimb_too_old",
+    "hillclimb_scope_path_too_long", "hillclimb_too_old", "hillclimb_wall_limit_invalid",
+    "hillclimb_ar_launch_unavailable", "hillclimb_ar_supervisor_required",
+    "glyph_dependency_missing",
     # Hillclimb >= 0.2.1 typed preflight refusals: the CLI exits before any run directory or daemon.
     # Not invalid_request: 0.2.1 maps any ValueError to it, which can follow a daemon start.
     "run_id_not_uuidv7", "shoal_grant_missing", "shoal_origin_unknown",
@@ -51,10 +61,29 @@ def _definite_launch_refusal(error: BackendRefused) -> bool:
     }
 
 
-# Hillclimb's refusal when its detached daemon could not start (exit 75).
-_DAEMON_UNAVAILABLE = "operation_unavailable"
+# Hillclimb's refusals for a launch whose detached daemon never served readiness. Each
+# settles as refused only when the run's filesystem proves no daemon ran (below).
+_DAEMON_NOT_STARTED = frozenset({
+    "operation_unavailable",  # readiness timeout, or the run already has an active daemon
+    # Hillclimb >= 0.3.0 `DaemonExited`: the daemon exited before readiness, with its own
+    # error line as the cause (`client.py` `_daemon_refusal`).
+    "daemon_exited",  # a plain engine string error (exit 75)
+    "campaign_config_invalid",  # serde could not read the campaign, or an untyped JSON refusal (exit 2)
+    # Hillclimb's `DAEMON_TYPED_REFUSAL_CODES` (exit 2).
+    "experimental_opt_in_required", "algorithm_not_shipped", "topology_not_temper_backed",
+    "temper_backend_mismatch", "temper_backend_required",
+})
 # What Hillclimb's CLI writes into the run directory before it spawns the daemon.
 _CAMPAIGN_FILE = "campaign.json"
+
+
+# Hillclimb verbs whose CLI spawns the detached daemon and waits for its readiness window.
+_HILLCLIMB_DAEMON_SPAWNS = frozenset({("hillclimb", "launch"), ("hillclimb", "resume")})
+
+
+def spawns_hillclimb_daemon(pack: str, verb: str) -> bool:
+    """Whether this backend call gets the longer ``hillclimb_daemon_spawn_seconds`` deadline."""
+    return (pack, verb) in _HILLCLIMB_DAEMON_SPAWNS
 
 
 def launch_refusal(error: BackendRefused, research_operation, state: Path, run_id) -> BackendRefused:
@@ -69,17 +98,19 @@ def launch_refusal(error: BackendRefused, research_operation, state: Path, run_i
 
 
 def daemon_never_started(error: BackendRefused, state: Path, run_id: str | None) -> bool:
-    """True when a launch's ``operation_unavailable`` provably precedes any rollout or spend.
+    """True when a launch's daemon-start refusal provably precedes any rollout or spend.
 
-    The daemon (Hillclimb 0.2.1, ``hillclimb-daemon`` ``acquire_lock``/``listen``) holds an
-    ``flock`` on ``state/sockets/<run>.lock`` and serves ``<run>.sock`` while it lives, and
-    writes run state next to the CLI's ``campaign.json``. With no socket, the lock free and
+    The refusal must be one of ``_DAEMON_NOT_STARTED``. The daemon (Hillclimb >= 0.2.1,
+    ``hillclimb-daemon`` ``acquire_lock``/``listen``) holds an ``flock`` on
+    ``state/sockets/<run>.lock`` and serves ``<run>.sock`` while it lives, and writes run
+    state next to the CLI's ``campaign.json``; its log and the CLI's launch claim stay in
+    ``state/sockets/`` (``<run>.log``, ``<run>.launch``). With no socket, the lock free and
     nothing but ``campaign.json`` in the run directory, no daemon ran the run, so the
     launch settles as refused. Any other shape stays in doubt.
     """
     if (
         error.code != "plugin_backend_refused"
-        or error.cause != _DAEMON_UNAVAILABLE
+        or error.cause not in _DAEMON_NOT_STARTED
         or run_id is None
     ):
         return False
@@ -185,10 +216,51 @@ def launch_preflight(state, values):
         ) from error
     if document.get("schema_version") != "synth.run.request.v2":
         raise BackendRefused("hillclimb_request_invalid", "preflight", "request_schema")
+    return document
+
+
+_STAGED_HARBOR_WORKSPACE = re.compile(r"harbor/[a-f0-9]{64}/craftax-classic-rust-policy-v1", re.ASCII)
+
+
+def _temper_wall_seconds_max() -> int:
+    # Reserve two shutdown windows inside the one-hour grant for cleanup and settlement (3540 s).
+    return LIMITS.hillclimb_glyph_launch_wait_seconds - (
+        LIMITS.hillclimb_ar_worker_shutdown_seconds + LIMITS.hillclimb_ar_worker_shutdown_seconds
+    )
+
+
+def _temper_exchange_margin_seconds() -> int:
+    return LIMITS.hillclimb_ar_worker_start_seconds + LIMITS.hillclimb_ar_worker_shutdown_seconds
+
+
+def temper_launch_access(state: Path, workspace: Path, values: dict) -> tuple[Path, int]:
+    """Bind the approved Harbor target into the foreground Temper worker (SYN-6606)."""
+    document = launch_preflight(state, values)
+    try:
+        target = document["affordances"]["target"]
+        if target["kind"] != "harbor":
+            raise ValueError("target_kind")
+        supplied = Path(target["workspace"])
+        target_path = supplied.resolve(strict=True)
+        if supplied != target_path or not target_path.is_relative_to(workspace.resolve()):
+            raise ValueError("target_scope")
+        evaluator = (target_path / "tests" / "test.sh").resolve(strict=True)
+        if not evaluator.is_relative_to(target_path) or not evaluator.is_file():
+            raise ValueError("target_evaluator")
+        wall = document["limits"]["wall_time_seconds_max"]
+        if type(wall) is not int or not 0 < wall <= _temper_wall_seconds_max():
+            raise ValueError("wall_limit")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        raise BackendRefused(
+            "hillclimb_request_invalid",
+            "preflight",
+            "temper_requires_bounded_harbor_target_in_workspace",
+        ) from error
+    return target_path, wall + _temper_exchange_margin_seconds()
 
 
 def prepare_launch(pack, verb, effect, research_operation, values, state, permissions, *,
-                   hillclimb_preflight, resolve=None, issue=None):
+                   hillclimb_preflight, inspect_image=None, resolve=None, issue=None):
     """Docker, local checks, Hillclimb's own $0 dry run, then (last) the grant: ``(grant, docker)``.
 
     Minting reserves the card's cap for up to an hour, so every check that can refuse
@@ -201,6 +273,8 @@ def prepare_launch(pack, verb, effect, research_operation, values, state, permis
         launch_preflight(state, values)
         try:
             hillclimb_preflight()
+            if inspect_image is not None:
+                inspect_image(docker)
         except BackendRefused as refused:
             raise BackendRefused(
                 "hillclimb_preflight_refused", "preflight", refused.cause, refused.detail
@@ -250,6 +324,13 @@ def parsers(sub):
             # The credential is read from a 0600 file by the registry; never argv.
             command.add_argument("--credential-file")
             command.add_argument("--effect")
+    stage = actions.add_parser("stage-harbor", help="Stage the canonical Craftax Harbor task")
+    stage.set_defaults(pack="hillclimb")
+    stage.add_argument("--task-dir", type=Path, required=True)
+    download = actions.add_parser("download", help="Download a pinned, reviewed Synth pack")
+    download.add_argument("pack")
+    download.add_argument("--commit", required=True, help="Exact commit from the Synth release lock")
+    download.add_argument("--sha256", required=True, help="SHA-256 from the Synth release lock")
     for action in ("enable", "disable", "undo", "status", "call"):
         command = actions.add_parser(action)
         command.add_argument("pack", choices=PUBLIC_PACKS)
@@ -277,43 +358,63 @@ _UNDO_PREFIX = _SETTING_PREFIX + "undo-"
 _DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
 
 
-def _committed(client, pack):
-    """Effect ids of authorized succeeded setting changes for PACK, in journal order."""
+def _scan_setting_events(client, pack):
+    """Scan journal events for authorized committed settings and pending enable candidates."""
     # The marker file is only the native effect destination. Authority comes
     # from the committed proposal and its successful delivery in this run.
     name = f"synth-plugin-{pack}.json"
     owner_proposals = set()
     core_proposals = {}
     approved_core = set()
+    owner_approved = {}
+    candidates = []
+    terminal = set()
     committed = []
-    for row in events(client):
+    committed_order = 0
+    for order, row in enumerate(events(client), start=1):
         payload = row["payload"]
         effect = payload.get("effect")
         if not isinstance(effect, str) or not effect.startswith(_SETTING_PREFIX):
             continue
-        if row["kind"] == "effect.proposed" and payload.get("target") == name:
+        kind = row["kind"]
+        if kind == "effect.proposed" and payload.get("target") == name:
             actor = row.get("actor_ref")
             if actor == {"kind": "owner"}:
                 owner_proposals.add(effect)
+                if not effect.startswith(_UNDO_PREFIX):
+                    candidates.append(
+                        (order, "owner", effect, payload.get("digest"), "before" in payload, payload.get("before"))
+                    )
             elif (
                 actor == {"kind": "agent", "id": "core"}
                 and payload.get("action") == "enable_pack"
                 and isinstance(payload.get("digest"), str)
             ):
                 core_proposals[effect] = payload["digest"]
-        elif (
-            row["kind"] == "effect.approved"
-            and effect in core_proposals
-            and row.get("actor_ref") == {"kind": "owner"}
-            and payload.get("digest") == core_proposals[effect]
+                candidates.append((order, "core", effect, payload["digest"], False, None))
+        elif kind == "effect.approved":
+            digest = payload.get("digest")
+            if row.get("actor_ref") == {"kind": "owner"} and isinstance(digest, str):
+                owner_approved[effect] = digest
+                if effect in core_proposals and digest == core_proposals[effect]:
+                    approved_core.add(effect)
+        elif kind == "effect.succeeded" or (
+            kind == "effect.reconciled" and payload.get("result") == "succeeded"
         ):
-            approved_core.add(effect)
-        elif (
-            row["kind"] == "effect.succeeded"
-            or (row["kind"] == "effect.reconciled" and payload.get("result") == "succeeded")
-        ) and (effect in owner_proposals or effect in approved_core):
-            committed.append(effect)
-    return committed
+            terminal.add(effect)
+            if effect in owner_proposals or effect in approved_core:
+                committed.append(effect)
+                committed_order = order
+        elif kind in ("effect.denied", "effect.refused") or (
+            kind == "effect.reconciled" and payload.get("result") == "refused"
+        ):
+            terminal.add(effect)
+    return committed, committed_order, candidates, owner_approved, terminal
+
+
+def _committed(client, pack):
+    """Effect ids of authorized succeeded setting changes for PACK, in journal order."""
+    return _scan_setting_events(client, pack)[0]
 
 
 def _undo_stack(committed):
@@ -383,6 +484,122 @@ def _marker(client, name):
         if (error.refusal or {}).get("code") == "target_not_found" or str(error) == "target_not_found":
             return None
         raise
+
+
+def _expected_before(client, name, previous):
+    base = (
+        _marker(client, name)
+        if (previous is None or previous.get("action") == "enable_pack")
+        else previous
+    )
+    if base is None:
+        return None, None
+    content = base["content"]
+    return content, hashlib.sha256(content.encode()).hexdigest()
+
+
+def _finalize_approved_enable(client, pack, effect, backend, new_setting, envs_root):
+    client.send("execute", effect=effect)
+    settled = client.send("preview", effect=effect)
+    phase = settled.get("phase")
+    if phase == "succeeded":
+        validated = _setting(client, pack, effect)
+        if json.loads(validated["content"]) != new_setting:
+            raise BackendRefused("plugin_approval_invalid", "activate", "invalid_setting")
+        ensure_environment(backend, envs_root)
+        return {"pack": pack, "enabled": True, "environment": backend.digest}
+    if phase in ("approved", "claimed", "dispatching", "in_doubt"):
+        return {"status": phase, "effect": effect, "digest": settled["digest"]}
+    raise BackendRefused("plugin_enable_refused", "activate", str(phase))
+
+
+def _resume_pending_enable(client, pack, name, backend, new_setting, previous, envs_root, scan):
+    """Reuse a matching pending enable proposal or execute an owner-approved one instead of re-queuing."""
+    _, committed_order, candidates, owner_approved, terminal = scan
+    encoded_setting = _encoded(new_setting)
+    expected_before = None
+    for order, origin, effect, proposed_digest, has_before, before_hash in reversed(candidates):
+        if order <= committed_order or effect in terminal:
+            continue
+        preview = client.send("preview", effect=effect)
+        if preview.get("name") != name:
+            continue
+        phase = preview.get("phase")
+        if phase in ("denied", "refused", "succeeded"):
+            continue
+        digest = preview.get("digest")
+        if origin == "owner":
+            if preview.get("content") != encoded_setting:
+                continue
+            if proposed_digest is not None and digest != proposed_digest:
+                continue
+        elif preview.get("action") != "enable_pack" or digest != proposed_digest:
+            continue
+        if phase == "proposed":
+            if origin == "owner":
+                if expected_before is None:
+                    expected_before = _expected_before(client, name, previous)
+                expected_content, expected_hash = expected_before
+                if has_before:
+                    if before_hash != expected_hash:
+                        continue
+                elif preview.get("before_content") != expected_content:
+                    continue
+            return {"status": "approval_required", "effect": effect, "digest": digest}
+        if phase in ("approved", "claimed", "dispatching", "in_doubt"):
+            if owner_approved.get(effect) != digest:
+                continue
+            return _finalize_approved_enable(
+                client, pack, effect, backend, new_setting, envs_root
+            )
+    return None
+
+
+def _default_on_status(state_dir, pack, envs_root):
+    seal_entry = read_default_on_seal(state_dir, pack)
+    if seal_entry is None:
+        return None, {
+            "pack": pack,
+            "enabled": True,
+            "activation": "default_on",
+            "status": "awaiting_environment",
+        }
+    if seal_entry["status"] == "failed":
+        error_payload = {key: value for key, value in seal_entry.items() if key != "status"}
+        return None, {
+            "pack": pack,
+            "enabled": True,
+            "activation": "default_on",
+            "status": "awaiting_environment",
+            "error": error_payload,
+        }
+    backend = bundled_backend(pack)
+    if seal_entry["digest"] != backend.digest:
+        return None, {
+            "pack": pack,
+            "enabled": True,
+            "activation": "default_on",
+            "status": "awaiting_environment",
+            "error": {
+                "code": "plugin_environment_stale",
+                "stage": "activate",
+                "cause": "backend_digest_mismatch",
+            },
+        }
+    if verified_environment(backend, envs_root):
+        return backend, {
+            "pack": pack,
+            "enabled": True,
+            "activation": "default_on",
+            "status": "active",
+            "environment": backend.digest,
+        }
+    return None, {
+        "pack": pack,
+        "enabled": True,
+        "activation": "default_on",
+        "status": "awaiting_environment",
+    }
 
 
 def _propose(client, name, content, previous=None, prefix=_SETTING_PREFIX, *, fresh_name=False):
@@ -633,6 +850,7 @@ def run(
     credential_file=None,
     research_operation=None,
     research_run_id=None,
+    task_dir=None,
 ):
     if plugin_action == "runtime":
         return run_runtime(
@@ -649,17 +867,45 @@ def run(
             "plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required"
         )
     client.send("start")
-    previous = _latest(client, pack)
+    scan = _scan_setting_events(client, pack)
+    committed = scan[0]
+    previous = _setting(client, pack, committed[-1]) if committed else None
     setting = json.loads(previous["content"]) if previous else {}
-    enabled = setting.get("enabled", False)
+    try:
+        pref_dir = preference_state_dir_for(client.state)
+        enabled = resolve_pack_activation(
+            pack,
+            default_manifest_activation(pack),
+            state_dir=pref_dir,
+            committed_enabled=setting.get("enabled") if previous else None,
+        )
+    except SideAgentsPreferenceError as error:
+        raise BackendRefused(error.code, "activate", error.detail) from error
     root = Path.home() / ".synth-code" / "plugins"
+    envs_root = root / "envs"
+    if plugin_action == "stage-harbor":
+        if not enabled:
+            raise BackendRefused("plugin_disabled", "stage-harbor", "approved_enable_required")
+        from synth_code_plugins.hillclimb.backend.synth_hillclimb_harbor import (
+            HarborBindingError,
+            stage_harbor_workspace,
+        )
+
+        state = _state_directory(root, _scope(client, workspace, pack))
+        try:
+            target = stage_harbor_workspace(task_dir.absolute(), state)
+        except HarborBindingError as error:
+            raise BackendRefused(error.code, "stage-harbor", str(error)) from error
+        return {"kind": "harbor", "workspace": target}
     if plugin_action == "status":
         if not enabled:
             return {"pack": pack, "enabled": False}
+        if previous is None:
+            return _default_on_status(client.state, pack, envs_root)[1]
         backend = bundled_backend(pack)
         if setting.get("digest") != backend.digest:
             return {"pack": pack, "enabled": False, "status": "approval_required"}
-        ready = verified_environment(backend, root / "envs")
+        ready = verified_environment(backend, envs_root)
         return {
             "pack": pack,
             "enabled": ready,
@@ -672,14 +918,29 @@ def run(
         if not enabled:
             return {"pack": pack, "enabled": False}
         return _propose(client, name, {"pack": pack, "enabled": False}, previous)
-    backend = bundled_backend(pack)
+    default_backend = None
+    if previous is None and enabled:
+        default_backend, _ = _default_on_status(client.state, pack, envs_root)
+    backend = default_backend if default_backend is not None else bundled_backend(pack)
     new_setting = {"pack": pack, "enabled": True, "digest": backend.digest}
-    if setting != new_setting:
+    if setting != new_setting and default_backend is None:
         if plugin_action == "enable":
+            resumed = _resume_pending_enable(
+                client, pack, name, backend, new_setting, previous, envs_root, scan
+            )
+            if resumed is not None:
+                return resumed
             return _propose(client, name, new_setting, previous)
         raise BackendRefused("plugin_disabled", "dispatch", "approved_enable_required")
     if plugin_action == "enable":
-        ensure_environment(backend, root / "envs")
+        if default_backend is not None:
+            return {
+                "pack": pack,
+                "enabled": True,
+                "activation": "default_on",
+                "environment": backend.digest,
+            }
+        ensure_environment(backend, envs_root)
         return {"pack": pack, "enabled": True, "environment": backend.digest}
     env = root / "envs" / backend.digest
     if not verified_environment(backend, root / "envs"):
@@ -730,6 +991,8 @@ def run(
     scoped_grant = None
     docker = None
     build_lane = None
+    ar_admission = None
+    temper_access = {}
     read_only = declared.approval is ApprovalTier.READ
     privileged = not read_only or request_effect or effect is not None
     if not privileged:
@@ -751,6 +1014,19 @@ def run(
                 raise BackendRefused(
                     "plugin_source_invalid", "status", "registered_source_required"
                 ) from error
+        if (pack, verb) == ("hillclimb", "follow"):
+            from . import hillclimb_ar_worker
+
+            try:
+                supervision = hillclimb_ar_worker.worker_directory(root, scope, values["run_id"])
+            except ValueError as error:
+                raise BackendRefused(
+                    "hillclimb_run_id_invalid", "follow", "canonical_run_uuid_required"
+                ) from error
+            if supervision.is_dir():
+                result = hillclimb_ar_worker.status(supervision, state, values["run_id"])
+                validate_output(schemas, declared, verb, result)
+                return result
     else:
         intent = {
             "pack": pack,
@@ -777,9 +1053,12 @@ def run(
             from .research_actions import verify_dispatch
 
             approved, _ = verify_dispatch(client, effect, research_operation)
-            if research_run_id is None or (pack, verb) != ("hillclimb", "launch") or approved != {
-                key: value for key, value in intent.items() if key not in ("environment", "permissions")
-            }:
+            expected = {key: value for key, value in intent.items() if key not in ("environment", "permissions")}
+            # The native proposal validates its optional source receipt before owner approval.
+            # Only the signed envelope carries that receipt; it is never a backend argument.
+            if "review" in approved:
+                expected["review"] = approved["review"]
+            if research_run_id is None or (pack, verb) != ("hillclimb", "launch") or approved != expected:
                 raise BackendRefused("plugin_approval_invalid", "dispatch", "exact_research_intent")
             request["context"]["reserved_run_id"] = research_run_id
             # Only this approved paid launch gets a credential (a fresh Shoal session
@@ -787,19 +1066,51 @@ def run(
             # mint last, all before the claim, so a refusal here is definite and strands
             # no reservation. A retry of an already-claimed effect mints nothing.
             if not (root / "claims" / scope / effect).exists():
-                build_lane = launch_build_lane(
-                    pack, verb, effect, research_operation, backend.manifest.permissions
-                )
+                ar = values["algorithm"] in _AR_ALGORITHMS
+                if values["algorithm"] == "ar-swarm":
+                    doc = launch_preflight(state, values)
+                    raw_target = (doc.get("affordances") or {}).get("target") if isinstance(doc.get("affordances"), dict) else None
+                    raw_ws = raw_target.get("workspace") if isinstance(raw_target, dict) else None
+                    if not (isinstance(raw_ws, str) and _STAGED_HARBOR_WORKSPACE.fullmatch(raw_ws)):
+                        target_path, temper_timeout = temper_launch_access(state, workspace, values)
+                        temper_access = {"read_paths": (target_path,), "timeout": temper_timeout}
+                if not ar:
+                    build_lane = launch_build_lane(
+                        pack, verb, effect, research_operation, backend.manifest.permissions
+                    )
                 checked = {**request, "context": {**request["context"], "preflight": True}}
                 checked["context"]["effect_id"] = effect
-                scoped_grant, docker = prepare_launch(
-                    pack, verb, effect, research_operation, values, state,
-                    backend.manifest.permissions,
-                    hillclimb_preflight=lambda: invoke_backend(
+
+                def preflight():
+                    nonlocal ar_admission
+                    result = invoke_backend(
                         env / "bin/python", (env / "bin/python").resolve().parent.parent,
                         backend.module, state, backend.manifest.permissions, checked,
                         timeout=LIMITS.hillclimb_preflight_seconds,
-                    ),
+                        read_paths=temper_access.get("read_paths", ()),
+                    )
+                    if ar:
+                        if values["algorithm"] == "ar-swarm" and result == {"preflight": "passed"}:
+                            if not temper_access:
+                                target_path, temper_timeout = temper_launch_access(state, workspace, values)
+                                temper_access.update({"read_paths": (target_path,), "timeout": temper_timeout})
+                        else:
+                            from .hillclimb_ar_worker import require_admission
+
+                            ar_admission = require_admission(result.get("ar_admission"), research_run_id)
+                    return result
+
+                def check_ar_image(access):
+                    if ar_admission is None:
+                        return
+                    from .docker_access import require_image
+
+                    require_image(access, ar_admission["image_tag"], ar_admission["image_digest"])
+
+                scoped_grant, docker = prepare_launch(
+                    pack, verb, effect, research_operation, values, state,
+                    backend.manifest.permissions, hillclimb_preflight=preflight,
+                    inspect_image=check_ar_image if ar else None,
                 )
         if not read_only:
             request["context"]["effect_id"] = effect
@@ -834,6 +1145,15 @@ def run(
             scoped_grant=scoped_grant,
             docker=docker,
             build_lane=build_lane,
+            **(
+                temper_access
+                if temper_access
+                else (
+                    {"timeout": LIMITS.hillclimb_daemon_spawn_seconds}
+                    if spawns_hillclimb_daemon(pack, verb)
+                    else {}
+                )
+            ),
         )
 
     try:
@@ -848,6 +1168,14 @@ def run(
                 # Verified above against the committed owner intent; None when unapproved.
                 owner_effect=effect if privileged and not read_only else None,
                 approved_arguments=values,
+            )
+        elif ar_admission is not None:
+            from . import hillclimb_ar_worker
+
+            request["context"]["foreground"] = True
+            result = hillclimb_ar_worker.launch(
+                root, scope, state, backend.digest, request, ar_admission,
+                scoped_grant=scoped_grant, docker=docker,
             )
         else:
             result = invoke()

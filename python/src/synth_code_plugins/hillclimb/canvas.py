@@ -1,7 +1,7 @@
-"""Normalize the Hillclimb-beta Canvas v1 projections consumed by terminal lenses.
+"""Normalize the Hillclimb Canvas v1 projections consumed by terminal lenses.
 
 The fields follow protocols/schemas/visual_bundle.v1.json, the Canvas bindings
-in hillclimb-cli/src/hillclimb/visuals.py, and lenses/panels.py in hillclimb-beta.
+in hillclimb-cli/src/hillclimb/visuals.py, and lenses/panels.py in hillclimb.
 """
 
 from __future__ import annotations

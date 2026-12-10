@@ -19,6 +19,8 @@ class Span(NamedTuple):
 class DisplayRole(StrEnum):
     DEFAULT = ""
     AGENT = "agent"
+    AGENT_NOTICE = "agent-notice"
+    AGENT_WARNING = "agent-warning"
     APPROVAL = "approval"
     APPROVAL_ACTIONS = "approval-actions"
     APPROVAL_ADD = "approval-add"

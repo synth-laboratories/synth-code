@@ -84,6 +84,92 @@ impl Better {
     }
 }
 
+/// Exact terminal producer lifecycle disposition matched by [`Condition::Outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutcomeKind {
+    Completed,
+    Cancelled,
+    Failed,
+    InDoubt,
+}
+
+impl OutcomeKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::InDoubt => "in_doubt",
+        }
+    }
+}
+
+/// Closed producer lifecycle disposition preserved end-to-end from observation to wake payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProducerDisposition {
+    Completed,
+    Cancelled,
+    Failed,
+    InDoubt,
+    Unknown(String),
+}
+
+impl ProducerDisposition {
+    pub(crate) const fn as_known_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Completed => Some("completed"),
+            Self::Cancelled => Some("cancelled"),
+            Self::Failed => Some("failed"),
+            Self::InDoubt => Some("in_doubt"),
+            Self::Unknown(_) => None,
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self.as_known_str() {
+            Some(known) => known.to_owned(),
+            None => match self {
+                Self::Unknown(raw) => format!("unknown:{raw}"),
+                _ => unreachable!("known variants handled above"),
+            },
+        }
+    }
+
+    pub(crate) const fn matches_exact(&self, target: OutcomeKind) -> bool {
+        matches!(
+            (self, target),
+            (Self::Completed, OutcomeKind::Completed)
+                | (Self::Cancelled, OutcomeKind::Cancelled)
+                | (Self::Failed, OutcomeKind::Failed)
+                | (Self::InDoubt, OutcomeKind::InDoubt)
+        )
+    }
+}
+
+/// Availability status for a monitored measurement slot, keeping producer-reported zero distinct
+/// from absent or malformed telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MeasurementState {
+    Measured,
+    Unavailable,
+    Invalid,
+}
+
+/// Bounded provenance identifying the registered producer and its exact supporting fact sequence(s).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SourceEvidenceRef {
+    pub(crate) source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fact_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metrics_seq: Option<i64>,
+}
+
 /// The closed condition language. Each kind reads at most one field or count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -97,8 +183,12 @@ pub(crate) enum Condition {
     Rate { field: String, low: f64, high: f64 },
     Count { kind: String, at_least: u64 },
     ShapeChanged {},
+    /// Broad completion match (`SourceStatus::Finished`, covering `completed` and `cancelled`).
     Finished {},
+    /// Broad failure match (`SourceStatus::Failed`, covering `failed` and `in_doubt`).
     Failed {},
+    /// Exact producer lifecycle disposition (`completed`, `cancelled`, `failed`, `in_doubt`).
+    Outcome { disposition: OutcomeKind },
 }
 
 impl Condition {
@@ -188,9 +278,26 @@ pub(crate) enum SpecInvalid {
     NameTooLong { max: usize },
     NumberNotFinite,
     RateRangeInverted,
+    SnapshotHasNoHeartbeat,
 }
 
 impl MonitorSpec {
+    /// True when both validated specs carry the exact same effective fields (with `-0.0 == 0.0`).
+    pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    /// True when both specs watch the same source under the same condition predicate; edits where
+    /// this holds only adjust schedule, presentation, expiry, or retention.
+    pub(crate) fn evaluation_basis_eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.condition == other.condition
+    }
+
+    pub(crate) fn expects_heartbeat_from_snapshot(&self) -> bool {
+        matches!(self.condition, Condition::Stale { .. })
+            && matches!(&self.source, Source::Panel { id } if id == crate::surface::native::WORKSPACE_SCORE_SOURCE)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), SpecInvalid> {
         let name = self.source.name();
         if name.is_empty() {
@@ -201,6 +308,9 @@ impl MonitorSpec {
         }
         if self.condition.numbers().iter().any(|n| !n.is_finite()) {
             return Err(SpecInvalid::NumberNotFinite);
+        }
+        if self.expects_heartbeat_from_snapshot() {
+            return Err(SpecInvalid::SnapshotHasNoHeartbeat);
         }
         if let Condition::Rate { low, high, .. } = self.condition
             && low > high
@@ -242,6 +352,95 @@ pub(crate) struct Observation {
     /// Structural signature (e.g. column names), for `shape_changed`.
     pub(crate) shape: String,
     pub(crate) status: SourceStatus,
+    /// Closed producer lifecycle disposition preserved alongside legacy coarse `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) producer_disposition: Option<ProducerDisposition>,
+    /// Visible label derived from `producer_disposition` when supplied by the source observer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disposition_label: Option<String>,
+    /// Registered producer identity and exact supporting journal fact sequence(s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_evidence: Option<SourceEvidenceRef>,
+    /// Typed measurement availability separating measured values (including zero) from absence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) measurement_state: BTreeMap<String, MeasurementState>,
+    /// Bounded, sanitized reason attached for failures, uncertainty, or annotated cancellations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+/// Typed fail-closed refusal when an approved probe cannot be verified, sandboxed, executed,
+/// or parsed (SYN-6465). Never coerced to a synthetic `0.0` metric or a false-positive wake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub(crate) enum ProbeObservationError {
+    /// Monitor is pending approval or lacks an authoritative approval pin.
+    ProbeNotApproved,
+    /// Probe command text or referenced workspace script digest changed after approval.
+    ProbeDigestMismatch { target: &'static str, expected: String, actual: String },
+    /// Journal has no bound workspace root (`binding` row missing or empty).
+    ProbeWorkspaceUnbound,
+    /// Bound workspace root does not exist, is not a directory, or failed canonicalization.
+    ProbeWorkspaceInvalid { cause: String },
+    /// Probe command failed strict argv parsing or executable validation.
+    ProbeCommandInvalid { cause: String },
+    /// Script or working-directory path escapes the bound workspace (`..` or symlink).
+    ProbePathEscape { path: String },
+    /// Referenced script is missing, not a regular file, oversize, or unreadable.
+    ProbeScriptInvalid { path: String, cause: String },
+    /// Required OS read-only sandbox binary is absent, unusable, or platform is unsupported.
+    ProbeSandboxUnavailable { platform: &'static str, cause: String },
+    /// Sandboxed subprocess failed to spawn.
+    ProbeSpawnFailed { cause: String },
+    /// Sandboxed subprocess exceeded its wall-clock timeout; its process group was killed.
+    ProbeTimeout { timeout_ms: u64, group_killed: bool },
+    /// Probe stdout exceeded the bounded byte cap (refused fail-closed, never silently truncated).
+    ProbeOutputTooLarge { max_bytes: usize },
+    /// Probe exited non-zero or was terminated by a signal.
+    ProbeNonZeroExit { exit_code: Option<i32>, signal: Option<i32>, stderr_preview: String },
+    /// Probe stdout was not a valid structured JSON observation.
+    ProbeMalformedOutput { cause: String },
+    /// Earlier probes consumed this ticker pass's synchronous wall budget; deferred to next pass.
+    ProbePassBudgetExceeded { budget_ms: u64 },
+}
+
+impl ProbeObservationError {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::ProbeNotApproved => "probe_not_approved",
+            Self::ProbeDigestMismatch { .. } => "probe_digest_mismatch",
+            Self::ProbeWorkspaceUnbound => "probe_workspace_unbound",
+            Self::ProbeWorkspaceInvalid { .. } => "probe_workspace_invalid",
+            Self::ProbeCommandInvalid { .. } => "probe_command_invalid",
+            Self::ProbePathEscape { .. } => "probe_path_escape",
+            Self::ProbeScriptInvalid { .. } => "probe_script_invalid",
+            Self::ProbeSandboxUnavailable { .. } => "probe_sandbox_unavailable",
+            Self::ProbeSpawnFailed { .. } => "probe_spawn_failed",
+            Self::ProbeTimeout { .. } => "probe_timeout",
+            Self::ProbeOutputTooLarge { .. } => "probe_output_too_large",
+            Self::ProbeNonZeroExit { .. } => "probe_non_zero_exit",
+            Self::ProbeMalformedOutput { .. } => "probe_malformed_output",
+            Self::ProbePassBudgetExceeded { .. } => "probe_pass_budget_exceeded",
+        }
+    }
+
+    /// Execution/output errors retry under bounded exponential backoff before quarantining.
+    /// Security, authority, digest, and sandbox-absence errors quarantine immediately until re-approved.
+    pub(crate) const fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::ProbeSpawnFailed { .. }
+                | Self::ProbeTimeout { .. }
+                | Self::ProbeOutputTooLarge { .. }
+                | Self::ProbeNonZeroExit { .. }
+                | Self::ProbeMalformedOutput { .. }
+        )
+    }
+
+    /// Pass-budget deferral leaves failure counters unchanged so the probe runs next pass.
+    pub(crate) const fn is_pass_deferred(&self) -> bool {
+        matches!(self, Self::ProbePassBudgetExceeded { .. })
+    }
 }
 
 /// Why an observation cannot be evaluated (the per-evaluation bound).
@@ -249,9 +448,11 @@ pub(crate) struct Observation {
 #[serde(tag = "code", rename_all = "snake_case")]
 pub(crate) enum ObservationRefused {
     TooManyEntries { max: usize },
-    /// The ticker has no reader for this source kind yet (glyph, hillclimb, file, probe).
+    /// The ticker has no reader for this source kind yet (file).
     SourceNotObservable { source: &'static str },
     FieldNotFinite { field: String },
+    /// Approved probe refused fail-closed before, during, or after execution.
+    ProbeFailed { error: ProbeObservationError },
 }
 
 impl Observation {

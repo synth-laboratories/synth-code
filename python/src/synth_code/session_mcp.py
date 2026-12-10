@@ -1,0 +1,636 @@
+"""MCP client of one workspace daemon, bound to one run for its entire lifetime."""
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from threading import Event, Lock
+from typing import Annotated, Any, Literal, Protocol
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from . import approvals, skills
+from .client import Client, Rejected
+from .edition import BUILD_EDITION, Edition
+from .extension_downloads import DownloadRefused
+from .limits import LIMITS
+from .omission import clip_chars
+from .session import validate_message
+from .visuals_registry import RegistryError
+
+ClientFactory = Callable[[Any, str, int, Any], Any]
+SkillLister = Callable[[], Sequence[str]]
+SkillReader = Callable[[str], str]
+
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_GLYPH_STEP_MODE = Literal[
+    "delta",
+    "absolute",
+    "to_step",
+    "to_milestone",
+    "to_fork",
+    "to_disagreement",
+    "play",
+    "pause",
+    "follow",
+]
+_GLYPH_SNAPSHOT_FORMAT = Literal["summary", "text", "frame_ir", "html", "png"]
+
+
+class GlyphPanelProxy(Protocol):
+    """Minimal read-tier contract matching `synth_code_plugins.glyph.host_proxy.GlyphHostMCPProxy`."""
+
+    def call_tool(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None = None,
+        *,
+        auth_token: Any,
+        workspace_id: str,
+        now_ns: int | None = None,
+    ) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GlyphHostBinding:
+    """Explicit owner-session binding to a live read-tier Glyph panel host proxy."""
+
+    proxy: GlyphPanelProxy
+    auth_token: str
+    workspace_id: str
+    max_response_bytes: int = LIMITS.mcp_run_output_bytes_max
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.max_response_bytes) is not int
+            or self.max_response_bytes < 1
+            or self.max_response_bytes > LIMITS.mcp_run_output_bytes_max
+        ):
+            raise ValueError(f"max_response_bytes must be between 1 and {LIMITS.mcp_run_output_bytes_max}")
+
+
+def _scrub_secret(value: Any, secret: str) -> Any:
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]") if secret in value else value
+    if isinstance(value, Mapping):
+        return {key: _scrub_secret(item, secret) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_secret(item, secret) for item in value]
+    return value
+
+
+def _refusal_error(code: str, stage: str, cause: str, *, secret: str = "") -> ValueError:
+    safe_cause = _scrub_secret(cause, secret)
+    return ValueError(json.dumps({"code": code, "stage": stage, "cause": safe_cause}))
+
+
+def _clip_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _skill_summary(name: str, reader: SkillReader) -> tuple[str, str | None]:
+    if name == "rex" and reader is skills.guide:
+        return "Rex terminal session guide (read via rex CLI).", None
+    try:
+        body = reader(name)
+    except skills.RexRefusal:
+        return "Rex terminal session guide (unavailable on PATH).", None
+    except (skills.EditionUnavailable, ValueError, FileNotFoundError):
+        return "", None
+    audience = skills.guide_audience(body)
+    body_text = body
+    if body.startswith("---\n"):
+        head, found, rest = body.removeprefix("---\n").partition("\n---")
+        if found:
+            body_text = rest
+            for line in head.splitlines():
+                key, colon, value = line.partition(":")
+                if colon and key.strip() == "description":
+                    desc = value.strip().strip('"').strip("'")
+                    if desc:
+                        return clip_chars(desc, LIMITS.notice_title_chars), audience
+    for line in body_text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return clip_chars(stripped, LIMITS.notice_title_chars), audience
+    return "", audience
+
+
+def _paginate_approvals(response: dict[str, Any], *, after: int, limit: int) -> dict[str, Any]:
+    raw_pending = response.get("pending", [])
+    if not isinstance(raw_pending, list) or not all(
+        isinstance(item, dict) and type(item.get("proposed_seq")) is int for item in raw_pending
+    ):
+        raise _refusal_error(
+            "approvals_cursor_missing",
+            "mcp",
+            "pending approval entry missing integer proposed_seq",
+        )
+    remaining = [item for item in raw_pending if item["proposed_seq"] > after]
+    page = remaining[:limit]
+    pending_has_more = len(remaining) > limit
+    pending_next = page[-1]["proposed_seq"] if pending_has_more else None
+    daemon_next = response.get("next_after")
+    decisions_has_more = type(daemon_next) is int
+    has_more = pending_has_more or decisions_has_more
+    next_cursor: int | None
+    if pending_has_more:
+        next_cursor = pending_next
+    elif decisions_has_more:
+        next_cursor = daemon_next
+    else:
+        next_cursor = None
+    return {**response, "pending": page, "next_cursor": next_cursor, "has_more": has_more}
+
+
+class _WaitCancellation:
+    """Coordinate immediate teardown of one `_wait_events` call's listener."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._cancelled = False
+        self._wake: Callable[[], None] | None = None
+        self._listener: Any = None
+        self._closed_listener = False
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def bind(self, listener: Any, wake: Callable[[], None]) -> bool:
+        """Bind one call's listener and wake callback; close immediately if already cancelled."""
+        with self._lock:
+            if self._cancelled:
+                close_now = not self._closed_listener
+                self._closed_listener = True
+                listener_to_close = listener if close_now else None
+            else:
+                self._listener = listener
+                self._wake = wake
+                return True
+        if listener_to_close is not None:
+            listener_to_close.close()
+        return False
+
+    def cancel(self) -> None:
+        """Wake the wait loop and close the bound listener once."""
+        with self._lock:
+            self._cancelled = True
+            wake = self._wake
+            listener = None if self._closed_listener else self._listener
+            if listener is not None:
+                self._closed_listener = True
+        if wake is not None:
+            wake()
+        if listener is not None:
+            listener.close()
+
+    def release(self) -> None:
+        """Drop references once `_wait_events` exits its listener context."""
+        with self._lock:
+            self._wake = None
+            self._listener = None
+
+
+def _wait_events(
+    client: Client,
+    after: int,
+    limit: int,
+    wait_ms: int,
+    *,
+    client_factory: ClientFactory = Client,
+    monotonic: Callable[[], float] = time.monotonic,
+    cancel: _WaitCancellation | None = None,
+) -> dict[str, Any]:
+    # A subscription owns its socket. Closing it must never interrupt another MCP call.
+    if cancel is not None and cancel.cancelled:
+        return {}
+    wake = Event()
+    deadline = monotonic() + wait_ms / 1000
+    try:
+        with client_factory(client.state, client.run, client.version, client.viewer) as listener:
+            if cancel is not None and not cancel.bind(listener, wake.set):
+                return {}
+            with listener.subscribe(after=after, wake=wake.set) as stream:
+                while True:
+                    if cancel is not None and cancel.cancelled:
+                        return {}
+                    wake.clear()
+                    woke = False
+                    for frame in stream.drain():
+                        if frame["type"] == "refused":
+                            raise frame["error"]
+                        if frame["type"] == "event":
+                            woke = True
+                    if cancel is not None and cancel.cancelled:
+                        return {}
+                    if woke:
+                        # Re-read the daemon page from the caller's original cursor so wake-up
+                        # returns the same EventPage shape as immediate and timeout reads.
+                        return listener.send("events", after=after, limit=limit)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        # An unavailable subscriber must not masquerade as an idle session.
+                        return listener.send("events", after=after, limit=limit)
+                    wake.wait(remaining)
+    except (OSError, ValueError):
+        if cancel is not None and cancel.cancelled:
+            return {}
+        raise
+    finally:
+        if cancel is not None:
+            cancel.release()
+
+
+def server(
+    client: Client,
+    *,
+    client_factory: ClientFactory = Client,
+    monotonic: Callable[[], float] = time.monotonic,
+    skill_lister: SkillLister = skills.available_skills,
+    skill_reader: SkillReader = skills.guide,
+    glyph_host: GlyphHostBinding | None = None,
+    glyph_binding: Callable[[], GlyphHostBinding | None] | None = None,
+    build_edition: Edition | None = None,
+) -> FastMCP:
+    active_edition = BUILD_EDITION if build_edition is None else build_edition
+    api = FastMCP("Synth Code", log_level="WARNING", instructions=(
+        "Tools operate on the run selected at launch. Read session events from the last "
+        "sequence to resume. Reuse the submission ID when retrying the same input."
+    ))
+    read = ToolAnnotations(readOnlyHint=True)
+
+    async def run_checked(call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.to_thread(call, *args, **kwargs)
+        except Rejected as error:
+            # Preserve the daemon's machine-readable refusal in the MCP tool error.
+            raise ValueError(json.dumps(error.refusal or error.fault or {"error": str(error)})) from error
+
+    async def request(operation: str, /, **fields: Any) -> Any:
+        return await run_checked(client.send, operation, **fields)
+
+    @api.tool(annotations=read)
+    async def session_events(
+        after: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=LIMITS.client_event_page_rows)] = 16,
+        wait_ms: Annotated[int, Field(ge=0, le=8000)] = 0,
+    ) -> dict[str, Any]:
+        """Read durable events in sequence order. Resume after the last returned seq."""
+        if wait_ms:
+            cancel = _WaitCancellation()
+            try:
+                return await run_checked(
+                    _wait_events,
+                    client,
+                    after,
+                    limit,
+                    wait_ms,
+                    client_factory=client_factory,
+                    monotonic=monotonic,
+                    cancel=cancel,
+                )
+            except asyncio.CancelledError:
+                cancel.cancel()
+                raise
+        return await request("events", after=after, limit=limit)
+
+    @api.tool(annotations=read)
+    async def source_snapshot(source: str, view_id: str | None = None) -> dict[str, Any]:
+        """Read the current Glyph source and optional view from the daemon."""
+        return await request("source.snapshot", source=source, view_id=view_id)
+
+    @api.tool(annotations=read)
+    async def source_events(
+        source: Annotated[str, Field(strict=True, min_length=1, pattern=r"^[A-Za-z0-9_.-]+$")],
+        view_id: Annotated[str, Field(strict=True, min_length=1, pattern=r"^[A-Za-z0-9_.-]+$")],
+        after: Annotated[int, Field(strict=True, ge=0, le=(1 << 64) - 1)] = 0,
+        limit: Annotated[int, Field(strict=True, ge=1, le=LIMITS.client_event_page_rows)] = 16,
+    ) -> dict[str, Any]:
+        """Read durable events for one scoped source and view in sequence order."""
+        return await request(
+            "source.events",
+            source=source,
+            view_id=view_id,
+            after=after,
+            limit=limit,
+        )
+
+    if client.viewer is not None:
+        return api
+
+    @api.tool(annotations=read)
+    async def session_info() -> dict[str, Any]:
+        """Get the bound run, workspace, supported native operations and server identity."""
+        return {"run": client.run, "wire_version": client.version, "server": await request("describe")}
+
+    @api.tool(annotations=read)
+    async def session_state() -> dict[str, Any]:
+        """Read the server's durable owner view including session and agent profile state."""
+        return await request("owner_view")
+
+    @api.tool(annotations=read)
+    async def session_history(before: int | None = None, at: int | None = None) -> dict[str, Any]:
+        """Read a bounded transcript snapshot. Use before to page back and at to pin its revision."""
+        return await request("snapshot", at=at, before=before)
+
+    @api.resource("synth://session/state")
+    async def state_resource() -> str:
+        """Current owner view of the bound session."""
+        return json.dumps(await session_state())
+
+    @api.tool(annotations=read)
+    async def session_panels() -> dict[str, Any]:
+        """List mounted panels and their source/view IDs from the shared session layout."""
+        return await request("ui_manage", action="observe", args={})
+
+    @api.tool(annotations=read)
+    async def hillclimb_results(producer_run: str | None = None) -> dict[str, Any]:
+        """Read this session's Hillclimb campaigns, optionally filtered by producer UUID."""
+        return await request("hillclimb.results", producer_run=producer_run)
+
+    @api.tool(annotations=read)
+    async def active_nodes() -> dict[str, Any]:
+        """List current active execution nodes. Configured agents may be idle."""
+        return await request("nodes.active")
+
+    @api.tool()
+    async def send_message(input_id: str, text: str, target: str = "core") -> dict[str, Any]:
+        """Submit a message and return its durable admission receipt. Use a stable input_id."""
+        validate_message(text)
+        return await request("submit_input", id=input_id, target=target, parts=[{"type": "text", "text": text}])
+
+    @api.tool(annotations=read)
+    async def input_result(input_id: str) -> dict[str, Any]:
+        """Read a submitted message's disposition and available result."""
+        return await request("get_input_result", id=input_id)
+
+    @api.tool()
+    async def withdraw_input(input_id: str) -> dict[str, Any]:
+        """Withdraw a queued input by its submission ID. Retry with the same input ID."""
+        return await request("withdraw_input", id=input_id)
+
+    @api.tool(annotations=read)
+    async def pending_approvals(
+        after: Annotated[int, Field(strict=True)] = 0,
+        limit: Annotated[int, Field(strict=True)] = 16,
+    ) -> dict[str, Any]:
+        """List pending effects and recent decisions with cursor pagination (`after`, `limit`)."""
+        if type(after) is not int or after < 0 or after > (1 << 64) - 1:
+            raise _refusal_error("invalid_cursor", "mcp", "after must be a non-negative 64-bit integer")
+        if type(limit) is not int or limit < 1 or limit > LIMITS.client_event_page_rows:
+            raise _refusal_error(
+                "invalid_page_limit",
+                "mcp",
+                f"limit must be between 1 and {LIMITS.client_event_page_rows}",
+            )
+        response = await request("approvals.list", after=after, limit=limit)
+        return _paginate_approvals(response, after=after, limit=limit)
+
+    @api.tool()
+    async def decide_effect(
+        effect: str,
+        digest: str,
+        decision: Literal["approve", "deny"],
+        scope: Literal["once", "tool", "all"] = "once",
+    ) -> dict[str, Any]:
+        """Decide a pending effect against the exact reviewed digest, as the owner terminal does.
+
+        Approve re-checks the digest, records the approval and applies the effect (an effect
+        already approved only retries the apply); deny re-checks and records the denial. A
+        stale digest or a refused stage comes back as a typed error naming the stage.
+
+        ``scope`` widens an approval for the rest of this runtime process, as the card's `t`
+        and `!` keys do: ``tool`` also approves later cards from the same tool, ``all`` every
+        later card (dangerous). The grant shows in session_state.approval_grants and the event
+        feed; clear_approval_grants ends it. It is refused where auto-approve is unavailable.
+        """
+        if decision == "deny" and scope != "once":
+            raise ValueError(json.dumps({"code": "approval_scope_requires_approve", "scope": scope}))
+        try:
+            if decision == "approve":
+                outcome = await asyncio.to_thread(
+                    approvals.approve_with_receipt, client, effect, digest, approvals.ApprovalScope(scope)
+                )
+                reply: dict[str, Any] = {"decision": decision, "scope": scope, "result": outcome.message}
+                if outcome.receipt is not None:
+                    reply["receipt"] = outcome.receipt.to_dict()
+                return reply
+            result = await asyncio.to_thread(approvals.deny, client, effect, digest)
+            return {"decision": decision, "scope": scope, "result": result}
+        except approvals.ApprovalStale as stale:
+            raise ValueError(json.dumps({"code": "approval_stale", "effect": effect, "shown": digest,
+                                         "current": stale.card.digest})) from stale
+        except approvals.ApprovalFailed as failed:
+            payload: dict[str, Any] = {
+                "code": failed.code,
+                "stage": failed.stage.name.lower(),
+                "delivery_state": failed.delivery_state.value,
+                "retryable": failed.retryable,
+                "effect_id": failed.effect_id or effect,
+                "detail": str(failed),
+            }
+            if failed.operation_id is not None:
+                payload["operation_id"] = failed.operation_id
+            if failed.cursor is not None:
+                payload["cursor"] = failed.cursor
+            if failed.recovery is not None:
+                payload["recovery"] = failed.recovery
+            raise ValueError(json.dumps(payload)) from failed
+
+    if active_edition is not Edition.PUBLIC:
+        @api.tool()
+        async def clear_approval_grants() -> dict[str, Any]:
+            """End every session approval grant; later cards wait for a decision again."""
+            return await request("clear_grants")
+
+    @api.tool()
+    async def cancel_turn(turn_id: str) -> dict[str, Any]:
+        """Cancel an admitted turn. Use withdraw_input for an input that is still queued."""
+        return await request("cancel", id=turn_id)
+
+    @api.tool()
+    async def steer_turn(turn_id: str, operation_id: str, message: str) -> dict[str, Any]:
+        """Steer a running turn. Reuse the same operation_id on retry."""
+        validate_message(message)
+        return await request("steer", id=turn_id, operation=operation_id, message=message)
+
+    @api.tool()
+    async def session_command(operation: str, arguments: dict[str, Any]) -> Any:
+        """Execute a native run command with its wire fields, including steer, cancel, approvals and ui_manage.
+        Inspect session_info for operation names. Native policy, digest and approval checks apply.
+        Use session_events for journal replay. Streaming transport handshakes are reserved.
+        """
+        if operation in {"initialize", "subscribe", "source.subscribe", "watch"}:
+            raise ValueError("Use session_events for cursor-based replay")
+        if "op" in arguments:
+            raise ValueError("Pass the command name as operation")
+        return await request(operation, **arguments)
+
+    @api.tool(annotations=read)
+    async def list_skills() -> dict[str, Any]:
+        """List bounded read-only Synth Code skills offered by this edition."""
+        names = tuple(await asyncio.to_thread(skill_lister))
+        cap = LIMITS.client_event_page_rows
+        selected = names[:cap]
+        entries: list[dict[str, Any]] = []
+        for skill_name in selected:
+            summary, audience = await asyncio.to_thread(_skill_summary, skill_name, skill_reader)
+            entries.append({"name": skill_name, "summary": summary, "audience": audience})
+        return {"skills": entries, "count": len(entries), "truncated": len(names) > cap}
+
+    @api.tool(annotations=read)
+    async def read_skill(
+        name: Annotated[str, Field(strict=True, min_length=1)],
+    ) -> dict[str, Any]:
+        """Read one skill's bounded markdown body by exact validated name."""
+        if _SKILL_NAME_RE.fullmatch(name) is None:
+            raise _refusal_error(
+                "invalid_skill_name",
+                "mcp",
+                "skill name must match ^[a-z0-9][a-z0-9_-]{0,63}$",
+            )
+        available = tuple(await asyncio.to_thread(skill_lister))
+        if name not in available:
+            raise _refusal_error("unknown_skill", "mcp", f"skill {name!r} is not available")
+        try:
+            body = await asyncio.to_thread(skill_reader, name)
+        except DownloadRefused as error:
+            raise _refusal_error(error.code, "mcp", str(error)) from error
+        except skills.EditionUnavailable as error:
+            raise _refusal_error("unknown_skill", "mcp", f"skill {name!r} is not available in this edition") from error
+        except skills.RexRefusal as error:
+            raise _refusal_error(error.code, error.stage, str(error)) from error
+        except (ValueError, FileNotFoundError) as error:
+            raise _refusal_error("unknown_skill", "mcp", f"skill {name!r} is not available") from error
+        content, truncated = _clip_utf8(body, LIMITS.mcp_result_bytes_max)
+        return {
+            "name": name,
+            "sha256": skills.revision(body),
+            "audience": skills.guide_audience(body),
+            "content": content,
+            "truncated": truncated,
+        }
+
+    async def call_glyph(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            host = glyph_host if glyph_binding is None else await asyncio.to_thread(glyph_binding)
+        except RegistryError as error:
+            raise _refusal_error(error.code.value, "mcp", str(error)) from error
+        except OSError as error:
+            raise _refusal_error(
+                "glyph_host_socket_inspection_failed", "mcp", "Could not inspect the bound socket directory",
+            ) from error
+        if host is None:
+            if glyph_binding is not None and tool_name == "panel_list":
+                return {"ok": True, "panels": [], "count": 0}
+            raise _refusal_error(
+                "glyph_host_unavailable",
+                "mcp",
+                "no live Glyph panel host proxy is connected to this session",
+            )
+        raw = await asyncio.to_thread(
+            host.proxy.call_tool,
+            tool_name,
+            arguments,
+            auth_token=host.auth_token,
+            workspace_id=host.workspace_id,
+        )
+        if not isinstance(raw, dict):
+            raise _refusal_error(
+                "glyph_host_invalid_response",
+                "mcp",
+                "Glyph panel host proxy returned a non-object response",
+                secret=host.auth_token,
+            )
+        scrubbed = _scrub_secret(raw, host.auth_token)
+        try:
+            encoded = json.dumps(scrubbed, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise _refusal_error(
+                "glyph_host_invalid_response",
+                "mcp",
+                "Glyph panel host proxy returned non-JSON payload",
+                secret=host.auth_token,
+            ) from error
+        if len(encoded) > host.max_response_bytes:
+            raise _refusal_error(
+                "glyph_snapshot_too_large",
+                "mcp",
+                f"Glyph panel host response exceeded {host.max_response_bytes} bytes",
+            )
+        if scrubbed.get("ok") is False:
+            code = str(scrubbed.get("code") or scrubbed.get("error") or "glyph_proxy_refused")
+            cause = str(scrubbed.get("detail") or scrubbed.get("error") or code)
+            raise _refusal_error(code, "mcp", cause, secret=host.auth_token)
+        return scrubbed
+
+    @api.tool(annotations=read)
+    async def glyph_panels_list() -> dict[str, Any]:
+        """List live Glyph panels exposed by the bound session panel proxy."""
+        return await call_glyph("panel_list", {})
+
+    @api.tool()
+    async def glyph_panel_set_params(
+        patch: dict[str, Any],
+        panel_id: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+        expected_revision: Annotated[int, Field(strict=True, ge=0)] | None = None,
+        force: Annotated[bool, Field(strict=True)] = False,
+    ) -> dict[str, Any]:
+        """Update ephemeral read-tier parameters on a bound live Glyph panel."""
+        arguments: dict[str, Any] = {"patch": patch, "force": force}
+        if panel_id is not None:
+            arguments["panel_id"] = panel_id
+        if expected_revision is not None:
+            arguments["expected_revision"] = expected_revision
+        return await call_glyph("panel_set_params", arguments)
+
+    @api.tool()
+    async def glyph_panel_step(
+        mode: _GLYPH_STEP_MODE,
+        value: Any = None,
+        panel_id: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+        expected_revision: Annotated[int, Field(strict=True, ge=0)] | None = None,
+        force: Annotated[bool, Field(strict=True)] = False,
+    ) -> dict[str, Any]:
+        """Step or reposition the cursor on a bound live Glyph panel."""
+        arguments: dict[str, Any] = {"mode": mode, "force": force}
+        if panel_id is not None:
+            arguments["panel_id"] = panel_id
+        if value is not None:
+            arguments["value"] = value
+        if expected_revision is not None:
+            arguments["expected_revision"] = expected_revision
+        return await call_glyph("panel_step", arguments)
+
+    @api.tool(annotations=read)
+    async def glyph_panel_snapshot(
+        panel_id: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+        format: _GLYPH_SNAPSHOT_FORMAT = "summary",
+        width: Annotated[int, Field(strict=True, ge=20, le=512)] | None = None,
+        height: Annotated[int, Field(strict=True, ge=6, le=256)] | None = None,
+        png_size: Annotated[int, Field(strict=True, ge=64, le=4096)] | None = None,
+    ) -> dict[str, Any]:
+        """Capture a bounded read-tier snapshot from a bound live Glyph panel."""
+        arguments: dict[str, Any] = {"format": format}
+        if panel_id is not None:
+            arguments["panel_id"] = panel_id
+        if width is not None:
+            arguments["width"] = width
+        if height is not None:
+            arguments["height"] = height
+        if png_size is not None:
+            arguments["png_size"] = png_size
+        return await call_glyph("panel_snapshot", arguments)
+
+    return api

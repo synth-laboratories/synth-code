@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
+import time
 import tomllib
 from dataclasses import replace
 from hashlib import sha256
 from importlib.resources import files
 from itertools import islice
 from pathlib import Path
+from sys import float_info
 
 from synth_code.cells import wrap_cells
 from synth_code.view import fit_cells
@@ -25,17 +28,34 @@ from synth_code.views import (
     Style,
     StyledLine,
 )
+from synth_code.views.comparison import COMPARISON, comparison_lines
 from synth_code.views.model import CellLine
 from synth_code.views.primitives import render_content, tier_width
 
 from synth_code_plugins._sdk.records import record, sequence, text
 from synth_code_plugins._sdk.schemas import SchemaCatalog
 
+from .ar_swarm_views import (  # release:autoresearch
+    render_ar_swarm_evidence,  # release:autoresearch
+    render_ar_swarm_spec,  # release:autoresearch
+    render_ar_swarm_widget,  # release:autoresearch
+)  # release:autoresearch
+from .eval_evidence import render_eval_evidence
+from .eval_views import render_eval_spec, render_eval_widget
 from .optimizer_views import (
     GEPA_AI_EXTRA_FIELDS,
+    interval_consistent,
+    render_ar_single_evidence,  # release:autoresearch
+    render_ar_single_spec,  # release:autoresearch
+    render_ar_single_widget,  # release:autoresearch
     render_gepa_ai_evidence_sections,
     render_gepa_ai_field,
     render_gepa_ai_frontier,
+)
+from .resource_views import (
+    render_resource_evidence,
+    render_resource_spec,
+    render_resource_widget,
 )
 
 __all__ = [
@@ -60,6 +80,7 @@ _WIDGETS = sequence(
             "cross-member-frontier",
             "report-feed",
             "provider-health",
+            "eval-lanes",
         ]
     },
     4,
@@ -70,6 +91,7 @@ _HILLCLIMB_FIELDS = frozenset(
 # AR-single/AR-swarm foci ship with the `autoresearch` release feature (v0.0.4, SYN-6466); a
 # release without it refuses a sidecar spec that names them.
 _AR_FOCI: tuple[str, ...] = ()
+_AR_FOCI = ("ar-single", "ar-swarm")  # release:autoresearch
 _SPEC_SCHEMA = record(
     ("name", "icon", "role", "pill", "tiers"),
     name=text(64),
@@ -78,12 +100,13 @@ _SPEC_SCHEMA = record(
     pill=_FIELDS,
     tiers=record(_TIERS, **dict.fromkeys(_TIERS, _FIELDS)),
     widgets=record(**dict.fromkeys(_TIERS, _WIDGETS)),
+    comparison={"type": "object"},
     overview={"type": "boolean"},
-    focus={"enum": ["best-vs-seed", *_AR_FOCI]},
+    focus={"enum": ["best-vs-seed", "eval", *_AR_FOCI]},
     map_layout={"enum": ["episode"]},
     inspect_hint={"type": "boolean"},
 )
-_CATALOG = SchemaCatalog("glyph", {"view-spec": _SPEC_SCHEMA})
+_CATALOG = SchemaCatalog("glyph", {"view-spec": _SPEC_SCHEMA, "episode-comparison": COMPARISON})
 _MAX_SPEC_BYTES = 4096
 _SPEC_NAME = "synth-code-view.toml"
 INSPECT_HINT = "↑↓ select · Enter inspect"
@@ -108,15 +131,40 @@ def read_spec(path: Path, profile: str):
     if sidecar.is_file():
         with sidecar.open("rb") as stream:
             wire = stream.read(_MAX_SPEC_BYTES + 1)
+        if len(wire) > _MAX_SPEC_BYTES:
+            raise ValueError(f"Glyph view spec exceeds {_MAX_SPEC_BYTES} bytes: {sidecar}")
+        spec = tomllib.loads(wire.decode("utf-8"))
+        if "profile" not in spec:
+            if "comparison" in spec:
+                comparison = spec["comparison"]
+                _CATALOG.encode("episode-comparison", str(path), comparison, _MAX_SPEC_BYTES)
+                if len(set(comparison["fields"])) != len(comparison["fields"]):
+                    raise ValueError("Episode comparison fields must be distinct")
+                if paired := comparison.get("paired"):
+                    baseline, candidate = paired["baseline"], paired["candidate"]
+                    if baseline == candidate or any(
+                        field not in comparison["fields"] for field in (baseline, candidate)
+                    ):
+                        raise ValueError("Paired baseline and candidate must be distinct comparison fields")
+                    if paired["max_drop"] > float_info.max:
+                        raise ValueError("Paired max_drop must be finite")
+                    if (unit := paired.get("unit")) is not None and (
+                        not unit.strip() or len(unit.encode("utf-8")) > 32
+                        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in unit)
+                    ):
+                        raise ValueError("Paired unit must be a nonempty label of at most 32 bytes")
+            _CATALOG.encode("view-spec", str(path), spec, _MAX_SPEC_BYTES)
+            return spec
+        if set(spec) != {"profile"} or not isinstance(spec["profile"], str):
+            raise ValueError("A Glyph profile reference must contain only its profile name")
+        profile = spec["profile"]
+        explicit = True
     else:
-        profiles = files(__package__).joinpath("views.toml").read_text(encoding="utf-8")
-        profiles = tomllib.loads(profiles)
-        spec = profiles[profile] if profile in profiles else profiles["job"]
-        _CATALOG.encode("view-spec", str(path), spec, _MAX_SPEC_BYTES)
-        return spec
-    if len(wire) > _MAX_SPEC_BYTES:
-        raise ValueError(f"Glyph view spec exceeds {_MAX_SPEC_BYTES} bytes: {sidecar}")
-    spec = tomllib.loads(wire.decode("utf-8"))
+        explicit = False
+    profiles = tomllib.loads(files(__package__).joinpath("views.toml").read_text(encoding="utf-8"))
+    if explicit and profile not in profiles:
+        raise ValueError(f"Unknown Glyph profile: {profile}")
+    spec = profiles.get(profile, profiles["job"])
     _CATALOG.encode("view-spec", str(path), spec, _MAX_SPEC_BYTES)
     return spec
 
@@ -173,18 +221,26 @@ def _legacy_live_dev(progress) -> bool:
 def _best_against_seed(progress) -> StyledLine:
     best, seed = progress.get("best_score"), progress.get("seed_score")
     observed = progress.get("observed_dev")
+    observation_label = "Current dev"
+    if _diagnosed_outcome(progress):
+        observation_label = "Last observed dev"
+        observations = [row for row in progress.get("observed_dev_curve") or () if row["score"] is not None]
+        if observed is None and observations:
+            observed = max(observations, key=lambda row: row["seq"])["score"]
     if _legacy_live_dev(progress):
         observed, best = best, None
     if best is None and observed is not None:
         comparison = f" · Seed {_measurement(seed)}" if seed is not None else ""
         return StyledLine(
-            f"Current dev {_measurement(observed)}{comparison}",
+            f"{observation_label} {_measurement(observed)}{comparison}",
             Style.MUTED,
         )
     label = "Best"
     if best is None and progress.get("selected_dev") is not None:
         label, best = "Selected dev", progress["selected_dev"]
     if best is None:
+        if _warming_up(progress):
+            return StyledLine("Awaiting first rollout result", Style.MUTED)
         return StyledLine("Development score unavailable", Style.MUTED)
     if seed is None:
         return StyledLine(f"{label} {_measurement(best)}", Style.MUTED)
@@ -218,8 +274,8 @@ def _policy(progress, columns: int) -> str | None:
 def promotion_recommendation(paired) -> str:
     """`promote` when the paired CI clears zero, `keep` when a CI exists and does not, and
     `undecided` when no CI was claimed (absent, or too few pairs): never synthesize one."""
-    low, high = paired.get("ci_low"), paired.get("ci_high")
-    if low is None or high is None:
+    low = paired.get("ci_low")
+    if not interval_consistent(paired):
         return "undecided"
     return "promote" if low > 0 else "keep"
 
@@ -227,7 +283,7 @@ def promotion_recommendation(paired) -> str:
 _RECOMMENDATION_LABELS = {
     "promote": "Recommend promote candidate",
     "keep": "Recommend keep seed",
-    "undecided": "No recommendation · no CI",
+    "undecided": "Policy promotion · CI unavailable",
 }
 
 
@@ -235,6 +291,17 @@ def _recommendation(paired) -> str | None:
     if paired is None:
         return None
     return _RECOMMENDATION_LABELS[promotion_recommendation(paired)]
+
+
+def _held_out_decision(
+    progress: dict, columns: int, *, emphasize_measured: bool = False
+) -> tuple[StyledLine, StyledLine | None]:
+    """Build the paired held-out measurement line with its matching recommendation."""
+    outcome = _hillclimb_field("held-out", progress, columns)
+    if emphasize_measured and progress.get("held_out"):
+        outcome = StyledLine(outcome.text, Style.HEADING)
+    recommendation = _recommendation(progress.get("held_out"))
+    return outcome, (StyledLine(recommendation) if recommendation is not None else None)
 
 
 def _short_id(value: str | None) -> str:
@@ -289,7 +356,7 @@ def _incumbent_vs_challenger(progress) -> StyledLine | None:
     return StyledLine(" · ".join(parts), style, _matchup_key(incumbent, challenger))
 
 
-def _hillclimb_field(field: str, progress, columns: int) -> StyledLine:
+def _hillclimb_field(field: str, progress, columns: int, *, delta_label="Held-out Δ") -> StyledLine:
     label = field.capitalize()
     value = progress.get(field.replace("-", "_").replace(" ", "_"))
     if field == "spend":
@@ -319,17 +386,17 @@ def _hillclimb_field(field: str, progress, columns: int) -> StyledLine:
                 Style.MUTED,
             )
         mean, low, high = (
-            _measurement(value[key]) for key in ("mean_delta", "ci_low", "ci_high")
+            _measurement(value.get(key)) for key in ("mean_delta", "ci_low", "ci_high")
         )
-        if "?" in (low, high):
+        if not interval_consistent(value):
             interval = "CI unavailable"
         elif value.get("ci_method") == "paired_t_95_gepa_live_v1":
             interval = f"95% paired t CI [{low}, {high}]"
         else:
             interval = f"CI [{low}, {high}] (method unavailable)"
-        pairs = value["pairs"]
+        pairs = value.get("pairs")
         coverage = f"{pairs} {'pair' if pairs == 1 else 'pairs'}" if pairs is not None else "Pair count unavailable"
-        return StyledLine(f"Held-out Δ {mean} · {interval} · {coverage}")
+        return StyledLine(f"{delta_label} {mean} · {interval} · {coverage}")
     if field == "subscription window":
         if value is None:
             return StyledLine("Subscription window ?", Style.MUTED)
@@ -348,6 +415,12 @@ def _warming_up(progress) -> bool:
     return (
         progress.get("lifecycle") in {"running", "queued", "paused"}
         and progress.get("rollouts_completed") == 0
+    )
+
+
+def _diagnosed_outcome(progress) -> bool:
+    return progress.get("lifecycle") in {"failed", "cancelled", "in_doubt"} and bool(
+        progress.get("reason") or progress.get("failure_receipt") or progress.get("failed_attempts")
     )
 
 
@@ -396,6 +469,18 @@ def _wrap_words(text: str, columns: int):
         yield row
 
 
+def _format_failed_attempt(row: dict) -> str:
+    parts = []
+    if row.get("candidate"):
+        parts.append(_short_id(row["candidate"]))
+    if row.get("world"):
+        parts.append(f"world {row['world']}")
+    if row.get("code"):
+        parts.append(row["code"])
+    parts.append(row["reason"])
+    return " · ".join(parts)
+
+
 def _lifecycle_reason(progress, columns: int):
     lifecycle = progress.get("lifecycle")
     reason = progress.get("reason")
@@ -406,13 +491,24 @@ def _lifecycle_reason(progress, columns: int):
     ):
         return
     style = Style.ERROR if lifecycle == "failed" else Style.WARNING
-    for part in _wrap_words(f"Reason: {reason.strip()}", columns):
+    detail, separator, filename = reason.strip().rpartition("; see /")
+    if separator and filename.endswith(".log"):
+        # Keep the diagnostic name beside the failure in the two-row composer.
+        yield from (StyledLine(part, style) for part in _wrap_words(
+            f"Reason: {detail} · {Path(filename).name}", columns))
+        reason = "/" + filename
+        label = "Log"
+    else:
+        label = "Reason"
+    for part in _wrap_words(f"{label}: {reason.strip()}", columns):
         yield StyledLine(part, style)
 
 
 def _lineage(progress, context):
     rows = progress.get("lineage")
     if rows is None:
+        if _diagnosed_outcome(progress):
+            return
         label = "Lineage · pending" if _warming_up(progress) else "Lineage ?"
         yield StyledLine(label, Style.MUTED)
         return
@@ -423,7 +519,12 @@ def _lineage(progress, context):
     # By layout tier, so the full-screen viewer (terminal width minus chrome) at 80 columns
     # still lists three decisions.
     shown = 2 if _tier(context) == "48" else 3
-    for index, row in list(enumerate(rows))[-shown:]:
+    recent = list(enumerate(rows))[-shown:]
+    diagnostic = next(((i, row) for i, row in reversed(list(enumerate(rows[:-shown])))
+                       if row["disposition"] == "preparation_rejected"), None)
+    if diagnostic:
+        recent.append(diagnostic)
+    for index, row in recent:
         candidate = (row["candidate"] or "?").removeprefix("sha256:")[:8]
         parent = (row["parent"] or "?").removeprefix("sha256:")[:8]
         decision = row["disposition"].replace("_", " ").capitalize()
@@ -464,6 +565,8 @@ def _score_curve(progress, context):
     else:
         label = "Score curve"
     if not curve or not any(item["score"] is not None for item in curve):
+        if _diagnosed_outcome(progress) or progress.get("lifecycle") == "completed":
+            return
         suffix = " · pending" if _warming_up(progress) else " ?"
         yield StyledLine(f"{label}{suffix}", Style.MUTED)
         return
@@ -480,13 +583,186 @@ def _score_curve(progress, context):
         yield line
 
 
+def _achievement_coverage(rows):
+    measured = [row for row in rows if row.get("seed_achievements") is not None
+                and row.get("champion_achievements") is not None]
+    losses = [(row, sorted(set(row["seed_achievements"]) - set(row["champion_achievements"]))) for row in measured]
+    return measured, [(row, lost) for row, lost in losses if lost]
+
+
+def _paired_review_lines(progress, checks, columns):
+    held = progress.get("held_out") or {}
+    worlds = progress.get("paired_worlds") or ()
+    evidence = []
+
+    if checks["positive_mean_gain"]:
+        mean = held.get("mean_delta")
+        evidence.append((None if mean is None else mean > 0, f"Mean gain {_measurement(mean)}"))
+
+    name = checks["preserve_achievement"]
+    eligible = [row for row in worlds if name in (row.get("seed_achievements") or ())]
+    retained = sum(name in (row.get("champion_achievements") or ()) for row in eligible)
+    losses = any(row.get("champion_achievements") is not None and
+                 name not in row["champion_achievements"] for row in eligible)
+    incomplete = (not eligible or len(worlds) != held.get("pairs") or
+                  len({row["world"] for row in worlds}) != len(worlds) or
+                  any(row.get("seed_achievements") is None for row in worlds) or
+                  any(row.get("champion_achievements") is None for row in eligible))
+    preservation = False if losses else None if incomplete else True
+    evidence.append((preservation, f"{name} retained {retained}/{len(eligible)} eligible worlds"))
+    if checks["positive_ci_lower_bound"]:
+        low = held.get("ci_low")
+        known = held.get("ci_method") == "paired_t_95_gepa_live_v1" and interval_consistent(held)
+        evidence.append((low > 0 if known else None,
+                         f"95% lower bound {_measurement(low) if known else 'unavailable'}"))
+
+    met = sum(passed is True for passed, _ in evidence)
+    yield from _measurement_lines(StyledLine(
+        f"Required checks met · {met}/{len(evidence)}", Style.HEADING), columns)
+    for passed, label in evidence:
+        status = "Met" if passed else "Unmet" if passed is False else "Unknown"
+        yield from _measurement_lines(StyledLine(f"{status} · {label}",
+            Style.NORMAL if passed else Style.WARNING), columns)
+
+
+def _checked_trial_lines(worlds, name, columns):
+    """Every measured pair is inspectable, grouped by its relevance to the approved check."""
+    groups = {"Eligible trials": [], "Eligibility unknown": [], "Outside eligible worlds": []}
+    for row in worlds:
+        incumbent = row.get("seed_achievements")
+        challenger = row.get("champion_achievements")
+        if incumbent is None:
+            group, result = "Eligibility unknown", "incumbent unmeasured"
+        elif name not in incumbent:
+            group, result = "Outside eligible worlds", "absent from incumbent"
+        else:
+            group = "Eligible trials"
+            result = "unmeasured" if challenger is None else "retained" if name in challenger else "lost"
+        if group == "Outside eligible worlds" and challenger is not None:
+            lost = sorted(set(incumbent) - set(challenger))
+            if lost:
+                result += " · lost " + ", ".join(lost)
+        groups[group].append((row["world"], result))
+    for group, trials in groups.items():
+        if not trials:
+            continue
+        yield from _measurement_lines(StyledLine(f"{group} · {name} · {len(trials)}", Style.HEADING), columns)
+        for world, result in sorted(trials, key=lambda item: (item[1] != "lost", item[0])):
+            yield from _measurement_lines(StyledLine(f"{world} · {result}",
+                Style.WARNING if result in {"lost", "unmeasured"} else Style.NORMAL, key=f"pair:{world}"), columns)
+
+
+def _criterion_terms(context):
+    if checks := getattr(context, "review_checks", None):
+        return {checks["preserve_achievement"]}
+    return set(re.findall(r"\w+", getattr(context, "review_criterion", None) or ""))
+
+
+def _preservation(measured):
+    baseline = {}
+    for row in measured:
+        for name in set(row["seed_achievements"]):
+            baseline.setdefault(name, []).append(row)
+    outcomes = []
+    for name, eligible in baseline.items():
+        losses = [row for row in eligible if name not in row["champion_achievements"]]
+        example = (losses or eligible)[0]["world"]
+        outcomes.append((name, len(eligible), len(eligible) - len(losses), example))
+    return sorted(outcomes, key=lambda result: (result[1], result[0]))
+
+
+def _achievement_lines(rows, measured, losses, columns, *, protected=None):
+    if len(measured) < len(rows):
+        yield from _measurement_lines(StyledLine(
+            f"Achievement coverage · {len(rows) - len(measured)}/{len(rows)} worlds unmeasured", Style.WARNING), columns)
+    if measured:
+        labels = {name for _, lost in losses for name in lost}
+        scope = next(iter(labels)) if len(labels) == 1 else f"{len(labels)} distinct achievements"
+        if protected and labels and protected not in labels:
+            scope += " (outside review criterion)"
+        yield from _measurement_lines(StyledLine(
+            f"Achievement losses · {len(losses)}/{len(measured)} measured worlds"
+            + (f" · {scope}" if losses else ""),
+            Style.WARNING if losses else Style.NORMAL), columns)
+
+
+def _optimizer_rows(progress, columns):
+    phase = progress.get("phase")
+    if progress.get("lifecycle") == "running" and phase:
+        yield from _measurement_lines(
+            StyledLine(f"Active · {phase.replace('_', ' ')}", Style.HEADING), columns
+        )
+    receipt = progress.get("failure_receipt")
+    failures = progress.get("failed_attempts")
+    if receipt:
+        failure_text = receipt["detail"]
+        if failure_text is None:
+            failure_text = receipt["failure_class"].replace("_", " ")
+    else:
+        failure_text = failures[-1]["reason"] if failures else None
+    if failure_text:
+        yield StyledLine("Latest failure", Style.ERROR)
+        yield from (StyledLine(line, Style.ERROR) for line in _wrap_words(failure_text, columns))
+    if refusal := progress.get("failure_receipt_refusal"):
+        yield from (
+            StyledLine(line, Style.WARNING)
+            for line in _wrap_words(f"Failure receipt unavailable · {refusal}", columns)
+        )
+    observation = progress.get("last_observation")
+    if observation:
+        age = max(0, int(time.time() - observation["observed_at"]))
+        parts = [f"Last observed {age}s ago", f"event #{observation['event_seq']}"]
+        for key in ("phase", "disposition", "candidate"):
+            if value := observation.get(key):
+                parts.append(_short_id(value) if key == "candidate" else value.replace("_", " "))
+        yield from _measurement_lines(StyledLine(" · ".join(parts)), columns)
+    counts = progress.get("decision_counts")
+    if counts:
+        yield from _measurement_lines(StyledLine(
+            f"{counts['frontier_accepted']} accepted · {counts['minibatch_rejected']} minibatch rejected"
+            f" · {counts['preparation_rejected']} preparation rejected"
+        ), columns)
+    measured = [row for row in progress.get("paired_worlds") or [] if isinstance(row.get("delta"), (int, float))]
+    if measured:
+        worst = min(measured, key=lambda row: row["delta"])
+        signed, style = _signed_delta(worst["delta"])
+        label = "Narrowest win" if worst["delta"] > 0 else "Lowest paired gain"
+        # Informational, not a keyboard stop: every stop names the candidate it opens.
+        yield from _measurement_lines(StyledLine(f"{label} · {worst['world']} · Δ {signed}", style), columns)
+
+
+def _awaiting_optimizer_state(data) -> bool:
+    return (
+        data["spec"].get("focus") == "best-vs-seed"
+        and not data.get("hillclimb")
+        and not data["planned"]
+        and not data["map"]
+        and not data["metrics"]
+    )
+
+
 def render_spec(data, context, *, compact: bool):
     """Keep the job identity and its reported state visible at every pane width."""
     spec = data["spec"]
     _CATALOG.encode("view-spec", data["run"], spec, _MAX_SPEC_BYTES)
+    if spec.get("focus") == "ar-single":  # release:autoresearch
+        yield from render_ar_single_spec(data, context, compact=compact)  # release:autoresearch
+        return  # release:autoresearch
+    if spec.get("focus") == "ar-swarm":  # release:autoresearch
+        yield from render_ar_swarm_spec(data, context, compact=compact)  # release:autoresearch
+        return  # release:autoresearch
+    if spec.get("focus") == "eval":
+        yield from render_eval_spec(data, context, compact=compact)
+        return
+    if spec.get("focus") == "resources":
+        yield from render_resource_spec(data, context, compact=compact)
+        return
     values = {item["name"]: item["value"] for item in data["metrics"]}
     title = f"{spec['icon']} {spec['name']}"
     role = Style(spec["role"])
+    if _awaiting_optimizer_state(data):
+        yield StyledLine(fit_cells(f"{title} · Awaiting optimizer state", context.columns), role)
+        return
     focus = spec.get("focus") == "best-vs-seed"
     progress = data.get("hillclimb") or {}
     fields = spec["pill"] if compact else spec["tiers"][_tier(context)]
@@ -494,9 +770,15 @@ def render_spec(data, context, *, compact: bool):
     rollout_count = progress.get("rollouts_completed")
     rollouts = f"Rollouts completed {rollout_count}" if rollout_count is not None else None
     policy = _policy(progress, context.columns)
-    recommendation = _recommendation(progress.get("held_out"))
+    if focus and compact and fields == ["ended", "planned"] and not data["planned"] and lifecycle == "completed":
+        label = f"{title} · {lifecycle.replace('_', ' ').capitalize()} · {data['run'][-8:]}"
+        yield StyledLine(fit_cells(label, context.columns), _header_style(lifecycle, role))
+        if context.rows > 1 and rollouts:
+            yield StyledLine(rollouts)
+        return
     if compact and "held-out" in fields and lifecycle == "completed":
-        result = _hillclimb_field("held-out", progress, context.columns)
+        result, decision = _held_out_decision(progress, context.columns)
+        recommendation = decision.text if decision is not None else None
         summary = f"Completed · {result.text}"
         with_title = f"{title} · {summary}"
         if fit_cells(with_title, context.columns) == with_title:
@@ -561,20 +843,66 @@ def render_spec(data, context, *, compact: bool):
     external = focus and not planned
     final_result = external and lifecycle == "completed" and "held-out" in fields
     if final_result:
-        yield from _measurement_lines(
-            _hillclimb_field("held-out", progress, context.columns), context.columns
-        )
-        if recommendation is not None:
-            yield StyledLine(recommendation)
+        outcome, decision = _held_out_decision(progress, context.columns)
+        yield from _measurement_lines(outcome, context.columns)
+        if checks := getattr(context, "review_checks", None):
+            yield from _paired_review_lines(progress, checks, context.columns)
+        worlds = progress.get("paired_worlds") or ()
+        if checks:
+            measured, losses = _achievement_coverage(worlds)
+            yield from _achievement_lines(worlds, measured, losses, context.columns,
+                                          protected=checks["preserve_achievement"])
+            yield from _checked_trial_lines(worlds, checks["preserve_achievement"], context.columns)
+        elif any("seed_achievements" in row or "champion_achievements" in row for row in worlds):
+            measured, losses = _achievement_coverage(worlds)
+            yield from _achievement_lines(worlds, measured, losses, context.columns)
+            outcomes = _preservation(measured) if len(measured) == len(worlds) else []
+            # Bind only exact producer labels. The researcher interprets the decision rule.
+            terms = _criterion_terms(context)
+            named = [item for item in outcomes if item[0] in terms]
+            examples = {}
+            for name, eligible, retained, example in named:
+                yield from _measurement_lines(StyledLine(
+                    f"{name} · kept {retained}/{eligible} incumbent worlds", Style.HEADING), context.columns)
+                kept_here = examples.setdefault(example, [])
+                if retained == eligible:
+                    kept_here.append(name)
+            lost_by_world = {row["world"]: lost for row, lost in losses}
+            # Each selectable row opens one world. Counts and the world's loss line must
+            # not look like two separate choices for the same cursor key.
+            displayed = set()
+            for world in dict.fromkeys([*examples, *lost_by_world]):
+                label = world
+                if kept_here := examples.get(world):
+                    label += " · retained " + ", ".join(kept_here)
+                lost = lost_by_world.get(world, ())
+                if lost:
+                    prefix = "Other achievements · " if named and world not in examples and terms.isdisjoint(lost) else ""
+                    label = prefix + label + " · lost " + ", ".join(lost)
+                yield from _measurement_lines(StyledLine(label, Style.WARNING if lost else Style.NORMAL,
+                                                         key=f"pair:{world}"), context.columns)
+                displayed.add(world)
+            remaining = (item for item in outcomes if item[0] not in terms)
+            for name, eligible, retained, example in islice(remaining, max(0, 3 - len(named))):
+                key = None if example in displayed else f"pair:{example}"
+                yield from _measurement_lines(StyledLine(
+                    f"{name} · kept {retained}/{eligible} incumbent worlds", key=key), context.columns)
+                displayed.add(example)
+        if decision is not None:
+            yield from _measurement_lines(decision, context.columns)
     details = " · ".join(filter(None, (policy, rollouts if external else None)))
     if details:
-        yield from _measurement_lines(StyledLine(details), context.columns)
+        key = progress["paired_policies"]["selected"] if policy and not progress.get("lineage") else None
+        yield from _measurement_lines(StyledLine(details, key=key), context.columns)
     if focus:
+        yield from _optimizer_rows(progress, context.columns)
         matchup = _incumbent_vs_challenger(progress)
         if matchup is not None:
             yield from _measurement_lines(matchup, context.columns)
         else:
-            yield from _measurement_lines(_best_against_seed(progress), context.columns)
+            objective = _best_against_seed(progress)
+            if not (_diagnosed_outcome(progress) and objective.text == "Development score unavailable"):
+                yield from _measurement_lines(objective, context.columns)
     if not external:
         ratio = f"Ended {ended}/{planned}"
         bar_width = min(32, max(0, context.columns - len(ratio) - 3))
@@ -607,6 +935,16 @@ def render_spec(data, context, *, compact: bool):
             yield from render_gepa_ai_field(field, progress, context.columns)
             continue
         if field in _HILLCLIMB_FIELDS:
+            if field == "failures" and progress.get("failures") is None:
+                if progress.get("decision_counts") or _diagnosed_outcome(progress):
+                    continue
+            if field == "in flight" and progress.get("in_flight") is None and _diagnosed_outcome(progress):
+                continue
+            if _warming_up(progress) and (
+                field == "held-out" and progress.get("held_out") is None
+                or field in {"failures", "in flight"} and progress.get(field.replace(" ", "_")) is None
+            ):
+                continue
             if field == "subscription window" and progress.get("subscription_window") is None:
                 continue
             line = _hillclimb_field(field, progress, context.columns)
@@ -632,7 +970,8 @@ def render_spec(data, context, *, compact: bool):
 def _craftax_map(data, context):
     rows = data["map"]
     if not rows:
-        yield StyledLine("Craftax map ?", Style.MUTED)
+        label = "Craftax map · pending" if _warming_up(data.get("hillclimb") or {}) else "Craftax map ?"
+        yield StyledLine(label, Style.MUTED)
         return
     if len(rows) > context.rows or any(fit_cells(row, context.columns) != row for row in rows):
         yield StyledLine("Craftax map · pane too small", Style.MUTED)
@@ -813,13 +1152,16 @@ def render_episode(data, context):
     ]
     fields = spec["tiers"][tier]
     if finished and "held-out" in fields:
-        outcome = _hillclimb_field("held-out", progress, context.columns)
-        lead.append(StyledLine(outcome.text, Style.HEADING if progress.get("held_out") else outcome.style))
+        outcome, decision = _held_out_decision(progress, context.columns, emphasize_measured=True)
+        lead.append(outcome)
+        if decision is not None:
+            lead.append(decision)
     policy = _policy(progress, context.columns)
     if policy is not None:
         lead.append(StyledLine(policy))
     if "rollouts completed" in fields:
         lead.append(_hillclimb_field("rollouts completed", progress, context.columns))
+    lead.extend(_optimizer_rows(progress, context.columns))
     lead.extend(_lifecycle_reason(progress, context.columns))
     lead.append(StyledLine(""))
 
@@ -836,7 +1178,10 @@ def render_episode(data, context):
         ))
     elif "in flight" in fields:
         sidebar_facts.append(_hillclimb_field("in flight", progress, sidebar_width))
-    if "failures" in fields:
+    if "failures" in fields and (
+        progress.get("failures") is not None
+        or not (progress.get("decision_counts") or _diagnosed_outcome(progress))
+    ):
         sidebar_facts.append(_hillclimb_field("failures", progress, sidebar_width))
     sidebar_facts.append(StyledLine(""))
     if "spend" in fields:
@@ -950,9 +1295,84 @@ def _trial_map_lookup(data: dict, progress: dict, keys: tuple[str, ...]) -> tupl
 
 def render_evidence(data, context):
     """Structured optimizer evidence inspector for the selected trial, candidate, experiment, or worker."""
+    if comparison := getattr(context, "comparison", None) or (data.get("spec") or {}).get("comparison"):
+        yield from comparison_lines(data, comparison, context, inspect=True)
+        return
     spec_focus = (data.get("spec") or {}).get("focus")
+    if spec_focus == "ar-single" or ("ar_single" in data and "hillclimb" not in data):  # release:autoresearch
+        yield from render_ar_single_evidence(data, context)  # release:autoresearch
+        return  # release:autoresearch
+    if spec_focus == "ar-swarm" or ("ar_swarm" in data and "hillclimb" not in data):  # release:autoresearch
+        yield from render_ar_swarm_evidence(data, context)  # release:autoresearch
+        return  # release:autoresearch
+    if spec_focus == "eval" or ("eval" in data and "hillclimb" not in data):
+        yield from render_eval_evidence(data, context)
+        return
+    if spec_focus == "resources" or ("resource_view" in data and "hillclimb" not in data):
+        yield from render_resource_evidence(data, context)
+        return
     progress = data.get("hillclimb") or {}
     selected = context.selected_key
+    if selected and selected.startswith("pair:"):
+        world = selected.removeprefix("pair:")
+        rows = progress.get("paired_worlds") or ()
+        matches = [row for row in rows if row["world"] == world]
+        if len(matches) != 1:
+            yield StyledLine("Paired trial unavailable", Style.WARNING)
+            return
+        row = matches[0]
+        measured, losses = _achievement_coverage(rows)
+        outcomes = _preservation(measured)
+        yield from _measurement_lines(
+            _hillclimb_field("held-out", progress, context.columns, delta_label="Held-out mean reward Δ"),
+            context.columns,
+        )
+        if checks := getattr(context, "review_checks", None):
+            yield from _paired_review_lines(progress, checks, context.columns)
+            incumbent = row.get("seed_achievements")
+            name = checks["preserve_achievement"]
+            if incumbent is not None:
+                scope = "Eligible" if name in incumbent else "Outside eligible worlds"
+                yield from _measurement_lines(StyledLine(f"{scope} · {name}", Style.HEADING), context.columns)
+        yield from _measurement_lines(StyledLine(f"Paired trial · {world}", Style.HEADING), context.columns)
+        if all(row.get(side + "_achievements") is not None for side in ("seed","champion")):
+            terms = _criterion_terms(context)
+            for name, _, _, _ in outcomes:
+                if name in terms:
+                    incumbent = "yes" if name in row["seed_achievements"] else "no"
+                    challenger = "yes" if name in row["champion_achievements"] else "no"
+                    yield from _measurement_lines(StyledLine(
+                        f"{name} · incumbent {incumbent} · challenger {challenger}", Style.HEADING), context.columns)
+            lost = sorted(set(row["seed_achievements"]) - set(row["champion_achievements"]))
+            yield from _measurement_lines(StyledLine("Lost · " + (", ".join(lost) or "none"),
+                Style.WARNING if lost else Style.NORMAL), context.columns)
+        else:
+            yield StyledLine("Paired achievements unavailable", Style.WARNING)
+        policies = progress.get("paired_policies") or {}
+        for side, policy in (("seed","seed"), ("champion","selected")):
+            label = policies.get(policy) or side
+            yield from _measurement_lines(StyledLine(f"{label} · reward {_measurement(row.get(side))}"), context.columns)
+            yield from _measurement_lines(StyledLine(f"{label} rollout · {row.get(side + '_rollout') or 'unavailable'}",
+                                                     Style.MUTED), context.columns)
+        yield from _measurement_lines(StyledLine("Across all paired trials", Style.HEADING), context.columns)
+        yield from _achievement_lines(rows, measured, losses, context.columns,
+                                      protected=checks["preserve_achievement"] if checks else None)
+        if len(measured) == len(rows):
+            for name, eligible, retained, _ in outcomes:
+                if name in (row.get("seed_achievements") or ()):
+                    yield from _measurement_lines(StyledLine(
+                        f"{name} · incumbent earned in {eligible}/{len(rows)} worlds · kept {retained}/{eligible}"), context.columns)
+        return
+    world = next((row for row in progress.get("paired_worlds") or () if row["world"] == selected), None)
+    if world:
+        yield StyledLine("Paired held-out world", Style.HEADING)
+        yield from _measurement_lines(StyledLine(world["world"]), context.columns)
+        yield StyledLine(f"Candidate {_measurement(world.get('champion'))} · Seed {_measurement(world.get('seed'))}")
+        signed, style = _signed_delta(world.get("delta"))
+        yield StyledLine(f"Paired gain {signed}", style)
+        if world.get("rollout"):
+            yield from _measurement_lines(StyledLine(f"Rollout {world['rollout']}"), context.columns)
+        return
     matched = _match_lineage(progress, selected)
     trials = data.get("trials") or ()
     matched_trial = next((row for row in trials if selected and row.get("id") == selected), None)
@@ -963,8 +1383,48 @@ def render_evidence(data, context):
         or (progress.get("paired_policies") or {}).get("selected")
     )
     heading_target = _short_id(target_id) if target_id else "latest"
+    all_failed = progress.get("failed_attempts") or ()
+    candidate_keys = {
+        key for key in (
+            selected,
+            matched.get("candidate") if matched else None,
+            matched.get("rollout") if matched else None,
+            matched.get("trial_id") if matched else None,
+        )
+        if key
+    }
+    scoped_failed = (
+        [
+            row for row in all_failed
+            if row.get("candidate") in candidate_keys or row.get("rollout") in candidate_keys
+        ]
+        if candidate_keys
+        else []
+    )
+    unscoped_run_failed = [
+        row for row in all_failed
+        if not row.get("candidate") and not row.get("rollout")
+    ]
+    other_candidate_failed = (
+        [
+            row for row in all_failed
+            if (row.get("candidate") or row.get("rollout"))
+            and row.get("candidate") not in candidate_keys
+            and row.get("rollout") not in candidate_keys
+        ]
+        if candidate_keys
+        else []
+    )
     yield StyledLine(f"◇ Evidence · {heading_target}", Style.HEADING)
-    yield from _lifecycle_reason(progress, context.columns)
+    if scoped_failed:
+        first = _format_failed_attempt(scoped_failed[0])
+        suffix = f" (+{len(scoped_failed) - 1} more)" if len(scoped_failed) > 1 else ""
+        yield from _measurement_lines(
+            StyledLine(f"Error · {first}{suffix}", Style.ERROR),
+            context.columns,
+        )
+    if not candidate_keys:
+        yield from _lifecycle_reason(progress, context.columns)
 
     # 1. Frontier decision (keep/promote/reject + reason)
     yield StyledLine("Frontier decision", Style.HEADING)
@@ -1003,10 +1463,6 @@ def render_evidence(data, context):
         )
     else:
         yield StyledLine("Frontier decision unavailable", Style.MUTED)
-    recommendation = _recommendation(progress.get("held_out"))
-    if recommendation is not None:
-        yield StyledLine(recommendation)
-
     # 2. Parent & candidate policy diff
     raw_diff = _policy_diff_lines(progress, matched, selected)
     if raw_diff:
@@ -1030,11 +1486,39 @@ def render_evidence(data, context):
 
     # 3. Per-world paired trials with delta & held-out CI
     yield StyledLine("Paired held-out trials", Style.HEADING)
-    yield from _measurement_lines(
-        _hillclimb_field("held-out", progress, context.columns), context.columns
-    )
+    policies = progress.get("paired_policies")
+    if policies:
+        yield from _measurement_lines(
+            StyledLine(f"Run comparison · {_short_id(policies['selected'])} vs {_short_id(policies['seed'])}"),
+            context.columns,
+        )
+    elif progress.get("held_out"):
+        yield StyledLine("Run comparison · policy IDs unavailable", Style.MUTED)
+    outcome, decision = _held_out_decision(progress, context.columns)
+    if (target_id is None or (policies and target_id == policies["selected"])) and decision is not None:
+        yield from _measurement_lines(decision, context.columns)
+    yield from _measurement_lines(outcome, context.columns)
     paired_worlds = progress.get("paired_worlds") or ()
     if paired_worlds:
+        measured, losses = _achievement_coverage(paired_worlds)
+        yield from _achievement_lines(paired_worlds, measured, losses, context.columns)
+        if measured:
+            for row, lost in losses:
+                yield from _measurement_lines(StyledLine(f"{row['world']} · {', '.join(lost)}", Style.WARNING), context.columns)
+            # Surface infrequent capabilities first. A stable count is informative
+            # even when neither side gained or lost the achievement in any world.
+            support: dict[str, list[int]] = {}
+            for row in measured:
+                for index, side in enumerate(("seed", "champion")):
+                    for name in set(row[f"{side}_achievements"]):
+                        support.setdefault(name, [0, 0])[index] += 1
+            if support:
+                yield StyledLine("Attainment · seed → champion", Style.HEADING)
+                for name, (baseline, candidate) in sorted(support.items(), key=lambda item: (max(item[1]), item[0])):
+                    yield from _measurement_lines(
+                        StyledLine(f"{name} · {baseline}/{len(measured)} → {candidate}/{len(measured)}"),
+                        context.columns,
+                    )
         for row in paired_worlds:
             world = row.get("world", "?")
             delta = row.get("delta")
@@ -1044,6 +1528,24 @@ def render_evidence(data, context):
                 parts.append(f"champ {_measurement(row['champion'])} vs seed {_measurement(row['seed'])}")
             parts.append(f"Δ {signed}")
             yield from _measurement_lines(StyledLine(" · ".join(parts), style), context.columns)
+            if "seed_achievements" in row and "champion_achievements" in row:
+                seed_names = set(row["seed_achievements"])
+                champion_names = set(row["champion_achievements"])
+                for label, names, tone in (
+                    ("Lost", seed_names - champion_names, Style.WARNING),
+                    ("Gained", champion_names - seed_names, Style.ADDED),
+                ):
+                    if names:
+                        yield from _measurement_lines(StyledLine(f"{label} · {', '.join(sorted(names))}", tone), context.columns)
+            elif "seed_achievements" in row or "champion_achievements" in row:
+                yield StyledLine("Paired achievements unavailable", Style.MUTED)
+            for side in ("seed", "champion"):
+                if row.get(f"{side}_rollout"):
+                    yield from _measurement_lines(
+                        StyledLine(f"{side.title()} rollout {row[f'{side}_rollout']}", Style.MUTED), context.columns
+                    )
+            if row.get("rollout"):
+                yield from _measurement_lines(StyledLine(f"Rollout {row['rollout']}", Style.MUTED), context.columns)
         held_out = progress.get("held_out")
         total_pairs = held_out.get("pairs") if isinstance(held_out, dict) else None
         if isinstance(total_pairs, int) and total_pairs > len(paired_worlds):
@@ -1051,47 +1553,63 @@ def render_evidence(data, context):
     else:
         yield StyledLine("Per-world paired trials unavailable", Style.MUTED)
 
-    # 4. Failed attempt receipts / error summary
-    yield StyledLine("Failed attempts", Style.HEADING)
-    all_failed = progress.get("failed_attempts") or ()
-    candidate_keys = {
-        key for key in (
-            selected,
-            matched.get("candidate") if matched else None,
-            matched.get("rollout") if matched else None,
-            matched.get("trial_id") if matched else None,
-        )
-        if key
-    }
-    scoped_failed = (
-        [
-            row for row in all_failed
-            if row.get("candidate") in candidate_keys or row.get("rollout") in candidate_keys
-        ]
-        if candidate_keys
-        else []
-    )
-    shown_failed = scoped_failed if scoped_failed else list(all_failed)
-    if shown_failed:
-        if candidate_keys and not scoped_failed:
+    # 4. Failed attempt receipts / error summary (scoped strictly to selected candidate;
+    #    unrelated candidates' errors and unscoped run-level errors stay separated — SYN-6595).
+    if candidate_keys:
+        yield StyledLine(f"Failed attempts · {heading_target}", Style.HEADING)
+        if scoped_failed:
+            for row in scoped_failed:
+                yield from _measurement_lines(
+                    StyledLine(_format_failed_attempt(row), Style.ERROR),
+                    context.columns,
+                )
+        elif all_failed or progress.get("failures") == 0:
+            yield StyledLine(f"No failed attempts for {heading_target}", Style.MUTED)
+        else:
+            yield StyledLine("Failed attempt receipts unavailable", Style.MUTED)
+        if other_candidate_failed:
+            count = len(other_candidate_failed)
+            noun = "attempt" if count == 1 else "attempts"
             yield from _measurement_lines(
-                StyledLine("Run-wide failed attempts (none matched to selected trial)", Style.MUTED),
+                StyledLine(f"{count} failed {noun} on other candidates", Style.MUTED),
                 context.columns,
             )
-        for row in shown_failed:
-            parts = []
-            if row.get("candidate"):
-                parts.append(_short_id(row["candidate"]))
-            if row.get("world"):
-                parts.append(f"world {row['world']}")
-            parts.append(row["reason"])
-            yield from _measurement_lines(StyledLine(" · ".join(parts), Style.ERROR), context.columns)
-    elif progress.get("failures") == 0:
-        yield StyledLine("No failed attempts recorded", Style.MUTED)
-    elif isinstance(progress.get("failures"), int) and progress["failures"] > 0:
-        yield StyledLine(f"{progress['failures']} failed attempts (receipts unavailable)", Style.WARNING)
+        run_reason_lines = tuple(_lifecycle_reason(progress, context.columns))
+        unrecorded_run_failures = (
+            not all_failed
+            and isinstance(progress.get("failures"), int)
+            and progress["failures"] > 0
+        )
+        if run_reason_lines or unscoped_run_failed or unrecorded_run_failures:
+            yield StyledLine("Run-level errors (not specific to this candidate)", Style.HEADING)
+            yield from run_reason_lines
+            for row in unscoped_run_failed:
+                yield from _measurement_lines(
+                    StyledLine(_format_failed_attempt(row), Style.ERROR),
+                    context.columns,
+                )
+            if unrecorded_run_failures:
+                yield StyledLine(
+                    f"{progress['failures']} failed attempts (receipts unavailable)",
+                    Style.WARNING,
+                )
     else:
-        yield StyledLine("Failed attempt receipts unavailable", Style.MUTED)
+        yield StyledLine("Failed attempts", Style.HEADING)
+        if all_failed:
+            for row in all_failed:
+                yield from _measurement_lines(
+                    StyledLine(_format_failed_attempt(row), Style.ERROR),
+                    context.columns,
+                )
+        elif progress.get("failures") == 0:
+            yield StyledLine("No failed attempts recorded", Style.MUTED)
+        elif isinstance(progress.get("failures"), int) and progress["failures"] > 0:
+            yield StyledLine(
+                f"{progress['failures']} failed attempts (receipts unavailable)",
+                Style.WARNING,
+            )
+        else:
+            yield StyledLine("Failed attempt receipts unavailable", Style.MUTED)
 
     # 5. Matching Craftax rollout frame vs latest global map. A spec without a
     # Craftax map widget in any tier (e.g. an upstream gepa-ai text target) has
@@ -1159,6 +1677,14 @@ def _widget_lines(widget, data, context):
         yield from render_gepa_ai_frontier(progress, context)
     elif widget == "craftax-map":
         yield from _craftax_map(data, context)
+    elif widget in ("project-timeline", "critic-review", "experiment-ledger"):  # release:autoresearch
+        yield from render_ar_single_widget(widget, data, context)  # release:autoresearch
+    elif widget in ("swarm-dock", "cross-member-frontier", "report-feed", "provider-health"):  # release:autoresearch
+        yield from render_ar_swarm_widget(widget, data, context)  # release:autoresearch
+    elif widget == "eval-lanes":
+        yield from render_eval_widget(widget, data, context)
+    elif widget in ("resource-strip", "dispute-ledger"):
+        yield from render_resource_widget(widget, data, context)
 
 
 def render_inspect_hint(data, lines, context):
@@ -1169,9 +1695,18 @@ def render_inspect_hint(data, lines, context):
 
 
 def render_widgets(data, context):
+    if _awaiting_optimizer_state(data):
+        return
     widgets = data["spec"].get("widgets", {}).get(_tier(context), ())
     remaining = context.rows
+    progress = data.get("hillclimb") or {}
     for widget in widgets:
+        if (_warming_up(progress) or _diagnosed_outcome(progress)) and (
+            widget == "score-curve" and not (progress.get("score_curve") or progress.get("observed_dev_curve"))
+            or widget == "lineage" and not progress.get("lineage")
+            or widget == "craftax-map" and not data.get("map")
+        ):
+            continue
         viewport = replace(context, rows=remaining)
         lines = tuple(islice(_widget_lines(widget, data, viewport), remaining))
         yield from lines

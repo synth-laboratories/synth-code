@@ -31,6 +31,13 @@ class EventKind(StrEnum):
     UNKNOWN = "?"
     # Rendered only when its job failed (SYN-6469): a side agent's advice that could not be delivered.
     ADVICE_COMPLETED = "advice.completed"
+    ADVISOR_REVIEW_FINISHED = "advisor.review.finished"
+    ADVISOR_REVIEW_INCOMPLETE = "advisor.review.incomplete"
+    ADVISOR_HANDOFF_INCLUDED = "advisor.handoff_included"
+    ADVISOR_HANDOFF_RESOLVED = "advisor.handoff_resolved"
+    ADVISOR_DECISION_OPENED = "advisor.decision.opened"
+    ADVISOR_DECISION_ADVANCED = "advisor.decision.advanced"
+    ADVISOR_DECISION_BLOCKED = "advisor.decision.blocked"
     AGENT_MESSAGE = "agent.message"
     AGENT_MESSAGE_REFUSED = "agent.message_refused"
     AGENT_NOTICE = "agent.notice"
@@ -38,6 +45,8 @@ class EventKind(StrEnum):
     AGENT_PROFILE_APPLIED = "agent.profile.applied"
     AGENT_UI_CHANGED = "agent.ui.changed"
     APPROVAL_CLOSED = "approval.closed"
+    APPROVAL_GRANT_CLEARED = "approval.grant.cleared"
+    APPROVAL_GRANT_SET = "approval.grant.set"
     APPROVAL_REFUSED = "approval.refused"
     APPROVAL_REQUESTED = "approval.requested"
     APPROVAL_RESOLVED = "approval.resolved"
@@ -73,6 +82,7 @@ class EventKind(StrEnum):
     SIDE_RECOMMENDATION = "side.recommendation"
     SOURCE_FACT = "source.fact"
     TERMINAL_COMMAND = "terminal.command"
+    TOOL_APPROVAL_PENDING = "tool.approval_pending"
     TOOL_FINISHED = "tool.finished"
     TOOL_STARTED = "tool.started"
     TURN_FINISHED = "turn.finished"
@@ -120,6 +130,10 @@ def _ignored(reason: str, *kinds: str) -> dict[str, str]:
 # `EventKind.UNKNOWN` and renders as a visible "Unknown event · <kind>" row.
 # `tests/test_event_kinds_rust.py` cross-checks this list against the Rust kind literals.
 IGNORED_KINDS: Mapping[str, str] = {
+    "advisor.review.retry_requested": "internal recovery before an Advisor outcome or an incomplete review",
+    "advisor.handoff.retry_requested": "internal recovery of a forwarded recommendation awaiting disposition",
+    "workflow.reviewed": "saved review replay receipt used to mount the workflow panel",
+    **_ignored("scope and digest are retained in the Advisor review receipt", "memory.standard.snapshot"),
     **_ignored("turn lifecycle; turn.reserved opens the turn and turn.finished closes it",
                "turn.started"),
     **_ignored("whole-turn diff; the per-file file.changed rows already show each edit",
@@ -161,8 +175,7 @@ IGNORED_KINDS: Mapping[str, str] = {
                "(a failed advice.completed renders as an unresolved intervention)",
                "advice.claimed", "advice.paused", "advice.resumed"),
     **_ignored("adapter step protocol; tool.* and approval.* carry the visible rows",
-               "step.requested", "step.answered", "step.closed", "tool.settled",
-               "tool.approval_pending"),
+               "step.requested", "step.answered", "step.closed", "tool.settled"),
     **_ignored("viewer access grants; not part of the conversation",
                "viewer.granted", "viewer.revoked"),
     **_ignored("agent panel revision; agent.panel_requested drives the visible panel",
@@ -197,8 +210,24 @@ IGNORED_KINDS: Mapping[str, str] = {
                "memory.read.recorded"),
     **_ignored("monitor backlog bound (lane:glyphdur2); the rows it skipped stay glyph.event facts",
                "monitor.backlog.truncated"),
+    **_ignored("approved monitor probe refused fail-closed (SYN-6465); recorded in journal telemetry and monitor state",
+               "monitor.probe.refused"),
+    **_ignored("monitor evidence revision amending a retained delivery occurrence without adding a new fire row",
+               "monitor.evidence.revised"),
+    **_ignored("paired evidence wake signal; the committed source fact supplies the panel measurements",
+               "glyph.paired_evidence"),
     **_ignored("a launched campaign reached a terminal lifecycle (lane:hcread); Core's woken turn is the visible row",
                "research.campaign.terminal"),
+    **_ignored("evidence binding receipt (SYN-6492): which run a session's evidence tool is bound to; the panel reads it, not the transcript",
+               "hillclimb.evidence.bound"),
+    **_ignored("saved review workflow replay receipt (composition.rs); read by workflow status/replay rather than the chat transcript",
+               "workflow.reviewed"),
+    **_ignored("hosted Glyph ViewIntent custody lifecycle (SYN-6551); recorded for replay idempotency rather than chat transcript",
+               "glyph.view_intent.received", "glyph.view_intent.resolved"),
+    **_ignored("verified authored Glyph view receipt (SYN-6504); stored in visuals projection rather than chat transcript",
+               "glyph.view.authored"),
+    **_ignored("Core bounded comparison artifact receipt (SYN-6506); tracked in bounded_comparisons_v1 rather than chat transcript",
+               "research.comparison.recorded"),
 }
 
 
@@ -424,9 +453,10 @@ def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload 
         case EventKind.FILE_CHANGED:
             return FileChanged(data.get("tool_id"), data["path"], data.get("rename_to"))
         case EventKind.TURN_FINISHED:
-            return TurnFinished(
-                TurnOutcome(data["outcome"]["kind"]),
-                (data.get("fault") or {}).get("label", "Turn stopped"),
-            )
+            outcome = data["outcome"]
+            label = (data.get("fault") or {}).get("label", "Turn stopped")
+            if outcome["kind"] == TurnOutcome.CANCELLED and outcome.get("reason") in {"user", "run_cancel"}:
+                label = "Turn cancelled"
+            return TurnFinished(TurnOutcome(outcome["kind"]), label)
         case _:
             return None

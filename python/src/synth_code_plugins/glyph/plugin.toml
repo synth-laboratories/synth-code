@@ -1,7 +1,7 @@
 id = "glyph"
 version = "1.0.0"
 synth_api = 1
-activation = "explicit"
+activation = "default_on"
 permissions = ["ui_slots", "subprocess"]
 
 [entrypoints]

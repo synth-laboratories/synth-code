@@ -188,7 +188,8 @@ pub(super) fn prepare(
     before: Option<&str>,
     attempt: &Attempt,
 ) -> Result<Prepared> {
-    let (directory, leaf) = files::target(target)?;
+    let (directory, leaf) =
+        if matches!(action, Action::Create) { files::target_creating(target)? } else { files::target(target)? };
     let expected_revision = || -> Result<&str> {
         before.ok_or_else(|| {
             DomainRefusalCode::ExpectedRevision
@@ -200,7 +201,8 @@ pub(super) fn prepare(
         Action::HillclimbLaunch
         | Action::GlyphMount
         | Action::WorkspaceEvaluate
-        | Action::EnablePack => anyhow::bail!("research_effect_requires_research_authority"),
+        | Action::EnablePack
+        | Action::ScriptLaunch => anyhow::bail!("research_effect_requires_research_authority"),
         Action::AgentProfile | Action::MonitorProbe | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
         Action::McpCall => anyhow::bail!("mcp_effect_requires_mcp_host"), // lane:mcpbridge
         Action::ReadExternal => anyhow::bail!("external_read_requires_external_read_authority"),

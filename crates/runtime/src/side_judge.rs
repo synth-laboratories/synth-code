@@ -27,10 +27,11 @@ const EVIDENCE_ITEM: &str = "evidence_cohort";
 const HYPOTHESIS_ITEM: &str = "hypothesis";
 const PRIOR_ITEM: &str = "prior_recommendations";
 
+const HILLCLIMB_GRADE_KIND: &str = "hillclimb.grade.recorded";
 /// The journal kinds that carry graded evidence.
 /// lane:advfail (SYN-6427): a refused evaluation is evidence too; its fact carries the typed cause.
 const EVIDENCE_KINDS: [&str; 3] =
-    ["hillclimb.grade.recorded", "experiment.paired_grade.recorded", crate::surface::native::WORKSPACE_EVALUATION_FAILED];
+    [HILLCLIMB_GRADE_KIND, "experiment.paired_grade.recorded", crate::surface::native::WORKSPACE_EVALUATION_FAILED];
 /// The failure facts a setup wake carries, so a launch that is itself a failure is not lost.
 const FAILURE_KINDS: [&str; 1] = [crate::surface::native::WORKSPACE_EVALUATION_FAILED];
 /// Evidence bytes in one woken input (limits.toml `rust_side_judge_evidence_bytes_max`).
@@ -148,9 +149,56 @@ pub(crate) fn woken_text(tx: &Transaction, run: &str, role: &str, woken: Value) 
     let Some(entry) = entry else {
         return Ok(json!({ "wake": woken }).to_string());
     };
-    if let Some((launch, asked)) = launch(tx, run, &woken)? {
-        let monitors = setup_plan(&entry, &launch);
-        if !monitors.is_empty() {
+    let mut input = trigger_context(tx, run, &entry, &woken)?;
+    input["wake"] = woken;
+    Ok(input.to_string())
+}
+
+/// Attach the configured self-ask context to the existing owner turn, without
+/// creating another input. The owner's prompt retains its original identity.
+pub(crate) fn direct_request_context(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    cause: i64,
+) -> Result<Option<Value>> {
+    crate::wakes::policy::seed(tx, run)?;
+    let entry = crate::profile_agents::store::working(tx, run)?
+        .agents.into_iter().find(|entry| entry.enabled && entry.name == role);
+    let Some(entry) = entry else { return Ok(None) };
+    let signal = format!("user.asked:{role}");
+    let configured = entry.wake.signals.iter().any(|item| item.0.trim() == signal);
+    let condition = crate::wakes::Condition::Signal {
+        source: crate::wakes::SignalSource::UserAsked { role: role.to_owned() },
+    };
+    let registered: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wakes WHERE run=? AND role=? AND condition=? AND state='live')",
+        params![run, role, condition.encode()?],
+        |row| row.get(0),
+    )?;
+    if !configured && !registered {
+        return Ok(None);
+    }
+    let ask = json!({"trigger":{"signal":{"kind":ASKED_KIND,"seq":cause}}});
+    let supplemental = trigger_context(tx, run, &entry, &ask)?;
+    Ok((supplemental != json!({})).then_some(supplemental))
+}
+
+fn trigger_context(tx: &Transaction<'_>, run: &str, entry: &AgentEntry, woken: &Value) -> Result<Value> {
+    if woken.pointer("/trigger/signal/kind").and_then(Value::as_str) == Some("glyph.paired_evidence")
+        && let Some(seq) = woken.pointer("/trigger/signal/seq").and_then(Value::as_i64)
+    {
+        let raw: String = tx.query_row("SELECT payload FROM events WHERE run=? AND seq=? AND kind='glyph.paired_evidence'",
+            params![run, seq], |r| r.get(0))?;
+        let source: Value = serde_json::from_str(&raw)?;
+        return Ok(json!({"paired_evidence":source,"judge":judge_context(tx,run,entry)?}));
+    }
+    if let Some((launch, asked)) = launch(tx, run, woken)? {
+        let monitors = setup_plan(entry, &launch);
+        // A registration is a setup turn even when no template matches this launch.
+        // Falling through would attach an unrelated evidence cohort and invite a second review.
+        let registration_setup = asked.is_none() && !entry.monitor_templates.is_empty();
+        if registration_setup || !monitors.is_empty() {
             let mut setup = json!({"launch": launch, "monitor_create": monitors});
             if let Some(asked) = asked {
                 setup["asked"] = serde_json::to_value(asked)?;
@@ -159,14 +207,14 @@ pub(crate) fn woken_text(tx: &Transaction, run: &str, role: &str, woken: Value) 
             if !failures.is_empty() {
                 setup["failures"] = serde_json::to_value(failures)?;
             }
-            return Ok(json!({ "wake": woken, "setup": setup }).to_string());
+            return Ok(json!({"setup": setup}));
         }
     }
-    let judge = judge_context(tx, run, &entry)?;
+    let judge = judge_context(tx, run, entry)?;
     if judge.is_empty() {
-        return Ok(json!({ "wake": woken }).to_string());
+        return Ok(json!({}));
     }
-    Ok(json!({ "wake": woken, "judge": judge }).to_string())
+    Ok(json!({"judge": judge}))
 }
 
 /// The entry's templates for `launch.kind`, instantiated for `launch.target`.
@@ -203,25 +251,138 @@ fn launch(tx: &Transaction, run: &str, woken: &Value) -> Result<Option<(Launch, 
     let payload: Value = serde_json::from_str(&payload)?;
     let text = |pointer: &str| payload.pointer(pointer).and_then(Value::as_str).map(str::to_owned);
     Ok(match kind {
-        LAUNCH_KIND => {
-            let (Some(target), plugin) = (text("/source"), text("/plugin")) else { return Ok(None) };
-            let kind = match plugin.as_deref() {
-                Some(HILLCLIMB_PLUGIN) => LaunchKind::Hillclimb,
-                Some(GLYPH_PLUGIN) if is_hillclimb_glyph_target(&target) => LaunchKind::Hillclimb,
-                Some(crate::surface::native::WORKSPACE_DIALECT) => LaunchKind::WorkspaceEvaluation, // lane:bridge: workspace_evaluate's stream
-                _ if crate::surface::native::is_native_source(&target) => return Ok(None),
-                Some(EVAL_PLUGIN) => LaunchKind::Eval,
-                _ => LaunchKind::Job,
-            };
-            Some((Launch { kind, target }, None))
-        }
+        LAUNCH_KIND => registered_launch(&payload).map(|launch| (launch, None)),
         ASKED_KIND => text(ASKED_TEXT).and_then(|asked| {
-            TargetSlug::from_text(&asked).map(|slug| {
+            watch_request_target(&asked).map(|slug| {
                 (Launch { kind: LaunchKind::Watch, target: slug.as_str().to_owned() }, Some(Asked { text: asked }))
             })
         }),
         _ => None,
     })
+}
+
+/// Leading prose words after `watch`/`monitor` that mark idiomatic English rather than
+/// an explicit target identifier directive.
+const NON_TARGET_LEAD_WORDS: &[&str] = &[
+    "a",
+    "all",
+    "an",
+    "any",
+    "as",
+    "both",
+    "carefully",
+    "closely",
+    "each",
+    "every",
+    "for",
+    "how",
+    "if",
+    "in",
+    "it",
+    "less",
+    "more",
+    "my",
+    "on",
+    "our",
+    "out",
+    "over",
+    "regression",
+    "regressions",
+    "that",
+    "the",
+    "them",
+    "these",
+    "this",
+    "those",
+    "to",
+    "what",
+    "when",
+    "where",
+    "whether",
+    "why",
+    "your",
+];
+
+/// Extract a sanitized watch target only when the owner gives an explicit watch/monitor target
+/// identifier directive (`watch <target>`, `monitor <target>`, or `watch: <target>`, optionally
+/// prefixed with `please `). Ordinary questions and idiomatic prose phrases such as
+/// `"watch out for regressions"` or `"monitor whether held-out drops"` return `None`.
+fn watch_request_target(asked: &str) -> Option<TargetSlug> {
+    let trimmed = asked.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.contains(['\n', '\r', '!', ';', ',']) {
+        return None;
+    }
+    let body = strip_ascii_prefix_word(trimmed, "please").unwrap_or(trimmed).trim_start();
+    let (explicit_colon, raw_target) = strip_ascii_directive(body, "watch")
+        .or_else(|| strip_ascii_directive(body, "monitor"))?;
+    let target = compact_slash_target(raw_target.trim())?;
+    if target.ends_with('.') {
+        return None;
+    }
+    let lead = target.split('/').next().unwrap_or_default();
+    if NON_TARGET_LEAD_WORDS.iter().any(|word| lead.eq_ignore_ascii_case(word)) {
+        return None;
+    }
+    let has_identifier_shape = target
+        .chars()
+        .any(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_' | '/' | ':' | '.'));
+    if !explicit_colon && !has_identifier_shape {
+        return None;
+    }
+    TargetSlug::from_text(&target)
+}
+
+/// Normalize optional whitespace around `/` path separators (e.g. `"Job-3 / ../{target}"`),
+/// returning `None` when whitespace separates distinct prose tokens.
+fn compact_slash_target(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in raw.split('/') {
+        let piece = segment.trim();
+        if piece.is_empty() || piece.chars().any(char::is_whitespace) {
+            return None;
+        }
+        parts.push(piece);
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_ascii_prefix_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.get(word.len()..)?;
+    (text.get(..word.len())?.eq_ignore_ascii_case(word)
+        && rest.chars().next().is_some_and(char::is_whitespace))
+    .then_some(rest)
+}
+
+fn strip_ascii_directive<'a>(text: &'a str, verb: &str) -> Option<(bool, &'a str)> {
+    let rest = text.get(verb.len()..)?;
+    if !text.get(..verb.len())?.eq_ignore_ascii_case(verb) {
+        return None;
+    }
+    let first = rest.chars().next()?;
+    if first == ':' {
+        Some((true, &rest[1..]))
+    } else if first.is_whitespace() {
+        Some((false, rest))
+    } else {
+        None
+    }
+}
+
+/// Classify a registration once for both wake filtering and monitor setup.
+pub(crate) fn registered_launch(payload: &Value) -> Option<Launch> {
+    let target = payload.get("source")?.as_str()?;
+    let kind = match payload.get("plugin").and_then(Value::as_str) {
+        Some(HILLCLIMB_PLUGIN) => LaunchKind::Hillclimb,
+        Some(GLYPH_PLUGIN) if is_hillclimb_glyph_target(target) => LaunchKind::Hillclimb,
+        Some(crate::surface::native::WORKSPACE_DIALECT) => LaunchKind::WorkspaceEvaluation,
+        _ if crate::surface::native::is_native_source(target) => return None,
+        Some(EVAL_PLUGIN) => LaunchKind::Eval,
+        _ => LaunchKind::Job,
+    };
+    Some(Launch { kind, target: target.into() })
 }
 
 /// The judge items `entry.context.items` names, read from the journal.
@@ -253,6 +414,10 @@ fn evidence(tx: &Transaction, run: &str) -> Result<Vec<Evidence>> {
         if let Some(fields) = fact.as_object_mut() {
             let restates = fields.contains_key(COHORT_FIELD);
             fields.retain(|key, _| !EVIDENCE_OMITTED.contains(&key.as_str()) && !(restates && key == PAIR_FIELD));
+            if kind == HILLCLIMB_GRADE_KIND {
+                // The native grade carries one scored pair. Preserve measured bounds if a future producer adds them.
+                fields.entry("confidence_interval").or_insert(Value::Null);
+            }
         }
         let item = Evidence { seq, kind, fact };
         bytes += serde_json::to_string(&item)?.len();

@@ -120,22 +120,187 @@ fn glyph_summarize_reads_the_persisted_fold_or_names_its_absence() -> Result<()>
         "INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)",
         params![RUN, "loss", r#"{"source":"loss","plugin":"glyph"}"#, registered],
     )?;
+    let inventory = output(&dispatch(&tx, journal.cause, "list", "glyph_summarize", "{}")?)?;
+    assert_eq!(inventory, json!({"status":"sources","sources":[{"source":"loss","dialect":null}],"truncated":false}));
+    assert_eq!(dispatch(&tx, journal.cause, "invalid", "glyph_summarize", r#"{"achievement":"loss"}"#)?,
+               refused(ToolRefusalCode::ToolArgumentsInvalid));
     let fact = crate::journal::append_test_fact(&tx, RUN, "test.fact", registered, json!({"mean": 0.25}))?;
     tx.execute("INSERT INTO surface_fact_heads(run,source,kind,seq) VALUES(?,?,?,?)", params![RUN, "loss", "summary", fact])?;
+    let inventory = output(&dispatch(&tx, journal.cause, "list", "glyph_summarize", "{}")?)?;
+    assert_eq!(inventory["sources"], json!([{"source":"loss","dialect":null}]));
     let folded = output(&dispatch(&tx, journal.cause, "s2", "glyph_summarize", r#"{"source":"loss"}"#)?)?;
     assert_eq!(folded["status"], json!("folded"));
     assert_eq!(folded["registration"]["plugin"], json!("glyph"));
     assert_eq!(folded["heads"], json!([{"kind":"summary","seq":fact,"payload":{"mean":0.25}}]));
+    let envelope = json!({"kind":"samples","source":"loss","payload":{"mean":0}});
+    let old = crate::journal::append_test_fact(&tx, RUN, "source.fact", fact, envelope.clone())?;
+    let exact = output(&dispatch(&tx,journal.cause,"exact","glyph_summarize",&json!({"fact_seq":old}).to_string())?)?;
+    assert_eq!(exact["source"], "loss");
+    assert_eq!(exact["heads"], json!([{"kind":"samples","seq":old,"payload":envelope}]));
+    let non_fact = output(&dispatch(&tx,journal.cause,"missing","glyph_summarize",&json!({"fact_seq":registered}).to_string())?)?;
+    assert_eq!(non_fact["status"], "source_fact_unavailable");
     // Guard: `once`; the same call id returns its first answer after the fact heads move.
     let moved = crate::journal::append_test_fact(&tx, RUN, "test.fact", registered, json!({"mean": 0.5}))?;
     tx.execute("UPDATE surface_fact_heads SET seq=? WHERE run=? AND source=? AND kind=?", params![moved, RUN, "loss", "summary"])?;
     let replayed = output(&dispatch(&tx, journal.cause, "s2", "glyph_summarize", r#"{"source":"loss"}"#)?)?;
     assert_eq!(replayed, folded, "a replay re-read the moved heads");
+    let checks = json!({"positive_mean_gain":true,"preserve_achievement":"stone","positive_ci_lower_bound":false});
+    let mut layout = serde_json::to_value(engine_core::view_state::ViewState::default().layout)?;
+    layout["mounts"] = json!([
+        {"id":"compare","source_id":"loss","view_id":"glyph-job","slot":"right.top","review_checks":checks},
+        {"id":"other","source_id":"other","view_id":"glyph-job","slot":"right.bottom","review_criterion":"different rule"}
+    ]);
+    tx.execute("INSERT INTO run_view_state(run,revision,layout) VALUES(?,1,?)",
+               params![RUN, layout.to_string()])?;
     let fresh = output(&dispatch(&tx, journal.cause, "s4", "glyph_summarize", r#"{"source":"loss"}"#)?)?;
+    assert_eq!(fresh["reviews"], json!([{"mount":"compare","checks":checks}]));
     assert_eq!(fresh["heads"], json!([{"kind":"summary","seq":moved,"payload":{"mean":0.5}}]));
     assert_eq!(
         dispatch(&tx, journal.cause, "s3", "glyph_summarize", r#"{"stream":"loss"}"#)?,
         refused(ToolRefusalCode::ToolArgumentsInvalid)
     );
+    Ok(())
+}
+
+#[test]
+fn source_index_reports_only_measured_field_names_from_small_heads() -> Result<()> {
+    let mut journal = journal("field-index", GRANTED)?;
+    let tx = journal.db.transaction()?;
+    tx.execute("INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)",
+               params![RUN, "profile", r#"{"source":"profile","plugin":"rex"}"#, journal.cause])?;
+    for (call, label) in [("small", "private".to_owned()), ("oversized", "x".repeat(8192))] {
+        let payload = json!({"source":"profile","kind":"measurement","payload":{"samples":[{"job":label,"wait":7,"compute":3}]}});
+        let seq = crate::journal::append_test_fact(&tx, RUN, "source.fact", journal.cause, payload)?;
+        tx.execute("INSERT OR REPLACE INTO surface_fact_heads(run,source,kind,seq) VALUES(?,?,?,?)",
+                   params![RUN, "profile", "measurement", seq])?;
+        let index = output(&dispatch(&tx, journal.cause, call, "glyph_summarize", "{}")?)?;
+        let mut expected = json!({"source":"profile","dialect":null});
+        if call == "small" {
+            expected["fact_seq"] = seq.into();
+            expected["measurement_fields"] = json!(["compute", "wait"]);
+        }
+        assert_eq!(index["sources"], json!([expected]));
+    }
+    Ok(())
+}
+
+#[test]
+fn table_gaps_belong_to_the_same_row_as_their_labels() -> Result<()> {
+    let body = json!({"payload":{"samples":[{"job":"J1","wait":7},
+        {"job":"J2","wait":0,"compute":11},{"job":"J3","wait":2,"compute":null}]}});
+    let head = FactHead {kind:"measurement".into(),seq:3,payload:RawValue::from_string(body.to_string())?};
+    let tables = serde_json::to_value(episode_tables(&[head], false)?)?;
+    assert_eq!(tables[0]["missing_examples"], json!([
+        {"row_index":0,"labels":{"job":"J1"},"unmeasured":["compute"]},
+        {"row_index":2,"labels":{"job":"J3"},"unmeasured":["compute"]}
+    ]));
+    Ok(())
+}
+
+#[test]
+fn exact_achievement_preserves_absence_and_rollout_identity() -> Result<()> {
+    let board = json!({"payload":{"hillclimb":{
+        "paired_policies":{"seed":"incumbent","selected":"candidate"},
+        "held_out":{"pairs":2,"mean_delta":2.0,"ci_low":null,"ci_high":null},
+        "paired_worlds":[
+            {"world":"one","seed_achievements":["collect_iron"],"champion_achievements":["make_iron_pickaxe"],
+             "seed_rollout":"s1","champion_rollout":"c1"},
+            {"world":"two","seed_achievements":[],"champion_achievements":null,
+             "seed_rollout":"s2","champion_rollout":"c2"}
+        ]
+    }}});
+    let project = |body: &Value, id: &str| -> Result<Value> {
+        let head = FactHead {kind:"state".into(),seq:7,payload:RawValue::from_string(body.to_string())?};
+        output(&achievement::project("craftax", id, &[head])?)
+    };
+    let result = project(&board, "collect_iron")?;
+    assert_eq!(result["observed_in_pair"], true);
+    assert_eq!(result["retention"], json!({"baseline_eligible":1,"retained":0,"lost":1,
+        "eligible_outcome_unknown":0,"eligibility_unknown":0}));
+    let mut incomplete = board.clone();
+    let worlds = &mut incomplete["payload"]["hillclimb"]["paired_worlds"];
+    worlds[0]["champion_achievements"] = Value::Null;
+    worlds[1]["seed_achievements"] = Value::Null;
+    assert_eq!(project(&incomplete, "collect_iron")?["retention"], json!({"baseline_eligible":1,
+        "retained":0,"lost":0,"eligible_outcome_unknown":1,"eligibility_unknown":1}));
+    assert_eq!(result["measurements"], json!({"positive_mean_gain":true, "all_eligible_retained":false,
+        "positive_ci_lower_bound":null}));
+    let mut complete = board.clone();
+    let held = &mut complete["payload"]["hillclimb"]["held_out"];
+    held["ci_low"] = json!(0.25);
+    held["ci_high"] = json!(1.5);
+    assert!(project(&complete, "collect_iron")?["measurements"]["positive_ci_lower_bound"].is_null());
+    complete["payload"]["hillclimb"]["held_out"]["ci_method"] = json!("paired_t_95_gepa_live_v1");
+    // A purported interval that excludes the producer mean is inconsistent.
+    assert!(project(&complete, "collect_iron")?["measurements"]["positive_ci_lower_bound"].is_null());
+    complete["payload"]["hillclimb"]["held_out"]["ci_high"] = json!(2.5);
+    assert_eq!(project(&complete, "collect_iron")?["measurements"]["positive_ci_lower_bound"], true);
+    assert!(project(&incomplete, "collect_iron")?["measurements"]["all_eligible_retained"].is_null());
+    let unresolved = project(&board, "iron")?;
+    assert_eq!(unresolved["observed_in_pair"], false);
+    assert_eq!(unresolved["observed_id_examples"], json!(["collect_iron", "make_iron_pickaxe"]));
+    assert_eq!(result["rows"][0], json!({"world":"one","seed":true,"selected":false,"seed_rollout":"s1","selected_rollout":"c1"}));
+    assert_eq!(result["rows"][1]["selected"], Value::Null);
+    assert_eq!(result["held_out"]["mean_delta"], 2.0);
+    assert_eq!(result["seq"], 7);
+    let mut duplicate = board;
+    duplicate["payload"]["hillclimb"]["paired_worlds"][1]["world"] = json!("one");
+    assert_eq!(project(&duplicate, "collect_iron")?["status"], "paired_evidence_unavailable");
+    Ok(())
+}
+
+#[test]
+fn glyph_summarize_lists_active_mounted_panels_sorted_bounded_and_run_scoped() -> Result<()> {
+    use engine_core::limits::SIDE_PANELS_LIVE_MAX;
+
+    let mut journal = journal("mounted-panels", GRANTED)?;
+    let tx = journal.db.transaction()?;
+    for source in ["loss", "latency"] {
+        let reg = json!({"source": source, "plugin": "rex"}).to_string();
+        tx.execute("INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)", params![RUN, source, reg, journal.cause])?;
+    }
+    let fact = crate::journal::append_test_fact(&tx, RUN, "source.fact", journal.cause, json!({"source":"loss","kind":"measurement","payload":{}}))?;
+    tx.execute("INSERT INTO surface_fact_heads(run,source,kind,seq) VALUES(?,?,?,?)", params![RUN, "loss", "measurement", fact])?;
+    tx.execute("INSERT INTO runs VALUES('other-run')", [])?;
+    for (run, panel_id, source, view) in [
+        (RUN, "zeta-panel", "loss", "episodes"),
+        (RUN, "alpha-panel", "loss", "timeline"),
+        (RUN, "beta-panel", "latency", "chart"),
+        ("other-run", "foreign-panel", "loss", "episodes"),
+    ] {
+        let spec = json!({"view": view, "stale_after_ms": 30_000}).to_string();
+        tx.execute(
+            "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec,stalled_at_seq) VALUES(?,?,?,?,?,NULL)",
+            params![run, panel_id, "visualizer", source, spec],
+        )?;
+    }
+    let index = output(&dispatch(&tx, journal.cause, "idx", "glyph_summarize", "{}")?)?;
+    assert_eq!(index["mounted_panels"], json!([
+        {"panel_id":"alpha-panel","source_id":"loss","view":"timeline"},
+        {"panel_id":"beta-panel","source_id":"latency","view":"chart"},
+        {"panel_id":"zeta-panel","source_id":"loss","view":"episodes"},
+    ]));
+    let expected_loss = json!([
+        {"panel_id":"alpha-panel","source_id":"loss","view":"timeline"},
+        {"panel_id":"zeta-panel","source_id":"loss","view":"episodes"},
+    ]);
+    let by_source = output(&dispatch(&tx, journal.cause, "src", "glyph_summarize", r#"{"source":"loss"}"#)?)?;
+    assert_eq!(by_source["mounted_panels"], expected_loss);
+    let by_seq = output(&dispatch(&tx, journal.cause, "seq", "glyph_summarize", &json!({"fact_seq": fact}).to_string())?)?;
+    assert_eq!(by_seq["mounted_panels"], expected_loss);
+
+    tx.execute("DELETE FROM side_panels_v1 WHERE run=?1 AND panel_id='alpha-panel'", [RUN])?;
+    let after_retire = output(&dispatch(&tx, journal.cause, "after", "glyph_summarize", r#"{"source":"loss"}"#)?)?;
+    assert_eq!(after_retire["mounted_panels"], json!([{"panel_id":"zeta-panel","source_id":"loss","view":"episodes"}]));
+
+    for i in 0..=SIDE_PANELS_LIVE_MAX {
+        let spec = json!({"view": "episodes", "stale_after_ms": 30_000}).to_string();
+        tx.execute(
+            "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec,stalled_at_seq) VALUES(?,?,?,?,?,NULL)",
+            params![RUN, format!("cap-{i:02}"), "loss", "loss", spec],
+        )?;
+    }
+    let capped = output(&dispatch(&tx, journal.cause, "cap", "glyph_summarize", "{}")?)?;
+    assert_eq!(capped["mounted_panels"].as_array().map(Vec::len), Some(SIDE_PANELS_LIVE_MAX));
     Ok(())
 }

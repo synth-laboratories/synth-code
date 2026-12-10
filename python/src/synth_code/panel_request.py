@@ -6,12 +6,15 @@ import argparse
 import errno
 import fcntl
 import json
+import logging
 import os
 import re
+import sqlite3
 import stat
 import sys
+import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -190,6 +193,118 @@ def hide_completed_monitor(state, run):
     return "Monitor hidden.", False
 
 
+class HillclimbMonitorStrip:
+    """Read committed watches for the mounted sources of this local owner session."""
+
+    def __init__(self):
+        self.key = None
+        self.row = None
+        self.read_error = None
+        self.retry_after = 0.0
+        self.fire_cursor = 0
+        self.fire_sources = ()
+        self.fired = None
+
+    def update(self, client, cursor, mounts):
+        sources = tuple(sorted({mount.source_id for mount in mounts}))
+        if client.viewer is not None or not sources:
+            return None
+        key = (cursor, sources)
+        if self.key == key and (self.read_error is None or time.monotonic() < self.retry_after):
+            return self.row
+        journal = client.state / "journal.sqlite"
+        if not journal.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                rows = db.execute(
+                    """SELECT DISTINCT json_extract(spec,'$.condition.type'),
+                              json_extract(spec,'$.condition.disposition')
+                       FROM monitors_v1 WHERE run=? AND approval='approved'
+                       AND json_extract(spec,'$.source.type')='hillclimb'
+                       AND json_extract(spec,'$.source.run') IN (SELECT value FROM json_each(?))
+                       AND json_extract(spec,'$.condition.type') IN ('finished','failed','outcome')""",
+                    (client.run, json.dumps(sources)),
+                )
+                conditions = {
+                    disposition if condition == "outcome" else condition
+                    for condition, disposition in rows
+                }
+                after = self.fire_cursor if sources == self.fire_sources and cursor >= self.fire_cursor else 0
+                fired = db.execute(
+                    """SELECT seq,
+                              json_extract(payload,'$.trigger.monitor.monitor.condition.type'),
+                              COALESCE(
+                                  json_extract(payload,'$.trigger.monitor.snapshot.disposition_label'),
+                                  json_extract(payload,'$.trigger.monitor.monitor.condition.disposition')
+                              )
+                       FROM events WHERE run=? AND seq>? AND seq<=? AND kind='wake.fired'
+                       AND json_extract(payload,'$.trigger.monitor.monitor.source.type')='hillclimb'
+                       AND json_extract(payload,'$.trigger.monitor.monitor.source.run')=?
+                       AND json_extract(payload,'$.trigger.monitor.monitor.condition.type') IN ('finished','failed','outcome')
+                       ORDER BY seq DESC LIMIT 1""",
+                    (client.run, after, cursor, sources[0]),
+                ).fetchone() if len(sources) == 1 else None
+                revised = db.execute(
+                    """SELECT seq, COALESCE(
+                              json_extract(payload,'$.disposition_label'),
+                              json_extract(payload,'$.evidence.disposition_label')
+                          )
+                       FROM events WHERE run=? AND seq>? AND seq<=? AND kind='monitor.evidence.revised'
+                       AND json_extract(payload,'$.source_id')=?
+                       ORDER BY seq DESC LIMIT 1""",
+                    (client.run, after, cursor, sources[0]),
+                ).fetchone() if len(sources) == 1 else None
+                if fired or not after:
+                    self.fired = fired
+                if revised and (self.fired is None or revised[0] > self.fired[0]) and revised[1]:
+                    self.fired = (revised[0], "outcome", revised[1])
+                self.fire_cursor, self.fire_sources = cursor, sources
+        except sqlite3.DatabaseError as error:
+            if str(error) == "no such table: monitors_v1":
+                self.key, self.row = key, None
+                return None
+            fault = getattr(error, "sqlite_errorname", "SQLITE_ERROR")
+            if self.read_error != (client.run, fault):
+                logging.getLogger(__name__).error(
+                    "monitor_registry_read_failed run=%s cursor=%d code=%s detail=%s",
+                    client.run, cursor, fault, error,
+                )
+            self.read_error = (client.run, fault)
+            self.retry_after = time.monotonic() + 1
+            self.key = key
+            self.row = {"state": "blocked", "agents": {}, "text": f"Monitor registry unavailable · {fault}"}
+            return self.row
+        self.read_error = None
+        labels = []
+        if conditions & {"finished", "completed"}:
+            labels.append("completion")
+        if conditions & {"failed"}:
+            labels.append("failure")
+        if "cancelled" in conditions:
+            labels.append("cancellation")
+        if "in_doubt" in conditions:
+            labels.append("uncertainty")
+        self.key = key
+        self.row = {"state": "running", "agents": {}, "text": "Watching for " + " or ".join(labels)} if labels else None
+        if self.fired:
+            seq, condition, disposition = self.fired
+            disposition_map = {
+                "completed": ("done", "Completion"),
+                "cancelled": ("done", "Cancellation"),
+                "failed": ("blocked", "Failure"),
+                "in_doubt": ("blocked", "Outcome in doubt"),
+            }
+            if disposition in disposition_map:
+                state, label = disposition_map[disposition]
+            else:
+                failed = condition == "failed"
+                state, label = ("blocked" if failed else "done"), ("Failure" if failed else "Completion")
+            self.row = {"state": state, "agents": {},
+                        "text": f"{label} monitor fired · journal #{seq}"}
+        return self.row
+
+
 def visible_monitor(client, monitor):
     if monitor is None or client.viewer is not None:
         return monitor
@@ -210,7 +325,7 @@ def _mcp_reply(request, state, run, *, hide_monitor=False):
         return {
             "protocolVersion": protocol if protocol in _PROTOCOLS else "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "synth-view", "version": "0.0.3"},
+            "serverInfo": {"name": "synth-view", "version": "0.0.4"},
         }
     if method == "ping":
         return {}

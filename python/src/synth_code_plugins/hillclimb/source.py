@@ -1,4 +1,4 @@
-"""Read a running Hillclimb-beta daemon over its native event stream and Canvas API."""
+"""Read a running Hillclimb daemon over its native event stream and Canvas API."""
 
 from __future__ import annotations
 

@@ -131,11 +131,11 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "synth-hillclimb", specifier = "==0.2.2" }]
+requires-dist = [{ name = "synth-hillclimb", specifier = "==0.3.0" }]
 
 [[package]]
 name = "synth-hillclimb"
-version = "0.2.2"
+version = "0.3.0"
 source = { registry = "wheelhouse" }
 dependencies = [
     { name = "httpx" },
@@ -144,8 +144,8 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { path = "synth_hillclimb-0.2.2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:bcbe7f6c651bb45f9b7b93ba4aebc10e29bacb97c780220e23d85d42572d629c", size = 16044884 },
-    { path = "synth_hillclimb-0.2.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:55de74ce4b9f6f7869e45dd4ab464fb74ff80d1c01408e810d75dbecaf60a5eb", size = 16156150 },
+    { path = "synth_hillclimb-0.3.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:7210e45b4827f6eb068e49866e9b922c32e162ba03e2596aad4686a08acd9f2e", size = 19336493 },
+    { path = "synth_hillclimb-0.3.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:0147cdd80b42d76b68407821c1426856fa498f234ff20c193439d6e8cb7bb624", size = 19069051 },
 ]
 
 [[package]]

@@ -39,6 +39,7 @@ command_reply! {
     OpenedNode(crate::topology::OpenedNode),
     ClosedNode(crate::topology::ClosedNode),
     ActiveNodes(crate::topology::ActiveNodes),
+    HillclimbResults(crate::campaign_read::Results),
     Assessment(crate::research::AssessmentReceipt),
     Configure(crate::profiles::ConfigureReceipt),
     Composition(crate::composition::ActiveComposition),

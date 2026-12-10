@@ -2,7 +2,7 @@ id = "hillclimb"
 version = "1.1.0"
 synth_api = 1
 activation = "explicit"
-permissions = ["ui_slots", "network", "subprocess", "paid_spend", "docker", "build_lane"]
+permissions = ["ui_slots", "network", "subprocess", "paid_spend", "docker"]
 
 [entrypoints]
 skill = "skill"
@@ -43,6 +43,30 @@ schema_ref = "hillclimb-operator-state"
 transport = "latest_value"
 bounds = {max_payload_bytes = 32768}
 
+[[sources]]
+id = "hillclimb-experiments"
+dialect = "hillclimb-experiments"
+dialect_version = 1
+schema_ref = "hillclimb-experiments-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "hillclimb-ar"
+dialect = "hillclimb-ar"
+dialect_version = 1
+schema_ref = "hillclimb-ar-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "hillclimb-ar-watchers"
+dialect = "hillclimb-ar-watchers"
+dialect_version = 1
+schema_ref = "hillclimb-ar-watchers-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
 [[panels]]
 id = "hillclimb-panel"
 sources = ["hillclimb", "hillclimb-v1"]
@@ -54,6 +78,14 @@ sources = ["hillclimb-glyph"]
 [[panels]]
 id = "hillclimb-operator-panel"
 sources = ["hillclimb-operator"]
+
+[[panels]]
+id = "hillclimb-experiments-panel"
+sources = ["hillclimb-experiments"]
+
+[[panels]]
+id = "hillclimb-ar-panel"
+sources = ["hillclimb-ar", "hillclimb-ar-watchers"]
 
 [[cursors]]
 id = "trial"
@@ -166,6 +198,68 @@ primitive = "table"
 [[views]]
 id = "hillclimb-providers"
 panel = "hillclimb-operator-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-experiments"
+emits = ["trial"]
+panel = "hillclimb-experiments-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-case-compare"
+consumes = ["trial"]
+panel = "hillclimb-experiments-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-noise"
+panel = "hillclimb-experiments-panel"
+density = "standard"
+primitive = "card"
+
+[[views]]
+id = "hillclimb-gepa-ai-frontier"
+panel = "hillclimb-experiments-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-temper-strip"
+panel = "hillclimb-ar-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "hillclimb-ar-single"
+panel = "hillclimb-ar-panel"
+density = "full"
+primitive = "card"
+
+[[views]]
+id = "hillclimb-ar-swarm"
+panel = "hillclimb-ar-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-temper-watchers"
+panel = "hillclimb-ar-panel"
+density = "standard"
+primitive = "table"
+
+[[views]]
+id = "hillclimb-ar-summary"
+panel = "hillclimb-ar-panel"
+density = "standard"
+primitive = "card"
+
+[[views]]
+id = "hillclimb-ar-lanes"
+panel = "hillclimb-ar-panel"
 density = "full"
 primitive = "table"
 

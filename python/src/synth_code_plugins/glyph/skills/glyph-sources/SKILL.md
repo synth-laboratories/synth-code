@@ -1,6 +1,7 @@
 ---
 name: glyph-sources
 description: Follow a Glyph run, producer file or supported imported source.
+audience: operator
 ---
 
 # Follow a Glyph source
@@ -20,6 +21,8 @@ owning terminal. Here `craftax-board` names the mount, `craftax` names the
 source, and `glyph-job` names the view. A Harbor job directory, a Synth
 Containers or Hillclimb Glyph directory, or an ad-hoc `GLYPH_FILE` can be
 used as the endpoint with the same argument order.
+A `synth-code-view.toml` in the attached run directory or beside the
+attached producer file selects the view's fields (see `glyph-views`).
 
 Call the `glyph_manage` tool with `{"op":"status","source":"craftax"}`
 to inspect the feed's counters and the exact published names in
@@ -61,3 +64,30 @@ For live seed and lineage, the adapter can read a single run-bound visuals
 response. A headless producer without that endpoint can leave both unknown. Trial-level state and
 failures stay unknown when the public results command does not report them.
 Held-out confidence intervals and map rows require an upstream export.
+
+## Reopen a local Temper autoresearch run
+
+For an existing Hillclimb AR-single or AR-swarm run, read the producer run ID
+and mode from its receipt. Preserve the full ID. Project the archive into a
+fresh directory in the owner's workspace using the installed Synth Code Python:
+
+```sh
+python -I -m synth_code.temper_glyph "$archive" "$projection" \
+  --follow --expected-run "$producer_run_id" --mode "$mode"
+```
+
+Here `archive` is the Hillclimb run directory, `projection` is the Glyph
+output directory, and `mode` is `ar-single` or `ar-swarm`. Register the
+projection with the Synth Code session that will display it:
+
+```sh
+synth-code --workspace "$workspace" --run "$session_run_id" \
+  source-feed glyph "temper-$producer_run_id" --source-spec glyph --endpoint "$projection"
+```
+
+Keep the feed attached. In the owning session, Core can use the `ui` tool
+to observe the available bindings. Select `glyph-job` on that exact source,
+request the panel, and let the owner approve it in the composer. On reconnect,
+use the same session and source. A request to review an archive requires
+only read access to its evidence. Reserve the Hillclimb launch flow for an
+explicit request to start a new run.

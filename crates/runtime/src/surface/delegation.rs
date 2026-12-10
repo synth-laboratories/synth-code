@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::run_facts::{ActorRef, CauseRef};
+use crate::topology::{SettlementCause, resolve_node_settlement};
 
 use super::source::{NativeFact, Registration, record_native};
 
@@ -52,6 +53,12 @@ struct NodeState {
     parent: String,
     goal: String,
     status: AgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_cause: Option<SettlementCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_label: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -93,6 +100,15 @@ fn publish(
         "SELECT n.id,n.parent,json_extract(n.input,'$[2]'),
             (SELECT json_extract(e.payload,'$.status') FROM events e
              WHERE e.run=n.run AND e.kind='node.status' AND json_extract(e.payload,'$.node')=n.id
+             ORDER BY e.seq DESC LIMIT 1),
+            COALESCE(
+                (SELECT json_extract(e.payload,'$.turn') FROM events e
+                 WHERE e.run=n.run AND e.kind='node.status' AND json_extract(e.payload,'$.node')=n.id
+                 ORDER BY e.seq DESC LIMIT 1),
+                (SELECT a.turn FROM node_assignments a WHERE a.run=n.run AND a.node=n.id)
+            ),
+            (SELECT json_extract(e.payload,'$.settlement_cause') FROM events e
+             WHERE e.run=n.run AND e.kind='node.status' AND json_extract(e.payload,'$.node')=n.id
              ORDER BY e.seq DESC LIMIT 1)
          FROM delegation_source_members d JOIN nodes n ON n.run=d.run AND n.id=d.node
          WHERE d.run=? AND d.source=? ORDER BY n.opened",
@@ -102,12 +118,20 @@ fn publish(
     while let Some(row) = rows.next()? {
         let mut goal: String = row.get(2)?;
         goal.truncate(goal.floor_char_boundary(goal.len().min(GOAL_BYTES_MAX)));
-        let status: String = row.get(3)?;
+        let raw_status: String = row.get(3)?;
+        let status = AgentStatus::deserialize(StrDeserializer::<DecodeError>::new(&raw_status))?;
+        let node_turn: Option<String> = row.get(4)?;
+        let stored_cause: Option<String> = row.get(5)?;
+        let settlement_cause =
+            resolve_node_settlement(tx, run, status, node_turn.as_deref(), stored_cause.as_deref())?;
         nodes.push(NodeState {
             id: row.get(0)?,
             parent: row.get(1)?,
             goal,
-            status: AgentStatus::deserialize(StrDeserializer::<DecodeError>::new(&status))?,
+            status,
+            turn: node_turn,
+            settlement_cause,
+            status_label: settlement_cause.map(SettlementCause::label),
         });
     }
     ensure!(
@@ -151,7 +175,15 @@ fn registration(source: &str) -> Result<Registration> {
     let identifier = json!({"type":"string","maxLength":96});
     let status = json!({"type":"string","maxLength":64});
     let node = json!({"type":"object","required":["id","parent","goal","status"],"additionalProperties":false,
-        "properties":{"id":identifier,"parent":identifier,"goal":{"type":"string","maxLength":256},"status":status}
+        "properties":{
+            "id":identifier,
+            "parent":identifier,
+            "goal":{"type":"string","maxLength":256},
+            "status":status,
+            "turn":identifier,
+            "settlement_cause":status,
+            "status_label":status
+        }
     });
     Ok(serde_json::from_value(json!({
         "source":source,"plugin":"subagents","dialect":"subagents-state","schema_ref":"subagents-state",

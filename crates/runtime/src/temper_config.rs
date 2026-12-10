@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result};
 use engine_core::limits;
-use rusqlite::Transaction;
+use rusqlite::Connection;
 use serde::Deserialize;
 
 use crate::{domain_refusal::DomainRefusalCode as Code, edition::Edition};
@@ -31,6 +31,7 @@ pub(crate) enum KeyStatus {
 pub(crate) const KEYS: &[(&str, KeyStatus)] = &[
     ("limits.worker_slots", KeyStatus::Enforced),
     ("limits.core_reserved_slots", KeyStatus::Enforced),
+    ("limits.monitor_reserved_slots", KeyStatus::Enforced),
     ("limits.turn_step_budget", KeyStatus::Enforced),
     ("limits.max_agent_depth", KeyStatus::Enforced),
     ("limits.messages_per_turn", KeyStatus::Enforced),
@@ -73,6 +74,7 @@ struct TemperSections {
 struct LimitKeys {
     worker_slots: Option<u32>,
     core_reserved_slots: Option<u32>,
+    monitor_reserved_slots: Option<u32>,
     turn_step_budget: Option<u32>,
     max_agent_depth: Option<u8>,
     messages_per_turn: Option<u32>,
@@ -120,11 +122,22 @@ pub(crate) enum RoleClass {
     Subagent,
 }
 
+/// Worker-slot reservation class (SYN-6598): Core may fill all `worker_slots`, monitor
+/// wakes leave `core_reserved_slots` free, and ordinary workers/delegates additionally leave
+/// `monitor_reserved_slots` free so delegations never starve a separately requested monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotClass {
+    Core,
+    Monitor,
+    Worker,
+}
+
 /// Runtime-wide limits after the workspace overrides, each within its bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub(crate) worker_slots: u32,
     pub(crate) core_reserved_slots: u32,
+    pub(crate) monitor_reserved_slots: u32,
     pub(crate) turn_step_budget: u32,
     pub(crate) max_agent_depth: u8,
     pub(crate) messages_per_turn: u32,
@@ -133,10 +146,23 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// Worker slots a turn of `class` may fill: core may use all of them; every other role
-    /// leaves `core_reserved_slots` free. The accessor `roles::reserve` reads (advisor5).
+    /// Worker slots a turn of `class` may fill.
+    pub(crate) fn worker_limit_for(&self, class: SlotClass) -> u32 {
+        match class {
+            SlotClass::Core => self.worker_slots,
+            SlotClass::Monitor => self.worker_slots.saturating_sub(self.core_reserved_slots),
+            SlotClass::Worker => self
+                .worker_slots
+                .saturating_sub(self.core_reserved_slots)
+                .saturating_sub(self.monitor_reserved_slots),
+        }
+    }
+
+    /// Worker slots a turn may fill (`core` vs non-core worker). Kept for callers without a
+    /// distinct monitor classification.
+    #[cfg(test)]
     pub(crate) fn worker_limit(&self, core: bool) -> u32 {
-        if core { self.worker_slots } else { self.worker_slots - self.core_reserved_slots }
+        self.worker_limit_for(if core { SlotClass::Core } else { SlotClass::Worker })
     }
 }
 
@@ -187,6 +213,11 @@ impl TemperConfig {
         Ok(DelegationLimits { concurrent, per_run, max_turns })
     }
 
+    /// The `context_doc` a delegated subagent's turns read.
+    pub(crate) fn subagent_doc(&self) -> Option<&str> {
+        self.roles.subagent.context_doc.as_deref()
+    }
+
     /// Side agents' role defaults; the single-agent public edition has none.
     pub(crate) fn side_roles(&self, edition: Edition) -> impl Iterator<Item = (&str, &RoleSettings)> {
         let side = match edition {
@@ -199,7 +230,7 @@ impl TemperConfig {
 
 /// The `synth-code.toml` text that governs the journal `tx` writes: the workspace copy next
 /// to it, or the shipped default.
-pub(crate) fn policy_text(tx: &Transaction) -> Result<String> {
+pub(crate) fn policy_text(tx: &Connection) -> Result<String> {
     let path = tx.path().and_then(|p| Path::new(p).parent()).map(|dir| dir.join(POLICY_FILE));
     if let Some(path) = path {
         match std::fs::read_to_string(&path) {
@@ -212,7 +243,7 @@ pub(crate) fn policy_text(tx: &Transaction) -> Result<String> {
 }
 
 /// The resolved config for the journal `tx` writes.
-pub(crate) fn load(tx: &Transaction) -> Result<TemperConfig> {
+pub(crate) fn load(tx: &Connection) -> Result<TemperConfig> {
     resolve(&policy_text(tx)?)
 }
 
@@ -225,9 +256,13 @@ pub(crate) fn resolve(workspace: &str) -> Result<TemperConfig> {
     let worker_slots = bounded("worker_slots", w.worker_slots.or(s.worker_slots), 1, limits::WORKER_SLOTS)?;
     let reserved = w.core_reserved_slots.or(s.core_reserved_slots);
     let core_reserved_slots = bounded("core_reserved_slots", reserved, 0, worker_slots - 1)?;
+    let monitor_max = (worker_slots - 1).saturating_sub(core_reserved_slots);
+    let monitor_reserved = w.monitor_reserved_slots.or(s.monitor_reserved_slots);
+    let monitor_reserved_slots = bounded("monitor_reserved_slots", monitor_reserved, 0, monitor_max)?;
     let limits = Limits {
         worker_slots,
         core_reserved_slots,
+        monitor_reserved_slots,
         turn_step_budget: bounded(
             "turn_step_budget",
             w.turn_step_budget.or(s.turn_step_budget),

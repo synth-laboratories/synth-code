@@ -198,6 +198,41 @@ pub(crate) fn documents(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// The journal documents a turn reads: [`context`] narrowed to the profile's plugins
+/// (`skills` admits skill pins, `memory` the rest; no plugin list admits all) without unpinned skills.
+/// The turn builder (`roles.rs`) and the owner's `/context` view (`history_views.rs`) share this.
+pub(crate) fn turn_context(db: &Connection, run: &str, plugins: Option<&[String]>) -> Result<Vec<Document>> {
+    let mut documents = context(db, run)?;
+    documents.retain(|doc| {
+        let plugin = if doc.kind == "skill.pin" { "skills" } else { "memory" };
+        plugins.is_none_or(|plugins| plugins.iter().any(|p| p == plugin))
+    });
+    documents.retain(|doc| doc.kind != "skill.pin" || doc.text != "unpinned");
+    Ok(documents)
+}
+
+/// One journal document as the owner sees it in `/context`: identity and the bytes the turn reads.
+#[derive(Serialize)]
+pub(crate) struct ContextDocument {
+    scope: String,
+    id: String,
+    revision: i64,
+    kind: String,
+    bytes: usize,
+}
+
+impl From<&Document> for ContextDocument {
+    fn from(doc: &Document) -> Self {
+        Self {
+            scope: doc.scope.clone(),
+            id: doc.id.clone(),
+            revision: doc.revision,
+            kind: doc.kind.clone(),
+            bytes: doc.text.len(),
+        }
+    }
+}
+
 pub(crate) fn context(db: &Connection, run: &str) -> Result<Vec<Document>> {
     let mut q=db.prepare("WITH current AS (SELECT scope,id,rev,kind,body,run,seq,rowid AS position,CASE WHEN kind='skill.pin' THEN 'skills' WHEN kind IN ('tanha.constraint','tanha.standard','tanha.contract') THEN 'standards' WHEN kind IN ('pressure.correction','pressure.decision') THEN 'preferences' ELSE 'research' END AS family FROM documents d WHERE scope IN ('workspace',?1) AND rev=(SELECT max(rev) FROM documents WHERE scope=d.scope AND id=d.id)), ranked AS (SELECT *,row_number() OVER(PARTITION BY family ORDER BY (scope=?1) DESC,position DESC) AS priority FROM current) SELECT scope,id,rev,kind,body,run,seq FROM ranked ORDER BY priority,position DESC LIMIT 12")?;
     let rows = q.query_map([run], |row| {

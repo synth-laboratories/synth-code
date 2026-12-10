@@ -40,6 +40,7 @@ fault_codes! {
     CancelRequested => ("cancel_requested", "Turn stopped"),
     Interrupted => ("interrupted", "Provider interrupted the turn"),
     Quota => ("quota", "Provider allowance exhausted"),
+    SideRouteBudgetExhausted => ("side_route_budget_exhausted", "Side-agent inference is paused"),
     SignedOut => ("signed_out", "Sign in to continue"),
     AccessDenied => ("access_denied", "Provider access denied"),
     ProviderUnavailable => ("provider_unavailable", "Provider unavailable"),
@@ -101,6 +102,7 @@ impl FaultCode {
             || matches!(
                 self,
                 Self::SignedOut
+                    | Self::SideRouteBudgetExhausted
                     | Self::UpstreamProviderFundingUnavailable
                     | Self::UpstreamProviderSpendLimitExceeded
                     | Self::AccessDenied
@@ -323,8 +325,9 @@ mod tests {
     use super::{FaultCode, ProviderFault};
 
     #[test]
-    fn upstream_funding_refusals_leave_the_provider_unpaused() {
+    fn scoped_funding_refusals_leave_the_provider_unpaused() {
         for (code, label) in [
+            (FaultCode::SideRouteBudgetExhausted, "Side-agent inference is paused"),
             (
                 FaultCode::UpstreamProviderFundingUnavailable,
                 "Upstream provider funding unavailable",

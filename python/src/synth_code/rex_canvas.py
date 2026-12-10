@@ -1,5 +1,7 @@
 """Serve a pinned, read-only HTML view for the lifetime of its source pane."""
 
+from __future__ import annotations
+
 import hashlib
 import html
 import json
@@ -9,6 +11,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 from .rex_evidence import revision_lines
+
+__all__ = ("open_canvas", "score_canvas", "trial_scores")
+
+_RENDER_RECEIPT_PROFILE = "synth.rex-canvas-render.v1"
+_RENDER_RECEIPT_HEADER = "X-Synth-Canvas-Render-SHA256"
+_DISPOSITION_HEADER = "X-Synth-Canvas-Disposition"
+
+
+def _unavailable_body(error: OSError) -> bytes:
+    raw_code = getattr(error, "code", None)
+    cause = (
+        raw_code.value
+        if hasattr(raw_code, "value")
+        else (raw_code if isinstance(raw_code, str) and raw_code else type(error).__name__)
+    )
+    payload = {
+        "error": {
+            "code": "daemon_unavailable",
+            "disposition": "daemon_unavailable",
+            "stage": "grant_verification",
+            "cause": cause,
+            "retryable": True,
+            "next_action": "Retry after the local Synth Code daemon is reachable.",
+        }
+    }
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
 
 
 def trial_scores(fact) -> list[float | int]:
@@ -57,8 +85,20 @@ def open_canvas(client, source, view, revision, trial=None):
                 return
             try:
                 heading, *lines = revision_lines(client, source, view, revision, trial)
-            except (OSError, ValueError, ConnectionError):
+            except (PermissionError, ValueError):
                 self.send_error(403)
+                return
+            except OSError as error:
+                body = _unavailable_body(error)
+                self.send_response(503, "Service Unavailable")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(_DISPOSITION_HEADER, "daemon_unavailable")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(body)
                 return
             try:
                 fact = json.loads("\n".join(lines))
@@ -67,17 +107,39 @@ def open_canvas(client, source, view, revision, trial=None):
                 return
             scores = trial_scores(fact)
             title = html.escape(heading)
+            prefix = f"<!doctype html><meta charset=utf-8><title>{title}</title><h1>{title}</h1>"
+            evidence = "<pre>" + html.escape("\n".join(lines)) + "</pre>"
+            # Capability URLs and CSP nonces belong to the serving session.
+            # Bind the rendered HTML with an empty nonce to the pinned grant scope.
+            render = prefix + score_canvas(scores, "") + evidence
+            receipt = hashlib.sha256(
+                json.dumps(
+                    [
+                        _RENDER_RECEIPT_PROFILE,
+                        client.run,
+                        source,
+                        view,
+                        revision,
+                        trial,
+                        render,
+                    ],
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ).encode("ascii")
+            ).hexdigest()
             body = (
-                f"<!doctype html><meta charset=utf-8><title>{title}</title><h1>{title}</h1>"
+                prefix
                 + score_canvas(scores, nonce)
-                + "<pre>"
-                + html.escape("\n".join(lines))
-                + "</pre>"
-            ).encode()
+                + evidence
+                + f"<p>Render SHA-256 <code>{receipt}</code></p>"
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Synth-Canvas", hashlib.sha256(client.run.encode()).hexdigest())
+            self.send_header(
+                "X-Synth-Canvas", hashlib.sha256(client.run.encode()).hexdigest()
+            )
+            self.send_header(_RENDER_RECEIPT_HEADER, receipt)
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",

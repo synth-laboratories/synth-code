@@ -21,12 +21,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::{Arc, LazyLock, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use engine_core::limits::{
     PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS, PROVIDER_CREDENTIAL_FOREGROUND_BURST,
-    PROVIDER_CREDENTIAL_WAIT_SECONDS,
+    PROVIDER_CREDENTIAL_RECOVERY_BACKOFF_MAX_SHIFT, PROVIDER_CREDENTIAL_RECOVERY_SECONDS,
+    PROVIDER_CREDENTIAL_RECOVERY_SETTLES, PROVIDER_CREDENTIAL_WAIT_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -42,11 +43,31 @@ pub(crate) enum Priority {
     Side,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RecoveryPolicy {
+    cooldown: Duration,
+    settles: u64,
+    backoff_max_shift: u32,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            cooldown: Duration::from_secs(PROVIDER_CREDENTIAL_RECOVERY_SECONDS),
+            settles: PROVIDER_CREDENTIAL_RECOVERY_SETTLES,
+            backoff_max_shift: PROVIDER_CREDENTIAL_RECOVERY_BACKOFF_MAX_SHIFT,
+        }
+    }
+}
+
 pub(crate) struct CredentialGate {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     /// (program, lane) pairs whose last receipt reported that lane's own credential.
     split: Mutex<HashSet<(String, SplitLane)>>,
+    /// Per-(program, provider) route credential states recorded independently so a missing
+    /// side-route credential refuses only side roles while an authenticated Core continues.
     wait: Duration,
+    recovery: RecoveryPolicy,
 }
 
 /// Which credential a side step presented, as the adapter reports it on the receipt.
@@ -105,12 +126,22 @@ struct Queue {
     /// Permits released so far (budget402): a settle may free hold a refused carve needed.
     settles: u64,
     /// The upstream's own per-credential concurrency, learned from a single-flight hold
-    /// refused while siblings were in flight (starve). `None` until one is seen.
+    /// refused while siblings were in flight (starve). `None` until one is seen or once
+    /// additive recovery probes back to `max_in_flight` (SYN-6598).
     upstream_max: Option<usize>,
+    /// When `upstream_max` was last lowered or stepped up by a recovery probe.
+    lowered_at: Option<Instant>,
+    /// Clean settled permits since the last lowering or recovery probe.
+    clean_settles_since_lower: u64,
+    /// Binary exponential cooldown shift applied when a recovery probe collides again.
+    recovery_backoff_step: u32,
+    /// Whether the current capacity came from a recovery probe not yet confirmed clean.
+    probing: bool,
+    recovery: RecoveryPolicy,
 }
 
 impl Queue {
-    fn new(max_in_flight: usize) -> Self {
+    fn new(max_in_flight: usize, recovery: RecoveryPolicy) -> Self {
         Self {
             in_flight: 0,
             max_in_flight: max_in_flight.max(1),
@@ -119,7 +150,55 @@ impl Queue {
             foreground_granted: 0,
             settles: 0,
             upstream_max: None,
+            lowered_at: None,
+            clean_settles_since_lower: 0,
+            recovery_backoff_step: 0,
+            probing: false,
+            recovery,
         }
+    }
+
+    fn effective_cooldown(&self) -> Duration {
+        let shift = self.recovery_backoff_step.min(self.recovery.backoff_max_shift);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.recovery.cooldown.saturating_mul(factor)
+    }
+
+    /// Account for one clean settled call (SYN-6598). After both the clean-settle threshold
+    /// and the exponential cooldown elapse, probes capacity upward by +1 toward
+    /// `max_in_flight`. Returns `(from_capacity, to_capacity, max_in_flight)` on step-up.
+    fn record_clean_settle(&mut self, now: Instant) -> Option<(usize, usize, usize)> {
+        let required = self.recovery.settles.max(1);
+        if let Some(cap) = self.upstream_max {
+            if cap >= self.max_in_flight {
+                self.upstream_max = None;
+                self.lowered_at = None;
+                self.clean_settles_since_lower = 0;
+                self.probing = false;
+                return None;
+            }
+            self.clean_settles_since_lower = self.clean_settles_since_lower.saturating_add(1);
+            let elapsed_ok = self
+                .lowered_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= self.effective_cooldown());
+            if self.clean_settles_since_lower >= required && elapsed_ok {
+                let next = cap.saturating_add(1).min(self.max_in_flight);
+                self.upstream_max = if next >= self.max_in_flight { None } else { Some(next) };
+                self.lowered_at = Some(now);
+                self.clean_settles_since_lower = 0;
+                self.probing = true;
+                return Some((cap, next, self.max_in_flight));
+            }
+        } else if self.probing || self.recovery_backoff_step > 0 {
+            self.clean_settles_since_lower = self.clean_settles_since_lower.saturating_add(1);
+            if self.clean_settles_since_lower >= required {
+                self.probing = false;
+                self.recovery_backoff_step = 0;
+                self.lowered_at = None;
+                self.clean_settles_since_lower = 0;
+            }
+        }
+        None
     }
 
     /// Calls this credential admits at once: the caller's limit, lowered to what the
@@ -180,9 +259,9 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(max_in_flight: usize) -> Self {
+    fn new(max_in_flight: usize, recovery: RecoveryPolicy) -> Self {
         Self {
-            queue: Mutex::new(Queue::new(max_in_flight)),
+            queue: Mutex::new(Queue::new(max_in_flight, recovery)),
             changed: Notify::new(),
         }
     }
@@ -205,10 +284,16 @@ impl Drop for CredentialPermit {
             .unwrap_or_else(PoisonError::into_inner);
         debug_assert!(queue.in_flight > 0);
         queue.in_flight = queue.in_flight.saturating_sub(1);
-        if self.settles {
+        let recovered = if self.settles {
             queue.settles = queue.settles.saturating_add(1);
-        }
+            queue.record_clean_settle(Instant::now())
+        } else {
+            None
+        };
         drop(queue);
+        if let Some((from, to, max)) = recovered {
+            eprintln!("credential_gate_concurrency_recovered from={from} to={to} max={max}");
+        }
         self.slot.changed.notify_waiters();
     }
 }
@@ -229,12 +314,25 @@ impl CredentialPermit {
     /// Release a call that may have held budget: one settle.
     pub(crate) fn release_settled(self) {}
 
+    /// Whether at least one sibling call is currently holding a permit on this credential lane.
+    pub(crate) fn has_siblings(&self) -> bool {
+        self.slot.queue.lock().unwrap_or_else(PoisonError::into_inner).in_flight > 1
+    }
+
+    /// Current admitted concurrency ceiling on this credential lane.
+    pub(crate) fn current_capacity(&self) -> usize {
+        self.slot.queue.lock().unwrap_or_else(PoisonError::into_inner).capacity()
+    }
+
     /// The upstream refused this call a single-flight hold (starve, F5). With sibling calls
     /// still in flight on the credential, the hold is theirs: the upstream admits no more
     /// than those siblings at once, so the credential's capacity is lowered to that count,
     /// and the step re-sends through the gate queue once a sibling releases instead of
     /// polling the upstream. Returns whether siblings were in flight; with none, the hold
     /// is not ours to wait out and stays final.
+    ///
+    /// If the collision happens while probing an increased concurrency limit (SYN-6598),
+    /// the recovery cooldown backs off exponentially up to `backoff_max_shift`.
     pub(crate) fn lower_to_siblings(&self) -> bool {
         let mut queue = self.slot.queue.lock().unwrap_or_else(PoisonError::into_inner);
         // This permit is still held, so it counts itself once.
@@ -242,7 +340,16 @@ impl CredentialPermit {
         if siblings == 0 {
             return false;
         }
+        if queue.probing {
+            queue.recovery_backoff_step = queue
+                .recovery_backoff_step
+                .saturating_add(1)
+                .min(queue.recovery.backoff_max_shift);
+        }
+        queue.probing = false;
         queue.upstream_max = Some(queue.upstream_max.map_or(siblings, |known| known.min(siblings)));
+        queue.lowered_at = Some(Instant::now());
+        queue.clean_settles_since_lower = 0;
         true
     }
 }
@@ -394,7 +501,14 @@ impl CredentialGate {
             slots: Mutex::new(HashMap::new()),
             split: Mutex::new(HashSet::new()),
             wait,
+            recovery: RecoveryPolicy::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_recovery(mut self, cooldown: Duration, settles: u64, backoff_max_shift: u32) -> Self {
+        self.recovery = RecoveryPolicy { cooldown, settles, backoff_max_shift };
+        self
     }
 
     /// The permit key a step of `program` in `role` waits on: a side or delegate
@@ -447,10 +561,11 @@ impl CredentialGate {
         let limit = max_in_flight.max(1);
         let (slot, raised) = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let recovery = self.recovery;
             let slot = Arc::clone(
                 slots
                     .entry(credential.to_owned())
-                    .or_insert_with(|| Arc::new(Slot::new(limit))),
+                    .or_insert_with(|| Arc::new(Slot::new(limit, recovery))),
             );
             let mut queue = slot.queue.lock().unwrap_or_else(PoisonError::into_inner);
             let raised = limit > queue.max_in_flight;
@@ -481,309 +596,5 @@ impl CredentialGate {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    /// Two concurrent calls on one credential are served one at a time, in arrival
-    /// order; the second starts only after the first's permit drops.
-    #[tokio::test]
-    async fn concurrent_calls_on_one_credential_are_served_in_order() -> anyhow::Result<()> {
-        let gate = Arc::new(CredentialGate::new(Duration::from_secs(5)));
-        let log = Arc::new(StdMutex::new(Vec::new()));
-        let first = gate.admit("cred", Priority::Foreground).await?;
-        let second = {
-            let (gate, log) = (Arc::clone(&gate), Arc::clone(&log));
-            tokio::spawn(async move {
-                let _permit = gate.admit("cred", Priority::Foreground).await?;
-                log.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push("second");
-                anyhow::Ok(())
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty(),
-            "second ran while first held the slot"
-        );
-        log.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push("first");
-        drop(first);
-        second.await??;
-        assert_eq!(
-            *log.lock().unwrap_or_else(PoisonError::into_inner),
-            ["first", "second"]
-        );
-        Ok(())
-    }
-
-    /// Waiters are admitted FIFO, and another credential never waits on this one.
-    #[tokio::test]
-    async fn waiters_are_fifo_and_credentials_are_independent() -> anyhow::Result<()> {
-        let gate = Arc::new(CredentialGate::new(Duration::from_secs(5)));
-        let log = Arc::new(StdMutex::new(Vec::new()));
-        let held = gate.admit("cred", Priority::Foreground).await?;
-        let _other = tokio::time::timeout(
-            Duration::from_millis(100),
-            gate.admit("other", Priority::Side),
-        )
-        .await??;
-        let mut waiters = Vec::new();
-        for index in 0..3 {
-            let (gate, log) = (Arc::clone(&gate), Arc::clone(&log));
-            waiters.push(tokio::spawn(async move {
-                let _permit = gate.admit("cred", Priority::Foreground).await?;
-                log.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(index);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                anyhow::Ok(())
-            }));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        drop(held);
-        for waiter in waiters {
-            waiter.await??;
-        }
-        assert_eq!(
-            *log.lock().unwrap_or_else(PoisonError::into_inner),
-            [0, 1, 2]
-        );
-        Ok(())
-    }
-
-    /// A wait past the bound is a typed expiry naming the wait, not a hang.
-    #[tokio::test]
-    async fn a_wait_past_the_bound_expires_typed() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(30));
-        let _held = gate.admit("cred", Priority::Foreground).await?;
-        let Err(expired) = gate.admit("cred", Priority::Side).await else {
-            anyhow::bail!("slot is held");
-        };
-        assert_eq!(expired.waited, Duration::from_millis(30));
-        assert!(
-            expired
-                .to_string()
-                .starts_with("credential_admission_wait:"),
-            "{expired}"
-        );
-        Ok(())
-    }
-    // Poll once to register a waiter without relying on scheduler timing.
-    async fn queue<F: std::future::Future>(
-        mut future: std::pin::Pin<&mut F>,
-    ) -> anyhow::Result<()> {
-        std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(match future.as_mut().poll(cx) {
-                std::task::Poll::Pending => Ok(()),
-                std::task::Poll::Ready(_) => Err(anyhow::anyhow!("credential already admitted")),
-            })
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn foreground_precedes_side_then_side_gets_its_fair_grant() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_secs(5));
-        let holder = gate.admit("credential", Priority::Side).await?;
-        let mut side = Box::pin(gate.admit("credential", Priority::Side));
-        queue(side.as_mut()).await?;
-        let mut foreground = Vec::new();
-        for _ in 0..=PROVIDER_CREDENTIAL_FOREGROUND_BURST {
-            let mut request = Box::pin(gate.admit("credential", Priority::Foreground));
-            queue(request.as_mut()).await?;
-            foreground.push(request);
-        }
-        drop(holder);
-        let burst = usize::from(PROVIDER_CREDENTIAL_FOREGROUND_BURST);
-        for request in &mut foreground[..burst] {
-            queue(side.as_mut()).await?;
-            drop(tokio::time::timeout(Duration::from_millis(200), request).await??);
-        }
-        let last = &mut foreground[burst];
-        queue(last.as_mut()).await?;
-        let permit = tokio::time::timeout(Duration::from_millis(200), side).await??;
-        queue(last.as_mut()).await?;
-        drop(permit);
-        drop(tokio::time::timeout(Duration::from_millis(200), last).await??);
-        Ok(())
-    }
-
-    /// SYN-6430: Core grants made while no side agent waited are not jumps over it.
-    /// After a Core streak, a Manager wake queued behind a held call must still
-    /// yield to the Core step queued after it (the live seq 45..58 starvation).
-    #[tokio::test]
-    async fn core_grants_without_a_waiting_side_do_not_spend_the_burst() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_secs(5));
-        for _ in 0..PROVIDER_CREDENTIAL_FOREGROUND_BURST {
-            drop(gate.admit("credential", Priority::Foreground).await?);
-        }
-        let holder = gate.admit("credential", Priority::Foreground).await?;
-        let mut side = Box::pin(gate.admit("credential", Priority::Side));
-        queue(side.as_mut()).await?;
-        let mut core = Box::pin(gate.admit("credential", Priority::Foreground));
-        queue(core.as_mut()).await?;
-        drop(holder);
-        let permit = tokio::time::timeout(Duration::from_millis(200), core)
-            .await
-            .map_err(|_| anyhow::anyhow!("core waited behind a side call it should precede"))??;
-        queue(side.as_mut()).await?;
-        drop(permit);
-        drop(tokio::time::timeout(Duration::from_millis(200), side).await??);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn delegate_can_acquire_after_the_parent_step_returns() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_secs(5));
-        let parent_step = gate.admit("credential", Priority::Foreground).await?;
-        let mut side = Box::pin(gate.admit("credential", Priority::Side));
-        let mut delegate = Box::pin(gate.admit("credential", Priority::Foreground));
-        queue(side.as_mut()).await?;
-        queue(delegate.as_mut()).await?;
-        // The parent's provider permit is released before dispatching a wait.
-        drop(parent_step);
-        let child = tokio::time::timeout(Duration::from_millis(200), delegate).await??;
-        queue(side.as_mut()).await?;
-        drop(child);
-        drop(tokio::time::timeout(Duration::from_millis(200), side).await??);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn foreground_retries_are_bounded_and_release_the_ticket() -> anyhow::Result<()> {
-        let wait = Duration::from_millis(10);
-        let gate = CredentialGate::new(wait);
-        let held = gate.admit("credential", Priority::Side).await?;
-        let Err(expired) = tokio::time::timeout(
-            Duration::from_secs(1),
-            gate.admit("credential", Priority::Foreground),
-        )
-        .await?
-        else {
-            anyhow::bail!("held credential admitted foreground");
-        };
-        assert_eq!(expired.attempts, PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS);
-        assert_eq!(expired.waited, wait * u32::from(expired.attempts));
-        drop(held);
-        drop(
-            tokio::time::timeout(
-                Duration::from_millis(200),
-                gate.admit("credential", Priority::Side),
-            )
-            .await??,
-        );
-        Ok(())
-    }
-
-    fn report(lane: CredentialLane) -> CredentialLaneReport {
-        CredentialLaneReport { lane, cause: None }
-    }
-
-    /// SYN-6436: once a side receipt reports its own grant, a side step takes its own
-    /// permit while core holds the program's; core and side no longer serialize.
-    #[tokio::test]
-    async fn a_side_lane_with_its_own_grant_does_not_wait_behind_core() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(50));
-        // Core's own first receipt reports the side lane: no side step has to confirm it first.
-        gate.record_lane("adapter", SplitLane::Side, Some(&report(CredentialLane::Own)));
-        let core = gate.admit(&gate.lane_key("adapter", StepRole::Core), Priority::Foreground).await?;
-        let side = gate
-            .admit(&gate.lane_key("adapter", StepRole::Side), Priority::Side)
-            .await
-            .map_err(|expired| anyhow::anyhow!("side waited behind core: {expired}"))?;
-        // Without a delegate report, delegates stay on core's grant and core's permit.
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Delegate), Priority::Foreground).await.is_err());
-        drop((core, side));
-        Ok(())
-    }
-
-    /// Without a confirmed side grant (no report yet, or a fallback to the shared
-    /// credential), side and core share one permit.
-    #[tokio::test]
-    async fn a_shared_or_unreported_side_lane_keeps_one_permit() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(30));
-        let core = gate.admit(&gate.lane_key("adapter", StepRole::Core), Priority::Foreground).await?;
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Side), Priority::Side).await.is_err());
-        gate.record_lane("adapter", SplitLane::Side, Some(&report(CredentialLane::Own)));
-        let fallback = CredentialLaneReport {
-            lane: CredentialLane::Shared,
-            cause: Some("staging_session_mint_failed:mint_shoal_session".to_owned()),
-        };
-        gate.record_lane("adapter", SplitLane::Side, Some(&fallback));
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Side), Priority::Side).await.is_err());
-        gate.record_lane("adapter", SplitLane::Side, Some(&report(CredentialLane::Own)));
-        gate.record_lane("adapter", SplitLane::Side, None);
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Side), Priority::Side).await.is_err());
-        drop(core);
-        Ok(())
-    }
-
-    /// SYN-6436 credlanes: once a receipt reports the delegate lane's own grant, a child
-    /// takes the delegate permit while core holds its own. Children share that one permit,
-    /// and the side lane is untouched by a delegate report.
-    #[tokio::test]
-    async fn a_delegate_lane_with_its_own_grant_does_not_wait_behind_core() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(50));
-        gate.record_lane("adapter", SplitLane::Delegate, Some(&report(CredentialLane::Own)));
-        let core = gate.admit(&gate.lane_key("adapter", StepRole::Core), Priority::Foreground).await?;
-        let child = gate
-            .admit(&gate.lane_key("adapter", StepRole::Delegate), Priority::Foreground)
-            .await
-            .map_err(|expired| anyhow::anyhow!("delegate waited behind core: {expired}"))?;
-        // A second child waits on the one delegate permit; the side lane still shares core's.
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Delegate), Priority::Foreground).await.is_err());
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Side), Priority::Side).await.is_err());
-        drop((core, child));
-        Ok(())
-    }
-
-    /// A delegate fallback to core's grant (`shared`, with its typed cause) or no report
-    /// joins the children back onto core's permit.
-    #[tokio::test]
-    async fn a_shared_or_unreported_delegate_lane_keeps_one_permit() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(30));
-        let core = gate.admit(&gate.lane_key("adapter", StepRole::Core), Priority::Foreground).await?;
-        gate.record_lane("adapter", SplitLane::Delegate, Some(&report(CredentialLane::Own)));
-        let fallback = CredentialLaneReport {
-            lane: CredentialLane::Shared,
-            cause: Some("staging_session_mint_failed:mint_shoal_session:http_402:insufficient_credits".to_owned()),
-        };
-        gate.record_lane("adapter", SplitLane::Delegate, Some(&fallback));
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Delegate), Priority::Foreground).await.is_err());
-        gate.record_lane("adapter", SplitLane::Delegate, Some(&report(CredentialLane::Own)));
-        gate.record_lane("adapter", SplitLane::Delegate, None);
-        assert!(gate.admit(&gate.lane_key("adapter", StepRole::Delegate), Priority::Foreground).await.is_err());
-        drop(core);
-        Ok(())
-    }
-
-    /// Multi-slot credentials admit up to `max_in_flight` concurrent calls and preserve
-    /// foreground-burst / side-yield fairness once saturated.
-    #[tokio::test]
-    async fn multi_slot_credential_admits_concurrent_calls_and_preserves_fairness() -> anyhow::Result<()> {
-        let gate = CredentialGate::new(Duration::from_millis(50));
-        let mut held = Vec::new();
-        for _ in 0..4 {
-            held.push(gate.admit_with_limit("codex", Priority::Foreground, 4).await?);
-        }
-        // Fifth concurrent call blocks while all 4 slots are held.
-        let mut side = Box::pin(gate.admit_with_limit("codex", Priority::Side, 4));
-        queue(side.as_mut()).await?;
-        let mut foreground = Box::pin(gate.admit_with_limit("codex", Priority::Foreground, 4));
-        queue(foreground.as_mut()).await?;
-        // Releasing one slot admits foreground before side.
-        drop(held.pop());
-        let fg_permit = tokio::time::timeout(Duration::from_millis(200), foreground).await??;
-        queue(side.as_mut()).await?;
-        // Releasing another slot admits the waiting side caller.
-        drop(held.pop());
-        let side_permit = tokio::time::timeout(Duration::from_millis(200), side).await??;
-        drop((fg_permit, side_permit, held));
-        Ok(())
-    }
-}
+#[path = "credential_gate_tests.rs"]
+mod tests;

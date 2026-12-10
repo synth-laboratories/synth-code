@@ -394,6 +394,16 @@ pub(super) fn append_change(
     persist_change(transaction, previous, change, resolution, None, "local_owner")
 }
 
+/// Approval by a standing owner policy (a session grant), naming that policy as the actor.
+#[cfg(not(feature = "public-edition"))]
+pub(super) fn append_policy_approve(
+    transaction: &Transaction,
+    previous: &FileEffect,
+    actor: &str,
+) -> Result<u64> {
+    persist_change(transaction, previous, &EffectChange::Approve, None, None, actor)
+}
+
 #[cfg(not(feature = "public-edition"))]
 pub(super) fn append_yolo_approve(
     transaction: &Transaction,

@@ -20,6 +20,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         TEST_ROOT.with(|root| root.borrow_mut().take());
+        crate::pack_activation::TEST_PREFERENCE_DIR.with(|dir| dir.borrow_mut().take());
         drop(std::fs::remove_dir_all(&self.dir));
     }
 }
@@ -54,8 +55,13 @@ fn fixture(label: &str, allow: &str) -> Result<Fixture> {
         memory.join("tanha/standards/typed-errors.md"),
         entry("typed-errors", "standard", "Typed errors", "tags: [version.1, status.adopted]\n", "Every refusal carries a typed code."),
     )?;
+    std::fs::write(
+        memory.join("tanha/standards/rare-iron.md"),
+        entry("rare-iron", "standard", "Inspect iron", "tags: [version.2, status.withdrawn]\n", "Retired priority."),
+    )?;
     std::fs::write(memory.join("MEMORY.md"), "# Memory\n- pressure/cost-2 · decision · Cost: quality before price\n")?;
     TEST_ROOT.with(|root| *root.borrow_mut() = Some(memory));
+    crate::pack_activation::TEST_PREFERENCE_DIR.with(|state| *state.borrow_mut() = Some(dir.join("user-state")));
     std::fs::write(dir.join("synth-code.toml"), crate::agent_tools::policy_with_side_grant(allow)?)?;
     let mut db = crate::journal::open(&dir)?;
     let tx = db.transaction()?;
@@ -120,14 +126,17 @@ fn memory_read_refuses_ungranted_callers_and_disabled_packs() -> Result<()> {
 
     let mut f = fixture("disabled", GRANTED)?;
     let tx = f.db.transaction()?;
-    // Guard: `pack_enabled`; without it the read goes through with no pack enabled.
+    // SYN-6645: `pressure` and `tanha` start active via `default_on`; owner disable still gates reads.
+    assert_eq!(output(&dispatch(&tx, f.cause, "c0a", r#"{"source":"pressure"}"#)?)?["source"], json!("pressure"));
+    set_pack(&tx, "pressure", false, 1)?;
     assert_eq!(dispatch(&tx, f.cause, "c1", r#"{"source":"pressure"}"#)?, refused(ToolRefusalCode::MemoryPackDisabled));
-    set_pack(&tx, "tanha", true, 1)?;
+    set_pack(&tx, "tanha", true, 2)?;
     assert_eq!(dispatch(&tx, f.cause, "c2", r#"{"source":"pressure"}"#)?, refused(ToolRefusalCode::MemoryPackDisabled));
     assert_eq!(output(&dispatch(&tx, f.cause, "c3", r#"{"source":"index"}"#)?)?["source"], json!("index"));
     // Disable wins: the latest delivered setting decides.
-    set_pack(&tx, "tanha", false, 2)?;
+    set_pack(&tx, "tanha", false, 3)?;
     assert_eq!(dispatch(&tx, f.cause, "c4", r#"{"source":"tanha"}"#)?, refused(ToolRefusalCode::MemoryPackDisabled));
+    assert_eq!(dispatch(&tx, f.cause, "c4b", r#"{"source":"index"}"#)?, refused(ToolRefusalCode::MemoryPackDisabled));
     for bad in [r#"{"source":"everything"}"#, r#"{"source":"index","kind":"decision"}"#, r#"{"source":"tanha","x":1}"#] {
         assert_eq!(dispatch(&tx, f.cause, "c5", bad)?, refused(ToolRefusalCode::ToolArgumentsInvalid), "{bad}");
     }
@@ -166,11 +175,71 @@ fn memory_read_journals_each_entry_with_role_commit_and_hash_once() -> Result<()
     assert_eq!(reads(&tx)?.len(), 2);
 
     let tanha = output(&dispatch(&tx, f.cause, "t1", r#"{"source":"tanha"}"#)?)?;
+    assert_eq!(tanha["entries"].as_array().map(Vec::len), Some(1));
     assert_eq!(tanha["entries"][0]["key"], json!("tanha/standards/typed-errors"));
     assert_eq!(tanha["entries"][0]["tags"], json!(["version.1", "status.adopted"]));
     let index = output(&dispatch(&tx, f.cause, "i1", r#"{"source":"index"}"#)?)?;
     assert!(index["text"].as_str().is_some_and(|t| t.contains("quality before price")), "{index}");
     let facts = reads(&tx)?;
     assert_eq!(facts.iter().map(|f| f["store"].clone()).collect::<Vec<_>>(), [json!("pressure"), json!("pressure"), json!("tanha"), json!("memory")]);
+    Ok(())
+}
+
+#[test]
+fn tanha_reads_only_current_checkout_and_withdrawal_masks_lower_scopes() -> Result<()> {
+    let mut f = fixture("checkout-scope", GRANTED)?;
+    let root = f.dir.join("memory").canonicalize()?;
+    let project = f.dir.join("Research Lab");
+    let foreign = f.dir.join("Other Lab");
+    for dir in [&project, &foreign] {
+        std::fs::create_dir(dir)?;
+    }
+    let project = project.canonicalize()?;
+    let foreign = foreign.canonicalize()?;
+    let tx = f.db.transaction()?;
+    set_pack(&tx, "tanha", true, 1)?;
+    tx.execute("INSERT INTO binding VALUES(1, ?)", [project.to_str().context("workspace")?])?;
+    let checked = project.join(".synth-code/tanha/standards");
+    std::fs::create_dir_all(&checked)?;
+    let adopted = "tags: [version.1, status.adopted]\n";
+    let filename = "typed-errors.md";
+    std::fs::write(checked.join(filename), entry("typed-errors", "standard", "Checked", adopted, "Team standard."))?;
+    let local = root.join("projects").join(project_key(&project)?).join("tanha/standards");
+    let other = root.join("projects").join(project_key(&foreign)?).join("tanha/standards");
+    std::fs::create_dir_all(&local)?;
+    std::fs::create_dir_all(&other)?;
+    std::fs::write(other.join("secret.md"), entry("secret", "standard", "Foreign", adopted, "Other project."))?;
+    let query = r#"{"source":"tanha"}"#;
+    let peek = |id| -> Result<Value> { output(&dispatch(&tx, f.cause, id, query)?) };
+    let checked_rows = peek("scope-1")?;
+    assert_eq!(checked_rows["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(checked_rows["entries"][0]["scope"], "checked_in");
+    std::fs::write(local.join(filename), entry("typed-errors", "standard", "Project", adopted, "Compare iron."))?;
+    let local_rows = peek("scope-2")?;
+    assert_eq!(local_rows["entries"][0]["body"], "Compare iron.\n");
+    assert_eq!(local_rows["entries"][0]["scope"], "project");
+    std::fs::write(local.join(filename), entry("typed-errors", "standard", "Project",
+        "tags: [version.2, status.withdrawn]\n", "Compare iron."))?;
+    assert_eq!(peek("scope-3")?["entries"], json!([]));
+    let facts = reads(&tx)?;
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0]["commit"], "");
+    assert_eq!(facts[1]["commit"], HEAD);
+    assert_eq!(facts[1]["scope"], "project");
+    assert_eq!(local_rows["entries"][0]["sha256"], facts[1]["sha256"]);
+    Ok(())
+}
+
+#[test]
+fn fresh_sessions_omit_legacy_generated_index_until_regenerated() -> Result<()> {
+    let mut f = fixture("legacy", GRANTED)?;
+    let tx = f.db.transaction()?;
+    set_pack(&tx, "tanha", true, 1)?;
+    std::fs::write(f.dir.join("memory/MEMORY.md"),
+        "# Memory index\n\nGenerated by Synth Code; do not edit.\n- tanha/standards/foreign\n")?;
+    let row = output(&dispatch(&tx, f.cause, "old-index", r#"{"source":"index"}"#)?)?;
+    assert!(row["text"].is_null());
+    assert!(matches!(memory_index::session_index(&tx, RUN)?, memory_index::SessionIndex::Absent));
+    assert!(reads(&tx)?.is_empty());
     Ok(())
 }

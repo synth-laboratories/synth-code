@@ -9,8 +9,9 @@ use engine_core::view_state::SourceId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -18,6 +19,8 @@ use tokio::sync::broadcast::{self, Receiver, Sender, error::RecvError};
 
 pub(super) const LIVE_SOURCES_MAX: usize = engine_core::limits::LIVE_SOURCES_MAX;
 const NOTIFICATION_CAPACITY: usize = 128;
+const INITIAL_GENERATION: u64 = 1;
+const REPLAY_WINDOW_MAX: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +39,10 @@ pub(crate) struct FrameRequest {
     source: SourceId,
     dialect: String,
     dialect_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(skip)]
+    pub(crate) connection_id: Option<u64>,
     stream: String,
     frame: Frame,
 }
@@ -53,7 +60,43 @@ pub(crate) struct HealthRequest {
     source: SourceId,
     dialect: String,
     dialect_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(skip)]
+    pub(crate) connection_id: Option<u64>,
     state: Health,
+}
+
+fn check_publisher(
+    run: &str,
+    active: u64,
+    owner_connection: Option<u64>,
+    incoming: Option<u64>,
+    incoming_connection: Option<u64>,
+) -> Result<u64> {
+    if let Some(requested) = incoming {
+        ensure!(
+            requested == active,
+            Code::SourceRevisionStale.limit(Some(run), "source_generation_eq", active, requested)
+        );
+    } else if let (Some(owner), Some(caller)) = (owner_connection, incoming_connection) {
+        ensure!(
+            caller == owner,
+            Code::SourceRevisionStale.limit(Some(run), "source_generation_eq", active, 0)
+        );
+    }
+    Ok(active)
+}
+
+fn payload_digest(payload: &PluginData) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(payload)?).into())
+}
+
+fn push_bounded<T>(window: &mut VecDeque<T>, entry: T) {
+    if window.len() >= REPLAY_WINDOW_MAX {
+        window.pop_front();
+    }
+    window.push_back(entry);
 }
 
 pub(in crate::surface) fn frame(
@@ -77,12 +120,20 @@ pub(in crate::surface) fn frame(
     if let Err(error) = &outcome
         && let Some(refusal) = error.downcast_ref::<Refusal>()
     {
-        match refusal.code {
+        match (refusal.code, refusal.failed_check) {
+            // Stale-generation frames, conflicting duplicate retries, and evicted replay
+            // probes must never poison the healthy active publisher's shared health state.
+            (
+                _,
+                "source_generation_eq"
+                | "source_frame_digest_matches"
+                | "source_replay_window_evicted",
+            ) => {}
             // No live slot exists to record ERROR in; panels still hear why.
-            RefusalCode::Domain(Code::SourceLiveLimit) => {
+            (RefusalCode::Domain(Code::SourceLiveLimit), _) => {
                 feed.announce_unstored(run, &registration, refusal)?;
             }
-            RefusalCode::Domain(Code::SourceOffsetMismatch) => {
+            (RefusalCode::Domain(Code::SourceOffsetMismatch), _) => {
                 feed.degrade(run, &registration, Health::Stale, refusal)?;
             }
             _ => feed.degrade(run, &registration, Health::Error, refusal)?,
@@ -103,10 +154,48 @@ fn accept_frame(
         .ok_or_else(|| Code::UnknownSourceStream.required(Some(run), "source_stream_registered"))?;
     let mut state = feed.lock()?;
     let source = source_state(&mut state, run, &registration.source)?;
+    let generation = check_publisher(
+        run,
+        source.generation,
+        source.owner_connection,
+        request.generation,
+        request.connection_id,
+    )?;
     let previous = source.streams.get(&request.stream);
-    let next = match (&request.frame, stream.mode) {
+    let (next, latest_record, append_record) = match (&request.frame, stream.mode) {
         (Frame::LatestValue { revision, payload }, Mode::LatestValue) => {
             registration.payload(run, &stream.schema, payload)?;
+            let digest = payload_digest(payload)?;
+            if let Some(window) = source.latest_receipts.get(&request.stream) {
+                if let Some(recorded) = window.iter().find(|entry| entry.revision == *revision) {
+                    ensure!(
+                        recorded.digest == digest,
+                        Code::SourceIdentityConflict
+                            .required(Some(run), "source_frame_digest_matches")
+                    );
+                    let receipt_state = recorded.state.clone();
+                    source.record_heard(registration, Instant::now());
+                    return Ok(FrameReceipt {
+                        source: request.source.clone(),
+                        generation,
+                        stream: request.stream.clone(),
+                        state: receipt_state,
+                    });
+                }
+                if window.len() >= REPLAY_WINDOW_MAX
+                    && let Some(oldest) = window.front()
+                    && *revision < oldest.revision
+                {
+                    return Err(Code::SourceRevisionStale
+                        .limit(
+                            Some(run),
+                            "source_replay_window_evicted",
+                            oldest.revision,
+                            *revision,
+                        )
+                        .into());
+                }
+            }
             if let Some(StreamState::LatestValue { revision: last, .. }) = previous {
                 ensure!(
                     revision > last,
@@ -118,10 +207,16 @@ fn accept_frame(
                     )
                 );
             }
-            StreamState::LatestValue {
+            let next_state = StreamState::LatestValue {
                 revision: *revision,
                 payload: payload.clone(),
-            }
+            };
+            let record = LatestReceipt {
+                revision: *revision,
+                digest,
+                state: next_state.clone(),
+            };
+            (next_state, Some(record), None)
         }
         (Frame::OffsetAppend { offset, payload }, Mode::OffsetAppend) => {
             registration.payload(run, &stream.schema, &PluginData::text(payload.clone()))?;
@@ -129,6 +224,8 @@ fn accept_frame(
                 !payload.is_empty(),
                 Code::InvalidSourcePayload.required(Some(run), "source_chunk_nonempty")
             );
+            let bytes = payload.len() as u64;
+            let digest: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
             let (expected, tail) = match previous {
                 Some(StreamState::OffsetAppend { next_offset, tail }) => {
                     (*next_offset, tail.as_str())
@@ -136,11 +233,43 @@ fn accept_frame(
                 None => (0, ""),
                 _ => anyhow::bail!("source_live_mode_conflict"),
             };
+            if let Some(window) = source.append_receipts.get(&request.stream) {
+                if let Some(recorded) = window.iter().find(|entry| entry.offset == *offset) {
+                    ensure!(
+                        recorded.bytes == bytes && recorded.digest == digest,
+                        Code::SourceIdentityConflict
+                            .required(Some(run), "source_frame_digest_matches")
+                    );
+                    let receipt_state = StreamState::OffsetAppend {
+                        next_offset: recorded.next_offset,
+                        tail: tail.to_owned(),
+                    };
+                    source.record_heard(registration, Instant::now());
+                    return Ok(FrameReceipt {
+                        source: request.source.clone(),
+                        generation,
+                        stream: request.stream.clone(),
+                        state: receipt_state,
+                    });
+                }
+                if window.len() >= REPLAY_WINDOW_MAX
+                    && let Some(oldest) = window.front()
+                    && *offset < oldest.offset
+                {
+                    return Err(Code::SourceOffsetMismatch
+                        .limit(
+                            Some(run),
+                            "source_replay_window_evicted",
+                            oldest.offset,
+                            *offset,
+                        )
+                        .into());
+                }
+            }
             ensure!(
                 *offset == expected,
                 Code::SourceOffsetMismatch.limit(Some(run), "source_offset_eq", expected, *offset)
             );
-            let bytes = payload.len() as u64;
             let next_offset = offset.checked_add(bytes).ok_or_else(|| {
                 Code::SourceOffsetExhausted.limit(
                     Some(run),
@@ -161,10 +290,17 @@ fn accept_frame(
                 discard += 1;
             }
             retained.drain(..discard);
-            StreamState::OffsetAppend {
+            let next_state = StreamState::OffsetAppend {
                 next_offset,
                 tail: retained,
-            }
+            };
+            let record = AppendReceipt {
+                offset: *offset,
+                bytes,
+                digest,
+                next_offset,
+            };
+            (next_state, None, Some(record))
         }
         _ => {
             return Err(Code::SourceModeMismatch
@@ -173,10 +309,29 @@ fn accept_frame(
         }
     };
     source.streams.insert(request.stream.clone(), next.clone());
+    if let Some(record) = latest_record {
+        push_bounded(
+            source
+                .latest_receipts
+                .entry(request.stream.clone())
+                .or_default(),
+            record,
+        );
+    }
+    if let Some(record) = append_record {
+        push_bounded(
+            source
+                .append_receipts
+                .entry(request.stream.clone())
+                .or_default(),
+            record,
+        );
+    }
     let restored = source.heard(registration, Instant::now());
     let notice = Arc::new(PublishedSource::new(
         run,
         registration,
+        generation,
         PublishedKind::Frame {
             stream: request.stream.clone(),
             frame: request.frame.clone(),
@@ -184,6 +339,7 @@ fn accept_frame(
     ));
     let delivery = match &request.frame {
         Frame::LatestValue { revision, .. } => Notice::Latest {
+            generation,
             revision: *revision,
             run: run.into(),
             source: request.source.clone(),
@@ -201,11 +357,12 @@ fn accept_frame(
         feed.send(Notice::Source {
             run: run.into(),
             source: request.source.clone(),
-            frame: Arc::new(PublishedSource::new(run, registration, restored)),
+            frame: Arc::new(PublishedSource::new(run, registration, generation, restored)),
         })?;
     }
     Ok(FrameReceipt {
         source: request.source.clone(),
+        generation,
         stream: request.stream.clone(),
         state: next,
     })
@@ -229,7 +386,14 @@ pub(in crate::surface) fn health(
         request.dialect_version,
     )?;
     CommandReply::encoded(
-        feed.set_health(run, &registration, request.state, None)?
+        feed.set_health(
+            run,
+            &registration,
+            request.generation,
+            request.connection_id,
+            request.state,
+            None,
+        )?
             .as_ref(),
     )
 }
@@ -265,6 +429,7 @@ pub(crate) enum Notice {
         revision: i64,
     },
     Latest {
+        generation: u64,
         revision: u64,
         run: String,
         source: SourceId,
@@ -286,6 +451,7 @@ pub(crate) enum NoticeDelivery {
 #[derive(Serialize)]
 pub(crate) struct FrameReceipt {
     source: SourceId,
+    generation: u64,
     stream: String,
     state: StreamState,
 }
@@ -297,18 +463,20 @@ pub(crate) struct PublishedSource {
     plugin: String,
     dialect: String,
     dialect_version: u32,
+    generation: u64,
     #[serde(flatten)]
     data: PublishedKind,
 }
 
 impl PublishedSource {
-    fn new(run: &str, registration: &Registration, data: PublishedKind) -> Self {
+    fn new(run: &str, registration: &Registration, generation: u64, data: PublishedKind) -> Self {
         Self {
             run: run.into(),
             source: registration.source.clone(),
             plugin: registration.plugin.clone(),
             dialect: registration.dialect.clone(),
             dialect_version: registration.dialect_version,
+            generation,
             data,
         }
     }
@@ -321,19 +489,59 @@ enum PublishedKind {
     Frame { stream: String, frame: Frame },
     #[serde(rename = "source.health")]
     Health {
+        health_revision: u64,
         state: Health,
         refusal: Option<Refusal>,
     },
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone)]
+struct LatestReceipt {
+    revision: u64,
+    digest: [u8; 32],
+    state: StreamState,
+}
+
+#[derive(Clone)]
+struct AppendReceipt {
+    offset: u64,
+    bytes: u64,
+    digest: [u8; 32],
+    next_offset: u64,
+}
+
+#[derive(Clone, Serialize)]
 pub(crate) struct LiveSource {
+    generation: u64,
+    health_revision: u64,
     health: Health,
     streams: BTreeMap<String, StreamState>,
     refusal: Option<Refusal>,
     /// lane:glyphhealth: when the producer was last heard; `None` until it sends anything.
     #[serde(skip)]
     producer: Option<Producer>,
+    #[serde(skip)]
+    owner_connection: Option<u64>,
+    #[serde(skip)]
+    latest_receipts: BTreeMap<String, VecDeque<LatestReceipt>>,
+    #[serde(skip)]
+    append_receipts: BTreeMap<String, VecDeque<AppendReceipt>>,
+}
+
+impl Default for LiveSource {
+    fn default() -> Self {
+        Self {
+            generation: INITIAL_GENERATION,
+            health_revision: 0,
+            health: Health::Unavailable,
+            streams: BTreeMap::new(),
+            refusal: None,
+            producer: None,
+            owner_connection: None,
+            latest_receipts: BTreeMap::new(),
+            append_receipts: BTreeMap::new(),
+        }
+    }
 }
 
 /// The producer behind a live source: who it is (to publish its health without the
@@ -355,9 +563,7 @@ enum Liveness {
 }
 
 impl LiveSource {
-    /// Record producer activity. Returns the CONNECTED health notice to publish when this
-    /// activity ends a daemon-declared lapse.
-    fn heard(&mut self, registration: &Registration, now: Instant) -> Option<PublishedKind> {
+    fn record_heard(&mut self, registration: &Registration, now: Instant) -> bool {
         let lapsed = self
             .producer
             .as_ref()
@@ -367,10 +573,19 @@ impl LiveSource {
             heard: now,
             liveness: Liveness::Heard,
         });
+        lapsed
+    }
+
+    /// Record producer activity. Returns the CONNECTED health notice to publish when this
+    /// activity ends a daemon-declared lapse.
+    fn heard(&mut self, registration: &Registration, now: Instant) -> Option<PublishedKind> {
+        let lapsed = self.record_heard(registration, now);
         (lapsed && self.health == Health::Stale).then(|| {
             self.health = Health::Connected;
             self.refusal = None;
+            self.health_revision = self.health_revision.saturating_add(1);
             PublishedKind::Health {
+                health_revision: self.health_revision,
                 state: Health::Connected,
                 refusal: None,
             }
@@ -490,6 +705,7 @@ impl Feed {
             Notice::ViewChanged { revision, .. } => Ok(Some(NoticeDelivery::ViewChanged(revision))),
             Notice::Source { frame, .. } => Ok(Some(NoticeDelivery::Source(frame))),
             Notice::Latest {
+                generation,
                 revision,
                 run,
                 source,
@@ -497,11 +713,18 @@ impl Feed {
                 frame,
             } => {
                 let state = self.lock()?;
-                let current = state
-                    .get(&(run, source))
-                    .and_then(|live| live.streams.get(&stream));
-                Ok(matches!(current, Some(StreamState::LatestValue { revision: actual, .. }) if revision == *actual)
-                    .then_some(NoticeDelivery::Source(frame)))
+                let current = state.get(&(run, source));
+                Ok(matches!(
+                    current,
+                    Some(live)
+                        if live.generation == generation
+                            && matches!(
+                                live.streams.get(&stream),
+                                Some(StreamState::LatestValue { revision: actual, .. })
+                                    if revision == *actual
+                            )
+                )
+                .then_some(NoticeDelivery::Source(frame)))
             }
         }
     }
@@ -520,6 +743,7 @@ impl Feed {
             producer.liveness = Liveness::Lapsed;
             live.health = Health::Stale;
             live.refusal = None;
+            live.health_revision = live.health_revision.saturating_add(1);
             lapsed += 1;
             self.send(Notice::Source {
                 run: run.clone(),
@@ -527,7 +751,9 @@ impl Feed {
                 frame: Arc::new(PublishedSource::new(
                     run,
                     &producer.registration,
+                    live.generation,
                     PublishedKind::Health {
+                        health_revision: live.health_revision,
                         state: Health::Stale,
                         refusal: None,
                     },
@@ -544,28 +770,139 @@ impl Feed {
         state: Health,
         refusal: &Refusal,
     ) -> Result<()> {
-        self.set_health(run, registration, state, Some(refusal.clone()))?;
+        self.set_health(run, registration, None, None, state, Some(refusal.clone()))?;
         Ok(())
     }
 
-    /// A (re)registration starts a new plugin incarnation: drop the previous
-    /// incarnation's revisions, offsets and ERROR, and tell panels it is
-    /// unavailable until the plugin reports again.
-    pub(super) fn reset(&self, run: &str, registration: &Registration) -> Result<()> {
+    /// Preserve active live streams, tail, and health on an identical registration retry,
+    /// initializing generation 1 when no entry exists yet (batch item 3.4 hook for `source.rs`).
+    #[allow(dead_code)]
+    pub(super) fn preserve_or_init(&self, run: &str, registration: &Registration) -> Result<u64> {
         let mut sources = self.lock()?;
-        sources.remove(&(run.to_owned(), registration.source.clone()));
+        let live = source_state(&mut sources, run, &registration.source)?;
+        Ok(live.generation)
+    }
+
+    /// Advance the fenced publisher generation, clear the prior epoch's streams and replay
+    /// windows, and announce `unavailable` under the new generation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn claim_generation(&self, run: &str, registration: &Registration) -> Result<u64> {
+        let mut sources = self.lock()?;
+        self.claim_generation_locked(&mut sources, run, registration, None)
+    }
+
+    fn claim_generation_locked(
+        &self,
+        sources: &mut SourceStates,
+        run: &str,
+        registration: &Registration,
+        connection_id: Option<u64>,
+    ) -> Result<u64> {
+        let key = (run.to_owned(), registration.source.clone());
+        let generation = match sources.get(&key) {
+            Some(existing) => existing.generation.checked_add(1).ok_or_else(|| {
+                Code::SourceRevisionStale.limit(
+                    Some(run),
+                    "source_generation_lt_max",
+                    u64::MAX,
+                    existing.generation,
+                )
+            })?,
+            None => {
+                ensure!(
+                    sources.len() < LIVE_SOURCES_MAX,
+                    Code::SourceLiveLimit.limit(
+                        Some(run),
+                        "source_live_count_lt",
+                        LIVE_SOURCES_MAX as u64,
+                        sources.len() as u64
+                    )
+                );
+                INITIAL_GENERATION
+            }
+        };
+        let health_revision = 1;
+        sources.insert(
+            key,
+            LiveSource {
+                generation,
+                health_revision,
+                health: Health::Unavailable,
+                streams: BTreeMap::new(),
+                refusal: None,
+                producer: None,
+                owner_connection: connection_id,
+                latest_receipts: BTreeMap::new(),
+                append_receipts: BTreeMap::new(),
+            },
+        );
         self.send(Notice::Source {
             run: run.into(),
             source: registration.source.clone(),
             frame: Arc::new(PublishedSource::new(
                 run,
                 registration,
+                generation,
                 PublishedKind::Health {
+                    health_revision,
                     state: Health::Unavailable,
                     refusal: None,
                 },
             )),
-        })
+        })?;
+        Ok(generation)
+    }
+
+    /// Delegate registration retries (`new_epoch = false`) to `preserve_or_init` and explicit
+    /// replacement claims (`new_epoch = true`) to `claim_generation` (batch item 3.4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn sync_registration(
+        &self,
+        run: &str,
+        registration: &Registration,
+        new_epoch: bool,
+    ) -> Result<u64> {
+        if new_epoch {
+            self.claim_generation(run, registration)
+        } else {
+            self.preserve_or_init(run, registration)
+        }
+    }
+
+    /// Atomically preserve live state on an identical same-connection retry (item 3.4), or
+    /// advance the fenced publisher generation on explicit `claim_epoch` or takeover by a
+    /// distinct IPC connection (item 3.5).
+    pub(super) fn sync_registration_for_connection(
+        &self,
+        run: &str,
+        registration: &Registration,
+        claim_epoch: bool,
+        connection_id: Option<u64>,
+    ) -> Result<u64> {
+        let mut sources = self.lock()?;
+        let key = (run.to_owned(), registration.source.clone());
+        let Some(existing) = sources.get_mut(&key) else {
+            return self.claim_generation_locked(&mut sources, run, registration, connection_id);
+        };
+        let owner_changed = matches!(
+            (existing.owner_connection, connection_id),
+            (Some(owner), Some(caller)) if owner != caller
+        );
+        if claim_epoch || owner_changed {
+            return self.claim_generation_locked(&mut sources, run, registration, connection_id);
+        }
+        if existing.owner_connection.is_none() && connection_id.is_some() {
+            existing.owner_connection = connection_id;
+        }
+        Ok(existing.generation)
+    }
+
+    /// A new publisher epoch bumps generation, drops the previous incarnation's
+    /// revisions, offsets, replay windows and ERROR, and notifies panels.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn reset(&self, run: &str, registration: &Registration) -> Result<()> {
+        self.claim_generation(run, registration)?;
+        Ok(())
     }
 
     /// Publish an ERROR health notice for a source that holds no live slot
@@ -582,7 +919,9 @@ impl Feed {
             frame: Arc::new(PublishedSource::new(
                 run,
                 registration,
+                INITIAL_GENERATION,
                 PublishedKind::Health {
+                    health_revision: 0,
                     state: Health::Error,
                     refusal: Some(refusal.clone()),
                 },
@@ -594,17 +933,11 @@ impl Feed {
         &self,
         run: &str,
         registration: &Registration,
+        expected_generation: Option<u64>,
+        connection_id: Option<u64>,
         state: Health,
         refusal: Option<Refusal>,
     ) -> Result<Arc<PublishedSource>> {
-        let frame = Arc::new(PublishedSource::new(
-            run,
-            registration,
-            PublishedKind::Health {
-                state,
-                refusal: refusal.clone(),
-            },
-        ));
         let mut sources = self.lock()?;
         let live = match source_state(&mut sources, run, &registration.source) {
             Ok(live) => live,
@@ -615,15 +948,220 @@ impl Feed {
                 return Err(error);
             }
         };
-        // Any report from the producer is a heartbeat; its own state stands (lane:glyphhealth).
-        live.heard(registration, Instant::now());
+        let generation = check_publisher(
+            run,
+            live.generation,
+            live.owner_connection,
+            expected_generation,
+            connection_id,
+        )?;
+        // Any report from the active producer is a heartbeat; its own state stands (lane:glyphhealth).
+        live.record_heard(registration, Instant::now());
         live.health = state;
-        live.refusal = refusal;
+        live.refusal = refusal.clone();
+        live.health_revision = live.health_revision.saturating_add(1);
+        let frame = Arc::new(PublishedSource::new(
+            run,
+            registration,
+            generation,
+            PublishedKind::Health {
+                health_revision: live.health_revision,
+                state,
+                refusal,
+            },
+        ));
         self.send(Notice::Source {
             run: run.into(),
             source: registration.source.clone(),
             frame: Arc::clone(&frame),
         })?;
         Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    use anyhow::Context;
+    use serde_json::json;
+
+    fn fixture_db() -> Result<(Connection, Registration)> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runs(run TEXT PRIMARY KEY);
+             CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+             INSERT INTO runs VALUES('run');
+             INSERT INTO events VALUES('run',1,'source.registered',0,'{}');",
+        )?;
+        db.execute_batch(super::super::SCHEMA)?;
+        let schema = json!({"type":"object","properties":{"count":{"type":"integer"}}});
+        let body = json!({
+            "source":"job","plugin":"fixture","dialect":"status","dialect_version":1,
+            "schema_ref":"fixture-state","transport":"push",
+            "bounds":{"max_payload_bytes":256,"max_tail_bytes":64},
+            "facts":{"state":schema},
+            "streams":{
+                "status":{"mode":"latest_value","schema":schema},
+                "logs":{"mode":"offset_append","schema":{"type":"string","maxLength":64}}
+            }
+        });
+        db.execute(
+            "INSERT INTO surface_sources VALUES('run','job',?1,1)",
+            [body.to_string()],
+        )?;
+        Ok((db, serde_json::from_value(body)?))
+    }
+
+    fn latest_req(generation: Option<u64>, revision: u64, count: i64) -> Result<FrameRequest> {
+        let mut req = json!({
+            "source":"job","dialect":"status","dialect_version":1,"stream":"status",
+            "frame":{"mode":"latest_value","revision":revision,"payload":{"count":count}}
+        });
+        if let Some(gen_id) = generation {
+            req["generation"] = json!(gen_id);
+        }
+        Ok(serde_json::from_value(req)?)
+    }
+
+    fn append_req(generation: Option<u64>, offset: u64, text: &str) -> Result<FrameRequest> {
+        let mut req = json!({
+            "source":"job","dialect":"status","dialect_version":1,"stream":"logs",
+            "frame":{"mode":"offset_append","offset":offset,"payload":text}
+        });
+        if let Some(gen_id) = generation {
+            req["generation"] = json!(gen_id);
+        }
+        Ok(serde_json::from_value(req)?)
+    }
+
+    fn health_req(generation: Option<u64>, state: &str) -> Result<HealthRequest> {
+        let mut req = json!({
+            "source":"job","dialect":"status","dialect_version":1,"state":state
+        });
+        if let Some(gen_id) = generation {
+            req["generation"] = json!(gen_id);
+        }
+        Ok(serde_json::from_value(req)?)
+    }
+
+    #[test]
+    fn preserve_or_init_keeps_live_state_while_claim_generation_advances_epoch() -> Result<()> {
+        let (db, reg) = fixture_db()?;
+        let feed = Feed::default();
+        assert_eq!(feed.sync_registration("run", &reg, false)?, 1);
+        frame(&db, "run", latest_req(Some(1), 8, 8)?, &feed)?;
+        frame(&db, "run", append_req(Some(1), 0, "rows\n")?, &feed)?;
+        health(&db, "run", health_req(Some(1), "connected")?, &feed)?;
+
+        // Identical retry preserves live streams, log tail, generation, and connected health.
+        assert_eq!(feed.sync_registration("run", &reg, false)?, 1);
+        let preserved = serde_json::to_value(feed.snapshot("run", &reg.source)?)?;
+        assert_eq!(preserved["generation"], json!(1));
+        assert_eq!(preserved["health_revision"], json!(1));
+        assert_eq!(preserved["health"], json!("connected"));
+        assert_eq!(preserved["streams"]["status"]["revision"], json!(8));
+        assert_eq!(preserved["streams"]["logs"]["tail"], json!("rows\n"));
+
+        // Explicit new publisher claim bumps generation and clears transient epoch state.
+        assert_eq!(feed.sync_registration("run", &reg, true)?, 2);
+        let claimed = serde_json::to_value(feed.snapshot("run", &reg.source)?)?;
+        assert_eq!(claimed["generation"], json!(2));
+        assert_eq!(claimed["health_revision"], json!(1));
+        assert_eq!(claimed["health"], json!("unavailable"));
+        assert_eq!(claimed["streams"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_generation_frames_and_health_are_refused_without_mutating_active_state() -> Result<()> {
+        let (db, reg) = fixture_db()?;
+        let feed = Feed::default();
+        assert_eq!(feed.claim_generation("run", &reg)?, 1);
+        frame(&db, "run", latest_req(Some(1), 7, 7)?, &feed)?;
+        assert_eq!(feed.claim_generation("run", &reg)?, 2);
+        frame(&db, "run", latest_req(Some(2), 1, 8)?, &feed)?;
+        frame(&db, "run", append_req(Some(2), 0, "new\n")?, &feed)?;
+        health(&db, "run", health_req(Some(2), "connected")?, &feed)?;
+
+        let late_frame = frame(&db, "run", latest_req(Some(1), 8, 7)?, &feed)
+            .err()
+            .context("stale frame must be refused")?;
+        assert_eq!(
+            late_frame.downcast_ref::<Refusal>().map(|r| r.failed_check),
+            Some("source_generation_eq")
+        );
+        let late_health = health(&db, "run", health_req(Some(1), "error")?, &feed)
+            .err()
+            .context("stale health must be refused")?;
+        assert_eq!(
+            late_health.downcast_ref::<Refusal>().map(|r| r.failed_check),
+            Some("source_generation_eq")
+        );
+        let snap = serde_json::to_value(feed.snapshot("run", &reg.source)?)?;
+        assert_eq!(snap["generation"], json!(2));
+        assert_eq!(snap["health"], json!("connected"));
+        assert_eq!(snap["streams"]["status"]["revision"], json!(1));
+        assert_eq!(snap["streams"]["status"]["payload"]["count"], json!(8));
+        assert_eq!(snap["streams"]["logs"]["tail"], json!("new\n"));
+
+        frame(&db, "run", latest_req(Some(2), 2, 9)?, &feed)?;
+        let after = serde_json::to_value(feed.snapshot("run", &reg.source)?)?;
+        assert_eq!(after["streams"]["status"]["revision"], json!(2));
+        assert_eq!(after["streams"]["status"]["payload"]["count"], json!(9));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_retries_are_idempotent_and_conflicting_duplicates_keep_health_intact() -> Result<()> {
+        let (db, reg) = fixture_db()?;
+        let feed = Feed::default();
+        health(&db, "run", health_req(Some(1), "connected")?, &feed)?;
+        let first = frame(&db, "run", latest_req(Some(1), 4, 4)?, &feed)?.into_wire()?;
+        let retry = frame(&db, "run", latest_req(Some(1), 4, 4)?, &feed)?.into_wire()?;
+        assert_eq!(first, retry);
+
+        let conflict = frame(&db, "run", latest_req(Some(1), 4, 99)?, &feed)
+            .err()
+            .context("conflicting duplicate latest_value must be refused")?;
+        let refusal = conflict.downcast_ref::<Refusal>().context("typed refusal")?;
+        assert_eq!(refusal.code, RefusalCode::Domain(Code::SourceIdentityConflict));
+        assert_eq!(refusal.failed_check, "source_frame_digest_matches");
+        assert_eq!(
+            serde_json::to_value(feed.snapshot("run", &reg.source)?)?["health"],
+            json!("connected")
+        );
+
+        let append_first = frame(&db, "run", append_req(Some(1), 0, "abc")?, &feed)?.into_wire()?;
+        let append_retry = frame(&db, "run", append_req(Some(1), 0, "abc")?, &feed)?.into_wire()?;
+        assert_eq!(append_first, append_retry);
+
+        let append_conflict = frame(&db, "run", append_req(Some(1), 0, "xyz")?, &feed)
+            .err()
+            .context("conflicting duplicate offset_append must be refused")?;
+        assert_eq!(
+            append_conflict.downcast_ref::<Refusal>().map(|r| r.failed_check),
+            Some("source_frame_digest_matches")
+        );
+        let snap = serde_json::to_value(feed.snapshot("run", &reg.source)?)?;
+        assert_eq!(snap["health"], json!("connected"));
+        assert_eq!(snap["streams"]["logs"]["tail"], json!("abc"));
+        assert_eq!(snap["streams"]["logs"]["next_offset"], json!(3));
+
+        // Evicted latest_value retry reports replay window eviction without degrading health.
+        for rev in 5..=(5 + REPLAY_WINDOW_MAX as u64) {
+            frame(&db, "run", latest_req(Some(1), rev, rev as i64)?, &feed)?;
+        }
+        let evicted = frame(&db, "run", latest_req(Some(1), 4, 4)?, &feed)
+            .err()
+            .context("evicted revision must request resync")?;
+        assert_eq!(
+            evicted.downcast_ref::<Refusal>().map(|r| r.failed_check),
+            Some("source_replay_window_evicted")
+        );
+        assert_eq!(
+            serde_json::to_value(feed.snapshot("run", &reg.source)?)?["health"],
+            json!("connected")
+        );
+        Ok(())
     }
 }

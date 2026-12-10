@@ -1,16 +1,32 @@
 ---
 name: synth-hillclimb-status
 description: Follow optimizer outcomes and target-specific evidence.
+audience: operator
 ---
 
 Use the Glyph run panel for progress, measured spend, frontier, lineage, and paired comparisons. The legacy Canvas remains available for retained sources. An idle Glyph board does not settle a run by itself.
 
 Use the operator panel to inspect recorded projects, reports, meters, and provider availability. Meter units remain separate. Receipt totals and estimates retain their source labels. Live AR projects, report acknowledgements, and budget forecasts depend on Hillclimb v0.3.0 and its operator records.
 
-The locked local backend supports the reviewed Hillclimb 0.2.2 GEPA candidate. Launch and resume require native paid-spend approval. Pause, cancel, and reply require a committed mutation approval. A launch requires a `synth.run.request.v2` TOML file in private backend state (or top-level in the workspace matching `request_sha256`), its SHA-256, and an explicit USD cap. Set `execution_override.algorithm = "gepa"` for the GEPA candidate and let the optimizer select the topology; for staging Craftax runs, set `shoal = "staging"` inside `[affordances.target.tasks.native_craftax]` (never as a top-level key). The approved USD cap overrides the request file value. Later operator releases must be re-locked and qualified before availability changes.
+The locked local backend pins Hillclimb 0.3.0. A launch requires a `synth.run.request.v2` TOML file in private backend state (or top-level in the workspace matching `request_sha256`), its SHA-256, and native paid-spend approval with an explicit USD cap. The approved USD cap overrides the request file value. Launch and resume require native paid-spend approval; pause, cancel, and reply require a committed mutation approval.
+
+- For GEPA, set `execution_override.algorithm = "gepa"` and let the optimizer select the topology; for staging Craftax runs, set `shoal = "staging"` inside `[affordances.target.tasks.native_craftax]` (never as a top-level key).
+- For experimental Temper Swarms on Hillclimb 0.3.0, call `hillclimb_launch` with `algorithm = "ar-swarm"` and set `execution_override.algorithm = "autoresearch-swarms"` in the request. Let Hillclimb select its pinned topology. Use a Harbor target with a canonical absolute workspace path inside the active Synth Code workspace (containing `tests/test.sh`), and set `limits.wall_time_seconds_max` within the one-hour grant (`<= 3540` seconds). Hillclimb 0.3.0 runs the Temper CLI in the foreground, so approval dispatch stays attached through settlement while Glyph follows the reserved run.
+- Live `ar-single` on Hillclimb 0.3.0 stays refused before spend (`hillclimb_ar_launch_unavailable`); use the qualified Craftax AR companion release below. Later operator releases must be re-locked and qualified before availability changes.
 
 Use the Canvas to inspect measured cost and score. Use the Craftax viewport
 for local state and the HealthBench scatter for independent policy comparisons.
+
+A build with the qualified local Craftax AR companion uses the canonical
+Harbor task staged through `plugins stage-harbor`. Set the request target to
+`kind = "harbor"` and use the returned workspace path. Pin the qualified local
+Docker image ID under `[affordances.target.pins]`. Select isolated Docker, an
+explicit `synth/inkling-...` actor model, and positive wall time, evaluation,
+and USD limits. Set the optimizer to `autoresearch` or `autoresearch-swarms`
+and let it select the topology. Mount Glyph for the request digest, then use the
+Core launch tool with `ar-single` or `ar-swarm`. Approval binds the request, cap,
+and run. The local supervisor waits for the producer's accepted receipt, and
+the follow action reads the recorded status.
 
 ## Follow a Glyph journal
 
@@ -39,10 +55,11 @@ reports the selected policy's dev score separately.
 
 ## Open exported run results
 
-The headless results action reads settled local runs from a bounded private
+The headless results action reads settled GEPA runs from a bounded private
 copy of the run directory. Keep the complete retained directory and its CAS.
-For transfers, use a consistent export produced at the source. Live runs use
-the follow action.
+For Temper runs it reads the bounded run-bound summary and settlement receipt
+(refusing `hillclimb_results_unsettled` while still running). For transfers,
+use a consistent export produced at the source. Live runs use the follow action.
 
 Attach a local results file with `synth-code source-feed hillclimb SOURCE
 --results-file /absolute/path/results.json`. Use `hillclimb results RUN_ID
@@ -61,6 +78,10 @@ jq '{schema_version: "hillclimb.cli.results.v1", run_id,
 
 The legacy status export carries lifecycle, rollout count and cost. Score
 measurements absent from that export remain unknown.
+
+## Rerun a campaign
+
+Reuse the workspace request and its digest. A new Glyph mount allocates a new producer run. The private staged filename belongs to backend storage. Read the workspace request by its original name. If the previous recommendation was a frozen-policy confirmation and the user says “rerun it”, clarify whether they want the confirmation or a fresh optimization before proposing paid execution. Report the committed mount separately from the feed health and visible panel.
 
 ## Request a bounded native launch
 
@@ -89,3 +110,5 @@ Advisor), call `monitor_create` for both `finished` and `failed`
 `on_fire: {"badge": {"type": "none"}}`, `expires: {"type": "after_fire"}`,
 `retention: "run_scoped"`) so you wake automatically on settlement instead of
 polling.
+
+Mount `hillclimb-canvas` on the local campaign source to follow candidate scores, held-out evidence, cumulative spend and resource meters. The frontier and lineage panels provide the corresponding optimizer detail.

@@ -111,5 +111,19 @@ pub(crate) fn settle_step_effect(
     if unsettled_calls(tx, run, &turn, step)? == 0 {
         close_step(tx, &key)?;
     }
+    let phase: Option<String> = tx
+        .query_row("SELECT phase FROM jobs WHERE run=?1 AND id=?2", params![run, turn], |row| row.get(0))
+        .optional()?;
+    if matches!(
+        phase.as_deref().map(crate::turn_actor::JobPhase::from_storage).transpose()?,
+        Some(
+            crate::turn_actor::JobPhase::Complete
+                | crate::turn_actor::JobPhase::Cancelled
+                | crate::turn_actor::JobPhase::Refused
+                | crate::turn_actor::JobPhase::Unknown
+        )
+    ) {
+        return Ok(None);
+    }
     Ok(Some(WakeTurn { run: run.to_owned(), turn }))
 }

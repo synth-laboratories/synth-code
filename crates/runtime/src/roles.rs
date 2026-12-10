@@ -65,7 +65,7 @@ pub(crate) fn request_identity(db: &Connection, identity: &str) -> Result<String
 /// release; dispatch and the agent-tool gate both read this one list.
 pub(crate) const AGENT_TOOL_PROVIDERS: &[&str] = &[];
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 pub(crate) enum DispatchProvider {
     /// Legacy reader: receipts recorded before the retired provider was
     /// removed stay readable and renderable. Never assigned, never dispatched.
@@ -155,6 +155,17 @@ pub(crate) fn turn(
     let result = reserve(&tx, run, id, role, cause, None)?;
     tx.commit()?;
     Ok(result)
+}
+
+/// Names Core's workspace root in its dispatch context.
+pub(crate) const WORKSPACE_ROOT_HEADING: &str = "Workspace root (relative tool paths resolve here; \
+\"this workspace\" or \"here\" in a request means this directory):";
+
+/// The runtime's workspace: its working directory, canonical. File tools resolve relative
+/// paths against it (`files::inspect_external`). `None` when it cannot be read, and then the
+/// context simply does not name it.
+fn workspace_root() -> Option<String> {
+    std::fs::canonicalize(".").ok()?.to_str().map(str::to_owned)
 }
 
 pub(crate) fn reserve(
@@ -259,8 +270,10 @@ pub(crate) fn reserve(
             .limit(Some(run), "active_role_turns_eq", 0, active_role_turns)
             .with_turn(id)
     );
-    // Delegations and standing agents leave a slot for Core and its monitor wakes.
-    let worker_limit: u32 = crate::temper_config::load(tx)?.limits().worker_limit(role == "core");
+    // Delegations and ordinary workers leave reserved slots for Core and monitor wakes (SYN-6598).
+    let wake_origin = wake_origin(&kind, &payload)?;
+    let slot_class = slot_class_for(role, &kind, wake_origin);
+    let worker_limit: u32 = crate::temper_config::load(tx)?.limits().worker_limit_for(slot_class);
     let active_workers: u32 = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
         [],
@@ -269,16 +282,16 @@ pub(crate) fn reserve(
     if active_workers >= worker_limit {
         return Err(crate::fault::Refusal::capacity(worker_limit, active_workers, run, id).into());
     }
-    let mut model = models::selected(tx, run, role, provider)?;
+    let mut resolved = models::resolve_binding(tx, run, role, provider)?;
     let agent_tools = AGENT_TOOL_PROVIDERS.contains(&provider);
     let active_sources = Vec::new();
     let compaction =
-        crate::compaction::prepare(tx, run, role, provider, model.as_deref(), cause)?;
+        crate::compaction::prepare(tx, run, role, provider, resolved.model.as_deref(), cause)?;
     if compaction.is_some() {
         // A queued model or effort change took effect at this boundary.
-        model = models::selected(tx, run, role, provider)?;
+        resolved = models::resolve_binding(tx, run, role, provider)?;
     }
-    let effort = models::reasoning_effort(tx, run, role, provider)?;
+    let (model, effort) = (resolved.model, resolved.effort);
     let service_tier = models::service_tier(tx, run, role, provider, model.as_deref())?;
     let (thread, mut thread_binding) = models::bind_thread(
         tx,
@@ -307,7 +320,6 @@ pub(crate) fn reserve(
                 .with_turn(id)
         );
     }
-    let wake_origin = wake_origin(&kind, &payload)?;
     let module_wake = matches!(
         wake_origin,
         Some(
@@ -345,19 +357,7 @@ pub(crate) fn reserve(
         None
     };
     let service = swarm_request.map(RawValue::from_string).transpose()?;
-    let mut memory = crate::documents::context(tx, run)?;
-    memory.retain(|doc| {
-        profile.plugins.as_ref().is_none_or(|plugins| {
-            plugins.iter().any(|p| {
-                p == if doc.kind == "skill.pin" {
-                    "skills"
-                } else {
-                    "memory"
-                }
-            })
-        })
-    });
-    memory.retain(|doc| doc.kind != "skill.pin" || doc.text != "unpinned");
+    let memory = crate::documents::turn_context(tx, run, profile.plugins.as_deref())?;
     let node = crate::node_actor::NodeActor { run, id: role };
     let mail = node.pending(tx)?;
     let checkpoint = crate::stream::latest_checkpoint(tx, run)?;
@@ -365,11 +365,14 @@ pub(crate) fn reserve(
     // What the turn must do leads the context; journal state follows inline as reference data.
     // Turns are not threaded: owner and woken turns carry the role's recent exchanges inline.
     let conversation = crate::turn_conversation::recent(tx, run, role, cause)?;
+    // A wake or notice the engine queued to Core is not an owner request (dspy-live-1209c).
+    let owner_input = queued_text.is_some() && crate::input_queue::owner_submitted(tx, run, id)?;
     let turn_cause = match (queued_text, wake_origin) {
         (Some(text), _) if file_edit => TurnCause::FileEdit { text },
-        (Some(request), _) if role == "core" => {
+        (Some(request), _) if role == "core" && owner_input => {
             TurnCause::OwnerRequest { run, cause, request, conversation: &conversation }
         }
+        (Some(text), _) if role == "core" => TurnCause::EngineInput { text, conversation: &conversation },
         (Some(text), _) => TurnCause::QueuedInput { text, conversation: &conversation },
         (None, Some(origin)) => {
             TurnCause::Wake { origin, payload: &payload, conversation: &conversation }
@@ -382,6 +385,31 @@ pub(crate) fn reserve(
         serde_json::to_string(&mail)?,
         serde_json::to_string(&memory)?
     );
+    if kind == "input.received"
+        && role != "core"
+        && profile.subagents_enabled()
+        && queued_text.is_some()
+        && let Some(supplemental) = crate::side_judge::direct_request_context(tx, run, role, cause)?
+    {
+        context.push_str("\nSide-agent context for the owner's request: ");
+        context.push_str(&supplemental.to_string());
+    }
+    // Core is told where its workspace is: "this workspace" in a request means it, not a
+    // directory the request happens to name (dspy-live-1209c wrote into the key's repo).
+    if role == "core" && let Some(root) = workspace_root() {
+        context.push_str(&format!("\n{WORKSPACE_ROOT_HEADING} {root}"));
+    }
+    if matches!(turn_cause, TurnCause::OwnerRequest { .. } | TurnCause::EngineInput { .. }) {
+        let completed = crate::delegation::recent_completed_results(tx, run, role)?;
+        if !completed.is_empty() {
+            context.push_str("\nCompleted subagent results from this run (historical data; no new assignment): ");
+            context.push_str(&serde_json::to_string(&completed)?);
+        }
+    }
+    if role == "core" && !file_edit && let Some(advice) = node.last_answered_advice(tx)? {
+        context.push_str("\nPrior Advisor recommendation already received by Core (historical evidence; no new message): ");
+        context.push_str(&serde_json::to_string(&advice)?);
+    }
     if thread.is_none()
         && let Some(recap) = crate::compaction::recap(tx, run, role)?
     {
@@ -610,6 +638,55 @@ fn swarm_ceiling_cents(raw: Option<&str>) -> Option<u64> {
         .ok()?
         .checked_mul(100)?
         .checked_add(cents.parse().ok()?)
+}
+
+/// Map a turn's role and cause event to its worker-slot reservation class (SYN-6598).
+/// One authoritative source shared by `roles::reserve` and `step_settle::claim_resume`.
+pub(crate) fn slot_class_for(
+    role: &str,
+    kind: &str,
+    origin: Option<WakeOrigin>,
+) -> crate::temper_config::SlotClass {
+    if role == "core" {
+        crate::temper_config::SlotClass::Core
+    } else if origin == Some(WakeOrigin::Monitor) || kind == "monitor.fired" {
+        crate::temper_config::SlotClass::Monitor
+    } else {
+        crate::temper_config::SlotClass::Worker
+    }
+}
+
+/// Resolve the worker-slot class of an already-reserved turn from its `turns` and `events` rows.
+pub(crate) fn turn_slot_class(
+    tx: &Transaction<'_>,
+    run: &str,
+    turn: &str,
+) -> Result<crate::temper_config::SlotClass> {
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT role, cause FROM turns WHERE run=?1 AND id=?2",
+            params![run, turn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((role, cause)) = row else {
+        return Ok(crate::temper_config::SlotClass::Worker);
+    };
+    if role == "core" {
+        return Ok(crate::temper_config::SlotClass::Core);
+    }
+    let event: Option<(String, String)> = tx
+        .query_row(
+            "SELECT kind, payload FROM events WHERE run=?1 AND seq=?2",
+            params![run, cause],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, payload)) = event else {
+        return Ok(crate::temper_config::SlotClass::Worker);
+    };
+    let origin = wake_origin(&kind, &payload)?;
+    Ok(slot_class_for(&role, &kind, origin))
 }
 
 #[cfg(all(test, feature = "public-edition"))]

@@ -94,7 +94,7 @@ class Client:
                         transport.request(
                             "initialize",
                             {
-                                "client_version": "0.0.3",
+                                "client_version": "0.0.4",
                                 "capabilities": [
                                     "subscribe",
                                     "live_frames",
@@ -181,6 +181,8 @@ class Client:
         transcript = [self._hydrate_block(block, resolved) for block in history["transcript"]]
         state = {
             "profile": snapshot.get("profile"),
+            "side_activity": snapshot.get("side_activity"),
+            "open_tool_clocks": snapshot.get("open_tool_clocks"),
             "model_targets": snapshot.get("model_targets", ()),
             "workflow_event": snapshot.get("workflow_event"),
             "view_state": snapshot.get("view_state"),
@@ -351,7 +353,13 @@ class Subscription:
                     if kind == "refused":
                         raise _rejection(frame)
                     if kind == "lagged":
-                        if not self._publish({"type": "resyncing"}):
+                        resync_from = frame.get("resync_from")
+                        gap_after = (
+                            resync_from
+                            if type(resync_from) is int and resync_from >= 0
+                            else self._cursor
+                        )
+                        if not self._publish({"type": "resyncing", "gap_after": gap_after}):
                             return
                         break
                     if kind == "event":

@@ -99,6 +99,42 @@ pub(crate) struct ScopedGrant<'a> {
     pub(crate) view_id: &'a str,
 }
 
+fn view_instance_id(attempt: &Attempt) -> Result<String> {
+    let digest_prefix = attempt
+        .operation
+        .0
+        .get(..32)
+        .context("invalid_rex_operation")?;
+    Ok(format!("rex-{digest_prefix}"))
+}
+
+fn source_view_args(viewer: &ViewerLaunch, target: &SourceView, instance_id: &str) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--state".into(),
+        viewer.state.as_os_str().to_owned(),
+        "--run".into(),
+        viewer.run.clone().into(),
+        "--viewer-key".into(),
+        viewer.key.as_os_str().to_owned(),
+        "source-view".into(),
+        "--source".into(),
+        viewer.source_id.clone().into(),
+        "--view".into(),
+        viewer.view_id.clone().into(),
+        "--instance".into(),
+        instance_id.into(),
+    ];
+    if let Some(revision) = target.revision {
+        args.push("--revision".into());
+        args.push(revision.to_string().into());
+    }
+    if let Some(trial) = &target.trial {
+        args.push("--trial".into());
+        args.push(trial.into());
+    }
+    args
+}
+
 pub(crate) fn grant_viewer(
     activate: impl FnOnce(ScopedGrant<'_>) -> Result<()>,
     state: &Path,
@@ -108,12 +144,7 @@ pub(crate) fn grant_viewer(
 ) -> Result<ViewerLaunch> {
     target.validate()?;
     target.label(attempt)?;
-    let digest_prefix = attempt
-        .operation
-        .0
-        .get(..32)
-        .context("invalid_rex_operation")?;
-    let grant_id = format!("rex-{digest_prefix}");
+    let grant_id = view_instance_id(attempt)?;
     let key = state.join(format!(".{grant_id}.viewer-key"));
     let token = private_viewer_token(state, &key)?;
     let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
@@ -204,6 +235,7 @@ pub(crate) fn open(
         "rex_viewer_scope_mismatch"
     );
     let label = target.label(attempt)?;
+    let instance_id = view_instance_id(attempt)?;
     if !local_anchor(target) {
         return Ok(Observation::Refused {
             fault: Refusal::RexTargetUnavailable,
@@ -226,23 +258,7 @@ pub(crate) fn open(
             "--",
         ])
         .arg(&cli)
-        .arg("--state")
-        .arg(&viewer.state)
-        .args(["--run", &viewer.run, "--viewer-key"])
-        .arg(&viewer.key)
-        .args([
-            "source-view",
-            "--source",
-            &viewer.source_id,
-            "--view",
-            &viewer.view_id,
-        ]);
-    if let Some(revision) = target.revision {
-        command.arg("--revision").arg(revision.to_string());
-    }
-    if let Some(trial) = &target.trial {
-        command.arg("--trial").arg(trial);
-    }
+        .args(source_view_args(viewer, target, &instance_id));
     let observed = match read_reply(&mut command) {
         Reply::LocalSpawnFailed => Observation::Refused {
             fault: Refusal::RexLaunchFailed,

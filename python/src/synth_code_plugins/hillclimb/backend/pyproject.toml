@@ -2,7 +2,7 @@
 name = "synth-code-hillclimb-backend"
 version = "0.0.2"
 requires-python = ">=3.12,<3.13"
-dependencies = ["synth-hillclimb==0.2.2"]
+dependencies = ["synth-hillclimb==0.3.0"]
 
 [tool.uv]
 package = false

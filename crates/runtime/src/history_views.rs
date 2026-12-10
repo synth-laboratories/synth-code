@@ -19,8 +19,24 @@ pub(crate) struct OwnerView {
     profile: Option<Profile>,
     checkpoint: Option<Checkpoint>,
     context_usage: ContextUsage,
+    /// The docs each role's latest turn was built from (`turn_context_docs`), core first.
+    context_docs: Vec<ContextDoc>,
+    /// The journal documents (skill pins, Tanha standards, Pressure preferences, research) a turn reads now.
+    context_documents: Vec<crate::documents::ContextDocument>,
+    /// Side-agent roster and owner-visible settings for this run's edition.
+    side_agents: Vec<SideAgent>,
+    side_activity: Vec<crate::state_view::SideActivity>,
+    provider_pauses: Vec<crate::state_view::ProviderPause>,
+    /// The delegation limits and doc that govern core's subagents (`[temper.roles.core|subagent]`).
+    subagents: SubagentPolicy,
+    /// The compiled guide catalog (`crate::guides`) and which guides this run read (SYN-6628).
+    guides: Vec<GuideEntry>,
+    /// Every bundled pack's activation state (`crate::pack_activation`) and its guide (SYN-6628).
+    plugins: Vec<PluginEntry>,
     nodes: Vec<Node>,
     pending_effects: Vec<PendingEffect>,
+    /// Session approval grants in force for this run (SYN-6659), oldest first.
+    approval_grants: Vec<crate::approval_grants::ActiveGrant>,
 }
 
 #[derive(Serialize)]
@@ -37,6 +53,272 @@ struct Node {
     parent: String,
     class: String,
     state: String,
+}
+
+#[derive(Serialize)]
+struct SideAgent {
+    name: String,
+    /// Named absence: the workspace and shipped config leave `enabled` unset.
+    enabled: Option<bool>,
+    effort: Option<String>,
+    signals: Vec<String>,
+    context_doc: Option<String>,
+    playbook: Option<String>,
+    heartbeat: Option<String>,
+    budget_share: Option<f64>,
+    /// The set keys above the runtime parses but does not enforce yet (`temper_config::KEYS`).
+    planned: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct SubagentPolicy {
+    /// Subagents core may have open at once.
+    max_concurrent: u64,
+    /// Subagents core may delegate per run; named absence: no per-run cap.
+    max_per_run: Option<u64>,
+    /// Turns a subagent takes before it must report back.
+    max_turns: Option<u32>,
+    /// Subagents a subagent may open; 0 while nested delegation is off.
+    nested_concurrent: u64,
+    context_doc: Option<String>,
+}
+
+fn subagent_policy(db: &Connection) -> Result<SubagentPolicy> {
+    use crate::temper_config::RoleClass;
+    let config = crate::temper_config::load(db)?;
+    let core = config.delegation(RoleClass::Core)?;
+    let nested = config.delegation(RoleClass::Subagent)?;
+    Ok(SubagentPolicy {
+        max_concurrent: core.concurrent,
+        max_per_run: core.per_run,
+        max_turns: nested.max_turns,
+        nested_concurrent: nested.concurrent,
+        context_doc: config.subagent_doc().map(str::to_owned),
+    })
+}
+
+fn public_side_agents(
+    db: &Connection,
+    run: &str,
+    profile: Option<&Profile>,
+) -> Result<Vec<SideAgent>> {
+    use crate::profile_agents::{Cadence, PromptSource, RoleClass, store};
+    use crate::wakes::{Condition, policy};
+
+    let Some(profile) = profile.filter(|profile| profile.subagents_enabled()) else {
+        return Ok(Vec::new());
+    };
+    let agents = match store::active(db, run)? {
+        Some(version) => version.agents,
+        None => policy::initial_agents(profile)?,
+    };
+    agents
+        .into_iter()
+        .filter(|agent| agent.role == RoleClass::Side)
+        .map(|agent| {
+            let signals = policy::conditions(&agent, 0)?
+                .into_iter()
+                .filter(|(_, condition)| matches!(condition, Condition::Signal { .. }))
+                .filter_map(|(key, _)| {
+                    key.strip_prefix(policy::SIGNAL_KEY_PREFIX).map(str::to_owned)
+                })
+                .collect();
+            let playbook = match agent.prompt {
+                PromptSource::Document { id } => Some(id),
+                PromptSource::Inline { .. } => None,
+            };
+            Ok(SideAgent {
+                name: agent.name,
+                enabled: Some(agent.enabled),
+                effort: None,
+                signals,
+                context_doc: None,
+                playbook,
+                heartbeat: match agent.wake.cadence {
+                    Cadence::None => None,
+                    Cadence::Every { seconds } => Some(format!("{seconds}s")),
+                },
+                budget_share: None,
+                planned: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+fn beta_side_agents(db: &Connection) -> Result<Vec<SideAgent>> {
+    use crate::temper_config::{KEYS, KeyStatus};
+    let planned = |key: &'static str, set: bool| {
+        let status = KEYS.iter().find(|(name, _)| name.strip_prefix("roles.") == Some(key));
+        (set && matches!(status, Some((_, KeyStatus::Planned)))).then_some(key)
+    };
+    let config = crate::temper_config::load(db)?;
+    Ok(config
+        .side_roles(crate::edition::EDITION)
+        .map(|(name, role)| SideAgent {
+            name: name.to_owned(),
+            enabled: role.enabled,
+            effort: role.effort.clone(),
+            signals: role.signals.clone().unwrap_or_default(),
+            context_doc: role.context_doc.clone(),
+            playbook: role.playbook.clone(),
+            heartbeat: role.heartbeat.clone(),
+            budget_share: role.budget_share,
+            planned: [
+                planned("enabled", role.enabled.is_some()),
+                planned("effort", role.effort.is_some()),
+                planned("signals", role.signals.is_some()),
+                planned("heartbeat", role.heartbeat.is_some()),
+                planned("budget_share", role.budget_share.is_some()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+struct GuideEntry {
+    name: &'static str,
+    pack: &'static str,
+    path: &'static str,
+    bytes: u64,
+    sha256: String,
+    description: String,
+    /// `agent` (in core's guide index, served by `read_guide`) or `operator` (owner surfaces
+    /// only); `null` when the guide declares none, which is treated as operator-only.
+    audience: Option<crate::guides::Audience>,
+    /// The core tools an agent guide tells core to call.
+    tools: Vec<&'static str>,
+    /// `read_guide` delivered it to a turn of this run (a recorded `guide` row in state `read`).
+    read: bool,
+}
+
+/// The shipped guides, in catalog order, each marked when any turn of `run` read it.
+fn guides(db: &Connection, run: &str) -> Result<Vec<GuideEntry>> {
+    let read = db
+        .prepare("SELECT DISTINCT path FROM turn_context_docs WHERE run=?1 AND kind=?2 AND state=?3")?
+        .query_map(
+            params![
+                run,
+                crate::turn_context::docs::DocKind::Guide.as_str(),
+                crate::turn_context::docs::DocState::Read.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(crate::guides::catalog()
+        .map(|guide| GuideEntry {
+            name: guide.name,
+            pack: guide.pack,
+            path: guide.path,
+            bytes: guide.bytes(),
+            sha256: guide.sha256(),
+            description: guide.description(),
+            audience: guide.audience(),
+            tools: guide.tools(),
+            read: read.iter().any(|path| path == guide.path),
+        })
+        .collect())
+}
+
+/// A bundled pack's activation, from the latest committed `synth-plugin-<pack>.json` setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PluginState {
+    /// Enabled and its backend environment is materialized and sealed.
+    Ready,
+    /// Enabled, but its backend environment is missing or unsealed.
+    EnvironmentMissing,
+    /// No committed enable: the owner must approve `enable_pack` (or `plugins enable`).
+    Off,
+    /// The compiled edition or release scope does not offer the pack.
+    EditionUnavailable,
+    /// The pack has no backend environment and no pack setting (`core`, `jobs`, `subagents`, ...).
+    NotEnableable,
+}
+
+#[derive(Serialize)]
+struct PluginEntry {
+    name: &'static str,
+    state: PluginState,
+    /// The pack's own guide in the catalog (`read_guide(name)`), when it ships one.
+    guide: Option<&'static str>,
+    /// Guides the pack ships, its own and its skills'.
+    guides: Vec<&'static str>,
+}
+
+/// Every bundled pack the compiled edition knows (enableable, public bundled, or shipping a
+/// guide), sorted by name.
+fn plugin_states(db: &Connection, run: &str) -> Result<Vec<PluginEntry>> {
+    use crate::pack_activation::{self, PackEligibility};
+    let mut names: Vec<&'static str> = pack_activation::ENABLEABLE_PACKS
+        .iter()
+        .chain(crate::edition::PUBLIC_BUNDLED_PACKS)
+        .copied()
+        .chain(crate::guides::catalog().map(|guide| guide.pack))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|pack| {
+            let state = match pack_activation::eligibility(run, pack) {
+                PackEligibility::Unknown => PluginState::NotEnableable,
+                PackEligibility::EditionUnavailable => PluginState::EditionUnavailable,
+                PackEligibility::Admitted if !pack_activation::is_enabled(db, run, pack)? => PluginState::Off,
+                PackEligibility::Admitted if pack_activation::is_ready(db, run, pack)? => PluginState::Ready,
+                PackEligibility::Admitted => PluginState::EnvironmentMissing,
+            };
+            let shipped: Vec<&'static str> =
+                crate::guides::catalog().filter(|guide| guide.pack == pack).map(|guide| guide.name).collect();
+            Ok(PluginEntry { name: pack, state, guide: shipped.iter().copied().find(|name| *name == pack), guides: shipped })
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct ContextDoc {
+    role: String,
+    kind: String,
+    path: Option<String>,
+    origin: Option<String>,
+    /// `used`, or the recorded absence code (`context_doc_missing`, ...).
+    state: String,
+    bytes: Option<u64>,
+    /// The `agent.playbook` revision a playbook used.
+    revision: Option<i64>,
+}
+
+/// The recorded docs of each role's most recent turn, in context order, core first.
+fn context_docs(db: &Connection, run: &str) -> Result<Vec<ContextDoc>> {
+    let docs = db
+        .prepare(
+            "WITH latest AS (
+                SELECT role,turn FROM turn_context_docs WHERE run=?1 AND rowid IN (
+                    SELECT max(rowid) FROM turn_context_docs WHERE run=?1 GROUP BY role))
+             SELECT d.role,d.kind,d.path,d.origin,d.state,length(b.body),p.revision
+             FROM turn_context_docs d
+             JOIN latest l ON l.role=d.role AND l.turn=d.turn
+             LEFT JOIN blobs b ON b.sha256=d.sha256
+             LEFT JOIN turn_context_playbooks p
+               ON p.run=d.run AND p.turn=d.turn AND d.kind='playbook' AND d.state='used'
+             WHERE d.run=?1 ORDER BY d.role<>'core',d.role,d.ord LIMIT ?2",
+        )?
+        .query_map(params![run, ITEMS_MAX + 1], |row| {
+            Ok(ContextDoc {
+                role: row.get(0)?,
+                kind: row.get(1)?,
+                path: row.get(2)?,
+                origin: row.get(3)?,
+                state: row.get(4)?,
+                bytes: row.get(5)?,
+                revision: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(docs.len() <= ITEMS_MAX, "owner_view_context_docs_limit");
+    Ok(docs)
 }
 
 #[derive(Serialize)]
@@ -135,6 +417,11 @@ pub(crate) fn read(
         ),
         None => (None, None),
     };
+    let plugins = profile.as_ref().and_then(|profile| profile.plugins.as_deref());
+    let context_documents = crate::documents::turn_context(db, run, plugins)?
+        .iter()
+        .map(crate::documents::ContextDocument::from)
+        .collect();
     let checkpoint = db
         .query_row(
             &format!(
@@ -171,6 +458,10 @@ pub(crate) fn read(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let side_agents = match crate::edition::EDITION {
+        crate::edition::Edition::Public => public_side_agents(db, run, profile.as_ref())?,
+        crate::edition::Edition::Beta => beta_side_agents(db)?,
+    };
     let pending_effects = pending(db, run)?;
     ensure!(runs.len() <= ITEMS_MAX, "owner_view_runs_limit");
     ensure!(nodes.len() <= ITEMS_MAX, "owner_view_nodes_limit");
@@ -182,8 +473,17 @@ pub(crate) fn read(
         profile,
         checkpoint,
         context_usage: context_usage(db, run)?,
+        context_docs: context_docs(db, run)?,
+        context_documents,
+        side_agents,
+        side_activity: crate::state_view::side_activity(db, run, cursor)?,
+        provider_pauses: crate::state_view::provider_pauses(db, run)?,
+        subagents: subagent_policy(db)?,
+        guides: guides(db, run)?,
+        plugins: plugin_states(db, run)?,
         nodes,
         pending_effects,
+        approval_grants: crate::approval_grants::active(run),
     }))
 }
 
@@ -301,6 +601,16 @@ pub(crate) struct DecisionEntry {
     digest: Option<String>,
     path: Option<String>,
     cancelled_by: Option<String>,
+    effect_state: Option<EffectDecisionState>,
+}
+
+/// Current delivery state of the effect referenced by a decision. The cursor
+/// names the latest effect transition, which can postdate the decision.
+#[derive(Serialize)]
+struct EffectDecisionState {
+    phase: String,
+    seq: u64,
+    reason: Option<String>,
 }
 
 /// Pending effects plus a page of decisions, read straight from the journal.
@@ -315,6 +625,7 @@ pub(crate) struct ApprovalsList {
 /// `approvals.list`: works for any run in the journal, attached or not. Without
 /// `after` it returns the most recent `limit` decisions; with `after` the next
 /// `limit` decisions whose seq is greater. Decisions are always in journal order.
+/// The effect state on each row is live. Decision paging uses the decision sequence.
 pub(crate) fn approvals_list(
     db: &Connection,
     run: &str,
@@ -340,10 +651,15 @@ pub(crate) fn approvals_list(
                       COALESCE(json_extract(ev.payload,'$.at'),t.at),
                       COALESCE(json_extract(ev.payload,'$.digest'),e.digest),
                       COALESCE(json_extract(ev.payload,'$.path'),e.name),
-                      json_extract(ev.payload,'$.cancelled_by')
+                      json_extract(ev.payload,'$.cancelled_by'),
+                      e.phase,e.cursor,
+                      substr(COALESCE(json_extract(latest.payload,'$.refusal.code'),
+                                      json_extract(latest.payload,'$.detail'),
+                                      json_extract(latest.payload,'$.fault')),1,256)
                FROM events ev
                LEFT JOIN event_time t ON t.run=ev.run AND t.seq=ev.seq
                LEFT JOIN effects e ON e.run=ev.run AND e.id=json_extract(ev.payload,'$.effect')
+               LEFT JOIN events latest ON latest.run=e.run AND latest.seq=e.cursor
                WHERE ev.run=?1 AND ev.kind IN ('effect.approved','effect.denied')";
     let ordered = match after {
         Some(_) => format!("{sql} AND ev.seq>?2 ORDER BY ev.seq LIMIT ?3"),
@@ -355,6 +671,16 @@ pub(crate) fn approvals_list(
         .prepare(&ordered)?
         .query_map(params![run, after, limit], |row| {
             let kind: String = row.get(2)?;
+            let phase: Option<String> = row.get(8)?;
+            let effect_state = if let Some(phase) = phase {
+                Some(EffectDecisionState {
+                    phase,
+                    seq: row.get(9)?,
+                    reason: row.get(10)?,
+                })
+            } else {
+                None
+            };
             Ok(DecisionEntry {
                 seq: row.get(0)?,
                 effect_id: row.get(1)?,
@@ -368,6 +694,7 @@ pub(crate) fn approvals_list(
                 digest: row.get(5)?,
                 path: row.get(6)?,
                 cancelled_by: row.get(7)?,
+                effect_state,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -425,6 +752,21 @@ pub(crate) fn monitor_settled(
 pub(crate) struct InputResult {
     input: crate::input_queue::InputReceipt,
     result: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt_state: Option<crate::turn_live::LiveRetryStatus>,
+}
+
+impl InputResult {
+    pub(crate) const fn has_result(&self) -> bool {
+        self.result.is_some()
+    }
+
+    pub(crate) fn admitted_turn(&self) -> Option<&str> {
+        match &self.input.outcome {
+            Input::Admitted { turn } => Some(turn.0.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// Read the exact compact completion receipt persisted by the turn settlement.
@@ -434,6 +776,7 @@ pub(crate) fn input_result(db: &Connection, run: &str, id: &str) -> Result<Input
         return Ok(InputResult {
             input,
             result: None,
+            attempt_state: None,
         });
     };
     let saved: Option<String> = db
@@ -446,5 +789,9 @@ pub(crate) fn input_result(db: &Connection, run: &str, id: &str) -> Result<Input
     let result = saved
         .map(serde_json::value::RawValue::from_string)
         .transpose()?;
-    Ok(InputResult { input, result })
+    Ok(InputResult {
+        input,
+        result,
+        attempt_state: None,
+    })
 }

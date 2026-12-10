@@ -110,5 +110,10 @@ fn empty(observed_at: u64, status: SourceStatus) -> Observation {
         counts: BTreeMap::new(),
         shape: String::new(),
         status,
+        producer_disposition: None,
+        disposition_label: None,
+        source_evidence: None,
+        measurement_state: BTreeMap::new(),
+        reason: None,
     }
 }

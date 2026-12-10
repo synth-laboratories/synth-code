@@ -1,17 +1,55 @@
 //! The single integration point the ticker calls each pass.
-use super::evaluate::{MonitorState, MonitorVerdict, advance, carried, evaluate, field};
-use super::model::{Condition, Every, Monitor, Observation, ObservationRefused, Source};
-use super::store::{self, Approval};
+use super::evaluate::{
+    MonitorState, MonitorVerdict, advance, carried, comparison_key, evaluate, expired, field,
+    record_probe_failure, supporting_cause_seq,
+};
+use super::model::{
+    Condition, Every, Monitor, Observation, ObservationRefused, ProbeObservationError, Source,
+};
+use super::store::{self, Approval, ProbeApprovalPin, StoredMonitor};
 use anyhow::Result;
 use engine_core::limits::MONITOR_BACKLOG_ROWS_MAX;
 use rusqlite::Transaction;
 use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// An observation together with optional provenance metadata (`evidence_ref`, exact supporting
+/// journal `cause_seq`, and explicit `unavailable` fields kept distinct from measured `0.0`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ObservedReading {
+    pub(crate) observation: Observation,
+    pub(crate) evidence_ref: Option<String>,
+    pub(crate) cause_seq: Option<i64>,
+    pub(crate) unavailable_fields: BTreeMap<String, String>,
+}
+
+impl From<Observation> for ObservedReading {
+    fn from(observation: Observation) -> Self {
+        Self { observation, evidence_ref: None, cause_seq: None, unavailable_fields: BTreeMap::new() }
+    }
+}
 
 /// Reads the current value of a monitor source. The ticker owns the implementation
 /// (panels, glyph streams, jobs, files, approved probes); monitors never do I/O.
 pub(crate) trait Observe {
     /// `Err` is an engine fault; an unreadable source is a typed [`ObservationRefused`].
     fn observe(&mut self, source: &Source) -> Result<Result<Observation, ObservationRefused>>;
+
+    /// Observe one stored monitor with its approval state and optional SHA-256 probe pin.
+    fn observe_stored(
+        &mut self,
+        stored: &StoredMonitor,
+        _pin: Option<&ProbeApprovalPin>,
+    ) -> Result<Result<ObservedReading, ObservationRefused>> {
+        if matches!(stored.monitor.spec.source, Source::Probe { .. })
+            && stored.approval != Approval::Approved
+        {
+            return Ok(Err(ObservationRefused::ProbeFailed {
+                error: ProbeObservationError::ProbeNotApproved,
+            }));
+        }
+        Ok(self.observe(&stored.monitor.spec.source)?.map(ObservedReading::from))
+    }
 
     /// The rows of `field` that `source` produced after the observation whose digest is
     /// `after` and before the current one, oldest first, at most `max`. A source whose
@@ -54,6 +92,18 @@ pub(crate) struct FiredMonitor {
     pub(crate) monitor: Monitor,
     pub(crate) snapshot: Observation,
     pub(crate) observed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cause_seq: Option<i64>,
+    #[serde(default)]
+    pub(crate) spec_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edit_cause_seq: Option<i64>,
+    #[serde(default)]
+    pub(crate) comparison_key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unavailable_fields: BTreeMap<String, String>,
 }
 
 /// One pass: the fired monitors, plus any observation refused by the per-evaluation bound.
@@ -69,32 +119,60 @@ pub(crate) struct TickOutcome {
 pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &mut dyn Observe) -> Result<TickOutcome> {
     let mut outcome = TickOutcome::default();
     for stored in store::list(tx, run)? {
-        if stored.approval != Approval::Approved || !due(&stored.monitor, &stored.state, observed_at_ms) {
+        if stored.approval != Approval::Approved {
             continue;
         }
         let monitor = &stored.monitor;
-        let observation = match observe.observe(&monitor.spec.source)? {
-            Ok(observation) => observation,
+        if store::watches_mounted_snapshot(tx, run, &monitor.spec)? {
+            store::remove(tx, run, &monitor.id)?;
+            continue;
+        }
+        if expired(monitor, &stored.state, observed_at_ms) {
+            store::remove(tx, run, &monitor.id)?;
+            continue;
+        }
+        if !due(monitor, &stored.state, observed_at_ms) {
+            continue;
+        }
+        let is_probe = matches!(monitor.spec.source, Source::Probe { .. });
+        let pin = if is_probe { store::load_probe_pin(tx, run, &monitor.id)? } else { None };
+        let reading = match observe.observe_stored(&stored, pin.as_ref())? {
+            Ok(reading) => reading,
             Err(refusal) => {
+                if is_probe {
+                    persist_probe_refusal(tx, run, &monitor.id, &stored.state, observed_at_ms, &refusal)?;
+                }
                 outcome.refused.push((monitor.id.clone(), refusal));
                 continue;
             }
         };
-        if let Err(refusal) = observation.check() {
+        if let Err(refusal) = reading.observation.check() {
+            if is_probe {
+                persist_probe_refusal(tx, run, &monitor.id, &stored.state, observed_at_ms, &refusal)?;
+            }
             outcome.refused.push((monitor.id.clone(), refusal));
             continue;
         }
         let mut state = stored.state.clone();
         // Rows the observation folded since this monitor last looked: each is evaluated in
         // order, as an uninterrupted daemon passing between them would have (lane:glyphdur2).
-        for row in replayed(monitor, &state, &observation, observe, &mut outcome)? {
-            match step(monitor, &state, &row, observed_at_ms, &mut outcome) {
+        for row in replayed(monitor, &state, &reading.observation, observe, &mut outcome)? {
+            match step(monitor, &state, &row, None, None, &BTreeMap::new(), observed_at_ms, &mut outcome) {
                 Some(next) => state = next,
                 None => break,
             }
         }
-        let observation = carried(&state, observation);
-        match step(monitor, &state, &observation, observed_at_ms, &mut outcome) {
+        let observation = carried(&state, reading.observation);
+        match step(
+            monitor,
+            &state,
+            &observation,
+            reading.evidence_ref.as_deref(),
+            reading.cause_seq,
+            &reading.unavailable_fields,
+            observed_at_ms,
+            &mut outcome,
+        ) {
             Some(next) => store::save_state(tx, run, &monitor.id, &next)?,
             None => store::remove(tx, run, &monitor.id)?,
         }
@@ -102,11 +180,34 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
     Ok(outcome)
 }
 
+fn persist_probe_refusal(
+    tx: &Transaction,
+    run: &str,
+    id: &str,
+    state: &MonitorState,
+    observed_at_ms: u64,
+    refusal: &ObservationRefused,
+) -> Result<()> {
+    let (code, retryable) = match refusal {
+        ObservationRefused::ProbeFailed { error } if error.is_pass_deferred() => return Ok(()),
+        ObservationRefused::ProbeFailed { error } => (error.code(), error.is_retryable()),
+        ObservationRefused::TooManyEntries { .. } => ("too_many_entries", true),
+        ObservationRefused::FieldNotFinite { .. } => ("field_not_finite", true),
+        ObservationRefused::SourceNotObservable { .. } => ("source_not_observable", false),
+    };
+    let next = record_probe_failure(state, observed_at_ms, code, retryable);
+    store::save_state(tx, run, id, &next)
+}
+
 /// One evaluation: the state after `observation`, or `None` when the monitor expired.
+#[allow(clippy::too_many_arguments)]
 fn step(
     monitor: &Monitor,
     state: &MonitorState,
     observation: &Observation,
+    evidence_ref: Option<&str>,
+    reading_cause_seq: Option<i64>,
+    unavailable_fields: &BTreeMap<String, String>,
     observed_at_ms: u64,
     outcome: &mut TickOutcome,
 ) -> Option<MonitorState> {
@@ -115,8 +216,24 @@ fn step(
         return None;
     }
     let next = advance(monitor, state, observation, observed_at_ms, &verdict);
-    if let MonitorVerdict::Fire { snapshot } = verdict {
-        outcome.fired.push(FiredMonitor { monitor: monitor.clone(), snapshot, observed_at_ms });
+    if let MonitorVerdict::Fire { mut snapshot } = verdict {
+        let cause_seq = supporting_cause_seq(&monitor.spec.condition, &snapshot)
+            .or_else(|| reading_cause_seq.filter(|seq| *seq > 0));
+        if let (Some(seq), Some(source_evidence)) = (cause_seq, snapshot.source_evidence.as_mut()) {
+            source_evidence.fact_seq = Some(seq);
+        }
+        let key = comparison_key(&monitor.spec.condition, &snapshot);
+        outcome.fired.push(FiredMonitor {
+            monitor: monitor.clone(),
+            snapshot,
+            observed_at_ms,
+            evidence_ref: evidence_ref.map(str::to_owned),
+            cause_seq,
+            spec_revision: state.spec_revision,
+            edit_cause_seq: state.edit_cause_seq,
+            comparison_key: key,
+            unavailable_fields: unavailable_fields.clone(),
+        });
     }
     Some(next)
 }
@@ -163,6 +280,14 @@ fn replayed(
 }
 
 fn due(monitor: &Monitor, state: &super::evaluate::MonitorState, at: u64) -> bool {
+    if let Some(retry) = &state.probe_retry {
+        if retry.quarantined {
+            return false;
+        }
+        if let Some(retry_after) = retry.retry_after_ms {
+            return at >= retry_after;
+        }
+    }
     match (monitor.spec.every, &state.last) {
         (Every::OnCommit, _) | (Every::Interval { .. }, None) => true,
         (Every::Interval { ms }, Some(last)) => at.saturating_sub(last.at_ms) >= ms,

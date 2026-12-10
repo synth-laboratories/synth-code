@@ -1,0 +1,575 @@
+//! Unit & OS-sandbox integration tests for `probe_runner` (SYN-6465), including planted negative controls.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use super::*;
+use crate::monitors::model::{ObservationRefused, ProbeObservationError, SourceStatus};
+use crate::monitors::store::{Approval, ProbeApprovalPin};
+use std::fs::Permissions;
+use std::os::unix::fs::symlink;
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct TempWorkspace {
+    root: PathBuf,
+    workspace: PathBuf,
+    outside: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "sc-probe-test-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        Self {
+            root,
+            workspace,
+            outside,
+        }
+    }
+
+    fn write(&self, rel: &str, body: &str) -> PathBuf {
+        let path = self.workspace.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, body).unwrap();
+        path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn approved_pin(cmd: &str, ws: &Path) -> ProbeApprovalPin {
+    compute_approval_pin(cmd, Some(ws)).unwrap()
+}
+
+#[test]
+fn unapproved_probe_never_spawns_process() {
+    let tw = TempWorkspace::new("unapproved");
+    let cmd = "/bin/sleep 30";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let started = Instant::now();
+    let res = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Pending,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        100,
+    );
+    assert_eq!(
+        res,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeNotApproved
+        })
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "pending probe must refuse before spawn"
+    );
+}
+
+#[test]
+fn approved_probe_without_pin_is_refused_before_spawn() {
+    let tw = TempWorkspace::new("missing-pin");
+    let started = Instant::now();
+    let res = run_probe(
+        "/bin/sleep 30",
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: None,
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        100,
+    );
+    assert_eq!(
+        res,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeNotApproved
+        })
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn tampered_command_post_approval_refused_before_spawn() {
+    let tw = TempWorkspace::new("tamper-cmd");
+    let pin = approved_pin("python3 -c 'print(1)'", &tw.workspace);
+    let started = Instant::now();
+    let res = run_probe(
+        "/bin/sleep 30",
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        100,
+    );
+    assert!(matches!(
+        res,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeDigestMismatch {
+                target: "command",
+                ..
+            }
+        })
+    ));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn tampered_workspace_script_post_approval_refused_before_spawn() {
+    let tw = TempWorkspace::new("tamper-script");
+    tw.write(
+        "scripts/watch.py",
+        "import json\nprint(json.dumps({'fields': {'x': 1}}))\n",
+    );
+    let cmd = "python3 scripts/watch.py";
+    let pin = approved_pin(cmd, &tw.workspace);
+    assert_eq!(pin.script_path.as_deref(), Some("scripts/watch.py"));
+    assert!(pin.script_sha256.is_some());
+
+    // Execute once before tamper: succeeds.
+    let ok = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        100,
+    )
+    .unwrap();
+    assert_eq!(ok.observation.fields.get("x"), Some(&1.0));
+
+    // Tamper 1 byte after approval: must refuse before spawning (even if tampered body sleeps).
+    tw.write("scripts/watch.py", "import time\ntime.sleep(30)\n");
+    let started = Instant::now();
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        200,
+    );
+    assert!(matches!(
+        err,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeDigestMismatch {
+                target: "script",
+                ..
+            }
+        })
+    ));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn command_parser_refuses_shell_injection_traversal_and_wrappers() {
+    let bad_commands = [
+        "",
+        "   ",
+        "echo hi; rm -rf /",
+        "echo hi | cat",
+        "echo hi && id",
+        "echo hi > out",
+        "cat < in",
+        "echo `id`",
+        "echo $(id)",
+        "echo ${SECRET}",
+        "echo 'unclosed",
+        "echo \"unclosed",
+        "echo trailing\\",
+        "echo bad\nline",
+        "echo bad\0nul",
+        "env python3 -c 'print(1)'",
+        "/usr/bin/env sh -c 'true'",
+        "sh -s",
+        "python3 -",
+        "awk -fscript.awk",
+    ];
+    for cmd in bad_commands {
+        let err = compute_approval_pin(cmd, None);
+        assert!(
+            matches!(err, Err(ProbeObservationError::ProbeCommandInvalid { .. })),
+            "expected ProbeCommandInvalid for {cmd:?}, got {err:?}"
+        );
+    }
+    for escape in ["cat ../secret", "python3 sub/../../evil.py", "./../run.sh"] {
+        assert!(
+            matches!(
+                compute_approval_pin(escape, None),
+                Err(ProbeObservationError::ProbePathEscape { .. })
+            ),
+            "expected ProbePathEscape for {escape:?}"
+        );
+    }
+    let too_many = format!("echo {}", vec!["a"; PROBE_ARGS_MAX].join(" "));
+    assert!(matches!(
+        compute_approval_pin(&too_many, None),
+        Err(ProbeObservationError::ProbeCommandInvalid { .. })
+    ));
+    // Git revision range `main..HEAD` is NOT a parent-dir traversal component.
+    assert!(compute_approval_pin("git log main..HEAD", None).is_ok());
+}
+
+#[test]
+fn symlink_script_outside_path_oversize_and_cwd_escape_are_refused() {
+    let tw = TempWorkspace::new("paths");
+    let secret_script = tw.outside.join("escape.py");
+    fs::write(&secret_script, "print('{}')\n").unwrap();
+    symlink(&secret_script, tw.workspace.join("link.py")).unwrap();
+    assert!(matches!(
+        compute_approval_pin("python3 link.py", Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbePathEscape { .. })
+    ));
+    let abs_outside = format!("python3 {}", secret_script.display());
+    assert!(matches!(
+        compute_approval_pin(&abs_outside, Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbePathEscape { .. })
+    ));
+    assert!(matches!(
+        compute_approval_pin("python3 missing.py", Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbeScriptInvalid { .. })
+    ));
+    let big = "x".repeat(PROBE_SCRIPT_BYTES_MAX + 1);
+    tw.write("huge.py", &big);
+    assert!(matches!(
+        compute_approval_pin("python3 huge.py", Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbeScriptInvalid { cause, .. }) if cause == "script_too_large"
+    ));
+
+    // Symlinked directory in `relative_cwd` and `..` traversal both fail closed.
+    symlink(&tw.outside, tw.workspace.join("dirlink")).unwrap();
+    let cmd = "python3 -c 'print(1)'";
+    let pin = approved_pin(cmd, &tw.workspace);
+    for bad_cwd in [
+        PathBuf::from("../outside"),
+        PathBuf::from("dirlink"),
+        tw.outside.clone(),
+    ] {
+        let mut cfg = ProbeRunnerConfig::new(tw.workspace.clone());
+        cfg.relative_cwd = Some(bad_cwd.clone());
+        let res = run_probe(
+            cmd,
+            ProbeAuth {
+                approval: Approval::Approved,
+                pin: Some(&pin),
+            },
+            &cfg,
+            1,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(ObservationRefused::ProbeFailed {
+                    error: ProbeObservationError::ProbePathEscape { .. }
+                })
+            ),
+            "expected ProbePathEscape for cwd={bad_cwd:?}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn secret_env_vars_are_stripped_inside_probe_process() {
+    const TEST: &str =
+        "monitors::probe_runner::tests::secret_env_vars_are_stripped_inside_probe_process";
+    if std::env::var_os("SYNTH_PROBE_SECRET_CANARY").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("SYNTH_PROBE_SECRET_CANARY", "super-secret-canary-value")
+            .env("LINEAR_API_KEY", "lin_secret_test")
+            .env("OPENAI_API_KEY", "sk_secret_test")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("1 passed"), "child ran no test: {stdout}");
+        return;
+    }
+    let tw = TempWorkspace::new("env-strip");
+    tw.write(
+        "check_env.py",
+        r#"import json, os
+forbidden = {"SYNTH_PROBE_SECRET_CANARY", "LINEAR_API_KEY", "OPENAI_API_KEY", "HOME"}
+leaked = sorted(k for k in forbidden if k in os.environ)
+assert not leaked, f"leaked env: {leaked}"
+assert os.environ.get("PATH") == "/usr/bin:/bin", os.environ.get("PATH")
+assert os.environ.get("LC_ALL") == "C", os.environ.get("LC_ALL")
+assert os.environ.get("TMPDIR"), "missing TMPDIR"
+# Apple's `/usr/bin/python3` xcrun shim injects toolchain vars after exec; confirm nothing else exists.
+allowed = {"PATH", "LC_ALL", "TMPDIR", "PWD", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT"}
+extra = sorted(k for k in os.environ if k not in allowed)
+assert not extra, f"unexpected env keys: {extra}"
+print(json.dumps({"status": "running", "counts": {"leaked": 0}}))
+"#,
+    );
+    let cmd = "python3 check_env.py";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let reading = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        42,
+    )
+    .unwrap();
+    assert_eq!(reading.observation.counts.get("leaked"), Some(&0));
+
+    // Also verify raw `/bin/sh` receives strictly minimal env (no xcrun shim, no secrets).
+    tw.write(
+        "check_env.sh",
+        "#!/bin/sh\nset -eu\ntest -z \"${SYNTH_PROBE_SECRET_CANARY:-}\"\ntest -z \"${LINEAR_API_KEY:-}\"\ntest -z \"${OPENAI_API_KEY:-}\"\ntest -z \"${HOME:-}\"\ntest \"$PATH\" = \"/usr/bin:/bin\"\ntest \"$LC_ALL\" = \"C\"\ntest -n \"$TMPDIR\"\nprintf '{\"counts\":{\"sh_clean\":1}}'\n",
+    );
+    let sh_cmd = "sh check_env.sh";
+    let sh_pin = approved_pin(sh_cmd, &tw.workspace);
+    let sh_reading = run_probe(
+        sh_cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&sh_pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        43,
+    )
+    .unwrap();
+    assert_eq!(sh_reading.observation.counts.get("sh_clean"), Some(&1));
+}
+
+#[test]
+fn sandbox_denies_workspace_write_tmpdir_write_outside_read_and_network() {
+    let tw = TempWorkspace::new("sandbox-ro");
+    tw.write("data.json", r#"{"queue": 7}"#);
+    let outside_secret = fs::canonicalize(&tw.outside).unwrap().join("secret.txt");
+    fs::write(&outside_secret, "top-secret").unwrap();
+    let script = format!(
+        r#"import json, os, pathlib, socket
+data = json.loads(pathlib.Path("data.json").read_text())
+assert data["queue"] == 7
+for label, op in (
+    ("ws_write", lambda: pathlib.Path("mutated.txt").write_text("bad")),
+    ("tmp_write", lambda: pathlib.Path(os.environ["TMPDIR"], "mut.txt").write_text("bad")),
+    ("outside_read", lambda: pathlib.Path({outside:?}).read_text()),
+    ("network", lambda: socket.create_connection(("1.1.1.1", 443), timeout=1)),
+):
+    try:
+        op()
+    except OSError:
+        pass
+    else:
+        raise AssertionError(f"sandbox allowed {{label}}")
+print(json.dumps({{"status": "running", "fields": {{"queue": data["queue"]}}}}))
+"#,
+        outside = outside_secret.to_string_lossy()
+    );
+    tw.write("probes/ro.py", &script);
+    let cmd = "python3 probes/ro.py";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let reading = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        10,
+    )
+    .unwrap();
+    assert_eq!(reading.observation.fields.get("queue"), Some(&7.0));
+    assert!(!tw.workspace.join("mutated.txt").exists());
+}
+
+#[test]
+fn direct_executable_workspace_script_runs_sandboxed_and_pins_digest() {
+    let tw = TempWorkspace::new("direct-exec");
+    let script = tw.write(
+        "probes/check.sh",
+        "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":1}}'\n",
+    );
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    let cmd = "./probes/check.sh";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let reading = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        50,
+    )
+    .unwrap();
+    assert_eq!(reading.observation.status, SourceStatus::Finished);
+    assert_eq!(reading.observation.fields.get("ok"), Some(&1.0));
+
+    tw.write(
+        "probes/check.sh",
+        "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":2}}'\n",
+    );
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        60,
+    );
+    assert!(matches!(
+        err,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeDigestMismatch {
+                target: "script",
+                ..
+            }
+        })
+    ));
+}
+
+#[test]
+fn runaway_sleep_probe_is_killed_at_timeout_with_group_cleanup() {
+    let tw = TempWorkspace::new("timeout");
+    let cmd = "sh -c 'sleep 30 & sleep 30'";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let mut cfg = ProbeRunnerConfig::new(tw.workspace.clone());
+    cfg.timeout = Duration::from_millis(150);
+    let started = Instant::now();
+    let res = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &cfg,
+        100,
+    );
+    assert_eq!(
+        res,
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeTimeout {
+                timeout_ms: 150,
+                group_killed: true
+            }
+        })
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout overran: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn oversized_stdout_refused_fail_closed_and_chatty_stderr_never_deadlocks() {
+    let tw = TempWorkspace::new("oversize");
+    let payload = r#"{"digest":"abcdef"}"#;
+    tw.write("payload.json", payload);
+    let cmd = "cat payload.json";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let mut exact = ProbeRunnerConfig::new(tw.workspace.clone());
+    exact.max_stdout_bytes = payload.len();
+    assert!(
+        run_probe(
+            cmd,
+            ProbeAuth {
+                approval: Approval::Approved,
+                pin: Some(&pin)
+            },
+            &exact,
+            1
+        )
+        .is_ok()
+    );
+
+    let mut over = ProbeRunnerConfig::new(tw.workspace.clone());
+    over.max_stdout_bytes = payload.len() - 1;
+    assert_eq!(
+        run_probe(
+            cmd,
+            ProbeAuth {
+                approval: Approval::Approved,
+                pin: Some(&pin)
+            },
+            &over,
+            1
+        ),
+        Err(ObservationRefused::ProbeFailed {
+            error: ProbeObservationError::ProbeOutputTooLarge {
+                max_bytes: payload.len() - 1
+            }
+        })
+    );
+
+    tw.write(
+        "noisy.py",
+        "import json, sys\nsys.stderr.write('e' * 131072 + '\\n')\nsys.stderr.flush()\nprint(json.dumps({'fields': {'v': 3}}))\n",
+    );
+    let noisy_cmd = "python3 noisy.py";
+    let noisy_pin = approved_pin(noisy_cmd, &tw.workspace);
+    let ok = run_probe(
+        noisy_cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&noisy_pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        2,
+    )
+    .unwrap();
+    assert_eq!(ok.observation.fields.get("v"), Some(&3.0));
+}
+
+#[test]
+fn nonzero_exit_does_not_fabricate_zero_and_sanitizes_stderr() {
+    let tw = TempWorkspace::new("nonzero");
+    tw.write(
+        "fail.py",
+        "import sys\nsys.stderr.write('first line\\nboom\\twith\\x07bell\\n')\nsys.exit(7)\n",
+    );
+    let cmd = "python3 fail.py";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        99,
+    );
+    match err {
+        Err(ObservationRefused::ProbeFailed {
+            error:
+                ProbeObservationError::ProbeNonZeroExit {
+                    exit_code: Some(7),
+                    signal: None,
+                    stderr_preview,
+                },
+        }) => {
+            assert_eq!(stderr_preview, "boom with bell");
+        }
+        other => panic!("expected ProbeNonZeroExit(7), got {other:?}"),
+    }
+}

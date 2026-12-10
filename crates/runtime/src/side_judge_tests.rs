@@ -152,7 +152,72 @@ mod gating {
         )?;
         let plain_wake = json!({"trigger": {"signal": {"kind": "source.registered", "seq": plain_seq}}});
         let plain: Value = serde_json::from_str(&woken_text(&tx, RUN, "advisor", plain_wake)?)?;
-        assert!(plain.get("setup").is_none(), "plain glyph source must not plan Hillclimb monitors: {plain}");
+        assert_eq!(plain.pointer("/setup/monitor_create"), Some(&json!([])));
+        assert_eq!(plain.pointer("/setup/launch/target"), Some(&json!("job-1")));
+        assert!(plain.get("judge").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_owner_questions_never_synthesize_watch_monitors() -> Result<()> {
+        let mut journal = journal("watch-intent")?;
+        let tx = journal.db.transaction()?;
+        let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
+        store::seed(&tx, RUN, &crate::profile_agents::defaults()?, &catalog, &store::ChangeActor::User)?;
+        let mut cause = crate::journal::append_test_fact(&tx, RUN, "run.started", 0, json!({}))?;
+        for prompt in [
+            "Why did world-22 lose collect_iron?",
+            "Summarize the latest paired results.",
+            "Should we monitor job-3?",
+            "Watch job-3?",
+            "watching job-3 progress",
+            "watch out for regressions",
+            "please watch out for regressions",
+            "watch closely for collect_iron drops",
+            "watch closely",
+            "watch whether held-out regresses",
+            "watch if job-3 stalls",
+            "monitor whether craftax-run-7 improves",
+            "monitor if eval-12 regresses",
+            "watch regressions",
+            "watch: out for regressions",
+            "watch: regressions",
+            "watch policy score drop across held-out worlds",
+            "Job-3 / ../{target}",
+            "   ",
+        ] {
+            let seq = crate::journal::append_test_fact(
+                &tx,
+                RUN,
+                "input.received",
+                cause,
+                json!({"id": format!("q-{cause}"), "target": "advisor", "parts": [{"type": "text", "text": prompt}]}),
+            )?;
+            cause = seq;
+            let woken = json!({"trigger": {"signal": {"kind": "input.received", "seq": seq}}});
+            let text: Value = serde_json::from_str(&woken_text(&tx, RUN, "advisor", woken)?)?;
+            assert!(text.get("setup").is_none(), "unexpected watch setup for {prompt:?}: {text}");
+        }
+        for (prompt, expected_target) in [
+            ("watch job-3", "job-3"),
+            ("Watch Job-3 / ../{target}", "job-3-target"),
+            ("monitor craftax-run-7", "craftax-run-7"),
+            ("please watch: eval-12", "eval-12"),
+            ("monitor: training", "training"),
+        ] {
+            let seq = crate::journal::append_test_fact(
+                &tx,
+                RUN,
+                "input.received",
+                cause,
+                json!({"id": format!("w-{cause}"), "target": "advisor", "parts": [{"type": "text", "text": prompt}]}),
+            )?;
+            cause = seq;
+            let woken = json!({"trigger": {"signal": {"kind": "input.received", "seq": seq}}});
+            let text: Value = serde_json::from_str(&woken_text(&tx, RUN, "advisor", woken)?)?;
+            assert_eq!(text.pointer("/setup/launch"), Some(&json!({"kind": "watch", "target": expected_target})), "{prompt:?}");
+            assert_eq!(text.pointer("/setup/monitor_create/0/id"), Some(&json!(format!("watch-{expected_target}"))), "{prompt:?}");
+        }
         Ok(())
     }
 }

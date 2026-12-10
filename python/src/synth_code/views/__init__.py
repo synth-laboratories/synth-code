@@ -25,6 +25,7 @@ from .model import (
     Extent,
     FrameIRValidationError,
     Health,
+    PAIR_SEPARATOR,
     Layout,
     Placement,
     RenderedFrame,
@@ -38,6 +39,8 @@ from .model import (
     ViewMount,
     Viewport,
     line_spans,
+    pair_cursor,
+    pair_selection,
     validate_frame_ir,
 )
 from .primitives import (
@@ -62,8 +65,11 @@ from .primitives import (
 __all__ = [
     "FRAME_IR_SCHEMA",
     "MAX_LINE_SPANS",
+    "PAIR_SEPARATOR",
     "RGB",
     "VALID_SPAN_ROLES",
+    "pair_cursor",
+    "pair_selection",
     "Capture",
     "CaptureRefused",
     "Card",

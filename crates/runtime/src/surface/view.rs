@@ -10,7 +10,7 @@ use engine_core::view_state::{
     RunId, ViewDecision, ViewState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(in crate::surface) const SCHEMA: &str = "
@@ -27,8 +27,9 @@ CREATE TABLE IF NOT EXISTS run_view_undo(
     PRIMARY KEY(run,revision)
 );";
 const UNDO_LIMIT: i64 = 16;
+const OBSERVED_GLYPH_METRICS: usize = 8;
 
-pub(in crate::surface) fn load(db: &Connection, run: &str) -> Result<ViewState> {
+pub(crate) fn load(db: &Connection, run: &str) -> Result<ViewState> {
     let stored: Option<(i64, String)> = db
         .query_row(
             "SELECT revision,layout FROM run_view_state WHERE run=?",
@@ -102,6 +103,8 @@ pub(crate) struct ProjectedView {
     composer_visible: bool,
     approvals_visible: bool,
     effective_focus: EffectiveFocus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stalled_panels: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,7 +164,7 @@ fn pending_approval(db: &Connection, run: Option<&str>) -> Result<bool> {
     )?)
 }
 
-fn project(state: ViewState, approval: bool) -> ProjectedView {
+fn project(db: &Connection, run: &str, state: ViewState, approval: bool) -> Result<ProjectedView> {
     let effective_focus = match (&state.layout.focus, approval) {
         (_, true) => EffectiveFocus::Approval,
         (Focus::Composer, false) => EffectiveFocus::Composer,
@@ -169,17 +172,97 @@ fn project(state: ViewState, approval: bool) -> ProjectedView {
             mount: mount.clone(),
         },
     };
-    ProjectedView {
+    let mut stalled_panels = Vec::new();
+    if !state.layout.mounts.is_empty() {
+        let mut query = db.prepare_cached(
+            "SELECT panel_id,source FROM side_panels_v1 WHERE run=? AND stalled_at_seq IS NOT NULL ORDER BY panel_id",
+        )?;
+        let rows = query.query_map([run], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, source) = row?;
+            if state.layout.mounts.iter().any(|mount| {
+                mount.id.as_str() == id && mount.source_id.as_str() == source
+            }) {
+                stalled_panels.push(id);
+            }
+        }
+    }
+    Ok(ProjectedView {
         revision: state.revision,
         layout: state.layout,
         composer_visible: true,
         approvals_visible: true,
         effective_focus,
-    }
+        stalled_panels,
+    })
 }
 
 pub(crate) fn snapshot(db: &Connection, run: &str) -> Result<ProjectedView> {
-    Ok(project(load(db, run)?, pending_approval(db, Some(run))?))
+    project(db, run, load(db, run)?, pending_approval(db, Some(run))?)
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ObservedGlyphStatus {
+    panel: Option<String>,
+    source: String,
+    fact_seq: i64,
+    stalled: bool,
+    state: GlyphStatusState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct GlyphStatusState {
+    status: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    last_reported_status: Option<String>,
+    ended: Option<i64>,
+    planned: Option<i64>,
+    #[serde(default)]
+    metrics: Vec<GlyphStatusMetric>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct GlyphStatusMetric {
+    name: String,
+    value: Option<f64>,
+}
+
+/// Retained scores shown by mounted Glyph views and their workspace summary. No source polling.
+pub(super) fn observed_glyph_status(db: &Connection, run: &str) -> Result<Vec<ObservedGlyphStatus>> {
+    let view = snapshot(db, run)?;
+    let from_source = |source: &str, panel: Option<String>, stalled: bool| -> Result<Option<ObservedGlyphStatus>> {
+        let row: Option<(i64, String)> = db.query_row(
+            "SELECT h.seq,json_extract(e.payload,'$.payload') FROM surface_fact_heads h
+             JOIN events e ON e.run=h.run AND e.seq=h.seq
+             JOIN surface_sources s ON s.run=h.run AND s.source=h.source
+             WHERE h.run=? AND h.source=? AND h.kind='state'
+               AND json_extract(s.registration,'$.plugin')='glyph'",
+            params![run, source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((fact_seq, body)) = row else { return Ok(None); };
+        let mut state: GlyphStatusState = serde_json::from_str(&body)?;
+        state.metrics.truncate(OBSERVED_GLYPH_METRICS);
+        if stalled {
+            state.last_reported_status = state.status.take();
+        }
+        Ok(Some(ObservedGlyphStatus { panel, source: source.to_owned(), fact_seq, stalled, state }))
+    };
+    let mut statuses = Vec::new();
+    let mut glyph_mounts = view.layout.mounts.iter().filter(|mount| mount.view_id.as_str() == "glyph-status").peekable();
+    let has_glyph_mount = glyph_mounts.peek().is_some();
+    for mount in glyph_mounts {
+        let panel = mount.id.as_str().to_owned();
+        let stalled = view.stalled_panels.contains(&panel);
+        statuses.extend(from_source(mount.source_id.as_str(), Some(panel), stalled)?);
+    }
+    let workspace = super::native::WORKSPACE_SCORE_SOURCE;
+    if has_glyph_mount && !statuses.iter().any(|status| status.source == workspace) {
+        statuses.extend(from_source(workspace, None, false)?);
+    }
+    Ok(statuses)
 }
 
 pub(crate) fn observe(
@@ -196,12 +279,12 @@ pub(crate) fn observe(
         .prepare(operation, grant, &run_id, approval, None)
         .map_err(|error| refusal(run, error))?;
     match decision {
-        ViewDecision::Observe(snapshot) => Ok(ViewReply::State(project(snapshot, approval))),
+        ViewDecision::Observe(snapshot) => Ok(ViewReply::State(project(db, run, snapshot, approval)?)),
         ViewDecision::Preview(candidate) => {
             check_layout_links(db, run, &current.layout, &candidate.layout)?;
             Ok(ViewReply::Preview {
                 expected_revision: current.revision,
-                preview: project(candidate, approval),
+                preview: project(db, run, candidate, approval)?,
             })
         }
         ViewDecision::Mutation(_) => anyhow::bail!("view_read_returned_mutation"),
@@ -216,12 +299,34 @@ pub(crate) fn manage(db: &mut Connection, run: &str, operation: &Manage) -> Resu
     Ok(reply)
 }
 
+/// Repair orphaned panel automation from journals written before owner unmount retired it.
+pub(crate) fn recover_detached_panels(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let runs = tx
+        .prepare("SELECT DISTINCT run FROM side_panels_v1 ORDER BY run")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for run in runs {
+        let state = load(&tx, &run)?;
+        crate::agent_tools::panel::retire_detached(&tx, &run, &state.layout.mounts)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Project a side-agent panel (`panel_update`, SYN-6284) into the Glyph layout, in the caller's
 /// transaction: the view shows it, so a pin binds it like any mount. `Mount` of a mounted id
-/// replaces it (revise); `Unmount` of an id the layout no longer holds is a no-op, so an owner who
-/// already unmounted the panel does not fail its retire.
-pub(crate) fn project_side_panel(tx: &Transaction, run: &str, change: engine_core::view_state::Change) -> Result<()> {
+/// replaces it (revise). An unmount is a no-op when the layout already lacks the id.
+pub(crate) fn project_side_panel(tx: &Transaction, run: &str, mut change: engine_core::view_state::Change) -> Result<()> {
     let current = load(tx, run)?;
+    // The owner attaches the research standard to a specific source and view.
+    if let engine_core::view_state::Change::Mount { mount } = &mut change
+        && let Some(previous) = current.layout.mounts.iter().find(|prior|
+            prior.id == mount.id && prior.source_id == mount.source_id && prior.view_id == mount.view_id)
+    {
+        mount.review_criterion.clone_from(&previous.review_criterion);
+        mount.review_checks.clone_from(&previous.review_checks);
+    }
     if let engine_core::view_state::Change::Unmount { id } = &change
         && !current.layout.mounts.iter().any(|mount| &mount.id == id)
     {
@@ -230,6 +335,35 @@ pub(crate) fn project_side_panel(tx: &Transaction, run: &str, change: engine_cor
     let operation = Manage::Apply { expected_revision: current.revision, changes: vec![change] };
     ui_manage_in_tx(tx, run, &operation)?;
     Ok(())
+}
+
+/// Materialize an owner-configured review. An unavailable target leaves the producer event intact.
+pub(crate) fn review_mount(
+    tx: &Transaction, run: &str, mount: &engine_core::view_state::Mount,
+) -> Result<Option<&'static str>> {
+    let declared: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM surface_sources, json_each(registration, '$.views')
+         WHERE run=?1 AND source=?2 AND value=?3)",
+        params![run, mount.source_id.as_str(), mount.view_id.as_str()], |row| row.get(0),
+    )?;
+    if !declared {
+        return Ok(Some("review_source_unavailable"));
+    }
+    let state = load(tx, run)?;
+    if let Some(existing) = state.layout.mounts.iter().find(|item| item.id == mount.id) {
+        return Ok((existing != mount).then_some("review_mount_conflict"));
+    }
+    tx.execute_batch("SAVEPOINT workflow_mount")?;
+    let result = project_side_panel(tx, run, engine_core::view_state::Change::Mount { mount: mount.clone() });
+    if let Err(error) = result {
+        tx.execute_batch("ROLLBACK TO workflow_mount; RELEASE workflow_mount")?;
+        if error.downcast_ref::<Refusal>().is_some() {
+            return Ok(Some("review_layout_refused"));
+        }
+        return Err(error);
+    }
+    tx.execute_batch("RELEASE workflow_mount")?;
+    Ok(None)
 }
 
 /// Owner view management inside the caller's transaction.
@@ -333,7 +467,19 @@ pub(super) fn ui_manage_in_tx(
             params![run, UNDO_LIMIT],
         )?;
     }
-    Ok(ViewReply::State(project(candidate, approval)))
+    let detached = current.layout.mounts.iter().any(|old| {
+        !candidate.layout.mounts.iter().any(|mount| {
+            mount.id == old.id && mount.source_id == old.source_id && mount.view_id == old.view_id
+        })
+    });
+    if detached {
+        // Undo can restore a visual mount without rearming its retired automation.
+        crate::agent_tools::panel::retire_detached(tx, run, &candidate.layout.mounts)?;
+    }
+    for source in super::paired::criterion_changed_sources(&current.layout, &candidate.layout) {
+        super::source::reevaluate_paired_evidence(tx, run, &source)?;
+    }
+    Ok(ViewReply::State(project(tx, run, candidate, approval)?))
 }
 
 #[cfg(test)]
@@ -421,6 +567,7 @@ fn refusal(run: &str, error: CoreRefusal) -> Refusal {
         }
         CoreRefusal::MissingFocus => Code::InvalidViewState.required(run, "focused_mount_exists"),
         CoreRefusal::MissingMount => Code::InvalidViewState.required(run, "mount_exists"),
+        CoreRefusal::InvalidComparison => Code::InvalidViewState.required(run, "episode_comparison_valid"),
         CoreRefusal::DuplicateMount => Code::InvalidViewState.required(run, "mount_ids_unique"),
         CoreRefusal::DuplicatePin => Code::InvalidViewState.required(run, "tool_pins_unique"),
         CoreRefusal::UnknownGroup => {
@@ -511,11 +658,82 @@ mod tests {
     fn view_fixture() -> Result<Connection> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(crate::agent_tools::panel::SCHEMA)?;
         db.execute_batch(
             "CREATE TABLE provider_approvals(run TEXT,phase TEXT);
              CREATE TABLE effects(run TEXT,phase TEXT);",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn stalled_panel_projection_checks_run_and_mounted_source() -> Result<()> {
+        let db = view_fixture()?;
+        db.execute_batch(
+            "INSERT INTO side_panels_v1 VALUES
+                ('own','score','visualizer','eval-source','{}',42),
+                ('own','sibling','visualizer','old-source','{}',43),
+                ('other','other-panel','visualizer','eval-source','{}',44);",
+        )?;
+        let mut state = ViewState::default();
+        for id in ["score", "sibling", "other-panel"] {
+            let mount: Mount = serde_json::from_value(json!({
+                "id": id, "view_id": "glyph-status", "source_id": "eval-source",
+                "slot": "right.top", "density": "standard"
+            }))?;
+            state.layout.mounts.push(mount);
+        }
+        let projected = project(&db, "own", state, false)?;
+        assert_eq!(projected.stalled_panels, vec!["score"]);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_glyph_status_reads_only_this_runs_mounted_scores() -> Result<()> {
+        let db = view_fixture()?;
+        db.execute_batch(
+            "CREATE TABLE events(run TEXT,seq INTEGER,payload TEXT);
+             CREATE TABLE surface_fact_heads(run TEXT,source TEXT,kind TEXT,seq INTEGER);
+             CREATE TABLE surface_sources(run TEXT,source TEXT,registration TEXT);
+             INSERT INTO side_panels_v1 VALUES ('own','mounted','visualizer','feed','{}',42);",
+        )?;
+        let mut state = ViewState::default();
+        state.layout.mounts.push(serde_json::from_value(json!({
+            "id":"mounted", "view_id":"glyph-status", "source_id":"feed",
+            "slot":"right.top", "density":"standard"
+        }))?);
+        db.execute(
+            "INSERT INTO run_view_state(run,revision,layout) VALUES(?,?,?)",
+            params!["own", 1, serde_json::to_string(&state.layout)?],
+        )?;
+        for (run, source, mean) in [
+            ("own", "feed", 1), ("other", "feed", 77), ("own", "hidden", 88),
+            ("own", super::super::native::WORKSPACE_SCORE_SOURCE, 11),
+        ] {
+            db.execute("INSERT INTO surface_sources VALUES(?,?,'{\"plugin\":\"glyph\"}')", [run, source])?;
+            db.execute("INSERT INTO surface_fact_heads VALUES(?,?,'state',?)", params![run, source, mean])?;
+            let payload = if source == super::super::native::WORKSPACE_SCORE_SOURCE {
+                json!({"payload":{"status":"ended", "ended":1,"planned":1,
+                    "metrics":[{"name":"Mean reward","value":mean}]}})
+            } else {
+                json!({"payload":{"status":"working", "ended":1,"planned":2,
+                    "metrics":[{"name":"score","value":mean}]}})
+            };
+            db.execute("INSERT INTO events VALUES(?,?,?)", params![run, mean, payload.to_string()])?;
+        }
+        let statuses = observed_glyph_status(&db, "own")?;
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(serde_json::to_value(&statuses[0])?, json!({
+            "panel":"mounted", "source":"feed", "fact_seq":1,"stalled":true,
+            "state":{"status":null,"last_reported_status":"working","ended":1,"planned":2,
+                "metrics":[{"name":"score","value":1.0}]}
+        }));
+        assert_eq!(serde_json::to_value(&statuses[1])?, json!({
+            "panel":null,"source":"native-workspace-scores","fact_seq":11,"stalled":false,
+            "state":{"status":"ended","ended":1,"planned":1,
+                "metrics":[{"name":"Mean reward","value":11.0}]}
+        }));
+        Ok(())
     }
 
     fn show_composer(expected_revision: i64) -> Result<Manage> {

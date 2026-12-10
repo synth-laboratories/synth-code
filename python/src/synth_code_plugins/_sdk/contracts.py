@@ -46,6 +46,7 @@ MAX_CONTEXT_CHARS = 512
 
 class Activation(StrEnum):
     ALWAYS = "always"
+    DEFAULT_ON = "default_on"
     WORKSPACE_DETECT = "workspace_detect"
     EXPLICIT = "explicit"
 

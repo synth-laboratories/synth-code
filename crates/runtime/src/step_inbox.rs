@@ -127,6 +127,9 @@ pub(crate) fn consume(
             params![requested_seq, key.run, recipient, event],
         )?;
         ensure!(changed == 1, "node_mailbox_changed_during_step_request");
+        if recipient == "core" {
+            crate::handoff_disposition::record_included(tx, key.run, recipient, *event, requested_seq)?;
+        }
     }
     Ok(())
 }

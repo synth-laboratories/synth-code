@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from urllib import error, request
 
@@ -48,14 +49,29 @@ class AdapterCode:
 class AdapterError(RuntimeError):
     """An account/inference authority refusal; ``kind`` is the structured code."""
 
-    def __init__(self, code: str | AdapterCode, *, uncertain):
+    def __init__(self, code: str | AdapterCode, *, uncertain, retry_after: str | None = None):
         self.kind = code if isinstance(code, AdapterCode) else AdapterCode.parse(code)
         self.code = str(self.kind)
         self.uncertain = uncertain
+        self.retry_after = retry_after
         super().__init__(self.code)
 
 
-def api(url, token, *, payload=None, key=None, method=None):
+def _core_error_code(response):
+    raw = response.read(LIMITS.account_http_response_bytes_max + 1)
+    if len(raw) > LIMITS.account_http_response_bytes_max:
+        return SERVICE_HTTP
+    try:
+        body = json.loads(raw)
+        code = body["error"]["code"]
+    except (TypeError, ValueError, KeyError):
+        return SERVICE_HTTP
+    if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code):
+        return code
+    return SERVICE_HTTP
+
+
+def api(url, token, *, payload=None, key=None, method=None, typed_core_errors=False):
     mutating = payload is not None or (
         method is not None and method not in ("GET", "HEAD")
     )
@@ -79,9 +95,12 @@ def api(url, token, *, payload=None, key=None, method=None):
                 return {}, response.headers
             return json.loads(data), response.headers
     except error.HTTPError as exc:
+        with exc:
+            code = _core_error_code(exc) if typed_core_errors else SERVICE_HTTP
         raise AdapterError(
-            AdapterCode(SERVICE_HTTP, status=exc.code),
+            AdapterCode(code, status=exc.code),
             uncertain=mutating and exc.code >= 500,
+            retry_after=exc.headers.get("Retry-After") if typed_core_errors else None,
         ) from exc
     except (TimeoutError, error.URLError) as exc:
         raise AdapterError("service_unreachable", uncertain=mutating) from exc

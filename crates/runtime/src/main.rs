@@ -14,6 +14,7 @@ mod claim_nudge; // lane:delivery
 mod compaction;
 mod composition;
 mod documents;
+mod default_pack_seals;
 mod delegation;
 mod domain_refusal;
 mod edition;
@@ -24,6 +25,7 @@ mod memory_effect;
 mod mcp_bridge; // lane:mcpbridge
 mod memory_read_op;
 mod pack_activation;
+mod guides;
 mod research_actions;
 mod campaign_read; // lane:hcread
 mod approval_summary; // lane:cardux
@@ -45,12 +47,17 @@ mod journal_actor;
 mod journal_reply;
 mod lifecycle;
 mod messaging;
+mod review_handoff;
+mod handoff_disposition;
+mod handoff_decision;
 // lane:monitors: wired into the ticker by the wakes lane (SYN-6424).
 #[cfg_attr(not(test), allow(dead_code))]
 mod model_io; // lane:traces
 mod monitors;
 mod glyph_bridge; // lane:glyph
 mod research_evaluation; // lane:bridge
+mod script_launch; // lane:scriptlaunch SYN-6629
+mod script_result; // lane:scriptlaunch SYN-6629
 mod models;
 mod node_actor;
 mod pidfile;
@@ -58,6 +65,7 @@ mod playbooks;
 mod profile_agents;
 mod profiles;
 mod protocol;
+mod approval_grants; // SYN-6659
 mod provider_approval;
 mod provider_receipt;
 mod provider_session;
@@ -74,6 +82,7 @@ mod settings_boundary;
 mod side_digest; // lane:manager
 mod run_facts;
 mod run_supervisor;
+mod runtime_idle; // SYN-6658
 mod state_view;
 mod stream;
 mod surface;
@@ -145,10 +154,12 @@ async fn main() -> Result<()> {
         std::path::Path::new(&bound) == target,
         "workspace_binding_conflict"
     );
+    surface::view::recover_detached_panels(&mut db)?;
     turn_settlement::recover(&mut db)?;
     effect_delivery::recover(&mut db)?;
     rex_custody::delivery::recover(&mut db)?;
     advice::recover(&mut db)?;
+    approval_grants::close_stale(&mut db)?; // SYN-6659: grants end with the process
     // Parked step turns whose approvals all settled while the node was down;
     // woken once the node waker is installed below.
     let settled_parked = turn_settlement::sweep_settled_parked_turns(&db)?;
@@ -169,6 +180,19 @@ async fn main() -> Result<()> {
     }
     let view = UnixListener::bind("view.sock")?;
     env::set_current_dir(&target)?;
+    let (bootstrap_tx, mut bootstrap_rx) = tokio::sync::watch::channel(false);
+    let bootstrap_dir = directory.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = default_pack_seals::bootstrap_in(&bootstrap_dir) {
+            eprintln!("default_pack_bootstrap_failed: {error:#}");
+        }
+        let _ = bootstrap_tx.send(true);
+    });
+    let _ = tokio::time::timeout(
+        default_pack_seals::STARTUP_WAIT,
+        bootstrap_rx.wait_for(|done| *done),
+    )
+    .await;
     let hints = journal_actor::CommitHints::default();
     let (actor, mut writer_task) = Journal::start(db, &directory, hints.clone())?;
     tokio::spawn(surface::watch_liveness(actor.surfaces().clone())); // lane:glyphhealth
@@ -179,6 +203,8 @@ async fn main() -> Result<()> {
     let claims = runs.clone();
     let nudges = runs.clone(); // lane:delivery
     claim_nudge::install(Box::new(move || nudges.wake_advice()))?; // lane:delivery
+    #[cfg(not(feature = "public-edition"))]
+    approval_grants::install(actor.clone())?; // SYN-6659
     step_settle::install_node_waker(
         actor.clone(),
         adapter_directory,
@@ -188,6 +214,9 @@ async fn main() -> Result<()> {
     for wake in settled_parked {
         wake.wake();
     }
+    let activity = runtime_idle::install(&directory)?;
+    let mut idle_check = tokio::time::interval(runtime_idle::CHECK_INTERVAL);
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             exited = &mut writer_task => {
@@ -196,7 +225,10 @@ async fn main() -> Result<()> {
             }
             accepted = listener.accept(), if connections.len()<48 => {
                 match accepted {
-                    Ok((stream, _)) => { connections.spawn(gateway::serve(stream, actor.clone(), false, runs.clone(), live.clone(), hints.clone())); }
+                    Ok((stream, _)) => {
+                        connections.spawn(gateway::serve(stream, actor.clone(), false, runs.clone(), live.clone(), hints.clone(), bootstrap_rx.clone()));
+                        activity.connections_changed(connections.len(), false);
+                    }
                     Err(error) => {
                         eprintln!("agent_socket_accept_failed: {error}");
                         tokio::time::sleep(JOURNAL_RETRY).await;
@@ -205,7 +237,10 @@ async fn main() -> Result<()> {
             }
             incoming = view.accept(), if connections.len()<32 => {
                 match incoming {
-                    Ok((stream, _)) => { connections.spawn(gateway::serve(stream, actor.clone(), true, runs.clone(), live.clone(), hints.clone())); }
+                    Ok((stream, _)) => {
+                        connections.spawn(gateway::serve(stream, actor.clone(), true, runs.clone(), live.clone(), hints.clone(), bootstrap_rx.clone()));
+                        activity.connections_changed(connections.len(), false);
+                    }
                     Err(error) => {
                         eprintln!("view_socket_accept_failed: {error}");
                         tokio::time::sleep(JOURNAL_RETRY).await;
@@ -213,8 +248,16 @@ async fn main() -> Result<()> {
                 }
             }
             Some(completed) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = completed {
+                // A failed connection task counts as a client: restarting the clock is the safe side.
+                let client = completed.unwrap_or_else(|error| {
                     eprintln!("connection_task_failed: {error}");
+                    true
+                });
+                activity.connections_changed(connections.len(), client);
+            }
+            _ = idle_check.tick(), if connections.is_empty() => {
+                if activity.exit_due().await {
+                    runtime_idle::exit(&directory);
                 }
             }
         }

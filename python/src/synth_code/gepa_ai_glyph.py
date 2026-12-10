@@ -1,4 +1,11 @@
-"""Project upstream gepa-ai callback receipts into Glyph (SYN-6482).
+"""Project upstream gepa-ai callback receipts into Glyph (SYN-6482, SYN-6630).
+
+``GepaAiFold`` is the shared, Hillclimb-free fold. Two writers read it:
+``synth_code.gepa_ai_trace.OptimizationTrace`` (workload ``gepa-ai``, the gepa-ai pack, Temper
+monitors) and the legacy :class:`GepaAiGlyph` below, kept only because the public v0.0.3
+Banking77 journey in the Glyph pack's ``glyph-job`` view and its installed proofs
+(``tests/installed_gepa_ai_banking77.py``, ``tests/installed_optimizer_panels_proof.py``) read
+its ``hillclimb:progress`` board.
 
 Each receipt is committed as one ``gepa-ai:callback`` record (the callback
 receipt, verbatim). The fold below turns the receipts so far into the same
@@ -157,18 +164,22 @@ class HeldOut:
     best_candidate_idx: int
     seed_scores: dict[str, float]
     best_scores: dict[str, float]
+    split: str = SplitName.HELD_OUT
 
     @classmethod
-    def from_json(cls, raw: dict[str, Any]) -> HeldOut:
-        if raw.get("split") != SplitName.HELD_OUT or raw.get("origin") != "runner":
-            raise ValueError("held-out pass must be the runner's final_test evaluation")
+    def from_json(cls, raw: dict[str, Any], *, split: str = SplitName.HELD_OUT) -> HeldOut:
+        if raw.get("split") != split or raw.get("origin") != "runner":
+            raise ValueError(f"held-out pass must be the runner's {split} evaluation")
         if raw["seed_scores"].keys() != raw["best_scores"].keys():
             raise ValueError("held-out pass must pair the same cases")
-        return cls(raw["best_candidate_idx"], dict(raw["seed_scores"]), dict(raw["best_scores"]))
+        return cls(raw["best_candidate_idx"], dict(raw["seed_scores"]), dict(raw["best_scores"]), split)
+
+    def mean_delta(self) -> float:
+        return mean(self.best_scores[key] - self.seed_scores[key] for key in self.seed_scores)
 
     def as_json(self) -> dict[str, Any]:
         return {
-            "split": SplitName.HELD_OUT,
+            "split": self.split,
             "origin": "runner",
             "best_candidate_idx": self.best_candidate_idx,
             "seed_scores": self.seed_scores,
@@ -187,7 +198,10 @@ class _Candidate:
 
 @dataclass
 class GepaAiFold:
-    """Pure fold from receipts to the existing ``hillclimb:progress`` body."""
+    """Pure fold of upstream receipts: candidates, lineage, frontier, budget, splits, held-out.
+
+    ``synth_code.gepa_ai_state.project_state`` reads it for the gepa-ai pack;
+    :func:`v003_board` reads it for the legacy v0.0.3 Glyph-pack route."""
 
     valset_ids: tuple[str, ...]
     lever: str
@@ -196,7 +210,8 @@ class GepaAiFold:
     val_split: str = SplitName.VALSET
     held_out_split: str = SplitName.HELD_OUT
     cursor: int = -1
-    lifecycle: str = "running"
+    # ``running`` -> ``evaluating`` (upstream ended, held-out pending) -> ``completed``.
+    phase: str = "running"
     candidates: dict[int, _Candidate] = field(default_factory=dict)
     lineage: list[dict[str, Any]] = field(default_factory=list)
     failed: list[dict[str, Any]] = field(default_factory=list)
@@ -287,7 +302,7 @@ class GepaAiFold:
                 total_iterations = event.get("total_iterations")
                 if type(total_iterations) is int and total_iterations >= 0:
                     self.iteration = total_iterations
-                self.lifecycle = "evaluating" if self.held_out is None else "completed"
+                self.phase = "evaluating" if self.held_out is None else "completed"
             case _:
                 pass
 
@@ -295,9 +310,11 @@ class GepaAiFold:
         """The runner's pass is committed after the last receipt, at the next cursor."""
         if self.held_out is not None or cursor != self.cursor + 1:
             raise ValueError(f"gepa-ai held-out cursor gap: {self.cursor} -> {cursor}")
+        if held_out.split != self.held_out_split:
+            raise ValueError(f"gepa-ai held-out pass is on {held_out.split}, not {self.held_out_split}")
         self.cursor = cursor
         self.held_out = held_out
-        self.lifecycle = "completed"
+        self.phase = "completed"
 
     def _valset(self, event: dict[str, Any]) -> None:
         index = event["candidate_idx"]
@@ -379,92 +396,98 @@ class GepaAiFold:
         )
         return rows[:_FRONTIER_ROWS]
 
-    def progress(self) -> dict[str, Any]:
-        seed = self.candidates.get(0)
-        best = max(self.candidates.values(), key=lambda item: (item.val_mean, -item.index), default=None)
-        present_splits = [
-            name
-            for name, present in (
-                (self.train_split, self.seen_train),
-                (self.val_split, self.seen_val),
-                (self.held_out_split, self.held_out is not None),
-            )
-            if present
-        ]
-        missing_splits = [
-            name
-            for name, present in (
-                (self.train_split, self.seen_train),
-                (self.val_split, self.seen_val),
-                (self.held_out_split, self.held_out is not None),
-            )
-            if not present
-        ]
-        body: dict[str, Any] = {
-            "cursor": self.cursor,
-            "lifecycle": self.lifecycle,
-            "seed_score": seed.val_mean if seed else None,
-            "best_score": best.val_mean if best else None,
-            "score_curve_kind": "completed_validation",
-            "score_curve": self.curve[-_CURVE_POINTS:],
-            "lineage": self.lineage[-_LINEAGE_ROWS:],
-            "spend_micros": None,
-            "spend_state": "unavailable",
-            "subscription_window": None,
-            "held_out": None,
-            "failures": len(self.failed),
-            "rollouts_completed": self.metric_calls,
-            "objective_name": self.objective_name,
-            "active_candidates": len(self.candidates),
-            "eval_budget": {
-                "used": self.metric_calls,
-                "total": self.metric_calls_budget,
-            },
-            "splits": {
-                "train": self.train_split,
-                "validation": self.val_split,
-                "held_out": self.held_out_split,
-                "present": present_splits,
-                "missing": missing_splits,
-            },
-            "frontier": self._frontier_rows(),
+
+def v003_board(fold: GepaAiFold) -> dict[str, Any]:
+    """The v0.0.3 Glyph pack's ``hillclimb:progress`` board for this fold (legacy route).
+
+    Only :class:`GepaAiGlyph` writes it: the public v0.0.3 Banking77 journey in ``glyph-job``
+    and its installed proofs read this shape. The gepa-ai pack reads ``gepa_ai_state`` instead.
+    """
+    seed = fold.candidates.get(0)
+    best = max(fold.candidates.values(), key=lambda item: (item.val_mean, -item.index), default=None)
+    present_splits = [
+        name
+        for name, present in (
+            (fold.train_split, fold.seen_train),
+            (fold.val_split, fold.seen_val),
+            (fold.held_out_split, fold.held_out is not None),
+        )
+        if present
+    ]
+    missing_splits = [
+        name
+        for name, present in (
+            (fold.train_split, fold.seen_train),
+            (fold.val_split, fold.seen_val),
+            (fold.held_out_split, fold.held_out is not None),
+        )
+        if not present
+    ]
+    body: dict[str, Any] = {
+        "cursor": fold.cursor,
+        "lifecycle": fold.phase,
+        "seed_score": seed.val_mean if seed else None,
+        "best_score": best.val_mean if best else None,
+        "score_curve_kind": "completed_validation",
+        "score_curve": fold.curve[-_CURVE_POINTS:],
+        "lineage": fold.lineage[-_LINEAGE_ROWS:],
+        "spend_micros": None,
+        "spend_state": "unavailable",
+        "subscription_window": None,
+        "held_out": None,
+        "failures": len(fold.failed),
+        "rollouts_completed": fold.metric_calls,
+        "objective_name": fold.objective_name,
+        "active_candidates": len(fold.candidates),
+        "eval_budget": {
+            "used": fold.metric_calls,
+            "total": fold.metric_calls_budget,
+        },
+        "splits": {
+            "train": fold.train_split,
+            "validation": fold.val_split,
+            "held_out": fold.held_out_split,
+            "present": present_splits,
+            "missing": missing_splits,
+        },
+        "frontier": fold._frontier_rows(),
+    }
+    if fold.iteration is not None:
+        body["iteration"] = fold.iteration
+    if best is not None:
+        body["incumbent"] = {"id": candidate_key(best.index), "score": best.val_mean}
+        latest = fold.candidates[max(fold.candidates)]
+        if latest.index != best.index:
+            body["challenger"] = {"id": candidate_key(latest.index), "score": latest.val_mean}
+    if fold.failed:
+        body["failed_attempts"] = fold.failed[-_LINEAGE_ROWS:]
+    if fold.held_out is not None:
+        pairs = sorted(fold.held_out.seed_scores)
+        deltas = [fold.held_out.best_scores[key] - fold.held_out.seed_scores[key] for key in pairs]
+        body["held_out"] = {
+            "mean_delta": mean(deltas),
+            "pairs": len(pairs),
+            # No paired-t interval is claimed for this pass.
+            "ci_low": None,
+            "ci_high": None,
         }
-        if self.iteration is not None:
-            body["iteration"] = self.iteration
-        if best is not None:
-            body["incumbent"] = {"id": candidate_key(best.index), "score": best.val_mean}
-            latest = self.candidates[max(self.candidates)]
-            if latest.index != best.index:
-                body["challenger"] = {"id": candidate_key(latest.index), "score": latest.val_mean}
-        if self.failed:
-            body["failed_attempts"] = self.failed[-_LINEAGE_ROWS:]
-        if self.held_out is not None:
-            pairs = sorted(self.held_out.seed_scores)
-            deltas = [self.held_out.best_scores[key] - self.held_out.seed_scores[key] for key in pairs]
-            body["held_out"] = {
-                "mean_delta": mean(deltas),
-                "pairs": len(pairs),
-                # No paired-t interval is claimed for this pass.
-                "ci_low": None,
-                "ci_high": None,
+        body["paired_worlds"] = [
+            {
+                "world": key,
+                "delta": delta,
+                "champion": fold.held_out.best_scores[key],
+                "seed": fold.held_out.seed_scores[key],
             }
-            body["paired_worlds"] = [
-                {
-                    "world": key,
-                    "delta": delta,
-                    "champion": self.held_out.best_scores[key],
-                    "seed": self.held_out.seed_scores[key],
-                }
-                for key, delta in zip(pairs, deltas, strict=True)
-            ][:_LINEAGE_ROWS]
-            body["paired_policies"] = {
-                "selected": candidate_key(self.held_out.best_candidate_idx),
-                "seed": candidate_key(0),
-            }
-            selected = self.candidates.get(self.held_out.best_candidate_idx)
-            if selected is not None:
-                body["selected_dev"] = selected.val_mean
-        return body
+            for key, delta in zip(pairs, deltas, strict=True)
+        ][:_LINEAGE_ROWS]
+        body["paired_policies"] = {
+            "selected": candidate_key(fold.held_out.best_candidate_idx),
+            "seed": candidate_key(0),
+        }
+        selected = fold.candidates.get(fold.held_out.best_candidate_idx)
+        if selected is not None:
+            body["selected_dev"] = selected.val_mean
+    return body
 
 
 class GepaAiGlyph:
@@ -501,7 +524,7 @@ class GepaAiGlyph:
                 self.fold.apply(receipt)
             if held_out is not None:
                 self.fold.apply_held_out(*held_out)
-            self._previous = self.fold.progress() if self.fold.cursor >= 0 else None
+            self._previous = v003_board(self.fold) if self.fold.cursor >= 0 else None
         else:
             output.mkdir(parents=True, exist_ok=False)
             # The existing per-source view-spec sidecar: same GEPA panel, upstream
@@ -533,7 +556,7 @@ class GepaAiGlyph:
         self._publish()
 
     def _publish(self) -> None:
-        progress = self.fold.progress()
+        progress = v003_board(self.fold)
         if progress != self._previous:
             self._writer.emit(self.run_id, PROGRESS_KIND, progress)
             self._previous = progress

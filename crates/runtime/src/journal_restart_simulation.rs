@@ -553,7 +553,8 @@ async fn sigkill_restarts_each_reachable_durable_prefix() -> Result<()> {
         thread::park();
         anyhow::bail!("prefix worker resumed without SIGKILL");
     }
-    let root = std::env::temp_dir().join(format!("restart-prefixes-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("restart-prefixes-{}-{nonce}", std::process::id()));
     fs::create_dir(&root)?;
     let result = (|| {
         let mut verified = 0;

@@ -101,12 +101,19 @@ impl CommitWake {
             | Command::Assess { .. }
             | Command::HillclimbGrade(_)
             | Command::Close { cancel: false, .. } => Some(Self::RunAndAdmission(run.clone())),
-            // `source.registered` is a wake signal (SIDE_AGENTS_SPEC.md §2): its commit nudges the ticker.
+            // `source.registered` and durable `source.fact` commits (which transactionally emit
+            // derived signals such as `glyph.paired_evidence`) nudge the coalescing admission
+            // dispatcher after commit; live telemetry frames and health updates stay off it.
             Command::Resume
             | Command::ResumeProvider { .. }
             | Command::CoreIntent(_)
             | Command::SourceRegister(_)
+            | Command::SourceFact(_)
+            | Command::GlyphRegister(_)
             | Command::HillclimbCampaign(_) => Some(Self::Admission), // lane:adv9: a campaign's first revision registers `native-hillclimb`
+            // A committed layout edit that alters mounted review criteria emits
+            // `glyph.paired_evidence` transactionally, so nudge idle admission.
+            Command::UiManage(operation) if !operation.is_read() => Some(Self::Admission),
             _ => None,
         }
     }
@@ -564,6 +571,86 @@ mod tests {
             }
         }))?;
         assert!(matches!(CommitWake::for_request(&request), Some(CommitWake::Admission)));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_register_nudges_the_ticker() -> Result<()> {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "run": "r",
+            "command": {"op": "glyph.register", "stream": "eval-1", "path": "/tmp/eval-1.ndjson"}
+        }))?;
+        assert!(matches!(CommitWake::for_request(&request), Some(CommitWake::Admission)));
+        Ok(())
+    }
+
+    #[test]
+    fn source_fact_nudges_admission_while_live_frames_and_health_do_not() -> Result<()> {
+        let fact: Request = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "run": "r",
+            "command": {
+                "op": "source.fact",
+                "source": "paired-priority",
+                "dialect": "returns",
+                "dialect_version": 1,
+                "id": "paired-outcome",
+                "kind": "state",
+                "cause": 2,
+                "payload": {"ok": true}
+            }
+        }))?;
+        assert!(matches!(CommitWake::for_request(&fact), Some(CommitWake::Admission)));
+        let frame: Request = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "run": "r",
+            "command": {
+                "op": "source.frame",
+                "source": "paired-priority",
+                "dialect": "returns",
+                "dialect_version": 1,
+                "stream": "status",
+                "frame": {"mode": "latest_value", "revision": 1, "payload": {"count": 1}}
+            }
+        }))?;
+        assert!(CommitWake::for_request(&frame).is_none());
+        let health: Request = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "run": "r",
+            "command": {
+                "op": "source.health",
+                "source": "paired-priority",
+                "dialect": "returns",
+                "dialect_version": 1,
+                "state": "connected"
+            }
+        }))?;
+        assert!(CommitWake::for_request(&health).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ui_manage_mutation_nudges_admission_while_read_does_not() -> Result<()> {
+        let apply: Request = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "run": "r",
+            "command": {
+                "op": "ui_manage",
+                "action": "apply",
+                "args": {
+                    "expected_revision": 0,
+                    "changes": [{"change": "set_composer_visibility", "visible": true}]
+                }
+            }
+        }))?;
+        assert!(matches!(CommitWake::for_request(&apply), Some(CommitWake::Admission)));
+        let observe: Request = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "run": "r",
+            "command": {"op": "ui_manage", "action": "observe", "args": {}}
+        }))?;
+        assert!(CommitWake::for_request(&observe).is_none());
         Ok(())
     }
 

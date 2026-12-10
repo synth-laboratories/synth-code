@@ -120,6 +120,15 @@ async fn steer_queued_during_step_two_reaches_step_three_once() -> Result<()> {
         scalar(&journal.db, "SELECT requested_seq FROM turn_steps WHERE run=? AND step=2")?
     );
     assert_eq!(turn_start_mail(&journal.db)?, "[]");
+    locked(&journal.db, |db| {
+        queue(db, "advisor", "new recommendation still pending")?;
+        let tx = db.transaction()?;
+        let core = NodeActor { run: RUN, id: "core" };
+        let prior = serde_json::to_value(core.last_answered_advice(&tx)?)?;
+        assert_eq!(prior["message"], STEER);
+        assert!(prior["event"].as_i64().is_some());
+        Ok(())
+    })?;
     Ok(())
 }
 

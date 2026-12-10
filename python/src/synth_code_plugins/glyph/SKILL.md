@@ -1,3 +1,9 @@
+---
+name: synth-glyph
+description: Follow a Glyph run directory or producer file and write progress from research jobs.
+audience: operator
+---
+
 Follow a Glyph run directory or producer file using the glyph pack. Use glyph-status
 for the complete folded board or glyph-pill for ended and planned counts. Mount the
 same source and view in the TUI and Rex. Compare the result with

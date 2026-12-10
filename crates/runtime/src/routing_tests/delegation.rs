@@ -344,6 +344,41 @@ fn owner_turn(db: &mut Connection, id: &str, text: &str) -> Result<String> {
     Ok(dispatched.context)
 }
 
+#[test]
+fn a_new_owner_turn_recovers_completed_subagent_results_once() -> Result<()> {
+    if reran_with_provider("a_new_owner_turn_recovers_completed_subagent_results_once")? {
+        return Ok(());
+    }
+    let mut db = fixture()?;
+    let proposals = ["actions: mine, attack, wait", "actions: wait, attack, mine", "actions: attack, mine, wait"];
+    delegate(&mut db, "call-1", json!([
+        {"id":"idea-a","goal":"Suggest the first trial"},
+        {"id":"idea-b","goal":"Suggest a different trial"},
+        {"id":"idea-c","goal":"Suggest a third trial"}
+    ]))?;
+    crate::turn_settlement::finish(&mut db, RUN, "core-turn", completed("Delegated.")?)?;
+    for proposal in proposals {
+        let (helper, _) = claim_context(&mut db)?;
+        crate::turn_settlement::finish(&mut db, RUN, &helper, completed(proposal)?)?;
+    }
+
+    let (wake, context) = claim_context(&mut db)?;
+    for proposal in proposals {
+        assert_eq!(context.matches(proposal).count(), 1, "{context}");
+    }
+    assert!(!context.contains("Completed subagent results from this run"), "{context}");
+    crate::turn_settlement::finish(&mut db, RUN, &wake, completed("The trial was declined.")?)?;
+
+    let context = owner_turn(&mut db, "retry-trials", "Continue using those three exact proposals.")?;
+    assert!(context.contains("Delivered messages []"), "{context}");
+    assert!(context.contains("Completed subagent results from this run"), "{context}");
+    for proposal in proposals {
+        assert_eq!(context.matches(proposal).count(), 1, "{context}");
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM inbox WHERE run=? AND recipient='core'")?, 3);
+    Ok(())
+}
+
 /// The two-turn owner conversation; `compact` records a compaction after the first turn.
 fn second_owner_context(compact: bool) -> Result<String> {
     let mut db = initialize(Connection::open_in_memory()?)?;
@@ -396,6 +431,255 @@ fn owner_turn_conversation_starts_after_the_compaction_boundary() -> Result<()> 
     assert!(context.contains("Compacted context "), "{context}");
     assert!(!context.contains("Conversation so far"), "{context}");
     assert!(!context.contains("Owner: Name the largest planet."), "{context}");
+    Ok(())
+}
+
+/// A woken Core turn opens as an engine notice, not an owner request; it shows earlier
+/// wakes as `Wake:`, never as the owner, and once
+/// wakes push the owner's request out of the window it still carries that request: in
+/// dspy-live-1209c the final woken turn never saw "save the optimized program into this
+/// workspace" and finished without doing it.
+#[test]
+fn woken_turn_carries_the_owner_request_after_wakes_fill_the_window() -> Result<()> {
+    if reran_with_provider("woken_turn_carries_the_owner_request_after_wakes_fill_the_window")? {
+        return Ok(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Dispatched {
+        context: String,
+    }
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"start"}))?;
+    request(
+        &mut db,
+        json!({"op":"configure","profile":{"protocol":1,"core":PROVIDER,"side":PROVIDER,"wake":"manual"}}),
+    )?;
+    let ask = "Compile the classifier, then save the optimized program into this workspace.";
+    owner_turn(&mut db, "ask", ask)?;
+    crate::turn_settlement::finish(&mut db, RUN, "ask", completed("Launched; monitors are set.")?)?;
+    let mut contexts = Vec::new();
+    for round in 1..=6_i64 {
+        let at_ms = round * 1_000;
+        let tx = db.transaction()?;
+        crate::wakes::register(&tx, RUN, "core", &format!("check-{round}"), &crate::wakes::Condition::Deadline { at_ms })?;
+        assert_eq!(crate::wakes::tick(&tx, at_ms)?.fired.len(), 1);
+        tx.commit()?;
+        let Some(crate::advice::jobs::Claim::Dispatch { id, work, .. }) = crate::input_queue::claim(&mut db)? else {
+            anyhow::bail!("wake {round} did not dispatch a Core turn");
+        };
+        assert!(id.starts_with(crate::wakes::WOKEN_INPUT_PREFIX), "{id}");
+        let dispatched: Dispatched = serde_json::from_str(&serde_json::to_string(&work)?)?;
+        contexts.push(dispatched.context);
+        crate::turn_settlement::finish(&mut db, RUN, &id, completed(&format!("Checked {round}."))?)?;
+    }
+    for context in &contexts {
+        assert!(
+            context.starts_with(&format!("Role core. {}\n{{\"wake\":", crate::turn_context::ENGINE_INPUT_HEADING)),
+            "a wake opened as an owner request: {context}"
+        );
+    }
+    // Wake 2 still has the request inside its window: it is an exchange, not an anchor.
+    assert!(contexts[1].contains(&format!("Owner: {ask}\nYou: Launched; monitors are set.\n")), "{}", contexts[1]);
+    assert!(!contexts[1].contains("Owner request these turns continue"), "{}", contexts[1]);
+    // Wake 6 carries four wake exchanges; the request is older, so it leads as the anchor.
+    let last = &contexts[5];
+    assert!(
+        last.contains(&format!("Conversation so far (oldest first, inline):\nOwner request these turns continue: {ask}\nWake: ")),
+        "{last}"
+    );
+    assert_eq!(last.matches("\nWake: ").count(), 4, "{last}");
+    assert!(!last.contains("Owner: {"), "a wake rendered as the owner: {last}");
+    assert!(last.contains("You: Checked 5.\n"), "{last}");
+    Ok(())
+}
+
+#[test]
+fn colliding_delegation_batch_rolls_back_atomically_and_reports_locator() -> Result<()> {
+    let mut db = fixture()?;
+    let initial = delegate(&mut db, "call-1", json!([{"id": "existing", "goal": "Map repo"}]))?;
+    assert!(matches!(initial, ToolDispatch::Completed { .. }), "{initial:?}");
+
+    // Position 1 collision: `[fresh, existing]` rolls back `fresh` and identifies `existing` at index 1.
+    let second = delegate(
+        &mut db,
+        "call-2",
+        json!([{"id": "fresh", "goal": "Probe"}, {"id": "existing", "goal": "Duplicate"}]),
+    )?;
+    let ToolDispatch::RefusedWith { code, refusal } = &second else {
+        anyhow::bail!("expected RefusedWith for colliding delegation batch, got {second:?}");
+    };
+    assert_eq!(*code, ToolRefusalCode::Domain(DomainRefusalCode::NodeIdentityConflict));
+    assert_eq!(refusal.code, "node_identity_conflict");
+    assert_eq!(refusal.stage, "delegate_subagents");
+    assert!(refusal.cause.contains("assignment[1]"), "{}", refusal.cause);
+    assert!(refusal.cause.contains("node_id=existing"), "{}", refusal.cause);
+    assert!(refusal.cause.contains("atomic_rollback=true"), "{}", refusal.cause);
+    let wire: serde_json::Value = serde_json::from_str(
+        &second.settled_output().ok_or_else(|| anyhow::anyhow!("missing settled output"))?,
+    )?;
+    assert_eq!(wire["status"], json!("refused"));
+    assert_eq!(wire["code"], json!("node_identity_conflict"));
+    assert_eq!(wire["refusal"]["code"], json!("node_identity_conflict"));
+    assert!(wire["refusal"]["cause"].as_str().is_some_and(|c| c.contains("assignment[1]") && c.contains("existing")));
+    assert_eq!(count(&db, "SELECT count(*) FROM nodes WHERE run=?")?, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM nodes WHERE run=? AND id='fresh'")?, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM node_assignments WHERE run=?")?, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM module_jobs WHERE run=?")?, 1);
+
+    // Position 0 collision also rolls back atomically and identifies index 0.
+    let first = delegate(
+        &mut db,
+        "call-3",
+        json!([{"id": "existing", "goal": "Duplicate"}, {"id": "fresh-2", "goal": "Probe"}]),
+    )?;
+    let ToolDispatch::RefusedWith { refusal, .. } = first else {
+        anyhow::bail!("expected RefusedWith at ordinal 0, got {first:?}");
+    };
+    assert!(refusal.cause.contains("assignment[0]") && refusal.cause.contains("node_id=existing"), "{}", refusal.cause);
+    assert_eq!(count(&db, "SELECT count(*) FROM nodes WHERE run=?")?, 1);
+    Ok(())
+}
+
+#[test]
+fn delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation() -> Result<()> {
+    if reran_with_provider("delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation")? {
+        return Ok(());
+    }
+    let mut db = fixture()?;
+    delegate(
+        &mut db,
+        "call-1",
+        json!([
+            {"id": "scout-timeout", "goal": "Inspect slow target"},
+            {"id": "scout-cancel", "goal": "Inspect cancelled target"}
+        ]),
+    )?;
+    db.execute_batch(&format!(
+        "INSERT INTO delegation_source_members(run,node,source) VALUES
+             ('{RUN}','scout-timeout','native-delegation-1'),
+             ('{RUN}','scout-cancel','native-delegation-1');"
+    ))?;
+    crate::turn_settlement::finish(&mut db, RUN, "core-turn", completed("Delegated.")?)?;
+
+    let turn_timeout = claim(&mut db)?;
+    let turn_cancel = claim(&mut db)?;
+    let fault = |turn: &str, code: crate::fault::FaultCode, detail: &str| {
+        crate::worker::AdapterOutcome::failure(crate::fault::EngineFault::new(
+            "engine",
+            crate::fault::Stage::Provider,
+            code,
+            detail,
+            crate::fault::FaultIds::turn(RUN, turn),
+        ))
+    };
+    crate::turn_settlement::finish(
+        &mut db,
+        RUN,
+        &turn_timeout,
+        fault(&turn_timeout, crate::fault::FaultCode::Deadline, "provider deadline exceeded"),
+    )?;
+    crate::turn_settlement::finish(
+        &mut db,
+        RUN,
+        &turn_cancel,
+        fault(&turn_cancel, crate::fault::FaultCode::CancelRequested, "operator cancelled"),
+    )?;
+
+    let closed = |node: &str| -> Result<serde_json::Value> {
+        let raw: String = db.query_row(
+            "SELECT payload FROM events WHERE run=?1 AND kind='node.closed'
+               AND json_extract(payload,'$.node')=?2 ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![RUN, node],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    };
+    let timeout_closed = closed("scout-timeout")?;
+    assert_eq!(timeout_closed["node"], json!("scout-timeout"));
+    assert_eq!(timeout_closed["status"], json!("shutdown"));
+    assert_eq!(timeout_closed["turn"], json!(turn_timeout));
+    assert_eq!(timeout_closed["settlement_cause"], json!("timed_out"));
+    assert_eq!(timeout_closed["status_label"], json!("Timed out"));
+    assert_eq!(timeout_closed["summary"], json!("(deadline)"));
+
+    let cancel_closed = closed("scout-cancel")?;
+    assert_eq!(cancel_closed["node"], json!("scout-cancel"));
+    assert_eq!(cancel_closed["status"], json!("shutdown"));
+    assert_eq!(cancel_closed["turn"], json!(turn_cancel));
+    assert_eq!(cancel_closed["settlement_cause"], json!("cancelled"));
+    assert_eq!(cancel_closed["status_label"], json!("Cancelled"));
+    assert_eq!(cancel_closed["summary"], json!("(cancel_requested)"));
+
+    // Native delegation read-model projection keeps both outcomes distinct with turn and id intact.
+    let state_raw: String = db.query_row(
+        "SELECT json_extract(e.payload,'$.payload') FROM surface_fact_heads h
+         JOIN events e ON e.run=h.run AND e.seq=h.seq
+         WHERE h.run=?1 AND h.source='native-delegation-1' AND h.kind='state'",
+        [RUN],
+        |row| row.get(0),
+    )?;
+    let state: serde_json::Value = serde_json::from_str(&state_raw)?;
+    assert_eq!(state["nodes"][0]["id"], json!("scout-timeout"));
+    assert_eq!(state["nodes"][0]["turn"], json!(turn_timeout));
+    assert_eq!(state["nodes"][0]["settlement_cause"], json!("timed_out"));
+    assert_eq!(state["nodes"][0]["status_label"], json!("Timed out"));
+    assert_eq!(state["nodes"][1]["id"], json!("scout-cancel"));
+    assert_eq!(state["nodes"][1]["turn"], json!(turn_cancel));
+    assert_eq!(state["nodes"][1]["settlement_cause"], json!("cancelled"));
+    assert_eq!(state["nodes"][1]["status_label"], json!("Cancelled"));
+
+    // Core's inbox messages also carry distinct typed settlement causes and original summaries.
+    let message_for = |node: &str| -> Result<serde_json::Value> {
+        let raw: String = db.query_row(
+            "SELECT payload FROM events WHERE run=?1 AND kind='agent.message'
+               AND json_extract(payload,'$.from')=?2 ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![RUN, node],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    };
+    let timeout_msg = message_for("scout-timeout")?;
+    assert_eq!(timeout_msg["settlement_cause"], json!("timed_out"));
+    assert_eq!(timeout_msg["status_label"], json!("Timed out"));
+    assert_eq!(timeout_msg["turn"], json!(turn_timeout));
+    assert_eq!(timeout_msg["summary"], json!("Subagent scout-timeout timed_out: (deadline)"));
+    let cancel_msg = message_for("scout-cancel")?;
+    assert_eq!(cancel_msg["settlement_cause"], json!("cancelled"));
+    assert_eq!(cancel_msg["status_label"], json!("Cancelled"));
+    assert_eq!(cancel_msg["turn"], json!(turn_cancel));
+
+    // Legacy fallback resolves from `turn.finished` when `settlement_cause` is omitted, and reports
+    // `Unknown` when no linked turn receipt exists for a delegated shutdown turn.
+    assert_eq!(
+        crate::topology::resolve_node_settlement(
+            &db,
+            RUN,
+            crate::topology::AgentStatus::Shutdown,
+            Some(&turn_timeout),
+            None,
+        )?,
+        Some(crate::topology::SettlementCause::TimedOut),
+    );
+    assert_eq!(
+        crate::topology::resolve_node_settlement(
+            &db,
+            RUN,
+            crate::topology::AgentStatus::Shutdown,
+            Some(&turn_cancel),
+            None,
+        )?,
+        Some(crate::topology::SettlementCause::Cancelled),
+    );
+    assert_eq!(
+        crate::topology::resolve_node_settlement(
+            &db,
+            RUN,
+            crate::topology::AgentStatus::Shutdown,
+            Some("missing-legacy-turn"),
+            None,
+        )?,
+        Some(crate::topology::SettlementCause::Unknown),
+    );
     Ok(())
 }
 

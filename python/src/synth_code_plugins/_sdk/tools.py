@@ -43,7 +43,7 @@ def packs(
         try:
             from synth_code.edition import BUILD_EDITION, Edition
 
-            if BUILD_EDITION is Edition.PUBLIC and entry.name not in {"jobs", "core"}:
+            if BUILD_EDITION is Edition.PUBLIC and entry.name not in {"jobs", "core", "dspy", "gepa-ai", "tracepress"}:
                 from .backend_environment import PUBLIC_PACKS
                 from .backend_process import BackendRefused
                 from .public_adapter import load_public
@@ -57,7 +57,7 @@ def packs(
                 if pack is None:
                     continue
             else:
-                if BUILD_EDITION is Edition.PUBLIC and entry.value != f"synth_code_plugins.{entry.name}:PACK":
+                if BUILD_EDITION is Edition.PUBLIC and entry.value != f"synth_code_plugins.{entry.name.replace('-', '_')}:PACK":
                     raise PackLoadError(entry.name, entry.value, "unexpected bundled target")
                 pack = _load(entry)
         except PackLoadError as error:
@@ -66,6 +66,19 @@ def packs(
             failed.append(error)
             continue
         available[entry.name] = pack
+    from synth_code import downloaded_packs
+    from synth_code.extension_downloads import DownloadRefused
+
+    for name in downloaded_packs.installed():
+        if include is not None and name not in include:
+            continue
+        try:
+            available[name] = downloaded_packs.load(name)
+        except DownloadRefused as error:
+            refusal = PackLoadError(name, "downloaded", error.code)
+            if failed is None:
+                raise refusal from error
+            failed.append(refusal)
     return available
 
 

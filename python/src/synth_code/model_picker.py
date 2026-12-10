@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import enum
 import json
+from pathlib import Path
 
-from . import slash, subscriptions
+from . import side_agents_preference, slash, subscriptions
 
 _AGENT_NAMES = {
     "core": "Core",
-    "side": "Advisor",
+    "side": "Side agents",
+    "advisor": "Advisor",
     "manager": "Manager",
     "visualizer": "Visualizer",
 }
@@ -41,12 +43,25 @@ def agent_name(role):
     return _AGENT_NAMES.get(role, role)
 
 
-def configured_binding(role, provider, models):
+def configured_binding(role, provider, models, *, persisted=()):
     """Resolve the configured `(model, effort, catalog_details)` for `(role, provider)`."""
-    selection = models.get((role, provider), {})
+    if provider in side_agents_preference.SIDE_MODEL_PROVIDERS and role in (
+        "side",
+        *side_agents_preference.SIDE_AGENT_ROLES,
+    ):
+        resolved = side_agents_preference.resolve_side_model_binding(
+            role, provider, run_models=models, persisted=persisted
+        )
+        details = subscriptions.available_models(provider).get(resolved.model, {})
+        effort = resolved.effort or details.get("default")
+        return resolved.model, effort, details
+    selection = models.get((role, provider))
+    if (not selection or not selection.get("model")) and role in side_agents_preference.SIDE_AGENT_ROLES:
+        selection = models.get(("side", provider), {})
+    selection = selection or {}
     model = selection.get("model")
     details = {}
-    if provider in ("inkling-2-mini", "chatgpt-subscription"):
+    if provider in side_agents_preference.SIDE_MODEL_PROVIDERS:
         catalog = subscriptions.available_models(provider)
         model = model or next(iter(catalog))
         details = catalog.get(model, {})
@@ -54,8 +69,8 @@ def configured_binding(role, provider, models):
     return model, effort, details
 
 
-def model_binding(role, provider, models, service_tiers, capabilities):
-    model, effort, details = configured_binding(role, provider, models)
+def model_binding(role, provider, models, service_tiers, capabilities, *, persisted=()):
+    model, effort, details = configured_binding(role, provider, models, persisted=persisted)
     tier = service_tiers.get((role, provider, model or provider))
     return slash.binding_detail(
         provider,
@@ -73,14 +88,18 @@ class PickerStep(enum.StrEnum):
 
 
 class ModelPicker:
-    def __init__(self, client, submit, arguments, workspace=None):
+    def __init__(self, client, submit, arguments, workspace=None, *, state_dir=None):
         if client.viewer is not None:
             raise ValueError("Changing models requires the owner terminal")
         snapshot = client.send("snapshot")
         if "model_targets" not in snapshot:
             raise ValueError("Restart the run daemon to enable model selection")
         self.targets = [row for row in snapshot["model_targets"] if row["model"]]
-        self.names = {row["role"]: agent_name(row["role"]) for row in self.targets}
+        has_named_advisor = any(row["role"] == "advisor" for row in self.targets)
+        self.names = {
+            row["role"]: ("Advisor" if row["role"] == "side" and not has_named_advisor else agent_name(row["role"]))
+            for row in self.targets
+        }
         kinds = {"side_agent": "Side agent", "subagent": "Subagent", "worker": "Worker",
                  "swarm": "Swarm", "workflow": "Workflow"}
         for node in snapshot.get("nodes", []):
@@ -89,6 +108,10 @@ class ModelPicker:
                 self.names[node["id"]] = f"{kinds.get(kind, '?')} · {node['id']}"
         if not self.targets:
             raise ValueError("No live agents with selectable models")
+        self.state_dir = (
+            Path(state_dir) if state_dir is not None
+            else side_agents_preference.default_preference_state_dir()
+        )
         self.workspace = workspace
         self.client = client
         self.submit = submit
@@ -101,13 +124,23 @@ class ModelPicker:
         self.details = {}
         parts = arguments.split()
         if len(parts) > 3:
-            raise ValueError("Usage: /model [AGENT [MODEL [EFFORT]]]")
+            raise ValueError("Usage: /model [AGENT|side [MODEL [EFFORT]]]")
         if parts:
             names = {row["role"]: i for i, row in enumerate(self.targets)}
             role = names.get(parts[0])
             if role is None:
-                aliases = {label.casefold(): key for key, label in _AGENT_NAMES.items()}
-                aliases.update({"side": "side", "side-agent": "side"})
+                aliases = {label.casefold(): key for key, label in self.names.items()}
+                aliases.update(
+                    {
+                        "side": "side",
+                        "side-agent": "side",
+                        "side-agents": "side",
+                        "all-side": "side",
+                        "all_side_agents": "side",
+                    }
+                )
+                if has_named_advisor:
+                    aliases["advisor"] = "advisor"
                 role = names.get(aliases.get(parts[0].casefold()))
             if role is None:
                 raise ValueError(f"Unknown live agent {parts[0]}")
@@ -219,13 +252,26 @@ class ModelPicker:
             effort = self.requested_effort or (efforts[self.index] if efforts else None)
             if effort and "effort" not in self.target:
                 raise ValueError("Restart the run daemon to enable effort selection")
+            target_role = self.target["role"]
+            target_provider = self.target["provider"]
             receipt = self.client.send(
                 "set_model",
-                role=self.target["role"],
-                provider=self.target["provider"],
+                role=target_role,
+                provider=target_provider,
                 model=model,
                 effort=effort,
             )
+            if (
+                target_provider in side_agents_preference.SIDE_MODEL_PROVIDERS
+                and target_role in ("side", *side_agents_preference.SIDE_AGENT_ROLES)
+            ):
+                side_agents_preference.set_side_model_binding(
+                    self.state_dir,
+                    target_role,
+                    target_provider,
+                    model,
+                    effort,
+                )
             outcome = " · ".join(
                 filter(
                     None,
