@@ -36,6 +36,11 @@ def _scalar(value: object) -> bool:
     return isinstance(value, (int, float, str)) and not isinstance(value, bool)
 
 
+@dataclass(frozen=True, slots=True)
+class DeclaredSnapshot(SourceSnapshot):
+    facts: dict = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class DeclaredSource:
     """One registered source no pack renders; ``views`` are the view ids its registration declares."""
@@ -45,6 +50,8 @@ class DeclaredSource:
     health: Health = Health.CONNECTED
     metrics: dict[str, Any] = field(default_factory=dict)
     omitted: set[str] = field(default_factory=set)
+    facts: dict = field(default_factory=dict)
+    fact_sequence: int = 0
 
     @classmethod
     def from_registration(cls, payload: dict[str, Any]) -> DeclaredSource | None:
@@ -66,9 +73,9 @@ class DeclaredSource:
             return
         self.metrics[label] = value
 
-    def fact(self, payload: object, sequence: int) -> None:
+    def fact(self, payload: object, sequence: int, kind: str = "state") -> None:
         """A journaled ``source.fact``: its scalar fields (one level of nesting) become rows."""
-        if not isinstance(payload, dict) or sequence <= self.sequence:
+        if not isinstance(payload, dict) or sequence <= self.fact_sequence:
             return
         for key, value in payload.items():
             if isinstance(value, dict):
@@ -76,7 +83,9 @@ class DeclaredSource:
                     self._put(key if inner == "value" else f"{key}.{inner}", item)
             else:
                 self._put(key, value)
-        self.sequence = sequence
+        self.facts[kind] = payload
+        self.fact_sequence = sequence
+        self.sequence = max(sequence, self.sequence)
         self.health = Health.CONNECTED
 
     def glyph(self, payload: dict[str, Any], sequence: int) -> None:
@@ -98,4 +107,4 @@ class DeclaredSource:
         items = tuple(Metric(label, value) for label, value in self.metrics.items())
         if self.omitted:
             items += (Metric("metrics omitted", len(self.omitted)),)
-        return SourceSnapshot(self.sequence, Metrics(items) if items else None, self.health)
+        return DeclaredSnapshot(self.sequence, Metrics(items) if items else None, self.health, dict(self.facts))

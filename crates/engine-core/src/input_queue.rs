@@ -9,10 +9,10 @@ use crate::lifecycle::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PARTS_MAX: usize = 16;
+pub const PARTS_MAX: usize = 64;
 pub const INLINE_BYTES_MAX: usize = 8_192;
 pub const STEER_INLINE_BYTES_MAX: usize = crate::limits::INPUT_BYTES_MAX;
-pub const BLOB_BYTES_MAX: u64 = 65_536;
+pub const BLOB_BYTES_MAX: u64 = 262_144;
 pub const PENDING_PER_RUN_MAX: usize = 128;
 const ID_BYTES_MAX: usize = 96;
 
@@ -77,6 +77,7 @@ pub enum Delivery<'a> {
     Withdraw,
     RunFinished,
     TargetUnavailable,
+    Superseded,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -314,6 +315,9 @@ impl DeliveryState {
             Delivery::TargetUnavailable if self.ready() => InputChange::NotDeliver {
                 reason: NonDelivery::TargetUnavailable,
             },
+            Delivery::Superseded if self.ready() => InputChange::NotDeliver {
+                reason: NonDelivery::Superseded,
+            },
             Delivery::RunFinished if self.outcome != Input::Queued => return Ok(self),
             Delivery::RunFinished if matches!(self.steering, Some(Steering::Claimed { .. })) => {
                 InputChange::Quarantine {
@@ -348,6 +352,7 @@ impl Delivery<'_> {
             Self::Withdraw => "withdraw",
             Self::RunFinished => "finish_run",
             Self::TargetUnavailable => "target_unavailable",
+            Self::Superseded => "superseded",
         }
     }
 }

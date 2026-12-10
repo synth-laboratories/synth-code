@@ -684,11 +684,14 @@ mod tests {
         let (actor, _writer) = Journal::start(journal::open(&directory.0)?, &directory.0, hints.clone())?;
         let live = LiveRetries::default();
         let gateway = Gateway {
+            connection_id: 0,
+            client: Default::default(),
             actor: actor.clone(),
             scoped: false,
             runs: RunSupervisors::start(actor.clone(), directory.0.clone(), live.clone()),
             live,
             hints,
+            bootstrap_done: tokio::sync::watch::channel(true).1,
         };
         ask(&actor, Command::Start).await?;
 

@@ -1,5 +1,7 @@
 //! Read one agent's digest from the journal, inside the caller's transaction.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
 
@@ -9,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     Bounded, CORE_ROLE, Content, DIGEST_ROWS_MAX, Digest, Failure, GOAL_BYTES_MAX, Goal, JobRow,
-    MonitorFire, MonitorRow, Notes, PendingApproval, TURN_TEXT_BYTES_MAX, ToolOutcome, ToolResult,
-    ToolRow, TurnRow, TurnText,
+    MonitorFire, MonitorRow, Notes, PendingApproval, SOURCE_FACT_FIELDS_MAX, SOURCE_FACTS_MAX,
+    SourceFactRow, TURN_TEXT_BYTES_MAX, ToolOutcome, ToolResult, ToolRow, TurnRow, TurnText,
 };
 use engine_core::input_queue::Part;
 use crate::provider_approval::ApprovalPhase;
@@ -24,6 +26,10 @@ const TURN_FINISHED: &str = "turn.finished";
 const INPUT_RECEIVED: &str = "input.received";
 const EFFECT_PROPOSED: &str = "effect.proposed";
 const EFFECT_REFUSED: &str = "effect.refused";
+const SOURCE_FACT: &str = "source.fact";
+const MEASUREMENT_KIND: &str = "measurement";
+const SOURCE_FACT_SCAN_DEPTH_MAX: usize = 4;
+const SOURCE_FACT_ROWS_SCAN_MAX: usize = 256;
 const OWNER: &str = "owner";
 const MONITOR_KEY_PREFIX: &str = "monitor:";
 /// Settled phases that mean the turn failed (not cancelled): refused or unknown outcome.
@@ -69,6 +75,7 @@ pub(crate) fn build(
     let pending_approvals = bound(pending_approvals(db, run)?, &mut truncated);
     let monitors = bound(monitors(db, run)?, &mut truncated);
     let monitor_fires = bound(monitor_fires(db, run, since_seq)?, &mut truncated);
+    let source_facts = source_facts(db, run, since_seq, &mut truncated)?;
     let spend = super::spend::read(db, run, budget)?;
     let content = Content {
         goal: goal(db, run)?,
@@ -80,6 +87,7 @@ pub(crate) fn build(
         budget: super::spend::state(spend),
         monitors,
         monitor_fires,
+        source_facts,
         truncated,
     };
     let notes = notes(db, run, role, own_turn)?;
@@ -361,6 +369,188 @@ fn monitor_fires(db: &Connection, run: &str, since: i64) -> Result<Vec<MonitorFi
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+#[derive(Default, Deserialize)]
+struct SourceFactEnvelope {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+/// Recent `source.fact` entries in `(since, latest]`, bounded to the newest [`SOURCE_FACTS_MAX`]
+/// rows and returned in ascending `seq` order (SYN-6640).
+fn source_facts(
+    db: &Connection,
+    run: &str,
+    since: i64,
+    truncated: &mut bool,
+) -> Result<Vec<SourceFactRow>> {
+    let fetch_limit = i64::try_from(SOURCE_FACTS_MAX).unwrap_or(i64::MAX).saturating_add(1);
+    let mut statement = db.prepare(
+        "SELECT seq,payload FROM events WHERE run=?1 AND kind=?2 AND seq>?3
+         ORDER BY seq DESC LIMIT ?4",
+    )?;
+    let mut raw = statement
+        .query_map(params![run, SOURCE_FACT, since, fetch_limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if raw.len() > SOURCE_FACTS_MAX {
+        raw.truncate(SOURCE_FACTS_MAX);
+        *truncated = true;
+    }
+    raw.reverse();
+    raw.into_iter().map(|(seq, payload)| summarize_source_fact(seq, &payload)).collect()
+}
+
+fn summarize_source_fact(seq: i64, payload: &str) -> Result<SourceFactRow> {
+    let envelope: SourceFactEnvelope =
+        serde_json::from_str(payload).context("side_digest_source_fact_invalid")?;
+    let body = &envelope.payload;
+    let phase = body.as_object().and_then(|map| string_field(map, &["phase", "search_phase"]));
+    let status = body.as_object().and_then(|map| string_field(map, &["status"]));
+    let (row_count, unmeasured_fields, fields_truncated) =
+        if let Some(rows) = find_object_rows(body, 0) {
+            let (count, fields, clipped) = summarize_object_rows(rows);
+            (Some(count), fields, clipped)
+        } else if envelope.kind.as_deref() == Some(MEASUREMENT_KIND) {
+            let mut fields = BTreeMap::new();
+            let mut clipped = false;
+            collect_null_fields(body, "", 0, &mut fields, &mut clipped);
+            (None, fields, clipped)
+        } else {
+            (None, BTreeMap::new(), false)
+        };
+    Ok(SourceFactRow {
+        seq,
+        source: bounded_field(envelope.source.as_deref()),
+        dialect: bounded_field(envelope.dialect.as_deref()),
+        kind: bounded_field(envelope.kind.as_deref()),
+        phase,
+        status,
+        row_count,
+        unmeasured_fields,
+        fields_truncated,
+    })
+}
+
+fn string_field(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| bounded_field(map.get(*key)?.as_str()))
+}
+
+fn is_object_row_array(items: &[serde_json::Value]) -> bool {
+    !items.is_empty() && items.iter().take(SOURCE_FACT_ROWS_SCAN_MAX).all(serde_json::Value::is_object)
+}
+
+fn find_object_rows(value: &serde_json::Value, depth: usize) -> Option<&[serde_json::Value]> {
+    if depth > SOURCE_FACT_SCAN_DEPTH_MAX {
+        return None;
+    }
+    match value {
+        serde_json::Value::Array(items) if is_object_row_array(items) => Some(items.as_slice()),
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in &keys {
+                if let Some(serde_json::Value::Array(items)) = map.get(*key)
+                    && is_object_row_array(items)
+                {
+                    return Some(items.as_slice());
+                }
+            }
+            for key in keys {
+                if let Some(child @ serde_json::Value::Object(_)) = map.get(key)
+                    && let Some(rows) = find_object_rows(child, depth + 1)
+                {
+                    return Some(rows);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn insert_unmeasured(
+    fields: &mut BTreeMap<String, u64>,
+    key: &str,
+    count: u64,
+    clipped: &mut bool,
+) {
+    let Some(name) = bounded_field(Some(key)) else { return };
+    if let Some(existing) = fields.get_mut(&name) {
+        *existing = existing.saturating_add(count);
+        return;
+    }
+    if fields.len() >= SOURCE_FACT_FIELDS_MAX {
+        *clipped = true;
+        return;
+    }
+    fields.insert(name, count);
+}
+
+fn summarize_object_rows(rows: &[serde_json::Value]) -> (u64, BTreeMap<String, u64>, bool) {
+    let total_rows = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    let sample = &rows[..rows.len().min(SOURCE_FACT_ROWS_SCAN_MAX)];
+    let sample_len = u64::try_from(sample.len()).unwrap_or(u64::MAX);
+    let mut stats: BTreeMap<&str, (bool, bool, u64)> = BTreeMap::new();
+    for row in sample {
+        let Some(object) = row.as_object() else { continue };
+        for (key, value) in object {
+            let entry = stats.entry(key.as_str()).or_insert((false, false, 0));
+            if value.is_number() {
+                entry.0 = true;
+                entry.2 = entry.2.saturating_add(1);
+            } else if value.is_null() {
+                entry.1 = true;
+            } else {
+                entry.2 = entry.2.saturating_add(1);
+            }
+        }
+    }
+    let mut unmeasured = BTreeMap::new();
+    let mut clipped = rows.len() > SOURCE_FACT_ROWS_SCAN_MAX;
+    for (key, (has_number, has_null, present_non_null)) in stats {
+        if !(has_number || has_null) {
+            continue;
+        }
+        let missing = sample_len.saturating_sub(present_non_null);
+        if missing > 0 {
+            insert_unmeasured(&mut unmeasured, key, missing, &mut clipped);
+        }
+    }
+    (total_rows, unmeasured, clipped)
+}
+
+fn collect_null_fields(
+    value: &serde_json::Value,
+    prefix: &str,
+    depth: usize,
+    fields: &mut BTreeMap<String, u64>,
+    clipped: &mut bool,
+) {
+    if depth > SOURCE_FACT_SCAN_DEPTH_MAX {
+        return;
+    }
+    let Some(map) = value.as_object() else { return };
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    for key in keys {
+        let path = if prefix.is_empty() { key.to_owned() } else { format!("{prefix}.{key}") };
+        match &map[key] {
+            serde_json::Value::Null => insert_unmeasured(fields, &path, 1, clipped),
+            child @ serde_json::Value::Object(_) => {
+                collect_null_fields(child, &path, depth + 1, fields, clipped);
+            }
+            _ => (),
+        }
+    }
 }
 
 /// The final message of `role`'s latest settled turn that has one (a skipped turn has

@@ -8,10 +8,45 @@ use std::{
 use tokio::sync::broadcast;
 
 use crate::{
-    adapter_frames::RetryProgress,
+    adapter_frames::{RetryProgress, RetryState},
     budgets::LIMITS,
     fault::{FaultIds, Refusal, RefusalCode, Stage},
 };
+
+/// Latest observed retry or admission-backoff status for an active turn.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct LiveRetryStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) state: Option<RetryState>,
+    pub(crate) cause: String,
+    pub(crate) code: crate::fault::FaultCode,
+    pub(crate) stage: crate::fault::Stage,
+    pub(crate) status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_after_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_at: Option<String>,
+}
+
+impl LiveRetryStatus {
+    fn from_update(fault: &crate::fault::EngineFault, progress: &RetryProgress) -> Self {
+        Self {
+            state: progress.state,
+            cause: fault.detail.cause.clone(),
+            code: fault.detail.code,
+            stage: fault.detail.stage,
+            status: fault.detail.upstream_status,
+            attempt: progress.attempt.map(std::num::NonZeroU32::get),
+            limit: progress.limit.map(std::num::NonZeroU32::get),
+            retry_after_seconds: progress.retry_after_seconds,
+            retry_at: progress.retry_at.clone(),
+        }
+    }
+}
 
 /// Retained turn output plus one broadcast route per run, so a fast run can
 /// only lag its own subscribers (SYN-6446).
@@ -72,6 +107,7 @@ struct Feed {
 struct Active {
     after: u64,
     streams: BTreeMap<StreamKey, Prefix>,
+    retrying: Option<LiveRetryStatus>,
 }
 
 struct Prefix {
@@ -162,10 +198,22 @@ impl Update<'_> {
                     "offset":offset,"chunk":text}),
             },
             Self::Progress { label } => json!({"kind":"turn.progress","label":label}),
-            Self::Retrying { fault, progress } => json!({
-                "kind":"turn.retrying","fault":fault,
-                "attempt":progress.attempt,"limit":progress.limit
-            }),
+            Self::Retrying { fault, progress } => {
+                let mut body = json!({
+                    "kind":"turn.retrying","fault":fault,
+                    "attempt":progress.attempt,"limit":progress.limit
+                });
+                if let Some(state) = progress.state {
+                    body["state"] = json!(state);
+                }
+                if let Some(retry_after_seconds) = progress.retry_after_seconds {
+                    body["retry_after_seconds"] = json!(retry_after_seconds);
+                }
+                if let Some(retry_at) = &progress.retry_at {
+                    body["retry_at"] = json!(retry_at);
+                }
+                body
+            }
         }
     }
 }
@@ -208,6 +256,7 @@ impl LiveRetries {
             Active {
                 after,
                 streams: BTreeMap::new(),
+                retrying: None,
             },
         );
         Ok(())
@@ -218,6 +267,14 @@ impl LiveRetries {
             .active
             .remove(&(run.to_owned(), turn.to_owned()));
         Ok(())
+    }
+
+    pub(crate) fn retry_status(&self, run: &str, turn: &str) -> Result<Option<LiveRetryStatus>> {
+        let feed = self.lock()?;
+        Ok(feed
+            .active
+            .get(&(run.to_owned(), turn.to_owned()))
+            .and_then(|active| active.retrying.clone()))
     }
 
     pub(crate) fn publish(
@@ -347,8 +404,15 @@ impl Active {
             text,
         } = update
         else {
+            self.retrying = match update {
+                Update::Retrying { fault, progress } => {
+                    Some(LiveRetryStatus::from_update(fault, progress))
+                }
+                Update::Progress { .. } | Update::Chunk { .. } => None,
+            };
             return Ok(());
         };
+        self.retrying = None;
         let prefix = self.streams.entry(stream.key()).or_insert_with(|| Prefix {
             first_sequence: sequence,
             stream: (*stream).clone(),
@@ -395,11 +459,16 @@ impl Active {
             .into_iter()
             .enumerate()
             .map(|(part, streams)| {
-                let body = json!({
+                let mut body = json!({
                     "kind": "turn.live_snapshot", "run": run, "turn": turn,
                     "sequence": sequence, "terminal": false,
                     "part": part, "final": part + 1 == count, "streams": streams,
                 });
+                if part == 0
+                    && let Some(retrying) = &self.retrying
+                {
+                    body["retrying"] = json!(retrying);
+                }
                 LiveFrame {
                     after: self.after,
                     sequence,
@@ -440,8 +509,58 @@ mod tests {
         let invalid = RetryProgress {
             attempt: std::num::NonZeroU32::new(4),
             limit: std::num::NonZeroU32::new(2),
+            ..Default::default()
         };
         assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_backoff_projects_to_live_frame_snapshot_and_retry_status() -> Result<()> {
+        use crate::{adapter_frames::AdapterFrame, fault::EngineFault};
+
+        let live = LiveRetries::default();
+        let mut receiver = live.subscribe("run")?;
+        live.begin("run", "turn", 0)?;
+        let wire = r#"{"version":2,"kind":"retrying","attempt":2,"state":"admission_backoff","retry_after_seconds":24.0,"retry_at":"2026-12-09T21:56:15.000Z","fault":{"code":"rate_limit_exceeded","stage":"admission","retryable":true,"upstream_status":429,"cause":"account_rate_limited"}}"#;
+        let AdapterFrame::Retrying { fault, progress } = AdapterFrame::decode(wire.as_bytes())? else {
+            anyhow::bail!("expected retry frame");
+        };
+        progress.validate()?;
+        let fault = EngineFault::from_provider("inkling-2-mini", fault, FaultIds::turn("run", "turn"));
+        live.publish("run", "turn", 0, Update::Retrying { fault: &fault, progress })?;
+
+        let frame = receiver.try_recv()?;
+        assert_eq!(frame.body["state"].as_str(), Some("admission_backoff"));
+        assert_eq!(frame.body["retry_after_seconds"].as_f64(), Some(24.0));
+        assert_eq!(frame.body["retry_at"].as_str(), Some("2026-12-09T21:56:15.000Z"));
+        assert_eq!(frame.body["fault"]["cause"].as_str(), Some("account_rate_limited"));
+        assert_eq!(frame.body["fault"]["upstream_status"].as_u64(), Some(429));
+
+        let status = live.retry_status("run", "turn")?.context("missing retry status")?;
+        assert_eq!(status.state, Some(RetryState::AdmissionBackoff));
+        assert_eq!(status.cause, "account_rate_limited");
+        assert_eq!(status.status, Some(429));
+        assert_eq!(status.attempt, Some(2));
+        assert_eq!(status.retry_after_seconds, Some(24.0));
+        assert_eq!(status.retry_at.as_deref(), Some("2026-12-09T21:56:15.000Z"));
+
+        let (_, snapshot) = live.snapshot("run")?;
+        assert_eq!(snapshot[0].body["retrying"]["state"].as_str(), Some("admission_backoff"));
+        assert_eq!(snapshot[0].body["retrying"]["cause"].as_str(), Some("account_rate_limited"));
+        assert_eq!(
+            snapshot[0].body["retrying"]["retry_at"].as_str(),
+            Some("2026-12-09T21:56:15.000Z")
+        );
+
+        let stream = Stream::Message {
+            id: "m1".to_owned(),
+            phase: crate::adapter_frames::MessagePhase::Final,
+        };
+        live.publish("run", "turn", 0, Update::Chunk { stream: &stream, offset: 0, text: "hi" })?;
+        assert!(live.retry_status("run", "turn")?.is_none());
+        let (_, cleared) = live.snapshot("run")?;
+        assert!(cleared[0].body.get("retrying").is_none());
         Ok(())
     }
 

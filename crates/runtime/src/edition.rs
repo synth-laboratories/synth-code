@@ -54,6 +54,8 @@ pub(crate) enum EditionFeature {
     Advisor,
     /// Composition machines in a profile.
     Machines,
+    /// Explicit preview and replay of one saved review action.
+    ReviewWorkflow,
     /// Plugin packs other than `core`.
     Plugins,
     /// The `synth-swarms` dispatch provider and `swarm-dispatch` role.
@@ -74,6 +76,7 @@ impl EditionFeature {
             Self::Subagents => "subagents",
             Self::Advisor => "advisor",
             Self::Machines => "machines",
+            Self::ReviewWorkflow => "review_workflow",
             Self::Plugins => "plugins",
             Self::Swarms => "swarms",
             Self::Hillclimb => "hillclimb",
@@ -89,6 +92,7 @@ impl EditionFeature {
         match self {
             Self::Subagents | Self::Advisor => Some(SUBAGENTS_PACK),
             Self::Machines
+            | Self::ReviewWorkflow
             | Self::Plugins
             | Self::Swarms
             | Self::Hillclimb
@@ -254,6 +258,7 @@ pub(crate) const fn offers(feature: EditionFeature) -> bool {
 #[rustfmt::skip]
 pub(crate) const PUBLIC_FEATURES: &[EditionFeature] = &[
     EditionFeature::Mcp, // release:mcp
+    EditionFeature::ReviewWorkflow, // release:review_workflow
 ];
 
 /// Whether `listed` names `feature` (const: `offers` is evaluated at compile time).
@@ -274,13 +279,14 @@ const fn public_offers(feature: EditionFeature, listed: &[EditionFeature]) -> bo
 /// (beta `release/v<version>.toml`). A bundled pack is still off until a profile enables it.
 #[rustfmt::skip]
 pub(crate) const PUBLIC_BUNDLED_PACKS: &[&str] = &[
-    "containers", "core", "glyph", "harbor", "hillclimb", "jobs",
+    "containers", "core", "dspy", "gepa-ai", "glyph", "harbor", "hillclimb", "jobs", "tracepress",
+    "pressure", "tanha", // release:memory
     "subagents", // release:subagents
 ];
 
-/// First-party integrations that ship in the public wheel and journal their own sources
-/// without being plugin packs (the Rex listener's `rex-interactions` provenance).
-pub(crate) const PUBLIC_FIRST_PARTY_SOURCES: &[&str] = &["rex"];
+/// Reviewed first-party sources outside the bundled pack catalog. Paired review's
+/// downloadable package is data-only and its registration uses the owner wire.
+pub(crate) const PUBLIC_FIRST_PARTY_SOURCES: &[&str] = &["rex", "paired-review"];
 
 /// Admit a source registration owned by `plugin`: a shipped first-party integration or
 /// a reviewed bundled pack; any other pack needs the `plugins` feature.
@@ -671,6 +677,25 @@ mod gate_tests {
             crate::history_authority::build_wake(&db()?, RUN, "turn-1", "rev-1"),
             EditionFeature::BuildGateway,
         );
+        Ok(())
+    }
+
+    /// SYN-6502, SYN-6503 (I2) and H1/H6: local resource review (saved review workflow plus
+    /// local Hillclimb/Glyph operator source registration) and the newly exported `dspy`,
+    /// `gepa-ai`, and `tracepress` packs are admitted in `public-edition`, while hosted
+    /// swarms and research journal controls stay beta-only.
+    #[test]
+    fn local_resource_review_is_admitted_while_hosted_controls_stay_refused() -> Result<()> {
+        if super::PUBLIC_FEATURES.contains(&EditionFeature::ReviewWorkflow) {
+            super::require(Some(RUN), EditionFeature::ReviewWorkflow)?;
+        }
+        super::require_source_plugin(RUN, "hillclimb")?;
+        super::require_source_plugin(RUN, "glyph")?;
+        for pack in ["dspy", "gepa-ai", "tracepress"] {
+            super::require_bundled_pack(RUN, pack)?;
+        }
+        refused(super::require(Some(RUN), EditionFeature::Swarms), EditionFeature::Swarms);
+        refused(super::require(Some(RUN), EditionFeature::Research), EditionFeature::Research);
         Ok(())
     }
 }

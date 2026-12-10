@@ -16,13 +16,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import Enum
+from hashlib import sha256
 from pathlib import Path
 
 from . import ui_trace
-from .approval_errors import ApprovalFailed, DecisionStage
+from .approval_errors import ApprovalFailed, DELIVERY_UNCERTAIN_LEAD, DecisionStage, DeliveryState
 from .approval_marks import CardFault, has_hidden, visible
 from .cells import cell_width, fit_cells, sanitize_text, wrap_cells
 from .client import Rejected
+from .edition import BUILD_EDITION, auto_approve_available
 from .limits import LIMITS
 from .wire import IDENTIFIER_MAX, WireError, WireFault, ident, opt_text
 
@@ -32,15 +34,21 @@ DECISIONS_MAX = LIMITS.approval_decisions_shown
 OWNER = "local owner"
 YOLO_ACTOR = "yolo policy"
 CARD_TITLE = "Approval required"
+APPROVED_AWAITING_APPLY_TITLE = "Approved · awaiting apply"
+DELIVERY_UNCERTAIN_TITLE = DELIVERY_UNCERTAIN_LEAD
 _GLYPH_MOUNT = "glyph_mount"
 _HILLCLIMB_LAUNCH = "hillclimb_launch"
 _WORKSPACE_EVALUATE = "workspace_evaluate"
+_WORKSPACE_COMPARE = "workspace_compare"
 _ENABLE_PACK = "enable_pack"
+_SCRIPT_LAUNCH = "script_launch"  # lane:scriptlaunch SYN-6629
 _RESEARCH_APPROVALS = {
     _HILLCLIMB_LAUNCH: "paid spend",
     _GLYPH_MOUNT: "mount panel",
     _WORKSPACE_EVALUATE: "evaluate policy",
+    _WORKSPACE_COMPARE: "compare local policies",
     _ENABLE_PACK: "enable pack",
+    _SCRIPT_LAUNCH: "run script",
 }
 # The files a workspace evaluation pins, in the order the card lists them (src/approval_summary.rs).
 _EVALUATE_INPUTS = (("policy.py", "policy_sha256"), ("evaluate.py", "evaluator_sha256"), ("task.json", "task_sha256"))
@@ -53,14 +61,20 @@ _SYNTHETIC_TARGETS = {
     "mcp-call": "MCP write",
     "agent-profile": "Agent profile change",
     "monitor-probe": "Monitor probe",
+    "script-launch": "Script launch",
 }
 _SYNTHETIC_TARGET_RE = re.compile(
-    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe)-[0-9a-f]{16,64}\.json$"
+    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe|script-launch)-[0-9a-f]{16,64}\.json$"
 )
 # Hex digits of a pinned SHA-256 the preview shows; `v details` shows the whole value.
 HASH_SHOWN = LIMITS.approval_hash_chars_shown
 # Card keys, always on the card (SYN-6441 / SYN-6358): what `v` does next is in its label.
 KEYS = "a approve · d deny"
+# Pre-dispatch approved card: owner already approved; native deny remains valid before dispatch.
+APPLY_KEYS = "a apply · d deny"
+# SYN-6659: approve and keep approving for the rest of this runtime process. `t` names the
+# card's tool; `!` approves every later card and says so. Neither sits next to `a` or `d`.
+GRANT_ALL_LABEL = "session auto-approve-dangerously"
 FAULT_KEYS = "d deny · approve disabled"
 VIEW_DETAILS = "v details"
 VIEW_NEXT = "v next page"
@@ -105,11 +119,65 @@ _LEGACY_KINDS = {
     "approval.closed": "Approval closed",
 }
 
+class OwnerDecision(Enum):
+    """Owner's durable authorization decision, separate from delivery progress."""
+
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    DENIED = "denied"
+
+
+class DeliveryPhase(Enum):
+    """Effect delivery progress projected independently of `OwnerDecision`."""
+
+    AWAITING_DECISION = "awaiting_decision"
+    AWAITING_APPLY = "awaiting_apply"
+    DISPATCHING = "dispatching"
+    IN_DOUBT = "in_doubt"
+    SUCCEEDED = "succeeded"
+    REFUSED = "refused"
+    DENIED = "denied"
+
+
+_PHASE_DECISION = {
+    "proposed": OwnerDecision.PROPOSED,
+    "approved": OwnerDecision.APPROVED,
+    "claimed": OwnerDecision.APPROVED,
+    "dispatching": OwnerDecision.APPROVED,
+    "in_doubt": OwnerDecision.APPROVED,
+    "succeeded": OwnerDecision.APPROVED,
+    "refused": OwnerDecision.APPROVED,
+    "denied": OwnerDecision.DENIED,
+}
+_PHASE_DELIVERY = {
+    "proposed": DeliveryPhase.AWAITING_DECISION,
+    "approved": DeliveryPhase.AWAITING_APPLY,
+    "claimed": DeliveryPhase.AWAITING_APPLY,
+    "dispatching": DeliveryPhase.DISPATCHING,
+    "in_doubt": DeliveryPhase.IN_DOUBT,
+    "succeeded": DeliveryPhase.SUCCEEDED,
+    "refused": DeliveryPhase.REFUSED,
+    "denied": DeliveryPhase.DENIED,
+}
 # Every phase the engine records (crates/engine-core/src/lifecycle/delivery.rs EffectPhase).
 _DECIDABLE_PHASES = frozenset({"proposed", "approved"})
-_KNOWN_PHASES = _DECIDABLE_PHASES | {
-    "denied", "claimed", "dispatching", "succeeded", "refused", "in_doubt",
+_UNCERTAIN_PHASES = frozenset({"dispatching", "in_doubt"})
+_QUEUED_PHASES = _DECIDABLE_PHASES | {"claimed"} | _UNCERTAIN_PHASES
+_KNOWN_PHASES = _QUEUED_PHASES | {"denied", "succeeded", "refused"}
+_OUTCOME_STATES = {
+    "complete": DeliveryState.SUCCEEDED.value,
+    "unknown": DeliveryState.DELIVERY_UNCERTAIN.value,
+    "approved": DeliveryState.APPROVED.value,
+    "denied": DeliveryState.DENIED.value,
 }
+
+
+def _opt_nonempty(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _opt_nonneg_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 CONTROL_FLAG = "contains control characters"
 # Named placeholders for preview fields of the wrong wire type: never `str()` a non-string.
 UNREADABLE_NAME = "(unreadable file name)"
@@ -133,6 +201,7 @@ class PendingEffect:
     action: str | None
     turn: str | None
     fault: CardFault | None
+    operation: str | None = None
 
 
 def _pending_entry(entry: object, at: str) -> PendingEffect:
@@ -147,6 +216,7 @@ def _pending_entry(entry: object, at: str) -> PendingEffect:
         turn = opt_text(entry, "turn", f"{at}.turn")
     except WireError:
         return PendingEffect(effect, None, None, None, CardFault.MALFORMED_SOURCE)
+    operation = _opt_nonempty(entry.get("op_id")) or _opt_nonempty(entry.get("operation")) or _opt_nonempty(entry.get("operation_id"))
     return PendingEffect(
         effect,
         None if tool == _PLACEHOLDER_TOOL else tool,
@@ -155,6 +225,7 @@ def _pending_entry(entry: object, at: str) -> PendingEffect:
         else None,
         turn,
         None,
+        operation,
     )
 
 
@@ -190,6 +261,27 @@ class ApprovalKey(Enum):
     APPROVE = "a"
     DENY = "d"
     VIEW = "v"
+    GRANT_TOOL = "t"
+    GRANT_ALL = "!"
+
+
+class ApprovalScope(Enum):
+    """What one approval also allows for the rest of this runtime process (SYN-6659)."""
+
+    ONCE = "once"
+    TOOL = "tool"
+    ALL = "all"
+
+
+_KEY_SCOPE = {ApprovalKey.GRANT_TOOL: ApprovalScope.TOOL, ApprovalKey.GRANT_ALL: ApprovalScope.ALL}
+
+
+def grant_keys(tool: str | None) -> tuple[str, ...]:
+    """The card's grant keys, widest first, or none where this edition has no auto-approve."""
+    if not auto_approve_available(BUILD_EDITION):
+        return ()
+    tool = tool or "this tool"
+    return (f"t auto-approve {tool} · ! {GRANT_ALL_LABEL}", f"t auto {tool} · ! auto all")
 
 
 class ApprovalStale(ValueError):
@@ -242,6 +334,9 @@ class ApprovalCard:
     source_turn: str | None = None
     fault: CardFault | None = None
     panel_name: str | None = None
+    restore_sha256: str | None = None
+    operation: str | None = None
+    cursor: int | None = None
 
     @classmethod
     def from_preview(
@@ -252,6 +347,7 @@ class ApprovalCard:
         source_action: str | None = None,
         source_turn: str | None = None,
         source_fault: CardFault | None = None,
+        source_operation: str | None = None,
     ) -> ApprovalCard:
         """Validate DATA; anything malformed becomes a typed `fault`, never a crash or a drop."""
         name, phase, digest = data["name"], data["phase"], data["digest"]
@@ -273,6 +369,16 @@ class ApprovalCard:
             phase, fault = UNREADABLE_PHASE, CardFault.UNKNOWN_PHASE
         elif phase not in _KNOWN_PHASES:
             phase, fault = visible(phase[:IDENTIFIER_MAX]), CardFault.UNKNOWN_PHASE
+        restore = data.get("restore_sha256")
+        if not isinstance(restore, str) or restore != sha256(content.encode()).hexdigest():
+            restore = None
+        operation = (
+            _opt_nonempty(data.get("op_id"))
+            or _opt_nonempty(data.get("operation"))
+            or _opt_nonempty(data.get("operation_id"))
+            or source_operation
+        )
+        cursor = _opt_nonneg_int(data.get("cursor"))
         return cls(
             effect=effect,
             path=name,
@@ -284,12 +390,32 @@ class ApprovalCard:
             source_action=source_action,
             source_turn=source_turn,
             fault=fault,
+            restore_sha256=restore,
+            operation=operation,
+            cursor=cursor,
         )
 
     @property
+    def owner_decision(self) -> OwnerDecision | None:
+        return _PHASE_DECISION.get(self.phase)
+
+    @property
+    def delivery_phase(self) -> DeliveryPhase | None:
+        return _PHASE_DELIVERY.get(self.phase)
+
+    @property
+    def heading(self) -> str:
+        if self.fault is None:
+            if self.delivery_phase is DeliveryPhase.AWAITING_APPLY:
+                return APPROVED_AWAITING_APPLY_TITLE
+            if self.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
+                return DELIVERY_UNCERTAIN_TITLE
+        return CARD_TITLE
+
+    @property
     def queued(self) -> bool:
-        """Shown in the queue: decidable, or faulted (a typed card the owner must see)."""
-        return self.fault is not None or self.phase in _DECIDABLE_PHASES
+        """Shown in the queue: decidable, awaiting apply, delivery uncertain, or faulted."""
+        return self.fault is not None or self.phase in _QUEUED_PHASES
 
     @property
     def creates(self) -> bool:
@@ -315,6 +441,8 @@ class ApprovalCard:
             return READ_EXTERNAL_LABEL
         if self.source_action in _RESEARCH_APPROVALS:
             return _RESEARCH_APPROVALS[self.source_action]
+        if self.restore_sha256 is not None:
+            return "restore revision"
         return "create" if self.creates else "replace"
 
     @property
@@ -343,7 +471,12 @@ class ApprovalCard:
         if self.source_action == _READ_EXTERNAL:
             return read_external_lines(self.content)
         if self.before is None:
-            return [visible(line) for line in self.content.split("\n")]
+            proposed = [visible(line) for line in self.content.split("\n")]
+            if self.source_action == _REPLACE:
+                return ["Original revision unavailable", *proposed]
+            return proposed
+        if self.before == self.content:
+            return ["No changes to the original revision"]
         return [
             visible(line)
             for line in difflib.unified_diff(
@@ -377,16 +510,22 @@ class ApprovalCard:
         flag = f" · {CONTROL_FLAG}" if self.hidden else ""
         if self.fault is None and self.source_action == _WORKSPACE_EVALUATE:
             return evaluate_summary(self.content) + flag
+        if self.fault is None and self.source_action == _WORKSPACE_COMPARE:
+            return "Compare local policies on development and holdout" + flag
         if self.fault is None and self.source_action == _HILLCLIMB_LAUNCH:
             return launch_summary(self.content) + flag
         if self.fault is None and self.source_action == _GLYPH_MOUNT:
             return glyph_mount_summary(self.panel_name) + flag
         if self.fault is None and self.source_action == _ENABLE_PACK:
             return enable_pack_summary(self.content) + flag
+        if self.fault is None and self.source_action == _SCRIPT_LAUNCH:
+            return script_launch_summary(self.content) + flag
         if self.fault is None and self.source_action == _MCP_CALL:
             return mcp_call_summary(self.content) + flag
         if self.fault is None and self.source_action == _READ_EXTERNAL:
             return read_external_summary(self.content) + flag
+        if self.fault is None and self.restore_sha256 is not None:
+            return f"{visible(self.path)} · sha256 {self.restore_sha256[:HASH_SHOWN]}…{flag}"
         return f"{visible(self.panel_name or self.path)} · {self.size}{flag}"
 
     def preview_hunks(self, width: int | None = None) -> list[ChangeHunk] | None:
@@ -404,6 +543,21 @@ class ApprovalCard:
             pinned = [(name, self.argument(field)) for name, field in _EVALUATE_INPUTS]
             if all(digest is not None for _, digest in pinned):
                 return [visible(f"{name} · sha256 {digest[:HASH_SHOWN]}…") for name, digest in pinned]
+        if self.fault is None and self.source_action == _WORKSPACE_COMPARE:
+            try:
+                scope = json.loads(self.content)["arguments"]
+                limits = ("development_pairs", "heldout_pairs", "max_trials", "max_wall_seconds")
+                if scope["max_cost_usd_micros"] == 0 and all(type(scope[key]) is int for key in limits):
+                    return [
+                        f"Development {scope['development_pairs']} pairs · holdout {scope['heldout_pairs']} pairs",
+                        f"Max {scope['max_trials']} trials · {scope['max_wall_seconds']} s · $0",
+                        *[visible(f"{label} · sha256 {digest[:HASH_SHOWN]}…") for label, key in (
+                            ("Baseline", "baseline_sha256"), ("Candidate", "candidate_sha256"),
+                            ("Evaluator", "evaluator_sha256"),
+                        ) if (digest := self.argument(key)) is not None],
+                    ]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
         if (
             self.fault is None
             and self.source_action == _GLYPH_MOUNT
@@ -420,6 +574,12 @@ class ApprovalCard:
             self.fault is None
             and self.source_action == _MCP_CALL
             and (lines := _mcp_call_preview(self.content)) is not None
+        ):
+            return lines
+        if (
+            self.fault is None
+            and self.source_action == _SCRIPT_LAUNCH
+            and (lines := script_launch_preview(self.content)) is not None
         ):
             return lines
         if self.fault is None and self.source_action == _ENABLE_PACK:
@@ -561,10 +721,68 @@ def _glyph_mount_preview(content: str, panel_name: str | None) -> list[str] | No
         header_parts.append(f"View: {panel_name}")
     lines = [visible(" · ".join(header_parts))]
     arguments = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+    if criterion := arguments.get("review_criterion"):
+        lines.append(visible(f"Review criterion · {criterion}"))
+    if isinstance(checks := arguments.get("review_checks"), dict):
+        if checks.get("positive_mean_gain"):
+            lines.append(visible("Require positive mean reward gain"))
+        lines.append(visible(f"Preserve every incumbent {checks.get('preserve_achievement')}"))
+        if checks.get("positive_ci_lower_bound"):
+            lines.append(visible("Require reported 95% lower bound above zero"))
     for label, field in _GLYPH_MOUNT_INPUTS:
         digest = arguments.get(field)
         if isinstance(digest, str) and digest:
             lines.append(visible(f"{label} · sha256 {digest[:HASH_SHOWN]}…"))
+    return lines
+
+
+def _script_launch_arguments(content: str) -> tuple[dict, dict] | None:
+    body = _json_dict(content)
+    arguments = body.get("arguments") if body is not None else None
+    if not isinstance(arguments, dict):
+        return None
+    presence = body.get("presence") if isinstance(body.get("presence"), dict) else {}
+    return arguments, presence
+
+
+def script_launch_summary(content: str) -> str:
+    """A `script_launch` card's first line: the launch name, its network and its clock."""
+    parsed = _script_launch_arguments(content)
+    if parsed is None:
+        return "Script launch"
+    arguments, _ = parsed
+    network = "network: on" if arguments.get("network") is True else "network: off"
+    install = " · installs packages from PyPI" if arguments.get("packages") else ""
+    return visible(f"Run script {arguments.get('name')} · {network}{install} · ≤{arguments.get('timeout_seconds')}s")
+
+
+def script_launch_preview(content: str) -> list[str] | None:
+    """Everything the approval pins: script and inputs by digest, network, credentials by name
+    and source with presence (never a value), packages and the clock (SYN-6629)."""
+    parsed = _script_launch_arguments(content)
+    if parsed is None:
+        return None
+    arguments, presence = parsed
+    lines = [visible("network: on" if arguments.get("network") is True else "network: off")]
+    script, digest = arguments.get("script"), arguments.get("script_sha256")
+    if isinstance(script, str) and isinstance(digest, str):
+        lines.append(visible(f"script · {script} · sha256 {digest[:HASH_SHOWN]}…"))
+    for entry in arguments.get("inputs") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str) and isinstance(entry.get("sha256"), str):
+            lines.append(visible(f"input · {entry['path']} · sha256 {entry['sha256'][:HASH_SHOWN]}…"))
+    for entry in arguments.get("credentials") or []:
+        if not isinstance(entry, dict) or not isinstance(source := entry.get("source"), dict):
+            continue
+        where = "env" if source.get("type") == "env" else f"dotenv {source.get('path')}"
+        state = presence.get(entry.get("name"), "unknown")
+        lines.append(visible(f"credential · {entry.get('name')} · {where} · value: {state}"))
+    packages = arguments.get("packages") or []
+    if packages:
+        # The worker installs these on the host with network, whatever the script's own flag says.
+        lines.append(visible(f"packages · {', '.join(map(str, packages))} · installs packages from PyPI"))
+    else:
+        lines.append(visible("packages · none"))
+    lines.append(visible(f"timeout · {arguments.get('timeout_seconds')}s"))
     return lines
 
 
@@ -589,6 +807,10 @@ def _hillclimb_launch_preview(content: str, spend_cap: str | None) -> list[str] 
         lines.append(visible(f"request · sha256 {request_sha[:HASH_SHOWN]}…"))
     if spend_cap:
         lines.append(visible(f"Spend cap: {spend_cap}"))
+    review = body.get("review")
+    if isinstance(review, dict) and all(isinstance(review.get(key), str) for key in ("episode", "source", "run")) and type(review.get("event")) is int:
+        lines.append(visible(f"Episode · {review['episode']}"))
+        lines.append(visible(f"Evidence · {review['source']} · fact {review['event']} · run {review['run']}"))
     return lines
 
 
@@ -698,12 +920,18 @@ def launch_summary(content: str, *, lane_offered: Callable[[], bool] = _build_la
     arguments = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
     algorithm = arguments.get("algorithm")
     request = arguments.get("request")
+    if algorithm in ("ar-single", "ar-swarm"):
+        lane_offered = _no_build_lane
     parts = [
         f"{algorithm.upper() if isinstance(algorithm, str) else 'Hillclimb'} launch",
         *([request] if isinstance(request, str) else []),
         *_pack_disclosures(body.get("pack"), lane_offered),
     ]
     return visible(" · ".join(parts))
+
+
+def _no_build_lane() -> bool:
+    return False
 
 
 def mcp_call_summary(content: str) -> str:
@@ -1028,6 +1256,26 @@ class CardPaint:
     next_reveals: bool
 
 
+def _card_action_candidates(card: ApprovalCard, action: str) -> list[str]:
+    views = (action, _VIEW_SHORT[action])
+    if card.fault is not None:
+        return [f"{FAULT_KEYS} · {view}" for view in views]
+    if card.delivery_phase is DeliveryPhase.AWAITING_APPLY:
+        return [f"{APPLY_KEYS} · {view}" for view in views]
+    if card.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
+        locators = (
+            (f"reconciling · op {card.operation}", f"reconciling · op {card.operation[:HASH_SHOWN]}")
+            if card.operation
+            else (f"reconciling · effect {card.effect}", f"reconciling · {card.effect[:HASH_SHOWN]}")
+        )
+        return [f"{locator} · {view}" for locator in locators for view in views] + list(locators)
+    grants = grant_keys(card.source_tool)
+    return [
+        *(f"{KEYS} · {grant} · {view}" for grant in grants for view in views),
+        *(f"{KEYS} · {view}" for view in views),
+    ]
+
+
 def paint_card(
     card: ApprovalCard,
     width: int,
@@ -1036,6 +1284,7 @@ def paint_card(
     position: tuple[int, int] = (1, 1),
     full: bool = False,
     page: int = 0,
+    heading: str | None = None,
 ) -> CardPaint:
     """Paint CARD into at most HEIGHT rows of at most WIDTH columns.
 
@@ -1047,7 +1296,8 @@ def paint_card(
     digest = card.digest[:12]
     effect_room = width - len(digest) - 3
     identity = f"{_clip(card.effect, effect_room)} · {digest}" if effect_room > 0 else digest
-    title = f"{CARD_TITLE} · {card.tool} · {card.action_label} · {index}/{total}"
+    resolved_heading = card.heading if heading is None else heading
+    title = f"{resolved_heading} · {card.tool} · {card.action_label} · {index}/{total}"
     spend = card.spend_cap
     # The summary wraps rather than clips: it is the line the owner decides on.
     # A file card's line is its path and size (the diff headers repeat the path) and clips.
@@ -1094,10 +1344,8 @@ def paint_card(
                 f"… {after} more{_hidden_hunks(hunks, len(window), brief=True)} · {action}",
             ]
         window = [*window, next((row for row in candidates if cell_width(row) <= width), candidates[-1])]
-    keys = KEYS if card.fault is None else FAULT_KEYS
-    hint = f"{keys} · {action}"
-    if cell_width(hint) > width:
-        hint = f"{keys} · {_VIEW_SHORT[action]}"
+    candidates = _card_action_candidates(card, action)
+    hint = next((row for row in candidates if cell_width(row) <= width), candidates[-1])
     rows = [*header, *window, hint][: max(height, 0)]
     if height and rows[-1] != hint:
         rows[-1] = hint
@@ -1157,7 +1405,7 @@ class ApprovalQueue:
             for pending in read_pending(view):
                 card = ApprovalCard.from_preview(
                     pending.effect, client.send("preview", effect=pending.effect),
-                    pending.tool, pending.action, pending.turn, pending.fault)
+                    pending.tool, pending.action, pending.turn, pending.fault, pending.operation)
                 if card.queued:
                     if workspace is not None and card.fault is None and card.source_action == "glyph_mount":
                         card = replace(card, panel_name=_glyph_panel_name(card, workspace))
@@ -1177,23 +1425,39 @@ class ApprovalQueue:
             return f"{DECIDING_LABEL[self.deciding.verdict]} · {self.deciding.path}"
         if not self.cards:
             return ""
+        focused = self.cards[0]
+        if focused.fault is None:
+            if focused.delivery_phase is DeliveryPhase.AWAITING_APPLY:
+                return f"approved · awaiting apply (1 of {len(self.cards)})"
+            if focused.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
+                return f"approved · delivery uncertain (1 of {len(self.cards)})"
         return f"waiting for your approval (1 of {len(self.cards)})"
 
     def waiting_label(self, turn: str) -> str:
         for card in self.cards:
             if card.source_turn == turn and card.phase == "proposed":
+                if self.applying_decision(turn):
+                    return ""
                 return (
                     "Waiting for spend approval"
                     if card.source_action == _HILLCLIMB_LAUNCH else "Waiting for approval"
                 )
         return ""
 
-    def render(self, width: int, height: int) -> list[str]:
+    def applying_decision(self, turn: str) -> bool:
+        return self.deciding is not None and self.deciding.source_turn == turn
+
+    def render(self, width: int, height: int, *, draft_active: bool = False) -> list[str]:
         card = self.focused
         if card is None:
             return []
+        deciding = self.deciding
+        if deciding is not None and (deciding.effect, deciding.digest) != (card.effect, card.digest):
+            deciding = None
+        heading = DECIDING_LABEL[deciding.verdict] if deciding is not None else card.heading
         paint = paint_card(
-            card, width, height, position=(1, len(self.cards)), full=self.full, page=self.page
+            card, width, height, position=(1, len(self.cards)), full=self.full, page=self.page,
+            heading=heading,
         )
         self.pages = paint.pages
         self.identity_row = paint.identity_row
@@ -1201,9 +1465,10 @@ class ApprovalQueue:
                       summary_shown=paint.summary_shown, hidden_lines=paint.hidden_lines,
                       next_reveals=paint.next_reveals)
         rows = paint.rows
-        deciding = self.deciding
-        if rows and deciding is not None and (deciding.effect, deciding.digest) == (card.effect, card.digest):
-            rows[-1] = _clip(f"{DECIDING_LABEL[deciding.verdict]} · keys wait for the daemon", width)
+        if rows and deciding is not None:
+            rows[-1] = _clip("Applying decision", width)
+        elif rows and draft_active:
+            rows[-1] = _clip("Draft active · approval keys paused", width)
         return rows
 
     def painted_binding(self, rows: list[str]) -> tuple[str, str] | None:
@@ -1244,7 +1509,7 @@ class ApprovalQueue:
         except ValueError:
             return None
         if self.deciding is not None:
-            return f"{DECIDING_LABEL[self.deciding.verdict]} · {self.deciding.path} · wait for the daemon"
+            return f"{DECIDING_LABEL[self.deciding.verdict]} · {self.deciding.path} · Applying decision"
         if choice is ApprovalKey.VIEW:
             # Preview → details page 1 → … → last page → preview: `v` does what the card says.
             if not self.full:
@@ -1254,8 +1519,16 @@ class ApprovalQueue:
             else:
                 self.full, self.page = False, 0
             return None
-        verdict = Verdict.APPROVE if choice is ApprovalKey.APPROVE else Verdict.DENY
-        self.deciding = DecisionRequest(card.effect, card.digest, card.path, verdict)
+        if card.fault is None and card.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
+            return f"{DELIVERY_UNCERTAIN_TITLE} · {card.operation or card.effect}"
+        verdict = Verdict.DENY if choice is ApprovalKey.DENY else Verdict.APPROVE
+        scope = _KEY_SCOPE.get(choice, ApprovalScope.ONCE)
+        if scope is not ApprovalScope.ONCE and (
+            not auto_approve_available(BUILD_EDITION)
+            or (card.fault is None and card.delivery_phase is DeliveryPhase.AWAITING_APPLY)
+        ):
+            return None
+        self.deciding = DecisionRequest(card.effect, card.digest, card.path, verdict, card.source_turn, scope)
         return self.deciding
 
     def settle(self, request: DecisionRequest, result: DecisionResult) -> str:
@@ -1281,7 +1554,15 @@ class ApprovalQueue:
                 self.full, self.page = False, 0
             return str(result)
         if isinstance(result, ApprovalFailed):
-            # The card stays: the owner can retry, deny, or read why.
+            if result.uncertain and index is not None:
+                card = self.cards[index]
+                self.cards[index] = replace(
+                    card,
+                    phase="in_doubt",
+                    operation=result.operation_id or card.operation,
+                    cursor=result.cursor if result.cursor is not None else card.cursor,
+                )
+            # The card stays: the owner can reconcile, apply, deny, or inspect why.
             return str(result)
         if index is not None:
             self.cards.pop(index)
@@ -1306,11 +1587,89 @@ class DecisionRequest:
     digest: str
     path: str
     verdict: Verdict
+    source_turn: str | None = None
+    scope: ApprovalScope = ApprovalScope.ONCE
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionReceipt:
+    """Structured delivery receipt extracted from the daemon's `execute` reply."""
+
+    effect_id: str
+    delivery_state: str
+    operation_id: str | None = None
+    run_id: str | None = None
+    stream_id: str | None = None
+    seq: int | None = None
+    status: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "effect_id": self.effect_id,
+            "delivery_state": self.delivery_state,
+            "operation_id": self.operation_id,
+            "run_id": self.run_id,
+            "stream_id": self.stream_id,
+        }
+        if self.seq is not None:
+            data["seq"] = self.seq
+        if self.status is not None:
+            data["status"] = self.status
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalOutcome:
+    """Display text alongside the structured native delivery receipt when present."""
+
+    message: str
+    receipt: ExecutionReceipt | None = None
+
+
+class ApprovalMessage(str):
+    """Display string returned by `approve()` with `.receipt` attached compatibly."""
+
+    receipt: ExecutionReceipt | None
+
+    def __new__(cls, message: str, receipt: ExecutionReceipt | None = None) -> ApprovalMessage:
+        value = super().__new__(cls, message)
+        value.receipt = receipt
+        return value
+
+    @property
+    def message(self) -> str:
+        return str(self)
+
+
+def _execution_receipt(effect: str, card: ApprovalCard, reply: object) -> ExecutionReceipt | None:
+    if not isinstance(reply, Mapping):
+        return None
+    raw_outcome = reply.get("outcome")
+    delivery_state = _OUTCOME_STATES.get(raw_outcome) if isinstance(raw_outcome, str) else None
+    if delivery_state is None:
+        return None
+    raw_output = reply.get("output")
+    output = raw_output if isinstance(raw_output, Mapping) else {}
+    return ExecutionReceipt(
+        effect_id=effect,
+        delivery_state=delivery_state,
+        operation_id=(
+            _opt_nonempty(reply.get("op_id"))
+            or _opt_nonempty(output.get("job"))
+            or _opt_nonempty(output.get("operation_id"))
+            or card.operation
+        ),
+        run_id=_opt_nonempty(output.get("run_id")),
+        stream_id=_opt_nonempty(output.get("stream")) or _opt_nonempty(output.get("stream_id")),
+        seq=_opt_nonneg_int(reply.get("seq")),
+        status=_opt_nonempty(output.get("status")),
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class Decided:
     message: str
+    receipt: ExecutionReceipt | None = None
 
 
 DecisionResult = Decided | ApprovalStale | ApprovalFailed
@@ -1321,9 +1680,11 @@ def run_decision(client, request: DecisionRequest) -> DecisionResult:
 
     Transport faults outside the decision's own stages still raise, for `UiJob` to classify.
     """
-    decide = approve if request.verdict is Verdict.APPROVE else deny
     try:
-        return Decided(decide(client, request.effect, request.digest))
+        if request.verdict is Verdict.APPROVE:
+            outcome = approve_with_receipt(client, request.effect, request.digest, request.scope)
+            return Decided(outcome.message, outcome.receipt)
+        return Decided(deny(client, request.effect, request.digest))
     except (ApprovalStale, ApprovalFailed) as refused:
         return refused
 
@@ -1331,38 +1692,117 @@ def run_decision(client, request: DecisionRequest) -> DecisionResult:
 _DAEMON_ERRORS = (Rejected, OSError)
 
 
-def _send(client, stage: DecisionStage, path: str, op: str, **fields):
+def _send(
+    client,
+    stage: DecisionStage,
+    path: str,
+    op: str,
+    *,
+    effect_id: str | None = None,
+    operation_id: str | None = None,
+    cursor: int | None = None,
+    **fields,
+):
     try:
         return client.send(op, **fields)
     except _DAEMON_ERRORS as error:
-        raise ApprovalFailed.from_error(stage, path, error) from error
+        raise ApprovalFailed.from_error(
+            stage,
+            path,
+            error,
+            effect_id=effect_id,
+            operation_id=operation_id,
+            cursor=cursor,
+        ) from error
 
 
 def _current(client, effect: str, shown: str) -> ApprovalCard:
-    data = _send(client, DecisionStage.CHECK, effect, "preview", effect=effect)
+    data = _send(client, DecisionStage.CHECK, effect, "preview", effect_id=effect, effect=effect)
     try:
         card = ApprovalCard.from_preview(effect, data)
     except (KeyError, TypeError) as error:
-        raise ApprovalFailed(DecisionStage.CHECK, "malformed_preview", effect, repr(error)) from error
+        raise ApprovalFailed(
+            DecisionStage.CHECK, "malformed_preview", effect, repr(error), effect_id=effect
+        ) from error
     if card.digest != shown:
         raise ApprovalStale(card, shown)
     return card
 
 
-def approve(client, effect: str, shown: str) -> str:
-    """Approve EFFECT only if its digest still matches SHOWN, then apply it.
-
-    An effect already `approved` (a previous execute failed) only retries the execute.
-    """
+def approve_with_receipt(
+    client, effect: str, shown: str, scope: ApprovalScope = ApprovalScope.ONCE
+) -> ApprovalOutcome:
+    """Approve EFFECT only if its digest still matches SHOWN, apply it, and retain its receipt."""
     card = _current(client, effect, shown)
     label = effect_target_label(card.path) or card.path
     if card.fault is not None:
-        raise ApprovalFailed(DecisionStage.APPROVE, card.fault.value, label,
-                             "the proposal is unrecognised; deny it instead")
-    if card.phase != "approved":
-        _send(client, DecisionStage.APPROVE, label, "approve", effect=effect, digest=shown)
-    _send(client, DecisionStage.EXECUTE, label, "execute", effect=effect)
-    return f"Approved · {label} · by {OWNER}"
+        raise ApprovalFailed(
+            DecisionStage.APPROVE,
+            card.fault.value,
+            label,
+            "the proposal is unrecognised; deny it instead",
+            effect_id=effect,
+        )
+    granted = None
+    if card.phase != "approved" or scope is not ApprovalScope.ONCE:
+        # An older runtime refuses unknown fields: send the scope only when it widens.
+        fields = {} if scope is ApprovalScope.ONCE else {"scope": scope.value}
+        reply = _send(
+            client,
+            DecisionStage.APPROVE,
+            label,
+            "approve",
+            effect_id=effect,
+            operation_id=card.operation,
+            cursor=card.cursor,
+            effect=effect,
+            digest=shown,
+            **fields,
+        )
+        granted = reply.get("grant") if isinstance(reply, dict) else None
+    executed = _send(
+        client,
+        DecisionStage.EXECUTE,
+        label,
+        "execute",
+        effect_id=effect,
+        operation_id=card.operation,
+        cursor=card.cursor,
+        effect=effect,
+    )
+    receipt = _execution_receipt(effect, card, executed)
+    if receipt is not None and receipt.delivery_state == DeliveryState.DELIVERY_UNCERTAIN.value:
+        locator = f" · op {receipt.operation_id}" if receipt.operation_id else ""
+        message = f"{DELIVERY_UNCERTAIN_TITLE} · {label} · effect {effect}{locator}"
+        return ApprovalOutcome(message, receipt)
+    message = f"Approved · {label} · by {OWNER}"
+    if granted:
+        message += f" · {grant_line(granted)} · /approvals stop"
+    return ApprovalOutcome(message, receipt)
+
+
+def approve(client, effect: str, shown: str, scope: ApprovalScope = ApprovalScope.ONCE) -> ApprovalMessage:
+    """Approve EFFECT only if its digest still matches SHOWN, then apply it.
+
+    Returns an `ApprovalMessage` (`str` subclass) carrying the display text and `.receipt`
+    (`ExecutionReceipt | None`). An effect already `approved` only calls `execute`.
+    """
+    outcome = approve_with_receipt(client, effect, shown, scope)
+    return ApprovalMessage(outcome.message, outcome.receipt)
+
+
+def grant_line(grant: Mapping[str, object]) -> str:
+    """How a grant in force reads: `Auto-approving create_file` or `Auto-approving everything`."""
+    if grant.get("rule") == "tool":
+        return f"Auto-approving {grant.get('tool')} this session"
+    return "Auto-approving everything this session"
+
+
+def clear_grants(client) -> str:
+    """End every session approval grant for this run; later cards wait for the owner again."""
+    cleared = _send(client, DecisionStage.APPROVE, "grants", "clear_grants")
+    count = cleared.get("cleared", 0) if isinstance(cleared, dict) else 0
+    return "Auto-approval stopped · cards wait for you again" if count else "No auto-approval was on"
 
 
 def deny(client, effect: str, shown: str) -> str:
@@ -1371,7 +1811,17 @@ def deny(client, effect: str, shown: str) -> str:
     if not shown:
         raise ApprovalFailed(DecisionStage.DENY, CardFault.MALFORMED_DIGEST.value, label,
                              "no digest to deny against; see /approvals")
-    _send(client, DecisionStage.DENY, label, "deny", effect=effect, digest=shown)
+    _send(
+        client,
+        DecisionStage.DENY,
+        label,
+        "deny",
+        effect_id=effect,
+        operation_id=card.operation,
+        cursor=card.cursor,
+        effect=effect,
+        digest=shown,
+    )
     return f"Denied · {label} · by {OWNER}"
 
 
@@ -1466,11 +1916,18 @@ def decisions(events, targets: dict[str, str] | None = None) -> list[Decision]:
     return [found for event in events if (found := decision(event, targets))]
 
 
-def listing(client, events=()) -> dict:
+def listing(client, events=(), *, include_effect_state: bool = False) -> dict:
     """Pending cards plus recent decisions, as plain data for text or JSON."""
     queue = ApprovalQueue()
     queue.sync(client)
+    grants = client.send("owner_view").get("approval_grants") or []
+    recent = decisions(events)[-DECISIONS_MAX:]
+    states = {}
+    if include_effect_state:
+        page = client.send("approvals.list", limit=DECISIONS_MAX)
+        states = {row["effect_id"]: row["effect_state"] for row in page["decisions"]}
     return {
+        "grants": grants,
         "pending": [
             {
                 "effect": card.effect,
@@ -1480,20 +1937,37 @@ def listing(client, events=()) -> dict:
                 "size": card.size,
                 "digest": card.digest,
                 "phase": card.phase,
+                "owner_decision": card.owner_decision.value if card.owner_decision else None,
+                "delivery_phase": card.delivery_phase.value if card.delivery_phase else None,
+                **({"operation_id": card.operation} if card.operation else {}),
             }
             for card in queue.cards
         ],
         "decisions": [
             {"verdict": d.verdict, "effect": d.effect, "path": d.path, "at": d.at, "actor": d.actor,
-             "cancelled_by": d.cancelled_by}
-            for d in decisions(events)[-DECISIONS_MAX:]
+             "cancelled_by": d.cancelled_by,
+             **({"effect_state": states[d.effect]} if d.effect in states else {})}
+            for d in recent
         ],
     }
 
 
+def _listing_decision(row: dict) -> str:
+    decision = Decision(row["verdict"], row["effect"], row["path"], row["at"], row["actor"],
+                        row.get("cancelled_by"))
+    state = row.get("effect_state")
+    if state is None or state["phase"] == decision.verdict.lower():
+        return decision.line()
+    phase = state["phase"].replace("_", " ")
+    reason = f" ({sanitize_text(state['reason'])})" if state.get("reason") else ""
+    path = f"{decision.path} · {phase}{reason}"
+    return replace(decision, path=path).line()
+
+
 def format_listing(data: dict, *, full_digest: bool = False) -> str:
     pending = data["pending"]
-    lines = [f"Pending approvals ({len(pending)})"]
+    lines = [f"{grant_line(grant)} · /approvals stop" for grant in data.get("grants") or []]
+    lines.append(f"Pending approvals ({len(pending)})")
     if not pending:
         lines.append("  none")
     for item in pending:
@@ -1504,9 +1978,5 @@ def format_listing(data: dict, *, full_digest: bool = False) -> str:
         else:
             lines.append(f"{description} · {digest[:12]}")
     lines.append("Recent decisions")
-    lines += [
-        "  " + Decision(d["verdict"], d["effect"], d["path"], d["at"], d["actor"],
-                        d.get("cancelled_by")).line()
-        for d in data["decisions"]
-    ] or ["  none"]
+    lines += ["  " + _listing_decision(row) for row in data["decisions"]] or ["  none"]
     return "\n".join(lines)

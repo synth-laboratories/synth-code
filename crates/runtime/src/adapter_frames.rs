@@ -6,17 +6,44 @@ use serde_json::json;
 
 use crate::fault::ProviderFault;
 
-/// Provider-owned retry counters. Legacy adapters may omit either number.
-#[derive(Clone, Copy, Debug, Deserialize)]
+const RETRY_AT_BYTES_MAX: usize = 64;
+
+/// Observed wait state carried on an adapter `retrying` progress frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryState {
+    AdmissionBackoff,
+    UpstreamThrottle,
+}
+
+/// Provider-owned retry counters and optional backoff deadline. Legacy adapters may omit them.
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RetryProgress {
     pub(crate) attempt: Option<std::num::NonZeroU32>,
     pub(crate) limit: Option<std::num::NonZeroU32>,
+    #[serde(default)]
+    pub(crate) state: Option<RetryState>,
+    #[serde(default)]
+    pub(crate) retry_after_seconds: Option<f64>,
+    #[serde(default)]
+    pub(crate) retry_at: Option<String>,
 }
 
 impl RetryProgress {
-    pub(crate) fn validate(self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if let (Some(attempt), Some(limit)) = (self.attempt, self.limit) {
             ensure!(attempt <= limit, "retry_attempt_exceeds_limit");
+        }
+        if let Some(delay) = self.retry_after_seconds {
+            ensure!(delay.is_finite() && delay >= 0.0, "invalid_retry_after_seconds");
+        }
+        if let Some(retry_at) = &self.retry_at {
+            ensure!(
+                !retry_at.is_empty()
+                    && retry_at.len() <= RETRY_AT_BYTES_MAX
+                    && !retry_at.chars().any(char::is_control),
+                "invalid_retry_at"
+            );
         }
         Ok(())
     }
@@ -266,6 +293,8 @@ pub(crate) enum StepFrame {
     },
     #[serde(rename = "reasoning.summary")]
     ReasoningSummary { item: String, text: String },
+    #[serde(rename = "shoal.accepted")]
+    ShoalAccepted { response_id: String },
     #[serde(rename = "turn.progress")]
     Progress { label: String },
     #[serde(rename = "retrying", alias = "turn.retrying")]

@@ -1,6 +1,7 @@
 ---
 name: synth-containers
 description: Manage a Synth Containers rollout and read its execution and reward journal.
+audience: operator
 ---
 
 Use the rollout panel for completed attempts, judgments and measured rewards.
@@ -21,3 +22,5 @@ For the reference Counter fixture, serve
 from the pinned Containers package on a loopback port. Use task ID
 `counter.default:default`. The `synth-containers serve` command serves catalog
 targets and uses a different app factory.
+
+Mount `containers-overview` to follow running, queued, ended and judged rollouts alongside the metrics emitted by the Containers journal.

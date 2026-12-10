@@ -20,7 +20,7 @@ pub(crate) fn deliver(body: &str) -> Result<Result<Box<RawValue>, String>> {
     let Ok(intent) = serde_json::from_str::<MemoryIntent>(body) else {
         return Ok(Err(r#"{"code":"memory_intent_invalid"}"#.to_owned()));
     };
-    if !matches!(intent.action.as_str(), "adopt" | "supersede") || intent.id.is_empty() {
+    if !matches!(intent.action.as_str(), "adopt" | "supersede" | "withdraw") || intent.id.is_empty() {
         return Ok(Err(r#"{"code":"memory_intent_action"}"#.to_owned()));
     }
     let output = serde_json::json!({"approved": "memory", "action": intent.action, "id": intent.id});
@@ -38,6 +38,11 @@ mod tests {
         };
         let ok: serde_json::Value = serde_json::from_str(ok.get())?;
         assert_eq!(ok, serde_json::json!({"approved": "memory", "action": "adopt", "id": "cost-first"}));
+        let Ok(withdrawn) = deliver(r#"{"action":"withdraw","id":"cost-first"}"#)? else {
+            anyhow::bail!("valid withdrawal refused");
+        };
+        let value: serde_json::Value = serde_json::from_str(withdrawn.get())?;
+        assert_eq!(value["action"], "withdraw");
         let Err(invalid) = deliver("[]")? else {
             anyhow::bail!("invalid memory intent accepted");
         };

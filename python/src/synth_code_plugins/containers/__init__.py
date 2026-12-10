@@ -4,10 +4,23 @@ from dataclasses import replace
 
 from synth_code.views import Metric, Metrics, Pill
 from synth_code_plugins._sdk.contracts import ContractError, Refusal, RefusalCode
+from synth_code_plugins._sdk.research_overview import field, heading, observation, overview, value, completion
 from synth_code_plugins._sdk.pack import load_pack
 from synth_code_plugins._sdk.records import record, sequence, text
 from synth_code_plugins.glyph import BOARD_SCHEMA, COUNTS, follow as follow_glyph
 from synth_code_plugins.glyph.backend.synth_glyph_backend import WorkloadMismatch
+
+
+def layout(data, ctx):
+    yield heading(f"◇ Synth Containers  ·  {data.get('status', 'Unknown')}")
+    yield field("Run", data.get("run", "—"))
+    yield field("Ended", completion(data.get("ended"), data.get("planned"), ctx.columns))
+    yield field("Running", f"{value(data.get('running'))}   Queued  {value(data.get('queued'))}   Judged  {value(data.get('judged'))}")
+    for metric in data.get("metrics", ()):
+        yield field(metric["name"], value(metric.get("value")))
+    yield heading("Rollouts")
+    for trial in data.get("trials", ()):
+        yield observation(trial, f"{trial['status']}  ·  {trial['id']}", ctx.selected_key)
 
 
 def present(view, fact, frame, selected):
@@ -30,9 +43,10 @@ def follow(source, endpoint):
 
 PACK = load_pack(
     __name__,
-    {"containers-state": BOARD_SCHEMA},
+    {"containers-state": BOARD_SCHEMA, "rollout-key": text(95)},
     present,
     follow,
+    responsive=overview("containers-overview", present, layout),
     launch_receipts=True,
 )
 

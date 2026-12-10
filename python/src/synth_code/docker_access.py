@@ -19,7 +19,7 @@ from synth_code_plugins._sdk.backend_process import BackendRefused, DockerAccess
 
 from .limits import LIMITS
 
-__all__ = ["REFUSAL_CODE", "Cause", "resolve"]
+__all__ = ["REFUSAL_CODE", "Cause", "require_image", "resolve"]
 
 REFUSAL_CODE = "docker_unavailable"
 _UNIX_SCHEME = "unix://"
@@ -106,3 +106,22 @@ def resolve(which=shutil.which, run=_docker) -> DockerAccess:
     if version.returncode != 0 or not version.stdout.strip():
         raise _refuse(Cause.DAEMON_UNREACHABLE, version.stderr)
     return DockerAccess(cli=cli, executable=cli.resolve(), socket=socket)
+
+
+def require_image(access: DockerAccess, image_tag: str, image_id: str, *, run=_docker) -> None:
+    """Read one locally cached image ID from the exact approved launch daemon."""
+    try:
+        inspected = run(
+            access.cli, "--host", _UNIX_SCHEME + str(access.socket),
+            "image", "inspect", "--format", "{{.Id}}", "--", image_tag,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise _refuse(Cause.DAEMON_UNREACHABLE, type(error).__name__) from error
+    if inspected.returncode != 0:
+        raise BackendRefused(
+            "hillclimb_ar_docker_image_unavailable", "preflight", "local_image_required", image_tag
+        )
+    if inspected.stdout.strip() != image_id:
+        raise BackendRefused(
+            "hillclimb_ar_docker_image_changed", "preflight", "approved_image_digest_required", image_tag
+        )

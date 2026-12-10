@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain_refusal::DomainRefusalCode;
 use crate::playbooks::{JournalPlaybooks, PlaybookRefusal, PlaybookSource, ReadAt};
 use crate::step_loop::StepRole;
+use crate::turn_context::agents_md::{self, SessionAgents};
 use crate::turn_context::memory_index::{self, MemoryRead, SessionIndex};
+use crate::turn_context::research_record::{self, SessionBrief};
 #[cfg(test)]
 use crate::step_loop::{SIDE_STEP_INSTRUCTIONS, STEP_INSTRUCTIONS};
 
@@ -54,14 +56,28 @@ pub(crate) enum DocKind {
     Playbook,
     /// The Memory v0.1 index (`MEMORY.md`), core turns only, fixed at session start (SYN-6247).
     MemoryIndex,
+    /// Cross-session Advisor research-record brief, fixed at session start when `memory` is active (SYN-6638).
+    ResearchRecord,
+    /// A project `AGENTS.md` (workspace dir or an ancestor), core turns only, fixed at session
+    /// start (SYN-6628).
+    AgentsMd,
+    /// The compact index of shipped guides ([`crate::guides::index`]), core turns only (SYN-6628).
+    GuideIndex,
+    /// A guide `read_guide` returned in full as a tool result; recorded `read`, never re-rendered
+    /// into instructions (SYN-6628).
+    Guide,
 }
 
 impl DocKind {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::RoleDoc => "role_doc",
             Self::Playbook => "playbook",
             Self::MemoryIndex => "memory_index",
+            Self::ResearchRecord => "research_record",
+            Self::AgentsMd => "agents_md",
+            Self::GuideIndex => "guide_index",
+            Self::Guide => "guide",
         }
     }
 
@@ -70,6 +86,10 @@ impl DocKind {
             "role_doc" => Ok(Self::RoleDoc),
             "playbook" => Ok(Self::Playbook),
             "memory_index" => Ok(Self::MemoryIndex),
+            "research_record" => Ok(Self::ResearchRecord),
+            "agents_md" => Ok(Self::AgentsMd),
+            "guide_index" => Ok(Self::GuideIndex),
+            "guide" => Ok(Self::Guide),
             other => anyhow::bail!("turn_context_doc_kind_invalid: {other}"),
         }
     }
@@ -77,6 +97,8 @@ impl DocKind {
 
 /// The `origin` column of a `memory_index` doc: the memory folder, not a doc root.
 const MEMORY_ORIGIN: &str = "memory";
+/// The `origin` column of a `guide_index` or `guide` doc: compiled into the runtime.
+pub(crate) const PACK_ORIGIN: &str = "pack";
 
 /// Where a resolved doc was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,18 +140,55 @@ impl MissingReason {
     }
 }
 
+/// Why a found file could not be carried into the turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    /// The file exists but reading it failed (permissions, a symlink loop, I/O).
+    Unreadable,
+    /// The file's bytes are not UTF-8 text.
+    NotUtf8,
+    /// The research-record store or file path was rejected as a symlink (SYN-6638).
+    ResearchRecordSymlinkRejected,
+    /// The research-record JSONL log or index failed strict schema/digest checks (SYN-6638).
+    ResearchRecordCorrupt,
+    /// The research-record store failed permission, ownership, lock, or I/O checks (SYN-6638).
+    ResearchRecordUnreadable,
+}
+
+impl ReadFailure {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "agents_md_unreadable",
+            Self::NotUtf8 => "agents_md_not_utf8",
+            Self::ResearchRecordSymlinkRejected => "research_record_symlink_rejected",
+            Self::ResearchRecordCorrupt => "research_record_corrupt",
+            Self::ResearchRecordUnreadable => "research_record_unreadable",
+        }
+    }
+}
+
 /// `turn_context_docs.state`: the doc was used, or the code of its absence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocState {
     Used,
+    /// Used, but only the first bytes up to the kind's cap (an `AGENTS.md` over 32 KiB).
+    Truncated,
+    /// Delivered once as a tool result (`read_guide`): shown in `/context`, never rendered into
+    /// instructions, so its tokens count once, under the conversation.
+    Read,
     Missing(MissingReason),
+    /// Found but not carried: the turn proceeds without it, and `/context` shows the code.
+    Failed(ReadFailure),
 }
 
 impl DocState {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Used => "used",
+            Self::Truncated => "truncated",
+            Self::Read => "read",
             Self::Missing(reason) => reason.as_str(),
+            Self::Failed(failure) => failure.as_str(),
         }
     }
 }
@@ -368,27 +427,98 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
             params![run, turn, ord as i64, doc.kind.as_str(), doc.role, path, origin, sha, state.as_str()],
         )?;
     }
+    if role == StepRole::Side {
+        if docs.first().is_some_and(|doc| doc.role == "advisor") {
+            let mut ord = docs.len() as i64;
+            if record_research_record(tx, run, turn, ord)? {
+                ord += 1;
+            }
+            return record_advisor_memory_index(tx, run, turn, ord);
+        }
+        return Ok(None);
+    }
     if role != StepRole::Core {
         return Ok(None);
     }
-    let insert = |path: &str, sha: &str| {
-        tx.execute(
-            "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,'used')",
-            params![run, turn, docs.len() as i64, DocKind::MemoryIndex.as_str(), "core", path, MEMORY_ORIGIN, sha],
-        )
+    let mut ord = docs.len() as i64;
+    let mut insert = |kind: DocKind, path: &str, origin: &str, sha: Option<&str>, state: &str| {
+        let row = tx.execute(
+            "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+            params![run, turn, ord, kind.as_str(), "core", path, origin, sha, state],
+        );
+        ord += 1;
+        row
     };
-    Ok(match memory_index::session_index(tx, run)? {
+    // SYN-6628: the project's AGENTS.md files, after the role doc, outermost first.
+    match agents_md::session_agents(tx, run)? {
+        SessionAgents::Recorded(files) => {
+            for file in files {
+                insert(DocKind::AgentsMd, &file.path, &file.origin, file.sha256.as_deref(), &file.state)?;
+            }
+        }
+        SessionAgents::Read(files) => {
+            for file in files {
+                let sha = match file.body() {
+                    Some(body) => Some(crate::blobs::put(tx, run, body.as_bytes())?.sha256),
+                    None => None,
+                };
+                insert(DocKind::AgentsMd, &file.path, &file.origin, sha.as_deref(), file.state().as_str())?;
+            }
+        }
+    }
+    let used = DocState::Used.as_str();
+    let memory = match memory_index::session_index(tx, run)? {
         SessionIndex::Absent => None,
         SessionIndex::Recorded { path, sha256 } => {
-            insert(&path, &sha256)?;
+            insert(DocKind::MemoryIndex, &path, MEMORY_ORIGIN, Some(&sha256), used)?;
             None
         }
         SessionIndex::Read(index) => {
             let blob = crate::blobs::put(tx, run, index.body.as_bytes())?;
-            insert(&index.path, &blob.sha256)?;
+            insert(DocKind::MemoryIndex, &index.path, MEMORY_ORIGIN, Some(&blob.sha256), used)?;
             Some(MemoryRead::of_index(index.path, index.commit, blob.sha256))
         }
-    })
+    };
+    // SYN-6628: the shipped guide index, last, so the model reads what `read_guide` offers.
+    let index = crate::blobs::put(tx, run, crate::guides::index().as_bytes())?;
+    insert(DocKind::GuideIndex, crate::guides::INDEX_PATH, PACK_ORIGIN, Some(&index.sha256), used)?;
+    Ok(memory)
+}
+
+/// Record that `read_guide` delivered `guide` to turn `turn` of `run` as a tool result: one
+/// `guide` row in state `read` per (turn, path), after the turn's other docs. The body goes to
+/// `blobs` so `/context` reports its bytes; `instructions` never renders it.
+pub(crate) fn record_guide_read(
+    tx: &Transaction,
+    run: &str,
+    turn: &str,
+    role: &str,
+    guide: &crate::guides::Guide,
+) -> Result<()> {
+    let read: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_context_docs WHERE run=?1 AND turn=?2 AND kind=?3 AND path=?4)",
+        params![run, turn, DocKind::Guide.as_str(), guide.path],
+        |row| row.get(0),
+    )?;
+    if read {
+        return Ok(());
+    }
+    let blob = crate::blobs::put(tx, run, guide.body.as_bytes())?;
+    tx.execute(
+        "INSERT INTO turn_context_docs
+         SELECT ?1,?2,COALESCE(MAX(ord)+1,0),?3,?4,?5,?6,?7,?8 FROM turn_context_docs WHERE run=?1 AND turn=?2",
+        params![
+            run,
+            turn,
+            DocKind::Guide.as_str(),
+            role,
+            guide.path,
+            PACK_ORIGIN,
+            blob.sha256,
+            DocState::Read.as_str()
+        ],
+    )?;
+    Ok(())
 }
 
 /// A recorded `context.docs` fact of a turn.
@@ -421,24 +551,100 @@ pub(crate) fn recorded(db: &Connection, run: &str, turn: &str) -> Result<Vec<Rec
     .collect()
 }
 
-/// The turn's instructions: the role preamble, then each recorded doc body in order.
-/// A turn with no record (started before `context_v1`) gets the preamble alone.
+/// The turn's instructions: the role preamble, then each recorded doc body in order (a
+/// `truncated` doc renders the part it recorded). An `AGENTS.md` body opens with a heading naming
+/// its file. A turn with no record (started before `context_v1`) gets the preamble alone.
 pub(crate) fn instructions(db: &Connection, run: &str, turn: &str, role: StepRole) -> Result<String> {
     let mut text = role.instructions().to_owned();
     let mut statement = db.prepare(
         "SELECT d.kind,d.role,d.path,b.body FROM turn_context_docs d JOIN blobs b ON b.sha256=d.sha256
-         WHERE d.run=?1 AND d.turn=?2 AND d.state=?3 ORDER BY d.ord",
+         WHERE d.run=?1 AND d.turn=?2 AND d.state IN (?3,?4) ORDER BY d.ord",
     )?;
-    let rows = statement.query_map(params![run, turn, DocState::Used.as_str()], |row| {
+    let rendered = params![run, turn, DocState::Used.as_str(), DocState::Truncated.as_str()];
+    let rows = statement.query_map(rendered, |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Vec<u8>>(3)?))
     })?;
     for row in rows {
         let (kind, role, path, body) = row?;
         let body = String::from_utf8(body).context("turn_context_doc_utf8")?;
-        let tag = DocKind::from_storage(&kind)?.as_str();
-        text.push_str(&format!("\n\n<{tag} role=\"{role}\" path=\"{path}\">\n{}\n</{tag}>", body.trim_end()));
+        let kind = DocKind::from_storage(&kind)?;
+        let tag = kind.as_str();
+        let heading = match kind {
+            DocKind::AgentsMd => format!("Project instructions (AGENTS.md at {path}):\n"),
+            DocKind::RoleDoc
+            | DocKind::Playbook
+            | DocKind::MemoryIndex
+            | DocKind::ResearchRecord
+            | DocKind::GuideIndex
+            | DocKind::Guide => {
+                String::new()
+            }
+        };
+        text.push_str(&format!("\n\n<{tag} role=\"{role}\" path=\"{path}\">\n{heading}{}\n</{tag}>", body.trim_end()));
     }
     Ok(text)
+}
+
+fn record_research_record(tx: &Transaction, run: &str, turn: &str, ord: i64) -> Result<bool> {
+    let enabled = match crate::agent_tools::memory::memory_enabled(tx, run) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            let state = DocState::Failed(ReadFailure::ResearchRecordUnreadable).as_str();
+            eprintln!("research_record_brief_skipped run={run} code={state} detail={error}");
+            tx.execute(
+                "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+                params![run, turn, ord, DocKind::ResearchRecord.as_str(), "advisor", Option::<&str>::None, MEMORY_ORIGIN, Option::<&str>::None, state],
+            )?;
+            return Ok(true);
+        }
+    };
+    if !enabled {
+        return Ok(false);
+    }
+    let (path, sha, state) = match research_record::session_brief(tx, run)? {
+        SessionBrief::Absent => return Ok(false),
+        SessionBrief::Recorded { path, sha256, state } => (path, sha256, state),
+        SessionBrief::Read { path, body } => {
+            let blob = crate::blobs::put(tx, run, body.as_bytes())?;
+            (Some(path), Some(blob.sha256), DocState::Used.as_str().to_owned())
+        }
+        SessionBrief::Failed { path, failure, code, detail } => {
+            let state = DocState::Failed(failure).as_str().to_owned();
+            let shown_path = path.as_deref().unwrap_or("<unresolved>");
+            eprintln!("research_record_brief_skipped run={run} code={code} path={shown_path} detail={detail}");
+            (path, None, state)
+        }
+    };
+    tx.execute(
+        "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+        params![run, turn, ord, DocKind::ResearchRecord.as_str(), "advisor", path, MEMORY_ORIGIN, sha, state],
+    )?;
+    Ok(true)
+}
+
+fn record_advisor_memory_index(tx: &Transaction, run: &str, turn: &str, ord: i64) -> Result<Option<MemoryRead>> {
+    if !matches!(crate::agent_tools::memory::memory_enabled(tx, run), Ok(true)) {
+        return Ok(None);
+    }
+    let used = DocState::Used.as_str();
+    match memory_index::advisor_session_index(tx, run)? {
+        SessionIndex::Absent => Ok(None),
+        SessionIndex::Recorded { path, sha256 } => {
+            tx.execute(
+                "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+                params![run, turn, ord, DocKind::MemoryIndex.as_str(), "advisor", path, MEMORY_ORIGIN, sha256, used],
+            )?;
+            Ok(None)
+        }
+        SessionIndex::Read(index) => {
+            let blob = crate::blobs::put(tx, run, index.body.as_bytes())?;
+            tx.execute(
+                "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+                params![run, turn, ord, DocKind::MemoryIndex.as_str(), "advisor", index.path, MEMORY_ORIGIN, blob.sha256, used],
+            )?;
+            Ok(Some(MemoryRead::of_index(index.path, index.commit, blob.sha256)))
+        }
+    }
 }
 
 #[cfg(test)]

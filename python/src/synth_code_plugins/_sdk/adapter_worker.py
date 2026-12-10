@@ -18,12 +18,14 @@ __all__ = ["encode_render_result", "main", "render_context"]
 def render_context(args) -> RenderContext:
     """Rebuild the host's render context, including the width its layout tier keys on."""
     tier = args.get("tier_columns")
-    if tier is None or tier == args["columns"]:
+    if (tier is None or tier == args["columns"]) and not (args.get("review_criterion") or args.get("review_checks")):
         return RenderContext(
             Density(args["density"]), args["columns"], args["rows"], args["selected"]
         )
     return TieredRenderContext(
-        Density(args["density"]), args["columns"], args["rows"], args["selected"], tier
+        Density(args["density"]), args["columns"], args["rows"], args["selected"], tier,
+        review_criterion=args.get("review_criterion"),
+        review_checks=args.get("review_checks"),
     )
 
 def main():

@@ -1,28 +1,61 @@
 # Synth Code
 
 Synth Code is a terminal coding agent for researchers. The Rust/Temper runtime
-owns the agent's turns, tool calls, approvals, and journal. Inkling provides
-inference through Synth.
+owns turns, tool calls, approvals, monitors, and the durable journal. Inkling
+runs through your Synth plan (`/login synth`) and GPT runs through your ChatGPT
+sign-in (`/login codex`). Side agents (Manager, Advisor, and Visualizer) are on
+by default and run on Inkling via Synth by default, with GPT via ChatGPT also
+supported.
 
 ## Install and run
 
 On Apple Silicon with macOS 15 or later, or Linux x86-64 with glibc 2.39 or
-later, install with uv and sign in to Synth:
+later, install with uv and sign in:
 
 ```sh
 uv tool install synth-code
-synth-code login --device --with-inkling --ceiling-micros 50000
+synth-code login --device --with-inkling --ceiling-micros 1000000
 synth-code --workspace "$PWD"
 ```
 
-The device flow opens a bounded Inkling session. The example limits inference
-spend to $0.05. See the [install guide](docs/INSTALL.md) for account and platform
-details.
+The device flow opens a bounded Inkling session (the example sets a $1.00 cap;
+omitting `--ceiling-micros` uses the $0.05 CLI default). You can also sign in
+to ChatGPT inside the app with `/login codex` and assign providers with
+`/providers set synth|codex core|side|both`. See the
+[install guide](docs/INSTALL.md) for account and platform details.
 
-The agent can read files, count bytes, and propose file creation or
-replacement. You approve each write. Use `/exit` to detach, then run
-`synth-code --workspace "$PWD" attach` to reopen the same workspace.
+Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
 
-To let the agent use Linear or another MCP server, see [MCP servers](docs/MCP.md).
+## What ships in 0.0.4
 
-[Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)
+- **Default-on side agents** with Manager, Advisor, and Visualizer running next
+  to Core under your approvals, plus `synth-code side-agents on|off|status` and
+  `/model` / `/providers` routing.
+- **Approval-gated local workspace and tool execution**, durable reattach
+  (`synth-code --workspace "$PWD" attach`), local resource review (pause and
+  dispute), and saved Temper review workflows (`synth-code review-workflow`).
+- **Glyph visual views** (`synth-glyph` 0.0.5 compatible) adapting across 48-,
+  80-, and 96-column widths, including autoresearch (`ar-single`, `ar-swarm`),
+  evaluation, evidence inspection, and optimizer views.
+- **Rex Lua pane controls** via `synth-code rex setup` (macOS desktop status
+  and resume). See [Rex setup](docs/CUSTOMIZE.md#rex-lua-setup).
+- **Approved Python jobs** for DSPy and gepa-ai. Core proposes a confined
+  script launch and binds approval to SHA-256 digests of the script and inputs.
+- **Bundled plugin packs:** `harbor`, `hillclimb`, `containers`, `jobs`,
+  `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai` (plus `core`,
+  `glyph`, and `subagents`).
+- **Memory, research records, and walkthroughs** (`synth-code memory`,
+  `pressure`, `tanha`), plus hosted artifact sharing (`publish`, `pin`,
+  `artifact`, `share`, `unshare`).
+- **MCP support:** connect external MCP servers (Linear curated) with read-only
+  sandboxed `mcp_run`, drive Synth Code headlessly via `synth-code mcp serve`,
+  or expose side agents via `synth-code --run review-draft serve-mcp`. Owner connections can inspect
+  Glyph Studio panels. See
+  [MCP servers](docs/MCP.md).
+- **Idle runtime management:** workspace runtimes exit automatically after idle
+  inactivity and can be listed or stopped with `synth-code runtimes`.
+
+Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`),
+and MCP approval grants are outside the public edition.
+
+[Customize](docs/CUSTOMIZE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)

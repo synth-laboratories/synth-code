@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+import re
 from typing import Any
 
 from synth_code_plugins._sdk.contracts import JsonObject
@@ -13,7 +14,7 @@ from synth_code_plugins._sdk.schemas import SchemaCatalog
 from synth_code_plugins._sdk.tools import PackLoadError
 from synth_code_plugins._sdk.tools import packs as bundled_packs
 
-from . import wire
+from . import downloaded_packs, wire
 from .declared_source import DeclaredSource
 from .job_surface import JOB_PACKS, project_job
 from .job_tray import TERMINAL
@@ -31,6 +32,8 @@ from .views import (
     RenderedSlot,
     Slot,
     SourceSnapshot,
+    Style,
+    StyledLine,
     Tiling,
     ViewEngine,
     ViewFrame,
@@ -46,6 +49,7 @@ _MAX_PACKS = LIMITS.plugin_host_packs_max
 _MAX_ACTIVITY_GROUPS = LIMITS.plugin_host_activity_groups_max
 _LOG_TAIL_BYTES = LIMITS.plugin_host_log_tail_bytes
 _LOG_LINES = LIMITS.plugin_host_log_lines
+_WORKSPACE_SCORE_SOURCE = "native-workspace-scores"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +85,26 @@ def _sequence(value: object) -> int:
     return value
 
 
+def _opt_generation(mapping: Mapping[str, Any]) -> int | None:
+    value = mapping.get("generation")
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError("Invalid surface generation")
+    return value
+
+
+def _opt_health_revision(mapping: Mapping[str, Any]) -> int | None:
+    value = mapping.get("health_revision")
+    if value is None:
+        return None
+    return _sequence(value)
+
+
+_LIVE_TELEMETRY_KEYS = frozenset({"logs", "source_health", "last_read_age_s", "conflict"})
+_TERMINAL_STATUSES = TERMINAL | frozenset({"completed", "cancelled", "interrupted"})
+
+
 def _binding(value: object) -> CursorBinding | None:
     return (
         None if value is None else CursorBinding(_identity(_object(value)["channel"]))
@@ -95,6 +119,9 @@ class Source:
     max_payload_bytes: int
     sequence: int = 0
     fact_sequence: int = 0
+    publisher_generation: int = 1
+    health_generation: int = 0
+    health_revision: int | None = None
     health: Health = Health.UNAVAILABLE
     fact: JsonObject = field(default_factory=dict)
     live: JsonObject = field(default_factory=dict)
@@ -116,8 +143,88 @@ class Source:
         self.tail = encoded[-_LOG_TAIL_BYTES:].decode("utf-8", "ignore")
         self.next_offset = offset
 
+    def advance_generation(self, generation: int) -> None:
+        """Reset transient per-stream high-water marks when a replacement publisher claims a new generation."""
+        self.publisher_generation = generation
+        self.health_generation = generation
+        self.health_revision = None
+        self.live = {}
+        self.revision = None
+        self.tail = ""
+        self.tail_truncated = False
+        self.next_offset = 0
+        self.progress_high_water = None
+        self.progress_mismatch = False
+
+    def apply_health(
+        self,
+        generation: int,
+        health_revision: int | None,
+        health: Health,
+        *,
+        stream_revision: int | None = None,
+        allow_equal: bool = True,
+    ) -> bool:
+        """Order health updates by `(generation, health_revision)` independently of stream revisions."""
+        if generation < self.publisher_generation or generation < self.health_generation:
+            return False
+        if health_revision is not None:
+            if generation == self.health_generation and self.health_revision is not None:
+                if health_revision < self.health_revision or (
+                    not allow_equal and health_revision == self.health_revision
+                ):
+                    return False
+            self.health_generation = generation
+            self.health_revision = health_revision
+            changed = self.health is not health
+            self.health = health
+            return changed
+        if (
+            generation == self.publisher_generation
+            and stream_revision is not None
+            and self.revision is not None
+            and stream_revision < self.revision
+        ):
+            return False
+        if generation == self.health_generation and self.health_revision is not None:
+            return False
+        self.health_generation = generation
+        changed = self.health is not health
+        self.health = health
+        return changed
+
+    def apply_fact(self, payload: JsonObject, sequence: int) -> None:
+        """Install an authoritative durable state fact and rebase job progress when sequence advances."""
+        advances = sequence > self.fact_sequence
+        self.fact = payload
+        self.fact_sequence = sequence
+        if not advances or self.pack.manifest.id not in JOB_PACKS:
+            return
+        observed_seq = self.live.get("observed_fact_seq")
+        if type(observed_seq) is int and observed_seq > sequence:
+            return
+        counter = "ended" if self.pack.manifest.id == "glyph" else "completed"
+        fact_count = payload.get(counter)
+        count_corrected = False
+        if type(fact_count) is int:
+            count_corrected = (
+                self.progress_high_water is not None and fact_count < self.progress_high_water
+            )
+            self.progress_high_water = fact_count
+        status_corrected = (
+            self.live.get("status") in _TERMINAL_STATUSES
+            and payload.get("status") not in _TERMINAL_STATUSES
+        )
+        if count_corrected or status_corrected:
+            self.live = {
+                key: value for key, value in self.live.items() if key in _LIVE_TELEMETRY_KEYS
+            }
+            self.progress_mismatch = False
+
     def reset_live(self) -> None:
         self.health = Health.STALE if self.fact else Health.UNAVAILABLE
+        self.health_generation = 0
+        self.health_revision = None
         self.live = {}
         self.revision = None
         self.tail = ""
@@ -126,6 +233,14 @@ class Source:
 
     def snapshot(self) -> SourceSnapshot:
         live = self.live
+        observed_seq = live.get("observed_fact_seq")
+        if (
+            self.fact
+            and self.fact_sequence > 0
+            and type(observed_seq) is int
+            and observed_seq < self.fact_sequence
+        ):
+            live = {key: value for key, value in live.items() if key in _LIVE_TELEMETRY_KEYS}
         if self.tail:
             live = live | {"logs": self.log_rows()}
         return SourceSnapshot(
@@ -184,7 +299,7 @@ class SurfaceHost:
         self.sources_refused = 0
         self.last_refused: SourceRefused | None = None
         self._unloaded = (
-            {entry.name for entry in bundled_entries("synth_code.bundled_packs")}
+            {entry.name for entry in bundled_entries("synth_code.bundled_packs")} | set(downloaded_packs.installed())
             if packs is None else set()
         )
         self.packs: dict[str, Pack] = {}
@@ -206,6 +321,7 @@ class SurfaceHost:
         self.declared: dict[str, DeclaredSource] = {}
         self.layout = Layout(0, Tiling.BALANCED, ())
         self.mount_ids: dict[str, ViewMount] = {}
+        self.stalled_panels: set[str] = set()
         self.focus: str | None = None
         self.approval_pending = False
         self.pins: tuple[tuple[str | None, str, str, str], ...] = ()
@@ -244,7 +360,10 @@ class SurfaceHost:
                 Density(wire.choice(mount, "density", f"{at}.density", Density)),
                 consumes=_binding(mount.get("consumes")),
                 emits=_binding(mount.get("emits")),
+                review_criterion=mount.get("review_criterion"),
+                review_checks=mount.get("review_checks"),
                 full_rows=wire.opt_integer(mount, "full_rows", f"{at}.full_rows", low=1),
+                comparison=mount.get("comparison"),
             )
         # No cut here: Layout refuses more than plugin_host_layout_cursors_max.
         cursors = tuple(
@@ -275,10 +394,12 @@ class SurfaceHost:
         tiling = Tiling(wire.choice(layout, "tiling", "layout.tiling", Tiling))
         focus = _object(state.get("effective_focus", layout["focus"]))
         decoded = Layout(revision, tiling, tuple(mounts.values()), cursors)
+        stalled = {_identity(panel) for panel in state.get("stalled_panels", ())} & mounts.keys()
         # Apply: nothing below may raise.
         self.activity_groups = activity_groups
         self.layout = decoded
         self.mount_ids = mounts
+        self.stalled_panels = stalled
         self.pins = pins
         self.approval_pending = focus.get("kind") == "approval"
         self.focus = focus.get("mount") if focus.get("kind") == "mount" else None
@@ -344,6 +465,7 @@ class SurfaceHost:
         if len(self.sources) >= _MAX_SOURCES:
             retained = {mount.source_id for mount in self.layout.mounts}
             retained.update(source for _, _, source, _ in self.pin_bindings())
+            retained.update(self.companion_sources())
             evict = next((known for known in self.sources if known not in retained), None)
             if evict is None:
                 # Recorded, never swallowed: the UI shows a typed row for it.
@@ -386,6 +508,11 @@ class SurfaceHost:
         registration = _object(result["registration"])
         source = self.registration(registration)
         if not isinstance(source, Source):
+            declared = self.declared.get(registration["source"])
+            if declared is not None:
+                for kind, head in sorted(result.get("facts", {}).items(), key=lambda item: item[1]["seq"]):
+                    declared.fact(head["fact"]["payload"], head["seq"], kind)
+                self.generation += 1
             return
         identity = registration["source"]
         # A pushed change can arrive while the snapshot request is in flight.
@@ -395,27 +522,54 @@ class SurfaceHost:
             latest_fact = _object(result.get("facts", {})).get("state")
             if (
                 latest_fact is not None
-                and _sequence(latest_fact["seq"]) >= source.fact_sequence
+                and (fact_seq := _sequence(latest_fact["seq"])) >= source.fact_sequence
             ):
-                source.fact = source.validate(identity, latest_fact["fact"]["payload"])
-                source.fact_sequence = latest_fact["seq"]
+                source.apply_fact(source.validate(identity, latest_fact["fact"]["payload"]), fact_seq)
                 source.sequence = max(source.sequence, source.fact_sequence)
-            status = _object(live["streams"]).get("status")
+            raw_generation = _opt_generation(live)
+            generation = source.publisher_generation if raw_generation is None else raw_generation
+            if generation < source.publisher_generation:
+                self.generation += 1
+                return
+            if generation > source.publisher_generation:
+                source.advance_generation(generation)
+            streams = _object(live["streams"])
+            status = streams.get("status")
+            status_revision: int | None = None
             if status is not None:
-                self._latest(source, identity, _object(status))
-            logs = _object(live["streams"]).get("logs")
+                status_obj = _object(status)
+                status_revision = _sequence(status_obj["revision"])
+                self._latest(source, identity, status_obj, generation=generation)
+            logs = streams.get("logs")
             if (
                 logs is not None
                 and _sequence(logs["next_offset"]) >= source.next_offset
             ):
                 source.retain(logs["tail"], logs["next_offset"])
-            source.health = Health(wire.choice(live, "health", "live.health", Health))
+            incoming_health = Health(wire.choice(live, "health", "live.health", Health))
+            source.apply_health(
+                generation,
+                _opt_health_revision(live),
+                incoming_health,
+                stream_revision=status_revision,
+            )
         except (KeyError, TypeError, ValueError):
             source.health = Health.ERROR
         self.generation += 1
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        if kind in {"panel.updated", "panel.stale", "panel.fresh"}:
+            payload = event["payload"]
+            panel = payload["panel_id"]
+            mount = self.mount_ids.get(panel)
+            stalled = kind == "panel.stale" or (kind == "panel.updated" and payload.get("stalled") is True)
+            if stalled and mount is not None and mount.source_id == payload.get("source"):
+                self.stalled_panels.add(panel)
+            elif kind != "panel.stale":
+                self.stalled_panels.discard(panel)
+            self.generation += 1
+            return
         if kind == "tool.finished" and (pin := event["payload"].get("pin")) is not None:
             self._receipt_pin(_identity(event["turn"]), _tool_identity(event["payload"]["tool_id"]), _object(pin))
         if kind == "glyph.event":
@@ -439,7 +593,7 @@ class SurfaceHost:
             return
         source = self.sources.get(identity)
         if kind == "source.fact" and source is None and (declared := self.declared.get(identity)) is not None:
-            declared.fact(body.get("payload"), sequence)
+            declared.fact(body.get("payload"), sequence, body.get("kind", "state"))
             self.generation += 1
             return
         try:
@@ -448,17 +602,32 @@ class SurfaceHost:
                 source = registered if isinstance(registered, Source) else None
             elif source is not None:
                 if kind == "source.fact" and sequence > source.fact_sequence:
-                    source.fact = source.validate(identity, body["payload"])
-                    source.fact_sequence = sequence
+                    source.apply_fact(source.validate(identity, body["payload"]), sequence)
                 elif kind == "source.fact":
                     return
                 elif kind == "source.health":
-                    health = Health(wire.choice(body, "state", "source.health.state", Health))
-                    if source.health == health:
+                    raw_generation = _opt_generation(body)
+                    generation = source.publisher_generation if raw_generation is None else raw_generation
+                    if generation < source.publisher_generation:
                         return
-                    source.health = health
+                    if generation > source.publisher_generation:
+                        source.advance_generation(generation)
+                    health = Health(wire.choice(body, "state", "source.health.state", Health))
+                    if not source.apply_health(
+                        generation,
+                        _opt_health_revision(body),
+                        health,
+                        allow_equal=False,
+                    ):
+                        return
                 else:
-                    self._frame(source, identity, _object(body["frame"]))
+                    raw_generation = _opt_generation(body)
+                    generation = source.publisher_generation if raw_generation is None else raw_generation
+                    if generation < source.publisher_generation:
+                        return
+                    if generation > source.publisher_generation:
+                        source.advance_generation(generation)
+                    self._frame(source, identity, _object(body["frame"]), generation=generation)
             if source is not None:
                 source.sequence = max(source.sequence + 1, sequence)
         except (KeyError, TypeError, ValueError):
@@ -467,12 +636,29 @@ class SurfaceHost:
         self.generation += 1
 
     @staticmethod
-    def _latest(source: Source, identity: str, frame: dict[str, Any]) -> None:
+    def _latest(
+        source: Source,
+        identity: str,
+        frame: dict[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> None:
+        effective_gen = source.publisher_generation if generation is None else generation
+        if effective_gen < source.publisher_generation:
+            return
+        if effective_gen > source.publisher_generation:
+            source.advance_generation(effective_gen)
         revision = _sequence(frame["revision"])
         if source.revision is None or revision > source.revision:
             live = source.validate(identity, frame["payload"])
             plugin = source.pack.manifest.id
-            if plugin in JOB_PACKS:
+            observed_seq = live.get("observed_fact_seq")
+            stale_fact_frame = (
+                source.fact_sequence > 0
+                and type(observed_seq) is int
+                and observed_seq < source.fact_sequence
+            )
+            if plugin in JOB_PACKS and not stale_fact_frame:
                 counter = "ended" if plugin == "glyph" else "completed"
                 previous, current = source.progress_high_water, live.get(counter)
                 regression = previous is not None and current is not None and current < previous
@@ -482,15 +668,27 @@ class SurfaceHost:
                     source.progress_mismatch = True
                     source.revision = revision
                     return
-                if current is not None:
+                if type(current) is int:
                     source.progress_high_water = current
                 source.progress_mismatch = False
             source.live = live
             source.revision = revision
 
-    def _frame(self, source: Source, identity: str, frame: dict[str, Any]) -> None:
+    def _frame(
+        self,
+        source: Source,
+        identity: str,
+        frame: dict[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> None:
+        effective_gen = source.publisher_generation if generation is None else generation
+        if effective_gen < source.publisher_generation:
+            return
+        if effective_gen > source.publisher_generation:
+            source.advance_generation(effective_gen)
         if frame.get("mode") == "latest_value":
-            self._latest(source, identity, frame)
+            self._latest(source, identity, frame, generation=effective_gen)
         elif frame.get("mode") == "offset_append":
             offset = _sequence(frame["offset"])
             text = frame["payload"]
@@ -507,13 +705,119 @@ class SurfaceHost:
             source.reset_live()
         self.generation += 1
 
-    def render(self, columns: int, regions: dict[Slot, Extent]) -> ViewFrame:
-        return self.engine.render_regions(
-            self.layout,
-            self._inputs(self.layout.mounts),
-            columns=columns,
-            regions=regions,
+    def companion_sources(self) -> tuple[str, ...]:
+        if _WORKSPACE_SCORE_SOURCE in self.sources and any(m.view_id == "glyph-status" for m in self.layout.mounts):
+            return (_WORKSPACE_SCORE_SOURCE,)
+        return ()
+
+    def workspace_summary(self, frame: ViewFrame) -> str | None:
+        workspace = self.sources.get(_WORKSPACE_SCORE_SOURCE)
+        glyph_slots = tuple(s for s in frame.slots if s.mount.view_id == "glyph-status")
+        if workspace is None or not glyph_slots:
+            return None
+        metrics = {row["name"]: row["value"] for row in workspace.fact.get("metrics", ())}
+        if "Saved policy reward" in metrics:
+            saved, delta = metrics["Saved policy reward"], metrics.get("Saved policy delta")
+            if saved is None:
+                return "Saved policy · Unmeasured"
+            return f"Saved policy reward {saved:g}" + (f" · Δ {delta:+g}" if delta is not None else "")
+        if any(s.mount.source_id == _WORKSPACE_SCORE_SOURCE for s in glyph_slots):
+            return None
+        reward, delta = metrics.get("Mean reward"), metrics.get("Delta vs incumbent")
+        if reward is None:
+            return None
+        return f"Workspace reward {reward:g}" + (f" · Δ {delta:+g}" if delta is not None else "")
+
+    def render(
+        self, columns: int, regions: dict[Slot, Extent], *, loading_sources: Collection[str] = (),
+    ) -> ViewFrame:
+        inputs = self._inputs(self.layout.mounts)
+        # Generated Craftax boards share a seat. Put the newest producer there on
+        # reconnect, while keeping an explicitly focused board and other seats stable.
+        mounts = list(self.layout.mounts)
+        boards = []
+        for identity, mount in self.mount_ids.items():
+            if (mount.slot is not Slot.RIGHT_TOP or mount.view_id != "glyph-job"
+                    or not re.fullmatch(r"craftax-[0-9a-f]{32}", identity)):
+                continue
+            snapshot = inputs.get(mount.source_id)
+            if snapshot is not None and isinstance(snapshot.content, Payload):
+                run = snapshot.content.fact.get("run")
+                if isinstance(run, str) and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", run):
+                    boards.append((identity == self.focus, run, mount))
+        if len(boards) > 1:
+            prior = {id(mount) for _, _, mount in boards}
+            ordered = iter(mount for _, _, mount in sorted(boards, key=lambda item: item[:2], reverse=True))
+            mounts = [next(ordered) if id(mount) in prior else mount for mount in mounts]
+        frame = self.engine.render_regions(
+            replace(self.layout, mounts=tuple(mounts)), inputs, columns=columns, regions=regions,
         )
+        stalled = {id(self.mount_ids[panel]) for panel in self.stalled_panels}
+        slots = [self._annotate_slot(slot, id(slot.mount) in stalled, loading_sources) for slot in frame.slots]
+        return replace(frame, slots=tuple(slots))
+
+    def _annotate_slot(
+        self, slot: RenderedSlot, is_stalled: bool, loading_sources: Collection[str],
+    ) -> RenderedSlot:
+        cols = slot.placement.columns
+        if slot.health is Health.UNAVAILABLE and slot.mount.source_id in loading_sources:
+            slot = replace(slot, lines=(StyledLine(fit_cells("Loading source…", cols), Style.MUTED),), fault=None)
+        glyph_column = (
+            slot.mount.view_id == "glyph-status"
+            and slot.placement.slot in {Slot.RIGHT_TOP, Slot.RIGHT_BOTTOM}
+            and slot.health in {Health.CONNECTED, Health.STALE}
+            and slot.placement.rows > 1
+        )
+        if glyph_column:
+            if slot.mount.source_id == _WORKSPACE_SCORE_SOURCE:
+                title = "Workspace evaluation · Complete"
+                workspace = self.sources.get(_WORKSPACE_SCORE_SOURCE)
+                metrics = workspace.fact.get("metrics", ()) if workspace is not None else ()
+                reward_label = (
+                    "Latest trial reward " if any(m["name"] == "Saved policy reward" for m in metrics)
+                    else "Workspace reward "
+                )
+                lines = tuple(
+                    replace(line, text=fit_cells(line.text.replace("Mean reward ", reward_label, 1), cols))
+                    if line.text.startswith("Mean reward ") else line
+                    for line in slot.lines if not line.text.startswith(("Ended ", "Saved policy "))
+                )
+            else:
+                label = "Last reported feed" if is_stalled else (
+                    "Update delayed · Feed" if slot.health is Health.STALE else "Score feed"
+                )
+                title = f"{label} · {slot.mount.source_id}"
+                lines = slot.lines
+                if slot.health is Health.STALE and lines:
+                    health_line, *measurements = lines
+                    if health_line.text == "[stale]":
+                        lines = tuple(measurements)
+                    elif health_line.text.startswith("[stale] "):
+                        lines = (replace(health_line, text=health_line.text.removeprefix("[stale] ")), *measurements)
+                if is_stalled:
+                    source = self.sources[slot.mount.source_id]
+                    progress = source.fact | source.live
+                    ended, planned = progress.get("ended"), progress.get("planned")
+                    if ended is not None and planned is not None:
+                        lines = tuple(
+                            replace(line, text=fit_cells(f"{ended}/{planned} ended at last update", cols))
+                            if line.text.startswith("Ended ") else line
+                            for line in lines if not line.text.startswith(("Planned ", "Queued ", "Running "))
+                        )
+                    lines = tuple(
+                        replace(line, text=fit_cells("Last feed " + line.text, cols))
+                        if line.text.startswith("score ") else line
+                        for line in lines
+                    )
+            heading = StyledLine(fit_cells(title, cols), Style.MUTED)
+            slot = replace(slot, lines=(heading, *lines[:slot.placement.rows - 1]))
+        if is_stalled and slot.lines:
+            first, *rest = slot.lines
+            reported = first.text
+            if not glyph_column and slot.mount.view_id == "glyph-status" and reported.startswith("[stale] "):
+                reported = "Last " + reported.removeprefix("[stale] ")
+            slot = replace(slot, lines=(StyledLine(fit_cells(f"Data stalled · {reported}", cols), Style.WARNING, first.key), *rest))
+        return slot
 
     def single_slot(
         self,
@@ -527,11 +831,16 @@ class SurfaceHost:
         cursors: tuple[Cursor, ...] | None = None,
         full_rows: int | None = None,
         tier_columns: int | None = None,
+        comparison: dict | None = None,
+        inspecting_comparison: bool = False,
+        review_criterion: str | None = None,
+        review_checks: dict | None = None,
     ) -> RenderedSlot | None:
         slot = Slot.INLINE if compact else Slot.REX_RIGHT
         mount = ViewMount(
             view, source, slot, Density.COMPACT if compact else Density.FULL, consumes,
-            full_rows=full_rows, tier_columns=tier_columns,
+            full_rows=full_rows, tier_columns=tier_columns, comparison=comparison, inspecting_comparison=inspecting_comparison,
+            review_criterion=review_criterion, review_checks=review_checks,
         )
         layout = Layout(
             self.layout.revision,
@@ -559,6 +868,10 @@ class SurfaceHost:
         cursors: tuple[Cursor, ...] | None = None,
         full_rows: int | None = None,
         tier_columns: int | None = None,
+        comparison: dict | None = None,
+        inspecting_comparison: bool = False,
+        review_criterion: str | None = None,
+        review_checks: dict | None = None,
     ):
         rendered = self.single_slot(
             view,
@@ -570,6 +883,10 @@ class SurfaceHost:
             cursors=cursors,
             full_rows=full_rows,
             tier_columns=tier_columns,
+            comparison=comparison,
+            inspecting_comparison=inspecting_comparison,
+            review_criterion=review_criterion,
+            review_checks=review_checks,
         )
         return rendered.lines if rendered is not None else ()
 

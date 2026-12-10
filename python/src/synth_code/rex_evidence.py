@@ -1,9 +1,152 @@
 """Read one immutable source fact through a source/view grant."""
 
+from __future__ import annotations
+
 import curses
 import json
+from typing import Any
 
 from .view import fit_cells, run_curses
+
+_PIN_CONTEXT_KEYS = ("job", "harbor_job_id", "glyph_run_id", "status")
+
+
+class EvidencePinRefused(ValueError):
+    """Typed refusal when projecting a pinned source fact or trial alias."""
+
+    def __init__(
+        self,
+        code: str,
+        cause: str,
+        detail: str,
+        *,
+        stage: str = "pin_projection",
+        next_action: str | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.stage = stage
+        self.cause = cause
+        self.detail = detail
+        self.next_action = next_action
+
+
+def _evidence_aliases(entry: dict[str, Any]) -> set[str]:
+    identity = entry.get("identity")
+    candidates: list[object] = [entry.get("attempt_id")]
+    if isinstance(identity, dict):
+        candidates.extend((identity.get("trial_name"), identity.get("id")))
+    return {value for value in candidates if isinstance(value, str) and value}
+
+
+def _project_pinned_trial(payload: dict[str, Any], trial: object) -> tuple[str, dict[str, Any]]:
+    if not isinstance(trial, str) or not trial:
+        raise EvidencePinRefused(
+            "pin_trial_invalid",
+            "empty_trial_selector",
+            "Trial selector must be a non-empty string",
+        )
+    raw_trials = payload.get("trials")
+    if not isinstance(raw_trials, list):
+        if payload.get("trial_id") != trial:
+            raise EvidencePinRefused(
+                "pin_trial_not_found",
+                "trial_mismatch",
+                "Pinned revision belongs to another trial",
+            )
+        return trial, payload
+
+    trial_rows = [row for row in raw_trials if isinstance(row, dict)]
+    raw_evidence = payload.get("evidence")
+    evidence_rows = (
+        [entry for entry in raw_evidence if isinstance(entry, dict)]
+        if isinstance(raw_evidence, list)
+        else []
+    )
+    direct_rows = [row for row in trial_rows if row.get("id") == trial]
+    if len(direct_rows) > 1:
+        raise EvidencePinRefused(
+            "pin_trial_ambiguous",
+            "duplicate_trial_id",
+            f"Multiple trials matched {trial!r} in the pinned revision",
+            next_action="Inspect the whole pinned revision to disambiguate duplicate trial IDs.",
+        )
+    if len(direct_rows) == 1:
+        canonical_id = trial
+        matched_row = direct_rows[0]
+        matched_evidence = [entry for entry in evidence_rows if entry.get("attempt_id") == canonical_id]
+        if len(matched_evidence) > 1:
+            raise EvidencePinRefused(
+                "pin_trial_ambiguous",
+                "duplicate_trial_evidence",
+                f"Multiple evidence records matched {trial!r} in the pinned revision",
+                next_action="Inspect the whole pinned revision to disambiguate duplicate evidence.",
+            )
+    else:
+        alias_evidence = [entry for entry in evidence_rows if trial in _evidence_aliases(entry)]
+        if len(alias_evidence) > 1:
+            raise EvidencePinRefused(
+                "pin_trial_ambiguous",
+                "ambiguous_trial_alias",
+                f"Trial alias {trial!r} matched {len(alias_evidence)} trials in the pinned revision",
+                next_action="Pin the trial using its unique canonical attempt_id.",
+            )
+        if len(alias_evidence) == 1:
+            entry = alias_evidence[0]
+            attempt_id = entry.get("attempt_id")
+            linked_rows = [
+                row for row in trial_rows if isinstance(attempt_id, str) and row.get("id") == attempt_id
+            ]
+            if len(linked_rows) != 1:
+                raise EvidencePinRefused(
+                    "pin_trial_not_found",
+                    "missing_linked_trial_row",
+                    "Expected one matching trial in the pinned revision",
+                )
+            canonical_id = attempt_id
+            matched_row = linked_rows[0]
+            matched_evidence = [entry]
+        else:
+            name_rows = [row for row in trial_rows if row.get("trial_name") == trial]
+            if len(name_rows) > 1:
+                raise EvidencePinRefused(
+                    "pin_trial_ambiguous",
+                    "ambiguous_trial_alias",
+                    f"Trial alias {trial!r} matched {len(name_rows)} trials in the pinned revision",
+                    next_action="Pin the trial using its unique canonical attempt_id.",
+                )
+            if len(name_rows) != 1:
+                raise EvidencePinRefused(
+                    "pin_trial_not_found",
+                    "trial_not_in_revision",
+                    "Expected one matching trial in the pinned revision",
+                )
+            matched_row = name_rows[0]
+            row_id = matched_row.get("id")
+            canonical_id = row_id if isinstance(row_id, str) and row_id else trial
+            matched_evidence = [
+                entry for entry in evidence_rows if entry.get("attempt_id") == canonical_id
+            ]
+            if len(matched_evidence) > 1:
+                raise EvidencePinRefused(
+                    "pin_trial_ambiguous",
+                    "duplicate_trial_evidence",
+                    f"Multiple evidence records matched {canonical_id!r} in the pinned revision",
+                    next_action="Inspect the whole pinned revision to disambiguate duplicate evidence.",
+                )
+
+    projected: dict[str, Any] = {
+        "trial_id": canonical_id,
+        "trials": [matched_row],
+    }
+    for key in _PIN_CONTEXT_KEYS:
+        if key in payload:
+            projected[key] = payload[key]
+    if trial != canonical_id:
+        projected["requested_trial"] = trial
+    if matched_evidence:
+        projected["evidence"] = matched_evidence
+    return canonical_id, projected
 
 
 def revision_lines(client, source, view_id, revision, trial=None):
@@ -21,18 +164,15 @@ def revision_lines(client, source, view_id, revision, trial=None):
     payload = fact["payload"]
     heading = f"{source} · revision {revision}"
     if trial is not None:
-        heading = f"{trial} · {heading}"
-        if isinstance(payload.get("trials"), list):
-            matches = [
-                row
-                for row in payload["trials"]
-                if isinstance(row, dict) and row.get("id") == trial
-            ]
-            if len(matches) != 1:
-                raise ValueError("Expected one matching trial in the pinned revision")
-            payload = {"trial_id": trial, "trials": matches}
-        elif payload.get("trial_id") != trial:
-            raise ValueError("Pinned revision belongs to another trial")
+        if not isinstance(payload, dict):
+            raise EvidencePinRefused(
+                "pin_payload_invalid",
+                "payload_not_object",
+                "Pinned revision payload must be an object",
+            )
+        canonical_id, payload = _project_pinned_trial(payload, trial)
+        label = canonical_id if trial == canonical_id else f"{trial} ({canonical_id})"
+        heading = f"{label} · {heading}"
     return (
         heading,
         *json.dumps(payload, indent=2, ensure_ascii=True).splitlines(),

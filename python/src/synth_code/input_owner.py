@@ -25,7 +25,10 @@ class InputOwner(Enum):
     GROUP_FOCUS = "group_focus"
     PICKER = "picker"
     COMPLETIONS = "completions"
+    GLYPH_PREVIEW = "glyph_preview"
     OVERLAY = "overlay"
+    # The `/context` dock above the composer; it hides nothing, so it sits under every popup.
+    DOCK = "dock"
     APPROVAL = "approval"
     PANEL = "panel"
     EVENT_DETAIL = "event_detail"
@@ -40,19 +43,19 @@ class InputOwner(Enum):
 _ESC_CLOSES = frozenset({
     InputOwner.SELECTION, InputOwner.TOOL_DETAIL, InputOwner.JOB_FOLLOW, InputOwner.TRAY,
     InputOwner.GROUP_FOCUS, InputOwner.PICKER, InputOwner.COMPLETIONS, InputOwner.OVERLAY,
-    InputOwner.PANEL, InputOwner.EVENT_DETAIL, InputOwner.JOURNAL,
+    InputOwner.GLYPH_PREVIEW, InputOwner.DOCK, InputOwner.PANEL, InputOwner.EVENT_DETAIL, InputOwner.JOURNAL,
 })
 # Ctrl+D closes these before it detaches (its long-standing behaviour); views stay open.
 _DETACH_CLOSES = frozenset({
     InputOwner.TOOL_DETAIL, InputOwner.JOB_FOLLOW, InputOwner.TRAY, InputOwner.GROUP_FOCUS,
-    InputOwner.PICKER, InputOwner.PANEL,
+    InputOwner.PICKER, InputOwner.GLYPH_PREVIEW, InputOwner.PANEL,
 })
 # Ctrl+C unwinds one level: popups first, then the draft, and cancels the turn last.
 _INTERRUPT_UNWINDS = frozenset({
     InputOwner.TOOL_DETAIL, InputOwner.JOB_FOLLOW, InputOwner.PICKER, InputOwner.COMPLETIONS,
-    InputOwner.OVERLAY, InputOwner.TURN, InputOwner.DRAFT,
+    InputOwner.OVERLAY, InputOwner.GLYPH_PREVIEW, InputOwner.TURN, InputOwner.DRAFT,
 })
-APPROVAL_KEYS = frozenset({"a", "d", "v"})
+APPROVAL_KEYS = frozenset({"a", "d", "v", "t", "!"})  # t/! approve with a session grant (SYN-6659)
 
 
 @dataclass(frozen=True, slots=True)

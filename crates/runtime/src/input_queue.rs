@@ -279,8 +279,127 @@ pub(crate) fn enqueue_engine(
     Ok(())
 }
 
-/// Settles a still-queued engine input whose turn will never start (its advice
-/// row was cancelled), in the caller's transaction. No queued input is a no-op.
+/// Settles `role`'s still-queued inputs for wake `key` as superseded, before a newer monitor or
+/// deadline fire of that key is queued (signal fires each name a distinct event and are never
+/// superseded). The newer fire carries the current trigger, so an agent that is behind reads
+/// one wake per key instead of a backlog. The run's pending limit counts every target,
+/// so a chatty monitor on a slow side agent must not fill it: in dspy-live-1209d 128 queued
+/// Advisor wakes refused every later enqueue and wedged the ticker, Core's wakes included.
+pub(crate) fn supersede_queued_wakes(tx: &Transaction<'_>, run: &str, role: &str, key: &str) -> Result<()> {
+    let ids = tx
+        .prepare(
+            "SELECT q.id FROM input_queue q JOIN events e ON e.run=q.run AND e.seq=q.message_seq
+             WHERE q.run=?1 AND q.target=?2 AND q.status=?3 AND e.kind=?4
+               AND json_extract(e.payload,'$.key')=?5",
+        )?
+        .query_map(
+            params![run, role, Input::Queued.phase(), crate::wakes::WAKE_FIRED, key],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        supersede_input(tx, run, &id)?;
+    }
+    Ok(())
+}
+
+/// Whether `id` is still queued (unclaimed and ready) in `run`.
+pub(crate) fn is_queued(tx: &Transaction<'_>, run: &str, id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_queue WHERE run=?1 AND id=?2 AND status=?3)",
+        params![run, id, Input::Queued.phase()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Settle a single queued input as superseded. Already admitted or settled rows are untouched.
+pub(crate) fn supersede_input(tx: &Transaction<'_>, run: &str, id: &str) -> Result<bool> {
+    let Some(input) = lookup(tx, run, id)? else {
+        return Ok(false);
+    };
+    if !input.entry.ready() {
+        return Ok(false);
+    }
+    let next = input.entry.evidence(Delivery::Superseded)?;
+    persist(tx, run, input, next, "input.not_delivered")?;
+    Ok(true)
+}
+
+/// Settle `role`'s still-queued wakes for monitor `key` bound to the same serialized `source`
+/// object, leaving any in-flight wake emitted for a different producer source isolated.
+pub(crate) fn supersede_queued_monitor_wakes(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    key: &str,
+    source_json: &str,
+) -> Result<Vec<String>> {
+    let target_source: serde_json::Value = serde_json::from_str(source_json)?;
+    let rows = tx
+        .prepare(
+            "SELECT q.id, json_extract(e.payload,'$.trigger.monitor.monitor.source')
+             FROM input_queue q JOIN events e ON e.run=q.run AND e.seq=q.message_seq
+             WHERE q.run=?1 AND q.target=?2 AND q.status=?3 AND e.kind=?4
+               AND json_extract(e.payload,'$.key')=?5",
+        )?
+        .query_map(
+            params![run, role, Input::Queued.phase(), crate::wakes::WAKE_FIRED, key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut superseded = Vec::new();
+    for (id, raw_source) in rows {
+        let same_source = match raw_source.as_deref().map(serde_json::from_str::<serde_json::Value>) {
+            Some(Ok(source)) => source == target_source,
+            Some(Err(_)) | None => true,
+        };
+        if same_source && supersede_input(tx, run, &id)? {
+            superseded.push(id);
+        }
+    }
+    Ok(superseded)
+}
+
+/// Settle any still-queued `in_doubt` Hillclimb monitor wakes for `(run, role, source_run)` when
+/// a confirmed `failed` wake is queued for that exact same producer.
+pub(crate) fn supersede_queued_in_doubt_monitor_wakes(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    source_run: &str,
+) -> Result<Vec<String>> {
+    let ids = tx
+        .prepare(
+            "SELECT q.id
+             FROM input_queue q JOIN events e ON e.run=q.run AND e.seq=q.message_seq
+             WHERE q.run=?1 AND q.target=?2 AND q.status=?3 AND e.kind=?4
+               AND json_extract(e.payload,'$.trigger.monitor.monitor.source.type')='hillclimb'
+               AND json_extract(e.payload,'$.trigger.monitor.monitor.source.run')=?5
+               AND json_extract(e.payload,'$.trigger.monitor.snapshot.producer_disposition')=?6",
+        )?
+        .query_map(
+            params![
+                run,
+                role,
+                Input::Queued.phase(),
+                crate::wakes::WAKE_FIRED,
+                source_run,
+                crate::monitors::model::OutcomeKind::InDoubt.as_str(),
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut superseded = Vec::new();
+    for id in ids {
+        if supersede_input(tx, run, &id)? {
+            superseded.push(id);
+        }
+    }
+    Ok(superseded)
+}
+
+/// Settles an engine input whose advice or wake no longer applies. A missing
+/// or already admitted input is left alone.
 pub(crate) fn settle_engine(tx: &Transaction<'_>, run: &str, id: &str) -> Result<()> {
     let Some(input) = lookup(tx, run, id)? else {
         return Ok(());
@@ -295,6 +414,17 @@ pub(crate) fn settle_engine(tx: &Transaction<'_>, run: &str, id: &str) -> Result
 
 pub fn get(db: &Connection, run: &str, id: &str) -> Result<InputReceipt> {
     Ok(require(db, run, id)?.receipt())
+}
+
+/// Whether the queued input `id` was submitted by the owner (`input.received`), not
+/// queued by the engine (a fired wake, a campaign notice, an advice turn).
+pub(crate) fn owner_submitted(db: &Connection, run: &str, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_queue q JOIN events e ON e.run=q.run AND e.seq=q.message_seq
+                       WHERE q.run=?1 AND q.id=?2 AND e.kind='input.received')",
+        params![run, id],
+        |row| row.get(0),
+    )?)
 }
 
 /// The owner's text for the turn `turn`, when that turn was admitted from this queue
@@ -322,35 +452,59 @@ pub fn withdraw(db: &mut Connection, run: &str, id: &str) -> Result<InputReceipt
     Ok(result)
 }
 
+/// Owner submission and its queue entry are committed together. The direct
+/// route keeps custody even when the owner withdraws the input.
+pub(crate) fn is_direct_request(db: &Connection, run: &str, role: &str, seq: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_queue WHERE run=? AND target=? AND message_seq=?)",
+        params![run, role, seq],
+        |row| row.get(0),
+    )?)
+}
+
+fn duplicates_direct_request(tx: &Transaction<'_>, run: &str, input: &Stored) -> Result<bool> {
+    let cause = tx.query_row(
+        "SELECT cause FROM events WHERE run=? AND seq=? AND kind='wake.fired'
+         AND json_extract(payload, '$.trigger.signal.kind')='input.received'",
+        params![run, input.message_seq],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(cause) = cause else { return Ok(false) };
+    is_direct_request(tx, run, &input.entry.submission().target.0, cause)
+}
+
 /// Reserves the first eligible input in each target's FIFO. The same transaction
 /// records the turn and marks the input admitted before a worker can see its payload.
 pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::Claim>> {
     use crate::advice::delivery::Gate;
     let tx = db.transaction()?;
-    let active_workers: usize = tx.query_row(
+    let limits = crate::temper_config::load(&tx)?.limits();
+    let active_workers: u32 = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
         [],
         |row| row.get(0),
     )?;
-    if active_workers >= 8 {
+    if active_workers >= limits.worker_slots {
         return Ok(None);
     }
+    let non_core_ceiling = limits.worker_limit_for(crate::temper_config::SlotClass::Monitor);
     let candidates = tx
         .prepare(&format!(
             "SELECT q.run,q.id FROM input_queue q
          WHERE q.status=?3 AND q.steer_turn IS NULL
-         AND (?1<7 OR q.target='core')
+         AND (?1<?4 OR q.target='core')
          AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=q.run)
          AND NOT EXISTS(SELECT 1 FROM jobs j JOIN turns t USING(run,id)
                         WHERE j.run=q.run AND t.role=q.target AND j.phase IN ({active}))
-         ORDER BY q.rowid LIMIT ?2",
+         ORDER BY CASE WHEN q.target='core' THEN 0 ELSE 1 END, q.rowid LIMIT ?2",
             active = crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL
         ))?
         .query_map(
             params![
                 active_workers,
                 PENDING_GLOBAL_MAX,
-                Input::Queued.phase()
+                Input::Queued.phase(),
+                non_core_ceiling,
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?
@@ -358,6 +512,13 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
     let mut blocked = None;
     for (run, id) in candidates {
         let input = require(&tx, &run, &id)?;
+        // Older journals can already hold the duplicate wake. Settle it before
+        // provider admission, including while the provider remains paused.
+        if duplicates_direct_request(&tx, &run, &input)? {
+            let next = input.entry.evidence(Delivery::Superseded)?;
+            persist(&tx, &run, input, next, "input.not_delivered")?;
+            continue;
+        }
         let message_seq = input.message_seq;
         match crate::advice::delivery::gate(&tx, &run, &id)? {
             Gate::Ordinary => (),
@@ -383,7 +544,8 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
                                 refusal.code == crate::fault::RefusalCode::WorkerCapacity
                             }) =>
                     {
-                        return Ok(None);
+                        // Leave this worker input queued; a later Core or monitor input may still fit its reserved slot.
+                        continue;
                     }
                     Ok(crate::roles::TurnReservation::Dispatch(work)) => {
                         let turn = EntityId(id.clone());
@@ -426,12 +588,23 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
 
         let id = request.id.clone();
         let text = resolve_parts(&tx, &run, &request.parts)?;
-        let reserved = crate::roles::reserve(&tx, &run, &id.0, role, message_seq, Some(&text))?;
+        let reserved = match crate::roles::reserve(&tx, &run, &id.0, role, message_seq, Some(&text)) {
+            Err(error) if crate::journal_contention(&error) => return Err(error),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::fault::Refusal>()
+                    .is_some_and(|refusal| refusal.code == crate::fault::RefusalCode::WorkerCapacity) =>
+            {
+                continue;
+            }
+            other => other?,
+        };
         let crate::roles::TurnReservation::Dispatch(work) = reserved else {
             anyhow::bail!("input_reservation_missing_dispatch");
         };
         let next = input.entry.evidence(Delivery::Admit { turn: &id })?;
         persist(&tx, &run, input, next, "input.admitted")?;
+        crate::monitors::store::mark_occurrence_admitted(&tx, &run, &id.0)?;
         tx.commit()?;
         return Ok(Some(crate::advice::jobs::Claim::Dispatch {
             run,

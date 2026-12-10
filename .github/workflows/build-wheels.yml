@@ -1,6 +1,6 @@
-# Build both v0.0.3 platform wheels from this tree and verify them as one release. Artifacts
+# Build both v0.0.4 platform wheels from this tree and verify them as one release. Artifacts
 # only: publication stays the manual, owner-approved publish.yml run in the protected `pypi`
-# environment, which downloads this run's `release-v0.0.3` artifact (the step summary names
+# environment, which downloads this run's `release-v0.0.4` artifact (the step summary names
 # its manifest_sha256 and build_run_id inputs). No secrets. Uses scripts/package.py and
 # scripts/verify_publish.py.
 name: build-wheels
@@ -84,12 +84,12 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree . --backend-wheelhouse dist/backend-wheelhouse
-          test "$(ls dist/wheel)" = "synth_code-0.0.3-py3-none-${{ matrix.platform }}.whl"
+          test "$(ls dist/wheel)" = "synth_code-0.0.4-py3-none-${{ matrix.platform }}.whl"
           python - "${{ matrix.platform }}" > dist/wheel/entry.json <<'PY'
           import hashlib, json, sys, zipfile
           from pathlib import Path
           platform = sys.argv[1]
-          wheel = Path(f"dist/wheel/synth_code-0.0.3-py3-none-{platform}.whl")
+          wheel = Path(f"dist/wheel/synth_code-0.0.4-py3-none-{platform}.whl")
           with zipfile.ZipFile(wheel) as archive:
               runtime = archive.read("synth_code/native/synth-code-runtime")
           print(json.dumps({
@@ -154,6 +154,6 @@ jobs:
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-v0.0.3
+          name: release-v0.0.4
           path: artifacts/release/
           if-no-files-found: error

@@ -361,3 +361,204 @@ fn core_creates_hillclimb_monitor_and_wakes_when_glyph_source_settles_with_subag
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
+
+fn publish_hillclimb_state(db: &mut Connection, source: &str, payload: serde_json::Value) -> Result<i64> {
+    let tx = db.transaction()?;
+    let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |r| r.get(0))?;
+    let seq = append_explicit(
+        &tx,
+        RUN,
+        "source.fact",
+        cause,
+        json!({"source": source, "plugin": "glyph", "kind": "state", "payload": payload}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::System("monitor_test"),
+            subject: SubjectId::Run(RUN),
+            turn: None,
+            kind_version: 1,
+        },
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)",
+        rusqlite::params![RUN, source, json!({"source": source, "plugin": "glyph"}).to_string(), cause],
+    )?;
+    tx.execute(
+        "INSERT INTO surface_fact_heads(run,source,kind,seq) VALUES(?,?,'state',?)
+         ON CONFLICT(run,source,kind) DO UPDATE SET seq=excluded.seq",
+        rusqlite::params![RUN, source, seq],
+    )?;
+    tx.commit()?;
+    Ok(seq)
+}
+
+fn dispatch_core_monitor(db: &mut Connection, actor: &str, call_id: &str, name: &str, arguments: serde_json::Value) -> Result<serde_json::Value> {
+    let tx = db.transaction()?;
+    let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |r| r.get(0))?;
+    let args = arguments.to_string();
+    let step = crate::tool_registry::StepContext {
+        run: RUN,
+        identity: "routing/core-1",
+        step: 0,
+        turn: "core-1",
+        actor,
+        cause,
+    };
+    let dispatched = crate::tool_registry::ToolRegistry::for_edition().dispatch(
+        &tx,
+        &step,
+        &crate::tool_registry::ToolCall { call_id, name, arguments: &args },
+    )?;
+    tx.commit()?;
+    Ok(serde_json::from_str(&dispatched.settled_output().context("settled output")?)?)
+}
+
+/// Blocked Core receives a single claimed turn with the late CI revision across restart (for both
+/// `run_end` and `after_fire`), identical `monitor_update` produces zero extra claims, and the
+/// score-change supersession control remains intact.
+#[test]
+fn queued_ci_revision_restart_and_identical_update_claim_once_with_latest_evidence() -> Result<()> {
+    const TEST: &str = "journal::routing_tests::monitors::queued_ci_revision_restart_and_identical_update_claim_once_with_latest_evidence";
+    if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(output.status.success(), "monitor routing revision test failed: {stdout}");
+        anyhow::ensure!(stdout.contains("1 passed"), "the child ran no test: {stdout}");
+        return Ok(());
+    }
+    for expires in ["run_end", "after_fire"] {
+        let (dir, path) = temp_journal(&format!("ci-claim-{expires}"))?;
+        let source = "craftax-paced-proof";
+        let spec = json!({
+            "source": {"type": "hillclimb", "run": source},
+            "condition": {"type": "outcome", "disposition": "completed"},
+            "every": {"type": "on_commit"},
+            "debounce_ms": 0,
+            "cooldown_ms": 15_000,
+            "on_fire": {"badge": {"type": "none"}},
+            "expires": {"type": expires},
+            "retention": "run_scoped",
+        });
+        {
+            let mut db = configured(Connection::open(&path)?)?;
+            let created = dispatch_core_monitor(&mut db, "core", "c1", "monitor_create", json!({"id": "watch-done", "spec": spec}))?;
+            assert_eq!(created["output"]["status"], "applied");
+            publish_hillclimb_state(&mut db, source, json!({"status": "idle", "hillclimb": {
+                "lifecycle": "completed",
+                "selected_dev": 0.72,
+                "held_out": {"score": 0.64, "mean_delta": 0.04, "pairs": 24}
+            }}))?;
+            assert_eq!(pass(&mut db, 1_000)?.fired.len(), 1);
+            // Replay identical update while monitor is still live before restart.
+            if expires == "run_end" {
+                let replayed = dispatch_core_monitor(&mut db, "core", "c2", "monitor_update", json!({"id": "watch-done", "spec": spec}))?;
+                assert_eq!(replayed["output"]["status"], "applied");
+            }
+            // Late interval arrives with unchanged scores before Core claims its turn.
+            publish_hillclimb_state(&mut db, source, json!({"status": "idle", "hillclimb": {
+                "lifecycle": "completed",
+                "selected_dev": 0.72,
+                "held_out": {"score": 0.64, "mean_delta": 0.04, "pairs": 24, "ci_low": 0.02, "ci_high": 0.06}
+            }}))?;
+            assert_eq!(pass(&mut db, 2_000)?.fired.len(), 1);
+        }
+        let mut db = initialize(Connection::open(&path)?)?;
+        if expires == "run_end" {
+            let replayed_after = dispatch_core_monitor(&mut db, "core", "c3", "monitor_update", json!({"id": "watch-done", "spec": spec}))?;
+            assert_eq!(replayed_after["output"]["status"], "applied");
+            assert!(pass(&mut db, 2_500)?.fired.is_empty());
+        }
+        let crate::advice::jobs::Claim::Dispatch { work, .. } =
+            crate::input_queue::claim(&mut db)?.context("expected one revised wake claim")?
+        else {
+            anyhow::bail!("revised monitor wake did not dispatch");
+        };
+        let context_str = serde_json::to_value(&work)?["context"].as_str().context("turn context")?.to_owned();
+        let wake_line = context_str.lines().find(|line| line.starts_with('{')).context("wake json line")?;
+        let context: serde_json::Value = serde_json::from_str(wake_line)?;
+        let mon = &context["wake"]["trigger"]["monitor"];
+        assert_eq!(mon["evidence_revision"], json!(2), "{expires}: {mon}");
+        assert_eq!(mon["snapshot"]["producer_disposition"], json!("completed"));
+        assert_eq!(mon["snapshot"]["counts"]["held_out_pairs"], json!(24));
+        assert_eq!(mon["snapshot"]["fields"]["held_out_score"], json!(0.64));
+        assert_eq!(mon["snapshot"]["fields"]["held_out_mean_delta"], json!(0.04));
+        assert_eq!(mon["snapshot"]["fields"]["held_out_ci_low"], json!(0.02));
+        assert_eq!(mon["snapshot"]["fields"]["held_out_ci_high"], json!(0.06));
+        assert!(crate::input_queue::claim(&mut db)?.is_none(), "{expires}: claimed more than one wake");
+        let fires: i64 = db.query_row("SELECT count(*) FROM events WHERE run=? AND kind='monitor.fired'", [RUN], |r| r.get(0))?;
+        assert_eq!(fires, 1, "{expires}: expected immutable single monitor.fired");
+        // Post-admission telemetry amendment updates `monitor_list.occurrences` without queueing a turn.
+        publish_hillclimb_state(&mut db, source, json!({"status": "idle", "hillclimb": {
+            "lifecycle": "completed",
+            "selected_dev": 0.72,
+            "held_out": {"score": 0.64, "mean_delta": 0.04, "pairs": 30, "ci_low": 0.03, "ci_high": 0.07}
+        }}))?;
+        assert!(pass(&mut db, 3_000)?.fired.is_empty());
+        assert!(crate::input_queue::claim(&mut db)?.is_none());
+        let listed = dispatch_core_monitor(&mut db, "core", "c4", "monitor_list", json!({}))?;
+        let occ = &listed["output"]["occurrences"][0];
+        assert_eq!(occ["admitted_evidence_revision"], json!(2));
+        assert_eq!(occ["evidence_revision"], json!(3));
+        assert_eq!(occ["current_snapshot"]["counts"]["held_out_pairs"], json!(30));
+        drop(db);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // Verified control: updated score (0.72 -> 0.73) supersedes queued wake once across restart.
+    let (dir, path) = temp_journal("score-supersede-ctrl")?;
+    let source = "craftax-ctrl";
+    {
+        let mut db = configured(Connection::open(&path)?)?;
+        let spec = json!({
+            "source": {"type": "hillclimb", "run": source},
+            "condition": {"type": "finished"},
+            "every": {"type": "on_commit"},
+            "debounce_ms": 0,
+            "cooldown_ms": 0,
+            "on_fire": {"badge": {"type": "none"}},
+            "expires": {"type": "run_end"},
+            "retention": "run_scoped",
+        });
+        dispatch_core_monitor(&mut db, "core", "s1", "monitor_create", json!({"id": "watch-finished", "spec": spec}))?;
+        publish_hillclimb_state(&mut db, source, json!({"status": "idle", "hillclimb": {
+            "lifecycle": "completed",
+            "selected_dev": 0.72,
+            "held_out": {"score": 0.64, "mean_delta": 0.04, "pairs": 24}
+        }}))?;
+        assert_eq!(pass(&mut db, 1_000)?.fired.len(), 1);
+        publish_hillclimb_state(&mut db, source, json!({"status": "idle", "hillclimb": {
+            "lifecycle": "completed",
+            "selected_dev": 0.73,
+            "held_out": {"score": 0.64, "mean_delta": 0.04, "pairs": 24, "ci_low": 0.02, "ci_high": 0.06}
+        }}))?;
+        assert_eq!(pass(&mut db, 2_000)?.fired.len(), 1);
+    }
+    let mut db = initialize(Connection::open(&path)?)?;
+    let crate::advice::jobs::Claim::Dispatch { work, .. } =
+        crate::input_queue::claim(&mut db)?.context("expected superseded score wake")?
+    else {
+        anyhow::bail!("score wake did not dispatch");
+    };
+    let ctrl_str = serde_json::to_value(&work)?["context"].as_str().context("turn context")?.to_owned();
+    let ctrl_line = ctrl_str.lines().find(|line| line.starts_with('{')).context("ctrl wake json line")?;
+    let context: serde_json::Value = serde_json::from_str(ctrl_line)?;
+    assert_eq!(
+        context["wake"]["trigger"]["monitor"]["snapshot"]["fields"],
+        json!({
+            "held_out_ci_high": 0.06,
+            "held_out_ci_low": 0.02,
+            "held_out_mean_delta": 0.04,
+            "held_out_score": 0.64,
+            "heldout": 0.64,
+            "train": 0.73,
+        })
+    );
+    assert_eq!(context["wake"]["trigger"]["monitor"]["snapshot"]["counts"]["held_out_pairs"], json!(24));
+    assert!(crate::input_queue::claim(&mut db)?.is_none());
+    drop(db);
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}

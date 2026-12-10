@@ -32,6 +32,8 @@ from .edition import (
 from .operator import preview
 from .permission_mode import PermissionMode
 from .runtime_refusal import RuntimeUnreachable
+from . import runtimes
+from .runtimes import RuntimeControlRefused
 from .session import connect, edit, message, starter, state_for, validate_message
 from .synth_extra import SynthExtraMissing
 from .terminal import terminal
@@ -55,13 +57,15 @@ def require_synth_extra(op):
 
 
 def _view_command(
-    launcher, workspace, client, *, explicit_state, opened_workspace, view
+    launcher, workspace, client, *, explicit_state, opened_workspace, view, rex_server=None
 ):
     command = list(launcher or [str(Path(sys.argv[0]).absolute())])
     command.extend(["--workspace", str(workspace), "--run", client.run])
     if explicit_state:
         command.extend(["--state", str(client.state)])
     command.extend(["--wire-version", str(client.version)])
+    if rex_server is not None:
+        command.extend(["--rex-server", rex_server])
     if not opened_workspace:
         command.append("attach")
     if view is not None and (not opened_workspace or view != "main"):
@@ -71,7 +75,7 @@ def _view_command(
     return command
 
 
-def _reload_command(launcher, workspace, client, view: str) -> list[str]:
+def _reload_command(launcher, workspace, client, view: str, *, rex_server=None) -> list[str]:
     """The argv the TUI re-execs on reload: same run and view, and the same UI trace sink."""
     command = list(launcher or [str(Path(sys.argv[0]).absolute())])
     command.extend([
@@ -79,6 +83,8 @@ def _reload_command(launcher, workspace, client, view: str) -> list[str]:
         "--run", client.run, "--wire-version", str(client.version),
         "--resume", view,
     ])
+    if rex_server is not None:
+        command.extend(["--rex-server", rex_server])
     command.extend(ui_trace.forwarded_args())
     return command
 
@@ -350,6 +356,31 @@ def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
     return report_id, Path(f"<unwritable:{report_id}.log>")
 
 
+def _add_glyph_recipe_arguments(parser) -> None:
+    commands = parser.add_subparsers(dest="recipe_action", required=True)
+    for action in ("schema", "preview", "save", "reopen"):
+        command = commands.add_parser(action)
+        command.add_argument("recording", type=Path)
+        command.add_argument("--cursor", type=int, required=action != "reopen")
+        if action == "schema":
+            command.add_argument("--source-path", default="rows")
+            continue
+        command.add_argument("--view", type=Path, required=True)
+        command.add_argument("--select")
+        command.add_argument("--width", type=int, action="append")
+        command.add_argument("--surface", default="shell")
+        if action != "save":
+            command.add_argument("--plain", action="store_true")
+        if action == "save":
+            command.add_argument("--question", required=True)
+            command.add_argument("--output", type=Path, required=True)
+            command.add_argument("--previous", type=Path)
+        elif action == "reopen":
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--transfer", action="store_true")
+            mode.add_argument("--finding", type=Path)
+
+
 def main(*, launcher=None):
     try:
         return _main(launcher=launcher)
@@ -358,6 +389,9 @@ def main(*, launcher=None):
         raise SystemExit(refusal.exit_code) from refusal
     except installer.InstallRefused as refusal:
         installer.print_refusal(refusal)
+        raise SystemExit(2) from refusal
+    except RuntimeControlRefused as refusal:
+        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(2) from refusal
     except EditionUnavailable as refusal:
         error = {"code": refusal.code, "feature": refusal.feature.value, "detail": str(refusal)}
@@ -472,6 +506,8 @@ def _global_options() -> argparse.ArgumentParser:
     options.add_argument("--resume", dest="resume_view", metavar="VIEW")
     options.add_argument("--viewer-key", type=Path)
     options.add_argument("--offline", action="store_true", help="Disable release network checks")
+    options.add_argument("--profile", dest="profile_override", type=Path, default=None, help="Profile JSON path override")
+    options.add_argument("--rex-server", dest="rex_server", default=None, help="Explicit isolated unix:// Rex endpoint")
     options.add_argument("--ui-trace", type=Path, help=argparse.SUPPRESS)
     return options
 
@@ -510,11 +546,28 @@ def _main(*, launcher):
     release = update.add_mutually_exclusive_group()
     release.add_argument("--version")
     release.add_argument("--rollback", action="store_true")
-    from . import plugin_commands
+    from . import plugin_commands, profile_cli, side_agents_preference
 
     plugin_commands.parsers(subs.add_parser("plugins"))
+    profile_cli.parsers(subs.add_parser("profile", help="Initialize, show or revert the workspace profile"))
+    runtimes.parsers(subs.add_parser("runtimes", help="List or stop the workspace runtimes running on this machine"))
+    side_agents_preference.parsers(
+        subs.add_parser("side-agents", help="Show or toggle default-on side agents")
+    )
     if "mcp" not in omitted:
         require_feature(Feature.MCP).parsers(subs.add_parser("mcp", help="Add, sign in to and inspect MCP servers"))
+    if "serve-mcp" not in omitted:
+        external = subs.add_parser("serve-mcp", help="Serve side agents to an external MCP host over stdio")
+        external.add_argument(
+            "--role", dest="roles", action="append", choices=("advisor", "manager", "visualizer"),
+            help="Enable a side role. Repeat for multiple roles. Default is Advisor.",
+        )
+        external.add_argument("--provider", choices=("synth", "codex"), default="synth")
+        external.add_argument("--structured-verifier", action="store_true", help="Expose structured draft verification")
+    if "verify-draft" not in omitted:
+        verifier = subs.add_parser("verify-draft", help="Review a dated draft with the native Advisor")
+        verifier.add_argument("request", type=Path, help="JSON review request")
+        verifier.add_argument("--provider", choices=("synth", "codex"), default="synth")
     if "memory" not in omitted:
         from .memory import cli as memory_cli
 
@@ -527,8 +580,12 @@ def _main(*, launcher):
         from synth_code_plugins.tanha import cli as tanha_cli
 
         tanha_cli.parsers(subs.add_parser("tanha", help="Retrieve, propose and apply approved Tanha entries (pack)"))
+    serve = subs.add_parser("serve", help="Start or reuse a headless workspace server and print its connection receipt")
+    serve.add_argument("--foreground", action="store_true", help="Run the daemon under this process supervisor")
+    serve.add_argument("--profile", dest="profile_override", type=Path, default=argparse.SUPPRESS, help="Profile JSON path override")
     opened = subs.add_parser("open")
     opened.add_argument("--view", default="main")
+    opened.add_argument("--profile", dest="profile_override", type=Path, default=argparse.SUPPRESS, help="Profile JSON path override")
     opened.add_argument("--prompt", help="Send an initial message to Core")
     opened.add_argument("--provider", choices=("synth", "codex"), help="Assign Synth or Codex subscription for Core and side agents")
     opened.add_argument("--model", help="Select initial model for Core and side agents")
@@ -547,6 +604,7 @@ def _main(*, launcher):
     attach = subs.add_parser("attach")
     attach.add_argument("--view")
     attach.add_argument("--event", type=int)
+    _add_glyph_recipe_arguments(subs.add_parser("glyph-recipe", help="Author or reopen a local Glyph recipe"))
     source_feed = subs.add_parser("source-feed")
     source_feed.add_argument("plugin")
     source_feed.add_argument("source")
@@ -560,10 +618,14 @@ def _main(*, launcher):
     source_view = subs.add_parser("source-view")
     source_view.add_argument("--revision", type=int)
     source_view.add_argument("--trial")
+    source_view.add_argument("--panel", help="Select a mounted panel by ID")
     source_view.add_argument("--source", required=True)
     source_view.add_argument("--view", required=True)
+    source_view.add_argument("--instance", help="Stable per-pane view instance identifier")
     for op in ("start", "describe"):
-        subs.add_parser(op)
+        sub = subs.add_parser(op)
+        if op == "start":
+            sub.add_argument("--profile", dest="profile_override", type=Path, default=argparse.SUPPRESS, help="Profile JSON path override")
     for op in ("trace", "inspect"):
         sub = subs.add_parser(op)
         sub.add_argument("--after", type=int, default=0)
@@ -642,7 +704,14 @@ def _main(*, launcher):
     sub.add_argument("arguments", type=Path)
     sub.add_argument("--id")
     sub.add_argument("--cause", type=int, default=1)
-    subs.add_parser("account")
+    from .account import USAGE_PERIODS
+
+    account_parser = subs.add_parser("account")
+    account_parser.add_argument("--period", choices=USAGE_PERIODS, default="current")
+    account_parser.add_argument("--records", action="store_true")
+    account_parser.add_argument("--since", help="UTC usage window start (RFC 3339)")
+    account_parser.add_argument("--until", help="UTC usage window end (RFC 3339)")
+    account_parser.add_argument("--cursor", help="Continuation cursor for usage records")
     login = subs.add_parser("login")
     login.add_argument("--device", action="store_true")
     login.add_argument(
@@ -681,16 +750,26 @@ def _main(*, launcher):
         sub.add_argument("subject")
         sub.add_argument("text")
         sub.add_argument("--id")
+    managed = subs.add_parser("managed-run", help="Inspect or monitor a retained managed-run receipt")
+    managed_actions = managed.add_subparsers(dest="managed_action", required=True)
+    for action in ("inspect", "publish", "river-discovery"):
+        command = managed_actions.add_parser(action)
+        command.add_argument("receipt", type=Path)
+        command.add_argument("--sha256", required=True)
+        if action == "publish":
+            command.add_argument("--glyph", type=Path)
     sub = subs.add_parser("skill")
     sub.add_argument(
         "verb",
         choices=tuple(
             verb
-            for verb in ("show", "read", "list", "search", "setup", "preview", "pin", "unpin")
+            for verb in ("show", "read", "list", "search", "setup", "preview", "pin", "unpin", "download")
             if verb not in FEATURE_SKILL_ACTIONS or feature_available(FEATURE_SKILL_ACTIONS[verb])
         ),
     )
     sub.add_argument("name", nargs="?")
+    sub.add_argument("--commit", help="Exact commit from the Synth release lock for a download")
+    sub.add_argument("--sha256", help="SHA-256 from the Synth release lock for a download")
     sub = subs.add_parser("note")
     for key in ("kind", "scope", "key"):
         sub.add_argument(key)
@@ -724,10 +803,10 @@ def _main(*, launcher):
         from .rex_lua import register_parser as parse_rex
 
         parse_rex(subs.add_parser("rex"))
+        from .rex_lab_cli import register_lab_parsers
+
         rex_view = subs.add_parser("rex-view").add_subparsers(dest="action", required=True)
-        rex_open = rex_view.add_parser("open")
-        for field in ("effect_id", "source_id", "view_id", "session_id", "parent_block_id", "expected_label"):
-            rex_open.add_argument(field)
+        register_lab_parsers(rex_view)
         for action in ("lookup", "close"):
             rex_view.add_parser(action).add_argument("effect_id")
         jobs_parsers = [rex_view.add_parser("list")]
@@ -788,14 +867,38 @@ def _main(*, launcher):
     sub = subs.add_parser("publish")
     sub.add_argument("notebook")
     sub.add_argument("cursor", type=int)
+    sub.add_argument("--brief", action="store_true", help="Publish a retained Glyph InsightBrief")
     sub = subs.add_parser("pin", help="Pin a panel's view state and trial receipt as a hosted revision")
     sub.add_argument("notebook")
     sub.add_argument("panel_id")
     sub.add_argument("cursor", type=int)
     sub.add_argument("trial_seq", type=int)
     sub.add_argument("--trial-sha256", dest="trial_sha256", default=None)
-    for verb in ("artifact", "share", "unshare", "swarm-file"):
+    artifact = subs.add_parser("artifact")
+    artifact.add_argument("seq", type=int, nargs="?")
+    access = artifact.add_mutually_exclusive_group()
+    access.add_argument("--cite", metavar="ID", help="Save a workspace citation of a shared revision")
+    access.add_argument("--source", metavar="ID", help="Read a cited revision with current access")
+    artifact.add_argument("--classification", choices=("personal-preference", "company-priority"))
+    for verb in ("share", "unshare", "swarm-file"):
         subs.add_parser(verb).add_argument("seq", type=int)
+    if feature_available(Feature.REVIEW_WORKFLOW):
+        from . import review_selection
+
+        review_selection.parser(subs.add_parser("review-selection", help="Ask and evaluate from two pinned episodes"))
+        require_feature(Feature.REVIEW_WORKFLOW).parser(
+            subs.add_parser("review-workflow", help="Save, preview, revise, replay and explain a Temper review")
+        )
+    resource_plan = subs.add_parser("resource-plan", help="Inspect a native compute plan and its receipts")
+    resource_plan.add_argument("effect")
+    resource_plan.add_argument("--previous", help="Compare an earlier denied or stale plan")
+    resource_plan.add_argument("--width", type=int, help="Render the plan at this width instead of JSON")
+    resource_plan.add_argument("--mount-event", type=int, help="Read the matching Glyph mount observation")
+    from .resource_dispute_cli import parser as resource_dispute_parser
+
+    resource_dispute_parser(subs.add_parser("resource-dispute", help="Review a local resource receipt"))
+    subs.add_parser("archive-artifact", help="Archive a hosted artifact's catalog entry").add_argument("seq", type=int)
+    subs.add_parser("restore-artifact", help="Restore a hosted artifact catalog entry").add_argument("seq", type=int)
     # Research commands exist only where the edition ships them; elsewhere argparse
     # reports them as unknown choices.
     research = require_feature(Feature.RESEARCH) if feature_available(Feature.RESEARCH) else None
@@ -831,6 +934,9 @@ def _main(*, launcher):
     sub.add_argument("--ttl", type=int, default=3600)
     sub = subs.add_parser("purge-diagnostics")
     sub.add_argument("directory", type=Path)
+    from . import visuals_cli
+
+    visuals_cli.register_parser(subs.add_parser("visuals", help="Retain and reopen Glyph snapshots"))
     # Commands whose feature this edition omits are not registered, so neither usage,
     # choices nor help names them; _refuse_omitted_command already refused them typed.
     # The memory commands are never registered when omitted: their modules may be absent.
@@ -838,8 +944,31 @@ def _main(*, launcher):
         subs.choices.pop(name, None)
     args = vars(parser.parse_args())
     offline = args.pop("offline")
-    if (trace_path := args.pop("ui_trace")) is not None:
+    trace_path = args.pop("ui_trace")
+    if trace_path is not None and args.get("op") != "export":
         ui_trace.install(ui_trace.TraceFile(trace_path.resolve()))
+    export_ui_trace = trace_path if args.get("op") == "export" else None
+    if args["op"] == "visuals":
+        from .visuals_registry import RegistryError
+
+        if args["viewer_key"] is not None:
+            raise CliInputError("viewer_read_only", "Visuals Registry requires local owner scope")
+        workspace = _resolve_workspace(args["workspace"])
+        state = args["state"] or state_for(workspace)
+        try:
+            if args["visuals_action"] == "serve-counter":
+                from .studio_counter_fork import launch_counter_producer
+
+                with Client(state.resolve(), args["run"], args["version"]) as client:
+                    launch_counter_producer(client, workspace, args["source_dir"], args["panel_id"],
+                                            args["seed"], args["checkpoint_count"], args["target"])
+                return
+            print(json.dumps(visuals_cli.run(args, workspace=workspace, state=state), ensure_ascii=True))
+        except RegistryError as error:
+            raise CliInputError(error.code.value, error.detail) from error
+        except (OSError, ValueError) as error:
+            raise CliInputError("visuals_input_refused", str(error)) from error
+        return
     if args["op"] == "update":
         if args["viewer_key"] is not None:
             parser.error("update requires owner scope")
@@ -850,15 +979,43 @@ def _main(*, launcher):
             state=state, workspace=workspace, offline=offline,
         )
         return
+    if args["op"] == "glyph-recipe":
+        from synth_code_plugins.glyph.recipe_cli import run as run_recipe
+        from synth_code_plugins.glyph.recipe_host import RecipeHostError
+
+        if args["viewer_key"] is not None:
+            raise CliInputError("viewer_read_only", "Glyph recipe authoring requires local owner scope")
+        try:
+            print(run_recipe(args))
+        except RecipeHostError as error:
+            raise CliInputError(error.code, str(error)) from error
+        except (OSError, ValueError) as error:
+            raise CliInputError("recipe_input_refused", str(error)) from error
+        return
     if args["op"] == "memory":
         return memory_cli.run(args, workspace=_resolve_workspace(args["workspace"]))
-    if args["op"] in (None, "open", "attach"):
-        return _dispatch(args, launcher=launcher, offline=offline, parser=parser, research=research)
+    if args["op"] == "runtimes":
+        code = runtimes.run_cli(args)
+        if code:
+            raise SystemExit(code)
+        return
+    if args["op"] in (None, "open", "attach", "serve") or args.get("mcp_action") == "serve":
+        if args["op"] in (None, "open", "attach") and "memory" not in omitted and args.get("viewer_key") is None:
+            from .memory.index import migrate_shared_index
+            from .memory.paths import memory_home
+            migrate_shared_index(memory_home())
+        return _dispatch(
+            args, launcher=launcher, offline=offline, parser=parser, research=research,
+            export_ui_trace=export_ui_trace,
+        )
     with installer.command_guard():
-        return _dispatch(args, launcher=launcher, offline=offline, parser=parser, research=research)
+        return _dispatch(
+            args, launcher=launcher, offline=offline, parser=parser, research=research,
+            export_ui_trace=export_ui_trace,
+        )
 
 
-def _dispatch(args, *, launcher, offline, parser, research):
+def _dispatch(args, *, launcher, offline, parser, research, export_ui_trace=None):
     prompt = args.pop("prompt", None)
     if prompt is not None:
         try:
@@ -866,6 +1023,15 @@ def _dispatch(args, *, launcher, offline, parser, research):
         except ValueError as error:
             parser.error(f"--prompt: {error}")
     viewer_key = args.pop("viewer_key")
+    profile_override = args.pop("profile_override", None)
+    rex_server = args.pop("rex_server", None)
+    if rex_server is not None:
+        from .rex_protocol import RexProtocolRefused, validate_unix_endpoint
+
+        try:
+            validate_unix_endpoint(rex_server)
+        except RexProtocolRefused as error:
+            raise CliInputError(error.code, str(error)) from error
     workspace = _resolve_workspace(args.pop("workspace"))
     state = args.pop("state")
     client = Client(
@@ -878,12 +1044,32 @@ def _dispatch(args, *, launcher, offline, parser, research):
 
     scope = owner.set((client, workspace.resolve()))
     try:
-        return _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, parser, research)
+        return _dispatch_owner(
+            args, client, workspace, state, prompt, launcher, offline, parser, research,
+            export_ui_trace=export_ui_trace, profile_override=profile_override, rex_server=rex_server,
+        )
     finally:
         owner.reset(scope)
 
 
-def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, parser, research):
+def _initial_profile(
+    state: Path | None = None,
+    *,
+    workspace: Path | None = None,
+    profile_override: Path | None = None,
+) -> dict:
+    from .profile_cli import ProfileCliRefused, resolve_initial_profile
+
+    try:
+        return resolve_initial_profile(workspace, state_dir=state, override_path=profile_override)
+    except ProfileCliRefused as error:
+        raise CliInputError(error.code, error.detail, ids=error.ids) from error
+
+
+def _dispatch_owner(
+    args, client, workspace, state, prompt, launcher, offline, parser, research, *,
+    export_ui_trace=None, profile_override=None, rex_server=None,
+):
     resume_view = args.pop("resume_view")
     op = args.pop("op")
     if resume_view is not None:
@@ -896,7 +1082,9 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         args["view"] = resume_view
         op = "attach"
     op = op or "open"
-    if client.viewer is not None and op not in (
+    serving_mcp = op == "mcp" and args.get("mcp_action") == "serve"
+    opens_advisor_draft = op == "review-selection" and args.get("selection_verb") == "open-advisor"
+    if client.viewer is not None and not serving_mcp and not opens_advisor_draft and op not in (
         "rpc",
         "follow",
         "query",
@@ -912,10 +1100,80 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             ids={"op": op},
         )
     require_synth_extra(op)
+    if op == "profile":
+        from .profile_cli import ProfileCliRefused
+        from .profile_cli import run_cli as run_profile_cli
+
+        try:
+            print(run_profile_cli(args, workspace=workspace, state_dir=state))
+        except ProfileCliRefused as error:
+            raise CliInputError(error.code, error.detail, ids=error.ids) from error
+        return
+    if op == "side-agents":
+        from .side_agents_preference import SideAgentsPreferenceError, run_cli
+
+        try:
+            journal_state = args.get("side_agents_state") or client.state
+            print(run_cli(args, state_dir=state, journal_state=journal_state, run=client.run))
+        except SideAgentsPreferenceError as error:
+            raise CliInputError(error.code, error.detail) from error
+        return
+    if op == "serve" and args["foreground"]:
+        from .session import daemon_command
+
+        client.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        command = daemon_command()
+        os.execv(command[0], [*command, client.state, workspace])
+    if op == "serve":
+        with client, installer.command_guard():
+            connect(client, workspace, _initial_profile(state or client.state, workspace=workspace, profile_override=profile_override))
+            print(json.dumps({"workspace": str(workspace), "run": client.run, "state": str(client.state),
+                              "wire_version": client.version, "ready": True}))
+        return
+    if serving_mcp:
+        from .session_glyph import GlyphPanelMounts
+        from .session_mcp import server
+
+        glyph_binding = None
+        declarations = args.get("glyph_panel", ())
+        if client.viewer is None:
+            try:
+                mounts = GlyphPanelMounts.from_cli(client, workspace, declarations)
+            except (OSError, ValueError) as error:
+                raise CliInputError("invalid_glyph_panel", str(error)) from error
+            glyph_binding = mounts.binding
+        elif declarations:
+            raise CliInputError("glyph_panel_requires_owner", "--glyph-panel requires owner scope")
+        with client:
+            if client.viewer is None:
+                with installer.command_guard():
+                    connect(client, workspace, _initial_profile(state or client.state, workspace=workspace, profile_override=profile_override))
+            server(client, glyph_binding=glyph_binding).run(transport="stdio")
+        return
     if op == "mcp":
         code = require_feature(Feature.MCP).run_cli(args)
         if code:
             raise SystemExit(code)
+        return
+    if op == "serve-mcp":
+        external = require_feature(Feature.SIDE_AGENTS_MCP)
+        try:
+            with installer.command_guard(), client:
+                external.serve(client, workspace, **args)
+        except external.BindingRefused as refusal:
+            raise CliInputError(refusal.code, str(refusal), ids={"run": client.run}) from refusal
+        return
+    if op == "verify-draft":
+        from .draft_verifier import VerificationRefused, read_request, verify_draft
+        from .side_agents_mcp import BindingRefused
+
+        try:
+            request = read_request(args["request"])
+            with installer.command_guard(), client:
+                result = verify_draft(client, workspace, args["provider"], request)
+        except (BindingRefused, VerificationRefused) as refusal:
+            raise CliInputError(refusal.code, str(refusal), ids={"run": client.run}) from refusal
+        print(json.dumps(result, ensure_ascii=False))
         return
     if op == "agent-actions":
         from .research_actions import readback
@@ -930,12 +1188,24 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
 
         pack_cli = import_module(f"synth_code_plugins.{op}.cli")
         if not state:
-            connect(client, workspace, starter())
+            connect(client, workspace, _initial_profile(client.state, workspace=workspace, profile_override=profile_override))
         with client:
             status = run(client, workspace, plugin_action="status", pack=op)
             code = pack_cli.run(args, client=client, workspace=workspace, pack_status=status.get("status"))
         if code:
             raise SystemExit(code)
+        return
+    if op == "plugins" and args["plugin_action"] == "download":
+        from . import downloaded_packs
+        from .extension_downloads import DownloadRefused
+
+        try:
+            if client.viewer is not None:
+                raise DownloadRefused("pack_owner_required", "Downloading a pack requires owner scope")
+            result = downloaded_packs.download(args["pack"], args["commit"], args["sha256"], offline=offline)
+        except DownloadRefused as error:
+            raise CliInputError(error.code, str(error), ids={"pack": args["pack"]}) from error
+        print(json.dumps(result))
         return
     if op == "plugins":
         from synth_code_plugins._sdk.backend_process import BackendRefused
@@ -943,7 +1213,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         from .plugin_commands import run
 
         if not state:
-            connect(client, workspace, starter())
+            connect(client, workspace, _initial_profile(client.state, workspace=workspace, profile_override=profile_override))
         try:
             with client:
                 result = run(client, workspace, **args)
@@ -963,7 +1233,9 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
     if op == "source-feed":
         from synth_code_plugins._sdk.backend_process import BackendRefused
         from synth_code_plugins._sdk.contracts import ContractError
+        from synth_code_plugins._sdk.glyph_follow import GlyphSourceError
 
+        from .extension_downloads import DownloadRefused
         from .pack_source import attach_source
 
         results_file = args.pop("results_file")
@@ -993,6 +1265,14 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                 attach_source(client, **args)
         except BackendRefused as error:
             raise CliInputError(error.code, error.cause, ids={"stage": error.stage}) from error
+        except DownloadRefused as error:
+            raise CliInputError(error.code, str(error), ids={"pack": args["plugin"]}) from error
+        except GlyphSourceError as error:
+            raise CliInputError(
+                "plugin_backend_refused",
+                str(error),
+                ids={"plugin": args["plugin"], "subject": "payload_invalid"},
+            ) from error
         except ContractError as error:
             refusal = error.refusal
             raise CliInputError(
@@ -1005,7 +1285,15 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         from .source_view import open_source_view
 
         with client:
-            open_source_view(client, args["source"], args["view"], revision=args["revision"], trial=args["trial"])
+            open_source_view(
+                client,
+                args["source"],
+                args["view"],
+                revision=args["revision"],
+                trial=args["trial"],
+                panel=args["panel"],
+                instance_id=args["instance"],
+            )
         return
     if op == "convert-v1-history":
         from .legacy_history import convert
@@ -1043,6 +1331,46 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                 for r in public.unsupported
             ],
         }))
+        return
+    if op == "review-selection":
+        from . import review_selection
+
+        print(json.dumps(review_selection.run(client, args)))
+        return
+    if op == "resource-plan":
+        from .resource_plan import ResourcePlanError, read_plan, render_plan
+
+        width = args.pop("width")
+        try:
+            with client:
+                result = read_plan(client, **args)
+            rendered = render_plan(result, width) if width is not None else json.dumps(result, ensure_ascii=False)
+        except ResourcePlanError as error:
+            raise CliInputError(error.code, str(error), ids={"effect": args["effect"]}) from error
+        print(rendered)
+        return
+    if op == "resource-dispute":
+        from . import resource_dispute_cli
+        from .resource_dispute import ResourceDisputeError
+
+        try:
+            with client:
+                result = resource_dispute_cli.run(client, args)
+        except ResourceDisputeError as error:
+            raise CliInputError(error.code.value, error.detail, ids={"source": args["source"]}) from error
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if op == "review-workflow":
+        workflow = require_feature(Feature.REVIEW_WORKFLOW)
+        from .workflow_runtime import WorkflowError
+
+        try:
+            result = workflow.run(client, args, workspace=workspace)
+        except WorkflowError as error:
+            raise CliInputError(error.code.value, error.detail, ids=error.context) from error
+        except workflow.ReviewWorkflowRefused as error:
+            raise CliInputError(error.code, error.detail, ids={"stage": error.stage}) from error
+        print(json.dumps(result))
         return
     if research is not None and op in research.COMMANDS:
         result = research.run(client, op, args)
@@ -1109,16 +1437,25 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         raise AutoApproveUnavailable()
     opened_workspace = op == "open"
     if opened_workspace and sys.stdout.isatty():
-        from .native import NativeRuntimeRefused, product_version
+        from .native import NativeRuntimeRefused, channel, product_version
 
         try:
-            installer.startup(product_version(), offline=offline)
+            installed_version = product_version()
+            updated_launcher = installer.startup(
+                installed_version, offline=offline, state=client.state, workspace=workspace,
+                entrypoint=Path(sys.argv[0]).absolute(),
+                offer_managed=launcher is None and channel(installed_version) == "stable",
+            )
+            if updated_launcher is not None:
+                os.execv(updated_launcher, [str(updated_launcher), *sys.argv[1:]])
         except NativeRuntimeRefused:
             pass  # Explicit source-tree launchers can lack distribution metadata.
+        if (notice := runtimes.startup_notice(workspace)) is not None:
+            print(notice)
     if op == "open" or (op in ("ask", "edit", "create", "start") and not state):
         from . import slash, subscriptions
 
-        initial_profile = starter()
+        initial_profile = _initial_profile(state or client.state, workspace=workspace, profile_override=profile_override)
         if provider_choice is not None:
             bound = subscriptions.BINDINGS[provider_choice]
             initial_profile = initial_profile | {"core": bound, "side": bound}
@@ -1210,11 +1547,41 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             )
         )
         return
-    if op == "skill":
-        from .skills import RexRefusal, action
+    if op == "managed-run":
+        from .managed_run_observation import load_receipt, observe, observe_river_discovery, publish
+        from .managed_runs import ManagedRunError
 
         try:
-            result = action(client, args["verb"], args["name"], workspace)
+            action = args["managed_action"]
+            if action == "river-discovery":
+                result = observe_river_discovery(args["receipt"], args["sha256"])
+            else:
+                receipt = load_receipt(args["receipt"], args["sha256"])
+                result = observe(receipt) if action == "inspect" else publish(receipt, args["glyph"])
+        except ManagedRunError as error:
+            raise CliInputError(error.code.value, error.detail) from error
+        print(json.dumps(result))
+        return
+    if op == "skill":
+        from . import downloaded_skills
+        from .extension_downloads import DownloadRefused
+        from .skills import GuideOperatorOnly, RexRefusal, action
+
+        try:
+            if args["verb"] == "download":
+                if client.viewer is not None or not all(args[key] for key in ("name", "commit", "sha256")):
+                    raise DownloadRefused(
+                        "skill_download_invalid", "Owner scope, skill name, --commit and --sha256 are required",
+                    )
+                result = downloaded_skills.download(args["name"], args["commit"], args["sha256"], offline=offline)
+            else:
+                if args["commit"] is not None or args["sha256"] is not None:
+                    raise DownloadRefused("skill_download_invalid", "Download pins require the download action")
+                result = action(client, args["verb"], args["name"], workspace)
+        except DownloadRefused as refusal:
+            raise CliInputError(refusal.code, str(refusal), ids={"verb": args["verb"], "name": args["name"]}) from refusal
+        except GuideOperatorOnly as refusal:
+            raise CliInputError(refusal.code, str(refusal), ids={"verb": args["verb"], "name": args["name"]}) from refusal
         except RexRefusal as refusal:
             error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
             print(json.dumps({"error": error}), file=sys.stderr)
@@ -1252,7 +1619,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         if format_name == "trace-bundle":
             from .trace_bundle import write_bundle
 
-            print(json.dumps(write_bundle(client, destination, ui_trace=args["ui_trace"]), allow_nan=False))
+            print(json.dumps(write_bundle(client, destination, ui_trace=export_ui_trace), allow_nan=False))
             return
         from .trajectory_export import export_atif, export_glyph
 
@@ -1277,23 +1644,51 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         )
         return
     if op == "rex-view":
+        from .rex_lab_cli import (
+            LAB_CLI_ACTIONS,
+            emit_lab_refusal,
+            emit_lab_result,
+            extract_legacy_open_args,
+            is_lab_open_invocation,
+            run_lab_cli,
+            run_lab_pane,
+            run_studio_cli,
+        )
+        from .rex_lua import RexLuaRefused
         from .rex_view import RexJobRefused, custody, job_action
 
+        action = args["action"]
+        as_json = bool(args.get("as_json"))
         try:
-            if args["action"] in {"open", "lookup", "close"}:
+            if action == "pane":
+                return run_lab_pane(args, state_dir=client.state)
+            if action in LAB_CLI_ACTIONS and (action != "open" or is_lab_open_invocation(args)):
+                receipt = run_lab_cli(action, args, state_dir=client.state, launcher=launcher)
+                emit_lab_result(receipt, as_json=as_json)
+                return
+            if action == "studio":
+                receipt = run_studio_cli(args, client=client, workspace=workspace)
+                emit_lab_result(receipt, as_json=as_json)
+                return
+            if action == "open":
+                result = custody(client, **extract_legacy_open_args(args))
+            elif action in {"lookup", "close"}:
                 result = custody(client, **args)
-            elif args["action"] == "remote-canvas":
+            elif action == "remote-canvas":
                 from .rex_remote_canvas import forward
 
                 args.pop("action")
                 result = forward(client.run, **args)
-            elif args["action"] == "remote-tunnel":
+            elif action == "remote-tunnel":
                 from .rex_remote import remote_tunnel
 
                 args.pop("action")
                 result = remote_tunnel(client.run, **args)
             else:
                 result = job_action(client, workspace, **args)
+        except RexLuaRefused as refusal:
+            emit_lab_refusal(refusal, as_json=as_json)
+            raise SystemExit(2) from refusal
         except RexJobRefused as refusal:
             print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
             raise SystemExit(2) from refusal
@@ -1324,7 +1719,14 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         return
     if op == "publish":
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
-        print(json.dumps(artifacts.publish(client, **args)))
+        from .artifact_record import ArtifactRefused
+
+        publish = artifacts.publish_brief if args.pop("brief", False) else artifacts.publish
+        try:
+            print(json.dumps(publish(client, **args)))
+        except ArtifactRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
         return
     if op == "pin":
         require_feature(Feature.HOSTED_ARTIFACTS)
@@ -1349,11 +1751,46 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
             print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
             raise SystemExit(2) from refusal
         return
+    if op in ("archive-artifact", "restore-artifact"):
+        artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
+        from .artifact_record import ArtifactRefused
+
+        try:
+            print(json.dumps(artifacts.set_archived(client, args["seq"], archived=op == "archive-artifact")))
+        except ArtifactRefused as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        return
     if op == "swarm-file":
         print(require_feature(Feature.HOSTED_SERVICES).swarm_file(client, args["seq"]))
         return
     if op == "artifact":
-        print(require_feature(Feature.HOSTED_ARTIFACTS).fetch(client, args["seq"]))
+        artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
+        if args["source"] is None and args["cite"] is None and args["classification"] is None:
+            if args["seq"] is None:
+                parser.error("artifact requires a publication sequence or --source")
+            print(artifacts.fetch(client, args["seq"]))
+            return
+        require_feature(Feature.MEMORY)
+        from .artifact_record import ArtifactRefused
+        from .memory.errors import MemoryRefusal
+        from .memory.hosted_source import SourceClassification, cite, retrieve
+
+        try:
+            if args["source"] is not None:
+                if args["seq"] is not None or args["classification"] is not None:
+                    parser.error("--source takes a citation ID without a sequence or classification")
+                result = retrieve(client, workspace, args["source"])
+            else:
+                if args["seq"] is None or args["cite"] is None or args["classification"] is None:
+                    parser.error("citing a source requires a publication sequence, --cite and --classification")
+                result = cite(
+                    client, workspace, args["seq"], args["cite"], SourceClassification(args["classification"]),
+                )
+        except (ArtifactRefused, MemoryRefusal) as refusal:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            raise SystemExit(2) from refusal
+        print(json.dumps(result))
         return
     if op == "preview":
         print(preview(client, args["subject"]))
@@ -1364,7 +1801,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         _execute(client, args["effect"])
         return
     if op == "approvals":
-        data = approvals.listing(client, history.events(client))
+        data = approvals.listing(client, history.events(client), include_effect_state=True)
         print(json.dumps(data) if args["json"] else approvals.format_listing(data, full_digest=True))
         return
     if op == "cancel":
@@ -1416,12 +1853,24 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
         )
         return
     if op == "account":
+        since, until, cursor = args["since"], args["until"], args["cursor"]
+        if (since is None) != (until is None) or (cursor is not None and since is None):
+            raise CliInputError(
+                "usage_window_required",
+                "Set both --since and --until when supplying custom bounds or a records cursor.",
+            )
+        options = {
+            "period": args["period"],
+            "include_records": args["records"] or cursor is not None,
+            "cursor": cursor,
+            "bounds": (since, until) if since is not None else None,
+        }
         if feature_available(Feature.HOSTED_SERVICES):
-            status = require_feature(Feature.HOSTED_SERVICES).account_status()
+            status = require_feature(Feature.HOSTED_SERVICES).account_status(**options)
         else:
             from .account import account_status
 
-            status = account_status()
+            status = account_status(**options)
         print(json.dumps(status))
         return
     if op == "login":
@@ -1529,9 +1978,6 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                 print(f"Glyph observer recovery: {error}", file=sys.stderr)
         os.environ.setdefault("ESCDELAY", "25")
         while True:
-            from .scrollback import Scrollback
-
-            scrollback = Scrollback()
             reload_state = {}
             try:
                 with (
@@ -1550,8 +1996,8 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                     next_run = run_curses(
                         partial(
                             terminal, prompt=prompt, development=launcher is not None,
-                            scrollback=scrollback, after_first_paint=start_projection,
-                            trial_environ=os.environ,
+                            after_first_paint=start_projection,
+                            trial_environ=os.environ, rex_server=rex_server,
                         ),
                         client, saved, save_for_reload, workspace,
                         mouse=True,
@@ -1564,7 +2010,7 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                     client,
                     explicit_state=state is not None,
                     opened_workspace=opened_workspace,
-                    view=f"terminal-{uuid4().hex[:12]}",
+                    view=f"terminal-{uuid4().hex[:12]}", rex_server=rex_server,
                 )
                 if args.get("event") is not None:
                     command.extend(["--event", str(args["event"])])
@@ -1581,19 +2027,9 @@ def _dispatch_owner(args, client, workspace, state, prompt, launcher, offline, p
                     view = f"terminal-{uuid4().hex[:12]}"
                     with workspace_view(client.state, client.run, view) as (_, save_reload):
                         save_reload(reload_state)
-                command = _reload_command(launcher, workspace, client, view)
+                command = _reload_command(launcher, workspace, client, view, rex_server=rex_server)
                 os.execvp(command[0], command)
             if next_run is None:
-                scrollback.write(sys.stdout)
-                command = _view_command(
-                    launcher,
-                    workspace,
-                    client,
-                    explicit_state=state is not None,
-                    opened_workspace=opened_workspace,
-                    view=args["view"],
-                )
-                print(f"Resume this session:\n{shlex.join(command)}")
                 return
             args["event"] = None
             client = Client(client.state, next_run, client.version)

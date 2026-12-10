@@ -6,11 +6,15 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 from .history import events
 from .limits import LIMITS
+from .rex_panel_count import remember_panel
+from .view_intent import ViewIntent
 
 
 def show(client, seq, session, block):
@@ -45,12 +49,15 @@ def show(client, seq, session, block):
         text=True,
         timeout=LIMITS.rex_view_attach_timeout_seconds,
     )
+    viewer = json.loads(result)
+    for child in viewer["block_ids"]:
+        remember_panel(client, session, child)
     return {
         "run": client.run,
         "seq": seq,
         "session": session,
         "anchor": block,
-        "viewer": json.loads(result),
+        "viewer": viewer,
     }
 
 
@@ -100,6 +107,7 @@ def float_tool(client, sequence: int, block: str) -> str:
     if not isinstance(blocks, list) or len(blocks) != 1:
         raise RexJobRefused("rex_tool_split_in_doubt", "split_tool")
     _, viewer_block = _scope(session, blocks[0])
+    remember_panel(client, session, viewer_block)
     _rex_output(
         [
             "api",
@@ -220,6 +228,66 @@ def custody(client, action, effect_id, **binding):
     if action not in {"open", "lookup", "close"}:
         raise ValueError("Unknown Rex view action")
     return client.send(f"rex_{action}_view", effect_id=effect_id, **binding)
+
+
+def record_view_intent(
+    client,
+    raw_intent: ViewIntent | Mapping[str, Any],
+    *,
+    panel_id: str,
+    approval_digest: str | None = None,
+) -> dict[str, Any]:
+    """Validate a hosted ``ViewIntent`` and record it via ``glyph.view_intent.record``."""
+    if client.viewer is not None:
+        raise RexJobRefused("rex_view_intent_not_owned", "record_view_intent")
+    intent = raw_intent if isinstance(raw_intent, ViewIntent) else ViewIntent.from_dict(raw_intent)
+    body: dict[str, Any] = {
+        "schema": intent.schema,
+        "intent_id": intent.intent_id,
+        "idempotency_key": intent.idempotency_key,
+        "action": intent.action.value,
+        "panel_id": panel_id,
+        "run_id": client.run,
+        "source_revision": intent.source_revision,
+        "payload": dict(intent.payload),
+    }
+    if approval_digest is not None:
+        body["approval_digest"] = approval_digest
+    return client.send("glyph.view_intent.record", **body)
+
+
+def resolve_view_intent(
+    client,
+    *,
+    intent_id: str,
+    idempotency_key: str,
+    action: str,
+    panel_id: str,
+    outcome: str,
+    refusal_code: str | None = None,
+    approval_digest: str | None = None,
+    approval_seq: int | None = None,
+    receipt: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a terminal ``glyph.view_intent.resolve`` custody transition for ``client.run``."""
+    if client.viewer is not None:
+        raise RexJobRefused("rex_view_intent_not_owned", "resolve_view_intent")
+    body: dict[str, Any] = {
+        "intent_id": intent_id,
+        "idempotency_key": idempotency_key,
+        "action": action,
+        "panel_id": panel_id,
+        "run_id": client.run,
+        "outcome": outcome,
+        "receipt": {} if receipt is None else dict(receipt),
+    }
+    if refusal_code is not None:
+        body["refusal_code"] = refusal_code
+    if approval_digest is not None:
+        body["approval_digest"] = approval_digest
+    if approval_seq is not None:
+        body["approval_seq"] = approval_seq
+    return client.send("glyph.view_intent.resolve", **body)
 
 
 class RexJobRefused(ValueError):

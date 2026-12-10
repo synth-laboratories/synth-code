@@ -423,7 +423,11 @@ fn a_heldout_regression_fires_its_monitor_and_builds_the_judge_context() -> Resu
         let woken = woken_text(&reader, id)?;
         assert_eq!(woken.pointer("/wake/trigger/monitor/snapshot/fields/heldout"), Some(&json!(0.4)), "{woken}");
         assert_eq!(woken.pointer("/judge/hypothesis/status"), Some(&json!("stated")));
-        assert_eq!(woken.pointer("/judge/evidence").and_then(Value::as_array).map(Vec::len), Some(3));
+        let evidence = woken.pointer("/judge/evidence").and_then(Value::as_array).context("no evidence")?;
+        assert_eq!(evidence.len(), 3);
+        for row in evidence {
+            assert_eq!(row.pointer("/fact/confidence_interval"), Some(&Value::Null), "{row}");
+        }
         assert_eq!(woken.pointer("/judge/prior_recommendations"), Some(&json!([])));
         let (_, sent) = run_claimed(&journal, fired.claim, Vec::new()).await?;
         assert!(sent[0].contains("hc-7-heldout-regressed"));
@@ -471,35 +475,157 @@ fn advisor_inputs(reader: &Connection) -> Result<Vec<Value>> {
 }
 
 #[test]
-fn an_owner_watch_request_wakes_a_setup_turn_with_a_safe_templated_monitor() -> Result<()> {
-    if in_child("journal::routing_tests::advisor::an_owner_watch_request_wakes_a_setup_turn_with_a_safe_templated_monitor")? {
+fn an_owner_watch_request_keeps_setup_on_the_direct_turn() -> Result<()> {
+    if in_child("journal::routing_tests::advisor::an_owner_watch_request_keeps_setup_on_the_direct_turn")? {
         return Ok(());
     }
     runtime()?.block_on(async {
         let (directory, db, _) = configured("watch", Campaign::NotYet)?;
         let (journal, _writer) = crate::Journal::start(db, &directory.0, CommitHints::default())?;
-        let reader = Connection::open(directory.0.join("journal.sqlite"))?;
         wakes::ticker::pass(&journal, 1_000).await?;
         // Real owner input: `input.received` names the role in `target`, not `role`.
-        let asked = "Job-3 / ../{target}";
+        let asked = "watch Job-3 / ../{target}";
         journal
             .transact(move |db| {
                 request(db, json!({"op":"submit_input","id":"ask-1","target":ROLE,
                     "parts":[{"type":"text","text":asked}],"expected_turn_id":null}))
             })
             .await?;
-        let fired = wakes::ticker::pass(&journal, 2_000).await?;
-        assert_eq!(fired_keys(&fired).len(), 1, "user.asked:advisor did not fire on owner input: {:?}", fired_keys(&fired));
-        let setup = advisor_inputs(&reader)?
-            .into_iter()
-            .find_map(|input| input.get("setup").cloned())
-            .context("no setup turn was queued")?;
+        let pass = wakes::ticker::pass(&journal, 2_000).await?;
+        assert!(fired_keys(&pass).is_empty(), "the direct ask also woke Advisor");
+        let Some(Claim::Dispatch { id, work, .. }) = pass.claim else {
+            anyhow::bail!("no direct Advisor turn was dispatched");
+        };
+        assert_eq!(id, "ask-1");
+        let supplemental = work
+            .context()
+            .lines()
+            .find_map(|line| line.strip_prefix("Side-agent context for the owner's request: "))
+            .context("no supplemental setup on the direct turn")?;
+        let supplemental: Value = serde_json::from_str(supplemental)?;
+        let setup = &supplemental["setup"];
         assert_eq!(setup["launch"], json!({"kind": "watch", "target": "job-3-target"}));
         assert_eq!(setup["asked"]["text"], json!(asked), "the setup does not carry the owner's text");
         let planned = setup["monitor_create"].as_array().context("no plan")?;
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0]["id"], json!("watch-job-3-target"));
         assert_eq!(planned[0]["spec"]["source"], json!({"type": "job", "id": "job-3-target"}));
+        Ok(())
+    })
+}
+
+#[test]
+fn ordinary_owner_question_to_advisor_omits_watch_setup() -> Result<()> {
+    if in_child("journal::routing_tests::advisor::ordinary_owner_question_to_advisor_omits_watch_setup")? {
+        return Ok(());
+    }
+    runtime()?.block_on(async {
+        let (directory, db, _) = configured("ordinary-ask", Campaign::NotYet)?;
+        let (journal, _writer) = crate::Journal::start(db, &directory.0, CommitHints::default())?;
+        wakes::ticker::pass(&journal, 1_000).await?;
+        journal
+            .transact(|db| {
+                request(db, json!({"op":"submit_input","id":"ask-q","target":ROLE,
+                    "parts":[{"type":"text","text":"Why did world-22 regress on collect_iron?"}],
+                    "expected_turn_id":null}))
+            })
+            .await?;
+        let pass = wakes::ticker::pass(&journal, 2_000).await?;
+        assert!(fired_keys(&pass).is_empty(), "ordinary direct ask also fired a wake");
+        let Some(Claim::Dispatch { id, work, .. }) = pass.claim else {
+            anyhow::bail!("no direct Advisor turn was dispatched");
+        };
+        assert_eq!(id, "ask-q");
+        if let Some(line) = work
+            .context()
+            .lines()
+            .find_map(|line| line.strip_prefix("Side-agent context for the owner's request: "))
+        {
+            let supplemental: Value = serde_json::from_str(line)?;
+            assert!(supplemental.get("setup").is_none(), "ordinary question produced watch setup: {supplemental}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn direct_owner_asks_route_once_for_all_three_side_roles_across_restart() -> Result<()> {
+    if in_child("journal::routing_tests::advisor::direct_owner_asks_route_once_for_all_three_side_roles_across_restart")? {
+        return Ok(());
+    }
+    runtime()?.block_on(async {
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "advisor-direct-all-side-roles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        )));
+        std::fs::create_dir_all(&directory.0)?;
+        std::fs::write(directory.0.join("synth-code.toml"), crate::agent_tools::policy_with_side_grant("")?)?;
+        let db = crate::journal::open(&directory.0)?;
+        let (journal, writer) = crate::Journal::start(db, &directory.0, CommitHints::default())?;
+        journal
+            .transact(|db| {
+                request(db, json!({"op":"start"}))?;
+                #[cfg(feature = "public-edition")]
+                {
+                    let tx = db.transaction()?;
+                    crate::edition::test_pack_on(&tx, RUN)?;
+                    tx.commit()?;
+                }
+                request(db, json!({"op":"configure","profile":{
+                    "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+                    "wake":"manual","subagents":"on",
+                    "agents":crate::profile_agents::defaults()?
+                }}))
+            })
+            .await?;
+        wakes::ticker::pass(&journal, 1_000).await?;
+        let roles = ["advisor", "manager", "visualizer"];
+        let mut claimed = Vec::new();
+        for (idx, role) in roles.iter().enumerate() {
+            let input_id = format!("direct-{role}");
+            let role_owned = (*role).to_owned();
+            journal
+                .transact(move |db| {
+                    request(db, json!({"op":"submit_input","id":input_id,"target":role_owned,
+                        "parts":[{"type":"text","text":"Share a concise status update."}],
+                        "expected_turn_id":null}))
+                })
+                .await?;
+            let pass = wakes::ticker::pass(&journal, 2_000 + i64::try_from(idx)? * 1_000).await?;
+            assert!(pass.wakes.fired.is_empty(), "{role} also fired a duplicate wake: {:?}", pass.wakes.fired);
+            let Some(Claim::Dispatch { id, .. }) = pass.claim else {
+                anyhow::bail!("no direct turn dispatched for {role}");
+            };
+            claimed.push(id);
+        }
+        assert_eq!(claimed, vec!["direct-advisor", "direct-manager", "direct-visualizer"]);
+        drop(journal);
+        drop(writer);
+
+        // Reopen journal (restart) and confirm zero duplicate wakes or re-admissions fire.
+        let reopened_db = crate::journal::open(&directory.0)?;
+        let (reopened, _writer2) = crate::Journal::start(reopened_db, &directory.0, CommitHints::default())?;
+        let after_restart = wakes::ticker::pass(&reopened, 10_000).await?;
+        assert!(after_restart.wakes.fired.is_empty(), "duplicate wake fired after restart: {:?}", after_restart.wakes.fired);
+        assert!(after_restart.claim.is_none(), "unexpected duplicate claim after restart");
+        let reader = Connection::open(directory.0.join("journal.sqlite"))?;
+        let wake_count: i64 = reader.query_row("SELECT count(*) FROM events WHERE run=? AND kind='wake.fired'", [RUN], |r| r.get(0))?;
+        assert_eq!(wake_count, 0);
+        for role in roles {
+            let inputs: i64 = reader.query_row(
+                "SELECT count(*) FROM input_queue WHERE run=?1 AND target=?2",
+                rusqlite::params![RUN, role],
+                |r| r.get(0),
+            )?;
+            assert_eq!(inputs, 1, "expected exactly one input for {role}");
+            let disposition: String = reader.query_row(
+                "SELECT disposition FROM wake_deliveries WHERE run=?1 AND role=?2 AND input_id=?3",
+                rusqlite::params![RUN, role, format!("direct-{role}")],
+                |r| r.get(0),
+            )?;
+            assert_eq!(disposition, "superseded", "expected superseded wake delivery for {role}");
+        }
         Ok(())
     })
 }

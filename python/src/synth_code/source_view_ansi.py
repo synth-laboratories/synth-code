@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 from .view import fit_cells
 from .views.model import CellSpan, Style, StyledLine
@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 __all__ = [
     "AnsiRenderResult",
     "RenderMode",
+    "StudioFrameLike",
     "paint_ansi_frame",
+    "paint_studio_frame",
     "resolve_render_mode",
     "write_ansi_frame",
 ]
@@ -48,6 +50,12 @@ class AnsiRenderResult:
     buffer: Any
     changed_cells: int
     mode: RenderMode
+
+
+class StudioFrameLike(Protocol):
+    """Minimal structural contract satisfied by Studio frames and unavailable sentinels."""
+
+    status: str
 
 
 def resolve_render_mode(
@@ -282,6 +290,86 @@ def paint_ansi_frame(
 
     if resolved is RenderMode.PLAIN_TEXT:
         payload = "\n".join(buf.to_plain_lines()) + "\n"
+        return AnsiRenderResult(payload, buf, buf.w * buf.h, resolved)
+    payload, changed = diff_ansi(
+        prev_buf, buf, truecolor=(resolved is RenderMode.ANSI_TRUECOLOR)
+    )
+    return AnsiRenderResult(payload, buf, changed, resolved)
+
+
+def _studio_unavailable_label(studio_frame: Any, fallback_reason: str) -> str:
+    raw_kind = getattr(studio_frame, "kind", "studio")
+    label = str(getattr(raw_kind, "value", raw_kind) or "studio")
+    reason = str(getattr(studio_frame, "reason", "") or fallback_reason)
+    return f"unavailable ({reason}) | {label}"
+
+
+def paint_studio_frame(
+    studio_frame: StudioFrameLike,
+    width: int,
+    height: int,
+    *,
+    mode: RenderMode | str = RenderMode.ANSI_TRUECOLOR,
+    prev_buf: Any | None = None,
+    theme_name: str | None = None,
+    environ: Mapping[str, str] = os.environ,
+    cache: dict[str, Any] | None = None,
+) -> AnsiRenderResult:
+    """Paint a ``StudioViewFrame`` or concise ``StudioUnavailable`` sentinel within cell bounds."""
+    resolved = mode if isinstance(mode, RenderMode) else RenderMode(mode)
+    if resolved is RenderMode.CURSES:
+        raise ValueError("paint_studio_frame requires an ANSI or plain_text RenderMode")
+    if type(width) is not int or type(height) is not int or width < 1 or height < 1:
+        raise ValueError(
+            f"terminal dimensions must be positive ints, got {width}x{height}"
+        )
+    has_studio = importlib.util.find_spec("synth_glyph.studio") is not None
+    is_unavailable = getattr(studio_frame, "status", None) == "studio_unavailable"
+    if not has_studio:
+        fitted = fit_cells(_studio_unavailable_label(studio_frame, "studio_unavailable"), width)
+        return AnsiRenderResult(fitted + "\n", None, len(fitted), RenderMode.PLAIN_TEXT)
+
+    from synth_glyph.studio import (
+        CellBuffer,
+        SemanticRole,
+        diff_ansi,
+        get_theme,
+        paint_buffer,
+        scene_from_json,
+    )
+    from synth_glyph.studio.limits import MAX_HEIGHT, MAX_WIDTH
+
+    paint_w = max(1, min(MAX_WIDTH, width))
+    paint_h = max(1, min(MAX_HEIGHT, height))
+    if is_unavailable:
+        theme = _resolve_studio_theme(
+            get_theme,
+            theme_name=theme_name,
+            default_theme=None,
+            environ=environ,
+        )
+        bg = theme.color(SemanticRole.BG)
+        buf = CellBuffer(paint_w, paint_h, theme.color(SemanticRole.INK), bg)
+        fitted = fit_cells(_studio_unavailable_label(studio_frame, "studio_unavailable"), paint_w)
+        buf.put_text(0, 0, fitted, theme.color(SemanticRole.WARN), bg, max_w=paint_w)
+    else:
+        scene_json = getattr(studio_frame, "scene_json", None)
+        if not isinstance(scene_json, str) or not scene_json:
+            frame_ir = getattr(studio_frame, "frame_ir", None)
+            if frame_ir is None:
+                raise ValueError("studio_frame requires scene_json or frame_ir")
+            scene_json = json.dumps(frame_ir, allow_nan=False)
+        scene = scene_from_json(scene_json)
+        theme = _resolve_studio_theme(
+            get_theme,
+            theme_name=theme_name,
+            default_theme=scene.cursor.theme,
+            environ=environ,
+        )
+        buf, _, _ = paint_buffer(scene, paint_w, paint_h, theme, cache=cache)
+
+    if resolved is RenderMode.PLAIN_TEXT:
+        payload = "\n".join(fit_cells(line, paint_w) for line in buf.to_plain_lines()) + "\n"
         return AnsiRenderResult(payload, buf, buf.w * buf.h, resolved)
     payload, changed = diff_ansi(
         prev_buf, buf, truecolor=(resolved is RenderMode.ANSI_TRUECOLOR)

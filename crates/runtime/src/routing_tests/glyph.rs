@@ -538,6 +538,9 @@ fn glyph_register_op_refuses_unknown_and_duplicate_sources_typed() -> Result<()>
     // Guard: removing the duplicate check falls through to an untyped bridge error.
     let duplicate = request(&mut db, json!({"op":"glyph.register","stream":STREAM,"path":file}));
     assert_eq!(refused_code(duplicate), "glyph_source_already_registered");
+    // lane:scriptlaunch: the same stream on another endpoint is a typed conflict, never "already".
+    let moved = request(&mut db, json!({"op":"glyph.register","stream":STREAM,"path":dir}));
+    assert_eq!(refused_code(moved), "glyph_source_path_conflict");
     // Guard: removing deny_unknown_fields silently drops a field the op does not honour.
     let extra = request(&mut db, json!({"op":"glyph.register","stream":"x","path":file,"window_ms":1}));
     assert!(extra.is_err(), "unknown fields must not decode");
@@ -614,7 +617,7 @@ fn glyph_mount_registers_the_producer_path_the_ticker_follows() -> Result<()> {
     mount(&mut db, "craftax-1", &glyph)?;
     // Guard: a stream already bound to another endpoint is not silently re-pointed.
     request(&mut db, json!({"op":"glyph.register","stream":"craftax-2","path":elsewhere}))?;
-    assert_eq!(refused_code(mount(&mut db, "craftax-2", &glyph).map(|()| Value::Null)), "glyph_source_already_registered");
+    assert_eq!(refused_code(mount(&mut db, "craftax-2", &glyph).map(|()| Value::Null)), "glyph_source_path_conflict");
     mount(&mut db, "craftax-3", &glyph)?;
     let mounted: String = db.query_row(
         "SELECT payload FROM events WHERE run=? AND kind='view.mounted' AND payload LIKE '%craftax-3%'", [RUN], |r| r.get(0))?;
@@ -791,5 +794,99 @@ fn hillclimb_glyph_dir_facts_match_the_glyph_fold() -> Result<()> {
     let sealed = fold["records"][fold["run_id"].as_str().context("run id")?]["finality"] == "sealed";
     assert_eq!(of_kind(&facts, Kind::SourceEnded).len(), usize::from(sealed));
     drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+// SYN-6629: the DSPy pack is beta-only; its compile fixtures stay with it.
+#[cfg(not(feature = "public-edition"))]
+#[path = "dspy_glyph.rs"]
+mod dspy_glyph;
+
+// SYN-6630: the gepa-ai pack is beta-only; its run fixtures stay with it.
+#[cfg(not(feature = "public-edition"))]
+#[path = "gepa_ai_glyph.rs"]
+mod gepa_ai_glyph;
+
+
+/// Use an independently recorded actor from the adopted Glyph corpus.
+fn machinery_actor_prefix() -> Result<(String, String, String)> {
+    let lines = ARCHIVE.lines().skip(11).take(5).collect::<Vec<_>>();
+    let [state, request, attempt, finish, judgment] = lines.as_slice() else {
+        anyhow::bail!("missing alternate actor fixture");
+    };
+    let kinds = [*state, *request, *attempt, *finish, *judgment]
+        .map(|line| serde_json::from_str::<Value>(line).map(|value| value["kind"].clone()));
+    for (kind, expected) in kinds.into_iter().zip(["state", "request", "attempt", "finish", "judgment"]) {
+        assert_eq!(kind?, expected);
+    }
+    Ok((format!("{state}\n{request}\n{attempt}\n"), format!("{finish}\n"), format!("{judgment}\n")))
+}
+
+#[test]
+fn manager_machinery_running_stream_fault_and_control_use_native_ticker() -> Result<()> {
+    let (prefix, _, _) = machinery_actor_prefix()?;
+    for healthy in [false, true] {
+        let dir = scratch(if healthy { "moving-control" } else { "moving-fault" })?;
+        let file = dir.join("alternate-actor.ndjson");
+        let mut db = configured(Connection::open_in_memory()?)?;
+        append(&file, &prefix)?;
+        let tx = db.transaction()?;
+        glyph_bridge::register(&tx, RUN, &Registration {
+            stream: STREAM.into(),
+            endpoint: file.clone(),
+            window_ms: Some(100),
+            stall_ms: Some(1_000),
+        })?;
+        tx.commit()?;
+        pass(&mut db, 1_000)?;
+        assert_eq!(of_kind(&events(&db)?, Kind::AttemptStarted).len(), 1);
+        if healthy {
+            let attempt: Value = serde_json::from_str(prefix.lines().last().context("attempt row")?)?;
+            let mut measurement = attempt.clone();
+            measurement["kind"] = json!("measurement");
+            measurement["seq"] = json!(3);
+            measurement["body"] = json!({"name":"test_score","value":{"kind":"measured","value":0.8}});
+            append(&file, &format!("{measurement}\n"))?;
+            pass(&mut db, 1_900)?;
+        }
+        pass(&mut db, 2_001)?;
+        let facts = events(&db)?;
+        assert!(of_kind(&facts, Kind::AttemptFinished).is_empty());
+        assert_eq!(of_kind(&facts, Kind::SourceStalled).len(), usize::from(!healthy));
+        assert_eq!(of_kind(&facts, Kind::Metric).len(), usize::from(healthy));
+        std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn manager_machinery_finished_grade_fault_and_control_use_native_fold() -> Result<()> {
+    let (prefix, finish, judgment) = machinery_actor_prefix()?;
+    for healthy in [false, true] {
+        let dir = scratch(if healthy { "grade-control" } else { "grade-fault" })?;
+        let file = dir.join("alternate-actor.ndjson");
+        let mut db = configured(Connection::open_in_memory()?)?;
+        append(&file, &prefix)?;
+        append(&file, &finish)?;
+        register(&mut db, &file)?;
+        pass(&mut db, 1_000)?;
+        let facts = events(&db)?;
+        assert!(of_kind(&facts, Kind::Judgment).is_empty());
+        let finished = of_kind(&facts, Kind::AttemptFinished);
+        let [attempt] = finished.as_slice() else { anyhow::bail!("expected one finished attempt"); };
+        assert_eq!(attempt["values"]["termination"], "completed");
+        if healthy {
+            append(&file, &judgment)?;
+        }
+        pass(&mut db, 62_000)?;
+        let facts = events(&db)?;
+        let grades = of_kind(&facts, Kind::Judgment);
+        assert_eq!(grades.len(), usize::from(healthy));
+        if let [grade] = grades.as_slice() {
+            assert_eq!(grade["ids"]["attempt"], attempt["ids"]["subject"]);
+            assert!(grade["values"]["value"].is_number());
+        }
+        std::fs::remove_dir_all(&dir)?;
+    }
     Ok(())
 }

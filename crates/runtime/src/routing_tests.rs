@@ -60,6 +60,11 @@ fn queued_core_input_is_delivered_as_the_current_owner_request() -> Result<()> {
         "Role core. Current owner request (routing/"
     ), "{context}");
     assert!(context.contains("):\nDelegate the trace review\n\nJournal context (reference data):"));
+    let root = std::fs::canonicalize(".")?;
+    assert!(
+        context.contains(&format!("\n{} {}", crate::roles::WORKSPACE_ROOT_HEADING, root.display())),
+        "Core's context does not name its workspace root: {context}"
+    );
     assert!(!context.contains("Evidence "), "{context}");
     assert_eq!(context.matches("Delegate the trace review").count(), 1);
     Ok(())
@@ -419,14 +424,20 @@ mod temper_limits; // lane:limits
 mod glyph; // lane:glyph
 #[path = "routing_tests/memory_read.rs"]
 mod memory_read; // SYN-6247
+#[path = "routing_tests/evidence_bind.rs"]
+mod evidence_bind; // SYN-6492
 #[path = "routing_tests/manager.rs"]
 mod manager; // lane:manager
 #[path = "routing_tests/advisor.rs"]
 mod advisor; // lane:advisoragent
+#[path = "routing_tests/script_launch.rs"]
+mod script_launch; // lane:scriptlaunch SYN-6629
 #[path = "routing_tests/manager_planted.rs"]
 mod manager_planted; // lane:manager2
 #[path = "routing_tests/manager_revise.rs"]
 mod manager_revise; // lane:revise
+#[path = "routing_tests/side_models.rs"]
+mod side_models;
 
 #[path = "receipt_goldens.rs"]
 mod receipt_goldens;

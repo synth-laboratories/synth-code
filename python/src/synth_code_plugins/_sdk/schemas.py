@@ -13,7 +13,8 @@ from .contracts import ContractError, JsonObject, JsonValue, Refusal, RefusalCod
 _DRAFT = "https://json-schema.org/draft/2020-12/schema"
 _JSON_MAX_DEPTH = 24
 _JSON_MAX_NODES = 4096
-_SCHEMA_MAX_NODES = 256
+# Typed operator evidence adds receipt identity and matched limits to its dashboard.
+_SCHEMA_MAX_NODES = 384
 _SCHEMA_MAX_BYTES = 32768
 _SCHEMA_MAX_COUNT = 64
 _UNBOUNDED_SCHEMA_KEYWORDS = frozenset(

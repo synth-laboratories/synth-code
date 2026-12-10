@@ -4,33 +4,43 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any
 
 from . import edition
 from .account_http import AdapterCode, AdapterError, api
 from .edition import beta_env
+from .limits import LIMITS
 
 if TYPE_CHECKING:
+    from synth_ai import SynthClient
+
     from .synth_authority import SynthAuthority
 
 __all__ = [
     "PRODUCTION",
     "SDK_REDIRECT_VARIABLES",
+    "USAGE_PERIODS",
     "AccountPayloadError",
     "AccountPrincipal",
     "AccountReceipt",
     "BrowserLoginRequiresTTY",
     "account_receipt",
     "account_status",
+    "account_usage",
     "authority",
     "customer",
     "lifecycle",
     "local_status",
     "reauthenticate",
+    "signed_out_usage",
+    "usage_window",
 ]
 
 PRODUCTION = "https://api.usesynth.ai"
+USAGE_PERIODS = ("current", "7d", "30d", "90d")
 _VALID_ACTIONS = frozenset({"login", "logout", "status"})
 _RETIRED_TOP_LEVEL_FIELDS = frozenset({"org_id", "plan"})
 _PRINCIPAL_STRING_FIELDS = ("email", "user_id", "credential_kind", "principal_class")
@@ -333,16 +343,191 @@ def local_status() -> dict[str, Any]:
     return result
 
 
-def account_status() -> dict[str, Any]:
-    """Single-agent account status: local credentials plus the ``/v1/account`` receipt.
+def usage_window(period: str, *, now: datetime) -> dict[str, str]:
+    """Use the Console's UTC period boundaries and whole-second cutoff."""
+    until = now.astimezone(UTC).replace(microsecond=0)
+    today = until.replace(hour=0, minute=0, second=0)
+    if period == "current":
+        since = today.replace(day=1)
+    else:
+        since = today - timedelta(days=int(period[:-1]) - 1)
+    until = max(until, since + timedelta(seconds=1))
+    return {
+        "since": since.isoformat().replace("+00:00", "Z"),
+        "until": until.isoformat().replace("+00:00", "Z"),
+    }
 
-    Unlike the beta's hosted status it reads no Swarms routing catalog or billing views.
-    """
+
+def _account_usage_records(
+    sdk: SynthClient,
+    *,
+    window: dict[str, str],
+    cursor: str | None,
+) -> dict[str, Any]:
+    from asyncio import timeout
+
+    from httpx import TransportError
+    from pydantic import ValidationError
+    from synth_ai._generated.models import UsageRecordPage
+    from synth_ai.errors import (
+        ResponseContractError,
+        TransportFailureError,
+        local_problem,
+        raise_for_response,
+    )
+
+    # Read one response on the SDK's authenticated transport. Preserve funding
+    # provenance and its refusal code across SDK models that omit or validate it.
+    transport = sdk._async._transport
+    operation = "listUsageRecords"
+
+    async def read_page():
+        headers = transport.headers()
+        try:
+            async with timeout(transport.timeout):
+                response = await transport.client.get(
+                    transport.base_url + "/v1/usage/records",
+                    params={
+                        **window,
+                        "limit": LIMITS.receipt_usage_page_rows,
+                        **({"cursor": cursor} if cursor is not None else {}),
+                    },
+                    headers=headers,
+                    timeout=transport.timeout,
+                    follow_redirects=False,
+                )
+        except (TransportError, TimeoutError) as error:
+            raise TransportFailureError(
+                local_problem("transport_failed", operation),
+                request_id=headers["X-Request-Id"],
+            ) from error
+        raise_for_response(response)
+        try:
+            raw = response.json()
+            items = raw.get("items") if isinstance(raw, dict) else None
+            if isinstance(items, list):
+                for entry in items:
+                    if isinstance(entry, dict):
+                        coverage = entry.get("platform_covered")
+                        if coverage is not None and type(coverage) is not bool:
+                            raise AccountPayloadError(
+                                "usage_records_coverage_invalid", uncertain=False
+                            )
+            return UsageRecordPage.model_validate_json(response.content), raw
+        except (ValidationError, ValueError) as error:
+            raise ResponseContractError(
+                local_problem("response_contract_invalid", operation),
+                request_id=response.headers.get("x-request-id") or headers["X-Request-Id"],
+            ) from error
+
+    page, raw = sdk._runner.call(read_page())
+    result = page.model_dump(mode="json")
+    raw_items = raw["items"]
+    if len(raw_items) != len(result["items"]):
+        raise AccountPayloadError("usage_records_identity_mismatch", uncertain=False)
+    for entry, raw in zip(result["items"], raw_items, strict=True):
+        if raw["record_id"] != entry["record_id"]:
+            raise AccountPayloadError("usage_records_identity_mismatch", uncertain=False)
+        coverage = raw.get("platform_covered")
+        if "platform_covered" in raw:
+            entry["platform_covered"] = coverage
+        else:
+            entry.pop("platform_covered", None)
+        entry["funding_source"] = {True: "covered", False: "ordinary", None: "unreported"}[coverage]
+    return result
+
+
+def account_usage(
+    sdk: SynthClient,
+    *,
+    period: str,
+    include_records: bool,
+    cursor: str | None = None,
+    bounds: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Project the same Core summary and records as Console Usage."""
+    from synth_ai.errors import ForbiddenError, SynthError, UnauthenticatedError
+
+    window = (
+        usage_window(period, now=datetime.now(UTC))
+        if bounds is None
+        else {"since": bounds[0], "until": bounds[1]}
+    )
+    result: dict[str, Any] = {}
+    try:
+        result["usage"] = sdk.account.usage_summary(**window).model_dump(mode="json")
+        if include_records:
+            result["usage_records"] = _account_usage_records(sdk, window=window, cursor=cursor)
+    except UnauthenticatedError:
+        return signed_out_usage()
+    except ForbiddenError as error:
+        return {
+            **result,
+            "usage_state": "denied_scope",
+            "usage_message": "Synth usage requires account:usage:read.",
+            "usage_error": error.code,
+        }
+    except (AccountPayloadError, SynthError) as error:
+        return {
+            **result,
+            "usage_state": "partial",
+            "usage_message": "Synth usage could not be fully read.",
+            "usage_error": error.code,
+        }
+    return {**result, "usage_state": "ok"}
+
+
+def signed_out_usage() -> dict[str, str]:
+    return {"usage_state": "signed_out", "usage_message": "Sign in to view Synth usage."}
+
+
+def account_status(
+    *,
+    period: str = "current",
+    include_records: bool = False,
+    cursor: str | None = None,
+    bounds: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Local credentials, Core's account receipt, and Console's usage summary."""
+    from synth_ai import SynthClient
+
+    from .limits import LIMITS
+
     result = local_status()
     if not result["authenticated"] and not beta_env("SYNTH_CODE_CUSTOMER_KEY"):
-        return result
-    receipt = account_receipt(*customer())
-    result.update(authenticated=True, account=receipt)
+        return {**result, **signed_out_usage()}
+    try:
+        base, token = customer()
+        receipt = account_receipt(base, token)
+    except AdapterError as error:
+        if error.kind.status == 401:
+            return {**result, **signed_out_usage(), "authenticated": False}
+        return {
+            **result,
+            "usage_state": "denied_scope" if error.kind.status == 403 else "partial",
+            "usage_message": (
+                "Synth account access was denied."
+                if error.kind.status == 403
+                else "Synth account could not be verified."
+            ),
+            "usage_error": error.code,
+        }
+    except JSONDecodeError:
+        return {
+            **result,
+            "usage_state": "partial",
+            "usage_message": "Synth account returned invalid JSON.",
+            "usage_error": "account_payload_invalid",
+        }
+    with SynthClient(
+        api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0
+    ) as sdk:
+        result.update(
+            account_usage(
+                sdk, period=period, include_records=include_records, cursor=cursor, bounds=bounds
+            )
+        )
+    result.update(authenticated=result["usage_state"] != "signed_out", account=receipt)
     return result
 
 def reauthenticate(device: bool | None = None) -> str:

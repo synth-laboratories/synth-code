@@ -57,6 +57,10 @@ class TieredRenderContext(RenderContext):
     """
 
     tier_columns: int | None = None
+    comparison: dict | None = None
+    review_criterion: str | None = None
+    review_checks: dict | None = None
+    inspecting: bool = False
 
     def __post_init__(self) -> None:
         if self.tier_columns is not None and (

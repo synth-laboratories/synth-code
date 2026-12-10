@@ -97,6 +97,10 @@ impl WakeSignal {
             "job.finished" => Ok(SignalSource::JobFinished),
             "job.failed" => Ok(SignalSource::JobFailed),
             "grade.recorded" => Ok(SignalSource::GradeRecorded),
+            "glyph.paired_exception" => Ok(SignalSource::PairedException),
+            "glyph.paired_evidence" => Ok(SignalSource::PairedEvidence),
+            "glyph.source.registered" => Ok(SignalSource::GlyphSourceRegistered),
+            "source.monitorable" => Ok(SignalSource::MonitorableSource),
             "source.registered" => Ok(SignalSource::SourceRegistered),
             "panel.stale" => Ok(SignalSource::PanelStale),
             _ => Err(unknown()),
@@ -123,6 +127,22 @@ pub struct ContextRecipe {
     pub items: Vec<String>,
 }
 
+/// Effective monitor mutation authority derived from `tools` and `grants.manage_monitors`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorAuthority {
+    /// Holds no monitor mutation tool (`monitor_create`, `monitor_update`, `monitor_delete`).
+    None,
+    /// May create, update, and delete only monitors it owns (`grants.manage_monitors == false`).
+    OwnOnly,
+    /// May also update or delete other agents' monitors (`grants.manage_monitors == true`).
+    CrossAgent,
+}
+
+const MONITOR_CREATE_TOOL: &str = "monitor_create";
+const MONITOR_MUTATION_TOOLS: [&str; 3] = [MONITOR_CREATE_TOOL, "monitor_update", "monitor_delete"];
+const CROSS_AGENT_MONITOR_TOOLS: [&str; 3] = ["monitor_update", "monitor_delete", "panel_update"];
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentGrants {
@@ -131,7 +151,9 @@ pub struct AgentGrants {
     /// May revise other side agents' entries (spec §0.1 grant).
     pub revise_others: bool,
     pub workspace_write: bool,
-    /// May update or delete other agents' monitors; every agent manages its own.
+    /// Cross-agent grant: may update or delete other agents' monitors (and panels).
+    /// When `false`, holding monitor CRUD tools confers `MonitorAuthority::OwnOnly` — enforced
+    /// as `not_owner` on foreign monitors (`monitors::tools`) and foreign panels (`agent_tools::panel`).
     #[serde(default)]
     pub manage_monitors: bool,
 }
@@ -160,6 +182,20 @@ pub struct AgentEntry {
     /// the digest reports spend with no budget and never journals `budget.threshold`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<SpendBudget>,
+}
+
+impl AgentEntry {
+    /// Effective monitor mutation scope combining `tools` and cross-agent `grants.manage_monitors`.
+    pub fn monitor_authority(&self) -> MonitorAuthority {
+        let has_mutation_tool = self.tools.iter().any(|tool| MONITOR_MUTATION_TOOLS.contains(&tool.as_str()));
+        if !has_mutation_tool {
+            MonitorAuthority::None
+        } else if self.grants.manage_monitors {
+            MonitorAuthority::CrossAgent
+        } else {
+            MonitorAuthority::OwnOnly
+        }
+    }
 }
 
 /// A run spend budget in model tokens, as profile data.
@@ -272,6 +308,8 @@ pub enum AgentRefusal {
     NoAgentVersion,
     /// A `monitor_templates` entry whose spec is not a valid monitor spec.
     InvalidMonitorTemplate { agent: String, id: String, cause: String },
+    /// `grants.manage_monitors` or `monitor_templates` contradicts the agent's declared `tools`.
+    ContradictoryMonitorGrant { agent: String, stage: &'static str, cause: String },
 }
 
 impl AgentRefusal {
@@ -289,6 +327,7 @@ impl AgentRefusal {
             Self::NoPreviousVersion => "no_previous_version",
             Self::NoAgentVersion => "no_agent_version",
             Self::InvalidMonitorTemplate { .. } => "invalid_monitor_template",
+            Self::ContradictoryMonitorGrant { .. } => "contradictory_monitor_grant",
         }
     }
 }
@@ -304,7 +343,28 @@ impl std::fmt::Display for AgentRefusal {
 
 impl std::error::Error for AgentRefusal {}
 
-/// Validate a whole agent set: unique names, present prompts, in-range cadences, known tools.
+fn check_monitor_grants(entry: &AgentEntry) -> Result<(), AgentRefusal> {
+    if entry.grants.manage_monitors
+        && !entry.tools.iter().any(|tool| CROSS_AGENT_MONITOR_TOOLS.contains(&tool.as_str()))
+    {
+        return Err(AgentRefusal::ContradictoryMonitorGrant {
+            agent: entry.name.clone(),
+            stage: "profile_validation",
+            cause: "manage_monitors_true_without_cross_agent_tool".to_owned(),
+        });
+    }
+    if !entry.monitor_templates.is_empty() && !entry.tools.iter().any(|tool| tool == MONITOR_CREATE_TOOL) {
+        return Err(AgentRefusal::ContradictoryMonitorGrant {
+            agent: entry.name.clone(),
+            stage: "profile_validation",
+            cause: "monitor_templates_without_monitor_create".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a whole agent set: unique names, present prompts, in-range cadences, known tools,
+/// and consistent monitor grants vs declared tools.
 pub fn validate(entries: &[AgentEntry], catalog: &ToolCatalog<'_>) -> Result<(), AgentRefusal> {
     validate_shape(entries)?;
     for entry in entries {
@@ -314,6 +374,7 @@ pub fn validate(entries: &[AgentEntry], catalog: &ToolCatalog<'_>) -> Result<(),
                 tool: tool.clone(),
             });
         }
+        check_monitor_grants(entry)?;
     }
     Ok(())
 }
@@ -378,6 +439,9 @@ pub fn parse(raw: &str) -> Result<Vec<AgentEntry>, AgentRefusal> {
 pub fn defaults() -> Result<Vec<AgentEntry>, AgentRefusal> {
     let entries = parse(DEFAULT_AGENTS)?;
     validate_shape(&entries)?;
+    for entry in &entries {
+        check_monitor_grants(entry)?;
+    }
     Ok(entries)
 }
 

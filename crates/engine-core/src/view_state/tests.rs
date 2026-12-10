@@ -231,11 +231,14 @@ fn p13_cursor_only_accepts_a_mounted_emitter() -> Result<(), Box<dyn std::error:
         slot: Slot::RightBottom,
         density: Density::Standard,
         full_rows: None,
+        review_criterion: None,
+        review_checks: None,
         emits: Some(CursorBinding {
             channel: channel.clone(),
         }),
         consumes: None,
         mounted_by: None,
+        comparison: None,
     };
     let applied = current.decide(
         &Manage::Apply {
@@ -391,5 +394,18 @@ fn routine_activity_selects_distinct_tools_and_undo_restores_visibility()
     )?;
     assert!(undone.layout.activity_groups.is_empty());
     assert_eq!(undone.revision, 2);
+    Ok(())
+}
+
+#[test]
+fn review_criterion_is_bounded_single_line_text() -> Result<(), Box<dyn std::error::Error>> {
+    let rule = "Preserve each incumbent achievement.";
+    let valid = ReviewCriterion::try_from(rule.to_owned())?;
+    assert_eq!(valid.0, rule);
+    for invalid in ["".to_owned(), "  ".to_owned(), "a\nb".to_owned(), "a".repeat(257)] {
+        assert!(ReviewCriterion::try_from(invalid).is_err());
+    }
+    assert!(ReviewCriterion::try_from("λ".repeat(128)).is_ok());
+    assert!(ReviewCriterion::try_from("λ".repeat(129)).is_err());
     Ok(())
 }

@@ -289,6 +289,7 @@ fn display_kind(kind: &str) -> bool {
             | "agent.notice"
             | crate::wakes::policy::AGENT_WAKES_ARMED
             | crate::monitors::facts::MONITOR_FIRED
+            | crate::monitors::facts::MONITOR_EVIDENCE_REVISED
             | crate::profile_agents::applied::AGENT_PROFILE_APPLIED
     )
 }

@@ -8,6 +8,7 @@
     "limit": 6,
     "notify": false
   },
-  "advisor": false,
+  "advisor": true,
+  "subagents": "on",
   "machines": []
 }

@@ -41,6 +41,8 @@ def palette(environ: Mapping[str, str] = os.environ):
     styles = dict.fromkeys(("user", "approval", "error", "brand"), curses.A_BOLD)
     styles.update(status=curses.A_BOLD, core=curses.A_BOLD, agent=curses.A_BOLD,
                   tool=curses.A_UNDERLINE, detail=curses.A_NORMAL)
+    styles["agent-notice"] = curses.A_NORMAL
+    styles["agent-warning"] = curses.A_BOLD
     styles["code"] = curses.A_BOLD
     styles["selection"] = curses.A_REVERSE | curses.A_BOLD
     styles["approval-header"] = curses.A_REVERSE | curses.A_BOLD
@@ -121,7 +123,27 @@ def palette(environ: Mapping[str, str] = os.environ):
         if pair < curses.COLOR_PAIRS:
             curses.init_pair(pair, fg, bg)
             styles[key] = attr | curses.color_pair(pair)
+    if curses.COLORS >= 256:
+        light = theme == "light" or not known_background
+        for pair, (key, fg, bg) in enumerate((
+            ("agent-notice", 23 if light else 159, 195 if light else 23),
+            ("agent-warning", 94 if light else 223, 230 if light else 52),
+        ), modal_start + len(modal_pairs)):
+            if pair < curses.COLOR_PAIRS:
+                curses.init_pair(pair, fg, bg)
+                styles[key] |= curses.color_pair(pair)
     if curses.COLORS >= 256 and curses.COLOR_PAIRS >= 64:
+        # The `/context` category palette (`context_panel`), pairs 30-33; the shared
+        # styles above give its other categories their colours.
+        light = theme == "light" or not known_background
+        for pair, (key, color) in enumerate((
+            ("context-purple", 97 if light else 141),
+            ("context-pink", 132 if light else 175),
+            ("context-teal", 30 if light else 73),
+            ("context-grey", 243 if light else 245),
+        ), 30):
+            curses.init_pair(pair, color, -1)
+            styles[key] = curses.color_pair(pair)
         for shade in range(24):
             curses.init_pair(40 + shade, -1, 232 + shade)
             styles[f"image-{shade}"] = curses.color_pair(40 + shade)
@@ -329,9 +351,11 @@ def compose_frame(
     recipient="",
     tray=(),
     type_ahead=(),
+    dock=(),
     footer=None,
     panel_title="Side agents",
     panel_group=None,
+    roster=(),
     picker=(),
     workflow=None,
     choices=(),
@@ -355,8 +379,9 @@ def compose_frame(
     tray_top = footer_row - len(tray)
     prompt = max(0, tray_top - len(panes.composer.lines) - padding)
     composer_top = prompt - padding - len(panes.thumbnail)
-    # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`).
-    band_top = composer_top - len(type_ahead)
+    # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`); the
+    # `/context` dock sits above them, under the transcript.
+    band_top = composer_top - len(type_ahead) - len(dock)
     status_row = band_top - 1 - bool(workflow)
     left = 2 if panes.core_end >= 20 else 0
     inset = max(0, left - 1)
@@ -412,11 +437,26 @@ def compose_frame(
             if style == "user" and mode in {"", "Conversation"} and shaded:
                 content = Row("user-turn", line)
                 put(row, inset, " " * band_width, band_width, "user-turn")
+            if style in {"agent-notice", "agent-warning"}:
+                put(row, inset, " " * min(band_width, LIMITS.transcript_width + 2), band_width, style)
             _paint_row(put, row, left, panes.core_width, content)
     if panes.side_start is not None:
         x = panes.side_start + 2
         put(0, x, panel_title, panes.side_width, "side")
-        for i, content in enumerate(side[side_offset : side_offset + panes.capacity]):
+        # Anchor the live roster above the footer independently of Glyph's height.
+        # Leave at least one view row on short terminals.
+        roster_room = max(0, footer_row - 5)
+        visible_roster = roster[:roster_room]
+        if len(roster) > roster_room and visible_roster:
+            visible_roster = (*visible_roster[:-1], ("muted", f"+{len(roster) - roster_room + 1} more"))
+        side_capacity = panes.capacity
+        if visible_roster:
+            roster_top = footer_row - len(visible_roster) - 1
+            side_capacity = min(side_capacity, roster_top - 3)
+            put(roster_top, x, "Side agents", panes.side_width, "side")
+            for i, content in enumerate(visible_roster, roster_top + 1):
+                _paint_row(put, i, x, panes.side_width, content)
+        for i, content in enumerate(side[side_offset : side_offset + side_capacity]):
             _paint_row(put, 2 + i, x, panes.side_width, content)
         if not panes.side_only:
             for y in range(height - 1):
@@ -431,7 +471,15 @@ def compose_frame(
         put(row, left, text.ljust(panes.core_width), panes.core_width, style)
     if workflow and band_top >= 2:
         draw_workflow(put, band_top - 1, left, panes.core_width, workflow)
-    for row, (style, label) in enumerate(type_ahead, band_top):
+    for row, line in enumerate(dock, band_top):
+        x = left
+        for segment in line:
+            room = panes.core_width - (x - left)
+            if room <= 0:
+                break
+            put(row, x, segment.text, room, segment.style, curses.A_BOLD if segment.bold else 0)
+            x += cell_width(fit_cells(segment.text, room))
+    for row, (style, label) in enumerate(type_ahead, band_top + len(dock)):
         put(row, left, label, panes.core_width, style)
     prompt_style = "" if draft else "muted"
     if shaded:
@@ -486,6 +534,9 @@ def _compose_footer(
     # parts. The turn's own state (e.g. "Stopping…") reaches the screen only through
     # `recipient` and the typed `Footer.status`, never through `status`
     # (`LiveTurns.request_cancel` returns no notice), so nothing here dedupes by text.
+    if footer is not None and footer.model:
+        # The run detail row already owns the Core model and effort.
+        active_core_model = agent_binding = ""
     footer_status = status
     primary_status = footer_status or agent_binding
     if active_core_model:
@@ -516,6 +567,8 @@ def _compose_footer(
         full_footer_cells = cell_width(sanitize_text(primary_status))
         if full_footer_cells > footer_room:
             primary_status = footer_status
+    if footer_status and footer_room > 0 and cell_width(sanitize_text(primary_status)) > footer_room:
+        primary_status = fit_cells(sanitize_text(primary_status), footer_room - 1).rstrip() + "…"
     put(
         footer_row,
         left,
@@ -844,12 +897,12 @@ def _approval_body_role(index: int, identity_row: int, line: str) -> str:
     return "approval-card"
 
 
-def approval_rows(queue, width: int, capacity: int) -> list[Row]:
+def approval_rows(queue, width: int, capacity: int, *, draft_active: bool = False) -> list[Row]:
     """The focused approval card as a high-contrast bordered modal above the composer."""
     card_height = min(capacity, max(LIMITS.approval_card_rows_min, capacity * 2 // 3))
     framed = width >= _CARD_CHROME + LIMITS.approval_hash_chars_shown
     inner_width = width - _CARD_CHROME if framed else width
-    rows = queue.render(inner_width, card_height)
+    rows = queue.render(inner_width, card_height, draft_active=draft_active)
     if not rows:
         return []
     last = len(rows) - 1

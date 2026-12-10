@@ -1,7 +1,8 @@
-"""One streamable-HTTP `ClientSession` per op, through the pinned SDK, with typed failures."""
+"""One streamable-HTTP or sandboxed stdio `ClientSession` per op, through the pinned SDK, with typed failures."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -11,20 +12,23 @@ import anyio
 import httpx
 from mcp import ClientSession
 from mcp.client.auth.exceptions import OAuthFlowError
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 
 from ..limits import LIMITS
+from . import policy
 from .auth import Mode, SynthOAuthProvider, has_tokens, provider
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef
+from .stdio_sandbox import build_env, wrap_command
 
 
 @dataclass(slots=True)
 class Connected:
     session: ClientSession
     instructions: str
-    auth: SynthOAuthProvider
+    auth: SynthOAuthProvider | None
 
 
 def _leaves(error: BaseException) -> list[BaseException]:
@@ -65,16 +69,48 @@ def translate(error: BaseException, auth: SynthOAuthProvider | None, stage: Stag
     return McpRefusal(Code.TRANSPORT_FAILED, stage, f"{type(leaves[0]).__name__}: {leaves[0]}")
 
 
+def _open_devnull():
+    return os.fdopen(os.open(os.devnull, os.O_WRONLY), "w", encoding="utf-8")
+
+
 @asynccontextmanager
 async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: object) -> AsyncIterator[Connected]:
-    if server.transport != "streamable_http":
-        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CONNECT, f"transport {server.transport!r} is not supported in v1")
-    if mode is Mode.HEADLESS and not has_tokens(home, server):
-        raise McpRefusal(Code.AUTH_REQUIRED, Stage.AUTH, f"not signed in to {server.id!r}; run `synth-code mcp login {server.id}`")
-    auth = provider(home, server, mode, **auth_options)  # type: ignore[arg-type]
-    timeout = httpx.Timeout(LIMITS.mcp_call_timeout_seconds, connect=LIMITS.mcp_connect_timeout_seconds)
+    policy.check(home, server)
     init_timeout = LIMITS.mcp_connect_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
     read_timeout = LIMITS.mcp_call_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
+    if server.transport == "stdio":
+        command, args = wrap_command(server.argv, home=home, sandbox=server.sandbox)
+        env = build_env(server.env_map)
+        params = StdioServerParameters(command=command, args=args, env=env)
+        try:
+            with _open_devnull() as devnull:
+                async with (
+                    stdio_client(params, errlog=devnull) as (read, write),
+                    ClientSession(read, write, read_timeout_seconds=timedelta(seconds=read_timeout)) as session,
+                ):
+                    with anyio.fail_after(init_timeout):
+                        init = await session.initialize()
+                    yield Connected(session, init.instructions or "", None)
+        except McpRefusal:
+            raise
+        except BaseException as error:
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise translate(error, None, Stage.CONNECT) from None
+        return
+    if server.transport != "streamable_http":
+        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CONNECT, f"transport {server.transport!r} is not supported")
+    raw_account = auth_options.pop("account_label", None)
+    account_label = server.account if raw_account is None else str(raw_account)
+    if mode is Mode.HEADLESS and not has_tokens(home, server, account_label=account_label):
+        suffix = f" --account {account_label}" if account_label else ""
+        raise McpRefusal(
+            Code.AUTH_REQUIRED,
+            Stage.AUTH,
+            f"not signed in to {server.id!r}; run `synth-code mcp login {server.id}{suffix}`",
+        )
+    auth = provider(home, server, mode, account_label=account_label, **auth_options)  # type: ignore[arg-type]
+    timeout = httpx.Timeout(LIMITS.mcp_call_timeout_seconds, connect=LIMITS.mcp_connect_timeout_seconds)
     try:
         async with (
             httpx.AsyncClient(auth=auth, timeout=timeout, follow_redirects=False) as client,

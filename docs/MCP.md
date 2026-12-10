@@ -1,5 +1,64 @@
 # MCP servers
 
+## Control Synth Code headlessly
+
+Run `synth-code serve` in the workspace to start or reuse its local daemon. The command prints
+a JSON readiness receipt. For a process supervisor, use `synth-code serve --foreground`;
+the native daemon owns the process and exits when the supervisor stops it. Session clients
+can connect and disconnect independently. Both modes use the workspace’s existing private
+Unix sockets and journal. To open the terminal on the same run, use `synth-code attach`
+with the same global workspace and run options.
+
+Configure a local MCP client to launch `synth-code mcp serve` over stdio. By default it
+uses the current directory and run `main`. Here is a client configuration for that case:
+
+```json
+{
+  "mcpServers": {
+    "synth-code": {
+      "command": "synth-code",
+      "args": ["--run", "main", "mcp", "serve"]
+    }
+  }
+}
+```
+
+Set the client's working directory to the intended workspace or pass the absolute directory
+with the global `--workspace` option. Each MCP connection binds to one run. An owner connection
+can bootstrap a missing server. A viewer connects to an existing server using the global
+`--viewer-key` option and an issued key file. Viewer tools expose the journal and Glyph
+source snapshots permitted by that grant. Owner connections can change the session and decide
+effects, so give that configuration to clients you trust to act as the local owner.
+
+| Task | MCP interface |
+| --- | --- |
+| Identify the run and server | `session_info` |
+| Inspect current state | `session_state` or the `synth://session/state` resource |
+| Read the transcript, agents, or panels | `session_history`, `active_nodes`, `session_panels` |
+| Inspect the evidence in a mounted Glyph view | Pass its source and view IDs to `source_snapshot` |
+| Follow the journal across disconnects | Call `session_events` with the last consumed sequence as `after`. Set `wait_ms` up to 8000 to wait for new events. |
+| Send a prompt and follow its result | `send_message` with a stable `input_id`, then `input_result` |
+| Intervene in a turn | `steer_turn`, `cancel_turn` |
+| Review and decide effects | `pending_approvals`, then `decide_effect` with the reviewed digest |
+| Invoke another native operation | `session_command` with its wire operation name and argument object. Use `execute` with an approved effect ID to apply it. |
+
+Journal sequence numbers and Glyph source cursors belong to their respective streams.
+Closing an MCP client leaves the daemon and the run available for another client.
+
+## Inspect Glyph Studio panels
+
+An owner connection discovers live panels opened by `synth-code rex-view studio` with the
+same workspace, run, and state directory. Use `glyph_panels_list` to find panel IDs,
+`glyph_panel_snapshot` to read a rendered view, and `glyph_panel_set_params` or
+`glyph_panel_step` to change that panel's cursor and display state.
+
+For a panel launched with a custom `--control-sock`, add
+`--glyph-panel PANEL_ID=/absolute/socket/path` after `mcp serve`. Use the `panel_id`
+and `control_sock` fields from the Studio JSON receipt. Repeat the option to select
+multiple sockets. When supplied, this list is the only set of panels that connection exposes.
+
+## Use external MCP servers
+
 Synth Code can use tools from MCP servers. Linear is the first curated server. You add a server once for your user account, sign in once, and then turn it on in each workspace where the agent should use it.
 
 ## Connect Linear

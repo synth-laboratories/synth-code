@@ -42,7 +42,20 @@ A Codex subscription turn goes to `https://chatgpt.com/backend-api/codex/respons
 
 ## What turns send
 
-Each turn sends the model name, the conversation text, the definitions of the four workspace tools (`read_file`, `count_bytes`, `create_file`, `replace_file`), and the results of the tool calls the model made in this turn. A tool result can hold the contents of a workspace file the model read. A proposed `create_file` or `replace_file` change is held until you approve it; denied changes are reported to the model as denied and nothing is written.
+Each turn sends the model name, the conversation text, the definitions of the role's active tools (the four workspace tools `read_file`, `count_bytes`, `create_file`, and `replace_file`, plus the runtime and enabled bundled-pack tools granted to that role — such as monitors, journal/evidence reads, Glyph view authoring, memory/research-record tools, and any enabled MCP server tools), and the results of the tool calls the model made in this turn. A tool result can hold the contents of a workspace file the model read. A proposed `create_file` or `replace_file` change is held until you approve it; denied changes are reported to the model as denied and nothing is written.
+
+## Downloaded skills and packs
+
+The owner commands `synth-code skill download` and `synth-code plugins download` fetch from
+`raw.githubusercontent.com/synth-laboratories/synth-code` over HTTPS. The request contains the
+public release commit and extension path. The SHA-256 stays local, where Synth Code compares it with
+the downloaded bytes before installing them. Installed extensions can be read offline.
+
+## Approved scripts
+
+An approved `script_launch` may fetch its declared Python packages from PyPI. The script's network
+setting and selected credential names are shown on the approval card. If the launch includes network
+access, the script can make its own outbound requests using the credentials approved for that launch.
 
 ## MCP servers
 

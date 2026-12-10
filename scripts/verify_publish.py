@@ -1,4 +1,4 @@
-"""Verify the selected Synth Code v0.0.3 assets before or after publication.
+"""Verify the selected Synth Code v0.0.4 assets before or after publication.
 
 The public edition is proven by ``BUILD_EDITION = Edition.PUBLIC`` in
 ``synth_code/edition.py`` and by the native manifest ``scripts/package.py`` writes and
@@ -42,7 +42,7 @@ __all__ = [
 
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
-VERSION = "0.0.3"
+VERSION = "0.0.4"
 TAG = f"{PROJECT}-v{VERSION}"
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"

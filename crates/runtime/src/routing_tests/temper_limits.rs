@@ -207,3 +207,112 @@ fn an_out_of_bounds_workspace_value_fails_typed() -> Result<()> {
     assert_eq!(refusal, ToolRefusalCode::Domain(Code::TemperConfigOutOfBounds));
     Ok(())
 }
+
+fn reran_with_provider(name: &str) -> Result<bool> {
+    if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_some() {
+        return Ok(false);
+    }
+    let test = format!("journal::routing_tests::temper_limits::{name}");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &test])
+        .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        .status()?;
+    anyhow::ensure!(status.success(), "{test} failed in its provider child");
+    Ok(true)
+}
+
+/// SYN-6598 (13443e55): delegated workers cannot fill the reserved monitor or Core slots,
+/// a 10-assignment delegation is refused typed, and a capacity-blocked delegate at the head
+/// of `module_jobs` never starves a separately requested monitor wake behind it.
+#[test]
+fn monitor_wake_claims_reserved_slot_without_head_of_line_starvation() -> Result<()> {
+    if reran_with_provider("monitor_wake_claims_reserved_slot_without_head_of_line_starvation")? {
+        return Ok(());
+    }
+    let mut journal = journal("monitor-slot", &[])?;
+    // 10-assignment delegation is refused typed at batch admission before touching any slots.
+    let ten = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9"];
+    let refused = delegate(&mut journal.db, "core", "call-ten", &ten)?;
+    assert_eq!(refused, ToolDispatch::Refused { code: ToolRefusalCode::Domain(Code::AgentAssignmentLimit) });
+
+    // Delegate 1 child (`scout`) so `scout` is a real open delegated node, and ensure `core`
+    // has no active turn (release `core-turn` to complete so we control exact active_workers).
+    assert!(matches!(delegate(&mut journal.db, "core", "call-one", &["scout"])?, ToolDispatch::Completed { .. }));
+    let (profile, _): (String, _) = {
+        let tx = journal.db.transaction()?;
+        crate::profiles::load_active(&tx, RUN)?
+    };
+    journal.db.execute("UPDATE jobs SET phase='complete' WHERE run=? AND id='core-turn'", [RUN])?;
+    // Fill all 6 non-reserved worker slots (`worker_slots=8 - core=1 - monitor=1 = 6`).
+    for idx in 0..6 {
+        journal.db.execute(
+            "INSERT INTO jobs VALUES(?1,?2,1,?3,?4,'running')",
+            rusqlite::params![RUN, format!("busy-worker-{idx}"), profile, PROVIDER],
+        )?;
+    }
+    // `scout`'s delegated wake is already Ready in `module_jobs` (inserted earlier -> lower rowid).
+    // Queue a later non-core monitor wake (`origin: "monitor"`, role `"side"`) behind it.
+    let tx = journal.db.transaction()?;
+    let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |r| r.get(0))?;
+    let mon_seq = crate::advice::facts::wake_schedule(
+        &tx,
+        RUN,
+        cause,
+        "wake-monitor-1",
+        crate::run_facts::ActorRef::Engine,
+        crate::run_facts::CauseRef::System("monitor_test"),
+        json!({"origin":"monitor","role":"side","id":"wake-monitor-1","goal":"check","source":cause,"profile":profile}),
+    )?;
+    tx.execute(
+        "INSERT INTO module_jobs VALUES(?1,'wake-monitor-1','side',?2,?3,'ready')",
+        rusqlite::params![RUN, mon_seq, profile],
+    )?;
+    tx.commit()?;
+
+    // At active_workers=6: `scout` (SlotClass::Worker, limit 6) is capacity-blocked, but
+    // `composition::claim` MUST skip it and admit `wake-monitor-1` (SlotClass::Monitor, limit 7).
+    let claimed = crate::composition::claim(&mut journal.db)?;
+    let Some(crate::advice::jobs::Claim::Dispatch { id, .. }) = claimed else {
+        anyhow::bail!("expected monitor wake to claim reserved slot 7");
+    };
+    assert_eq!(id, "wake-monitor-1");
+
+    // Negative control: at active_workers=7, both the waiting delegate AND a second monitor
+    // wake are refused for capacity while the 8th slot remains reserved for Core.
+    let tx = journal.db.transaction()?;
+    let mon2_seq = crate::advice::facts::wake_schedule(
+        &tx,
+        RUN,
+        mon_seq,
+        "wake-monitor-2",
+        crate::run_facts::ActorRef::Engine,
+        crate::run_facts::CauseRef::System("monitor_test"),
+        json!({"origin":"monitor","role":"side","id":"wake-monitor-2","goal":"check2","source":mon_seq,"profile":profile}),
+    )?;
+    tx.execute(
+        "INSERT INTO module_jobs VALUES(?1,'wake-monitor-2','side',?2,?3,'ready')",
+        rusqlite::params![RUN, mon2_seq, profile],
+    )?;
+    tx.commit()?;
+    assert!(crate::composition::claim(&mut journal.db)?.is_none(), "slot 8 must remain free for Core");
+
+    // Queue a Core wake and verify Core claims slot 8 immediately.
+    let tx = journal.db.transaction()?;
+    let core_seq = crate::advice::facts::wake_schedule(
+        &tx,
+        RUN,
+        mon2_seq,
+        "wake-core-8",
+        crate::run_facts::ActorRef::Engine,
+        crate::run_facts::CauseRef::System("monitor_test"),
+        json!({"origin":"monitor","role":"core","id":"wake-core-8","goal":"summarize","source":mon2_seq,"profile":profile}),
+    )?;
+    tx.execute(
+        "INSERT INTO module_jobs VALUES(?1,'wake-core-8','core',?2,?3,'ready')",
+        rusqlite::params![RUN, core_seq, profile],
+    )?;
+    tx.commit()?;
+    let core_claimed = crate::composition::claim(&mut journal.db)?;
+    assert!(matches!(core_claimed, Some(crate::advice::jobs::Claim::Dispatch { ref id, .. }) if id == "wake-core-8"));
+    Ok(())
+}

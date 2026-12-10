@@ -27,9 +27,9 @@ fn in_child(test: &str) -> Result<bool> {
 }
 
 fn dir(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("sc-advice-wake-{name}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("sc-advice-wake-{name}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -65,23 +65,35 @@ fn advisor_only() -> Result<Vec<crate::profile_agents::AgentEntry>> {
         .filter(|agent| agent.name == "advisor")
         .collect();
     ensure!(advisor.len() == 1, "the shipped defaults carry one advisor entry");
-    // These cases are about grade delivery; the launch setup wake (`source.registered`, which a
+    // These cases are about grade delivery; the launch setup wake (`source.monitorable`, which a
     // Hillclimb grade's source registration also commits) is proven in `routing_tests::advisor`.
     Ok(advisor
         .into_iter()
         .map(|mut agent| {
-            agent.wake.signals.retain(|signal| signal.0 != "source.registered");
+            agent.wake.signals.retain(|signal| signal.0 == "grade.recorded");
             agent
         })
         .collect())
 }
 
 fn started(dir: &Path) -> Result<Connection> {
+    started_with_agents(dir, advisor_only()?)
+}
+
+fn started_without_finish_review(dir: &Path) -> Result<Connection> {
+    let mut agents = advisor_only()?;
+    for agent in &mut agents {
+        agent.tools.retain(|tool| tool != "finish_review");
+    }
+    started_with_agents(dir, agents)
+}
+
+fn started_with_agents(dir: &Path, agents: Vec<crate::profile_agents::AgentEntry>) -> Result<Connection> {
     let mut db = open(dir)?;
     command(&mut db, json!({"op":"start"}))?;
     command(&mut db, json!({"op":"configure","profile":{
         "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual","advisor":false,
-        "subagents":"on", "agents": advisor_only()?
+        "subagents":"on", "agents": agents
     }}))?;
     Ok(db)
 }
@@ -594,7 +606,11 @@ fn workspace_worker_slots_limit_non_core_reservations() -> Result<()> {
     }
     let dir = dir("slots")?;
     let mut db = started(&dir)?;
-    crate::temper_config::write_workspace_override(&dir, "worker_slots = 8", "worker_slots = 2")?;
+    crate::temper_config::write_workspace_override(
+        &dir,
+        "worker_slots = 8               # concurrent turns across all roles      (enforced: input_queue.rs)\ncore_reserved_slots = 1        # always kept free for core              (enforced: input_queue.rs)\nmonitor_reserved_slots = 1",
+        "worker_slots = 3               # concurrent turns across all roles      (enforced: input_queue.rs)\ncore_reserved_slots = 1        # always kept free for core              (enforced: input_queue.rs)\nmonitor_reserved_slots = 1",
+    )?;
     let grade = fired_grade(&mut db)?;
     db.execute("INSERT INTO jobs VALUES(?1,'busy-worker',1,'rev','p','running')", [RUN])?;
     ensure!(claim(&mut db)?.is_none(), "a full worker pool must refuse the advice turn");
@@ -619,7 +635,7 @@ fn agent_advice_turn_gets_no_json_prompt_and_a_legacy_reply_is_a_typed_fault() -
         return Ok(());
     }
     let dir = dir("unrouted")?;
-    let mut db = started(&dir)?;
+    let mut db = started_without_finish_review(&dir)?;
     let grade = paired_grade(&mut db, "c")?;
     ensure!(tick(&mut db)? == 1);
     std::thread::sleep(WINDOW);
@@ -664,7 +680,7 @@ fn agent_advice_prose_reply_completes_the_row() -> Result<()> {
         return Ok(());
     }
     let dir = dir("prose")?;
-    let mut db = started(&dir)?;
+    let mut db = started_without_finish_review(&dir)?;
     let grade = paired_grade(&mut db, "c")?;
     ensure!(tick(&mut db)? == 1);
     std::thread::sleep(WINDOW);
@@ -681,6 +697,38 @@ fn agent_advice_prose_reply_completes_the_row() -> Result<()> {
         |r| r.get(0),
     )?;
     ensure!(state == "done", "prose completes the row, got {state}");
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Guards (SYN-6624): with `finish_review` granted in the default advisor profile, ending a grade
+/// review in prose without calling `finish_review` settles as `advisor_review_incomplete`.
+#[test]
+fn agent_advice_prose_reply_with_finish_review_is_incomplete() -> Result<()> {
+    if in_child("advice::delivery_tests::agent_advice_prose_reply_with_finish_review_is_incomplete")? {
+        return Ok(());
+    }
+    let dir = dir("prose-incomplete")?;
+    let mut db = started(&dir)?;
+    let grade = paired_grade(&mut db, "c")?;
+    ensure!(tick(&mut db)? == 1);
+    std::thread::sleep(WINDOW);
+    let id = format!("wake-{grade}");
+    ensure!(claim(&mut db)? == Some(id.clone()));
+    let reply = json!({"messages":[{"text":"Queued: don't promote; add held-out worlds."}]});
+    let tx = db.transaction()?;
+    let seq = latest(&tx)?;
+    super::settle(&tx, RUN, &id, seq, &reply)?;
+    tx.commit()?;
+    let (state, reason): (String, Option<String>) = db.query_row(
+        "SELECT json_extract(payload,'$.state'),json_extract(payload,'$.reason') FROM events WHERE run=? AND kind='advice.completed'",
+        [RUN],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(
+        state == "failed" && reason.as_deref() == Some("advisor_review_incomplete"),
+        "expected advisor_review_incomplete, got state={state} reason={reason:?}"
+    );
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

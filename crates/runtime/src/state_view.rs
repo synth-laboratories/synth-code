@@ -1,7 +1,7 @@
 //! Read-only run state projections without read-time lifecycle synthesis.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -24,6 +24,9 @@ pub(crate) struct StateView<'run, Views, Source, Pin> {
     nodes: Vec<Node>,
     turns: Vec<Job>,
     paused_providers: Vec<String>,
+    side_activity: Vec<SideActivity>,
+    open_tool_clocks: BTreeMap<u64, String>,
+    pending_advisor: crate::node_actor::PendingAdvisorSummary,
 }
 
 #[derive(Serialize)]
@@ -42,6 +45,111 @@ struct Job {
     id: String,
     provider: String,
     phase: JobPhase,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SideActivity {
+    role: String,
+    turn: String,
+    phase: JobPhase,
+    inference_at: Option<String>,
+    inference_summary: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<Vec<SideActivity>> {
+    const SIDE_ACTIVITY_ROWS_MAX: u32 = 64;
+    let mut statement = db.prepare(
+        "WITH jobs_at_cursor AS (
+           SELECT t.role,j.id,j.phase,j.seq,
+                  row_number() OVER (PARTITION BY t.role ORDER BY j.seq DESC) AS rank
+           FROM jobs j JOIN turns t USING(run,id)
+           WHERE j.run=?1 AND j.seq<=?2 AND t.role<>'core'
+         ), answers AS (
+           SELECT t.role,MAX(s.answered_seq) AS seq
+           FROM turn_steps s JOIN turns t ON t.run=s.run AND t.id=s.turn
+           WHERE s.run=?1 AND s.answered_seq<=?2 AND t.role<>'core'
+           GROUP BY t.role
+         )
+         SELECT j.role,j.id,j.phase,clock.at,
+                substr(json_extract(e.payload,'$.function_calls[0].name'),1,256),
+                substr(json_extract(e.payload,'$.receipt.messages[#-1].text'),1,256),
+                json_extract(reservation.payload,'$.model'),
+                json_extract(reservation.payload,'$.effort')
+         FROM jobs_at_cursor j
+         LEFT JOIN events reservation ON reservation.run=?1 AND reservation.seq=j.seq
+         LEFT JOIN answers a ON a.role=j.role
+         LEFT JOIN events e ON e.run=?1 AND e.seq=a.seq
+         LEFT JOIN event_time clock ON clock.run=e.run AND clock.seq=e.seq
+         WHERE j.rank=1 ORDER BY j.seq DESC LIMIT ?3",
+    )?;
+    let activity = statement
+        .query_map(params![run, cursor, SIDE_ACTIVITY_ROWS_MAX], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+                row.get(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })?
+        .map(|row| {
+            let (role, turn, phase, inference_at, call, reply, model, effort) = row?;
+            Ok(SideActivity {
+                role,
+                turn,
+                phase: JobPhase::from_storage(&phase)?,
+                inference_at,
+                inference_summary: call.or(reply),
+                model,
+                effort,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(activity)
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProviderPause {
+    pub(crate) provider: String,
+    seq: u64,
+    reason: Option<String>,
+}
+
+pub(crate) fn provider_pauses(db: &Connection, run: &str) -> Result<Vec<ProviderPause>> {
+    Ok(db
+        .prepare(
+            "SELECT p.provider,p.seq,json_extract(e.payload,'$.reason')
+             FROM provider_pauses p LEFT JOIN events e ON e.run=p.run AND e.seq=p.seq
+             WHERE p.run=? ORDER BY p.provider",
+        )?
+        .query_map([run], |row| {
+            Ok(ProviderPause {
+                provider: row.get(0)?,
+                seq: row.get(1)?,
+                reason: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn open_tool_clocks(db: &Connection, run: &str) -> Result<BTreeMap<u64, String>> {
+    let mut statement = db.prepare(
+        "SELECT l.opened,clock.at FROM history_lifetimes l
+         JOIN event_time clock ON clock.run=l.run AND clock.seq=l.opened
+         WHERE l.run=?1 AND l.category='tool' AND l.closed IS NULL
+         ORDER BY l.opened LIMIT ?2",
+    )?;
+    let clocks = statement
+        .query_map(params![run, engine_core::limits::HISTORY_ROWS_MAX], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(clocks)
 }
 
 pub(crate) fn snapshot<'run>(
@@ -100,10 +208,10 @@ pub(crate) fn snapshot<'run>(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let paused_providers = db
-        .prepare("SELECT provider FROM provider_pauses WHERE run=?")?
-        .query_map([run], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let paused_providers = provider_pauses(db, run)?
+        .into_iter()
+        .map(|pause| pause.provider)
+        .collect();
     Ok(StateView {
         run,
         view_state: crate::surface::snapshot(db, run)?,
@@ -118,5 +226,68 @@ pub(crate) fn snapshot<'run>(
         nodes,
         turns: jobs,
         paused_providers,
+        open_tool_clocks: if historical {
+            BTreeMap::new()
+        } else {
+            open_tool_clocks(db, run)?
+        },
+        side_activity: if historical {
+            Vec::new()
+        } else {
+            side_activity(db, run, cursor)?
+        },
+        pending_advisor: if historical {
+            crate::node_actor::PendingAdvisorSummary::default()
+        } else {
+            crate::node_actor::NodeActor { run, id: "core" }.pending_advisor_summary(db)?
+        },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_activity_restores_last_answer_across_turns_at_cursor() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE jobs(run TEXT,id TEXT,phase TEXT,seq INTEGER);
+             CREATE TABLE turns(run TEXT,id TEXT,role TEXT);
+             CREATE TABLE turn_steps(run TEXT,turn TEXT,answered_seq INTEGER);
+             CREATE TABLE events(run TEXT,seq INTEGER,payload TEXT);
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT);
+             INSERT INTO jobs VALUES ('r','old','complete',1),('r','active','running',7),
+                                    ('r','core','running',8),('different','foreign','complete',1);
+             INSERT INTO turns VALUES ('r','old','manager'),('r','active','manager'),
+                                     ('r','core','core'),('different','foreign','manager');
+             INSERT INTO turn_steps VALUES ('r','old',4),('r','active',12),('different','foreign',6);
+             INSERT INTO events VALUES
+               ('r',4,'{"receipt":{"messages":[{"text":"Earlier findings"}]},"function_calls":[]}'),
+               ('r',7,'{"model":"gpt-6.2-sol","effort":"high"}'),
+               ('r',12,'{"receipt":{"messages":[]},"function_calls":[{"name":"hillclimb_status"}]}');
+             INSERT INTO event_time VALUES ('r',4,'2026-01-01T12:00:00Z'),('r',12,'2026-01-01T12:01:00Z');"#,
+        )?;
+        let rows = side_activity(&db, "r", 9)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "manager");
+        assert_eq!(rows[0].turn, "active");
+        assert!(rows[0].phase == JobPhase::Running);
+        assert_eq!(rows[0].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(rows[0].effort.as_deref(), Some("high"));
+        assert_eq!(
+            rows[0].inference_at.as_deref(),
+            Some("2026-01-01T12:00:00Z")
+        );
+        assert_eq!(
+            rows[0].inference_summary.as_deref(),
+            Some("Earlier findings")
+        );
+        let rows = side_activity(&db, "r", 12)?;
+        assert_eq!(
+            rows[0].inference_summary.as_deref(),
+            Some("hillclimb_status")
+        );
+        Ok(())
+    }
 }

@@ -54,11 +54,60 @@ impl StepTransport for Fake {
                 })?;
             }
         }
-        let calls = self.script.get(step).copied().unwrap_or("");
-        let wire = format!(
-            r#"{{"provider":"inkling-2-mini","organization":null,"request_idempotency_key":"{idempotency_key}","shoal_receipt_id":"rcpt_{step}","accounting":{{"usage_record":{{"status":"unreported","reason":"not_reported_by_shoal"}},"funding_source":{{"status":"reported","value":"fs_1"}}}},"pricing":null,"model":"inkling-2-mini","checkpoint":null,"turn":"resp_{step}","step":{step},"messages":[{{"message_id":"m{step}","index":0,"phase":"final","text":"said {step}","stream_final":true}}],"usage":{{"input_tokens":20,"output_tokens":5,"total_tokens":25}},"fixture":false,"history_verified":false,"function_calls":[{calls}]}}"#
-        );
-        Ok(serde_json::from_str(&wire)?)
+        scripted_receipt(idempotency_key, step, self.script.get(step).copied().unwrap_or(""))
+    }
+}
+
+/// The adapter's receipt for `step`, answering with the function `calls` (a JSON list body).
+fn scripted_receipt(idempotency_key: &str, step: usize, calls: &str) -> Result<StepReceipt> {
+    let wire = format!(
+        r#"{{"provider":"inkling-2-mini","organization":null,"request_idempotency_key":"{idempotency_key}","shoal_receipt_id":"rcpt_{step}","accounting":{{"usage_record":{{"status":"unreported","reason":"not_reported_by_shoal"}},"funding_source":{{"status":"reported","value":"fs_1"}}}},"pricing":null,"model":"inkling-2-mini","checkpoint":null,"turn":"resp_{step}","step":{step},"messages":[{{"message_id":"m{step}","index":0,"phase":"final","text":"said {step}","stream_final":true}}],"usage":{{"input_tokens":20,"output_tokens":5,"total_tokens":25}},"fixture":false,"history_verified":false,"function_calls":[{calls}]}}"#
+    );
+    Ok(serde_json::from_str(&wire)?)
+}
+
+/// Record one request; returns its step index.
+fn record(sent: &Sent, request: &RawValue) -> Result<usize> {
+    let mut sent = sent.lock().map_err(|_| anyhow::anyhow!("test_sent_poisoned"))?;
+    sent.push(request.get().to_owned());
+    Ok(sent.len() - 1)
+}
+
+/// Every step asks for one more `read_file`, so a resumed turn runs into the Temper step limit.
+struct Looping {
+    sent: Sent,
+}
+
+impl StepTransport for Looping {
+    async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
+        let idempotency_key = super::step_route::adapter_key(request, idempotency_key)?;
+        let step = record(&self.sent, request)?;
+        let call = format!(r#"{{"call_id":"r{step}","name":"read_file","arguments":"{{\"path\":\"notes/seed.txt\"}}"}}"#);
+        scripted_receipt(&idempotency_key, step, &call)
+    }
+}
+
+/// Every step is throttled by the supplier: the adapter's typed `rate_limit_exceeded` fault.
+struct Throttled {
+    sent: Sent,
+}
+
+impl StepTransport for Throttled {
+    async fn send(&mut self, request: &RawValue, _idempotency_key: &str) -> Result<StepReceipt> {
+        record(&self.sent, request)?;
+        Err(crate::step_transport::StepTransportError::Fault {
+            fault: crate::fault::ProviderFault {
+                code: crate::fault::FaultCode::RateLimitExceeded,
+                stage: crate::fault::Stage::Provider,
+                retryable: true,
+                upstream_status: Some(429),
+                shoal_response_id: None,
+                cause: "supplier throttled the step".to_owned(),
+            },
+            partial: None,
+            output_observed: false,
+        }
+        .into())
     }
 }
 
@@ -396,6 +445,74 @@ async fn step_park_failed_resume_settles_failed_with_adapter_start() -> Result<(
     })?;
     assert!(result.contains(r#""adapter_start""#), "{result}");
     assert_eq!(sent_len(&sent)?, 1);
+    Ok(())
+}
+
+/// Park on `create_file`, deny the card, and return the settled turn's saved result after
+/// resuming through `transport` (the factory runs once per resumed step).
+async fn deny_and_resume<T: StepTransport>(
+    fixture: &Fixture,
+    sent: &Sent,
+    transport: Box<crate::step_settle::StepTransportFn<T>>,
+) -> Result<String> {
+    let effect_id = park(fixture, sent).await?;
+    let digest = effect_digest(&fixture.db, &effect_id)?;
+    locked(&fixture.db, |db| {
+        let tx = db.transaction()?;
+        crate::effect_delivery::deny(&tx, RUN, &effect_id, &digest)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    let resume = StepResume {
+        rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
+        registry: ToolRegistry::new(ToolSurface::Workspace),
+        transport,
+        surface: Box::new(Shared(Arc::new(DrainSurface::default()))),
+    };
+    assert!(matches!(resume_step_turn(&fixture.db, &resume, RUN, TURN, &|| false).await?, StepResumed::Failed));
+    locked(&fixture.db, |db| {
+        Ok(db.query_row("SELECT result FROM turns WHERE run=?1 AND id=?2", [RUN, TURN], |row| row.get(0))?)
+    })
+}
+
+/// SYN-6660: an approval resume that runs into the Temper step limit settles with
+/// `step_budget_exhausted`, not a generic `adapter_transport` fault (dspy-live-1209).
+#[tokio::test]
+async fn step_park_resume_reports_the_step_limit() -> Result<()> {
+    let fixture = fixture("resume-budget")?;
+    std::fs::write("notes/seed.txt", "seed")?;
+    let sent: Sent = Arc::default();
+    let looped = Arc::clone(&sent);
+    let result = deny_and_resume(
+        &fixture,
+        &sent,
+        Box::new(move |_: &crate::step_loop::OwnedStepTurn, _| Ok(Looping { sent: Arc::clone(&looped) })),
+    )
+    .await?;
+    assert!(result.contains(r#""step_budget_exhausted""#), "{result}");
+    assert!(!result.contains(r#""adapter_transport""#), "{result}");
+    let budget = locked(&fixture.db, |db| Ok(crate::temper_config::load(db)?.limits().turn_step_budget))?;
+    assert_eq!(sent_len(&sent)?, usize::try_from(budget)?, "steps 0..budget-1 were each sent once");
+    Ok(())
+}
+
+/// SYN-6660: a supplier throttle during an approval resume keeps its typed code and
+/// upstream status; the resume path does not relabel it `adapter_transport`.
+#[tokio::test]
+async fn step_park_resume_keeps_a_typed_provider_fault() -> Result<()> {
+    let fixture = fixture("resume-throttled")?;
+    let sent: Sent = Arc::default();
+    let throttled = Arc::clone(&sent);
+    let result = deny_and_resume(
+        &fixture,
+        &sent,
+        Box::new(move |_: &crate::step_loop::OwnedStepTurn, _| Ok(Throttled { sent: Arc::clone(&throttled) })),
+    )
+    .await?;
+    assert!(result.contains(r#""rate_limit_exceeded""#), "{result}");
+    assert!(result.contains(r#""upstream_status":429"#), "{result}");
+    assert!(!result.contains(r#""adapter_transport""#), "{result}");
+    assert_eq!(sent_len(&sent)?, 2, "step 0 parked; step 1 was throttled once");
     Ok(())
 }
 

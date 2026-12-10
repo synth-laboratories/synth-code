@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import isfinite
 
 from .harbor_runtime_projection import runtime_progress
 from .job_tray import TERMINAL, JobRow
@@ -18,6 +19,39 @@ _ALIASES = {
 
 def project_job(plugin: str, fact: Mapping, frame: Mapping) -> JobRow:
     return JobRow.project(_state(plugin, fact), _state(plugin, frame))
+
+
+def _measured(quantity: object) -> int | float | None:
+    if not isinstance(quantity, Mapping) or quantity.get("kind") != "measured":
+        return None
+    value = quantity.get("value")
+    return value if type(value) in (int, float) and abs(value) <= 1e308 and isfinite(value) else None
+
+
+def _harbor_metrics(data: Mapping) -> dict:
+    # A trial receipt can describe the job only when there is exactly one trial.
+    metrics = {"result": None, "cost_usd": None, "elapsed_seconds": None}
+    evidence = data.get("evidence")
+    if data.get("status") == "in_doubt" or data.get("refusal"):
+        return metrics
+    total = data.get("total")
+    if type(total) is not int or total != 1:
+        return metrics
+    if not isinstance(evidence, list) or len(evidence) != 1 or not isinstance(evidence[0], Mapping):
+        return metrics
+    trial = evidence[0]
+    outcome = trial.get("outcome")
+    if isinstance(outcome, Mapping) and outcome.get("reward_valid") is True:
+        metrics["result"] = _measured(outcome.get("reward"))
+    cost = trial.get("cost")
+    if isinstance(cost, Mapping):
+        metrics["cost_usd"] = _measured(cost.get("reported_usd"))
+    timing = trial.get("timing")
+    if isinstance(timing, Mapping):
+        duration = _measured(timing.get("total_s"))
+        if duration is not None and 0 <= duration < 2**63:
+            metrics["elapsed_seconds"] = int(duration)
+    return metrics
 
 
 def _state(plugin: str, data: Mapping) -> dict:
@@ -46,6 +80,7 @@ def _state(plugin: str, data: Mapping) -> dict:
         state["tail"] = "\n".join(data.get("logs", ()))
         if "counts" in data:
             state.update(runtime_progress(data["counts"]))
+        state.update(_harbor_metrics(state))
     if plugin in {"glyph", "containers"}:
         state.update(
             job=data.get("run", ""),

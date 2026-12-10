@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -62,28 +63,40 @@ class NativeClientMetadata(OAuthClientMetadata):
     application_type: Literal["native"] = "native"
 
 
+_ACCOUNT_LABEL: Final = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+
+
+def validate_account_label(label: str) -> str:
+    """Validate an explicit multi-account label (`[a-z0-9][a-z0-9_.-]{0,63}`)."""
+    if not isinstance(label, str) or not _ACCOUNT_LABEL.match(label):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"invalid MCP account label {label!r}")
+    return label
+
+
 def _account_key(issuer: str, subject: str) -> str:
     return f"{issuer}\n{subject}"
 
 
 class FileTokenStorage:
-    """SDK `TokenStorage`, keyed by (identity, issuer, subject).
+    """SDK `TokenStorage`, keyed by (identity, issuer, subject) with optional named labels.
 
     One 0600 JSON file per identity (`sha256(identity).json`) holds `accounts`, keyed by issuer and
-    subject, and the `active` account. v1 has one account per identity; the issuer is bound when the
-    client registers, the subject stays empty until a server exposes one.
+    subject, optional `labels` mapping user account names to keys (SYN-6598 multi-account), and
+    the `active` account key. Backward compatible with v1 single-account credential files.
     """
 
-    def __init__(self, home: Home, server: ServerDef) -> None:
+    def __init__(self, home: Home, server: ServerDef, *, account_label: str | None = None) -> None:
         self.server = server
+        self.account_label = None if account_label is None else validate_account_label(account_label)
         self.dir = home.credentials
         digest = hashlib.sha256(server.identity.encode()).hexdigest()
         self.path = self.dir / f"{digest}.json"
 
     def _read(self) -> dict[str, Any]:
         if not self.path.is_file():
-            return {"identity": self.server.identity, "active": None, "accounts": {}}
+            return {"identity": self.server.identity, "active": None, "accounts": {}, "labels": {}}
         data = json.loads(self.path.read_text(encoding="utf-8"))
+        data.setdefault("labels", {})
         for account in data["accounts"].values():
             tokens = account.get("tokens") or {}
             register_secret(tokens.get("access_token"))
@@ -98,7 +111,28 @@ class FileTokenStorage:
             json.dump(data, out)
         os.replace(tmp, self.path)
 
+    def _selected_key(self, data: dict[str, Any]) -> str | None:
+        if self.account_label is not None:
+            return data.get("labels", {}).get(self.account_label)
+        return data.get("active")
+
     def _active(self, data: dict[str, Any]) -> dict[str, Any]:
+        labels = data.setdefault("labels", {})
+        if self.account_label is not None:
+            key = labels.get(self.account_label)
+            if key is None:
+                if len(data["accounts"]) >= LIMITS.mcp_accounts_per_server_max:
+                    raise McpRefusal(
+                        Code.AUTH_FAILED,
+                        Stage.AUTH,
+                        f"server exceeds mcp_accounts_per_server_max ({LIMITS.mcp_accounts_per_server_max})",
+                    )
+                key = _account_key("", f"label:{self.account_label}")
+                labels[self.account_label] = key
+            data["active"] = key
+            return data["accounts"].setdefault(
+                key, {"issuer": "", "subject": f"label:{self.account_label}", "label": self.account_label}
+            )
         key = data.get("active")
         if key is None:
             key = _account_key("", UNKNOWN_SUBJECT)
@@ -107,8 +141,41 @@ class FileTokenStorage:
 
     def account(self) -> dict[str, Any] | None:
         data = self._read()
-        key = data.get("active")
+        key = self._selected_key(data)
         return None if key is None else data["accounts"].get(key)
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        """Redacted metadata for every persisted account on this server identity."""
+        data = self._read()
+        active = data.get("active")
+        labels_by_key = {k: name for name, k in data.get("labels", {}).items()}
+        rows: list[dict[str, Any]] = []
+        for key in sorted(data["accounts"]):
+            entry = data["accounts"][key]
+            rows.append({
+                "label": entry.get("label") or labels_by_key.get(key),
+                "issuer": entry.get("issuer", ""),
+                "subject": entry.get("subject", UNKNOWN_SUBJECT),
+                "signed_in": entry.get("tokens") is not None,
+                "active": key == active,
+            })
+        return rows
+
+    def select_account(self, label: str) -> dict[str, Any]:
+        """Set the active account for this server identity to `label`."""
+        wanted = validate_account_label(label)
+        data = self._read()
+        key = data.get("labels", {}).get(wanted)
+        if key is None or key not in data["accounts"]:
+            raise McpRefusal(
+                Code.AUTH_REQUIRED,
+                Stage.AUTH,
+                f"no account {wanted!r} saved for {self.server.id!r}; run `synth-code mcp login {self.server.id} --account {wanted}`",
+            )
+        data["active"] = key
+        self._write(data)
+        entry = data["accounts"][key]
+        return {"label": wanted, "issuer": entry.get("issuer", ""), "signed_in": entry.get("tokens") is not None}
 
     async def get_tokens(self) -> OAuthToken | None:
         account = self.account()
@@ -140,11 +207,16 @@ class FileTokenStorage:
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
         data = self._read()
         account = self._active(data)
+        old_key = data["active"]
         issuer = client_info.issuer or account.get("issuer", "")
-        key = _account_key(issuer, account.get("subject", UNKNOWN_SUBJECT))
-        if key != data["active"]:
-            data["accounts"][key] = data["accounts"].pop(data["active"])
+        subject = account.get("subject", UNKNOWN_SUBJECT)
+        key = _account_key(issuer, subject)
+        if key != old_key:
+            data["accounts"][key] = data["accounts"].pop(old_key)
             data["active"] = key
+            for name, mapped in list(data.get("labels", {}).items()):
+                if mapped == old_key:
+                    data["labels"][name] = key
             account = data["accounts"][key]
         account["issuer"] = issuer
         account["client"] = client_info.model_dump(mode="json", exclude_none=True)
@@ -160,10 +232,24 @@ class FileTokenStorage:
             account["resource_metadata"] = resource.model_dump(mode="json", exclude_none=True)
         self._write(data)
 
-    def clear(self) -> bool:
+    def clear(self, account_label: str | None = None) -> bool:
+        target = self.account_label if account_label is None else validate_account_label(account_label)
         if not self.path.exists():
             return False
-        self.path.unlink()
+        if target is None:
+            self.path.unlink()
+            return True
+        data = self._read()
+        key = data.get("labels", {}).pop(target, None)
+        if key is None:
+            return False
+        data["accounts"].pop(key, None)
+        if not data["accounts"]:
+            self.path.unlink()
+            return True
+        if data.get("active") == key:
+            data["active"] = next(iter(sorted(data["accounts"])))
+        self._write(data)
         return True
 
 
@@ -353,9 +439,10 @@ def provider(
     open_browser: Callable[[str], bool] = webbrowser.open,
     loopback: Loopback | None = None,
     client_id_url: str | None = CLIENT_ID_URL,
+    account_label: str | None = None,
 ) -> SynthOAuthProvider:
     return SynthOAuthProvider(
-        server, FileTokenStorage(home, server), mode,
+        server, FileTokenStorage(home, server, account_label=account_label), mode,
         open_browser=open_browser, loopback=loopback, client_id_url=client_id_url,
     )
 
@@ -371,8 +458,11 @@ def cimd_document_published(url: str) -> bool:
         return False
 
 
-def has_tokens(home: Home, server: ServerDef) -> bool:
-    account = FileTokenStorage(home, server).account()
+def has_tokens(home: Home, server: ServerDef, *, account_label: str | None = None) -> bool:
+    if server.transport == "stdio":
+        return True
+    label = server.account if account_label is None else account_label
+    account = FileTokenStorage(home, server, account_label=label).account()
     return account is not None and account.get("tokens") is not None
 
 

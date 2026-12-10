@@ -149,6 +149,26 @@ pub fn seed(
     Ok(1)
 }
 
+/// Apply `agents` at once as the next version, cause `configure`, at an idle profile boundary
+/// where no job is `running` or `stopping` (`profiles::configure` enforces `active_jobs == 0`).
+pub fn apply_configured(
+    db: &Connection,
+    run: &str,
+    agents: &[AgentEntry],
+    catalog: &ToolCatalog<'_>,
+    actor: &ChangeActor,
+) -> Result<i64> {
+    validate(agents, catalog)?;
+    let current = active(db, run)?.ok_or(AgentRefusal::NoAgentVersion)?;
+    let version = current.version + 1;
+    db.execute(
+        "INSERT INTO agent_profile_versions VALUES(?,?,?,?,?,?)",
+        params![run, version, encode(&agents)?, encode(actor)?, "configure", encode(&AgentChange::Configure)?],
+    )?;
+    db.execute("DELETE FROM agent_profile_staged WHERE run=?", [run])?;
+    Ok(version)
+}
+
 /// Apply `agents` at once as the next version, cause `configure`. Only for a run whose active
 /// set is empty: no agent exists, so no turn or wake runs under the set being replaced.
 pub fn apply_over_empty(
@@ -158,16 +178,9 @@ pub fn apply_over_empty(
     catalog: &ToolCatalog<'_>,
     actor: &ChangeActor,
 ) -> Result<i64> {
-    validate(agents, catalog)?;
     let current = active(db, run)?.ok_or(AgentRefusal::NoAgentVersion)?;
     debug_assert!(current.agents.is_empty(), "apply_over_empty over a non-empty set");
-    let version = current.version + 1;
-    db.execute(
-        "INSERT INTO agent_profile_versions VALUES(?,?,?,?,?,?)",
-        params![run, version, encode(&agents)?, encode(actor)?, "configure", encode(&AgentChange::Configure)?],
-    )?;
-    db.execute("DELETE FROM agent_profile_staged WHERE run=?", [run])?;
-    Ok(version)
+    apply_configured(db, run, agents, catalog, actor)
 }
 
 /// Validate `agents` and stage it; it applies at the next `begin_turn`.

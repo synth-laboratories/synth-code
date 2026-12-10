@@ -175,6 +175,7 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::ReadBlob { .. }
             | Command::Viewer { .. }
             | Command::Watch { .. }
+            | Command::PreviewTrigger { .. }
             | Command::Composition { .. }
             | Command::Events { .. }
             | Command::Acknowledge { .. }
@@ -183,6 +184,7 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::OwnerView { .. }
             | Command::ApprovalsList { .. }
             | Command::ActiveNodes
+            | Command::HillclimbResults { .. }
             | Command::Trace { .. }
             | Command::Preview { .. }
             | Command::Documents { .. }
@@ -465,7 +467,10 @@ pub fn apply_writer(
     }
     validate_run_policy(db, &request)?;
     if let Command::GlyphRegister(glyph) = &request.command { return crate::glyph_bridge::register_op::handle(db, run, glyph); } // lane:glyph2
+    if let Command::GlyphViewIntentRecord(intent) = &request.command { return crate::glyph_bridge::view_intent_op::record(db, run, intent); } // SYN-6551
+    if let Command::GlyphViewIntentResolve(resolution) = &request.command { return crate::glyph_bridge::view_intent_op::resolve(db, run, resolution); } // SYN-6551
     if let Command::MemoryReadRecord(read) = &request.command { return crate::memory_read_op::handle(db, run, read); } // SYN-6247
+    if let Command::EvidenceBind(bind) = &request.command { return crate::agent_tools::evidence_bind_op::handle(db, run, bind); } // SYN-6492
     if crate::surface::is_command(&request.command) {
         return crate::surface::write(db, run, request.command, surfaces);
     }
@@ -545,13 +550,16 @@ pub fn apply_writer(
         Command::Configure {
             profile,
             expected_revision,
+            initial_side_models,
         } => {
-            return Ok(CommandReply::from(crate::profiles::configure(
-                db,
-                run,
-                profile,
-                expected_revision.as_deref(),
-            )?));
+            let receipt = if initial_side_models.is_empty() {
+                crate::profiles::configure(db, run, profile, expected_revision.as_deref())?
+            } else {
+                crate::profiles::configure_with_initial_models(
+                    db, run, profile, expected_revision.as_deref(), &initial_side_models,
+                )?
+            };
+            return Ok(CommandReply::from(receipt));
         }
         Command::SetModel {
             role,
@@ -591,14 +599,31 @@ pub fn apply_writer(
     let tx = db.transaction()?;
     #[cfg(feature = "qualification")]
     let approving = matches!(request.command, Command::Approve { .. });
+    // SYN-6659: a grant goes in force, a clear takes effect, and a new owner card meets the
+    // grants only once this transaction commits.
+    let proposing = matches!(request.command, Command::Propose { .. });
+    let clearing = matches!(request.command, Command::ClearGrants);
+    let mut granted = None;
     let result = match request.command {
+        Command::ReviewDecisionOpen(binding) => {
+            let cause = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [run], |row| row.get(0))?;
+            let binding_seq = crate::handoff_decision::bind(&tx, run, cause, &binding)?;
+            CommandReply::encoded(&serde_json::json!({"binding_seq": binding_seq}))?
+        }
+        Command::ReplayWorkflow { machine, revision, event } => {
+            CommandReply::encoded(&crate::composition::replay_workflow(&tx, run, &machine, &revision, event)?)?
+        }
+        Command::BindWorkflow { workspace, machine, revision, active } => CommandReply::encoded(
+            &crate::composition::bind_workflow(&tx, run, &workspace, &machine, &revision, active)?,
+        )?,
         Command::Watch { .. }
         | Command::Viewer { .. }
         | Command::Resume
         | Command::Acknowledge { .. }
         | Command::Events { .. }
         | Command::Checkpoint { .. }
-        | Command::Composition { .. } => bail!("unexpected_dispatch"),
+        | Command::PreviewTrigger { .. }
+            | Command::Composition { .. } => bail!("unexpected_dispatch"),
 
         Command::Spawn { .. }
         | Command::Close { .. }
@@ -631,6 +656,9 @@ pub fn apply_writer(
         | Command::RexCloseView { .. }
         | Command::SourceRegister(_)
         | Command::GlyphRegister(_) // lane:glyph2
+        | Command::GlyphViewIntentRecord(_) // SYN-6551
+        | Command::GlyphViewIntentResolve(_) // SYN-6551
+        | Command::EvidenceBind(_) // SYN-6492
         | Command::MemoryReadRecord(_) // SYN-6247
         | Command::SourceFact(_)
         | Command::SourceFrame(_)
@@ -645,6 +673,7 @@ pub fn apply_writer(
         | Command::ApprovalsList { .. }
         | Command::BuildWakeAuthority { .. }
         | Command::ActiveNodes
+        | Command::HillclimbResults { .. }
         | Command::ResumeProvider { .. }
         | Command::Describe => {
             bail!("unexpected_dispatch")
@@ -740,17 +769,44 @@ pub fn apply_writer(
             }
             return Ok(CommandReply::from(receipt));
         }
-        Command::Approve { effect, digest } => {
-            CommandReply::encoded(&crate::effect_delivery::approve(&tx, run, &effect, &digest)?)?
+        Command::Approve { effect, digest, scope } => {
+            let approved = crate::effect_delivery::approve(&tx, run, &effect, &digest)?;
+            let grant = crate::approval_grants::record(&tx, run, &effect, scope)?;
+            let reply = CommandReply::encoded(&Approved {
+                approved,
+                grant: grant.as_ref().map(crate::approval_grants::Recorded::view),
+            })?;
+            granted = grant;
+            reply
         }
+        Command::ClearGrants => CommandReply::encoded(&crate::approval_grants::clear(&tx, run)?)?,
         Command::Execute { .. } => bail!("unexpected_effect_dispatch"),
     };
     tx.commit()?;
+    let drain = proposing || granted.is_some();
+    if let Some(grant) = granted {
+        crate::approval_grants::activate(run, grant);
+    }
+    if clearing {
+        crate::approval_grants::deactivate(run);
+    }
+    if drain {
+        crate::approval_grants::nudge(run);
+    }
     #[cfg(feature = "qualification")]
     if approving {
         qualification_exit_after_approved();
     }
     Ok(result)
+}
+
+/// The reply to `approve`: the approval, and the grant it set when its scope was wider.
+#[derive(serde::Serialize)]
+struct Approved<'a> {
+    #[serde(flatten)]
+    approved: crate::effect_delivery::ApprovalReceipt<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant: Option<&'a crate::approval_grants::ActiveGrant>,
 }
 
 /// Qualification-only fault: exit once `effect.approved` is durable, before any claim.
@@ -766,7 +822,7 @@ fn qualification_exit_after_approved() {
     clippy::disallowed_types,
     reason = "tests the complete serialized journal command reply"
 )]
-fn apply(db: &mut Connection, request: Request) -> Result<serde_json::Value> {
+pub(crate) fn apply(db: &mut Connection, request: Request) -> Result<serde_json::Value> {
     let reply = if is_read(&request) {
         read(db, request)?
     } else if is_batchable(&request) {
@@ -802,9 +858,18 @@ pub(crate) struct EffectPreview {
     /// The effect's `files::Action` (`create`, `memory_adopt`, ...) so a pack can verify the
     /// approved effect is its own kind before applying it.
     pub(crate) action: Option<String>,
+    /// Content SHA-256 for a replacement that matches an earlier applied revision of this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_sha256: Option<String>,
     /// The settled delivery receipt recorded in `file_actions.output`, when non-null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output: Option<Box<serde_json::value::RawValue>>,
+    /// Deterministic durable delivery operation id from `effect_delivery`, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) op_id: Option<String>,
+    /// Current durable journal cursor of the effect row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cursor: Option<u64>,
 }
 
 pub struct ProposalInput<'a> {

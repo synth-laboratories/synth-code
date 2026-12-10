@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from synth_code.edition import HILLCLIMB_AR_PANELS, HillclimbArPanels
 from synth_code.views import (
     Card,
     Metric,
@@ -13,11 +14,16 @@ from synth_code.views import (
     Table,
     TableRow,
 )
+from synth_code.views.primitives import render_content
 
-from synth_code_plugins._sdk.pack import load_pack
+from synth_code_plugins._sdk.pack import Pack, load_pack
+from synth_code_plugins._sdk.research_overview import field, heading, observation, overview, series, value
 from synth_code_plugins._sdk.records import COUNT, NUMBER, record, sequence, text
+from synth_code_plugins._sdk.release_gate import gate_manifest, refuse_withheld_view
 
-from . import glyph_state
+from . import glyph_state, layout, panels, run_sources, watchers
+from .ar_run import AR_SCHEMA
+from .experiments import EXPERIMENTS_SCHEMA
 from .source import follow as follow_canvas
 
 _TRIAL = record(("id", "status"), id=text(95), status=text(64), score=NUMBER)
@@ -119,7 +125,11 @@ _RECORDED_OPERATOR_VIEWS = {
 
 
 def follow(source, endpoint):
-    if source.spec.id in {"hillclimb-glyph", "hillclimb-operator"}:
+    if source.spec.id == "hillclimb-ar-watchers":
+        watchers.follow(source, endpoint)
+    elif source.spec.id in run_sources.SOURCES:
+        run_sources.follow(source, endpoint)
+    elif source.spec.id in {"hillclimb-glyph", "hillclimb-operator"}:
         glyph_state.follow(source, endpoint)
     else:
         follow_canvas(source, endpoint)
@@ -127,6 +137,35 @@ def follow(source, endpoint):
 
 def _recorded_meters(data):
     rows = []
+    for decision in data.get("limit_decision", ()):
+        action = "Paused" if decision["action"] == "pause" else "Stopped"
+        meter = decision.get("meter")
+        label = f"{action} at limit · {meter or 'Meter unavailable'}"
+        rows.append(TableRow((label,), decision["event_id"]))
+        if meter:
+            observed = decision.get("observed")
+            budget = decision.get("budget")
+            reading = "—" if observed is None else str(observed)
+            cap = "—" if budget is None else str(budget)
+            rows.append(TableRow((f"{reading} / {cap} {decision['unit']} · {decision['source']}",)))
+        rows.append(TableRow((f"Receipt {decision['event_id']}",)))
+        rows.append(TableRow((f"{decision['project']} · {decision['scope']}",)))
+        if reset := decision.get("reset_at"):
+            rows.append(TableRow((f"Reset {reset}",)))
+        for report in data.get("report", ()):
+            if report.get("limit_event_id") != decision["event_id"]:
+                continue
+            pending = report["status"] == "decision pending"
+            reply = report.get("reply_action")
+            state = "Review pending" if pending else "Reply recorded" if reply else "Review reported"
+            rows.append(TableRow((state,), report["event_id"]))
+            if summary := report.get("summary"):
+                rows.append(TableRow((summary,)))
+            if reply:
+                rows.append(TableRow((reply,)))
+            rows.append(TableRow((f"Report {report['event_id']}",)))
+            for event in report.get("reply_event_ids", ()):
+                rows.append(TableRow((f"Reply {event}",)))
     for meter in data.get("meter", ()):
         rows.append(TableRow((f"{meter['project']} · {meter['id']}",)))
         used, budget = (meter[key] if meter[key] is not None else "—" for key in ("value", "budget"))
@@ -142,8 +181,27 @@ def _recorded_meters(data):
 
 
 
+def _canvas_layout(data, ctx):
+    yield heading(f"◇ Hillclimb  ·  {data.get('target', data.get('run', 'Campaign'))}")
+    campaign = data.get("campaign", {})
+    yield field("Dev", f"{value(data.get('score'))}   Held out  {value(data.get('heldout', campaign.get('heldout')))}")
+    yield field("Spend USD", f"{value(data.get('cost_usd'))}   Cap  {value(campaign.get('cap_usd'))}")
+    yield from series("Cumulative spend · USD", data.get("cost_series", ()), ctx)
+    yield heading("Score    Candidate state · ID")
+    for trial in data.get("trials", ()):
+        yield observation(trial, f"{value(trial.get('score')):>6}   {trial['status']} · {trial['id']}", ctx.selected_key)
+    for metric in present("hillclimb-canvas", data, {}, ctx.selected_key).items:
+        if metric.label not in {"Dev", "Held out", "Spent", "Cap"}:
+            yield field(metric.label, value(metric.value) + (f" {metric.unit}" if metric.unit else ""))
+
+
+
 def present(view, fact, frame, selected):
     data = fact | frame
+    if view == "hillclimb-temper-watchers":
+        return watchers.present(data, selected)
+    if view in panels.VIEWS:
+        return panels.present(view, data, selected)
     if view == "hillclimb-meters" and "project" in data:
         return _recorded_meters(data)
     if view in _OPERATOR_VIEWS:
@@ -218,20 +276,31 @@ def present(view, fact, frame, selected):
     )
 
 
-PACK = load_pack(
-    __name__,
-    {
-        "trial-key": text(95),
-        "hillclimb-state": _SCHEMA,
-        "hillclimb-state-v2": _SCHEMA_V2,
-        "hillclimb-glyph-state": glyph_state.STATE_SCHEMA,
-        "hillclimb-operator-state": glyph_state.OPERATOR_SCHEMA,
-    },
-    present,
-    follow,
-    tiling="hillclimb-dashboard",
-    launch_receipts=True,
-)
+_canvas_overview = overview("hillclimb-canvas", present, _canvas_layout)
+
+
+def responsive(view, fact, frame, context):
+    """Lay the v0.0.3 tables out per width tier and render the native canvas overview."""
+    if view == "hillclimb-canvas":
+        return tuple(_canvas_overview(view, fact, frame, context))
+    widget = present(view, fact, frame, context.selected_key)
+    if view in layout.COLUMNS and isinstance(widget, Table):
+        return layout.fitted_table(view, widget, context)
+    if view in panels.VIEWS and isinstance(widget, Card):
+        return layout.wrapped_card(widget, context)
+    return render_content(widget, context)
+
+
+_SCHEMAS = {
+    "trial-key": text(95),
+    "hillclimb-state": _SCHEMA,
+    "hillclimb-state-v2": _SCHEMA_V2,
+    "hillclimb-glyph-state": glyph_state.STATE_SCHEMA,
+    "hillclimb-operator-state": glyph_state.OPERATOR_SCHEMA,
+    "hillclimb-experiments-state": run_sources.with_cursor(EXPERIMENTS_SCHEMA),
+    "hillclimb-ar-state": run_sources.with_cursor(AR_SCHEMA),
+    "hillclimb-ar-watchers-state": watchers.WATCHERS_SCHEMA,
+}
 
 _RUN = record(("run_id",), run_id=text(36))
 _ACTION_INPUTS = {
@@ -249,12 +318,49 @@ _ACTION_INPUTS = {
     "cancel": _RUN,
     "reply": record(("run_id", "text"), run_id=text(36), text=text(4096)),
 }
-PACK = replace(
-    PACK,
-    schemas=dict(PACK.schemas)
-    | {
-        f"hillclimb-{verb}-{direction}": schema
-        for verb, inputs in _ACTION_INPUTS.items()
-        for direction, schema in (("input", inputs), ("output", {"type": "object"}))
-    },
-)
+
+
+def build_pack(ar_panels: HillclimbArPanels = HILLCLIMB_AR_PANELS) -> Pack:
+    """The Hillclimb pack. With ``ar_panels`` off (v0.0.3) the AR panel, its views, its
+    sources and their schemas are withheld, and presenting one of its views is refused."""
+    pack = load_pack(
+        __name__,
+        _SCHEMAS,
+        present,
+        follow,
+        tiling="hillclimb-dashboard",
+        launch_receipts=True,
+        responsive=responsive,
+    )
+    surface = gate_manifest(pack.manifest, ar_panels)
+    withheld = surface.withheld_views
+
+    def gated_present(view, fact, frame, selected):
+        if view in withheld:
+            raise refuse_withheld_view(pack.manifest.id, view)
+        return present(view, fact, frame, selected)
+
+    def gated_responsive(view, fact, frame, context):
+        if view in withheld:
+            raise refuse_withheld_view(pack.manifest.id, view)
+        return responsive(view, fact, frame, context)
+
+    return replace(
+        pack,
+        manifest=surface.manifest,
+        present=gated_present if withheld else present,
+        responsive=gated_responsive if withheld else responsive,
+        schemas={
+            ref: schema
+            for ref, schema in pack.schemas.items()
+            if ref not in surface.withheld_schema_refs
+        }
+        | {
+            f"hillclimb-{verb}-{direction}": schema
+            for verb, inputs in _ACTION_INPUTS.items()
+            for direction, schema in (("input", inputs), ("output", {"type": "object"}))
+        },
+    )
+
+
+PACK = build_pack()

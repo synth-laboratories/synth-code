@@ -25,6 +25,12 @@ pub const PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS: u64 = 2;
 /// Longest one admission attempt waits for a credential in-flight slot; same bound as provider_admission_wait_seconds.
 /// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
 pub const PROVIDER_CREDENTIAL_WAIT_SECONDS: u64 = 60;
+/// Absolute local admission deadline across safe retries for one Inkling step.
+/// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_INKLING_WAIT_SECONDS: u64 = 480;
+/// Longest an Inkling waiter queues without another actual permit grant.
+/// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_INKLING_STALL_SECONDS: u64 = 180;
 /// Prompt and steer size accepted by the engine input queue.
 /// bytes, product, at limit: typed_refusal. crates/engine-core/src/input_queue.rs (STEER_INLINE_BYTES_MAX)
 pub const INPUT_BYTES_MAX: usize = 2_048;
@@ -184,6 +190,12 @@ pub const SOURCE_SILENT_SECONDS: u64 = 15;
 /// How often the daemon checks registered push sources for a silent producer (lane:glyphhealth).
 /// seconds, resource, at limit: poll_interval. src/surface/source_live.rs (watch_liveness)
 pub const SOURCE_LIVENESS_SWEEP_SECONDS: u64 = 1;
+/// A workspace runtime with no client connected and no turn, effect or launched script in flight exits after this long (SYN-6658); the next client starts it again. Standing side-agent wakes, monitors and pending approvals are journaled and resume then.
+/// seconds, resource, at limit: poll_interval. src/runtime_idle.rs
+pub const RUNTIME_IDLE_EXIT_SECONDS: u64 = 600;
+/// How often a runtime with no client connected checks whether it may exit (SYN-6658).
+/// seconds, resource, at limit: poll_interval. src/runtime_idle.rs
+pub const RUNTIME_IDLE_CHECK_SECONDS: u64 = 30;
 /// Longest one step waits, in total, for sibling calls on its credential to settle after Shoal refused its budget carve (402 shoal_budget_limit_exceeded) while they held the grant; each settle allows one re-send. Past it the 402 is a typed final refusal.
 /// seconds, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_BUDGET_SETTLE_WAIT_SECONDS: u64 = 120;
@@ -220,3 +232,60 @@ pub const STEP_INBOX_MESSAGES: usize = 4;
 /// Message text bytes delivered into an open stepped turn at one step boundary (SYN-6469); a message that would pass the cap waits, in order, for the next step or the next turn start.
 /// bytes, resource, at limit: paginate. src/step_inbox.rs
 pub const STEP_INBOX_BYTES: usize = 8_192;
+/// Base cooldown before probing +1 concurrency after a single-flight hold lowers a credential's upstream_max.
+/// seconds, resource, at limit: poll_interval. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_RECOVERY_SECONDS: u64 = 60;
+/// Clean settled calls required on a lowered credential before probing +1 concurrency.
+/// count, resource, at limit: poll_interval. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_RECOVERY_SETTLES: u64 = 4;
+/// Maximum binary exponential shift applied to recovery cooldown on repeated single-flight collisions (16x base).
+/// count, resource, at limit: poll_interval. src/credential_gate.rs
+pub const PROVIDER_CREDENTIAL_RECOVERY_BACKOFF_MAX_SHIFT: u32 = 4;
+/// Maximum single-flight collision re-queues for one step before surfacing a typed refusal.
+/// count, resource, at limit: typed_refusal. src/step_transport.rs
+pub const PROVIDER_SINGLE_FLIGHT_REQUEUE_MAX: u32 = 8;
+/// Worker slots non-monitor, non-core turns leave free so monitor wakes are not starved by delegated workers.
+/// count, product, at limit: typed_refusal. src/roles.rs (via src/temper_config.rs)
+pub const MONITOR_RESERVED_SLOTS: u32 = 1;
+/// Mirrors script_launch_inputs_max at propose, so the card never shows an unlaunchable request.
+/// count, resource, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_INPUTS_MAX: usize = 16;
+/// Mirrors script_launch_timeout_seconds_max at propose (owner 30-minute cap).
+/// seconds, product, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_TIMEOUT_SECONDS_MAX: u64 = 1_800;
+/// Mirrors script_launch_window_ms: the settle registers the stream with this window and checks the receipt names it.
+/// count, resource, at limit: poll_interval. src/script_launch.rs
+pub const SCRIPT_LAUNCH_WINDOW_MS: u64 = 5_000;
+/// Mirrors script_launch_credentials_max at propose.
+/// count, resource, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_CREDENTIALS_MAX: usize = 8;
+/// Package requirements one script launch may name; each installs into the launch's cached environment.
+/// count, resource, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_PACKAGES_MAX: usize = 32;
+/// Characters of one package requirement (PEP 508 name with ==, >= or < pins).
+/// chars, resource, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_PACKAGE_CHARS_MAX: usize = 128;
+/// Mirrors script_launch_dotenv_bytes_max: credential_list and the card's presence check read at most this much of one dotenv file.
+/// bytes, resource, at limit: typed_refusal. src/script_launch.rs
+pub const SCRIPT_LAUNCH_DOTENV_BYTES_MAX: usize = 65_536;
+/// Dotenv paths one credential_list call may inspect.
+/// count, resource, at limit: typed_refusal. src/script_launch.rs
+pub const CREDENTIAL_LIST_PATHS_MAX: usize = 8;
+/// Credential names one credential_list reply lists per location; more are counted as omitted.
+/// count, display, at limit: drop_flagged. src/script_launch.rs
+pub const CREDENTIAL_LIST_NAMES_MAX: usize = 128;
+/// Trailing bytes of a launched script's stdout and of its stderr that script_result returns, credential values redacted.
+/// bytes, display, at limit: drop_flagged. src/script_result.rs
+pub const SCRIPT_RESULT_TAIL_BYTES: usize = 4_096;
+/// Output files one script_result reply lists; more are counted as omitted.
+/// count, display, at limit: drop_flagged. src/script_result.rs
+pub const SCRIPT_RESULT_FILES_MAX: usize = 32;
+/// UTF-8 text bytes of one output file script_result returns; longer text is truncated and flagged.
+/// bytes, display, at limit: drop_flagged. src/script_result.rs
+pub const SCRIPT_RESULT_FILE_TEXT_BYTES: usize = 16_384;
+/// Text bytes across all output files of one script_result reply; files past it are listed without content.
+/// bytes, display, at limit: drop_flagged. src/script_result.rs
+pub const SCRIPT_RESULT_TEXT_BYTES_TOTAL: usize = 65_536;
+/// Glyph row bytes script_result reads to find a launch's lifecycle and final measurements.
+/// bytes, resource, at limit: typed_refusal. src/script_result.rs
+pub const SCRIPT_RESULT_GLYPH_BYTES_MAX: usize = 16_777_216;

@@ -128,7 +128,10 @@ fn public_pack_off_run_is_granted_no_agent_tool() -> Result<()> {
 
 #[test]
 fn queue_to_happy_path_refusal_and_replay() -> Result<()> {
-    let mut journal = journal("queue", Some(&side_granted_policy()?))?;
+    let mut policy: toml::Table = toml::from_str(&side_granted_policy()?)?;
+    policy["temper"]["tools"]["core"]["allow"].as_array_mut().unwrap()
+        .retain(|name| name.as_str() != Some("queue_to"));
+    let mut journal = journal("queue", Some(&toml::to_string(&policy)?))?;
     let tx = journal.db.transaction()?;
     let context = step("side", journal.cause);
     let queue = call("q1", "queue_to", r#"{"role":"core","message":"retrying X fails on Y"}"#);
@@ -138,13 +141,60 @@ fn queue_to_happy_path_refusal_and_replay() -> Result<()> {
     // Guard: dropping `once` in `queue_to` makes the second dispatch append a second message.
     assert_eq!(registry().dispatch(&tx, &context, &queue)?, first);
     assert_eq!(count(&tx, "agent.message")?, 1);
-    // Outside the sideagent `queue` grant (subagents): a typed refusal, nothing queued.
+    // The fixture withholds the Core tool grant. A refused call queues nothing.
     let denied = call("q2", "queue_to", r#"{"role":"side","message":"x"}"#);
     let refusal = registry().dispatch(&tx, &step("core", journal.cause), &denied)?;
     assert_eq!(refusal, refused(ToolRefusalCode::ToolNotGranted));
     let bad = call("q3", "queue_to", r#"{"role":"core"}"#);
     assert_eq!(registry().dispatch(&tx, &context, &bad)?, refused(ToolRefusalCode::ToolArgumentsInvalid));
     assert_eq!(count(&tx, "agent.message")?, 1);
+    Ok(())
+}
+
+#[test]
+fn queue_to_forwards_only_an_inbound_message_and_preserves_its_citations() -> Result<()> {
+    let mut journal = journal("forward", Some(&side_granted_policy()?))?;
+    let tx = journal.db.transaction()?;
+    let context = step("side", journal.cause);
+    let original = "Open J1/trace, source dispatch, fact 41.";
+    let seq = crate::journal::append_test_fact(&tx, RUN, "agent.message", journal.cause,
+        json!({"from":"core", "to":"side", "mode":"queue", "summary":original}))?;
+    let recipient = crate::node_actor::NodeActor { run: RUN, id: "side" };
+    recipient.deliver(&tx, seq, crate::node_actor::MailboxMessage::Queue { text: original })?;
+    let input = serde_json::to_value(recipient.pending(&tx)?)?;
+    assert_eq!(input[0]["from"], "core");
+    assert_eq!(input[0]["forward_message_seq"], seq);
+    let args = json!({"role":"core", "forward_message_seq":seq}).to_string();
+    let request = call("forward", "queue_to", &args);
+    let sent = registry().dispatch(&tx, &context, &request)?;
+    assert!(matches!(sent, ToolDispatch::Completed { .. }));
+    assert_eq!(registry().dispatch(&tx, &context, &request)?, sent);
+    let (outgoing, delivered): (i64, String) = tx.query_row(
+        "SELECT seq,json_extract(payload,'$.summary') FROM events WHERE run=? AND kind='agent.message'
+         AND json_extract(payload,'$.to')='core'", [RUN], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    assert_eq!(delivered, original);
+    let annotated = json!({"role":"core","forward_message_seq":seq,"request":"Open the measured episodes."}).to_string();
+    let req = call("annotated", "queue_to", &annotated);
+    let result = registry().dispatch(&tx, &context, &req)?;
+    assert!(matches!(result, ToolDispatch::Completed { .. }));
+    assert_eq!(registry().dispatch(&tx, &context, &req)?, result);
+    let forwarded: String = tx.query_row(
+        "SELECT json_extract(payload,'$.summary') FROM events WHERE run=? AND kind='agent.message' ORDER BY seq DESC LIMIT 1",
+        [RUN], |row| row.get(0))?;
+    assert_eq!(forwarded, format!("Request from side: Open the measured episodes.\nForwarded message #{seq}: {original}"));
+    for (id, args) in [
+        ("orphan", json!({"role":"core","message":"body","request":"Open it."})),
+        ("blank", json!({"role":"core","forward_message_seq":seq,"request":" "})),
+        ("oversize", json!({"role":"core","forward_message_seq":seq,"request":"a".repeat(513)})),
+        ("self-forward", json!({"role":"side","forward_message_seq":seq})),
+        ("outbound", json!({"role":"core","forward_message_seq":outgoing})),
+        ("unrelated", json!({"role":"core","forward_message_seq":journal.cause})),
+        ("conflict", json!({"role":"core","forward_message_seq":seq,"message":"other"})),
+    ] {
+        assert_eq!(registry().dispatch(&tx, &context, &call(id, "queue_to", &args.to_string()))?,
+            refused(ToolRefusalCode::ToolArgumentsInvalid));
+    }
+    assert_eq!(count(&tx, "agent.message")?, 3);
     Ok(())
 }
 
@@ -276,6 +326,74 @@ fn queue_to_outside_the_agent_grant_is_refused_and_queues_nothing() -> Result<()
     let core = registry().dispatch(&tx, &advisor, &call("q3", "queue_to", r#"{"role":"core","message":"y"}"#))?;
     assert!(matches!(core, ToolDispatch::Completed { .. }), "{core:?}");
     assert_eq!(count(&tx, "agent.message")?, 2);
+    Ok(())
+}
+
+#[test]
+fn queue_to_wakes_enabled_profile_side_agents_and_coalesces_message_wakes() -> Result<()> {
+    let policy = crate::agent_tools::policy_with_side_grant(r#""queue_to""#)?;
+    let mut journal = journal("queue-message-wake", Some(&policy))?;
+    let tx = journal.db.transaction()?;
+    let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+    let agents = crate::profile_agents::defaults()?;
+    crate::profile_agents::store::seed(&tx, RUN, &agents, &catalog, &crate::profile_agents::store::ChangeActor::User)?;
+    let core = step("core", journal.cause);
+
+    // Two rapid messages to an idle visualizer deliver both inbox rows but coalesce to one wake input.
+    let first = registry().dispatch(&tx, &core, &call("v1", "queue_to", r#"{"role":"visualizer","message":"render curve"}"#))?;
+    let second = registry().dispatch(&tx, &core, &call("v2", "queue_to", r#"{"role":"visualizer","message":"highlight best"}"#))?;
+    assert!(matches!(first, ToolDispatch::Completed { .. }), "{first:?}");
+    assert!(matches!(second, ToolDispatch::Completed { .. }), "{second:?}");
+    let vis_inbox: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE run=? AND recipient='visualizer'", [RUN], |r| r.get(0))?;
+    assert_eq!(vis_inbox, 2);
+    let vis_queued: Vec<(String, String)> = tx
+        .prepare("SELECT id, json_extract(entry,'$.submission.parts[0].text') FROM input_queue WHERE run=? AND target='visualizer' AND status='queued'")?
+        .query_map([RUN], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(vis_queued.len(), 1, "rapid queue_to calls must coalesce: {vis_queued:?}");
+    assert!(vis_queued[0].0.starts_with(crate::wakes::WOKEN_INPUT_PREFIX));
+    let woken: WireJson = serde_json::from_str(&vis_queued[0].1)?;
+    assert_eq!(woken["wake"]["key"], json!(crate::wakes::MESSAGE_KEY));
+    assert_eq!(woken["wake"]["trigger"]["signal"]["kind"], json!("agent.message"));
+    assert!(woken.get("setup").is_none(), "queue_to wake must not emit LaunchKind::Watch setup: {woken}");
+    assert_eq!(count(&tx, "input.received")?, 0);
+
+    // Enabled profile `advisor` receives under `advisor` (not aliased to legacy `side`) and wakes once.
+    let adv = registry().dispatch(&tx, &core, &call("a1", "queue_to", r#"{"role":"advisor","message":"check CI"}"#))?;
+    assert!(matches!(adv, ToolDispatch::Completed { .. }), "{adv:?}");
+    let adv_inbox: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE run=? AND recipient='advisor'", [RUN], |r| r.get(0))?;
+    let side_inbox: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE run=? AND recipient='side'", [RUN], |r| r.get(0))?;
+    let adv_queued: i64 = tx.query_row("SELECT count(*) FROM input_queue WHERE run=? AND target='advisor' AND status='queued'", [RUN], |r| r.get(0))?;
+    assert_eq!((adv_inbox, side_inbox, adv_queued), (1, 0, 1));
+    assert_eq!(count(&tx, "input.received")?, 0);
+
+    // Once the queued wake is claimed (mid-turn), sending more messages enqueues exactly one follow-up wake.
+    tx.execute(
+        "UPDATE input_queue SET entry = json_set(entry, '$.outcome.status', 'claimed')
+         WHERE run=? AND target='visualizer' AND status='queued'",
+        [RUN],
+    )?;
+    assert!(matches!(registry().dispatch(&tx, &core, &call("v3", "queue_to", r#"{"role":"visualizer","message":"mid-turn 1"}"#))?, ToolDispatch::Completed { .. }));
+    assert!(matches!(registry().dispatch(&tx, &core, &call("v4", "queue_to", r#"{"role":"visualizer","message":"mid-turn 2"}"#))?, ToolDispatch::Completed { .. }));
+    let followup_queued: i64 = tx.query_row("SELECT count(*) FROM input_queue WHERE run=? AND target='visualizer' AND status='queued'", [RUN], |r| r.get(0))?;
+    let vis_wakes: i64 = tx.query_row(
+        "SELECT count(*) FROM events WHERE run=? AND kind=? AND json_extract(payload,'$.role')='visualizer' AND json_extract(payload,'$.key')=?",
+        params![RUN, crate::wakes::WAKE_FIRED, crate::wakes::MESSAGE_KEY],
+        |r| r.get(0),
+    )?;
+    assert_eq!((followup_queued, vis_wakes), (1, 2));
+
+    // Visualizer's shipped grant now allows queuing back to core without emitting a wake.fired for core.
+    let visualizer = step("visualizer", journal.cause);
+    let reply = registry().dispatch(&tx, &visualizer, &call("vc1", "queue_to", r#"{"role":"core","message":"panel updated"}"#))?;
+    assert!(matches!(reply, ToolDispatch::Completed { .. }), "{reply:?}");
+    let core_inbox: i64 = tx.query_row("SELECT count(*) FROM inbox WHERE run=? AND recipient='core'", [RUN], |r| r.get(0))?;
+    let core_wakes: i64 = tx.query_row(
+        "SELECT count(*) FROM events WHERE run=? AND kind=? AND json_extract(payload,'$.role')='core'",
+        params![RUN, crate::wakes::WAKE_FIRED],
+        |r| r.get(0),
+    )?;
+    assert_eq!((core_inbox, core_wakes), (1, 0));
     Ok(())
 }
 
@@ -609,6 +727,201 @@ fn read_journal_returns_glyph_bridge_facts() -> Result<()> {
     assert!(!facts.is_empty(), "read_journal returned no glyph.event facts");
     assert!(facts.iter().all(|fact| fact["kind"] == crate::glyph_bridge::EVENT_KIND), "{facts:?}");
     assert!(facts.iter().any(|fact| fact["payload"]["kind"] == "judgment" || fact.to_string().contains("judgment")));
+    Ok(())
+}
+
+#[test]
+fn notify_user_validates_draft_review_citations_inline() -> Result<()> {
+    let mut journal = journal("notify-verify", Some(&side_granted_policy()?))?;
+    let tx = journal.db.transaction()?;
+    let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+    let defaults = crate::profile_agents::defaults()?;
+    crate::profile_agents::store::seed(
+        &tx,
+        RUN,
+        &defaults,
+        &catalog,
+        &crate::profile_agents::store::ChangeActor::User,
+    )?;
+    let packet = json!({
+        "brief": {"revision": "release-spec/r2"},
+        "evidence": [{"id": "evaluation", "revision": "evaluation/r7"}],
+    });
+    let prompt = format!("Verify draft.\nVerification request (JSON evidence):\n{packet}");
+    crate::journal::append_test_fact(
+        &tx,
+        RUN,
+        "input.received",
+        journal.cause,
+        json!({"id": TURN, "from": "owner", "target": "advisor", "parts": [{"type": "text", "text": prompt}]}),
+    )?;
+    crate::journal::append_explicit(
+        &tx,
+        RUN,
+        "memory.read.recorded",
+        journal.cause,
+        json!({
+            "role": "advisor",
+            "store": "tanha",
+            "id": "no-ga-yet",
+            "scope": "repo",
+            "path": "standards/no-ga-yet.md",
+            "commit": "abc1234",
+            "sha256": "deadbeef",
+        }),
+        FactMetadata {
+            actor: ActorRef::Agent("advisor"),
+            cause: CauseRef::Turn(TURN),
+            subject: SubjectId::Node("advisor"),
+            turn: Some(TURN),
+            kind_version: 1,
+        },
+    )?;
+    let context = step("advisor", journal.cause);
+
+    // A combined citation is not a source ID. The refusal offers an exact pair for reuse.
+    let typo_notice = json!({
+        "verdict": "revise",
+        "resonance": 0.25,
+        "confidence": "high",
+        "findings": [{
+            "kind": "requirement",
+            "status": "fail",
+            "location": "Opening sentence",
+            "source_id": "brief@release-spec/r2",
+            "source_revision": "release-spec/r2",
+            "reason": "Draft says GA while brief requires preview.",
+        }],
+        "next_step": "Keep the release in preview.",
+    });
+    let typo_dispatch = registry().dispatch(
+        &tx,
+        &context,
+        &call("v1", "notify_user", &json!({"text": typo_notice.to_string(), "level": "warning"}).to_string()),
+    )?;
+    let ToolDispatch::RefusedWith { code, refusal } = typo_dispatch else {
+        anyhow::bail!("expected typed refusal for source_id typo, got {typo_dispatch:?}");
+    };
+    assert_eq!(code, ToolRefusalCode::EvidenceRefInvalid);
+    assert_eq!(refusal.code, "verifier_citation_invalid");
+    assert_eq!(refusal.stage, "notify_user");
+    let (_, pair) = refusal.cause.split_once("Example: ").ok_or_else(|| anyhow::anyhow!("citation example missing"))?;
+    let citation = serde_json::from_str::<WireJson>(pair)?;
+    assert_eq!(citation, json!({"source_id":"brief","source_revision":"release-spec/r2"}));
+    assert_eq!(count(&tx, "agent.notice")?, 0);
+
+    // Mismatched revision on an otherwise valid source_id is refused inline.
+    let bad_rev = json!({
+        "verdict": "revise",
+        "resonance": 0.25,
+        "confidence": "high",
+        "findings": [{
+            "kind": "requirement",
+            "status": "fail",
+            "location": "Opening sentence",
+            "source_id": "evaluation",
+            "source_revision": "unread/revision",
+            "reason": "Draft says GA while brief requires preview.",
+        }],
+        "next_step": "Keep the release in preview.",
+    });
+    let bad_rev_dispatch = registry().dispatch(
+        &tx,
+        &context,
+        &call("v2", "notify_user", &json!({"text": bad_rev.to_string(), "level": "warning"}).to_string()),
+    )?;
+    assert!(matches!(bad_rev_dispatch, ToolDispatch::RefusedWith { code: ToolRefusalCode::EvidenceRefInvalid, refusal }
+        if refusal.cause.contains(r#"{"source_id":"evaluation","source_revision":"evaluation/r7"}"#)));
+    assert_eq!(count(&tx, "agent.notice")?, 0);
+
+    // Self-corrected notice citing brief and recorded tanha standard passes cleanly.
+    let corrected = json!({
+        "verdict": "revise",
+        "resonance": 0.25,
+        "confidence": "high",
+        "findings": [
+            {
+                "kind": "requirement",
+                "status": "fail",
+                "location": "Opening sentence",
+                "source_id": citation["source_id"],
+                "source_revision": citation["source_revision"],
+                "reason": "Draft says GA while brief requires preview.",
+            },
+            {
+                "kind": "requirement",
+                "status": "fail",
+                "location": "Launch note",
+                "source_id": "tanha/no-ga-yet",
+                "source_revision": "abc1234",
+                "reason": "Violates active preview-only standard.",
+            },
+        ],
+        "next_step": "Keep the release in preview.",
+    });
+    let ok = registry().dispatch(
+        &tx,
+        &context,
+        &call("v3", "notify_user", &json!({"text": corrected.to_string(), "level": "warning"}).to_string()),
+    )?;
+    assert!(matches!(ok, ToolDispatch::Completed { .. }), "{ok:?}");
+    assert_eq!(count(&tx, "agent.notice")?, 1);
+    Ok(())
+}
+
+#[test]
+fn notify_user_validates_structured_json_seq_and_placeholders() -> Result<()> {
+    let mut journal = journal("notify-json", Some(&side_granted_policy()?))?;
+    let tx = journal.db.transaction()?;
+    let context = step("side", journal.cause);
+
+    let malformed = registry().dispatch(
+        &tx,
+        &context,
+        &call("j1", "notify_user", &json!({"text": "{not-valid-json", "level": "info"}).to_string()),
+    )?;
+    let ToolDispatch::RefusedWith { code, refusal } = malformed else {
+        anyhow::bail!("expected NoticeTextInvalid for malformed JSON, got {malformed:?}");
+    };
+    assert_eq!(code, ToolRefusalCode::NoticeTextInvalid);
+    assert_eq!(refusal.code, "notice_json_invalid");
+
+    for (cid, payload, expected_code) in [
+        ("j2", json!({"summary": "missing", "seq": 999_999}).to_string(), "citation_seq_not_found"),
+        ("j3", json!({"summary": "zero", "seq": 0}).to_string(), "citation_seq_invalid"),
+        ("j4", json!({"summary": "typed", "fact_seq": "abc"}).to_string(), "citation_seq_invalid"),
+        (
+            "j5",
+            json!({"findings": [{"source_id": "source_id", "source_revision": "r1"}]}).to_string(),
+            "citation_source_invalid",
+        ),
+        (
+            "j6",
+            json!({"citations": [{"source_id": "tanha/unread", "source_revision": "abc"}]}).to_string(),
+            "verifier_citation_invalid",
+        ),
+    ] {
+        let dispatch = registry().dispatch(
+            &tx,
+            &context,
+            &call(cid, "notify_user", &json!({"text": payload, "level": "warning"}).to_string()),
+        )?;
+        let ToolDispatch::RefusedWith { code, refusal } = dispatch else {
+            anyhow::bail!("{cid}: expected RefusedWith, got {dispatch:?}");
+        };
+        assert_eq!(code, ToolRefusalCode::EvidenceRefInvalid, "{cid}");
+        assert_eq!(refusal.code, expected_code, "{cid}: {refusal:?}");
+    }
+    assert_eq!(count(&tx, "agent.notice")?, 0);
+
+    let valid = json!({"summary": "observed run start", "seq": journal.cause}).to_string();
+    let passed = registry().dispatch(
+        &tx,
+        &context,
+        &call("j7", "notify_user", &json!({"text": valid, "level": "info"}).to_string()),
+    )?;
+    assert!(matches!(passed, ToolDispatch::Completed { .. }), "{passed:?}");
+    assert_eq!(count(&tx, "agent.notice")?, 1);
     Ok(())
 }
 

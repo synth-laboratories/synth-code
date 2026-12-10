@@ -125,15 +125,38 @@ pub(crate) fn trace(
     Ok(page_filtered(db, run, after, limit, None)?.events)
 }
 
+fn ensure_source_registered(db: &Connection, run: &str, source: &str) -> Result<u64> {
+    db.query_row(
+        "SELECT seq FROM surface_sources WHERE run=?1 AND source=?2",
+        params![run, source],
+        |row| row.get::<_, u64>(0),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        DomainRefusalCode::UnknownSource
+            .check(
+                Some(run),
+                "source_registered",
+                crate::fault::CheckValue::Flag(true),
+                crate::fault::CheckValue::Text(source.into()),
+            )
+            .into()
+    })
+}
+
 pub(crate) fn source_head(db: &Connection, run: &str, source: &str) -> Result<u64> {
+    let registered_seq = ensure_source_registered(db, run, source)?;
     Ok(db.query_row(
         "SELECT max(seq) FROM (
-            SELECT seq FROM surface_sources WHERE run=?1 AND source=?2
+            SELECT ?3 AS seq
+            UNION ALL
+            SELECT seq FROM events
+             WHERE run=?1 AND kind='source.registered' AND json_extract(payload,'$.source')=?2
             UNION ALL
             SELECT seq FROM surface_fact_heads WHERE run=?1 AND source=?2
         )",
-        params![run, source],
-        |row| Ok(row.get::<_, Option<u64>>(0)?.unwrap_or(0)),
+        params![run, source, registered_seq],
+        |row| Ok(row.get::<_, Option<u64>>(0)?.unwrap_or(registered_seq)),
     )?)
 }
 
@@ -144,6 +167,7 @@ pub(crate) fn source_page(
     after: u64,
     limit: u64,
 ) -> Result<CommandReply> {
+    ensure_source_registered(db, run, source)?;
     Ok(CommandReply::from(page_filtered(
         db,
         run,
@@ -201,7 +225,11 @@ fn page_filtered(
     let filter = if source.is_some() {
         "e.run=?1 AND e.seq>?2 AND e.seq IN (
             SELECT seq FROM surface_sources WHERE run=?1 AND source=?4 AND seq>?2
-            UNION ALL
+            UNION
+            SELECT seq FROM events
+             WHERE run=?1 AND seq>?2 AND kind='source.registered'
+               AND json_extract(payload,'$.source')=?4
+            UNION
             SELECT seq FROM surface_fact_operations WHERE run=?1 AND source=?4 AND seq>?2
             ORDER BY seq LIMIT ?3
          )"
@@ -636,6 +664,95 @@ mod tests {
             )?;
             assert_eq!(active, expected, "profile hint at event {seq}");
         }
+        Ok(())
+    }
+
+    fn source_page_fixture() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runs(run TEXT PRIMARY KEY);
+             CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE envelopes(run TEXT,seq INTEGER,actor TEXT,turn TEXT,profile TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE fact_metadata(run TEXT,seq INTEGER,kind_version INTEGER,actor TEXT,turn TEXT,subject TEXT,cause TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE history_events(run TEXT,seq INTEGER,change TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE endings(run TEXT PRIMARY KEY);
+             CREATE TABLE jobs(run TEXT,id TEXT,phase TEXT);
+             INSERT INTO runs VALUES('roles');",
+        )?;
+        crate::surface::initialize(&db)?;
+        let actor = serde_json::to_string(&ActorRef::Plugin("glyph"))?;
+        let cause = serde_json::to_string(&CauseRef::System("plugin_source_command"))?;
+        let subject = serde_json::to_string(&SubjectId::Source("reg-hist"))?;
+        for (seq, kind, payload) in [
+            (19_i64, "source.registered", r#"{"source":"reg-hist","views":[]}"#),
+            (22_i64, "source.fact", r#"{"source":"reg-hist","id":"f1","kind":"state","payload":{"count":1}}"#),
+            (30_i64, "source.registered", r#"{"source":"reg-hist","views":["fixture-view"]}"#),
+        ] {
+            db.execute("INSERT INTO events VALUES('roles',?,?,1,?)", params![seq, kind, payload])?;
+            db.execute("INSERT INTO event_time VALUES('roles',?,'2026-12-09T00:00:00Z')", [seq])?;
+            db.execute("INSERT INTO envelopes VALUES('roles',?,'glyph',NULL,'default')", [seq])?;
+            db.execute(
+                "INSERT INTO fact_metadata VALUES('roles',?,1,?,NULL,?,?)",
+                params![seq, actor, subject, cause],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO surface_sources VALUES('roles','reg-hist',?,30)",
+            [r#"{"source":"reg-hist","views":["fixture-view"]}"#],
+        )?;
+        db.execute(
+            "INSERT INTO surface_fact_operations VALUES('roles','reg-hist','f1',22)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO surface_fact_heads VALUES('roles','reg-hist','state',22)",
+            [],
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn source_page_refuses_unknown_source_matching_snapshot() -> Result<()> {
+        let db = source_page_fixture()?;
+        let error = source_page(&db, "roles", "mistyped-source", 0, 16)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected unknown_source refusal"))?;
+        let refusal = error
+            .downcast_ref::<crate::fault::Refusal>()
+            .ok_or_else(|| anyhow::anyhow!("expected typed refusal"))?;
+        assert_eq!(refusal.code, crate::fault::RefusalCode::Domain(DomainRefusalCode::UnknownSource));
+        assert_eq!(refusal.failed_check, "source_registered");
+        assert!(matches!(
+            refusal.actual,
+            crate::fault::CheckValue::Text(ref text) if text == "mistyped-source"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn source_page_preserves_historical_registration_events_after_upgrade() -> Result<()> {
+        let db = source_page_fixture()?;
+        let full = page_filtered(&db, "roles", 0, 16, Some("reg-hist"))?;
+        let seqs: Vec<u64> = full.events.iter().map(|ev| ev.seq).collect();
+        assert_eq!(seqs, vec![19, 22, 30]);
+        assert_eq!((full.cursor, full.head), (30, 30));
+
+        // Cursor stepping with limit = 1 matches full rewind and resumes cleanly after seq 22.
+        let mut cursor = 0;
+        let mut stepped = Vec::new();
+        loop {
+            let chunk = page_filtered(&db, "roles", cursor, 1, Some("reg-hist"))?;
+            assert_eq!(chunk.head, 30);
+            if chunk.events.is_empty() {
+                break;
+            }
+            stepped.push(chunk.events[0].seq);
+            cursor = chunk.cursor;
+        }
+        assert_eq!(stepped, vec![19, 22, 30]);
+        let resumed = page_filtered(&db, "roles", 22, 16, Some("reg-hist"))?;
+        assert_eq!(resumed.events.iter().map(|ev| ev.seq).collect::<Vec<_>>(), vec![30]);
         Ok(())
     }
 }

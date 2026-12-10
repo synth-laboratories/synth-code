@@ -82,7 +82,59 @@ WRITING_REPLY = "Writing a reply…"
 STOPPING = "Stopping…"
 
 
+class RetryState(StrEnum):
+    """Observed backoff phase matching `shoal.RetryState` and Rust `RetryState`."""
+
+    ADMISSION_BACKOFF = "admission_backoff"
+    UPSTREAM_THROTTLE = "upstream_throttle"
+
+
+_RETRY_LABELS = {
+    RetryState.ADMISSION_BACKOFF: "Admission backoff",
+    RetryState.UPSTREAM_THROTTLE: "Rate-limited",
+}
+
+
 _ACTIVITY_KINDS = {kind.value: kind for kind in LiveActivityKind}
+
+
+def _parse_retry_state(raw: object) -> RetryState | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return RetryState(raw)
+    except ValueError:
+        return None
+
+
+def _parse_retry_cause(frame: dict, fault: object) -> str | None:
+    candidates = (
+        fault.get("cause") if isinstance(fault, dict) else None,
+        frame.get("cause"),
+    )
+    for raw in candidates:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and not any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+                return fit_cells(cleaned, LIMITS.rex_refusal_code_chars_max)
+    return None
+
+
+def _parse_retry_at(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def _format_retry_duration(seconds: int) -> str:
+    minutes, remainder = divmod(max(0, seconds), 60)
+    return f"{minutes}m {remainder:02d}s" if minutes else f"{remainder}s"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,18 +142,88 @@ class LiveRetry:
     turn: str | None
     attempt: int | None
     limit: int | None
+    state: RetryState | None = None
+    cause: str | None = None
+    status: int | None = None
+    retry_after_seconds: float | None = None
+    retry_at: float | None = None
+
+    @property
+    def has_backoff_detail(self) -> bool:
+        return (
+            self.state is not None
+            or self.retry_at is not None
+            or self.retry_after_seconds is not None
+        )
+
+    def remaining_seconds(self, now: float) -> int | None:
+        if self.retry_at is not None:
+            return max(0, math.ceil(self.retry_at - now))
+        if self.retry_after_seconds is not None:
+            return max(0, math.ceil(self.retry_after_seconds))
+        return None
 
     @classmethod
-    def decode(cls, frame) -> "LiveRetry":
+    def decode(cls, frame, *, turn: str | None = None) -> "LiveRetry":
         fault = frame.get("fault")
         ids = fault.get("ids") if isinstance(fault, dict) else None
-        identity = ids.get("turn") if isinstance(ids, dict) else None
+        identity = ids.get("turn") if isinstance(ids, dict) else turn
         attempt, limit = frame.get("attempt"), frame.get("limit")
         attempt = attempt if type(attempt) is int and attempt > 0 else None
         limit = limit if type(limit) is int and limit > 0 else None
         if attempt is not None and limit is not None and attempt > limit:
             attempt, limit = None, None
-        return cls(identity if isinstance(identity, str) else None, attempt, limit)
+        raw_status = (
+            fault.get("upstream_status")
+            if isinstance(fault, dict) and "upstream_status" in fault
+            else frame.get("status")
+        )
+        status = raw_status if type(raw_status) is int and raw_status > 0 else None
+        raw_delay = frame.get("retry_after_seconds")
+        delay = (
+            float(raw_delay)
+            if isinstance(raw_delay, (int, float))
+            and not isinstance(raw_delay, bool)
+            and math.isfinite(raw_delay)
+            and raw_delay >= 0
+            else None
+        )
+        return cls(
+            identity if isinstance(identity, str) else None,
+            attempt,
+            limit,
+            state=_parse_retry_state(frame.get("state")),
+            cause=_parse_retry_cause(frame, fault),
+            status=status,
+            retry_after_seconds=delay,
+            retry_at=_parse_retry_at(frame.get("retry_at")),
+        )
+
+
+def format_retry_label(
+    retry: LiveRetry | None,
+    attempt_limit: tuple[int | None, int | None],
+    now: float,
+    *,
+    default_head: str | None = None,
+) -> str:
+    """Concise non-instructional label for a live retry or admission-backoff wait."""
+    if retry is not None and retry.has_backoff_detail:
+        head = (
+            _RETRY_LABELS[retry.state]
+            if retry.state is not None
+            else (default_head or f"Retrying {attempt_limit[0] or '?'}/{attempt_limit[1] or '?'}")
+        )
+        parts = [head]
+        if retry.cause:
+            parts.append(retry.cause)
+        if (remaining := retry.remaining_seconds(now)) is not None:
+            parts.append(f"retry {_format_retry_duration(remaining)}")
+        return " · ".join(parts)
+    if default_head is not None:
+        return default_head
+    attempt, limit = attempt_limit
+    return f"Retrying {attempt or '?'}/{limit or '?'}…"
 
 
 class LiveTurns:
@@ -111,6 +233,7 @@ class LiveTurns:
         self.queued_inputs = set()
         self.queued_steer_targets: dict[str, str | None] = {}
         self.retrying = {}
+        self.retry_details: dict[str, LiveRetry] = {}
         self.transcript = LiveTranscript()
         # Cancels in flight off the UI thread: turn -> (job, action shown before "Stopping…").
         self._cancels: dict[str, tuple[UiJob, str | None]] = {}
@@ -124,9 +247,11 @@ class LiveTurns:
             retry = LiveRetry.decode(frame)
             if retry.turn in self.active:
                 self.retrying[retry.turn] = retry.attempt, retry.limit
+                self.retry_details[retry.turn] = retry
             return
         identity = frame["turn"]
         self.retrying.pop(identity, None)
+        self.retry_details.pop(identity, None)
         if (turn := self.active.get(identity)) is not None:
             if kind is LiveActivityKind.PROGRESS:
                 turn["live_action"] = frame["label"]
@@ -137,9 +262,14 @@ class LiveTurns:
                 LiveActivityKind.SNAPSHOT,
             ) and self.transcript.has_message(identity):
                 turn["live_action"] = WRITING_REPLY
+            elif kind is LiveActivityKind.SNAPSHOT and isinstance(frame.get("retrying"), dict):
+                retry = LiveRetry.decode(frame["retrying"], turn=identity)
+                self.retrying[identity] = retry.attempt, retry.limit
+                self.retry_details[identity] = retry
 
     def reset_live(self):
         self.retrying.clear()
+        self.retry_details.clear()
         self.transcript.reset()
         for turn in self.active.values():
             turn.pop("live_action", None)
@@ -169,6 +299,7 @@ class LiveTurns:
             EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED, EventKind.REASONING_SUMMARY,
         }:
             self.retrying.pop(identity, None)
+            self.retry_details.pop(identity, None)
         if kind == EventKind.TURN_RESERVED:
             self.known.add(identity)
             self.active[identity] = {
@@ -207,7 +338,11 @@ class LiveTurns:
                 )
                 turn["output_bytes"] = turn.get("output_bytes", 0) + size
             elif kind == EventKind.TOOL_STARTED:
-                turn["tools"][data["tool_id"]] = fit_cells(data["target"], 64)
+                started = event.get("at")
+                turn["tools"][data["tool_id"]] = (
+                    fit_cells(data["target"], 64),
+                    datetime.fromisoformat(started).timestamp() if started else None,
+                )
             elif kind == EventKind.TOOL_FINISHED:
                 turn["tools"].pop(data["tool_id"], None)
             elif kind == EventKind.CORE_TURN_SERVICE_TIER:
@@ -228,25 +363,25 @@ class LiveTurns:
     def status_line(self, identity, *, waiting_for_approval="", now=None):
         turn = self.active[identity]
         action = turn.get("live_action", turn["action"])
+        started_at = turn["started_at"]
+        clock = time() if now is None else now
         if turn["action"] == STOPPING:
             action = turn["action"]
         elif waiting_for_approval:
             action = waiting_for_approval
         elif (retry := self.retrying.get(identity)) is not None:
-            attempt, limit = retry
-            action = f"Retrying {attempt or '?'}/{limit or '?'}…"
+            action = format_retry_label(self.retry_details.get(identity), retry, clock)
         elif turn["tools"]:
-            latest = next(reversed(turn["tools"].values()))
+            latest, started_at = next(reversed(turn["tools"].values()))
             action = f"Running {latest}"
-        clock = time() if now is None else now
-        if turn["started_at"] is not None and not waiting_for_approval:
-            action = f"{_spinner_frame(clock - turn['started_at'])} {action}"
+        if started_at is not None and not waiting_for_approval:
+            action = f"{_spinner_frame(clock - started_at)} {action}"
         output_bytes = self._output_bytes(identity)
         tokens = f"~{(output_bytes + 3) // 4:,}" if output_bytes else "?"
         if turn["action"] != STOPPING and not waiting_for_approval:
             action += f" · {tokens} output tokens"
-        if turn["started_at"] is not None:
-            elapsed = max(0, int(clock - turn["started_at"]))
+        if started_at is not None:
+            elapsed = max(0, int(clock - started_at))
             minutes, seconds = divmod(elapsed, 60)
             duration = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
             action += f" · {duration}"

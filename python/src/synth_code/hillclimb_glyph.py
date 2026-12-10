@@ -25,15 +25,19 @@ from uuid import UUID
 import httpx
 from synth_glyph import Writer
 
+from .hillclimb_failure import failure_evidence
 from .limits import LIMITS
 
-__all__ = ["main", "observe"]
+__all__ = ["main", "observe", "observe_temper"]
 
 _BOARD_LIMIT = LIMITS.hillclimb_glyph_board_rows
 _MAX_RECORD_BYTES = LIMITS.hillclimb_glyph_record_bytes_max
 _SENSOR_WINDOW = LIMITS.hillclimb_glyph_sensor_window
 _SENSOR_TAIL_BYTES = LIMITS.hillclimb_glyph_sensor_tail_bytes
 _TERMINAL = frozenset({"completed", "failed", "cancelled", "in_doubt"})
+_RESULTS_SCHEMA = "hillclimb.cli.results.v1"
+_RESULTS_RETRYABLE = frozenset({"results_read_failed", "results_timeout"})
+_RESULTS_RETRY_SECONDS = LIMITS.hillclimb_glyph_results_retry_seconds
 _ROLLOUT_ID = re.compile(r"craftax-[a-f0-9]{64}")
 _WINDOW = re.compile(
     r"^USAGE codex: primary (?P<percent>\d{1,3})%[^\n]*?\(resets "
@@ -101,11 +105,31 @@ def _paired_result(result: dict | None) -> dict | None:
             raise ValueError("Conflicting confidence interval representations")
         low, high, method = interval["lower"], interval["upper"], interval["method"]
     if (low is None) != (high is None) or (
-        low is not None and (not math.isfinite(low) or not math.isfinite(high) or low > high)
+        low is not None and (type(low) not in (int, float) or type(high) not in (int, float)
+            or not math.isfinite(low) or not math.isfinite(high) or low > high
+            or (method == "paired_t_95_gepa_live_v1" and (len(pairs) < 2 or not low <= delta <= high)))
     ):
         raise ValueError("Invalid confidence interval in Hillclimb results")
-    return {"mean_delta": delta, "pairs": len(deltas), "ci_low": low, "ci_high": high,
-            "ci_method": method if low is not None else None}
+    raw_champions = [row.get("champion") for row in pairs]
+    score: float | None = None
+    if any(value is not None for value in raw_champions):
+        if any(value is not None and not _finite_number(value) for value in raw_champions):
+            raise ValueError("Held-out champion score must be a finite number")
+        if all(value is not None for value in raw_champions):
+            computed = mean(float(value) for value in raw_champions)
+            if not math.isfinite(computed):
+                raise ValueError("Held-out champion mean must be finite")
+            score = computed
+    projected = {
+        "mean_delta": delta,
+        "pairs": len(deltas),
+        "ci_low": low,
+        "ci_high": high,
+        "ci_method": method if low is not None else None,
+    }
+    if score is not None:
+        projected["score"] = score
+    return projected
 
 
 def _sensor_identity(info: os.stat_result) -> tuple[int, ...]:
@@ -228,22 +252,51 @@ def _latest_map(root: Path) -> dict | None:
     return _SensorMaps(root).poll()
 
 
-def _results(cli: str, root: Path, run_id: UUID, timeout: float) -> dict:
+class _ResultsReadRefused(ValueError):
+    def __init__(self, run_id: UUID, code: str, exit_code: int):
+        super().__init__(f"Hillclimb results refused run {run_id}: {code} (exit {exit_code})")
+        self.code = code
+
+
+def _read_results(cli: str, root: Path, run_id: UUID, timeout: float) -> dict:
     result = subprocess.run(
         [cli, "results", str(run_id), "--directory", str(root), "--json"],
         capture_output=True, timeout=timeout, check=False,
     )
-    if result.returncode:
-        raise ValueError(f"Hillclimb results refused the run (exit {result.returncode})")
     if len(result.stdout) > _MAX_RECORD_BYTES:
         raise ValueError("Hillclimb results exceeds byte limit")
-    payload = json.loads(result.stdout)
-    if payload["schema_version"] != "hillclimb.cli.results.v1" or payload["run_id"] != str(run_id):
+    try:
+        payload = json.loads(result.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Hillclimb results returned invalid JSON (exit {result.returncode})") from error
+    if not isinstance(payload, dict) or payload["schema_version"] != _RESULTS_SCHEMA or payload["run_id"] != str(run_id):
         raise ValueError("Hillclimb results schema or run identity mismatch")
+    if result.returncode:
+        error = payload.get("error")
+        if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+            raise ValueError(f"Hillclimb results returned an invalid refusal (exit {result.returncode})")
+        raise _ResultsReadRefused(run_id, error["code"], result.returncode)
     summary = payload["summary"]
     if not isinstance(summary, dict) or summary.get("run_id", str(run_id)) != str(run_id):
         raise ValueError("Hillclimb results summary identity mismatch")
     return summary
+
+
+def _results(cli: str, root: Path, run_id: UUID, timeout: float) -> dict:
+    # Campaign identity can be visible before the first checkpoint is readable.
+    read_deadline = time.monotonic() + timeout
+    remaining = timeout
+    while True:
+        try:
+            return _read_results(cli, root, run_id, remaining)
+        except _ResultsReadRefused as error:
+            remaining = read_deadline - time.monotonic()
+            if error.code not in _RESULTS_RETRYABLE or remaining <= 0:
+                raise
+            time.sleep(min(_RESULTS_RETRY_SECONDS, remaining))
+            remaining = read_deadline - time.monotonic()
+            if remaining <= 0:
+                raise
 
 
 def _terminal_result(root: Path, summary: dict, run_id: UUID) -> dict | None:
@@ -396,7 +449,7 @@ def _lineage_row(row: dict) -> dict:
         "candidate": row["child"],
         "disposition": row["decision"],
     }
-    reason = _short_reason(row.get("reason") or row.get("error"))
+    reason = _short_reason(row.get("rejection_reason") or row.get("reason") or row.get("error"))
     if reason is not None:
         entry["reason"] = reason
     for source_key, dest_key in (("parent_score", "parent_score"), ("child_score", "candidate_score"), ("candidate_score", "candidate_score")):
@@ -514,7 +567,7 @@ def _paired_worlds(result: dict | None) -> list[dict] | None:
     if not isinstance(pairs, list) or not pairs:
         return None
     rows: list[dict] = []
-    for row in pairs[:_BOARD_LIMIT]:
+    for row in pairs:
         if not isinstance(row, dict) or not _candidate_id(row.get("world")):
             continue
         delta = row.get("delta")
@@ -528,7 +581,20 @@ def _paired_worlds(result: dict | None) -> list[dict] | None:
             entry["seed"] = float(row["seed"])
         if _candidate_id(row.get("rollout")):
             entry["rollout"] = row["rollout"]
+        for side in ("seed", "champion"):
+            receipt = row.get(f"{side}_rollout")
+            if _candidate_id(receipt):
+                entry[f"{side}_rollout"] = receipt
+            names = row.get(f"{side}_achievements")
+            if isinstance(names, list) and len(names) <= 67 and all(_candidate_id(name) for name in names):
+                entry[f"{side}_achievements"] = names
         rows.append(entry)
+    if len(rows) > _BOARD_LIMIT:
+        lowest = min((row for row in rows if row["delta"] is not None),
+                     key=lambda row: row["delta"], default=None)
+        rows = rows[:_BOARD_LIMIT]
+        if lowest and lowest not in rows:
+            rows[-1] = lowest
     return rows or None
 
 
@@ -576,10 +642,11 @@ def _paired_policies(selected: object, seed_policy: object) -> dict | None:
 
 def _visuals_socket(root: Path, run_id: UUID, configured: Path | None) -> Path | None:
     home = Path(os.environ.get("HILLCLIMB_HOME", Path.home() / ".hillclimb")).expanduser()
+    scoped = (root.parent.parent / "sockets" / f"{run_id}.sock",) if root.parent.name == "runs" and root.name == str(run_id) else ()
     candidates = (
         (configured,)
         if configured is not None
-        else (home / "sockets" / f"{run_id}.sock", root / "run.sock")
+        else (*scoped, home / "sockets" / f"{run_id}.sock", root / "run.sock")
     )
     for candidate in candidates:
         try:
@@ -625,7 +692,7 @@ def _finite_number(value: object) -> bool:
     return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
-def _live_evidence(bundle: dict | None, run_id: UUID, summary: dict) -> dict | None:
+def _live_evidence(bundle: dict | None, run_id: UUID, summary: dict, *, include_expired=False) -> dict | None:
     if bundle is None:
         return None
     core, algo = bundle.get("core"), bundle.get("algo")
@@ -659,7 +726,8 @@ def _live_evidence(bundle: dict | None, run_id: UUID, summary: dict) -> dict | N
         if (
             not _finite_number(observed_at)
             or not _finite_number(lifetime)
-            or not 0 <= time.time() - observed_at <= lifetime
+            or lifetime < 0 or observed_at > time.time()
+            or (not include_expired and time.time() - observed_at > lifetime)
         ):
             return None
 
@@ -752,6 +820,8 @@ def observe(
             if previous["lifecycle"] == "completed" and previous.get("held_out") is not None:
                 return
             observed_dev_curve = previous.get("observed_dev_curve") or []
+    last_observation = (previous or {}).get("last_observation")
+    resume_cursor = previous["cursor"] if previous is not None else None
     sensors = _SensorMaps(root)
     with Writer(output, run_id) as writer:
         if not resume:
@@ -802,6 +872,7 @@ def observe(
                 reason = _short_reason(result["termination"].get("reason"))
             if reason is not None:
                 progress["reason"] = reason
+            progress.update(failure_evidence(root, run_id, status, reason))
             phase = _short_phase(summary.get("phase") or summary.get("lifecycle_phase"))
             if phase is not None and phase != status:
                 progress["phase"] = phase
@@ -848,6 +919,19 @@ def observe(
                 socket_path = _visuals_socket(root, run_id, visuals_socket)
                 if socket_path is not None and visual_budget > 0:
                     bundle = _read_visuals(socket_path, visual_budget)
+                    checked = _live_evidence(bundle, run_id, summary, include_expired=True)
+                    observation = bundle["core"].get("observation") if checked else None
+                    if observation is not None and (
+                        last_observation is None or checked["event_seq"] > last_observation["event_seq"]
+                    ):
+                        decision = (checked["lineage"] or [{}])[-1]
+                        last_observation = {
+                            "event_seq": checked["event_seq"],
+                            "observed_at": observation["observedAt"],
+                            "phase": checked.get("phase"),
+                            "candidate": decision.get("candidate"),
+                            "disposition": decision.get("disposition"),
+                        }
                     visual = _live_evidence(bundle, run_id, summary)
                     if visual is not None and (
                         last_visual is None
@@ -869,12 +953,26 @@ def observe(
                         progress["gepa_visual_evidence"] = {
                             key: visual[key] for key in ("run_id", "event_seq", "evidence_schema")
                         }
+            if last_observation is not None:
+                progress["last_observation"] = last_observation
+            if status in _TERMINAL and "failed_attempts" not in progress:
+                prior_failures = (previous or {}).get("failed_attempts")
+                if prior_failures is not None:
+                    progress["failed_attempts"] = prior_failures
+            if result is not None:
+                decisions = result["algo"].get("decisions") or []
+                progress["decision_counts"] = {
+                    name: sum(row.get("decision") == name for row in decisions)
+                    for name in ("frontier_accepted", "minibatch_rejected", "preparation_rejected")
+                }
             native_map = sensors.poll()
             if native_map is not None and native_map != previous_map:
                 writer.emit(run_id, "craftax:map", native_map, delivery="observational")
                 previous_map = native_map
                 last_emit = time.monotonic()
-            emitted_progress = progress != previous
+            # A resumed writer has a new producer identity. Only a newer checkpoint can
+            # establish its authority without conflicting with the retained snapshot.
+            emitted_progress = (resume_cursor is None or cursor > resume_cursor) and progress != previous
             if emitted_progress:
                 writer.emit(run_id, "hillclimb:progress", progress)
                 previous = progress
@@ -894,6 +992,131 @@ def observe(
     raise TimeoutError("Hillclimb Glyph observer reached its deadline")
 
 
+def _enrich_temper_snapshot(
+    snapshot: dict,
+    root: Path,
+    source_id: str,
+    run_id: str,
+    harbor_records,
+    container_records,
+) -> dict:
+    enriched = snapshot
+    from synth_code_plugins.glyph.ar_evidence_join import (  # release:autoresearch
+        attach_evidence_to_snapshot,  # release:autoresearch
+        join_ar_run_evidence,  # release:autoresearch
+    )  # release:autoresearch
+    enriched = attach_evidence_to_snapshot(snapshot, join_ar_run_evidence(root, source_id=source_id, harbor_records=harbor_records, container_records=container_records, expected_run_id=run_id))  # release:autoresearch
+    return enriched
+
+
+def _temper_spend(receipt: dict, summary: dict) -> dict:
+    spent_obj = receipt.get("spent_usd_micros")
+    if isinstance(spent_obj, dict):
+        state = spent_obj.get("state")
+        value = spent_obj.get("value")
+        if state == "measured" and type(value) is int and value >= 0:
+            return {"state": "measured", "receipt_micros": value}
+        if state in {"unknown", "in_doubt", "unavailable"}:
+            return {"state": state, "receipt_micros": None}
+    combined = summary.get("combined_spend_usd")
+    if _finite_number(combined) and combined >= 0:
+        return {"state": "measured", "receipt_micros": round(combined * 1_000_000)}
+    return {"state": "unavailable", "receipt_micros": None}
+
+
+def observe_temper(
+    root: Path,
+    output: Path,
+    run_id: UUID,
+    timeout: float,
+    *,
+    resume: bool = False,
+    source_id: str = "hillclimb-ar",
+    harbor_records: tuple[dict, ...] = (),
+    container_records: tuple[dict, ...] = (),
+) -> dict:
+    """Project the pinned Temper AR-swarm runner's checkpoint and settled summary into Glyph."""
+    deadline = time.monotonic() + LIMITS.hillclimb_glyph_launch_wait_seconds
+    previous = None
+    run_text = str(run_id)
+    with Writer(output, run_id) as writer:
+        if not resume:
+            writer.run(run_id, {"workload": "ar-swarm"})
+        while time.monotonic() < deadline:
+            try:
+                checkpoint = _json_file(root / "temper_checkpoint.json")
+                if (
+                    checkpoint.get("schema") != "hillclimb.temper-checkpoint.v1"
+                    or checkpoint.get("run_id") != run_text
+                ):
+                    raise ValueError("Temper checkpoint differs from the mounted run")
+                if previous is None:
+                    deadline = time.monotonic() + timeout
+                machine = checkpoint["machine"]
+                version = _non_negative_int(machine["version"])
+                if version is None:
+                    raise ValueError("Invalid Temper checkpoint version")
+                champ_id = checkpoint.get("champion_id")
+                champ_score = checkpoint.get("champion_score")
+                incumbent = (
+                    {
+                        "id": str(champ_id),
+                        "score": float(champ_score) if _finite_number(champ_score) else None,
+                        "split": "validation",
+                    }
+                    if isinstance(champ_id, str) and champ_id
+                    else None
+                )
+                snapshot: dict = {
+                    "cursor": version + version,
+                    "lifecycle": "running",
+                    "shared_incumbent": incumbent,
+                    "spend": {"state": "unavailable", "receipt_micros": None},
+                    "held_out": None,
+                    "workers": [],
+                }
+                if (root / "receipt.json").is_file():
+                    receipt = _json_file(root / "receipt.json")
+                    summary = _json_file(root / "summary.json")
+                    if (
+                        receipt.get("schema_version") != "synth.run.receipt.v2"
+                        or receipt.get("run_id") != run_text
+                        or receipt.get("algorithm") != "autoresearch-swarms"
+                        or summary.get("run_id") != run_text
+                        or summary.get("algorithm") != "autoresearch-swarms"
+                        or summary.get("status") not in _TERMINAL
+                    ):
+                        raise ValueError("Temper settlement differs from the mounted run")
+                    snapshot["cursor"] += 1
+                    snapshot["lifecycle"] = summary["status"]
+                    snapshot["spend"] = _temper_spend(receipt, summary)
+                    best = summary.get("best_score")
+                    final_champ = receipt.get("champion_policy_id") or champ_id
+                    if isinstance(final_champ, str) and final_champ:
+                        snapshot["shared_incumbent"] = {
+                            "id": final_champ,
+                            "score": float(best) if _finite_number(best) else (
+                                float(champ_score) if _finite_number(champ_score) else None
+                            ),
+                            "split": "validation",
+                        }
+                    elif _finite_number(best):
+                        snapshot["shared_incumbent"] = {"id": "best", "score": float(best), "split": "validation"}
+                snapshot = _enrich_temper_snapshot(
+                    snapshot, root, source_id, run_text, harbor_records, container_records
+                )
+                if snapshot != previous:
+                    writer.emit(run_id, "hillclimb:ar-swarm", snapshot, delivery="authoritative")
+                    previous = snapshot
+                if snapshot["lifecycle"] in _TERMINAL:
+                    return snapshot
+            except (FileNotFoundError, json.JSONDecodeError):
+                # The runner may have just opened a new file for its settlement.
+                pass
+            time.sleep(LIMITS.temper_glyph_follow_interval_seconds)
+    raise TimeoutError("Temper Glyph observer reached its deadline")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
@@ -901,6 +1124,7 @@ def main() -> int:
     parser.add_argument("--timeout-seconds", type=float, default=600)
     parser.add_argument("--once", action="store_true", help="publish one bound readback")
     parser.add_argument("--expected-run", type=UUID, help="reserved Hillclimb run UUID")
+    parser.add_argument("--temper-swarm", action="store_true", help="follow a Temper AR-swarm run")
     parser.add_argument("--resume", action="store_true", help="continue an existing Glyph producer directory")
     parser.add_argument("--hillclimb-cli", default="hillclimb", help="installed Hillclimb executable")
     parser.add_argument("--visuals-socket", type=Path, help="local Hillclimb run Unix socket")
@@ -911,10 +1135,18 @@ def main() -> int:
                      f"{LIMITS.hillclimb_glyph_observer_timeout_max_seconds}")
     if args.resume and (args.expected_run is None or not any(args.output.glob("producers/*/*.ndjson"))):
         parser.error("--resume requires an expected run and existing Glyph producer records")
+    if args.temper_swarm and args.expected_run is None:
+        parser.error("--temper-swarm requires --expected-run")
     try:
-        observe(args.run_directory, args.output, timeout=args.timeout_seconds,
-                once=args.once, subscription_log=args.subscription_log, cli=args.hillclimb_cli,
-                visuals_socket=args.visuals_socket, expected_run=args.expected_run, resume=args.resume)
+        if args.temper_swarm:
+            observe_temper(
+                args.run_directory, args.output, args.expected_run,
+                args.timeout_seconds, resume=args.resume,
+            )
+        else:
+            observe(args.run_directory, args.output, timeout=args.timeout_seconds,
+                    once=args.once, subscription_log=args.subscription_log, cli=args.hillclimb_cli,
+                    visuals_socket=args.visuals_socket, expected_run=args.expected_run, resume=args.resume)
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"error": {"service": "hillclimb-glyph", "stage": "observe",
                                    "code": "hillclimb_projection_refused", "detail": str(error)}}), file=sys.stderr)

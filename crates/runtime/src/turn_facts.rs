@@ -222,6 +222,12 @@ struct DiffManifest<'a> {
     changes: &'a [DiffEntry],
 }
 
+/// Failure-only settlement metadata projected onto durable `turn.finished` facts.
+pub(crate) struct FailureSettlementFact<'a> {
+    pub(crate) upstream_acceptance: crate::turn_settlement::UpstreamAcceptance,
+    pub(crate) completed_step_usage: Option<&'a crate::turn_settlement::CompletedStepUsage>,
+}
+
 /// The durable `turn.finished` payload.
 #[derive(Serialize)]
 struct TurnFinished<'a> {
@@ -231,6 +237,10 @@ struct TurnFinished<'a> {
     provider: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     fault: Option<&'a EngineFault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_acceptance: Option<crate::turn_settlement::UpstreamAcceptance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_step_usage: Option<&'a crate::turn_settlement::CompletedStepUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_ref: Option<BlobRef>,
     #[serde(skip_serializing_if = "Wire::is_absent")]
@@ -445,6 +455,7 @@ impl TurnFacts<'_> {
         fault: Option<&EngineFault>,
         cancelled: bool,
         edit_ref: Option<&BlobRef>,
+        failure_fact: Option<FailureSettlementFact<'_>>,
     ) -> Result<FinishedTurn> {
         let reason = match lifecycle {
             Turn::Stopping { reason, .. } => *reason,
@@ -492,12 +503,18 @@ impl TurnFacts<'_> {
                 row.get::<_, String>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let (upstream_acceptance, completed_step_usage) = match failure_fact {
+            Some(fact) => (Some(fact.upstream_acceptance), fact.completed_step_usage),
+            None => (None, None),
+        };
         let mut payload = TurnFinished {
             outcome,
             message_ids: ids,
             role: self.role,
             provider: self.provider,
             fault,
+            upstream_acceptance,
+            completed_step_usage,
             receipt_ref: None,
             usage: Wire::Absent,
             usage_ref: None,
@@ -787,7 +804,19 @@ fn valid_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
 }
 
-#[derive(Serialize)]
+/// Read the outcome from a durable `turn.finished` fact.
+pub(crate) fn finished_was_cancelled(payload: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct FinishedOutcome {
+        outcome: Outcome,
+    }
+
+    let finished: FinishedOutcome = serde_json::from_str(payload)
+        .context("turn_finished_outcome_invalid")?;
+    Ok(matches!(finished.outcome, Outcome::Cancelled { .. }))
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 enum Outcome {
     Completed,

@@ -12,7 +12,7 @@ from .edition import beta_env
 from .shoal import ShoalError
 
 
-def read(origin):
+def read(origin, *, side=False):
     path = beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE")
     if path:
         fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -47,13 +47,33 @@ def read(origin):
     if origin.rstrip("/") != enrollment.SHOAL:
         raise ShoalError("inference_grant_origin_mismatch", status=403)
     if not token:
+        if side:
+            from .side_enrollment import active_side_credential
+
+            return active_side_credential()
         token, lease = enrollment.active()
         return token, lease["binding"]["org_id"]
     return token, beta_env("SYNTH_CODE_ORG")
 
 
-def available():
-    return bool(
-        beta_env("SYNTH_CODE_INFERENCE_SESSION")
-        or beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE")
+def _is_private_regular_file(path_str: str) -> bool:
+    """True only when `path_str` is an existing non-symlink, owner-only regular file within 16 KiB."""
+    try:
+        meta = os.lstat(Path(path_str))
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(meta.st_mode)
+        and meta.st_uid == os.getuid()
+        and not (meta.st_mode & 0o077)
+        and meta.st_size <= 16384
     )
+
+
+def available():
+    """Whether a preissued beta inference credential is actually available to `read()` (SYN-6598)."""
+    path = beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE")
+    if path:
+        # `read()` strictly takes `SYNTH_CODE_INFERENCE_GRANT_FILE` over session env without fallback.
+        return _is_private_regular_file(path)
+    return bool(beta_env("SYNTH_CODE_INFERENCE_SESSION"))

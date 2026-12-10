@@ -25,6 +25,8 @@ class Registered(Enum):
 class GlyphRefusal(str, Enum):
     INVALID = "invalid_glyph_registration"
     ALREADY_REGISTERED = "glyph_source_already_registered"
+    # The stream is followed at another endpoint: raised, never treated as already followed.
+    PATH_CONFLICT = "glyph_source_path_conflict"
 
 
 def _code(error: Rejected) -> str | None:
@@ -35,8 +37,9 @@ def _code(error: Rejected) -> str | None:
 def register_glyph_source(client, stream: str, path: Path) -> Registered:
     """Ask the runtime to follow ``path`` as Glyph stream ``stream`` in ``client.run``.
 
-    A re-attach of a stream this run already follows is :attr:`Registered.ALREADY`;
-    every other refusal is raised unchanged.
+    A re-attach of a stream this run already follows at the same path is
+    :attr:`Registered.ALREADY`; every other refusal, including
+    :attr:`GlyphRefusal.PATH_CONFLICT` for another path, is raised unchanged.
     """
     try:
         client.send(OP, stream=stream, path=str(path))

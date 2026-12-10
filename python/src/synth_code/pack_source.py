@@ -20,7 +20,63 @@ from synth_code_plugins._sdk.job_binding import JobAnchor
 from synth_code_plugins._sdk.push import publish
 from synth_code_plugins._sdk.tools import packs
 
+from .client import Rejected
 from .glyph_registration import local_glyph_path, register_glyph_source
+from .hillclimb_evidence import bind_attached_run
+
+
+class SourceClaimBusy(Rejected):
+    """Typed refusal when another local publisher already holds a source's feed lock."""
+
+    def __init__(self, *, run: str, source: str, holder_pid: int | None = None) -> None:
+        self.code = "source_claim_busy"
+        self.stage = "source_claim"
+        self.holder_pid = holder_pid
+        holder = f" (pid {holder_pid})" if holder_pid is not None else ""
+        self.cause = (
+            f"local_source_lock_held:pid={holder_pid}"
+            if holder_pid is not None
+            else "local_source_lock_held"
+        )
+        self.detail = f"Source {source} already has an attached local feed{holder}"
+        self.next_action = (
+            f"Retry attaching source {source} after the active publisher{holder} releases custody."
+        )
+        ids: dict[str, object] = {"run": run, "source": source}
+        if holder_pid is not None:
+            ids["holder_pid"] = holder_pid
+        super().__init__(
+            self.detail,
+            refusal={
+                "code": self.code,
+                "service": "synth-code-cli",
+                "stage": self.stage,
+                "cause": self.cause,
+                "detail": self.detail,
+                "next_action": self.next_action,
+                "retryable": True,
+                "ids": ids,
+            },
+        )
+
+    def payload(self) -> dict[str, object]:
+        return dict(self.refusal)
+
+
+def _read_lock_holder_pid(fd: int) -> int | None:
+    """Read a bounded positive 32-bit decimal PID from an already-opened feed lock file."""
+    limit_bytes = len(str(2**31)) + 2
+    try:
+        raw = os.pread(fd, limit_bytes, 0)
+    except OSError:
+        return None
+    if len(raw) == limit_bytes and not raw.endswith(b"\n"):
+        return None
+    text = raw.decode("ascii", errors="strict").strip() if raw.isascii() else ""
+    if not text or not text.isdigit():
+        return None
+    pid = int(text)
+    return pid if 0 < pid < 2**31 else None
 
 
 def attach_source(
@@ -36,7 +92,19 @@ def attach_source(
 ) -> None:
     if (turn is None) != (tool_id is None):
         raise ValueError("Source launch pins require both --turn and --tool-id")
-    available = packs(include={plugin})
+    from . import downloaded_packs
+    from .extension_downloads import DownloadRefused
+
+    if plugin in downloaded_packs.CATALOG:
+        if client.viewer is not None:
+            raise DownloadRefused("pack_owner_required", "Downloaded pack sources require the owner")
+        if plugin not in downloaded_packs.installed():
+            raise DownloadRefused(
+                "pack_not_installed", f"Pack {plugin} is not installed. Use synth-code plugins download.",
+            )
+        available = {plugin: downloaded_packs.load(plugin)}
+    else:
+        available = packs(include={plugin})
     if plugin not in available:
         from synth_code.edition import BUILD_EDITION, Edition
 
@@ -47,6 +115,15 @@ def attach_source(
             if plugin in PUBLIC_PACKS:
                 raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
         raise ValueError(f"Unknown bundled pack {plugin}")
+    from synth_code.edition import BUILD_EDITION, Edition
+    from synth_code_plugins._sdk.backend_environment import INLINE_APPROVAL_PACKS
+
+    if BUILD_EDITION is Edition.PUBLIC and plugin in INLINE_APPROVAL_PACKS:
+        from .plugin_commands import inline_pack_status
+        from synth_code_plugins._sdk.backend_process import BackendRefused
+
+        if not inline_pack_status(client, plugin)["enabled"]:
+            raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
     pack = available[plugin]
     if source_spec is not None:
         manifest = pack.manifest
@@ -98,6 +175,8 @@ def attach_source(
         glyph_path = _glyph_producer_path(pack.manifest, endpoint, journal_projection)
         if glyph_path is not None:
             register_glyph_source(client, source, glyph_path)
+        # Side agents read the followed Hillclimb run's evidence (SYN-6492).
+        bind_attached_run(client, plugin, source_spec, endpoint)
         adapter = pack.follow
         if plugin == "harbor" and endpoint is not None:
             from .harbor_source import JOB_REFERENCE, live_feed
@@ -153,19 +232,30 @@ def _feed_claim(client, source: str):
     try:
         fd = os.open(
             isolate + ".lock",
-            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
             0o600,
             dir_fd=root,
         )
     finally:
         os.close(root)
+    acquired = False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise ValueError(
-                f"Source {source} already has an attached local feed"
+            raise SourceClaimBusy(
+                run=client.run,
+                source=source,
+                holder_pid=_read_lock_holder_pid(fd),
             ) from error
+        acquired = True
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode("ascii"), 0)
         yield
     finally:
+        if acquired:
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
         os.close(fd)

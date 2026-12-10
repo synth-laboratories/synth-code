@@ -169,6 +169,8 @@ def revoke_parent_key(base, bearer, raw_key_id):
 
 
 def forget(*, base=None, bearer=None):
+    from .side_enrollment import forget_side_lease
+
     sdk = account.authority()
     records = sdk.read_tokens()
     record = records.get(SHOAL)
@@ -176,12 +178,14 @@ def forget(*, base=None, bearer=None):
         meta = json.loads(record.client_id[len(MARKER) :])
         del records[SHOAL]
         sdk.save_tokens(records)
+        forget_side_lease(sdk.token_path())
         revocation = revoke_parent_key(base, bearer, meta.get("parent_key_id"))
         return {
             "local": "removed",
             "remote_expires_at": record.expires_at,
             "remote_revocation": revocation,
         }
+    forget_side_lease(sdk.token_path())
     return {"local": "absent"}
 
 
@@ -292,10 +296,16 @@ def active():
     if record.expires_at <= time.time():
         refuse("shoal_session_expired")
     base, bearer, binding = scoped_identity()
+    return verified_active(record, meta, base, bearer, binding)
+
+
+def verified_active(record, meta, base, bearer, binding, *, included_only=False):
+    if record.expires_at <= time.time():
+        refuse("shoal_session_expired")
     if meta.get("binding") != binding:
         refuse("inference_principal_changed")
     cap = meta["ceiling_micros"]
-    check_funding(base, bearer, binding, cap, meta["paid_opt_in"], reserved=True)
+    check_funding(base, bearer, binding, cap, meta["paid_opt_in"] and not included_only, reserved=True)
     budget = session_budget(record, meta)
     if not 0 < budget["remaining_micros"] <= cap:
         refuse("shoal_allowance_exhausted")

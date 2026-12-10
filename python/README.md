@@ -1,6 +1,15 @@
 # Synth Code
 
-Synth Code is a terminal coding agent. One core agent, Inkling, works in your workspace: it reads files and proposes changes, and every change waits for your approval. Inkling is served by Synth, and you sign in with your Synth account. Optional side agents (Manager, Advisor and Visualizer) are bundled and off by default, and the agent can use MCP servers such as Linear.
+Synth Code is a terminal coding agent for researchers backed by a Rust/Temper runtime that owns turns, tool calls, approvals, monitors, and the durable journal. Core and side agents (**Manager**, **Advisor**, and **Visualizer**) wait for your approval before making writes or paid launches.
+
+- **Providers and default-on side agents:** Inkling runs via Synth (`/login synth`) and GPT runs via your ChatGPT sign-in (`/login codex`). Side agents are **on by default** and use Inkling through your Synth plan. Use `/providers set codex side` to route side agents through ChatGPT, `/model` to select a model, or `synth-code side-agents off` to disable side agents.
+- **Glyph visual views:** Responsive terminal views (targeting `synth-glyph` 0.0.5) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
+- **Rex Lua pane controls:** Opt-in pane navigation and layouts via `synth-code rex setup` (macOS desktop status and resume), constrained to read-only bridge actions.
+- **Bundled plugin packs:** `harbor`, `hillclimb`, `containers`, `jobs`, `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai` (alongside `core`, `glyph`, and `subagents`).
+- **Approved Python jobs:** Core can propose DSPy and gepa-ai jobs as confined scripts. Approval binds the exact script and inputs by SHA-256.
+- **Research records, memory, and walkthroughs:** Cross-session research records, structured finished-result walkthroughs, local memory (`synth-code memory`, `pressure`, `tanha`), saved review workflows (`synth-code review-workflow`), local resource review (pause and dispute), and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`).
+- **MCP server and host:** Connect external MCP servers such as Linear (with sandboxed read-only `mcp_run` chaining), drive a workspace session over stdio with `synth-code mcp serve`, inspect Glyph Studio panels as the workspace owner, or run a standalone side-agent MCP session with `synth-code --run review-draft serve-mcp`.
+- **Idle runtime management:** Detached workspace runtimes exit automatically once idle and can be inspected or stopped with `synth-code runtimes` and `synth-code runtimes stop`.
 
 ## Install
 
@@ -13,10 +22,10 @@ uv tool install synth-code
 ## Sign in
 
 ```sh
-synth-code login --device --with-inkling --ceiling-micros 50000
+synth-code login --device --with-inkling --ceiling-micros 1000000
 ```
 
-Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. Inside the app, `/login synth` does the same.
+Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. This example sets a $1.00 ceiling. The CLI defaults to $0.05 if you omit the flag. Paid funding requires `--allow-paid`. Inside the app, use `/login synth` for Synth (Inkling) or `/login codex` for ChatGPT (GPT).
 
 ## Run
 
@@ -24,11 +33,16 @@ Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spe
 synth-code --workspace "$PWD"
 ```
 
-Inkling works through four workspace tools: `read_file`, `count_bytes`, `create_file` and `replace_file`. It has no shell. When it proposes to create or replace a file, the turn pauses until you approve or deny the change. Approved changes are journaled, so reattaching shows the committed history without sending the turn again.
+Approved file edits, tool actions, and decisions are recorded in the workspace journal. Detach with `/exit` and reopen the same state with `synth-code --workspace "$PWD" attach` without replaying completed turns. Every write waits for an explicit owner approval in the public edition.
 
 ## More
 
+- [Documentation](https://usesynth.ai/docs/synth-code/install)
+
+- [Rex setup](https://github.com/synth-laboratories/synth-code/blob/main/docs/CUSTOMIZE.md#rex-lua-setup)
+- [Customize](https://github.com/synth-laboratories/synth-code/blob/main/docs/CUSTOMIZE.md)
 - [Install](https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md)
+- [MCP servers](https://github.com/synth-laboratories/synth-code/blob/main/docs/MCP.md)
 - [Security](https://github.com/synth-laboratories/synth-code/blob/main/SECURITY.md)
 - [Data and network](https://github.com/synth-laboratories/synth-code/blob/main/docs/NETWORK.md)
 - [Changelog](https://github.com/synth-laboratories/synth-code/blob/main/CHANGELOG.md)

@@ -216,8 +216,17 @@ fn unchanged_heartbeat_settles_skipped_with_no_model_call_and_rearms() -> Result
     }
     block_on(async {
         let h = configured("unchanged")?;
+        emit(&h.journal, "job.finished", json!({"id": "j-healthy"})).await?;
         let first = first_review(&h).await?;
         assert!(first[0].contains("Journal digest since your checkpoint"), "the digest is not in the side turn's context");
+        assert!(first[0].contains("j-healthy"), "the first healthy review ran on an empty digest: {}", first[0]);
+        let (reviewed_hash, reviewed_checkpoint): (String, String) = h.reader.query_row(
+            "SELECT json_extract(payload,'$.hash'),json_extract(payload,'$.checkpoint_hash') FROM events
+             WHERE run=? AND kind=? ORDER BY seq LIMIT 1",
+            params![RUN, REVIEWED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_ne!(reviewed_hash, reviewed_checkpoint, "the initial healthy manager review matched the quiet/empty digest hash");
         let fired = wakes::ticker::pass(&h.journal, 250_000).await?;
         let (id, sent) = run_claimed(&h.journal, fired.claim, &[]).await?;
         assert!(sent.is_empty(), "an unchanged heartbeat called the model");
@@ -230,6 +239,7 @@ fn unchanged_heartbeat_settles_skipped_with_no_model_call_and_rearms() -> Result
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!(hash, checkpoint, "the skip fact does not carry the unchanged hash");
+        assert_eq!(checkpoint, reviewed_checkpoint, "the skip checkpoint drifted from the reviewed quiet digest");
         // Settled like a completed turn: the cadence re-arms at observed + 120 s.
         wakes::ticker::pass(&h.journal, 260_000).await?;
         assert_eq!(cadence_due(&h.reader)?, ("live".to_owned(), Some(380_000)), "a skipped heartbeat did not re-arm");
@@ -372,6 +382,60 @@ fn a_failed_job_wakes_the_manager_immediately() -> Result<()> {
         assert_eq!(sent.len(), 1);
         assert_eq!(decision(&h.reader, &id)?, REVIEWED);
         assert!(sent[0].contains(r#"\"kind\":\"job.failed\""#), "the failed job is not in the digest");
+        Ok(())
+    })
+}
+
+#[test]
+fn cancelled_core_turn_does_not_wake_manager_on_settlement() -> Result<()> {
+    block_on(async {
+        use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+        use crate::worker::AdapterOutcome;
+
+        let mut agents = serde_json::to_value(crate::profile_agents::defaults()?)?;
+        let manager = agents.as_array_mut().and_then(|agents| {
+            agents.iter_mut().find(|agent| agent["name"] == ROLE)
+        }).ok_or_else(|| anyhow::anyhow!("default manager missing"))?;
+        manager["wake"]["signals"] = json!(["turn.settled:core"]);
+        let h = configured_with("cancelled-core", Some(agents))?;
+        let armed = crate::journal_actor::tick_wakes(&h.journal, 1_000).await?;
+        assert_eq!(armed.next_due_ms, Some(121_000));
+
+        h.journal.transact(move |db| {
+            for (id, code) in [
+                ("core-cancelled", FaultCode::Deadline),
+                ("core-failed", FaultCode::ProviderUnavailable),
+            ] {
+                super::reserve_provider_turn(db, id, "core", "inkling-2-mini")?;
+                let fault = EngineFault::new(
+                    "inkling-2-mini", Stage::Provider, code, "test provider fault", FaultIds::turn(RUN, id),
+                );
+                crate::turn_settlement::finish(db, RUN, id, AdapterOutcome::Failed { fault, partial: None })?;
+                if code == FaultCode::Deadline {
+                    let tx = db.transaction()?;
+                    let tick = wakes::tick(&tx, 2_000)?;
+                    assert!(tick.fired.is_empty(), "Core cancellation queued a Manager wake");
+                    assert_eq!(tick.next_due_ms, Some(121_000));
+                    tx.commit()?;
+                }
+            }
+            Ok(())
+        }).await?;
+
+        let failure_seq: i64 = h.reader.query_row(
+            "SELECT e.seq FROM events e JOIN fact_metadata m USING(run,seq)
+             WHERE e.run=? AND e.kind='turn.finished' AND m.turn='core-failed'",
+            [RUN],
+            |row| row.get(0),
+        )?;
+        let fired = crate::journal_actor::tick_wakes(&h.journal, 3_000).await?;
+        let [wake] = fired.fired.as_slice() else {
+            anyhow::bail!("expected a single Manager wake for the Core failure");
+        };
+        assert_eq!(wake.role, ROLE);
+        assert_eq!(wake.key, policy::signal_key("turn.settled:core"));
+        assert_eq!(wake.trigger, wakes::Trigger::Signal { kind: "turn.finished".into(), seq: failure_seq });
+        assert_eq!(fired.next_due_ms, Some(121_000));
         Ok(())
     })
 }

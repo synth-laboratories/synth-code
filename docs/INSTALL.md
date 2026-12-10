@@ -9,13 +9,17 @@ Synth Code ships wheels for two platforms:
 
 You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
-## What 0.0.3 includes
+## What 0.0.4 includes
 
-Synth Code runs one core agent, Inkling, in your workspace. Inkling is served by Synth, and you sign in with your Synth account. Every file change, and every write an MCP server tool would make, waits for your approval.
+Synth Code runs a core agent alongside default-on side agents (**Manager**, **Advisor**, and **Visualizer**). Inkling runs through your Synth account (`/login synth`) and GPT runs through your ChatGPT sign-in (`/login codex`); side agents default to Inkling through your Synth plan, and you can switch routes with `/providers set synth|codex core|side|both` or toggle side agents off with `synth-code side-agents off`. Every workspace write, paid launch, and MCP server write tool waits for your approval.
 
-Optional side agents (Manager, Advisor and Visualizer) come in the bundled `subagents` pack, which is off by default. You can also connect MCP servers, with Linear first (see [MCP servers](MCP.md)), and use a ChatGPT / Codex subscription alongside Synth (`/login codex`).
+Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
 
-Memory, hosted artifacts and Index are not in 0.0.3; this build refuses those commands with `edition_unavailable`. See the [changelog](../CHANGELOG.md).
+Public 0.0.4 includes bundled plugin packs (`core`, `glyph`, `subagents`, `harbor`, `hillclimb`, `containers`, `jobs`, `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai`), Glyph visual views (targeting `synth-glyph` 0.0.5), Rex Lua pane controls, memory and research records, saved Temper review workflows, local resource review (pause and dispute), hosted artifact sharing, and MCP support (see [MCP servers](MCP.md) and [Customize](CUSTOMIZE.md)).
+
+For DSPy and gepa-ai workflows, Core can propose confined Python jobs using `script_launch`. Approval binds the script and input bytes by SHA-256. The job waits for your approval, and Core can read the results with `script_result`.
+
+Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`), and MCP approval grants are outside the public edition. See the [changelog](../CHANGELOG.md). For the optional research lab, see [Rex setup](CUSTOMIZE.md#rex-lua-setup).
 
 ## Install
 
@@ -30,10 +34,10 @@ The macOS binary carries only the linker's ad-hoc signature. It is not notarized
 ## Sign in
 
 ```sh
-synth-code login --device --with-inkling --ceiling-micros 50000
+synth-code login --device --with-inkling --ceiling-micros 1000000
 ```
 
-This prints a device code and a URL. Finish the sign-in in your browser. `--with-inkling` grants Inkling use; `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar (50000 is $0.05). Paid funding is used only if you pass `--allow-paid`.
+This prints a device code and a URL. Finish the sign-in in your browser. `--with-inkling` grants Inkling use; `--ceiling-micros` caps what Inkling may spend under this sign-in in millionths of a dollar (the CLI default when omitted is `50000`, i.e. $0.05; `1000000` sets a $1.00 cap). Paid funding is used only if you pass `--allow-paid`. You can also authenticate ChatGPT inside the app with `/login codex` (never an API key).
 
 - `synth-code account` shows your account, plan and balance.
 - `synth-code logout` signs out.

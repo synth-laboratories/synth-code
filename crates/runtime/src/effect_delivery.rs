@@ -93,6 +93,18 @@ pub(crate) fn approve_yolo(
     Ok(())
 }
 
+/// Approval by a session grant (SYN-6659): only a card still awaiting its first decision.
+/// Records `effect.approved` with actor `session_grant`; returns whether it approved.
+#[cfg(not(feature = "public-edition"))]
+pub(crate) fn approve_granted(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
+    let effect = FileEffect::read(transaction, run, id)?;
+    if effect.state != Effect::Proposed || effect.action == crate::files::Action::WorkspaceCompare {
+        return Ok(false);
+    }
+    store::append_policy_approve(transaction, &effect, crate::approval_grants::GRANT_ACTOR)?;
+    Ok(true)
+}
+
 /// Deny an effect in the caller's transaction. The returned [`WakeTurn`] names a
 /// parked step turn whose call this settled: wake it only after the commit.
 ///
@@ -716,8 +728,9 @@ impl Settlement {
             )?;
         }
         if current.action == crate::files::Action::WorkspaceEvaluate && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::research_evaluation::record_evaluation(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, output.as_deref().context("workspace_evaluation_missing_result")?)?; } // lane:bridge
+        if current.action == crate::files::Action::ScriptLaunch && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::script_launch::record_launch(&transaction, &self.run, &self.id, &self.attempt.operation, output.as_deref().context("script_launch_missing_result")?)?; } // lane:scriptlaunch
         if current.action == crate::files::Action::WorkspaceEvaluate && settled_refused(self.outcome) { crate::research_evaluation::record_failure(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, failure.as_ref().map_or(ToolRefusalCode::ResearchEffectRefused, |failure| failure.code), failure.as_ref().and_then(|failure| failure.refusal.as_ref()))?; } // lane:advfail
-        append_change(
+        let settled = append_change(
             &transaction,
             &current,
             &change,
@@ -727,6 +740,14 @@ impl Settlement {
                 refusal: failure.as_ref().and_then(|failure| failure.refusal.as_ref()),
             }),
         )?;
+        if current.name == crate::approval_summary::POLICY
+            && matches!(current.action, crate::files::Action::Create | crate::files::Action::Replace)
+            && matches!(change, engine_core::lifecycle::EffectChange::Succeed { .. })
+        {
+            crate::research_evaluation::record_saved_policy(
+                &transaction, &self.run, i64::try_from(settled)?, &self.attempt.operation, &current.body,
+            )?;
+        }
         let wake = settle_step_call(
             &transaction,
             &self.run,
@@ -881,7 +902,7 @@ fn render_result(effect: &FileEffect) -> Result<DeliveryReceipt> {
             output: effect.output()?,
         }),
         Effect::Refused { .. } => {
-            // lane:followups: a research refusal answers typed on every read, not command_failed.
+            // lane:followups: research and file-delivery refusals answer typed on replay, not command_failed.
             Err(crate::effect_refusal::refused_error(effect.failure.as_deref().unwrap_or("effect_refused")))
         }
         Effect::InDoubt { .. } | Effect::Dispatching { .. } | Effect::Claimed { .. } => {
@@ -944,5 +965,97 @@ mod advfail_tests {
         ] {
             assert!(!settled_refused(outcome), "a non-refused outcome settled as failed");
         }
+    }
+
+    #[test]
+    fn file_revision_conflict_replays_identical_typed_refusal() -> Result<()> {
+        const TEST: &str = "effect_delivery::advfail_tests::file_revision_conflict_replays_identical_typed_refusal";
+        if std::env::var_os("SYNTH_CODE_ISOLATED_CWD").is_none() {
+            let dir = std::env::temp_dir().join(format!("sc-file-refusal-replay-{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            std::fs::create_dir_all(&dir)?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST])
+                .current_dir(&dir)
+                .env("SYNTH_CODE_ISOLATED_CWD", "1")
+                .output()?;
+            let _ = std::fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(output.status.success(), "isolated test failed: {stdout}\n{stderr}");
+            ensure!(stdout.contains("1 passed"), "isolated test did not run: {stdout}");
+            return Ok(());
+        }
+        use crate::fault::Refusal;
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::current_dir()?;
+        let original = "original line\n";
+        let owner_edit = "owner intervening edit\n";
+        let proposed_body = "model stale edit\n";
+        std::fs::write(dir.join("note.txt"), original)?;
+        let before_sha = format!("{:x}", Sha256::digest(original.as_bytes()));
+
+        let mut db = crate::journal::open(&dir)?;
+        let run = "refusal-replay";
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO runs VALUES(?)", [run])?;
+        let cause = crate::journal::append_explicit(
+            &tx,
+            run,
+            "run.started",
+            0,
+            serde_json::json!({}),
+            crate::run_facts::FactMetadata {
+                actor: crate::run_facts::ActorRef::Owner,
+                cause: crate::run_facts::CauseRef::System("test"),
+                subject: crate::run_facts::SubjectId::Run(run),
+                turn: None,
+                kind_version: 1,
+            },
+        )?;
+        let receipt = propose(
+            &tx,
+            run,
+            crate::journal::ProposalInput {
+                cause,
+                origin: ProposalOrigin::Owner,
+                action: crate::files::Action::Replace,
+                before: Some(before_sha),
+                effect: "e-conflict".into(),
+                name: "note.txt".into(),
+                content: proposed_body.into(),
+            },
+        )?;
+        approve(&tx, run, &receipt.effect, &receipt.digest)?;
+        tx.commit()?;
+
+        // Owner edits the target after approval, before execution.
+        std::fs::write(dir.join("note.txt"), owner_edit)?;
+
+        let run_execute = |db: &mut Connection| -> Result<serde_json::Value> {
+            let step = execute(db, run, &receipt.effect, &|| {});
+            let outcome = match step {
+                Ok(step) => crate::effect_worker::settle_inline(
+                    db,
+                    crate::effect_worker::Step::file(step),
+                    &|| {},
+                ),
+                Err(error) => Err(error),
+            };
+            let error = outcome.err().context("expected target_revision_conflict refusal")?;
+            let refusal = error
+                .downcast_ref::<Refusal>()
+                .with_context(|| format!("expected typed Refusal, got {error:?}"))?;
+            assert!(!refusal.retryable, "file revision conflict must not be retryable");
+            Ok(serde_json::to_value(refusal)?)
+        };
+
+        let first = run_execute(&mut db)?;
+        let replay = run_execute(&mut db)?;
+        assert_eq!(first["code"], "target_revision_conflict");
+        assert_eq!(replay, first, "replay dropped or altered the typed file refusal");
+        assert_eq!(std::fs::read_to_string(dir.join("note.txt"))?, owner_edit);
+        Ok(())
     }
 }

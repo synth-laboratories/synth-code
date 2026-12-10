@@ -156,7 +156,7 @@ fn label(s: &str) -> bool {
 }
 
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PanelView {
     source: SourceId,
@@ -235,6 +235,8 @@ pub(crate) struct State {
     revision: i64,
     presentation: Presentation,
     pending: Option<Pending>,
+    #[serde(default)]
+    panel_revisions: BTreeMap<String, i64>,
     undo_from: i64,
     #[serde(skip_serializing)]
     closed: BTreeMap<String, String>,
@@ -244,6 +246,8 @@ pub(crate) struct State {
 struct Stored {
     presentation: Presentation,
     pending: Option<Pending>,
+    #[serde(default)]
+    panel_revisions: BTreeMap<String, i64>,
     undo_from: i64,
     closed: BTreeMap<String, String>,
 }
@@ -259,7 +263,7 @@ impl State {
     fn stored(self) -> Stored {
         Stored {
             presentation: self.presentation, pending: self.pending, undo_from: self.undo_from,
-            closed: self.closed,
+            panel_revisions: self.panel_revisions, closed: self.closed,
         }
     }
 }
@@ -275,7 +279,7 @@ pub(crate) fn snapshot(db: &Connection, run: &str, cursor: i64) -> Result<State>
     let stored: Stored = serde_json::from_str(&body)?;
     Ok(State {
         revision, presentation: stored.presentation, pending: stored.pending,
-        undo_from: stored.undo_from, closed: stored.closed,
+        panel_revisions: stored.panel_revisions, undo_from: stored.undo_from, closed: stored.closed,
     })
 }
 
@@ -384,20 +388,32 @@ fn transition(
                 }
                 if !source_exists(db, run, view)? { return Ok(Some(Code::UiTargetUnknown)); }
                 ui.panels.insert(id.clone(), view.clone());
+                state.panel_revisions.insert(id.clone(), 0);
             } else {
                 ui.panels.remove(id);
+                state.panel_revisions.remove(id);
             }
         }
         Action::Layout { tiling: Some(tiling), .. } => ui.tiling = *tiling,
         Action::Layout { tiling: None, .. } => {
             if state.undo_from == 0 { return Ok(Some(Code::UiUndoEmpty)); }
             let previous = snapshot(db, run, state.undo_from - 1)?;
+            // An unchanged mount keeps its approval. A restored mount gets a fresh revision.
+            let current_panels = std::mem::take(&mut state.presentation.panels);
             // A layout undo restores the presentation, while preserving owner closes.
             state.presentation = previous.presentation;
             state.presentation.panels.retain(|id, view| {
                 let binding = format!("{}:{}", view.source.as_str(), view.view.as_str());
                 !state.closed.contains_key(id) && !state.closed.contains_key(&binding)
             });
+            state.panel_revisions.retain(|id, _| state.presentation.panels.contains_key(id));
+            for (id, view) in &state.presentation.panels {
+                if current_panels.get(id) != Some(view)
+                    || state.panel_revisions.get(id) != previous.panel_revisions.get(id)
+                {
+                    state.panel_revisions.insert(id.clone(), 0);
+                }
+            }
             state.undo_from = previous.undo_from;
             return Ok(None);
         }
@@ -458,6 +474,8 @@ struct Observation {
     #[serde(flatten)]
     state: State,
     sources: Vec<ObservedSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    glyph_status: Vec<super::view::ObservedGlyphStatus>,
 }
 
 #[derive(Serialize)]
@@ -510,7 +528,12 @@ pub(crate) fn dispatch(
                 views: views.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default(),
             });
         }
-        return complete(&Observation { state, sources });
+        let glyph_status = if step.actor == "core" {
+            super::view::observed_glyph_status(tx, step.run)?
+        } else {
+            Vec::new()
+        };
+        return complete(&Observation { state, sources, glyph_status });
     };
     if !full && matches!(&action, Action::Checklist { items, .. } if items.is_empty()) {
         return Ok(refused(Code::ToolArgumentsInvalid));
@@ -520,6 +543,20 @@ pub(crate) fn dispatch(
     }
     if state.pending.is_some() {
         return Ok(refused(Code::UiConfirmationPending));
+    }
+    if let Action::Panel { id, view: Some(view), .. } = &action
+        && identity(id) && source_exists(tx, step.run, view)?
+    {
+        let present = state.presentation.panels.iter().any(|(existing_id, panel)| {
+            existing_id != id && panel.source == view.source && panel.view == view.view
+        }) || super::view::load(tx, step.run)?.layout.mounts.iter().any(|mount| {
+            mount.source_id == view.source && mount.view_id == view.view
+        });
+        if present {
+            return complete(&serde_json::json!({
+                "revision": state.revision, "pending": false, "already_mounted": true,
+            }));
+        }
     }
     let count: i64 = tx.query_row(
         "SELECT count(*) FROM fact_metadata f JOIN events e ON e.run=f.run AND e.seq=f.seq
@@ -565,10 +602,16 @@ fn append_change(
 ) -> Result<i64> {
     let new_undo = state.undo_from == state.revision + 1;
     let mut stored = state.stored();
-    if new_undo {
-        stored.undo_from = tx.query_row(
+    if new_undo || stored.panel_revisions.values().any(|revision| *revision == 0) {
+        let next: i64 = tx.query_row(
             "SELECT max(seq)+1 FROM events WHERE run=?", [run], |row| row.get(0),
         )?;
+        if new_undo {
+            stored.undo_from = next;
+        }
+        for revision in stored.panel_revisions.values_mut().filter(|revision| **revision == 0) {
+            *revision = next;
+        }
     }
     append_explicit(tx, run, "agent.ui.changed", cause, Change { action, state: &stored }, metadata)
 }

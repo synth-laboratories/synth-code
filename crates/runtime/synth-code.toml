@@ -29,7 +29,8 @@ interrupt = []
 # limited by the `queue` grants above and by the agent entry's `grants.queue_to`.
 # (enforced: agent_tools.rs side_tools, queue_target_granted)
 [temper.tools.core]
-allow = ["delegate_subagents", "playbook_promote", "playbook_strike", "memory_read",
+allow = ["glyph_summarize", "run_bounded_comparison", "delegate_subagents", "queue_to", "playbook_promote", "playbook_strike", "memory_read",
+  "resolve_handoff", "advance_review",
   "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
   "mcp_search", "mcp_describe", "mcp_call", # lane:mcpbridge (SYN-6466)
   "mcp_run", # lane:mcprun (SYN-6466)
@@ -40,13 +41,15 @@ allow = ["delegate_subagents"]
 
 [temper.tools.sideagent]
 allow = [
-  "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake",
+  "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake", "finish_review",
   "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
   "set_workflow_status", "hide_monitor", "open_side_agent_panel",
   "playbook_append_lesson", "playbook_revise", "playbook_rollback", "playbook_strike",
-  "panel_update", # lane:visualizer
-  "hillclimb_read", "glyph_summarize", # lane:advisoragent
+  "panel_update", "author_glyph_view", # lane:visualizer (SYN-6504)
+  "hillclimb_read", "glyph_summarize", "hillclimb_evidence", # lane:advisoragent
   "memory_read", # lane:memory
+  "research_record_append", "research_record_query", "research_record_withdraw", "research_record_verify_citations", "research_record_summary", "result_walkthrough_compile_and_file", "result_walkthrough_read", # lane:memory (SYN-6638, SYN-6647)
+  "mcp_search", "mcp_describe", "mcp_call", "mcp_run", # lane:syn-6598 (pool only, read-only enforced in mcp_bridge & mcp_host)
   "agent_revise", "agent_rollback", # lane:revise (pool only: no shipped entry lists them; an owner-authored entry grants them)
 ]
 
@@ -57,6 +60,7 @@ allow = [
 [temper.limits]
 worker_slots = 8               # concurrent turns across all roles      (enforced: input_queue.rs)
 core_reserved_slots = 1        # always kept free for core              (enforced: input_queue.rs)
+monitor_reserved_slots = 1     # always kept free for monitor wakes     (enforced: roles.rs)
 turn_step_budget = 32          # model steps per turn                   (enforced: turn_steps.rs STEP_BUDGET)
 max_agent_depth = 4            # nesting depth of delegated agents      (enforced: topology.rs)
 messages_per_turn = 8          # inbox messages delivered per turn      (enforced: node_actor.rs)

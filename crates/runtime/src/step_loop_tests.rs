@@ -280,6 +280,46 @@ fn call_state(journal: &Journal, effect_id: &str) -> Result<(String, Option<Stri
     })
 }
 
+fn effect_phase(journal: &Journal, effect_id: &str) -> Result<String> {
+    locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT phase FROM effects WHERE run=? AND id=?", [RUN, effect_id], |row| row.get(0))?)
+    })
+}
+
+/// An approved create into folders that do not exist yet makes them (the card named the full
+/// path); a symlinked parent still refuses, and no directory is made through it.
+#[tokio::test]
+async fn approved_create_makes_missing_parents_but_never_follows_a_symlinked_parent() -> Result<()> {
+    for (label, path, delivered) in
+        [("create-parents", "data/deep/new.txt", true), ("create-linked", "linked/sub/new.txt", false)]
+    {
+        let journal = journal(label)?;
+        let _workspace = bind_workspace(&journal)?;
+        let outside = journal.dir.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, "linked")?;
+        let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let call = format!(
+            r#"{{"call_id":"c1","name":"create_file","arguments":"{{\"path\":\"{path}\",\"content\":\"hello\"}}"}}"#
+        );
+        let mut adapter = FakeAdapter { script: vec![Box::leak(call.into_boxed_str())], requests: Vec::new() };
+        let spec = turn(&journal, &user);
+        let effect_ids = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
+        let effect_id = &effect_ids[0];
+        approve(&journal, effect_id, &effect_digest(&journal, effect_id)?)?;
+        let _ = execute(&journal, effect_id);
+        if delivered {
+            assert_eq!(effect_phase(&journal, effect_id)?, "succeeded", "{path}");
+            assert_eq!(std::fs::read_to_string(path)?, "hello");
+        } else {
+            assert_eq!(effect_phase(&journal, effect_id)?, "refused", "{path}");
+            assert!(!outside.join("sub").exists(), "a directory was made through the symlinked parent");
+        }
+    }
+    Ok(())
+}
+
 /// Crash cut `published`: the approved write is on disk and its witness is
 /// committed, but `effect.succeeded` never reached the journal. Recovery must
 /// reconcile from the witness (one `effect.reconciled`), settle the step call
@@ -513,6 +553,98 @@ fn seed_agents(db: &mut Connection, agents: Vec<crate::profile_agents::AgentEntr
     Ok(())
 }
 
+#[tokio::test]
+async fn scoped_advisor_gets_at_most_one_correction_after_plain_final() -> Result<()> {
+    for finishes_on_retry in [false, true] {
+        let journal = journal("advisor-typed-finish")?;
+        locked(&journal.db, |db| {
+            seed_agents(db, crate::profile_agents::defaults()?)?;
+            let tx = db.transaction()?;
+            let grade = append_test_fact(
+                &tx, RUN, "source.fact", journal.cause,
+                serde_json::json!({"source":"native-grade","kind":"grade.paired",
+                                   "payload":{"pair":{"candidate_hash":"candidate"}}}),
+            )?;
+            tx.execute(
+                "INSERT INTO advice(run,grade,wake,revision,id,state) VALUES(?1,?2,?2,'policy',?3,'running')",
+                params![RUN, grade, TURN],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"review"}"#.to_owned())?;
+        let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+        let script = if finishes_on_retry {
+            vec!["", r#"{"call_id":"review","name":"finish_review","arguments":"{\"outcome\":\"no_change\",\"evidence\":[]}"}"#]
+        } else {
+            Vec::new()
+        };
+        let mut adapter = FakeAdapter { script, requests: Vec::new() };
+        let spec = StepTurn { actor: "advisor", role: StepRole::Side, ..turn(&journal, &user) };
+        let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+        let StepLoopOutcome::Finished(receipt) = outcome else {
+            anyhow::bail!("expected the Advisor turn to finish");
+        };
+        assert_eq!(receipt.steps.len(), if finishes_on_retry { 3 } else { 2 });
+        assert!(!adapter.requests[0].contains(ADVISOR_REVIEW_RETRY_INSTRUCTION));
+        assert!(adapter.requests[1].contains(ADVISOR_REVIEW_RETRY_INSTRUCTION));
+        if finishes_on_retry {
+            assert!(!adapter.requests[2].contains(ADVISOR_REVIEW_RETRY_INSTRUCTION));
+        }
+        locked(&journal.db, |db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM events WHERE kind=?", [ADVISOR_REVIEW_RETRY],
+                              |row| row.get::<_, i64>(0))?, 1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM events WHERE kind=?", [crate::review_handoff::FINISHED],
+                              |row| row.get::<_, i64>(0))?, i64::from(finishes_on_retry)
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM inbox", [], |row| row.get::<_, i64>(0))?, 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_advisor_review_gets_at_most_one_core_correction() -> Result<()> {
+    for resolved in [false, true] {
+        let journal = journal("core-handoff-closeout")?;
+        locked(&journal.db, |db| {
+            let tx = db.transaction()?;
+            crate::journal::append_explicit(
+                &tx, RUN, "agent.message", journal.cause,
+                serde_json::json!({"from":"core","to":"visualizer","forward_message_seq":17,"review_seq":18}),
+                FactMetadata {
+                    actor: ActorRef::Agent("core"), cause: CauseRef::Turn(TURN),
+                    subject: SubjectId::Node("visualizer"), turn: Some(TURN), kind_version: 1,
+                },
+            )?;
+            if resolved {
+                append_test_fact(&tx, RUN, crate::handoff_disposition::RESOLVED,
+                                 journal.cause, serde_json::json!({"message_seq":17}))?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"review"}"#.to_owned())?;
+        let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+        let mut adapter = FakeAdapter { script: Vec::new(), requests: Vec::new() };
+        let spec = turn(&journal, &user);
+        for _ in 0..2 {
+            assert!(matches!(drive(&journal.db, &registry, &spec, &mut adapter).await?,
+                             StepLoopOutcome::Finished(_)));
+        }
+        assert_eq!(adapter.requests.len(), if resolved { 1 } else { 2 });
+        assert!(!adapter.requests[0].contains(CORE_HANDOFF_RETRY_INSTRUCTION));
+        if !resolved {
+            assert!(adapter.requests[1].contains(CORE_HANDOFF_RETRY_INSTRUCTION));
+        }
+    }
+    Ok(())
+}
+
 /// The shipped `manager` entry, renamed to the `side` actor this fixture can open.
 fn manager_as_side(tools: Option<&[&str]>) -> Result<Vec<crate::profile_agents::AgentEntry>> {
     let mut manager = crate::profile_agents::defaults()?
@@ -522,6 +654,7 @@ fn manager_as_side(tools: Option<&[&str]>) -> Result<Vec<crate::profile_agents::
     manager.name = "side".to_owned();
     if let Some(tools) = tools {
         manager.tools = tools.iter().map(|tool| (*tool).to_owned()).collect();
+        manager.grants.manage_monitors = false;
     }
     Ok(vec![manager])
 }
@@ -763,6 +896,165 @@ async fn manager_on_the_tool_loop_is_refused_unlisted_agent_tool() -> Result<()>
         Ok(db.query_row("SELECT output FROM turn_step_calls WHERE run=? AND call_id='c1'", [RUN], |row| row.get(0))?)
     })?;
     assert_eq!(output.as_deref(), Some(r#"{"status":"refused","code":"tool_not_granted"}"#));
+    Ok(())
+}
+
+/// SYN-6492: the shipped Manager is refused `hillclimb_evidence` when it calls it, not only left
+/// out of its offered tools. The `sideagent` class grant includes the tool and a run is bound, so
+/// only the Manager entry's `tools` can refuse it, and nothing is read.
+#[tokio::test]
+async fn manager_is_refused_hillclimb_evidence_even_with_a_bound_run() -> Result<()> {
+    // Guard: dropping the `side_tools` check in `dispatch_calls` lets the class grant dispatch
+    // it, and the bound run makes the call complete instead of `run_out_of_scope`.
+    let journal = journal("side-manager-evidence")?;
+    let manager = manager_as_side(None)?;
+    assert!(!manager[0].tools.iter().any(|tool| tool == "hillclimb_evidence"), "shipped manager lists the tool");
+    locked(&journal.db, |db| seed_agents(db, manager))?;
+    let evidence = journal.dir.join("evidence");
+    std::fs::create_dir_all(&evidence)?;
+    std::fs::write(evidence.join("glyph.ndjson"), "{\"seq\":14,\"kind\":\"judgment\"}\n")?;
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO turns VALUES(?,?,'side',?,NULL)", rusqlite::params![RUN, TURN, journal.cause])?;
+        let scope = crate::agent_tools::evidence::Scope { hillclimb_run: "hc-run".into(), directory: evidence.clone() };
+        crate::agent_tools::evidence::bind(&tx, RUN, &scope)?;
+        let granted = crate::agent_tools::granted(&tx, RUN, "side")?;
+        anyhow::ensure!(granted.iter().any(|tool| tool == "hillclimb_evidence"), "class grant lacks the tool: {granted:?}");
+        tx.commit()?;
+        Ok(())
+    })?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"tick"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    let mut adapter = FakeAdapter {
+        script: vec![r#"{"call_id":"c1","name":"hillclimb_evidence","arguments":"{\"query\":\"cite_seq\",\"seq\":14}"}"#],
+        requests: Vec::new(),
+    };
+    let spec = StepTurn { actor: "side", role: StepRole::Side, instructions: StepRole::Side.instructions(), ..turn(&journal, &user) };
+    let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(matches!(outcome, StepLoopOutcome::Finished(_)));
+    let offered: OfferedSide = serde_json::from_str(&adapter.requests[0])?;
+    assert!(!offered.tools.iter().any(|tool| tool.name == "hillclimb_evidence"), "offered to the manager");
+    let output: Option<String> = locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT output FROM turn_step_calls WHERE run=? AND call_id='c1'", [RUN], |row| row.get(0))?)
+    })?;
+    assert_eq!(output.as_deref(), Some(r#"{"status":"refused","code":"tool_not_granted"}"#));
+    Ok(())
+}
+
+/// SYN-6492: the per-agent list binds on the tool-loop path too. The same Manager entry running
+/// as a delegate (e.g. disabled, so `run_step_role` does not make it a side step) skips the side
+/// step's `side_tools` filter, so only the registry's grant check can refuse it; it must check
+/// the entry's `tools`, not the class grant alone.
+#[tokio::test]
+async fn manager_on_the_tool_loop_is_refused_hillclimb_evidence() -> Result<()> {
+    // Guard: `agent_tools::check_grant` reading `granted` (class only) dispatches the call.
+    let journal = journal("delegate-manager-evidence")?;
+    let manager = manager_as_side(None)?;
+    locked(&journal.db, |db| seed_agents(db, manager))?;
+    let evidence = journal.dir.join("evidence");
+    std::fs::create_dir_all(&evidence)?;
+    std::fs::write(evidence.join("glyph.ndjson"), "{\"seq\":14,\"kind\":\"judgment\"}\n")?;
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO turns VALUES(?,?,'side',?,NULL)", rusqlite::params![RUN, TURN, journal.cause])?;
+        let scope = crate::agent_tools::evidence::Scope { hillclimb_run: "hc-run".into(), directory: evidence.clone() };
+        crate::agent_tools::evidence::bind(&tx, RUN, &scope)?;
+        let granted = crate::agent_tools::granted(&tx, RUN, "side")?;
+        anyhow::ensure!(granted.iter().any(|tool| tool == "hillclimb_evidence"), "class grant lacks the tool: {granted:?}");
+        tx.commit()?;
+        Ok(())
+    })?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"tick"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    let mut adapter = FakeAdapter {
+        script: vec![r#"{"call_id":"c1","name":"hillclimb_evidence","arguments":"{\"query\":\"cite_seq\",\"seq\":14}"}"#],
+        requests: Vec::new(),
+    };
+    let spec = StepTurn { actor: "side", role: StepRole::Delegate, instructions: StepRole::Delegate.instructions(), ..turn(&journal, &user) };
+    drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(!adapter.requests[0].contains("\"hillclimb_evidence\""), "offered to the manager");
+    let output: Option<String> = locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT output FROM turn_step_calls WHERE run=? AND call_id='c1'", [RUN], |row| row.get(0))?)
+    })?;
+    assert_eq!(output.as_deref(), Some(r#"{"status":"refused","code":"tool_not_granted"}"#));
+    Ok(())
+}
+
+/// SYN-6539: when a turn faults (`jobs.phase='unknown'`, inferred `tool.finished` `incomplete`,
+/// `turn.finished`) while its approved effect is still `dispatching`, startup
+/// `effect_delivery::recover` reconciles the effect and settles `turn_step_calls` idempotently
+/// instead of aborting daemon startup with `Tool refuses finish from finished`.
+#[tokio::test]
+async fn recover_reconciles_dispatching_effect_after_inferred_incomplete_tool_finish() -> Result<()> {
+    use crate::effect_delivery::{Checkpoint, Step};
+    let journal = journal("syn6539-recover")?;
+    let _workspace = bind_workspace(&journal)?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script: vec![CREATE], requests: Vec::new() };
+    let spec = turn(&journal, &user);
+    let effect_ids = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
+    let effect_id = &effect_ids[0];
+    let digest = effect_digest(&journal, effect_id)?;
+    approve(&journal, effect_id, &digest)?;
+    let crashed = locked(&journal.db, |db| {
+        let Step::Perform(pending) = crate::effect_delivery::execute(db, RUN, effect_id, &|| {})? else {
+            anyhow::bail!("expected a pending dispatch");
+        };
+        let mut commit = |checkpoint: Checkpoint| match checkpoint {
+            Checkpoint::Dispatched(_) => anyhow::bail!("crash_after_publish"),
+            other => other.commit(db, &|| {}),
+        };
+        Ok(pending.perform(&mut commit).is_err())
+    })?;
+    assert!(crashed);
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO jobs(run,id,seq,revision,provider,phase) VALUES(?1,?2,?3,'r','chatgpt-subscription','unknown')",
+            rusqlite::params![RUN, TURN, journal.cause],
+        )?;
+        crate::turn_facts::TurnFacts {
+            tx: &tx,
+            run: RUN,
+            turn: TURN,
+            reservation: journal.cause,
+            provider: "chatgpt-subscription",
+            role: "core",
+        }
+        .close_open_tools(false)?;
+        crate::journal::append_explicit(
+            &tx,
+            RUN,
+            "turn.finished",
+            journal.cause,
+            serde_json::json!({"outcome":{"kind":"failed"},"provider":"chatgpt-subscription","role":"core","message_ids":[]}),
+            crate::run_facts::FactMetadata {
+                actor: crate::run_facts::ActorRef::Engine,
+                cause: crate::run_facts::CauseRef::Turn(TURN),
+                subject: crate::run_facts::SubjectId::Turn(TURN),
+                turn: Some(TURN),
+                kind_version: 1,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    locked(&journal.db, crate::effect_delivery::recover)?;
+    locked(&journal.db, crate::effect_delivery::recover)?;
+    assert_eq!(call_state(&journal, effect_id)?.0, "settled");
+    let (effect_phase, step_state, tool_finishes): (String, String, i64) = locked(&journal.db, |db| {
+        Ok((
+            db.query_row("SELECT phase FROM effects WHERE run=? AND id=?", [RUN, effect_id.as_str()], |r| r.get(0))?,
+            db.query_row("SELECT state FROM turn_steps WHERE run=? AND turn=? AND step=0", [RUN, TURN], |r| r.get(0))?,
+            db.query_row("SELECT count(*) FROM events WHERE run=? AND kind='tool.finished'", [RUN], |r| r.get(0))?,
+        ))
+    })?;
+    assert_eq!(effect_phase, "succeeded");
+    assert_eq!(step_state, "closed");
+    assert_eq!(tool_finishes, 1);
+    let wakes = locked(&journal.db, |db| crate::turn_settlement::sweep_settled_parked_turns(db))?;
+    assert!(wakes.is_empty(), "aborted unknown turn must not be woken: {wakes:?}");
     Ok(())
 }
 

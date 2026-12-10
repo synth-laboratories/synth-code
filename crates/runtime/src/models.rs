@@ -7,9 +7,10 @@ use crate::topology::NodePhase;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const STANDARD_SERVICE_TIER: &str = "default";
+pub(crate) const SIDE_AGENT_ROLES: &[&str] = &["advisor", "manager", "visualizer"];
 pub(crate) const CHATGPT_SUBSCRIPTION_DEFAULT_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const CHATGPT_SUBSCRIPTION_MODELS: &[&str] = &[
     "gpt-6.2-sol",
@@ -32,7 +33,7 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_overrides(
     run TEXT REFERENCES runs, role TEXT, provider TEXT, model TEXT, tier TEXT NOT NULL,
     PRIMARY KEY(run,role,provider,model));";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Provider {
     /// Legacy reader: a profile or receipt recorded before the retired
     /// provider was removed. History stays readable; nothing dispatches it.
@@ -56,6 +57,47 @@ impl Provider {
             Self::ChatGptSubscription => "chatgpt-subscription",
         }
     }
+}
+
+/// Target scope for a typed side-agent model binding (`synth.side-model-bindings.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SideModelScope {
+    AllSideAgents,
+    Role { name: String },
+}
+
+/// Persistent or runtime side-agent model choice shared across dispatch, roster, and status.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SideModelBinding {
+    pub(crate) scope: SideModelScope,
+    pub(crate) provider: Provider,
+    pub(crate) model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<String>,
+}
+
+/// Effective `(model, effort)` selection produced by the single authoritative resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedModelBinding {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) scope: Option<SideModelScope>,
+}
+
+fn inherits_side_binding(db: &Connection, run: &str, role: &str) -> Result<bool> {
+    if matches!(role, "core" | "side" | "swarm-dispatch") {
+        return Ok(false);
+    }
+    if SIDE_AGENT_ROLES.contains(&role) {
+        return Ok(true);
+    }
+    Ok(crate::profile_agents::store::active(db, run)?.is_some_and(|set| {
+        set.agents
+            .iter()
+            .any(|agent| agent.enabled && agent.role == crate::profile_agents::RoleClass::Side && agent.name == role)
+    }))
 }
 
 impl Profile {
@@ -119,15 +161,7 @@ pub fn set<'a>(
     if let Some(model) = model {
         validate(run, provider, model)?;
     }
-    if let Some(level) = effort {
-        let supported = matches!(provider, Provider::ChatGptSubscription)
-            && CHATGPT_SUBSCRIPTION_EFFORTS.contains(&level);
-        ensure!(
-            supported,
-            DomainRefusalCode::InvalidReasoningEffort
-                .required(Some(run), "reasoning_effort_supported")
-        );
-    }
+    validate_effort(run, provider, effort)?;
     let tx = db.transaction()?;
     let raw: String = tx
         .query_row(
@@ -148,7 +182,7 @@ pub fn set<'a>(
     );
 
     let previous = explicit(&tx, run, role, provider_id)?;
-    let previous_effort = reasoning_effort(&tx, run, role, provider_id)?;
+    let previous_effort = explicit_effort(&tx, run, role, provider_id)?;
     let mut receipt = ModelReceipt {
         role,
         provider,
@@ -187,7 +221,7 @@ pub(crate) fn write_selection(
             DomainRefusalCode::ModelProfileRequired.required(Some(run), "active_profile_exists")
         })?;
     let previous = explicit(tx, run, role, provider_id)?;
-    let previous_effort = reasoning_effort(tx, run, role, provider_id)?;
+    let previous_effort = explicit_effort(tx, run, role, provider_id)?;
     match model {
         Some(model) => {
             tx.execute(
@@ -236,6 +270,51 @@ pub(crate) fn write_selection(
     )
 }
 
+pub(crate) fn apply_initial_side_models(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    provider: Provider,
+    bindings: &[SideModelBinding],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for binding in bindings {
+        let role = match &binding.scope {
+            SideModelScope::AllSideAgents => "side",
+            SideModelScope::Role { name } if SIDE_AGENT_ROLES.contains(&name.as_str()) => name,
+            SideModelScope::Role { .. } => {
+                return Err(DomainRefusalCode::InvalidModelRole
+                    .required(Some(run), "initial_side_model_role_supported")
+                    .into());
+            }
+        };
+        ensure!(
+            seen.insert(role),
+            DomainRefusalCode::InvalidModelRole.required(Some(run), "initial_side_model_role_unique")
+        );
+        ensure!(
+            binding.provider == provider,
+            DomainRefusalCode::ModelProviderMismatch.required(Some(run), "provider_matches_role")
+        );
+        validate(run, provider, &binding.model)?;
+        validate_effort(run, provider, binding.effort.as_deref())?;
+        write_selection(tx, run, role, provider.id(), Some(&binding.model), binding.effort.as_deref())?;
+    }
+    Ok(())
+}
+
+fn validate_effort(run: &str, provider: Provider, effort: Option<&str>) -> Result<()> {
+    if let Some(level) = effort {
+        let supported = matches!(provider, Provider::ChatGptSubscription)
+            && CHATGPT_SUBSCRIPTION_EFFORTS.contains(&level);
+        ensure!(
+            supported,
+            DomainRefusalCode::InvalidReasoningEffort
+                .required(Some(run), "reasoning_effort_supported")
+        );
+    }
+    Ok(())
+}
+
 fn validate(run: &str, provider: Provider, model: &str) -> Result<()> {
     let valid = match provider {
         Provider::Retired => false,
@@ -259,7 +338,7 @@ fn explicit(db: &Connection, run: &str, role: &str, provider: &str) -> Result<Op
         .optional()?)
 }
 
-pub fn reasoning_effort(
+fn explicit_effort(
     db: &Connection,
     run: &str,
     role: &str,
@@ -272,6 +351,61 @@ pub fn reasoning_effort(
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// Resolve `(model, effort)` through one precedence chain: explicit role override,
+/// then the shared `side` (`AllSideAgents`) binding for side roles, then the provider default.
+/// Effort stays attached to the winning override so a role override never inherits `side`'s effort.
+pub(crate) fn resolve_binding(
+    db: &Connection,
+    run: &str,
+    role: &str,
+    provider: &str,
+) -> Result<ResolvedModelBinding> {
+    let Some(default) = default_model(provider)? else {
+        return Ok(ResolvedModelBinding {
+            model: None,
+            effort: None,
+            scope: None,
+        });
+    };
+    if let Some(model) = explicit(db, run, role, provider)? {
+        let scope = if role == "side" {
+            SideModelScope::AllSideAgents
+        } else {
+            SideModelScope::Role {
+                name: role.to_owned(),
+            }
+        };
+        return Ok(ResolvedModelBinding {
+            model: Some(model),
+            effort: explicit_effort(db, run, role, provider)?,
+            scope: Some(scope),
+        });
+    }
+    if inherits_side_binding(db, run, role)?
+        && let Some(model) = explicit(db, run, "side", provider)?
+    {
+        return Ok(ResolvedModelBinding {
+            model: Some(model),
+            effort: explicit_effort(db, run, "side", provider)?,
+            scope: Some(SideModelScope::AllSideAgents),
+        });
+    }
+    Ok(ResolvedModelBinding {
+        model: Some(default.to_owned()),
+        effort: None,
+        scope: None,
+    })
+}
+
+pub fn reasoning_effort(
+    db: &Connection,
+    run: &str,
+    role: &str,
+    provider: &str,
+) -> Result<Option<String>> {
+    Ok(resolve_binding(db, run, role, provider)?.effort)
 }
 
 #[derive(Serialize)]
@@ -378,12 +512,7 @@ fn default_model(provider: &str) -> Result<Option<&'static str>> {
 }
 
 pub fn selected(db: &Connection, run: &str, role: &str, provider: &str) -> Result<Option<String>> {
-    let Some(default) = default_model(provider)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        explicit(db, run, role, provider)?.unwrap_or_else(|| default.to_owned()),
-    ))
+    Ok(resolve_binding(db, run, role, provider)?.model)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -456,32 +585,33 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
          AND json_extract(input,'$[1]') IN ('core','side_agent','subagent','swarm','workflow','worker') ORDER BY opened",
     )?;
     let mut roles = vec!["core".to_owned(), "side".to_owned()];
+    if let Some(set) = crate::profile_agents::store::active(db, run)? {
+        roles.extend(set.agents.into_iter().filter_map(|agent| {
+            (agent.enabled && agent.role == crate::profile_agents::RoleClass::Side)
+                .then_some(agent.name)
+        }));
+    }
     for row in query.query_map(params![run, NodePhase::Open.as_str()], |row| {
         row.get::<_, String>(0)
     })? {
         roles.push(row?);
     }
-    for role in roles {
+    let mut seen = std::collections::HashSet::new();
+    for role in roles.into_iter().filter(|role| seen.insert(role.clone())) {
         let (provider, _) = profile.assignment(db, run, &role)?;
         let override_model = explicit(db, run, &role, provider)?;
-        let model = override_model
-            .as_deref()
-            .or(default_model(provider)?)
-            .ok_or_else(|| {
-                DomainRefusalCode::ModelTargetProviderRequired
-                    .required(Some(run), "model_target_exists")
-            })?;
-        let effort = if provider == "chatgpt-subscription" {
-            Some(reasoning_effort(db, run, &role, provider)?)
-        } else {
-            None
-        };
+        let resolved = resolve_binding(db, run, &role, provider)?;
+        let model = resolved.model.ok_or_else(|| {
+            DomainRefusalCode::ModelTargetProviderRequired
+                .required(Some(run), "model_target_exists")
+        })?;
+        let effort = (provider == "chatgpt-subscription").then_some(resolved.effort);
         snapshot.targets.push(ModelTarget {
-            service_tier: service_tier(db, run, &role, provider, Some(model))?,
+            service_tier: service_tier(db, run, &role, provider, Some(&model))?,
             effort,
             role: role.clone(),
             provider,
-            model: model.to_owned(),
+            model,
         });
         if let Some(model) = override_model {
             snapshot
@@ -572,6 +702,43 @@ mod tests {
             assert_eq!(default_core.effort, Some(None));
             let default_core_json = serde_json::to_value(default_core)?;
             assert_eq!(default_core_json.get("effort"), Some(&serde_json::Value::Null));
+
+            let mut side_profile = serde_json::to_value(&profile)?;
+            side_profile["side"] = serde_json::json!("chatgpt-subscription");
+            side_profile["subagents"] = serde_json::json!("on");
+            profiles::configure(
+                &mut db,
+                run,
+                serde_json::from_value(side_profile.clone())?,
+                None,
+            )?;
+            let side_profile: Profile = serde_json::from_value(side_profile)?;
+            {
+                let tx = db.transaction()?;
+                crate::wakes::policy::start(&tx, run, 0)?;
+                tx.commit()?;
+            }
+            for (role, effort) in [("manager", "high"), ("visualizer", "low")] {
+                set(
+                    &mut db,
+                    run,
+                    role,
+                    Provider::ChatGptSubscription,
+                    Some("gpt-6.2-sol"),
+                    Some(effort),
+                )?;
+            }
+            let snapshot = snapshot(&db, run, Some(&side_profile))?;
+            for (role, effort) in [("manager", "high"), ("visualizer", "low")] {
+                let mut targets = snapshot.targets.iter().filter(|target| target.role == role);
+                let target = targets.next().context("profile agent target missing")?;
+                assert_eq!(target.model, "gpt-6.2-sol");
+                assert_eq!(
+                    target.effort.as_ref().and_then(|level| level.as_deref()),
+                    Some(effort),
+                );
+                assert!(targets.next().is_none());
+            }
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&dir);

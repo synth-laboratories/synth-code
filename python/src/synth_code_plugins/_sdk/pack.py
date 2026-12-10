@@ -60,11 +60,17 @@ class Pack:
         ):
             raise ValueError(f"Source {source} is outside {self.manifest.id}")
         live = reply["live"]
-        fact = (
-            reply.get("facts", {}).get("state", {}).get("fact", {}).get("payload", {})
-        )
+        fact_entry = reply.get("facts", {}).get("state", {})
+        fact_seq = fact_entry.get("seq")
+        fact = fact_entry.get("fact", {}).get("payload", {})
         frame = live.get("streams", {}).get("status", {}).get("payload", {})
-        result = {"source": source, "state": live["health"], "data": fact | frame}
+        frame_seq = frame.get("observed_fact_seq") if isinstance(frame, dict) else None
+        merged = (
+            frame | fact
+            if fact and type(fact_seq) is int and type(frame_seq) is int and frame_seq < fact_seq
+            else fact | frame
+        )
+        result = {"source": source, "state": live["health"], "data": merged}
         tool = self.manifest.tool
         assert tool is not None
         status = next(verb for verb in tool.verbs if verb.id == "status")
@@ -169,10 +175,12 @@ class SourcePublisher:
         self.identity = identity or source
         self.catalog = SchemaCatalog(pack.manifest.id, pack.schemas)
         self.registration = None
+        self.generation: int | None = None
         self.anchor = anchor
         self.bound_job: str | None = None
         self.job_key: str | None = None
         self.latest_revision: int | None = None
+        self.last_health: Health | None = None
         self._lifecycle = PluginLifecycle()
         self._lifecycle.advance(Action.VALIDATE)
 
@@ -243,13 +251,23 @@ class SourcePublisher:
         if not isinstance(reply, dict) or type(reply.get("seq")) is not int:
             raise ValueError(f"Invalid registration receipt for {self.identity}")
         self.registration = reply["seq"]
+        generation = reply.get("generation")
+        if generation is not None:
+            if type(generation) is not int or generation < 1:
+                raise ValueError(f"Invalid registration generation for {self.identity}")
+            self.generation = generation
         if self._lifecycle.permits(Action.ACTIVATE):
             self._lifecycle.advance(Action.ACTIVATE)
         return self.registration
 
+    @property
+    def _generation_field(self) -> JsonObject:
+        return {} if self.generation is None else {"generation": self.generation}
+
     def unmount(self) -> None:
         self._lifecycle.advance(Action.UNMOUNT)
         self.registration = None
+        self.generation = None
 
     def _required_registration(self) -> int:
         if self.registration is None or not self._lifecycle.serving:
@@ -346,6 +364,7 @@ class SourcePublisher:
         return self.gateway.send(
             "source.frame",
             **self.binding,
+            **self._generation_field,
             stream="status",
             frame={"mode": "latest_value", "revision": revision, "payload": payload},
         )
@@ -357,13 +376,17 @@ class SourcePublisher:
         return self.gateway.send(
             "source.frame",
             **self.binding,
+            **self._generation_field,
             stream="logs",
             frame={"mode": "offset_append", "offset": offset, "payload": text},
         )
 
     def health(self, state: Health) -> object:
         self._required_registration()
-        reply = self.gateway.send("source.health", **self.binding, state=state.value)
+        reply = self.gateway.send(
+            "source.health", **self.binding, **self._generation_field, state=state.value
+        )
+        self.last_health = state
         self._lifecycle.observe_health(degraded=state is not Health.CONNECTED)
         return reply
 

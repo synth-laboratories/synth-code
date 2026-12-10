@@ -22,6 +22,10 @@ bounds = {max_payload_bytes = 32768}
 id = "containers-panel"
 sources = ["containers"]
 
+[[cursors]]
+id = "rollout"
+schema_ref = "rollout-key"
+
 [[views]]
 id = "containers-pill"
 panel = "containers-panel"
@@ -33,6 +37,13 @@ id = "containers-status"
 panel = "containers-panel"
 density = "full"
 primitive = "metrics"
+
+[[views]]
+id = "containers-overview"
+panel = "containers-panel"
+emits = ["rollout"]
+density = "full"
+primitive = "card"
 
 [tool]
 name = "containers_manage"

@@ -222,10 +222,6 @@ pub(crate) async fn resume_step_turn<J: StepJournal, T: StepTransport>(
     }
 }
 
-/// Worker slots a resumed turn may take: the node-wide cap `input_queue::claim`
-/// enforces. A parked turn holds no worker, so resuming must find one free.
-const RESUME_WORKER_LIMIT: u32 = 8;
-
 /// How often a resume waiting on worker capacity rechecks.
 const RESUME_CAPACITY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -260,6 +256,8 @@ async fn claim_resume<J: StepJournal>(
             if phase.as_deref() != Some(JobPhase::AwaitingApproval.as_str()) {
                 return Ok(ResumeClaim::NotParked);
             }
+            let slot_class = crate::roles::turn_slot_class(&tx, &owned_run, &owned_turn)?;
+            let worker_limit = crate::temper_config::load(&tx)?.limits().worker_limit_for(slot_class);
             let active_workers: u32 = tx.query_row(
                 &format!(
                     "SELECT count(*) FROM jobs WHERE phase IN ({})",
@@ -268,7 +266,7 @@ async fn claim_resume<J: StepJournal>(
                 [],
                 |row| row.get(0),
             )?;
-            if active_workers >= RESUME_WORKER_LIMIT {
+            if active_workers >= worker_limit {
                 return Ok(ResumeClaim::AtCapacity);
             }
             let owned = rebuild(&tx, &owned_run, &owned_turn)?;
