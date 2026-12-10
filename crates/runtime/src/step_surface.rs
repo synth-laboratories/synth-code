@@ -131,9 +131,12 @@ pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Resul
         )
         .with_context(|| format!("step_turn_rebuild_missing_turn: {run}/{turn}"))?;
     let provider = crate::roles::DispatchProvider::from_assignment(&provider_raw)?;
-    let model = crate::models::selected(db, run, &actor, provider.id())?
-        .unwrap_or_else(|| crate::step_receipt::STEP_MODEL.to_owned());
-    let effort = crate::models::reasoning_effort(db, run, &actor, provider.id())?;
+    let binding = crate::models::resolve_binding(db, run, &actor, provider.id())?;
+    let model = binding.model.ok_or_else(|| {
+        crate::domain_refusal::DomainRefusalCode::ModelTargetProviderRequired
+            .required(Some(run), "step_model_required")
+    })?;
+    let effort = binding.effort;
     let role = run_step_role(db, run, &actor)?;
     let body: Vec<u8> = db
         .query_row(
@@ -219,10 +222,12 @@ pub(crate) async fn run_steps<T: StepTransport>(
         .journal
         .transact(move |db| {
             let instructions = crate::turn_context::docs::instructions(db, &run, &id, role)?;
-            let model = crate::models::selected(db, &run, &actor, provider.id())?
-                .unwrap_or_else(|| crate::step_receipt::STEP_MODEL.to_owned());
-            let effort = crate::models::reasoning_effort(db, &run, &actor, provider.id())?;
-            Ok((instructions, model, effort))
+            let binding = crate::models::resolve_binding(db, &run, &actor, provider.id())?;
+            let model = binding.model.ok_or_else(|| {
+                crate::domain_refusal::DomainRefusalCode::ModelTargetProviderRequired
+                    .required(Some(&run), "step_model_required")
+            })?;
+            Ok((instructions, model, binding.effort))
         })
         .await?;
     let owned = step_turn_with(

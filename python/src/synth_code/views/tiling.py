@@ -130,16 +130,17 @@ class Router:
                 continue
             requested = Density.COMPACT if fallback else mount.density
             profile = _density(self._tiling, slot, Extent(extent.columns, available), requested)
-            # A scoped Rex pane has an explicit, exclusive extent. Shared
-            # layouts still budget rows per mount to keep their siblings visible.
             limit = _DENSITY_ROWS[profile]
             if reflow and mount.view_id == "glyph-job" and profile is Density.COMPACT:
                 limit = 2
-            if profile is Density.FULL:
-                if mount.full_rows is not None:
-                    limit = mount.full_rows
-                elif dedicated_rex:
-                    limit = _MAX_DEDICATED_REX_ROWS
+            # Narrow dedicated inspectors keep their explicit vertical budget.
+            # Shared layouts still reserve room for sibling mounts.
+            if mount.full_rows is not None and (
+                profile is Density.FULL or (dedicated_rex and requested is Density.FULL)
+            ):
+                limit = mount.full_rows
+            elif profile is Density.FULL and dedicated_rex:
+                limit = _MAX_DEDICATED_REX_ROWS
             rows = min(available, limit)
             self._used[slot] += rows
             return Placement(slot, used, extent.columns, rows, profile)

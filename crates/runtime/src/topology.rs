@@ -3,10 +3,11 @@ use crate::domain_refusal::DomainRefusalCode;
 use crate::journal::identifier;
 use crate::turn_actor::JobPhase;
 use anyhow::{Context, Result, bail, ensure};
+use engine_core::lifecycle::CancelReason;
 use engine_core::lifecycle::Job as JobLifecycle;
 use engine_core::lifecycle::Wake as WakeLifecycle;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::de::value::{Error as LabelError, StringDeserializer};
+use serde::de::value::{Error as LabelError, StrDeserializer, StringDeserializer};
 use serde_json::json;
 
 use crate::journal::append_explicit;
@@ -52,6 +53,194 @@ enum NodeClass {
 
 const ACTIVE_NODES_MAX: usize = 16;
 const SNAPSHOT_GOAL_BYTES_MAX: usize = 512;
+const NODE_LOCATOR_BYTES_MAX: usize = 96;
+
+/// Typed terminal settlement cause projected from a node's linked `turn.finished` receipt so
+/// deadline expirations stay distinct from user cancellations while preserving `AgentStatus`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettlementCause {
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    RunCancelled,
+    Replaced,
+    BudgetExceeded,
+    DaemonRestarted,
+    Unknown,
+}
+
+impl SettlementCause {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Done",
+            Self::Failed => "Failed",
+            Self::TimedOut => "Timed out",
+            Self::Cancelled => "Cancelled",
+            Self::RunCancelled => "Run closed",
+            Self::Replaced => "Superseded",
+            Self::BudgetExceeded => "Budget exceeded",
+            Self::DaemonRestarted => "Restarted",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    const fn from_cancel_reason(reason: CancelReason) -> Self {
+        match reason {
+            CancelReason::Deadline => Self::TimedOut,
+            CancelReason::User => Self::Cancelled,
+            CancelReason::RunCancel => Self::RunCancelled,
+            CancelReason::Replaced => Self::Replaced,
+            CancelReason::Budget => Self::BudgetExceeded,
+            CancelReason::DaemonRestart => Self::DaemonRestarted,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct NodeStatusPayload<'a> {
+    node: &'a str,
+    status: AgentStatus,
+    turn: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_cause: Option<SettlementCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_label: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct NodeClosedPayload<'a> {
+    node: &'a str,
+    status: AgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<&'a str>,
+    settlement_cause: SettlementCause,
+    status_label: &'static str,
+    summary: &'a str,
+}
+
+/// Resolve a terminal node's typed settlement cause from its linked `turn.finished` fact.
+pub(crate) fn turn_settlement_cause(
+    db: &Connection,
+    run: &str,
+    turn: Option<&str>,
+    cause_seq: Option<i64>,
+    outcome: AgentStatus,
+) -> Result<SettlementCause> {
+    #[derive(Deserialize)]
+    struct FinishedEnvelope {
+        outcome: FinishedOutcome,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum FinishedOutcome {
+        Completed,
+        Failed,
+        Cancelled { reason: CancelReason },
+    }
+    let by_seq = match cause_seq {
+        Some(seq) => db
+            .query_row(
+                "SELECT payload FROM events WHERE run=?1 AND seq=?2 AND kind='turn.finished'",
+                params![run, seq],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let raw = match (by_seq, turn) {
+        (Some(payload), _) => Some(payload),
+        (None, Some(turn_id)) => db
+            .query_row(
+                "SELECT e.payload FROM events e
+                 JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
+                 WHERE e.run=?1 AND e.kind='turn.finished' AND m.turn=?2
+                 ORDER BY e.seq DESC LIMIT 1",
+                params![run, turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        (None, None) => None,
+    };
+    if let Some(payload) = raw
+        && let Ok(parsed) = serde_json::from_str::<FinishedEnvelope>(&payload)
+    {
+        return Ok(match parsed.outcome {
+            FinishedOutcome::Completed => SettlementCause::Completed,
+            FinishedOutcome::Failed => SettlementCause::Failed,
+            FinishedOutcome::Cancelled { reason } => SettlementCause::from_cancel_reason(reason),
+        });
+    }
+    Ok(match outcome {
+        AgentStatus::Completed => SettlementCause::Completed,
+        AgentStatus::Errored => SettlementCause::Failed,
+        AgentStatus::Shutdown if turn.is_none() => SettlementCause::Cancelled,
+        AgentStatus::Shutdown
+        | AgentStatus::Interrupted
+        | AgentStatus::PendingInit
+        | AgentStatus::Running => SettlementCause::Unknown,
+    })
+}
+
+/// Resolve the optional terminal settlement cause for a projected delegation node row,
+/// honoring any persisted `settlement_cause` and falling back to the linked `turn.finished` fact
+/// for legacy closed receipts.
+pub(crate) fn resolve_node_settlement(
+    db: &Connection,
+    run: &str,
+    status: AgentStatus,
+    turn: Option<&str>,
+    stored_cause: Option<&str>,
+) -> Result<Option<SettlementCause>> {
+    if !matches!(
+        status,
+        AgentStatus::Completed | AgentStatus::Errored | AgentStatus::Shutdown
+    ) {
+        return Ok(None);
+    }
+    if let Some(raw) = stored_cause
+        && let Ok(parsed) = SettlementCause::deserialize(StrDeserializer::<LabelError>::new(raw))
+    {
+        return Ok(Some(parsed));
+    }
+    Ok(Some(turn_settlement_cause(db, run, turn, None, status)?))
+}
+
+fn bounded_node_locator(node_id: &str) -> String {
+    let sanitized: String = node_id
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .collect();
+    if sanitized.len() <= NODE_LOCATOR_BYTES_MAX {
+        return sanitized;
+    }
+    let end = sanitized.floor_char_boundary(NODE_LOCATOR_BYTES_MAX);
+    sanitized[..end].to_owned()
+}
+
+/// Bounded refusal diagnostic naming the colliding assignment ordinal, node id, and atomic rollback.
+pub(crate) fn identity_conflict_cause(node_id: &str, index: usize) -> String {
+    let bounded = bounded_node_locator(node_id);
+    format!("assignment[{index}] node_id={bounded} already exists; atomic_rollback=true")
+}
+
+fn identity_conflict_refusal(
+    run: &str,
+    node_id: &str,
+    index: Option<usize>,
+) -> crate::fault::Refusal {
+    let actual = match index {
+        Some(ordinal) => identity_conflict_cause(node_id, ordinal),
+        None => format!("node_id={}", bounded_node_locator(node_id)),
+    };
+    DomainRefusalCode::NodeIdentityConflict.check(
+        Some(run),
+        "node_matches_previous",
+        crate::fault::CheckValue::Text("unique_node_id".to_owned()),
+        crate::fault::CheckValue::Text(actual),
+    )
+}
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ActiveNodes {
@@ -172,6 +361,7 @@ pub(crate) struct DelegatedBy<'a> {
     pub parent_tool_id: Option<&'a str>,
     pub cause: i64,
     pub profile: &'a str,
+    pub index: usize,
 }
 
 #[derive(Serialize)]
@@ -248,7 +438,7 @@ fn open(
     {
         ensure!(
             original == input && !delegated && by.is_none(),
-            DomainRefusalCode::NodeIdentityConflict.required(Some(run), "node_matches_previous")
+            identity_conflict_refusal(run, id, by.map(|tool| tool.index))
         );
         return Ok(OpenedNode { seq, id: id.into(), turn: None });
     }
@@ -360,12 +550,31 @@ pub(crate) fn status(
     turn: Option<&str>,
     status: AgentStatus,
 ) -> Result<i64> {
+    status_with_settlement(tx, run, id, seq, turn, status, None)
+}
+
+fn status_with_settlement(
+    tx: &Transaction,
+    run: &str,
+    id: &str,
+    seq: i64,
+    turn: Option<&str>,
+    status: AgentStatus,
+    settlement_cause: Option<SettlementCause>,
+) -> Result<i64> {
+    let payload = NodeStatusPayload {
+        node: id,
+        status,
+        turn,
+        settlement_cause,
+        status_label: settlement_cause.map(SettlementCause::label),
+    };
     let changed = append_explicit(
         tx,
         run,
         "node.status",
         seq,
-        json!({"node":id,"status":status,"turn":turn}),
+        payload,
         FactMetadata {
             actor: ActorRef::Engine,
             cause: turn.map_or(CauseRef::Node(id), CauseRef::Turn),
@@ -410,8 +619,9 @@ pub(crate) fn turn_settled(
     )?;
     if delegated {
         let text = crate::delegation::bounded(final_text.unwrap_or_default());
+        let settlement = turn_settlement_cause(tx, run, Some(turn), Some(seq), outcome)?;
         close_fact(tx, run, role, seq, Some(turn), outcome, &text)?;
-        crate::delegation::report_settled(tx, run, role, seq, outcome, &text)?;
+        crate::delegation::report_settled(tx, run, role, Some(turn), seq, outcome, settlement, &text)?;
     } else {
         let status_after_turn = if outcome == AgentStatus::Shutdown {
             AgentStatus::Interrupted
@@ -482,13 +692,22 @@ pub(crate) fn close_fact(
             WakeLifecycle::Blocked.phase()
         ],
     )?;
-    let status = status(tx, run, id, cause, turn, outcome)?;
+    let settlement = turn_settlement_cause(tx, run, turn, Some(cause), outcome)?;
+    let status = status_with_settlement(tx, run, id, cause, turn, outcome, Some(settlement))?;
+    let closed_payload = NodeClosedPayload {
+        node: id,
+        status: outcome,
+        turn,
+        settlement_cause: settlement,
+        status_label: settlement.label(),
+        summary: result,
+    };
     let seq = append_explicit(
         tx,
         run,
         "node.closed",
         status,
-        json!({"node":id,"status":outcome,"summary":result}),
+        closed_payload,
         FactMetadata {
             actor: ActorRef::Engine,
             cause: turn.map_or(CauseRef::Node(id), CauseRef::Turn),

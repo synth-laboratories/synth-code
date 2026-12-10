@@ -26,12 +26,14 @@ use serde_json::json;
 use crate::{
     advice::{facts::wake_schedule, jobs},
     domain_refusal::DomainRefusalCode as Code,
+    effect_refusal::EffectRefusal,
+    fault::{Refusal, RefusalCode},
     journal::append_explicit,
     node_actor::{MailboxMessage, NodeActor},
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
     temper_config::{self, RoleClass},
-    tool_registry::{StepContext, ToolCall, ToolDispatch, complete},
-    topology::{self, AgentStatus, DelegatedBy, NodePhase},
+    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused_with},
+    topology::{self, AgentStatus, DelegatedBy, NodePhase, SettlementCause},
 };
 
 /// A node result and a mailbox message are both bounded at 2048 bytes.
@@ -58,6 +60,32 @@ struct Assignment {
 #[derive(Serialize)]
 struct DelegateOutput {
     assignments: Vec<topology::OpenedNode>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CompletedResult {
+    node: String,
+    result: String,
+}
+
+/// Recover one batch of completed results for a new owner turn. Pending reports
+/// still arrive through the inbox, including when their delivery spans steps.
+pub(crate) fn recent_completed_results(tx: &Transaction, run: &str, parent: &str) -> Result<Vec<CompletedResult>> {
+    let mut statement = tx.prepare(
+        "SELECT n.id,n.result FROM nodes n JOIN node_assignments a ON a.run=n.run AND a.node=n.id
+         WHERE n.run=?1 AND n.parent=?2 AND n.state=?3 AND n.result<>''
+           AND NOT EXISTS (
+             SELECT 1 FROM inbox i JOIN events e ON e.run=i.run AND e.seq=i.seq
+             WHERE i.run=n.run AND i.recipient=n.parent AND i.consumed IS NULL
+               AND e.kind='agent.message' AND json_extract(e.payload,'$.from')=n.id
+           )
+         ORDER BY n.opened DESC LIMIT ?4",
+    )?;
+    Ok(statement
+        .query_map(params![run, parent, NodePhase::Complete.as_str(), BATCH_MAX], |row| {
+            Ok(CompletedResult { node: row.get(0)?, result: row.get(1)? })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Open one subagent per assignment under the calling agent, within the operator's limits.
@@ -118,28 +146,49 @@ pub(crate) fn delegate(
         params![run, step.turn],
         |row| row.get(0),
     )?;
-    let by = DelegatedBy {
+    let base_by = DelegatedBy {
         turn: step.turn,
         tool_id: call.call_id,
         parent_tool_id: None,
         cause: step.cause,
         profile: &profile,
+        index: 0,
     };
     tx.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
-    let opened = args
-        .assignments
-        .iter()
-        .map(|a| topology::delegate(tx, run, step.actor, &a.id, &a.goal, by))
-        .collect::<Result<Vec<_>>>();
-    match opened {
-        Ok(assignments) => {
+    let mut assignments = Vec::with_capacity(args.assignments.len());
+    let mut failure = None;
+    for (index, assignment) in args.assignments.iter().enumerate() {
+        let by = DelegatedBy { index, ..base_by };
+        match topology::delegate(tx, run, step.actor, &assignment.id, &assignment.goal, by) {
+            Ok(opened) => assignments.push(opened),
+            Err(error) => {
+                failure = Some((index, assignment.id.as_str(), error));
+                break;
+            }
+        }
+    }
+    match failure {
+        None => {
             tx.execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
             complete(&DelegateOutput { assignments })
         }
-        Err(error) => {
+        Some((index, node_id, error)) => {
             // Keep the cause: a failed rollback is context, not the error the caller sees.
             if let Err(rollback) = tx.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}")) {
                 return Err(error.context(format!("delegate_rollback_failed: {rollback}")));
+            }
+            if error
+                .downcast_ref::<Refusal>()
+                .is_some_and(|refusal| refusal.code == RefusalCode::Domain(Code::NodeIdentityConflict))
+            {
+                return Ok(refused_with(
+                    ToolRefusalCode::Domain(Code::NodeIdentityConflict),
+                    EffectRefusal {
+                        code: Code::NodeIdentityConflict.name().to_owned(),
+                        stage: "delegate_subagents".to_owned(),
+                        cause: topology::identity_conflict_cause(node_id, index),
+                    },
+                ));
             }
             Err(error)
         }
@@ -175,8 +224,10 @@ pub(crate) fn report_settled(
     tx: &Transaction,
     run: &str,
     node: &str,
+    turn: Option<&str>,
     seq: i64,
     outcome: AgentStatus,
+    settlement: SettlementCause,
     result: &str,
 ) -> Result<()> {
     let parent: String =
@@ -184,14 +235,30 @@ pub(crate) fn report_settled(
     if parent == "side" || (parent != "core" && !is_open(tx, run, &parent)?) {
         return Ok(());
     }
-    let text = bounded(&format!("Subagent {node} {}: {result}", outcome.as_str()));
+    let status_word = if settlement == SettlementCause::TimedOut {
+        "timed_out"
+    } else {
+        outcome.as_str()
+    };
+    let text = bounded(&format!("Subagent {node} {status_word}: {result}"));
+    let mut payload = json!({
+        "from": node,
+        "to": parent,
+        "summary": text,
+        "mode": "queue",
+        "settlement_cause": settlement,
+        "status_label": settlement.label(),
+    });
+    if let Some(turn_id) = turn {
+        payload["turn"] = json!(turn_id);
+    }
     crate::messaging::checked(tx, run, node, seq, || {
         let message = append_explicit(
             tx,
             run,
             "agent.message",
             seq,
-            json!({"from":node,"to":parent,"summary":text,"mode":"queue"}),
+            payload,
             FactMetadata {
                 actor: ActorRef::Agent(node),
                 cause: CauseRef::Node(node),
@@ -222,8 +289,12 @@ pub(crate) fn report_closed(tx: &Transaction, run: &str, node: &str, seq: i64, c
         return Ok(());
     }
     if cancel || result.is_empty() {
-        let outcome = if cancel { AgentStatus::Shutdown } else { AgentStatus::Completed };
-        return report_settled(tx, run, node, seq, outcome, result);
+        let (outcome, settlement) = if cancel {
+            (AgentStatus::Shutdown, SettlementCause::Cancelled)
+        } else {
+            (AgentStatus::Completed, SettlementCause::Completed)
+        };
+        return report_settled(tx, run, node, None, seq, outcome, settlement, result);
     }
     let parent: String =
         tx.query_row("SELECT parent FROM nodes WHERE run=? AND id=?", params![run, node], |row| row.get(0))?;

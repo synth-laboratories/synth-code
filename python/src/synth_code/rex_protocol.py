@@ -8,11 +8,44 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 
 from .limits import LIMITS
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
 _STATES = {"idle", "working", "blocked", "done", "error", "clear"}
+
+
+class RexProtocolRefused(ValueError):
+    """Fail-closed typed refusal when Rex terminal status/resume transport is unsupported."""
+
+    def __init__(self, code: str, stage: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.stage = stage
+
+    def payload(self) -> dict[str, str]:
+        return {"service": "rex", "stage": self.stage, "code": self.code, "detail": str(self)}
+
+
+def validate_unix_endpoint(server: object) -> str:
+    """Validate an explicit isolated `unix://<socket-path>` Rex server endpoint."""
+    if type(server) is not str or not server.startswith("unix://"):
+        raise RexProtocolRefused(
+            "invalid_rex_endpoint",
+            "connect",
+            "Explicit Rex server endpoint must use a unix://<socket-path> URI.",
+        )
+    socket_path = server.removeprefix("unix://")
+    if not socket_path or any(
+        ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in server
+    ):
+        raise RexProtocolRefused(
+            "invalid_rex_endpoint",
+            "connect",
+            "Explicit Rex server endpoint must name a valid unix://<socket-path> without whitespace or control chars.",
+        )
+    return server
 
 
 def _text(value, maximum):
@@ -102,25 +135,55 @@ def decode_resume_run(parts):
 
 
 class ProgramStatus:
-    def __init__(self, stream):
+    def __init__(self, stream, *, server: str | None = None):
         self.stream = stream
         self.previous = {}
+        self.server = server
 
     @classmethod
-    def connect(cls, client):
-        if (
-            sys.platform != "darwin"
-            or os.environ.get("TERM_PROGRAM") != "rex"
-            or not os.environ.get("REX_BLOCK")
-            or not sys.stdout.isatty()
-        ):
+    def connect(
+        cls,
+        client,
+        *,
+        server: str | None = None,
+        platform: str | None = None,
+        environ: Mapping[str, str] | None = None,
+        stream=None,
+        is_tty: bool | None = None,
+    ):
+        env = os.environ if environ is None else environ
+        target_platform = sys.platform if platform is None else platform
+        out = sys.stdout if stream is None else stream
+        tty = out.isatty() if is_tty is None else is_tty
+        endpoint = None if server is None else validate_unix_endpoint(server)
+        in_rex = env.get("TERM_PROGRAM") == "rex" and bool(env.get("REX_BLOCK"))
+        if target_platform != "darwin":
+            if endpoint is not None:
+                if not target_platform.startswith("linux"):
+                    raise RexProtocolRefused(
+                        "unsupported_platform",
+                        "connect",
+                        f"Rex status and resume require macOS or Linux with an explicit unix:// endpoint via --rex-server (got {target_platform}).",
+                    )
+                if not tty:
+                    return None
+            elif in_rex or env.get("OSC7577_TOKEN"):
+                raise RexProtocolRefused(
+                    "unsupported_platform",
+                    "connect",
+                    "Ambient desktop Rex resume requires macOS; on non-macOS hosts pass an explicit isolated unix:// endpoint via --rex-server (or server=).",
+                )
+            else:
+                return None
+        elif not in_rex or not tty:
             return None
-        feed = cls(sys.stdout)
-        token = os.environ.get("OSC7577_TOKEN")
+        feed = cls(out, server=endpoint)
+        token = env.get("OSC7577_TOKEN")
         if token:
             try:
                 argv = [
                     "synth-code",
+                    *(("--rex-server", endpoint) if endpoint is not None else ()),
                     "--state",
                     str(client.state.resolve()),
                     *resume_run_args(client.run),

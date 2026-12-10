@@ -291,7 +291,7 @@ pub(crate) fn record_workspace_tools_started(
         let (kind, target) = match call.name.as_str() {
             "read_file" | "count_bytes" => ("read", call.name.as_str()),
             "create_file" | "replace_file" => ("patch", call.name.as_str()),
-            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "enable_pack" => {
+            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare" | "enable_pack" | "script_launch" => {
                 ("command", call.name.as_str())
             }
             name if crate::mcp_bridge::is_bridge_tool(name) => { // lane:mcpbridge
@@ -301,10 +301,9 @@ pub(crate) fn record_workspace_tools_started(
                 }
                 continue;
             }
-            name => match crate::research_actions::skill(name) {
-                Some((skill, _)) => ("read", skill),
-                None => continue,
-            },
+            crate::guides::TOOL => ("read", crate::guides::transcript_target(&call.arguments)),
+            crate::script_launch::CREDENTIAL_LIST | crate::script_result::TOOL => ("read", call.name.as_str()), // lane:scriptlaunch
+            _ => continue,
         };
         // Older providers may use a call identity the transcript cannot display.
         // Leave the step receipt and dispatch unchanged in that case.
@@ -404,6 +403,9 @@ fn classify_workspace_refusal(
         Some("target_revision_conflict") => {
             (ToolOutcome::Failed, "File changed since last read".to_owned())
         }
+        Some("recorded_revision_unavailable") => {
+            (ToolOutcome::Failed, "File revision is unavailable in this run".to_owned())
+        }
         Some("edit_too_large") => {
             (ToolOutcome::Failed, "File edit exceeds size limit".to_owned())
         }
@@ -435,6 +437,68 @@ fn classify_workspace_refusal(
     }
 }
 
+#[derive(Deserialize)]
+struct PriorToolFinish {
+    #[serde(default)]
+    inferred: bool,
+    outcome: Option<String>,
+}
+
+/// True only when an aborted/crashed turn already closed this workspace tool with an inferred
+/// `tool.finished` (`incomplete` or `cancelled`, `SYN-6539`). Any non-inferred finish, active job,
+/// or missing `turn.finished` returns `false` so `TurnFacts::adapter_update` fails closed.
+fn already_inferred_finished_on_aborted_turn(
+    tx: &Transaction,
+    key: &StepKey<'_>,
+    reservation: i64,
+    call_id: &str,
+) -> Result<bool> {
+    let latest: Option<(String, String)> = tx
+        .query_row(
+            "SELECT kind, payload FROM events
+             WHERE run=?1 AND cause=?2 AND kind IN ('tool.started','tool.finished')
+             AND json_extract(payload,'$.tool_id')=?3
+             ORDER BY seq DESC LIMIT 1",
+            params![key.run, reservation, call_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, payload)) = latest else {
+        return Ok(false);
+    };
+    if kind != "tool.finished" {
+        return Ok(false);
+    }
+    let prior: PriorToolFinish = serde_json::from_str(&payload)?;
+    if !prior.inferred || !matches!(prior.outcome.as_deref(), Some("incomplete" | "cancelled")) {
+        return Ok(false);
+    }
+    let phase: Option<String> = tx
+        .query_row(
+            "SELECT phase FROM jobs WHERE run=?1 AND id=?2",
+            params![key.run, key.turn],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let aborted_job = matches!(
+        phase.as_deref().map(crate::turn_actor::JobPhase::from_storage).transpose()?,
+        Some(
+            crate::turn_actor::JobPhase::Unknown
+                | crate::turn_actor::JobPhase::Cancelled
+                | crate::turn_actor::JobPhase::Refused
+        )
+    );
+    if !aborted_job {
+        return Ok(false);
+    }
+    let turn_finished: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND cause=?2 AND kind='turn.finished')",
+        params![key.run, reservation],
+        |row| row.get(0),
+    )?;
+    Ok(turn_finished)
+}
+
 fn finish_workspace_tool(
     tx: &Transaction, key: &StepKey<'_>, call_id: &str, output_json: &str,
 ) -> Result<()> {
@@ -448,6 +512,9 @@ fn finish_workspace_tool(
     ).optional()?;
     // Journals written before tool history was added have no anchor for pending effects.
     let Some((reservation, start)) = start else { return Ok(()) };
+    if already_inferred_finished_on_aborted_turn(tx, key, reservation, call_id)? {
+        return Ok(());
+    }
     let start: WorkspaceToolStart = serde_json::from_str(&start)?;
     let mut tool = workspace_tool(call_id, &start.kind, &start.target);
     let (outcome, preview) = match serde_json::from_str(output_json)? {
@@ -1334,6 +1401,94 @@ mod tests {
                 ("c3".to_owned(), "failed".to_owned(), "Not a bounded regular file · src".to_owned()),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settle_is_idempotent_after_inferred_finish_on_aborted_turn_and_fails_closed_otherwise() -> Result<()> {
+        let setup = |label: &str, phase: &str, inferred: bool, outcome: &str, with_turn_finished: bool| -> Result<Journal> {
+            let mut j = journal(label)?;
+            let tx = j.db.transaction()?;
+            let calls = vec![call("c1", "glyph_mount")];
+            tx.execute(
+                "INSERT INTO jobs(run,id,seq,revision,provider,phase) VALUES(?1,?2,?3,'rev','chatgpt-subscription',?4)",
+                params![RUN, TURN, j.cause, phase],
+            )?;
+            answer(&tx, j.cause, 0, &calls)?;
+            record_workspace_tools_started(&tx, &key(0), "core", j.cause, &calls)?;
+            record_awaiting_approval(&tx, &key(0), "c1", "eff-1")?;
+            if inferred {
+                let facts = TurnFacts {
+                    tx: &tx,
+                    run: RUN,
+                    turn: TURN,
+                    reservation: j.cause,
+                    provider: "chatgpt-subscription",
+                    role: "core",
+                };
+                facts.close_open_tools(outcome == "cancelled")?;
+            } else {
+                let mut tool = workspace_tool("c1", "command", "glyph_mount");
+                tool.outcome = Some(ToolOutcome::Completed);
+                TurnFacts {
+                    tx: &tx,
+                    run: RUN,
+                    turn: TURN,
+                    reservation: j.cause,
+                    provider: "inkling-2-mini",
+                    role: "core",
+                }
+                .adapter_update(AdapterFact::ToolFinished(tool))?;
+            }
+            if with_turn_finished {
+                append_explicit(
+                    &tx,
+                    RUN,
+                    "turn.finished",
+                    j.cause,
+                    serde_json::json!({"outcome":{"kind":"failed"},"provider":"chatgpt-subscription","role":"core","message_ids":[]}),
+                    key(0).metadata(SubjectId::Turn(TURN)),
+                )?;
+            }
+            tx.commit()?;
+            Ok(j)
+        };
+
+        // Positive controls: inferred incomplete on unknown job, inferred cancelled on cancelled job.
+        for (label, phase, outcome) in [
+            ("unknown-incomplete", "unknown", "incomplete"),
+            ("cancelled-cancelled", "cancelled", "cancelled"),
+            ("refused-incomplete", "refused", "incomplete"),
+        ] {
+            let mut j = setup(label, phase, true, outcome, true)?;
+            let tx = j.db.transaction()?;
+            record_call_settled(&tx, &key(0), "c1", r#"{"status":"complete"}"#)?;
+            record_call_settled(&tx, &key(0), "c1", r#"{"status":"complete"}"#)?;
+            let finish_count: i64 = tx.query_row(
+                "SELECT count(*) FROM events WHERE run=? AND kind='tool.finished'",
+                [RUN],
+                |row| row.get(0),
+            )?;
+            assert_eq!(finish_count, 1, "{label} must not duplicate tool.finished");
+            tx.commit()?;
+        }
+
+        // Negative controls: genuinely corrupted states must still fail closed.
+        for (label, phase, inferred, outcome, with_turn_finished) in [
+            ("non-inferred-finish", "unknown", false, "completed", true),
+            ("active-awaiting-job", "awaiting_approval", true, "incomplete", true),
+            ("missing-turn-finished", "unknown", true, "incomplete", false),
+        ] {
+            let mut j = setup(label, phase, inferred, outcome, with_turn_finished)?;
+            let tx = j.db.transaction()?;
+            let Err(err) = record_call_settled(&tx, &key(0), "c1", r#"{"status":"complete"}"#) else {
+                anyhow::bail!("{label}: expected fail-closed refusal");
+            };
+            assert!(
+                err.to_string().contains("Tool refuses finish from finished"),
+                "{label}: unexpected error: {err}"
+            );
+        }
         Ok(())
     }
 }

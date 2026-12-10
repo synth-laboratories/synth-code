@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from .cells import cell_width, fit_cells, sanitize_text
 from .limits import LIMITS
 from .model_picker import configured_binding
+from .rex_panel_count import RexPanelStatus
 from .turn_status import IDLE, TurnStatus
 
 if TYPE_CHECKING:
@@ -145,9 +146,10 @@ class Footer:
     # advances on every frame even when no tokens arrive.
     status: TurnStatus = IDLE
     now: float = 0.0
+    rex_panels: int | RexPanelStatus | None = None
 
     @classmethod
-    def project(cls, profile, models, turn, workspace, accounting, *, status=IDLE, now=0.0):
+    def project(cls, profile, models, turn, workspace, accounting, *, status=IDLE, now=0.0, rex_panels=None):
         provider = profile.get("core") if profile else None
         configured_model, configured_effort, details = configured_binding("core", provider, models)
         if turn and turn["role"] == "core":
@@ -158,7 +160,7 @@ class Footer:
         permission = profile.get("permissions", "manual") if profile else None
         approval = {"manual": "Manual", "yolo": "YOLO"}.get(permission)
         folder = PurePath(workspace).name if workspace else None
-        return cls(model, effort, folder, approval, accounting, status, now)
+        return cls(model, effort, folder, approval, accounting, status, now, rex_panels)
 
     def fit(self, width: int) -> str:
         label = self.status.label(self.now)
@@ -176,8 +178,18 @@ class Footer:
         # route, so the footer shows nothing rather than an alarming "unavailable".
         facts = tuple(cell for cell in (_lease_cell(self.accounting), _quota_cell(self.accounting.quota))
                       if cell is not None)
-        wide = (approval, *(cell.wide for cell in facts))
-        compact = (approval, *(cell.compact for cell in facts))
+        panels = self.rex_panels
+        if panels is RexPanelStatus.UNAVAILABLE:
+            panel_cells = ("Rex panels unavailable",)
+            compact_panels = ("Rex unavailable",)
+        elif panels is None:
+            panel_cells = compact_panels = ()
+        else:
+            label = "Rex panel" if panels == 1 else "Rex panels"
+            panel_cells = (f"{panels} {label}",)
+            compact_panels = (f"Rex {panels}",)
+        wide = (approval, *panel_cells, *(cell.wide for cell in facts))
+        compact = (approval, *compact_panels, *(cell.compact for cell in facts))
         detail = tuple(
             sanitize_text(value)
             for value in (

@@ -7,6 +7,7 @@ from itertools import islice
 from typing import Any
 
 from ..cells import cell_width, fit_cells, sanitize_text
+from ..transcript_wrap import wrap_line
 from .model import (
     MAX_LINE_SPANS,
     Capture,
@@ -56,25 +57,34 @@ _HEALTH_STYLE = {
 
 
 _RETAINED_TERMINAL_LIFECYCLES = frozenset({"failed", "cancelled", "in_doubt"})
+_RETAINED_HARBOR_STATUSES = frozenset(
+    {"completed", "succeeded", "failed", "interrupted", "stopped", "cancelled", "in_doubt"}
+)
 
 
-def _retained_glyph_result(mount: ViewMount, content: Content | None) -> bool:
-    # Every Glyph view of a finished campaign shows the same durable fact: a terminal source
-    # stops changing by design, so no view badges it stale (live16-gepa11 finding 3).
-    del mount
-    if (
-        not isinstance(content, Payload)
-        or content.plugin != "glyph"
-        or not content.fact.get("run")
-    ):
+def _retained_result(mount: ViewMount, content: Content | None) -> bool:
+    # Every view of a finished campaign or Harbor job shows the same durable fact: a terminal
+    # source stops changing by design, so no view badges it stale or unavailable (live16-gepa11).
+    if not isinstance(content, Payload):
         return False
+    if content.plugin == "harbor":
+        return (
+            bool(content.fact.get("job"))
+            and content.fact.get("status") in _RETAINED_HARBOR_STATUSES
+        )
+    if content.plugin != "glyph" or not content.fact.get("run"):
+        return False
+    if mount.view_id == "glyph-local-review" and content.fact.get("status") == "completed":
+        return isinstance(content.fact.get("local_review"), Mapping)
     progress = content.fact.get("hillclimb")
-    if not isinstance(progress, Mapping):
-        return False
-    lifecycle = progress.get("lifecycle")
-    if lifecycle in _RETAINED_TERMINAL_LIFECYCLES:
-        return True
-    return lifecycle == "completed" and isinstance(progress.get("held_out"), Mapping)
+    if isinstance(progress, Mapping):
+        lifecycle = progress.get("lifecycle")
+        if lifecycle in _RETAINED_TERMINAL_LIFECYCLES:
+            return True
+        if lifecycle == "completed" and isinstance(progress.get("held_out"), Mapping):
+            return True
+    eval_board = content.fact.get("eval")
+    return isinstance(eval_board, Mapping) and eval_board.get("phase") in {"settled", "incomplete"}
 
 
 def _fit(line: StyledLine, columns: int) -> StyledLine:
@@ -219,16 +229,30 @@ class ViewEngine:
     ) -> tuple[tuple[StyledLine, ...], Mapping[str, Any] | None]:
         badge = f"[{source.health.value}]"
         style = _HEALTH_STYLE[source.health]
-        if source.health in (Health.UNAVAILABLE, Health.ERROR):
+        retained = _retained_result(mount, source.content)
+        if source.health is Health.ERROR and retained:
+            badge = "Feed stopped · retained result"
+        elif source.health is Health.UNAVAILABLE and retained:
+            badge = "Retained result"
+        elif source.health in (Health.UNAVAILABLE, Health.ERROR):
             return (_fit(StyledLine(badge, style), placement.columns),), None
 
         # A paired final result is durable after the observer disconnects.
         degraded = source.health != Health.CONNECTED and not (
-            source.health is Health.STALE and _retained_glyph_result(mount, source.content)
+            source.health is Health.STALE and retained
         )
         own_badge_row = degraded and placement.rows > 1
         rows = placement.rows - own_badge_row
-        if mount.tier_columns is None:
+        criterion = ()
+        if mount.review_criterion and rows > 1 and placement.columns:
+            wrapped = wrap_line(sanitize_text(f"Review criterion · {mount.review_criterion}"), placement.columns)
+            # Preserve at least one row of producer evidence in a compact mount.
+            if len(wrapped) < rows:
+                criterion = tuple(StyledLine(line, Style.HEADING) for line in wrapped)
+                rows -= len(criterion)
+        if mount.tier_columns is None and mount.comparison is None and not (
+            mount.review_criterion or mount.review_checks or mount.inspecting_comparison
+        ):
             context = RenderContext(placement.density, placement.columns, rows, selected)
         else:
             context = TieredRenderContext(
@@ -236,11 +260,22 @@ class ViewEngine:
                 placement.columns,
                 rows,
                 selected,
-                max(mount.tier_columns, placement.columns),
+                max(mount.tier_columns or 0, placement.columns),
+                mount.comparison,
+                review_criterion=mount.review_criterion,
+                review_checks=mount.review_checks,
+                inspecting=mount.inspecting_comparison,
             )
         renderer = self._renderers.get(mount.view_id, render_content)
         frame_ir: Mapping[str, Any] | None = None
-        if source.content is None:
+        if mount.comparison is not None:
+            from .comparison import comparison_lines
+
+            board = (dict(source.content.fact) | dict(source.content.live)
+                     if isinstance(source.content, Payload) else getattr(source, "facts", {}))
+            lines = comparison_lines(board, mount.comparison, context, inspect=mount.inspecting_comparison)
+            body = tuple(_fit(line, placement.columns) for line in islice(lines, rows))
+        elif source.content is None:
             body = (_fit(_NO_DATA, placement.columns),)
         elif (
             mount.full_rows is not None
@@ -267,6 +302,7 @@ class ViewEngine:
             )
             if not body:
                 body = (_fit(_NO_DATA, placement.columns),)
+        body = (*criterion, *body)
         if own_badge_row:
             return (_fit(StyledLine(badge, style), placement.columns), *body), frame_ir
         if degraded:

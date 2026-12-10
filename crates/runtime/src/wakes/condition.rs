@@ -35,12 +35,18 @@ pub(crate) enum SignalSource {
     GradeRecorded,
     /// `source.registered`
     SourceRegistered,
+    /// A registered launch with a matching monitor template on the subscribing role.
+    MonitorableSource,
+    PairedEvidence,
+    PairedException,
     /// `panel.stale`
     PanelStale,
     /// `user.asked:<role>`
     UserAsked { role: String },
     /// `approval.pending` for more than `minutes`.
     ApprovalPending { minutes: u32 },
+    /// `glyph.source.registered`
+    GlyphSourceRegistered,
     /// `glyph:<stream>[/kind]` // lane:glyph
     Glyph { stream: String, kind: Option<crate::glyph_bridge::Kind> }, // lane:glyph
 }
@@ -53,10 +59,12 @@ impl SignalSource {
             Self::JobFinished => "job.finished",
             Self::JobFailed => "job.failed",
             Self::GradeRecorded => "experiment.paired_grade.recorded",
-            Self::SourceRegistered => "source.registered",
+            Self::SourceRegistered | Self::MonitorableSource => "source.registered",
+            Self::PairedEvidence | Self::PairedException => "glyph.paired_evidence",
             Self::PanelStale => "panel.stale",
             Self::UserAsked { .. } => "input.received",
             Self::ApprovalPending { .. } => "approval.requested",
+            Self::GlyphSourceRegistered => crate::glyph_bridge::REGISTERED_KIND,
             Self::Glyph { .. } => crate::glyph_bridge::EVENT_KIND, // lane:glyph
         }
     }
@@ -68,10 +76,12 @@ impl SignalSource {
             Self::TurnSettled { .. } => &["turn.finished"],
             Self::JobFinished => &["job.finished"],
             Self::JobFailed => &["job.failed"],
-            Self::SourceRegistered => &["source.registered"],
+            Self::SourceRegistered | Self::MonitorableSource => &["source.registered"],
+            Self::PairedEvidence | Self::PairedException => &["glyph.paired_evidence"],
             Self::PanelStale => &["panel.stale"],
             Self::UserAsked { .. } => &["input.received"],
             Self::ApprovalPending { .. } => &["approval.requested", crate::turn_steps::TOOL_APPROVAL_PENDING], // lane:evals4
+            Self::GlyphSourceRegistered => &[crate::glyph_bridge::REGISTERED_KIND],
             Self::Glyph { .. } => &[crate::glyph_bridge::EVENT_KIND], // lane:glyph
         }
     }
@@ -95,10 +105,22 @@ impl SignalSource {
                 asked.role.as_deref().or(asked.target.as_deref()).or(turn_role) == Some(role.as_str())
             }
             Self::Glyph { stream, kind } => crate::glyph_bridge::signal_matches(payload, stream, *kind)?, // lane:glyph
-            Self::SourceRegistered => crate::surface::native::registration_wakes(payload)?, // lane:pbdigest
+            Self::SourceRegistered | Self::MonitorableSource => crate::surface::native::registration_wakes(payload)?, // lane:pbdigest
+            Self::PairedException => {
+                #[derive(Deserialize)]
+                struct Paired {
+                    #[serde(default)] improvement_preserves_all: bool,
+                    #[serde(default)] owner_check_unresolved: bool,
+                    #[serde(default)] owner_checks_applied: bool,
+                }
+                let evidence = serde_json::from_str::<Paired>(payload)?;
+                evidence.owner_check_unresolved || (!evidence.owner_checks_applied && !evidence.improvement_preserves_all)
+            }
             Self::JobFinished
             | Self::JobFailed
             | Self::GradeRecorded
+            | Self::PairedEvidence
+            | Self::GlyphSourceRegistered
             | Self::PanelStale
             | Self::ApprovalPending { .. } => true,
         })

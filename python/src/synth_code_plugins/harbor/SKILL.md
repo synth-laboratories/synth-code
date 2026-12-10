@@ -1,6 +1,7 @@
 ---
 name: synth-harbor-status
 description: Launch an approved Harbor job and follow its Glyph board.
+audience: operator
 ---
 
 The Harbor pack consumes Glyph's shared Harbor bridge. `harbor-progress` and
@@ -22,3 +23,5 @@ To attach a retained directory, run
 and enter `/layout mount craftax-board craftax harbor-progress right.bottom`
 in the owning terminal. Compare counters with `glyph watch --no-follow` at
 the same directory.
+
+Mount `harbor-overview` to follow completed versus judged trials, verifier errors and per-trial rewards. Select a row for its trial identity and reward.

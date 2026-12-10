@@ -14,6 +14,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use super::panel::{self, MountedPanel};
 use super::{LaneTool, once};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused};
 
@@ -29,6 +30,8 @@ const GRADE_KIND: &str = "hillclimb.grade.recorded";
 enum HillclimbQuery {
     /// Every campaign revision: id, revision, cohort.
     Campaigns {},
+    /// Producer-bound status of a campaign launched in this session.
+    Status { producer_run: String },
     /// The frozen candidates of campaign `campaign` (its seq).
     Candidates { campaign: i64 },
     /// Grade facts after journal seq `since`, oldest first.
@@ -61,6 +64,7 @@ struct FactRow {
 #[serde(tag = "query", rename_all = "snake_case")]
 enum HillclimbOutput {
     Campaigns { rows: Vec<CampaignRow>, truncated: bool },
+    Status { results: crate::campaign_read::Results },
     Candidates { rows: Vec<CandidateRow>, truncated: bool },
     Grades { rows: Vec<FactRow>, truncated: bool },
 }
@@ -91,6 +95,9 @@ fn hillclimb_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>)
                 let (rows, truncated) = bounded(rows);
                 HillclimbOutput::Campaigns { rows, truncated }
             }
+            HillclimbQuery::Status { producer_run } => HillclimbOutput::Status {
+                results: crate::campaign_read::read(tx, step.run, Some(&producer_run))?,
+            },
             HillclimbQuery::Candidates { campaign } => {
                 let mut statement = tx.prepare(
                     "SELECT candidate,seq,policy_sha256 FROM hillclimb_candidates WHERE run=? AND campaign=?
@@ -133,7 +140,9 @@ fn facts(tx: &Transaction, run: &str, kinds: &[&str], since: i64, limit: i64) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GlyphArgs {
-    source: String,
+    source: Option<String>,
+    fact_seq: Option<i64>,
+    achievement: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -143,12 +152,209 @@ struct FactHead {
     payload: Box<RawValue>,
 }
 
+/// Array paths usable in an episode comparison, relative to the renderer input.
+/// Sample only keys and scalar types; values and identities stay in the original fact.
+#[derive(Serialize)]
+struct EpisodeTable {
+    rows: Vec<String>,
+    count: usize,
+    fields: std::collections::BTreeMap<String, &'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_examples: Vec<MissingFields>,
+}
+
+#[derive(Serialize)]
+struct MissingFields {
+    row_index: usize,
+    labels: std::collections::BTreeMap<String, String>,
+    unmeasured: Vec<String>,
+}
+
+fn episode_tables(heads: &[FactHead], glyph: bool) -> Result<Vec<EpisodeTable>> {
+    fn visit(value: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<EpisodeTable>) {
+        if path.len() > 4 || out.len() >= 8 { return; }
+        if let Some(rows) = value.as_array() {
+            let mut fields = std::collections::BTreeMap::new();
+            for row in rows.iter().take(32).filter_map(|row| row.as_object()) {
+                for (name, value) in row {
+                    let kind = match value {
+                        serde_json::Value::Number(_) => "number",
+                        serde_json::Value::String(_) => "string",
+                        _ => continue,
+                    };
+                    if fields.len() < 24 || fields.contains_key(name) {
+                        fields.entry(name.clone()).and_modify(|old| {
+                            if *old != kind { *old = "mixed"; }
+                        }).or_insert(kind);
+                    }
+                }
+            }
+            if !fields.is_empty() {
+                // Sample the same rows as the field catalogue. Include row identifiers next to
+                // each gap so an agent can distinguish a missing metric from its neighbor's value.
+                let missing_examples = rows.iter().take(32).enumerate().filter_map(|(row_index, value)| {
+                    let row = value.as_object()?;
+                    let unmeasured: Vec<_> = fields.iter().filter(|(name, kind)| **kind == "number"
+                        && !row.get(*name).is_some_and(|value| value.is_number()))
+                        .map(|(name, _)| name.clone()).collect();
+                    if unmeasured.is_empty() { return None; }
+                    let labels = row.iter().filter_map(|(name, value)| {
+                        let label = value.as_str()?;
+                        (label.len() <= 96).then(|| (name.clone(), label.to_owned()))
+                    }).take(4).collect();
+                    Some(MissingFields { row_index, labels, unmeasured })
+                }).take(8).collect();
+                out.push(EpisodeTable { rows: path.clone(), count: rows.len(), fields, missing_examples });
+            }
+        } else if let Some(object) = value.as_object() {
+            for (name, field) in object {
+                path.push(name.clone());
+                visit(field, path, out);
+                path.pop();
+            }
+        }
+    }
+    let mut tables = Vec::new();
+    for head in heads {
+        if glyph && head.kind != "state" { continue; }
+        let envelope: serde_json::Value = serde_json::from_str(head.payload.get())?;
+        let mut path = if glyph { vec![] } else { vec![head.kind.clone()] };
+        if let Some(data) = envelope.get("payload") {
+            visit(data, &mut path, &mut tables);
+        }
+    }
+    Ok(tables)
+}
+
 /// What the run persists for a source. `Unregistered` is the named absence.
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum GlyphSummary {
-    Folded { source: String, registration: Box<RawValue>, heads: Vec<FactHead>, truncated: bool },
+    Folded {
+        source: String, registration: Box<RawValue>, heads: Vec<FactHead>, episode_tables: Vec<EpisodeTable>, truncated: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        reviews: Vec<MountedReview>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        mounted_panels: Vec<MountedPanel>,
+    },
     Unregistered { source: String },
+}
+
+#[derive(Serialize)]
+struct MountedReview {
+    mount: engine_core::view_state::MountId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    criterion: Option<engine_core::view_state::ReviewCriterion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checks: Option<engine_core::view_state::PairedReviewChecks>,
+}
+
+/// Project an exact, owner-selected achievement from the existing paired producer receipt.
+mod achievement {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[derive(Deserialize)]
+    struct Envelope { payload: Board }
+    #[derive(Deserialize)]
+    struct Board { hillclimb: Option<Hillclimb> }
+    use crate::surface::paired::{Hillclimb, Policies, HeldOut};
+    #[derive(Serialize)]
+    struct Row { world: String, seed: Option<bool>, selected: Option<bool>, seed_rollout: Option<String>, selected_rollout: Option<String> }
+    #[derive(Default, Serialize)]
+    struct Retention {
+        baseline_eligible: usize,
+        retained: usize,
+        lost: usize,
+        eligible_outcome_unknown: usize,
+        eligibility_unknown: usize,
+    }
+
+    impl Retention {
+        fn from_rows(rows: &[Row]) -> Self {
+            let mut counts = Self::default();
+            for row in rows {
+                match row.seed {
+                    Some(true) => {
+                        counts.baseline_eligible += 1;
+                        match row.selected {
+                            Some(true) => counts.retained += 1,
+                            Some(false) => counts.lost += 1,
+                            None => counts.eligible_outcome_unknown += 1,
+                        }
+                    }
+                    None => counts.eligibility_unknown += 1,
+                    Some(false) => {}
+                }
+            }
+            counts
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Measurements {
+        positive_mean_gain: Option<bool>,
+        all_eligible_retained: Option<bool>,
+        positive_ci_lower_bound: Option<bool>,
+    }
+
+    impl Measurements {
+        fn paired(held: &HeldOut, counts: &Retention) -> Self {
+            let all_eligible_retained = if counts.lost > 0 {
+                Some(false)
+            } else if counts.baseline_eligible == 0 || counts.eligibility_unknown > 0 || counts.eligible_outcome_unknown > 0 {
+                None
+            } else {
+                Some(true)
+            };
+            Self {
+                positive_mean_gain: held.mean_delta.map(|delta| delta > 0.0),
+                all_eligible_retained,
+                positive_ci_lower_bound: held.positive_interval(),
+            }
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Report<'a> {
+        status: &'static str, source: &'a str, seq: i64, achievement: &'a str,
+        observed_in_pair: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        observed_id_examples: Vec<String>,
+        policies: Policies, held_out: HeldOut, retention: Retention, measurements: Measurements, rows: Vec<Row>,
+    }
+    pub(super) fn project(source: &str, achievement: &str, heads: &[FactHead]) -> Result<ToolDispatch> {
+        let head = heads.iter().find(|h| h.kind == "state");
+        let unavailable = || complete(&serde_json::json!({"status":"paired_evidence_unavailable", "source":source,
+            "achievement":achievement, "seq":head.map(|h| h.seq)}));
+        let Some(head) = head else { return unavailable() };
+        let Some(board) = serde_json::from_str::<Envelope>(head.payload.get()).ok().and_then(|e| e.payload.hillclimb)
+            else { return unavailable() };
+        let mut worlds = BTreeSet::new();
+        if board.paired_worlds.is_empty() || board.paired_worlds.len() > ROWS
+            || board.paired_worlds.len() != board.held_out.pairs
+            || board.paired_worlds.iter().any(|row| row.world.is_empty() || !worlds.insert(&row.world)) {
+            return unavailable();
+        }
+        let ids: BTreeSet<_> = board.paired_worlds.iter()
+            .flat_map(|row| [row.seed_achievements.as_ref(), row.champion_achievements.as_ref()])
+            .flatten().flatten().map(String::as_str).collect();
+        let observed_in_pair = ids.contains(achievement);
+        let observed_id_examples = if observed_in_pair { Vec::new() } else {
+            ids.iter().filter(|name| name.contains(achievement))
+                .chain(ids.iter().filter(|name| !name.contains(achievement)))
+                .take(ROWS).map(|name| (*name).to_owned()).collect()
+        };
+        let attained = |list: Option<Vec<String>>| list.map(|names| names.iter().any(|n| n == achievement));
+        let rows: Vec<_> = board.paired_worlds.into_iter().map(|row| Row { world: row.world,
+            seed: attained(row.seed_achievements), selected: attained(row.champion_achievements),
+            seed_rollout: row.seed_rollout, selected_rollout: row.champion_rollout }).collect();
+        let retention = Retention::from_rows(&rows);
+        let measurements = Measurements::paired(&board.held_out, &retention);
+        complete(&Report {status:"paired_achievement", source, seq:head.seq, achievement,
+            policies:board.paired_policies, held_out:board.held_out, observed_in_pair, observed_id_examples,
+            retention, measurements, rows})
+    }
 }
 
 fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
@@ -156,22 +362,81 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
     };
     once(tx, step, call, |_| {
+        if let Some(seq) = args.fact_seq {
+            if seq < 1 || args.source.is_some() || args.achievement.is_some() {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            }
+            let fact = tx.query_row(
+                "SELECT s.source,s.registration,json_extract(e.payload,'$.kind'),e.payload FROM events e
+                 JOIN surface_sources s ON s.run=e.run AND s.source=json_extract(e.payload,'$.source')
+                 WHERE e.run=? AND e.seq=? AND e.kind='source.fact' AND s.source NOT GLOB 'native-*'",
+                params![step.run, seq], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,
+                    r.get::<_,String>(2)?, r.get::<_,String>(3)?)),
+            ).optional()?;
+            let Some((source, registration, kind, payload)) = fact else {
+                return complete(&serde_json::json!({"status":"source_fact_unavailable","fact_seq":seq}));
+            };
+            let heads = vec![FactHead { kind, seq, payload:RawValue::from_string(payload)? }];
+            let mounted_panels = panel::list_mounted(tx, step.run, Some(&source))?;
+            return folded(source, registration, heads, false, Vec::new(), mounted_panels);
+        }
+        let Some(source) = args.source else {
+            if args.achievement.is_some() {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            }
+            // The index exposes field names from one small committed head. Full data and
+            // unindexed heads remain available by source, including before the first measurement.
+            let mut statement = tx.prepare(
+                "SELECT s.source, json_extract(s.registration,'$.dialect'), json_extract(s.registration,'$.plugin'),
+                        h.kind, h.seq, CASE WHEN length(CAST(e.payload AS BLOB)) <= 8192 THEN e.payload END
+                 FROM surface_sources s LEFT JOIN surface_fact_heads h ON h.run=s.run AND h.source=s.source
+                    AND h.seq=(SELECT max(t.seq) FROM surface_fact_heads t WHERE t.run=s.run AND t.source=s.source)
+                 LEFT JOIN events e ON e.run=h.run AND e.seq=h.seq
+                 WHERE s.run=? AND s.source NOT GLOB 'native-*' ORDER BY s.source LIMIT ?",
+            )?;
+            let rows = statement.query_map(params![step.run, ROWS as i64 + 1], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let (rows, truncated) = bounded(rows);
+            let mut sources = Vec::with_capacity(rows.len());
+            for (source, dialect, plugin, kind, seq, payload) in rows {
+                let mut entry = serde_json::json!({"source":source, "dialect":dialect});
+                if let (Some(kind), Some(seq), Some(raw)) = (kind, seq, payload) {
+                    let head = FactHead { kind, seq, payload: RawValue::from_string(raw)? };
+                    let fields: std::collections::BTreeSet<_> = episode_tables(&[head], plugin.as_deref() == Some("glyph"))?
+                        .into_iter().flat_map(|table| table.fields).filter_map(|(name, kind)|
+                            (kind == "number" && name.len() <= 64).then_some(name)).collect();
+                    if !fields.is_empty() {
+                        entry["measurement_fields"] = serde_json::json!(fields.into_iter().take(8).collect::<Vec<_>>());
+                        entry["fact_seq"] = seq.into();
+                    }
+                }
+                sources.push(entry);
+            }
+            let mounted_panels = panel::list_mounted(tx, step.run, None)?;
+            let mut summary = serde_json::json!({"status":"sources", "sources":sources, "truncated":truncated});
+            if !mounted_panels.is_empty() {
+                summary["mounted_panels"] = serde_json::to_value(mounted_panels)?;
+            }
+            return complete(&summary);
+        };
         let registration: Option<String> = tx
             .query_row(
                 "SELECT registration FROM surface_sources WHERE run=? AND source=?",
-                params![step.run, args.source],
+                params![step.run, source],
                 |row| row.get(0),
             )
             .optional()?;
         let Some(registration) = registration else {
-            return complete(&GlyphSummary::Unregistered { source: args.source });
+            return complete(&GlyphSummary::Unregistered { source });
         };
         let mut statement = tx.prepare(
             "SELECT h.kind,h.seq,e.payload FROM surface_fact_heads h JOIN events e ON e.run=h.run AND e.seq=h.seq
              WHERE h.run=? AND h.source=? ORDER BY h.kind LIMIT ?",
         )?;
         let heads = statement
-            .query_map(params![step.run, args.source, ROWS as i64 + 1], |row| {
+            .query_map(params![step.run, source, ROWS as i64 + 1], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -179,32 +444,50 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
             .map(|(kind, seq, payload)| Ok(FactHead { kind, seq, payload: RawValue::from_string(payload)? }))
             .collect::<Result<Vec<_>>>()?;
         let (heads, truncated) = bounded(heads);
-        complete(&GlyphSummary::Folded {
-            source: args.source,
-            registration: RawValue::from_string(registration)?,
-            heads,
-            truncated,
-        })
+        if let Some(achievement) = &args.achievement {
+            if !crate::journal::identifier(achievement) {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            }
+            return achievement::project(&source, achievement, &heads);
+        }
+        let reviews = crate::surface::view::load(tx, step.run)?.layout.mounts.into_iter()
+            .filter(|mount| mount.source_id.as_str() == source && (mount.review_criterion.is_some() || mount.review_checks.is_some()))
+            .map(|mount| MountedReview { mount: mount.id, criterion: mount.review_criterion, checks: mount.review_checks })
+            .collect();
+
+        let mounted_panels = panel::list_mounted(tx, step.run, Some(&source))?;
+        folded(source, registration, heads, truncated, reviews, mounted_panels)
+    })
+}
+
+fn folded(
+    source: String, registration: String, heads: Vec<FactHead>, truncated: bool, reviews: Vec<MountedReview>,
+    mounted_panels: Vec<MountedPanel>,
+) -> Result<ToolDispatch> {
+    let registered: serde_json::Value = serde_json::from_str(&registration)?;
+    let episode_tables = episode_tables(&heads, registered["plugin"] == "glyph")?;
+    complete(&GlyphSummary::Folded {
+        reviews, mounted_panels, source, registration: RawValue::from_string(registration)?, episode_tables, heads, truncated,
     })
 }
 
 pub(crate) const HILLCLIMB_READ: LaneTool = LaneTool {
     name: "hillclimb_read",
-    description: "Read the Hillclimb store: `campaigns`, `candidates` of a campaign seq, or grade facts after a journal seq. Read-only; at most 64 rows, `truncated` when more match.",
+    description: "Read Hillclimb evidence: `status` for a producer_run launched in this session, `campaigns`, `candidates` of a campaign seq, or `grades` after a journal seq. Read-only; store queries return at most 64 rows and flag truncation.",
     parameters: HILLCLIMB_READ_SCHEMA,
     handler: hillclimb_read,
 };
 
 pub(crate) const GLYPH_SUMMARIZE: LaneTool = LaneTool {
     name: "glyph_summarize",
-    description: "The folded summary the run persists for a Glyph source: its registration and latest fact per kind. Read-only.",
+    description: "Call with no arguments to list registered producers and a bounded sample of measured fields from their latest facts. Use those fields to identify the producer that measures the first required comparison. Given a journal citation, supply fact_seq alone to resolve that exact producer fact and its source ID. Supply a source ID to read the current fold and its mounted review checks. An unregistered name can be recovered by listing sources. Supply achievement to inspect exact paired attainment, policy identities, and rollout receipts.",
     parameters: GLYPH_SUMMARIZE_SCHEMA,
     handler: glyph_summarize,
 };
 
 /// `query` selects the variant; `campaign` belongs to `candidates`, `since` to `grades`.
-const HILLCLIMB_READ_SCHEMA: &str = r#"{"type":"object","properties":{"query":{"enum":["campaigns","candidates","grades"]},"campaign":{"type":"integer"},"since":{"type":"integer"}},"required":["query"],"additionalProperties":false}"#;
-const GLYPH_SUMMARIZE_SCHEMA: &str = r#"{"type":"object","properties":{"source":{"type":"string"}},"required":["source"],"additionalProperties":false}"#;
+const HILLCLIMB_READ_SCHEMA: &str = r#"{"type":"object","properties":{"query":{"enum":["campaigns","status","candidates","grades"]},"producer_run":{"type":"string"},"campaign":{"type":"integer"},"since":{"type":"integer"}},"required":["query"],"additionalProperties":false}"#;
+const GLYPH_SUMMARIZE_SCHEMA: &str = r#"{"type":"object","properties":{"source":{"type":"string"},"fact_seq":{"type":"integer","minimum":1},"achievement":{"type":"string"}},"additionalProperties":false}"#;
 
 #[cfg(test)]
 #[path = "advisor_tests.rs"]

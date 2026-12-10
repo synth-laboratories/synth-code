@@ -10,6 +10,7 @@ pub enum NonDelivery {
     TurnEnded,
     RunEnded,
     TargetUnavailable,
+    Superseded,
     Deadline,
 }
 

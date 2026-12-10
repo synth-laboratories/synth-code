@@ -128,6 +128,14 @@ if rex.args then
     if ctx.session_id == session and event.block_id == block then
       observe({event="block_closed"})
       rex.stop(0)
+    elseif ctx.session_id == session and event.block_id and rex.args.track_lab_panes then
+      local ok, err = pcall(bridge, {session_id=session, block_id=block}, {
+        schema = "synth-code.rex-lab-action.v1",
+        action = "lab_pane_closed",
+        token = rex.args.token,
+        pane_id = event.block_id,
+      }, rex.args.launcher)
+      if not ok then rex.log("warn", err) end
     end
   end)
   return
@@ -238,6 +246,97 @@ rex.action{
     local result, err = rex.call("focus_history.reverse", { session_id = ctx.session_id })
     if err then error(err, 0) end
     return result
+  end,
+}
+
+local lab_schema = "synth-code.rex-lab-action.v1"
+
+local split_axes = {
+  right = { "horizontal", "after" },
+  left = { "horizontal", "before" },
+  below = { "vertical", "after" },
+  above = { "vertical", "before" },
+}
+
+local function apply_lab_panes(ctx, receipt)
+  if type(receipt) ~= "table" or type(receipt.layout_commands) ~= "table" then
+    return receipt
+  end
+  local anchor = ctx.block_id
+  for _, spec in ipairs(receipt.layout_commands) do
+    local mapped = split_axes[spec.direction]
+    if not mapped then error("invalid_split_direction: " .. tostring(spec.direction), 0) end
+    local created, err = rex.session.new_split{
+      anchor_id = anchor,
+      direction = mapped[1],
+      side = mapped[2],
+      focus = false,
+      layout = { block = {
+        flavor = "com.superlogical.terminal.shell",
+        label = spec.label,
+        options = { shell = "none", command = spec.command },
+      } },
+    }
+    if not created then error(err, 0) end
+    if created.block_ids and created.block_ids[1] then
+      anchor = created.block_ids[1]
+    end
+  end
+  return receipt
+end
+
+rex.action{
+  name = "synth_code_lab_open",
+  title = "Synth Code: Open Run Layout",
+  category = "Synth Code Lab",
+  run = function(ctx)
+    human_action(ctx)
+    return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_open" }))
+  end,
+}
+
+rex.action{
+  name = "synth_code_lab_follow",
+  title = "Synth Code: Follow Active Cursor",
+  category = "Synth Code Lab",
+  run = function(ctx)
+    human_action(ctx)
+    return bridge(ctx, { schema = lab_schema, action = "lab_follow", enabled = "toggle" })
+  end,
+}
+
+rex.action{
+  name = "synth_code_lab_compare",
+  title = "Synth Code: Compare Active vs Pin",
+  category = "Synth Code Lab",
+  run = function(ctx)
+    human_action(ctx)
+    return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_compare" }))
+  end,
+}
+
+rex.action{
+  name = "synth_code_lab_pin",
+  title = "Synth Code: Pin Active View",
+  category = "Synth Code Lab",
+  run = function(ctx)
+    human_action(ctx)
+    return bridge(ctx, { schema = lab_schema, action = "lab_pin", mode = "toggle" })
+  end,
+}
+
+rex.action{
+  name = "synth_code_lab_attention",
+  title = "Synth Code: Jump to Waiting Pane",
+  category = "Synth Code Lab",
+  run = function(ctx)
+    human_action(ctx)
+    local receipt = bridge(ctx, { schema = lab_schema, action = "lab_attention" })
+    if type(receipt) == "table" and type(receipt.pane) == "table" and type(receipt.pane.block_id) == "string" then
+      local focused, err = rex.session.focus_block{ block_id = receipt.pane.block_id }
+      if not focused then error(err, 0) end
+    end
+    return receipt
   end,
 }
 

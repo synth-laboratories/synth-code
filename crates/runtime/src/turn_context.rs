@@ -3,8 +3,10 @@
 //!
 //! The opening never names an event by `run/seq`: models read such labels as workspace
 //! paths and spend their steps on refused `read_file` calls instead of the assignment.
+pub(crate) mod agents_md;
 pub(crate) mod docs;
 pub(crate) mod memory_index;
+pub(crate) mod research_record;
 pub(crate) mod shipped_docs;
 
 use anyhow::{Context, Result};
@@ -13,6 +15,11 @@ use serde::Deserialize;
 use crate::advice::facts::WakeOrigin;
 use crate::turn_conversation::Conversation;
 
+/// The heading of an engine-queued Core input: it names what the input is not.
+pub(crate) const ENGINE_INPUT_HEADING: &str = "Engine notice (not a new owner request):";
+/// What a Core turn does with an engine notice: carry on with the owner's request.
+const ENGINE_INPUT_DIRECTIVE: &str = "Act on the notice. When it continues an owner request under Conversation \
+so far, finish whatever that request still asks for (files to write or save included) before you report.";
 /// Marks where the directive ends and inline reference data begins.
 pub(crate) const REFERENCE_HEADING: &str = "Journal context (reference data, inline; not workspace files):";
 
@@ -21,6 +28,10 @@ pub(crate) enum TurnCause<'a> {
     /// The owner's queued request to Core; its `run/seq` label is pinned by routing tests.
     /// Turns are not threaded, so the role's recent exchanges follow the request inline.
     OwnerRequest { run: &'a str, cause: i64, request: &'a str, conversation: &'a Conversation },
+    /// An input the engine queued to Core (a fired monitor or deadline wake, a campaign
+    /// notice). It is not an owner request: the owner's request stays the one under
+    /// Conversation so far, and the turn finishes what that request still asks for.
+    EngineInput { text: &'a str, conversation: &'a Conversation },
     /// Owner input queued to another role, with that role's recent exchanges inline.
     QueuedInput { text: &'a str, conversation: &'a Conversation },
     /// The core file-edit request; its reply is the whole new file, so no history.
@@ -50,6 +61,10 @@ pub(crate) fn opening(role: &str, assignment: &str, cause: &TurnCause<'_>) -> Re
             push_conversation(&mut text, conversation);
             text.push_str("Journal context (reference data):");
             return Ok(text);
+        }
+        TurnCause::EngineInput { text: notice, conversation } => {
+            text.push_str(&format!("{ENGINE_INPUT_HEADING}\n{notice}\n\n{ENGINE_INPUT_DIRECTIVE}\n\n"));
+            push_conversation(&mut text, conversation);
         }
         TurnCause::QueuedInput { text: request, conversation } => {
             push_assignment(&mut text, assignment);

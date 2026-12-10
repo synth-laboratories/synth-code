@@ -1,0 +1,57 @@
+id = "gepa-ai"
+version = "0.1.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "subprocess"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "gepa-ai"
+dialect = "gepa-ai-state"
+dialect_version = 1
+schema_ref = "gepa-ai-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+producer = "glyph"
+
+[[panels]]
+id = "gepa-ai-panel"
+sources = ["gepa-ai"]
+
+[[cursors]]
+id = "candidate"
+schema_ref = "candidate-key"
+
+[[views]]
+id = "gepa-ai-pill"
+panel = "gepa-ai-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "gepa-ai-run"
+emits = ["candidate"]
+panel = "gepa-ai-panel"
+density = "full"
+primitive = "card"
+
+[[views]]
+id = "gepa-ai-candidate"
+consumes = ["candidate"]
+panel = "gepa-ai-panel"
+density = "full"
+primitive = "card"
+
+[tool]
+name = "gepa_ai_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "gepa-ai-status-input"
+output_schema_ref = "gepa-ai-status-output"

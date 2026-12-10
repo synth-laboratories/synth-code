@@ -18,19 +18,19 @@
     "role": "side",
     "enabled": true,
     "prompt": {"document": {"id": "agent.playbook/advisor"}},
-    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "hillclimb_read", "glyph_summarize", "memory_read"],
+    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "hillclimb_read", "glyph_summarize", "hillclimb_evidence", "memory_read", "research_record_append", "research_record_query", "research_record_withdraw", "research_record_verify_citations", "research_record_summary", "result_walkthrough_compile_and_file", "result_walkthrough_read", "finish_review"],
     "wake": {
       "cadence": "none",
-      "signals": ["grade.recorded", "source.registered"]
+      "signals": ["grade.recorded", "source.monitorable", "glyph.paired_exception", "glyph.source.registered", "user.asked:advisor"]
     },
     "context": {"items": ["evidence_cohort", "hypothesis", "prior_recommendations"]},
     "grants": {"queue_to": ["core"], "revise_others": false, "workspace_write": false, "manage_monitors": false},
     "monitor_templates": [
       {"launch": "hillclimb", "id": "{target}-new-best", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "new_best", "field": "train", "better": "higher"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
       {"launch": "hillclimb", "id": "{target}-heldout-regressed", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "regressed", "field": "heldout", "better": "higher", "by": 0.05}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
-      {"launch": "hillclimb", "id": "{target}-finished", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "finished"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
-      {"launch": "hillclimb", "id": "{target}-failed", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "failed"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
-      {"launch": "hillclimb", "id": "{target}-heldout-floor", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "threshold", "field": "heldout", "op": "lt", "value": 0.1}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-finished", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "outcome", "disposition": "completed"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-failed", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "outcome", "disposition": "failed"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "after_fire"}, "retention": "run_scoped"}},
+      {"launch": "hillclimb", "id": "{target}-heldout-floor", "spec": {"source": {"type": "hillclimb", "run": "{target}"}, "condition": {"type": "threshold", "field": "held_out_score", "op": "lt", "value": 0.1}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
       {"launch": "workspace_evaluation", "id": "{target}-train-new-best", "spec": {"source": {"type": "glyph", "stream": "{target}"}, "condition": {"type": "new_best", "field": "train.mean_reward", "better": "higher"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
       {"launch": "workspace_evaluation", "id": "{target}-heldout-regressed", "spec": {"source": {"type": "glyph", "stream": "{target}"}, "condition": {"type": "regressed", "field": "heldout.mean_reward", "better": "higher", "by": 0.05}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
       {"launch": "workspace_evaluation", "id": "{target}-evaluation-failed", "spec": {"source": {"type": "journal", "kind": "workspace.evaluation.failed"}, "condition": {"type": "changed"}, "every": {"type": "on_commit"}, "debounce_ms": 0, "cooldown_ms": 0, "on_fire": {"badge": {"type": "none"}}, "expires": {"type": "run_end"}, "retention": "run_scoped"}},
@@ -42,12 +42,12 @@
     "role": "side",
     "enabled": true,
     "prompt": {"document": {"id": "agent.playbook/visualizer"}},
-    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "panel_update", "glyph_summarize"],
+    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "panel_update", "author_glyph_view", "glyph_summarize", "hillclimb_evidence"],
     "wake": {
       "cadence": {"every": {"seconds": 900}},
-      "signals": ["source.registered", "panel.stale", "user.asked:visualizer"]
+      "signals": ["source.registered", "glyph.source.registered", "panel.stale", "user.asked:visualizer"]
     },
     "context": {"items": ["active_sources", "panel_specs", "width_tiers", "glyph_skills"]},
-    "grants": {"queue_to": [], "revise_others": false, "workspace_write": false, "manage_monitors": false}
+    "grants": {"queue_to": ["core"], "revise_others": false, "workspace_write": false, "manage_monitors": false}
   }
 ]

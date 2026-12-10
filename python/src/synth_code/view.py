@@ -96,6 +96,7 @@ _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[7~": curses.KEY_HOME,
     "\x1b[8~": curses.KEY_END,
     "\x1b[12~": curses.KEY_F2,
+    "\x1b[17~": curses.KEY_F6,
     "\x1b[13~": curses.KEY_F3,
     "\x1b[[B": curses.KEY_F2,
     "\x1b[[C": curses.KEY_F3,
@@ -1067,6 +1068,21 @@ def label(event):
     if event["kind"] == "config.changed" and payload["field"] == "profile":
         config = payload["to"]["config"]
         return f"Core {config['core']} · Side {config['side']}"
+    if event["kind"] == "node.opened" and payload.get("class") == "subagent":
+        title = f"Subagent {payload.get('display_name') or payload['node']}"
+        return f"{title} · {goal}" if (goal := payload.get("goal")) else title
+    if event["kind"] == "source.fact" and payload.get("source") == "native-workspace-scores":
+        metrics = {row["name"]: row["value"] for row in payload["payload"].get("metrics", ())}
+        if "Saved policy reward" in metrics:
+            reward = metrics["Saved policy reward"]
+            if reward is None:
+                return "Saved policy · Unmeasured"
+            delta = metrics.get("Saved policy delta")
+            return f"Saved policy · Mean reward {reward:g}" + (f" · Delta {delta:+g}" if delta is not None else "")
+        if (reward := metrics.get("Mean reward")) is not None:
+            return f"Workspace evaluation · Mean reward {reward:g}" + (
+                f" · Delta {delta:+g}" if (delta := metrics.get("Delta vs incumbent")) is not None else ""
+            )
     if "pair" in payload:
         pair = payload["pair"]
         a = pair["baseline"] if pair["baseline"] is not None else "not scored"

@@ -58,7 +58,22 @@ pub(crate) fn queue_to(
     text: &str,
 ) -> Result<MessageReceipt> {
     let message = Message { mode: Mode::Queue, to: to.to_owned(), text: text.to_owned(), on: None };
-    deliver(tx, run, from, cause, Some(turn), &message)
+    deliver(tx, run, from, cause, Some(turn), &message, None)
+}
+
+/// Forward the immutable source message with a separate optional instruction.
+pub(crate) struct Forward<'a> {
+    pub(crate) message_seq: i64,
+    pub(crate) request: Option<&'a str>,
+    pub(crate) review: Option<(i64, Vec<serde_json::Value>)>,
+}
+
+pub(crate) fn forward_to(
+    tx: &Transaction, step: &crate::tool_registry::StepContext<'_>, to: &str, text: String,
+    lineage: Forward<'_>,
+) -> Result<MessageReceipt> {
+    let message = Message { mode: Mode::Queue, to: to.to_owned(), text, on: None };
+    deliver(tx, step.run, step.actor, step.cause, Some(step.turn), &message, Some(lineage))
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -104,10 +119,7 @@ fn role(tx: &Transaction, run: &str, id: &str) -> Result<(String, String)> {
         "side" => Ok(("sideagent".into(), "core".into())),
         // SYN-6425: an enabled agent of the applied agent set (profile data) is the
         // `sideagent` class under core, with no delegated node.
-        _ if crate::profile_agents::store::active(tx, run)?.is_some_and(|set| {
-            set.agents.iter().any(|agent| agent.enabled && agent.name == id)
-        }) =>
-        {
+        _ if is_enabled_profile_agent(tx, run, id)? => {
             Ok(("sideagent".into(), "core".into()))
         }
         _ => {
@@ -127,11 +139,19 @@ fn role(tx: &Transaction, run: &str, id: &str) -> Result<(String, String)> {
     }
 }
 
+fn is_enabled_profile_agent(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
+    if matches!(id, "core" | "side") {
+        return Ok(false);
+    }
+    Ok(crate::profile_agents::store::active(tx, run)?
+        .is_some_and(|set| set.agents.iter().any(|agent| agent.enabled && agent.name == id)))
+}
+
 fn authorized(tx: &Transaction, run: &str, from: &str, m: &Message) -> Result<String> {
     DomainRefusalCode::InvalidMessageText.text(Some(run), "agent_message_bytes", &m.text, 2048)?;
     let (class, parent) = role(tx, run, from)?;
     let target = match m.to.as_str() {
-        "advisor" => "side",
+        "advisor" if !is_enabled_profile_agent(tx, run, "advisor")? => "side",
         "self" => from,
         "parent" => &parent,
         id => id,
@@ -173,14 +193,27 @@ fn deliver(
     cause: i64,
     turn: Option<&str>,
     m: &Message,
+    lineage: Option<Forward<'_>>,
 ) -> Result<MessageReceipt> {
     let to = authorized(tx, run, from, m)?;
+    let payload = match lineage {
+        None => json!({"from":from,"to":to,"summary":m.text,"mode":m.mode}),
+        Some(lineage) => {
+            let mut payload = json!({"from":from,"to":to,"summary":m.text,"mode":m.mode,
+                "forward_message_seq":lineage.message_seq,"request":lineage.request});
+            if let Some((review_seq, evidence)) = lineage.review {
+                payload["review_seq"] = json!(review_seq);
+                payload["evidence"] = json!(evidence);
+            }
+            payload
+        }
+    };
     let msg = append_explicit(
         tx,
         run,
         "agent.message",
         cause,
-        json!({"from":from,"to":to,"summary":m.text,"mode":m.mode}),
+        payload,
         FactMetadata {
             actor: ActorRef::Agent(from),
             cause: turn.map_or(CauseRef::Node(from), CauseRef::Turn),
@@ -196,6 +229,9 @@ fn deliver(
         Mode::Interrupt => MailboxMessage::Interrupt,
     };
     NodeActor { run, id: &to }.deliver(tx, msg, message)?;
+    if matches!(m.mode, Mode::Queue) && is_enabled_profile_agent(tx, run, &to)? {
+        crate::wakes::fire_message(tx, run, &to, msg, 0)?;
+    }
     Ok(MessageReceipt::Delivered {
         message: msg,
         to,
@@ -376,7 +412,7 @@ pub fn fire(tx: &Transaction, run: &str, on: &str, event: i64) -> Result<()> {
             json!({"box":id,"owner":owner,"source":event}),
         )?;
         checked(tx, run, &owner, seq, || {
-            deliver(tx, run, &owner, seq, None, &message)?;
+            deliver(tx, run, &owner, seq, None, &message, None)?;
             Ok(())
         })?;
     }
@@ -412,7 +448,7 @@ pub fn advice(tx: &Transaction, run: &str, seq: i64, text: &str) -> Result<()> {
         on: None,
     };
     checked(tx, run, "side", seq, || {
-        deliver(tx, run, "side", seq, None, &m)?;
+        deliver(tx, run, "side", seq, None, &m, None)?;
         Ok(())
     })
 }

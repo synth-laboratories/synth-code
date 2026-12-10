@@ -127,6 +127,7 @@ domain_refusal_codes! {
     EffectAlreadyDispatched => ("effect_already_dispatched", Admission),
     ApprovalDenied => ("approval_denied", Admission),
     ApprovalRequired => ("approval_required", Admission),
+    ApprovalGrantUnavailable => ("approval_grant_unavailable", Admission), // SYN-6659
     InvalidTargetOrEffect => ("invalid_target_or_effect", Request),
     EditTooLarge => ("edit_too_large", Request),
     ExpectedRevisionRequired => ("expected_revision_required", Request),
@@ -222,6 +223,7 @@ domain_refusal_codes! {
     StaleProfileRevision => ("stale_profile_revision", Admission),
     TargetAlreadyExists => ("target_already_exists", Admission),
     TargetRevisionConflict => ("target_revision_conflict", Admission),
+    RecordedRevisionUnavailable => ("recorded_revision_unavailable", Admission),
     TerminalConflict => ("terminal_conflict", Admission),
     TurnOutstanding => ("turn_outstanding", Admission),
     UnknownExperimentSource => ("unknown_experiment_source", Admission),
@@ -239,13 +241,18 @@ domain_refusal_codes! {
     WakePredicateUnsatisfied => ("wake_predicate_unsatisfied", Admission),
     WorkerBranchRequired => ("worker_branch_required", Admission),
     WorkspaceWriteUnsupported => ("workspace_write_unsupported", Admission),
+    WorkflowWorkspaceMismatch => ("workflow_workspace_mismatch", Admission),
     PluginMemoryUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:memory"),
     PluginSubagentsUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:subagents"), // lane:pubedition
     PluginSkillsUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:skills"),
     PluginHillclimbUnavailable => ("plugin_unavailable", Admission, "plugin_unavailable:hillclimb"),
     InvalidGlyphRegistration => ("invalid_glyph_registration", Request), // lane:glyph2
     GlyphSourceAlreadyRegistered => ("glyph_source_already_registered", Admission), // lane:glyph2
+    GlyphSourcePathConflict => ("glyph_source_path_conflict", Admission), // lane:scriptlaunch
     InvalidMemoryRead => ("invalid_memory_read", Request), // SYN-6247
+    InvalidEvidenceBinding => ("invalid_evidence_binding", Request), // SYN-6492
+    InvalidViewIntent => ("invalid_view_intent", Request), // SYN-6551
+    ViewIntentConflict => ("view_intent_conflict", Admission), // SYN-6551
 }
 
 #[derive(Debug)]

@@ -2,14 +2,15 @@
 //! digest, and a scripted model reply through production `run_steps` produces exactly one
 //! action (or silence). Real journal, production ticker, claim and side-turn gate; the
 //! scripted model supplies the decision. Also: side-to-side `queue_to` and real owner
-//! input waking `user.asked:<role>`.
+//! input taking its direct route without an additional self wake.
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use super::manager::{
-    Harness, RUN, ROLE, block_on, configured, configured_with, decision, emit, first_review, in_child, run_claimed,
+    Harness, RUN, ROLE, block_on, configured, configured_with, decision, emit, first_review, in_child,
+    run_claimed, run_claimed_input,
 };
 use crate::side_digest::gate::REVIEWED;
 use crate::step_loop::StepJournal as _;
@@ -113,7 +114,7 @@ fn manager_queues_to_other_side_agents() -> Result<()> {
             .prepare("SELECT json_extract(payload,'$.to') FROM events WHERE run=? AND kind='agent.message' ORDER BY seq")?
             .query_map([RUN], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(delivered, ["visualizer", "side"], "a side-to-side queue_to was refused");
+        assert_eq!(delivered, ["visualizer", "advisor"], "a side-to-side queue_to was refused");
         let refused = count(&h.reader, "SELECT count(*) FROM events WHERE run=? AND kind='agent.message.refused'")?;
         assert_eq!(refused, 0);
         let queued = count(&h.reader, "SELECT count(*) FROM inbox WHERE run=? AND recipient='visualizer'")?;
@@ -123,8 +124,8 @@ fn manager_queues_to_other_side_agents() -> Result<()> {
 }
 
 #[test]
-fn real_owner_input_wakes_user_asked() -> Result<()> {
-    if in_child("journal::routing_tests::manager_planted::real_owner_input_wakes_user_asked")? {
+fn real_owner_input_does_not_also_wake_the_addressed_role() -> Result<()> {
+    if in_child("journal::routing_tests::manager_planted::real_owner_input_does_not_also_wake_the_addressed_role")? {
         return Ok(());
     }
     block_on(async {
@@ -148,9 +149,11 @@ fn real_owner_input_wakes_user_asked() -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!((target.as_str(), role), (ROLE, None), "the real input shape changed");
-        let fired = wakes::ticker::pass(&h.journal, 2_000).await?;
-        let keys: Vec<&str> = fired.wakes.fired.iter().map(|w| w.key.as_str()).collect();
-        assert_eq!(keys, [policy::signal_key("user.asked:manager")], "real owner input did not wake user.asked");
+        let pending = wakes::ticker::pass(&h.journal, 2_000).await?;
+        assert!(pending.wakes.fired.is_empty(), "the addressed role was also woken");
+        let (id, _) = run_claimed_input(&h.journal, pending.claim, &[]).await?;
+        assert_eq!(id, "ask-1");
+        assert!(wakes::ticker::pass(&h.journal, 3_000).await?.wakes.fired.is_empty());
         Ok(())
     })
 }
@@ -770,6 +773,66 @@ fn stepped_tool_row_names_the_real_tool() -> Result<()> {
         let digest = crate::side_digest::build(&h.reader, RUN, ROLE, 0, "none", None)?;
         let tools: Vec<Option<&str>> = digest.content.tool_calls.iter().map(|row| row.tool.as_deref()).collect();
         assert_eq!(tools, vec![Some("workspace_evaluate")]);
+        Ok(())
+    })
+}
+
+/// A fired wake waits while its role already has an active turn. Once that turn
+/// settles, the healthy control admits that same queued input.
+#[test]
+fn machinery_wake_queue_and_claim_have_distinct_receipts() -> Result<()> {
+    const NAME: &str = "journal::routing_tests::manager_planted::machinery_wake_queue_and_claim_have_distinct_receipts";
+    if in_child(NAME)? {
+        return Ok(());
+    }
+    block_on(async {
+        let h = configured("machinery-wake-custody")?;
+        h.journal.transact(|db| {
+            let tx = db.transaction()?;
+            wakes::tick(&tx, 1_000)?;
+            tx.commit()?;
+            Ok(())
+        }).await?;
+        h.journal.transact(|db| {
+            crate::input_queue::submit(db, RUN, Submission {
+                id: EntityId("manager-already-running".into()),
+                target: EntityId(ROLE.into()),
+                parts: vec![Part::Text { text: "Check the carried decision.".into() }],
+                expected_turn_id: None,
+                cause_seq: None,
+            })?;
+            Ok(())
+        }).await?;
+        let active = crate::journal_actor::claim(&h.journal).await?;
+        assert!(active.is_some(), "expected the first Manager input to reserve a turn");
+        emit(&h.journal, "job.failed", json!({"id": "eval-job"})).await?;
+        let id = h.journal.transact(|db| {
+            let tx = db.transaction()?;
+            let fired = wakes::tick(&tx, 2_000)?;
+            let [wake] = fired.fired.as_slice() else {
+                anyhow::bail!("expected one Manager job signal wake");
+            };
+            assert_eq!(wake.role, ROLE);
+            let id = format!("{}{}", wakes::WOKEN_INPUT_PREFIX, wake.seq);
+            assert!(crate::input_queue::is_queued(&tx, RUN, &id)?);
+            tx.commit()?;
+            Ok(id)
+        }).await?;
+        let count_for = |kind: &str| -> Result<i64> {
+            Ok(h.reader.query_row(
+                "SELECT COUNT(*) FROM events WHERE run=?1 AND kind=?2 AND json_extract(payload,'$.id')=?3",
+                params![RUN, kind, id],
+                |row| row.get(0),
+            )?)
+        };
+        assert_eq!(count_for("input.queued")?, 1);
+        assert_eq!(count_for("input.admitted")?, 0);
+        assert!(crate::journal_actor::claim(&h.journal).await?.is_none());
+        assert_eq!(count_for("input.admitted")?, 0);
+        let (settled, _) = run_claimed_input(&h.journal, active, &[]).await?;
+        assert_eq!(settled, "manager-already-running");
+        assert!(crate::journal_actor::claim(&h.journal).await?.is_some());
+        assert_eq!(count_for("input.admitted")?, 1);
         Ok(())
     })
 }

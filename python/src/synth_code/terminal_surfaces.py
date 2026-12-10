@@ -37,10 +37,11 @@ from .rex_protocol import ProgramStatus
 from .rex_tool_selection import RexToolSelection
 from .rex_view import float_tool, job_action
 from .terminal_agent_ui import AgentUi
+from .terminal_glyph_preview import GlyphPreview
 from .terminal_notices import DesktopNotices
 from .tool_follow import ToolAction, ToolFollow, ToolRecords
 from .ui_worker import PENDING, CallKind, Failed, UiJob, UiWorker, WorkerBusy
-from .view import InputEventKind
+from .view import InputEventKind, fit_cells
 from .views import Extent, Slot, ViewFrame
 from .views.tiling import WIDE_COLUMNS
 
@@ -154,6 +155,7 @@ class TerminalSurfaces:
     def __init__(
         self, client, wake: Callable[[], None], host: SurfaceHost | None = None, *, workspace=None,
         worker: UiWorker | None = None,
+        rex_server: str | None = None,
         subagents_pack: Callable[[], SubagentsPack] = lambda: SubagentsPack.OFF,
     ):
         self.client = client
@@ -169,7 +171,8 @@ class TerminalSurfaces:
         self.host = (
             SurfaceHost(run=getattr(client, "run", None)) if host is None else host
         )
-        self.program_status = ProgramStatus.connect(client)
+        self.glyph_preview = GlyphPreview(client, self.agent_ui, self.host)
+        self.program_status = ProgramStatus.connect(client, server=rex_server)
         self.rex_tools = (
             RexToolSelection.connect(sys.stdout) if self.program_status is not None else None
         )
@@ -180,9 +183,10 @@ class TerminalSurfaces:
         self._write: Future | None = None
         self._sources: dict[str, tuple[int, Future]] = {}
         self._hydrated: set[str] = set()
-        self._sources_indexed = False
+        self._source_index: set[str] | None = None
         self._dirty = False
         self._online = False
+        self._catching_up = False
         self._epoch = 0
         self._focus_generation = 0
         self._observe_focus_generation = 0
@@ -223,10 +227,12 @@ class TerminalSurfaces:
             self.host.disconnected()
             self._job_updates.pending.clear()
             self._hydrated.clear()
-            self._sources_indexed = False
+            self._source_index = None
             self._online = False
+            self._catching_up = False
             self._epoch += 1
         elif kind == "history":
+            self._catching_up = True
             metadata = frame.get("state") or frame["history"]
             if (view_state := metadata.get("view_state")) is not None:
                 self.host.set_layout(view_state)
@@ -236,10 +242,13 @@ class TerminalSurfaces:
                 self._focus_generation += 1
             self.host.seed_receipt_pins(metadata.get("tool_pins", ()))
             if "sources" in metadata:
-                self._sources_indexed = True
+                # Index entries omit views. Declared producers are renderable only
+                # after their full registration is hydrated from a source snapshot.
+                self._source_index = {source["source"] for source in metadata["sources"]}
             for source in metadata.get("sources", ()):
                 self.host.registration(source)
         elif kind == "caught_up":
+            self._catching_up = False
             self._dirty = self._online = True
         elif kind == "event":
             event = frame["event"]
@@ -253,6 +262,8 @@ class TerminalSurfaces:
                 source_id = event.get("payload", {}).get("source")
                 if isinstance(source_id, str):
                     self._hydrated.discard(source_id)
+                    if self._source_index is not None:
+                        self._source_index.add(source_id)
             if (
                 event["kind"] == "agent.panel_requested"
                 and event["payload"]["panel"] == "side_agent"
@@ -466,6 +477,7 @@ class TerminalSurfaces:
             return
         needed = dict.fromkeys(mount.source_id for mount in self.host.layout.mounts)
         needed.update(dict.fromkeys(source for _, _, source, _ in self.host.pin_bindings()))
+        needed.update(dict.fromkeys(self.host.companion_sources()))
         needed.update(dict.fromkeys(self.agent_ui.source_ids()))
         needed.update(dict.fromkeys(
             name for name, source in self.host.sources.items() if source.pack.manifest.id == "jobs"
@@ -475,8 +487,8 @@ class TerminalSurfaces:
                 name for name, source in self.host.sources.items() if source.pack.launch_receipts
             ))
             self.program_status.update(self.host.sources, self.approval_pending)
-        if self._sources_indexed:
-            needed = {identity: None for identity in needed if identity in self.host.sources}
+        if self._source_index is not None:
+            needed = dict.fromkeys(identity for identity in needed if identity in self._source_index)
         self._hydrated.intersection_update(needed)
         for identity in needed:
             if len(self._sources) >= _SOURCE_REQUESTS_MAX:
@@ -515,7 +527,8 @@ class TerminalSurfaces:
         )
 
     def compose_frame(self, width, panes, view, *, legacy, protected, inspecting,
-                      allow_agent, stop_pending, timeline, current_turn, live):
+                      allow_agent, stop_pending, timeline, current_turn, live,
+                      draft_active: bool = False):
         """Compose terminal mounts and return the exact approval identities shown."""
         from .terminal_layout import approval_rows
 
@@ -535,12 +548,21 @@ class TerminalSurfaces:
             else:
                 wide_agent = agent.wide and panes.side_start is not None and not legacy
                 if wide_agent:
-                    rows = agent.panels_rows(self.host, panes.side_width, view - len(mounted_side))
+                    rows = agent.panels_rows(
+                        self.host,
+                        panes.side_width,
+                        view - len(mounted_side),
+                        panel_rows=self.glyph_preview.panel_rows,
+                    )
                     agent_side = bool(rows)
                     mounted_side += rows
                 rows = agent.inline(
-                    self.host, timeline, content_width,
-                    agent_room - len(mounted_inline), compact=not wide_agent,
+                    self.host,
+                    timeline,
+                    content_width,
+                    agent_room - len(mounted_inline),
+                    compact=not wide_agent,
+                    panel_rows=self.glyph_preview.panel_rows,
                 )
                 agent_inline = bool(rows)
                 mounted_inline += rows
@@ -561,7 +583,7 @@ class TerminalSurfaces:
         if card is not None and not inspecting:
             agent_inline = False
             mounted_inline = approval_rows(
-                self.approvals, content_width, view
+                self.approvals, content_width, view, draft_active=draft_active,
             )
             shown_card = self.approvals.painted_binding([text for _, text in mounted_inline])
         ui_trace.emit("agent", "paint", protected=protected or self.approval_pending,
@@ -601,7 +623,13 @@ class TerminalSurfaces:
         if not self.host.layout.mounts:
             self.frame = None
             return [], notices
-        self.frame = self.host.render(width, regions)
+        loading_sources = set()
+        if self._catching_up or self._online:
+            loading_sources = {
+                mount.source_id for mount in self.host.layout.mounts
+                if self._source_index is None or mount.source_id in self._source_index
+            } - self._hydrated
+        self.frame = self.host.render(width, regions, loading_sources=loading_sources)
         side, compact = [], []
         for slot in self.frame.slots:
             placement = slot.placement
@@ -618,6 +646,8 @@ class TerminalSurfaces:
                 target.extend([("muted", "")] * (start + len(slot.lines) - len(target)))
             for index, line in enumerate(slot.lines, start):
                 target[index] = (line.style.value, line.text)
+        if side and len(side) < capacity and (summary := self.host.workspace_summary(self.frame)):
+            side.append(("muted", fit_cells(summary, panes.side_width)))
         if self.frame.hidden:
             # Equal mounts can repeat under different ids, so match by object identity.
             unplaced = {id(mount) for mount in self.frame.hidden}
@@ -633,12 +663,12 @@ class TerminalSurfaces:
         if self.frame is None or self.host.approval_pending:
             return False
         focused = self.host.focus
-        visible = {slot.mount: slot for slot in self.frame.slots}
+        visible = {id(slot.mount): slot for slot in self.frame.slots}
         selectable = [
             mount_id
             for mount_id, mount in self.host.mount_ids.items()
-            if mount in visible
-            and visible[mount].selectable_keys
+            if id(mount) in visible
+            and visible[id(mount)].selectable_keys
             and mount.emits is not None
         ]
         if key == 9 and selectable:
@@ -657,7 +687,7 @@ class TerminalSurfaces:
             return True
         if focused not in selectable or key not in (curses.KEY_UP, curses.KEY_DOWN):
             return False
-        slot = visible[self.host.mount_ids[focused]]
+        slot = visible[id(self.host.mount_ids[focused])]
         binding = slot.mount.emits
         assert binding is not None
         cursor = next(

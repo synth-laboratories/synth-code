@@ -25,6 +25,7 @@ fn the_shipped_policy_resolves_to_the_generated_limits() -> Result<()> {
         Limits {
             worker_slots: limits::WORKER_SLOTS,
             core_reserved_slots: limits::CORE_RESERVED_SLOTS,
+            monitor_reserved_slots: limits::MONITOR_RESERVED_SLOTS,
             turn_step_budget: limits::TURN_STEP_BUDGET,
             max_agent_depth: limits::AGENT_DEPTH_MAX,
             messages_per_turn: limits::TURN_MESSAGES_MAX,
@@ -53,6 +54,7 @@ fn each_limit_key_overrides_within_bounds() -> Result<()> {
     let limits = |from: &str, to: &str| -> Result<Limits> { Ok(resolve(&shipped_with(from, to))?.limits()) };
     assert_eq!(limits("worker_slots = 8", "worker_slots = 3")?.worker_slots, 3);
     assert_eq!(limits("core_reserved_slots = 1", "core_reserved_slots = 2")?.core_reserved_slots, 2);
+    assert_eq!(limits("monitor_reserved_slots = 1", "monitor_reserved_slots = 2")?.monitor_reserved_slots, 2);
     assert_eq!(limits("turn_step_budget = 32", "turn_step_budget = 5")?.turn_step_budget, 5);
     assert_eq!(limits("max_agent_depth = 4", "max_agent_depth = 2")?.max_agent_depth, 2);
     assert_eq!(limits("messages_per_turn = 8", "messages_per_turn = 1")?.messages_per_turn, 1);
@@ -73,6 +75,7 @@ fn a_value_outside_its_bounds_is_a_typed_config_error() {
         ("worker_slots = 8", "worker_slots = 9", "worker_slots"),
         ("worker_slots = 8", "worker_slots = 0", "worker_slots"),
         ("core_reserved_slots = 1", "core_reserved_slots = 8", "core_reserved_slots"),
+        ("monitor_reserved_slots = 1", "monitor_reserved_slots = 7", "monitor_reserved_slots"),
         ("turn_step_budget = 32", "turn_step_budget = 33", "turn_step_budget"),
         ("turn_step_budget = 32", "turn_step_budget = 0", "turn_step_budget"),
         ("max_agent_depth = 4", "max_agent_depth = 5", "max_agent_depth"),
@@ -114,10 +117,25 @@ fn a_workspace_key_left_out_takes_the_shipped_value() -> Result<()> {
 }
 
 #[test]
-fn worker_limit_keeps_the_core_reserve() -> Result<()> {
+fn worker_limit_keeps_the_core_and_monitor_reserves() -> Result<()> {
+    let default_limits = resolve(SHIPPED_POLICY)?.limits();
+    assert_eq!(default_limits.worker_limit_for(SlotClass::Core), limits::WORKER_SLOTS);
+    assert_eq!(
+        default_limits.worker_limit_for(SlotClass::Monitor),
+        limits::WORKER_SLOTS - limits::CORE_RESERVED_SLOTS
+    );
+    assert_eq!(
+        default_limits.worker_limit_for(SlotClass::Worker),
+        limits::WORKER_SLOTS - limits::CORE_RESERVED_SLOTS - limits::MONITOR_RESERVED_SLOTS
+    );
     let limits = resolve(&shipped_with("core_reserved_slots = 1", "core_reserved_slots = 3"))?.limits();
     assert_eq!(limits.worker_limit(true), limits::WORKER_SLOTS);
-    assert_eq!(limits.worker_limit(false), limits::WORKER_SLOTS - 3);
+    assert_eq!(limits.worker_limit_for(SlotClass::Monitor), limits::WORKER_SLOTS - 3);
+    assert_eq!(limits.worker_limit(false), limits::WORKER_SLOTS - 3 - limits::MONITOR_RESERVED_SLOTS);
+    // Negative control: core + monitor reserves may never consume every worker slot.
+    let too_tight = shipped_with("worker_slots = 8", "worker_slots = 2");
+    let err = resolve(&too_tight).err().unwrap_or_else(|| panic!("worker_slots=2 with 1+1 reserves accepted"));
+    assert_eq!(refusal(&err), out_of_bounds("monitor_reserved_slots"));
     Ok(())
 }
 

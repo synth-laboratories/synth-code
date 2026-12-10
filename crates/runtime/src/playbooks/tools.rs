@@ -54,6 +54,8 @@ struct Receipt<'a> {
     document: String,
     agent: &'a str,
     revision: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<store::WorkspacePlaybookWarning>,
 }
 
 #[derive(Serialize)]
@@ -67,15 +69,42 @@ fn refusal_output(refusal: &PlaybookRefusal) -> Result<ToolDispatch> {
     Ok(ToolDispatch::Completed { output_json: serde_json::to_string(&RefusalOutput { status: "refused", refusal })? })
 }
 
-fn settle(outcome: Result<Playbook, PlaybookRefusal>) -> Result<ToolDispatch> {
+fn settle(tx: &Transaction, outcome: Result<Playbook, PlaybookRefusal>) -> Result<ToolDispatch> {
     match outcome {
-        Ok(playbook) => complete(&Receipt {
-            document: store::document_id(&playbook.agent),
-            agent: &playbook.agent,
-            revision: playbook.revision,
-        }),
+        Ok(playbook) => {
+            let warning = store::workspace_drift_warning(tx, &playbook.agent)?;
+            complete(&Receipt {
+                document: store::document_id(&playbook.agent),
+                agent: &playbook.agent,
+                revision: playbook.revision,
+                warning,
+            })
+        }
         Err(refusal) => refusal_output(&refusal),
     }
+}
+
+/// Direct owner route to append or replace one bounded heuristic entry atomically.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn user_add_heuristic(
+    tx: &Transaction,
+    at: ReadAt<'_>,
+    agent: &str,
+    id: &str,
+    change: &str,
+    provisional: bool,
+) -> Result<Result<store::PlaybookSnapshot, PlaybookRefusal>> {
+    store::append_heuristic(tx, at, agent, id, change, provisional, Author::Owner)
+}
+
+/// Direct owner route to roll back to the previous playbook revision, refusing when absent.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn user_rollback_previous(
+    tx: &Transaction,
+    at: ReadAt<'_>,
+    agent: &str,
+) -> Result<Result<store::PlaybookSnapshot, PlaybookRefusal>> {
+    store::rollback_previous(tx, at, agent, Author::Owner)
 }
 
 /// What the caller's entry allows for one change to `target`'s playbook.
@@ -141,7 +170,7 @@ fn append_lesson(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) 
             Err(refusal) => return refusal_output(&refusal),
         };
         let author = Author::Agent(step.actor);
-        settle(Ok(store::write(tx, step.run, &args.agent, &body, author, Operation::Lesson, step.cause, Some(step.turn))?))
+        settle(tx, Ok(store::write(tx, step.run, &args.agent, &body, author, Operation::Lesson, step.cause, Some(step.turn))?))
     })
 }
 
@@ -225,7 +254,7 @@ fn gated(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Resul
         Authority::NotGranted => Ok(refused(ToolRefusalCode::AgentChangeNotGranted)),
         Authority::NeedsApproval => propose(tx, step, call, &change),
         Authority::Allowed => once(tx, step, call, |_| {
-            settle(apply(tx, step.run, &change, Author::Agent(step.actor), step.cause, Some(step.turn))?)
+            settle(tx, apply(tx, step.run, &change, Author::Agent(step.actor), step.cause, Some(step.turn))?)
         }),
     }
 }
@@ -292,11 +321,15 @@ pub(crate) fn deliver(tx: &Transaction, run: &str, tool: &str, proposer: &str, a
     };
     let cause: i64 = tx.query_row("SELECT coalesce(max(seq),0) FROM events WHERE run=?", [run], |row| row.get(0))?;
     Ok(match apply(tx, run, &change, Author::Approved { proposer }, cause, None)? {
-        Ok(playbook) => Ok(serde_json::value::to_raw_value(&Receipt {
-            document: store::document_id(&playbook.agent),
-            agent: &playbook.agent,
-            revision: playbook.revision,
-        })?),
+        Ok(playbook) => {
+            let warning = store::workspace_drift_warning(tx, &playbook.agent)?;
+            Ok(serde_json::value::to_raw_value(&Receipt {
+                document: store::document_id(&playbook.agent),
+                agent: &playbook.agent,
+                revision: playbook.revision,
+                warning,
+            })?)
+        }
         Err(refusal) => Err(serde_json::to_string(&refusal)?),
     })
 }
@@ -348,7 +381,7 @@ fn curate(
             Err(refusal) => return refusal_output(&refusal),
         };
         match edit(&current.body) {
-            Ok(body) => settle(Ok(store::write(tx, step.run, agent, &body, author, operation, step.cause, Some(step.turn))?)),
+            Ok(body) => settle(tx, Ok(store::write(tx, step.run, agent, &body, author, operation, step.cause, Some(step.turn))?)),
             Err(refusal) => refusal_output(&refusal),
         }
     })
@@ -413,3 +446,123 @@ pub(crate) const ROLLBACK: LaneTool = LaneTool {
     parameters: r#"{"type":"object","properties":{"agent":{"type":"string"},"revision":{"type":"integer"}},"required":["agent","revision"],"additionalProperties":false}"#,
     handler: revise,
 };
+
+#[cfg(test)]
+mod drift_and_owner_tests {
+    use super::*;
+    use crate::profile_agents::{ToolCatalog, parse, store as agents_store};
+    use crate::tool_registry::{ToolRegistry, ToolSurface};
+    use rusqlite::{Connection, params};
+    use std::path::PathBuf;
+
+    struct Fixture {
+        root: PathBuf,
+        workspace: PathBuf,
+        db: Connection,
+        cause: i64,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup_fixture(label: &str) -> Result<Fixture> {
+        let root = std::env::temp_dir().join(format!(
+            "playbooks-f4-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::write(root.join("synth-code.toml"), include_str!("../../synth-code.toml"))?;
+        let mut db = crate::journal::open(&root)?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [workspace.to_string_lossy()])?;
+        tx.execute("INSERT INTO runs VALUES('run-1')", [])?;
+        tx.execute("INSERT INTO run_state VALUES('run-1','active')", [])?;
+        let cause = crate::journal::append_test_fact(&tx, "run-1", "run.started", 0, serde_json::json!({}))?;
+        tx.execute("INSERT INTO turns VALUES('run-1','turn-1','side',?,NULL)", params![cause])?;
+        let agents_json = r#"[{"name":"advisor","role":"side","enabled":true,"prompt":{"document":{"id":"agent.playbook/advisor"}},"tools":["playbook_append_lesson","playbook_revise","playbook_rollback"],"wake":{"cadence":"none","signals":[]},"context":{"items":[]},"self_tune":false,"grants":{"queue_to":[],"revise_others":false,"workspace_write":false}}]"#;
+        let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
+        agents_store::seed(&tx, "run-1", &parse(agents_json)?, &catalog, &agents_store::ChangeActor::User)?;
+        tx.commit()?;
+        Ok(Fixture { root, workspace, db, cause })
+    }
+
+    #[test]
+    fn post_first_turn_workspace_playbook_edit_emits_structured_warning() -> Result<()> {
+        let mut fixture = setup_fixture("drift")?;
+        let playbook_dir = fixture.workspace.join("synth_code_plugins/subagents/playbooks");
+        std::fs::create_dir_all(&playbook_dir)?;
+        let ws_file = playbook_dir.join("advisor.md");
+        let initial = "# Advisor\n\n## Heuristics\n\n- **A-H1.** Initial rule.\n\n## Scenarios\n\n## Lessons\n";
+        std::fs::write(&ws_file, initial)?;
+        let at = ReadAt { run: "run-1", cause: fixture.cause, turn: Some("turn-1") };
+
+        let tx = fixture.db.transaction()?;
+        let seeded = store::current_or_seed_with_warning(&tx, at, "advisor")?.map_err(|r| anyhow::anyhow!("{r}"))?;
+        assert_eq!(seeded.playbook.revision, 1);
+        assert!(seeded.workspace_warning.is_none());
+
+        let edited = "# Advisor\n\n## Heuristics\n\n- **A-H1.** Edited after turn one.\n\n## Scenarios\n\n## Lessons\n";
+        std::fs::write(&ws_file, edited)?;
+        let after = store::current_or_seed_with_warning(&tx, at, "advisor")?.map_err(|r| anyhow::anyhow!("{r}"))?;
+        let warning = after
+            .workspace_warning
+            .ok_or_else(|| anyhow::anyhow!("expected drift warning after post-turn edit"))?;
+        assert_eq!(warning.code, store::WORKSPACE_PLAYBOOK_DIVERGED);
+        assert_eq!(warning.agent, "advisor");
+        assert_eq!(warning.latched_revision, 1);
+        assert_ne!(warning.latched_sha256, warning.workspace_sha256);
+
+        let step = StepContext { run: "run-1", identity: "run-1/turn-1", step: 0, turn: "turn-1", actor: "advisor", cause: fixture.cause };
+        let args = format!(r#"{{"agent":"advisor","text":"captured after drift","cites":[{}]}}"#, fixture.cause);
+        let dispatch = ToolRegistry::new(ToolSurface::WorkspaceAndAgent).dispatch(
+            &tx,
+            &step,
+            &ToolCall { call_id: "c-drift", name: "playbook_append_lesson", arguments: &args },
+        )?;
+        let settled = dispatch
+            .settled_output()
+            .ok_or_else(|| anyhow::anyhow!("append_lesson did not settle immediately"))?;
+        let payload: serde_json::Value = serde_json::from_str(&settled)?;
+        assert_eq!(payload["output"]["warning"]["code"], store::WORKSPACE_PLAYBOOK_DIVERGED);
+        assert_eq!(payload["output"]["warning"]["latched_revision"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn user_add_heuristic_and_rollback_previous_fail_closed_without_prior_revision() -> Result<()> {
+        let mut fixture = setup_fixture("owner-ops")?;
+        let at = ReadAt { run: "run-1", cause: fixture.cause, turn: None };
+        let tx = fixture.db.transaction()?;
+
+        assert_eq!(
+            user_rollback_previous(&tx, at, "advisor")?,
+            Err(PlaybookRefusal::RevisionUnknown { revision: 0 })
+        );
+        let seeded = store::current_or_seed(&tx, at, "advisor")?.map_err(|r| anyhow::anyhow!("{r}"))?;
+        assert_eq!(
+            user_rollback_previous(&tx, at, "advisor")?,
+            Err(PlaybookRefusal::RevisionUnknown { revision: 0 })
+        );
+        assert_eq!(
+            user_add_heuristic(&tx, at, "advisor", "bad id!", "text", false)?,
+            Err(PlaybookRefusal::ItemIdInvalid)
+        );
+        let added = user_add_heuristic(&tx, at, "advisor", "A-H99", "Always check baseline variance.", false)?
+            .map_err(|r| anyhow::anyhow!("{r}"))?;
+        assert_eq!(added.playbook.revision, 2);
+        assert!(added.playbook.body.contains("- **A-H99.** Always check baseline variance."));
+        let author: String = tx.query_row("SELECT author FROM playbook_revisions WHERE agent='advisor' AND rev=2", [], |r| r.get(0))?;
+        assert_eq!(author, "owner");
+
+        let rolled = user_rollback_previous(&tx, at, "advisor")?.map_err(|r| anyhow::anyhow!("{r}"))?;
+        assert_eq!(rolled.playbook.revision, 3);
+        assert_eq!(rolled.playbook.body, seeded.body);
+        assert!(store::at(&tx, "advisor", 2)?.is_some(), "revision 2 stays preserved in history");
+        Ok(())
+    }
+}

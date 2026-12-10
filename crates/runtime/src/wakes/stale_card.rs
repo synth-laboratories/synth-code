@@ -29,12 +29,16 @@ pub(crate) enum CardState {
     Answered,
 }
 
-/// Why a delayed wake settled without firing. Closed.
+/// Why a wake settled without firing. Closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SkipReason {
     /// The card the wake armed on was answered before the threshold passed.
     CardAnswered,
+    /// A Visualizer's terminal panels had no new evidence since the previous cadence.
+    IdleTerminalPanels,
+    /// The target role left the active agent roster while wake delivery was queued or in flight.
+    RoleRemoved,
 }
 
 /// The journal kind of the event at `seq`, when there is one: a fired trigger names the

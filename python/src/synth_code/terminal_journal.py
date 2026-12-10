@@ -17,6 +17,7 @@ from .protocol import Event
 from .render_types import PanelState
 from .renderer_events import EventKind, RenderEvent, render_event
 from .research_events import research_event
+from .side_panel import profile_side_agents
 from .turn_status import JournalConnection
 from .view import InputHistory
 from .wire import FrameType, WireRefusal, decode_frame, history_rows
@@ -56,6 +57,12 @@ class TerminalJournal:
         self.models: dict[tuple[str, str], dict[str, Any]] = {}
         self.service_tiers: dict[tuple[str, str, str], str] = {}
         self.notification_floor: int | None = None
+        # Persistent delivery-gap count for the footer status (`gaps N`).
+        # One disconnect/resync episode counts once; backoff retries while
+        # already down do not inflate it. `last_gap_after` is the durable
+        # cursor before the latest gap, shown with the resyncing status.
+        self.delivery_gaps = 0
+        self.last_gap_after: int | None = None
 
     def update(self, status: str, steering_operation: str | None, surface_listener=lambda _: None) -> tuple[str, str]:
         for raw in self.subscription.drain():
@@ -67,13 +74,25 @@ class TerminalJournal:
             surface_listener(frame)
             kind = decoded.type
             if kind in (FrameType.DISCONNECTED, FrameType.REFUSED, FrameType.RESYNCING):
+                if not self.connection.reconnecting:
+                    self.delivery_gaps += 1
+                    gap_after = frame.get("gap_after")
+                    self.last_gap_after = (
+                        gap_after
+                        if type(gap_after) is int and gap_after >= 0
+                        else self.cursor
+                    )
                 self.connection = (
                     JournalConnection.RESYNCING
                     if kind is FrameType.RESYNCING
                     else JournalConnection.DISCONNECTED
                 )
                 self.connection_status = (
-                    "Resyncing journal…"
+                    (
+                        "Resyncing journal…"
+                        if self.last_gap_after is None
+                        else f"Resyncing journal… · gap after #{self.last_gap_after}"
+                    )
                     if kind is FrameType.RESYNCING
                     else f"Read journal after #{self.cursor} · {frame['error']}"
                 )
@@ -134,6 +153,8 @@ class TerminalJournal:
         for refusal in seeded.refused:
             status = self._refuse(refusal)
         rows, blocks = seeded.events, seeded.blocks
+        open_tools = []
+        tool_clocks = state.get("open_tool_clocks") or {}
         for sequence in sorted(rows.keys() | blocks.keys()):
             event, block = rows.get(sequence), blocks.get(sequence)
             change = {"cursor": sequence, "display": True, "upsert": block}
@@ -146,6 +167,7 @@ class TerminalJournal:
                     "seq": sequence, "kind": "tool.started", "turn": block.get("turn"),
                     "payload": {**block, "kind": block.get("tool_kind")},
                     "run": history["run"], "cause": 0, "history_change": change,
+                    "at": tool_clocks.get(str(sequence)),
                 }
             decoded = decode_frame({"type": FrameType.EVENT.value, "event": event})
             if isinstance(decoded, WireRefusal):
@@ -153,10 +175,17 @@ class TerminalJournal:
             elif rows.get(sequence) is not None:
                 status = self._observe(event, status, steering_operation)
             else:
-                self.timeline.append(render_event(event))
+                typed = render_event(event)
+                self.timeline.append(typed)
+                if block.get("finish") is None:
+                    self.live.observe(typed)
+                    open_tools.append(event)
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
+        self.panels.restore_snapshot(self.profile, state.get("side_activity") or [])
+        for event in open_tools:
+            self.panels.observe(event)
         for target in state["model_targets"]:
             role, provider, model = target["role"], target["provider"], target["model"]
             existing = self.models.get((role, provider))
@@ -250,6 +279,19 @@ class TerminalJournal:
             if side is not None
             else "",
         )
+
+    def side_model_bindings(self) -> dict[str, str]:
+        if not self.profile or not (provider := self.profile.get("side")):
+            return {}
+        roles = {"side": "side"}
+        roles.update({key: name for name, key in profile_side_agents(self.profile).items()})
+        return {
+            key: model_binding(
+                role if (role, provider) in self.models else key,
+                provider, self.models, self.service_tiers, {},
+            )
+            for key, role in roles.items()
+        }
 
     def _configuration_changed(self, change) -> None:
         scope, value = change["scope"], change["to"]

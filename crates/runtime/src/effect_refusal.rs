@@ -6,6 +6,8 @@
 //! say why, e.g. `workspace_evaluator_refused` / `evaluate` / `evaluator_exit_1: ... Exec format error`.
 //! The cause is bounded ([`TOOL_REFUSAL_CAUSE_CHARS_MAX`]) to one printable line; the adapter's
 //! full reply stays in the fact's `detail`.
+use crate::domain_refusal::DomainRefusalCode;
+use crate::fault::Refusal;
 use engine_core::limits::TOOL_REFUSAL_CAUSE_CHARS_MAX;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -93,13 +95,32 @@ impl ResearchRefused {
     }
 }
 
+/// Closed mapping from stored file-delivery refusal failure text back to its typed, non-retryable
+/// domain [`Refusal`], preserving wire parity when a refused effect is replayed.
+fn stored_file_refusal(failure: &str) -> Option<Refusal> {
+    let (code, failed_check) = match failure {
+        "target_revision_conflict" => (DomainRefusalCode::TargetRevisionConflict, "target_revision_matches"),
+        "target_already_exists" => (DomainRefusalCode::TargetAlreadyExists, "target_absent"),
+        "expected_revision" => (DomainRefusalCode::ExpectedRevision, "expected_revision_provided"),
+        "target_not_found" => (DomainRefusalCode::TargetNotFound, "target_exists"),
+        "target_access_denied" => (DomainRefusalCode::TargetAccessDenied, "target_access_granted"),
+        "target_symlink_denied" => (DomainRefusalCode::TargetSymlinkDenied, "target_is_not_symlink"),
+        "bounded_regular_file_required" => (DomainRefusalCode::BoundedRegularFileRequired, "regular_file"),
+        _ => return None,
+    };
+    Some(code.required(None, failed_check))
+}
+
 /// lane:followups. The error a refused effect answers with, from its stored failure text: a
-/// [`ResearchRefused`] (typed on the wire by `gateway::response`) when the text is one, else the
-/// text as is.
+/// [`ResearchRefused`] or typed file-delivery [`Refusal`] (encoded typed on the wire by
+/// `gateway::response`) when recognized, else the text as is.
 pub(crate) fn refused_error(failure: &str) -> anyhow::Error {
-    match ResearchRefused::from_failure(failure) {
-        Some(refused) => anyhow::Error::new(refused),
-        None => anyhow::anyhow!("{failure}"),
+    if let Some(refused) = ResearchRefused::from_failure(failure) {
+        anyhow::Error::new(refused)
+    } else if let Some(refused) = stored_file_refusal(failure) {
+        anyhow::Error::new(refused)
+    } else {
+        anyhow::anyhow!("{failure}")
     }
 }
 
@@ -191,6 +212,26 @@ mod tests {
         };
         let untyped = serde_json::to_value(RefusedAnswer::of(&untyped_refused))?;
         assert_eq!(untyped, serde_json::json!({"ok":false,"code":"research_effect_refused","error":"research_effect_refused: boom"}));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_file_refusal_decodes_identically_to_typed_non_retryable_refusal() -> anyhow::Result<()> {
+        let original = DomainRefusalCode::TargetRevisionConflict.required(None, "target_revision_matches");
+        let rebuilt = refused_error(&original.to_string());
+        let decoded = rebuilt
+            .downcast_ref::<Refusal>()
+            .ok_or_else(|| anyhow::anyhow!("expected typed Refusal on replay"))?;
+        assert_eq!(serde_json::to_value(decoded)?, serde_json::to_value(&original)?);
+        assert!(!decoded.retryable);
+
+        let exists = DomainRefusalCode::TargetAlreadyExists.required(None, "target_absent");
+        let rebuilt_exists = refused_error(&exists.to_string());
+        let decoded_exists = rebuilt_exists
+            .downcast_ref::<Refusal>()
+            .ok_or_else(|| anyhow::anyhow!("expected target_already_exists Refusal"))?;
+        assert_eq!(serde_json::to_value(decoded_exists)?, serde_json::to_value(&exists)?);
+        assert!(refused_error("unknown_plain_failure").downcast_ref::<Refusal>().is_none());
         Ok(())
     }
 

@@ -24,9 +24,9 @@ class Limits:
     # bytes, resource, at limit: paginate. paste_blob.py
     paste_blob_bytes_max: int = 8192
     # bytes, resource, at limit: typed_refusal. paste_blob.py
-    paste_message_blob_bytes_max: int = 65536
+    paste_message_blob_bytes_max: int = 262144
     # count, resource, at limit: typed_refusal. paste_blob.py
-    paste_message_parts_max: int = 16
+    paste_message_parts_max: int = 64
     # count, resource, at limit: typed_refusal. paste_blob.py
     paste_placeholders_max: int = 7
     # seconds, resource, at limit: typed_refusal. session.py
@@ -49,6 +49,10 @@ class Limits:
     provider_socket_idle_timeout_seconds: int = 90
     # seconds, resource, at limit: typed_refusal. shoal.py
     provider_admission_wait_seconds: int = 60
+    # seconds, resource, at limit: poll_interval. shoal.py
+    provider_retry_custody_poll_seconds: float = 0.25
+    # seconds, resource, at limit: typed_refusal. shoal.py
+    provider_upstream_throttle_wait_seconds: int = 180
     # bytes, resource, at limit: typed_refusal. shoal.py
     shoal_error_body_bytes_max: int = 131072
     # seconds, resource, at limit: typed_refusal. shoal.py
@@ -413,6 +417,12 @@ class Limits:
     hillclimb_glyph_candidate_id_chars_max: int = 95
     # chars, resource, at limit: omit_decoration. hillclimb_glyph.py
     hillclimb_glyph_decision_chars_max: int = 48
+    # count, resource, at limit: typed_refusal. promotion_local.py
+    promotion_local_actions_max: int = 256
+    # bytes, resource, at limit: typed_refusal. promotion_local.py
+    promotion_local_trace_bytes_max: int = 2097152
+    # seconds, resource, at limit: typed_refusal. promotion_local.py
+    promotion_local_scenario_timeout_seconds: int = 8
     # bytes, resource, at limit: typed_refusal. workspace_evaluator.py
     workspace_evaluator_input_bytes_max: int = 65536
     # bytes, resource, at limit: typed_refusal. workspace_evaluator.py
@@ -442,6 +452,8 @@ class Limits:
     # chars, display, at limit: drop_flagged. docker_access.py
     docker_refusal_detail_chars_max: int = 240
     # seconds, resource, at limit: typed_refusal. plugin_commands.py
+    hillclimb_daemon_spawn_seconds: int = 30
+    # seconds, resource, at limit: typed_refusal. plugin_commands.py
     hillclimb_preflight_seconds: int = 60
     # bytes, resource, at limit: typed_refusal. launch_grant.py
     launch_grant_key_file_bytes_max: int = 16384
@@ -465,6 +477,10 @@ class Limits:
     sim_luna_call_attempts_max: int = 2
     # chars, display, at limit: drop_flagged. sim/subscription_inference.py
     sim_luna_stdout_tail_chars_max: int = 600
+    # chars, resource, at limit: typed_refusal. glyph_progress.py
+    glyph_progress_workload_chars: int = 64
+    # chars, resource, at limit: typed_refusal. glyph_progress.py
+    glyph_progress_reason_chars: int = 128
     # rows, display, at limit: paginate. gepa_ai_glyph.py
     gepa_ai_glyph_lineage_rows: int = 32
     # count, display, at limit: paginate. gepa_ai_glyph.py
@@ -483,11 +499,21 @@ class Limits:
     gepa_ai_glyph_feedback_rows: int = 8
     # chars, display, at limit: omit_decoration. gepa_ai_glyph.py
     gepa_ai_glyph_feedback_chars: int = 160
-    # rows, display, at limit: paginate. synth_code_plugins/glyph/optimizer_views.py
+    # bytes, resource, at limit: paginate. gepa_ai_state.py
+    gepa_ai_state_bytes_max: int = 32768
+    # rows, display, at limit: paginate. gepa_ai_state.py
+    gepa_ai_state_lineage_rows: int = 12
+    # lines, display, at limit: omit_decoration. gepa_ai_state.py
+    gepa_ai_state_diff_lines: int = 12
+    # chars, display, at limit: omit_decoration. gepa_ai_state.py
+    gepa_ai_state_text_chars: int = 160
+    # rows, display, at limit: paginate. gepa_ai_state.py
+    gepa_ai_state_failed_rows: int = 4
+    # rows, display, at limit: paginate. synth_code_plugins/_sdk/optimizer_render.py
     glyph_optimizer_rows_narrow: int = 2
-    # rows, display, at limit: paginate. synth_code_plugins/glyph/optimizer_views.py
+    # rows, display, at limit: paginate. synth_code_plugins/_sdk/optimizer_render.py
     glyph_optimizer_rows_standard: int = 4
-    # rows, display, at limit: paginate. synth_code_plugins/glyph/optimizer_views.py
+    # rows, display, at limit: paginate. synth_code_plugins/_sdk/optimizer_render.py
     glyph_optimizer_rows_wide: int = 8
     # count, resource, at limit: paginate. synth_code_plugins/glyph/ar_schemas.py
     glyph_ar_board_items_max: int = 32
@@ -593,6 +619,164 @@ class Limits:
     sim_luna_timeout_attempts_max: int = 4
     # seconds, resource, at limit: typed_refusal. sim/side_agents/live.py
     sim_luna_retry_backoff_seconds: int = 15
+    # count, resource, at limit: typed_refusal. views/model.py
+    view_line_spans_max: int = 256
+    # count, resource, at limit: typed_refusal. views/model.py
+    view_frame_ir_depth_max: int = 64
+    # count, resource, at limit: typed_refusal. views/model.py
+    view_frame_ir_items_max: int = 32768
+    # chars, resource, at limit: typed_refusal. views/model.py
+    view_frame_ir_text_chars_max: int = 2048
+    # bytes, resource, at limit: typed_refusal. synth_code_plugins/_sdk/backend_process.py
+    backend_process_bytes_max: int = 262144
+    # seconds, resource, at limit: typed_refusal. hillclimb_ar_worker.py
+    hillclimb_ar_worker_start_seconds: int = 15
+    # seconds, resource, at limit: typed_refusal. hillclimb_ar_worker.py
+    hillclimb_ar_worker_shutdown_seconds: int = 30
+    # seconds, resource, at limit: poll_interval. hillclimb_ar_worker.py
+    hillclimb_ar_worker_poll_seconds: float = 0.05
+    # seconds, resource, at limit: poll_interval. temper_glyph.py
+    temper_glyph_follow_interval_seconds: float = 0.2
+    # chars, resource, at limit: typed_refusal. dspy_callback.py
+    dspy_program_name_chars_max: int = 96
+    # chars, display, at limit: omit_decoration. dspy_callback.py
+    dspy_module_name_chars_max: int = 64
+    # count, display, at limit: drop_flagged. dspy_callback.py
+    dspy_recent_trials_max: int = 32
+    # bytes, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_input_bytes_max: int = 65536
+    # bytes, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_output_bytes_max: int = 262144
+    # seconds, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_dry_run_timeout_seconds: int = 17
+    # seconds, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_launch_timeout_seconds: int = 20
+    # seconds, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_status_timeout_seconds: int = 5
+    # seconds, resource, at limit: typed_refusal. craftax_host.py
+    craftax_host_docker_timeout_seconds: int = 3
+    # seconds, resource, at limit: typed_refusal. research_actions.py
+    craftax_supervisor_timeout_seconds: int = 44
+    # seconds, resource, at limit: typed_refusal. mcp_host/broker.py
+    mcp_broker_idle_timeout_seconds: int = 300
+    # count, resource, at limit: typed_refusal. mcp_host/registry.py
+    mcp_stdio_env_vars_max: int = 16
+    # count, resource, at limit: typed_refusal. mcp_host/registry.py
+    mcp_stdio_argv_max: int = 32
+    # count, resource, at limit: typed_refusal. mcp_host/auth.py
+    mcp_accounts_per_server_max: int = 16
+    # count, resource, at limit: typed_refusal. script_launch.py
+    script_launch_inputs_max: int = 16
+    # bytes, resource, at limit: typed_refusal. script_launch.py
+    script_launch_file_bytes_max: int = 8388608
+    # bytes, resource, at limit: typed_refusal. script_launch.py
+    script_launch_snapshot_bytes_max: int = 67108864
+    # seconds, product, at limit: typed_refusal. script_launch.py
+    script_launch_timeout_seconds_max: int = 1800
+    # count, resource, at limit: poll_interval. script_launch.py
+    script_launch_window_ms: int = 5000
+    # bytes, resource, at limit: typed_refusal. script_sandbox.py
+    script_launch_output_bytes_max: int = 67108864
+    # count, resource, at limit: typed_refusal. script_launch.py
+    script_launch_credentials_max: int = 8
+    # bytes, resource, at limit: typed_refusal. script_launch.py
+    script_launch_dotenv_bytes_max: int = 65536
+    # chars, display, at limit: drop_flagged. script_supervisor.py
+    script_launch_reason_detail_chars: int = 240
+    # count, resource, at limit: typed_refusal. script_launch.py
+    script_launch_packages_max: int = 32
+    # chars, resource, at limit: typed_refusal. script_sandbox.py
+    script_launch_package_chars_max: int = 128
+    # seconds, resource, at limit: typed_refusal. script_sandbox.py
+    script_launch_env_install_seconds_max: int = 600
+    # bytes, resource, at limit: typed_refusal. script_sandbox.py
+    script_launch_env_bytes_max: int = 2147483648
+    # chars, display, at limit: drop_flagged. script_sandbox.py
+    script_launch_env_log_tail_chars: int = 800
+    # bytes, resource, at limit: typed_refusal. script_supervisor.py
+    script_launch_output_dir_bytes_max: int = 67108864
+    # count, resource, at limit: poll_interval. script_supervisor.py
+    script_launch_output_poll_ms: int = 500
+    # bytes, resource, at limit: typed_refusal. hillclimb_failure.py
+    hillclimb_failure_receipt_bytes_max: int = 65536
+    # bytes, resource, at limit: typed_refusal. hillclimb_failure.py
+    hillclimb_failure_zstd_window_bytes_max: int = 8388608
+    # seconds, resource, at limit: typed_refusal. hillclimb_failure.py
+    hillclimb_failure_sqlite_timeout_seconds: float = 0.25
+    # seconds, resource, at limit: poll_interval. hillclimb_glyph.py
+    hillclimb_glyph_results_retry_seconds: float = 0.25
+    # seconds, resource, at limit: poll_interval. rex_panel_count.py
+    rex_panel_count_refresh_seconds: int = 3
+    # count, resource, at limit: drop_flagged. rex_panel_count.py
+    rex_panel_count_receipts_max: int = 256
+    # count, resource, at limit: drop_flagged. rex_panel_count.py
+    rex_panel_count_owning_sessions_max: int = 16
+    # seconds, resource, at limit: typed_refusal. rex_panel_count.py
+    rex_panel_count_sqlite_timeout_seconds: float = 0.2
+    # chars, resource, at limit: typed_refusal. wire.py
+    wire_side_activity_summary_chars_max: int = 256
+    # chars, resource, at limit: typed_refusal. wire.py
+    wire_side_activity_model_chars_max: int = 256
+    # chars, resource, at limit: typed_refusal. wire.py
+    wire_side_activity_effort_chars_max: int = 64
+    # seconds, resource, at limit: typed_refusal. runtimes.py
+    runtimes_socket_timeout_seconds: float = 2.0
+    # seconds, resource, at limit: typed_refusal. runtimes.py
+    runtimes_stop_wait_seconds: float = 10.0
+    # bytes, resource, at limit: typed_refusal. runtimes.py
+    runtimes_describe_reply_bytes_max: int = 1048576
+    # seconds, resource, at limit: typed_refusal. runtimes.py
+    runtimes_journal_timeout_seconds: float = 1.0
+    # seconds, resource, at limit: poll_interval. runtimes.py
+    runtimes_launch_pid_grace_seconds: float = 600.0
+    # seconds, resource, at limit: poll_interval. runtimes.py
+    runtimes_startup_notice_budget_seconds: float = 0.5
+    # count, resource, at limit: typed_refusal. downloaded_extensions.py
+    extension_cache_entries_max: int = 64
+    # bytes, resource, at limit: typed_refusal. downloaded_packs.py
+    paired_review_source_bytes_max: int = 4096
+    # seconds, resource, at limit: typed_refusal. extension_downloads.py
+    extension_download_timeout_seconds: int = 15
+    # seconds, resource, at limit: typed_refusal. side_enrollment.py
+    side_session_lifetime_seconds_max: int = 3660
+    # seconds, resource, at limit: typed_refusal. side_enrollment.py
+    side_session_retry_seconds_max: int = 604800
+    # rows, display, at limit: omit_decoration. studio_pane.py
+    studio_milestone_rows: int = 4
+    # rows, resource, at limit: omit_decoration. studio_pane.py
+    studio_milestone_scan_rows: int = 16
+    # seconds, resource, at limit: omit_decoration. studio_pane.py
+    studio_milestone_query_seconds: float = 0.25
+    # chars, display, at limit: omit_decoration. studio_pane.py
+    studio_attempt_prefix_chars: int = 8
+    # bytes, resource, at limit: typed_refusal. contributor_drill.py
+    contributor_callback_receipt_bytes_max: int = 524288
+    # bytes, resource, at limit: typed_refusal. native_workspace_comparison.py
+    workspace_comparison_request_bytes_max: int = 24576
+    # count, resource, at limit: typed_refusal. resource_plan.py
+    resource_plan_history_transitions_max: int = 32
+    # bytes, resource, at limit: typed_refusal. shoal_cancellation.py
+    shoal_cancel_response_bytes_max: int = 65536
+    # seconds, resource, at limit: typed_refusal. shoal_cancellation.py
+    shoal_cancel_timeout_seconds: int = 2
+    # bytes, resource, at limit: typed_refusal. visuals_cli.py
+    visuals_snapshot_bytes_max: int = 1048576
+    # rows, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_origin_events_max: int = 128
+    # seconds, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_snapshot_timeout_seconds: float = 1.0
+    # seconds, resource, at limit: omit_decoration. visuals_cli.py
+    visuals_origin_query_timeout_seconds: float = 0.25
+    # count, resource, at limit: paginate. workflow_native.py
+    workflow_explanation_pages_max: int = 32
+    # count, resource, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_policy_steps_max: int = 32
+    # seconds, resource, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_socket_timeout_seconds: float = 2.0
+    # chars, product, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_scope_digest_chars: int = 24
+    # chars, product, at limit: typed_refusal. studio_counter_fork.py
+    studio_counter_checkpoint_digest_chars: int = 32
 
 
 LIMITS: Final = Limits()

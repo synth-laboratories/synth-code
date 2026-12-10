@@ -31,7 +31,18 @@ CREATE TABLE IF NOT EXISTS turn_step_inbox(
     events TEXT NOT NULL,
     content TEXT NOT NULL,
     PRIMARY KEY(run,turn,step)
-);";
+);
+CREATE TABLE IF NOT EXISTS glyph_turn_input_v1(
+    run TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    consumed INTEGER,
+    PRIMARY KEY(run,seq),
+    FOREIGN KEY(run,turn) REFERENCES turns(run,id)
+);
+CREATE INDEX IF NOT EXISTS glyph_turn_input_pending
+    ON glyph_turn_input_v1(run,turn,seq) WHERE consumed IS NULL;";
 
 /// One drained row, rendered like turn start's `Delivered messages`, plus the sender.
 #[derive(Serialize)]
@@ -81,10 +92,14 @@ pub(crate) fn drain(tx: &Transaction, key: &StepKey<'_>, recipient: &str) -> Res
         let mut statement = tx.prepare(
             "SELECT i.seq,i.message,COALESCE(json_extract(e.payload,'$.from'),'engine')
              FROM inbox i LEFT JOIN events e ON e.run=i.run AND e.seq=i.seq
-             WHERE i.run=? AND i.recipient=? AND i.consumed IS NULL ORDER BY i.seq LIMIT ?",
+             WHERE i.run=?1 AND i.recipient=?2 AND i.consumed IS NULL
+             UNION ALL
+             SELECT seq,message,'glyph' FROM glyph_turn_input_v1
+             WHERE run=?1 AND turn=?3 AND ?2='core' AND consumed IS NULL
+             ORDER BY 1 LIMIT ?4",
         )?;
         statement
-            .query_map(params![key.run, recipient, STEP_INBOX_MESSAGES as i64], |row| {
+            .query_map(params![key.run, recipient, key.turn, STEP_INBOX_MESSAGES as i64], |row| {
                 Ok(Delivered { event: row.get(0)?, message: row.get(1)?, from: row.get(2)? })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -126,7 +141,18 @@ pub(crate) fn consume(
             "UPDATE inbox SET consumed=? WHERE run=? AND recipient=? AND seq=? AND consumed IS NULL",
             params![requested_seq, key.run, recipient, event],
         )?;
+        if changed == 0 && recipient == "core" {
+            let attached = tx.execute(
+                "UPDATE glyph_turn_input_v1 SET consumed=? WHERE run=? AND turn=? AND seq=? AND consumed IS NULL",
+                params![requested_seq, key.run, key.turn, event],
+            )?;
+            ensure!(attached == 1, "glyph_attachment_changed_during_step_request");
+            continue;
+        }
         ensure!(changed == 1, "node_mailbox_changed_during_step_request");
+        if recipient == "core" {
+            crate::handoff_disposition::record_included(tx, key.run, recipient, *event, requested_seq)?;
+        }
     }
     Ok(())
 }

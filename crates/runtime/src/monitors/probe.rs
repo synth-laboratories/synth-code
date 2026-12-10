@@ -6,10 +6,11 @@
 //! `AgentProfile` proposals. Approval stores the monitor approved ([`deliver`], inside the
 //! settling transaction); denial stores nothing and settles the parked call as denied.
 //!
-//! Evaluation is a named absence for now: the ticker has no safe probe runner, so an approved
-//! probe observes as `SourceNotObservable { source: "probe" }` until one exists.
+//! Approved probes execute via [`super::probe_runner`] inside an offline read-only sandbox
+//! with exact SHA-256 verification of the command text and any workspace script (SYN-6465).
 use super::model::{Monitor, MonitorSpec, Source};
-use super::store::{self, Approval, MonitorRefusal};
+use super::probe_runner::{compute_approval_pin, constant_time_eq};
+use super::store::{self, Approval, MonitorRefusal, ProbeApprovalPin};
 use super::tools::{Manage, MonitorToolOutput};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch};
 use anyhow::{Context, Result};
@@ -37,6 +38,12 @@ pub(crate) struct ProbeProposal {
     pub(crate) id: String,
     /// The probe command, lifted out of `spec` so the card shows exactly what will run.
     pub(crate) command: String,
+    /// Workspace-relative script path pinned at proposal time, when the command runs a local script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) script_path: Option<String>,
+    /// Lowercase SHA-256 hex digest of `script_path` at proposal time; re-verified at delivery and exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) script_sha256: Option<String>,
     pub(crate) spec: MonitorSpec,
 }
 
@@ -64,6 +71,10 @@ pub(crate) fn create_gate<'a>(tx: &Transaction, run: &str, actor: &str, id: &str
     if store::load(tx, run, id)?.is_some() {
         return Ok(Err(MonitorRefusal::AlreadyExists));
     }
+    let workspace = store::bound_workspace(tx)?;
+    if let Err(error) = compute_approval_pin(command, workspace.as_deref()) {
+        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() }));
+    }
     Ok(Ok(Gate::Approval { command, owner: actor.to_owned() }))
 }
 
@@ -78,15 +89,21 @@ pub(crate) fn update_gate<'a>(
     spec: &'a MonitorSpec,
 ) -> Result<Result<Gate<'a>, MonitorRefusal>> {
     let Some(command) = command(spec) else { return Ok(Ok(Gate::Direct)) };
-    if let Err(cause) = spec.validate() {
-        return Ok(Err(MonitorRefusal::Invalid { cause }));
-    }
     let Some(stored) = store::load(tx, run, id)? else { return Ok(Err(MonitorRefusal::NotFound)) };
     if stored.monitor.owner_role != actor && manage != Manage::Any {
         return Ok(Err(MonitorRefusal::NotOwner));
     }
-    if stored.approval == Approval::Approved && stored.monitor.spec.source == spec.source {
+    if let Err(cause) = spec.validate() {
+        return Ok(Err(MonitorRefusal::Invalid { cause }));
+    }
+    if stored.monitor.spec.semantically_eq(spec)
+        || (stored.approval == Approval::Approved && stored.monitor.spec.source == spec.source)
+    {
         return Ok(Ok(Gate::Direct));
+    }
+    let workspace = store::bound_workspace(tx)?;
+    if let Err(error) = compute_approval_pin(command, workspace.as_deref()) {
+        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() }));
     }
     Ok(Ok(Gate::Approval { command, owner: stored.monitor.owner_role }))
 }
@@ -111,12 +128,23 @@ pub(crate) fn propose(
     {
         return Ok(ToolDispatch::AwaitingApproval { effect_id: effect, digest });
     }
+    let workspace = store::bound_workspace(tx)?;
+    let pin = match compute_approval_pin(command, workspace.as_deref()) {
+        Ok(pin) => pin,
+        Err(error) => {
+            return crate::tool_registry::complete(&MonitorToolOutput::Refused {
+                refusal: MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() },
+            });
+        }
+    };
     let content = serde_json::to_string_pretty(&ProbeProposal {
         op,
         actor: step.actor.to_owned(),
         owner,
         id: id.to_owned(),
         command: command.to_owned(),
+        script_path: pin.script_path,
+        script_sha256: pin.script_sha256,
         spec: spec.clone(),
     })?;
     let receipt = crate::effect_delivery::propose(
@@ -135,10 +163,27 @@ pub(crate) fn propose(
     Ok(ToolDispatch::AwaitingApproval { effect_id: receipt.effect, digest: receipt.digest })
 }
 
-/// Delivery arm for an approved `MonitorProbe` effect, inside the settling transaction: store
-/// the monitor approved, or return the typed refusal as text (the call settles refused).
+/// Delivery arm for an approved `MonitorProbe` effect, inside the settling transaction: verify
+/// command/script pins still match the approved proposal, then store the monitor approved, or
+/// return the typed refusal as text (the call settles refused).
 pub(crate) fn deliver(tx: &Transaction, run: &str, body: &str) -> Result<Result<Box<RawValue>, String>> {
     let proposal: ProbeProposal = serde_json::from_str(body).context("monitor_probe_proposal_corrupt")?;
+    if command(&proposal.spec) != Some(proposal.command.as_str()) {
+        let refusal = MonitorRefusal::ProbeInvalid { cause: "proposal_command_mismatch".to_owned() };
+        return Ok(Err(serde_json::to_string(&refusal)?));
+    }
+    let workspace = store::bound_workspace(tx)?;
+    let pin = match compute_approval_pin(&proposal.command, workspace.as_deref()) {
+        Ok(pin) => pin,
+        Err(error) => {
+            let refusal = MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() };
+            return Ok(Err(serde_json::to_string(&refusal)?));
+        }
+    };
+    if !proposal_pin_matches(&proposal, &pin) {
+        let refusal = MonitorRefusal::ProbeInvalid { cause: "probe_digest_mismatch".to_owned() };
+        return Ok(Err(serde_json::to_string(&refusal)?));
+    }
     let written = match proposal.op {
         ProbeOp::Create => {
             let monitor = Monitor { id: proposal.id.clone(), owner_role: proposal.owner.clone(), spec: proposal.spec.clone() };
@@ -149,13 +194,24 @@ pub(crate) fn deliver(tx: &Transaction, run: &str, body: &str) -> Result<Result<
             store::update(tx, run, &proposal.actor, manage == Manage::Any, &proposal.id, &proposal.spec)?
         }
     };
-    // The store records every probe write `pending`; this approval is what flips it.
+    // The store records every probe write `pending`; this approval is what flips it with its pin.
     match written {
         Ok(()) | Err(MonitorRefusal::ProbeNeedsApproval { .. }) => {}
         Err(refusal) => return Ok(Err(serde_json::to_string(&refusal)?)),
     }
-    if let Err(refusal) = store::approve(tx, run, &proposal.id)? {
+    if let Err(refusal) = store::approve_pinned(tx, run, &proposal.id, &pin)? {
         return Ok(Err(serde_json::to_string(&refusal)?));
     }
     Ok(Ok(serde_json::value::to_raw_value(&MonitorToolOutput::Applied { id: proposal.id })?))
+}
+
+fn proposal_pin_matches(proposal: &ProbeProposal, pin: &ProbeApprovalPin) -> bool {
+    if proposal.script_path != pin.script_path {
+        return false;
+    }
+    match (&proposal.script_sha256, &pin.script_sha256) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => constant_time_eq(expected, actual),
+        _ => false,
+    }
 }

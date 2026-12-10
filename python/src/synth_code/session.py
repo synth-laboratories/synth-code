@@ -38,7 +38,7 @@ class RuntimeIdentityMismatch(Rejected):
     def __init__(self, state: Path, expected: str, actual: object):
         super().__init__(
             f"runtime_identity_mismatch: daemon for {state} runs {actual}, installed runtime is "
-            f"{expected}; stop that daemon after its active work finishes",
+            f"{expected}; stop it once its work finishes: synth-code runtimes stop --workspace <workspace>",
             refusal={
                 "code": "runtime_identity_mismatch",
                 "stage": "attach",
@@ -68,21 +68,38 @@ def connect(client, target, profile):
             raise ValueError("State belongs to a different workspace")
         check_runtime_identity(client.state, status, expected_runtime)
 
-    try:
-        describe()
-    except (FileNotFoundError, ConnectionRefusedError):
+    def spawn():
         with (client.state / "daemon.log").open("ab") as log:
-            proc = subprocess.Popen(
+            return subprocess.Popen(
                 [*daemon_command(), client.state, target],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
             )
-        _await_daemon(proc, describe, client.state)
+
+    try:
+        describe()
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+        # A reset means the runtime exited idle (SYN-6658) as this client connected.
+        _await_daemon(spawn, describe, client.state)
     client.send("start")
     if client.send("snapshot")["profile"] is None:
-        client.send("configure", profile=profile)
+        configure_new_run(client, profile)
+
+
+def configure_new_run(client, profile):
+    """Commit the starter profile and its saved model overrides together."""
+    from .side_agents_preference import saved_side_models_for
+
+    bindings = [
+        binding.to_payload()
+        for binding in saved_side_models_for(client.state)
+        if binding.provider == profile.get("side")
+    ]
+    if bindings:
+        return client.send("configure", profile=profile, initial_side_models=bindings)
+    return client.send("configure", profile=profile)
 
 
 DAEMON_STARTUP_TIMEOUT_SECONDS = LIMITS.daemon_startup_timeout_seconds
@@ -104,20 +121,25 @@ def _writer_held(state):
     return False
 
 
-def _await_daemon(proc, describe, state):
-    """Wait for a freshly spawned daemon to accept connections, or for startup to fail.
+def _await_daemon(spawn, describe, state):
+    """Spawn a daemon and wait for it to accept connections, or for startup to fail.
 
     The daemon publishes no readiness signal, so the socket probe is the only
     readiness source. Between probes the wait blocks on the spawned daemon: its
     exit ends the wait at once unless a sibling daemon (spawned by a concurrent
-    client) holds the writer lock and is still starting.
+    client) holds the writer lock and is still starting. A sibling that held the
+    lock while exiting idle (SYN-6658) releases it without a socket; the daemon is
+    then spawned once more.
     """
     deadline = time.monotonic() + DAEMON_STARTUP_TIMEOUT_SECONDS
+    proc = spawn()
+    respawned = False
+    waited_on_sibling = False
     while True:
         try:
             describe()
             return
-        except (FileNotFoundError, ConnectionRefusedError):
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -129,7 +151,11 @@ def _await_daemon(proc, describe, state):
                     pass
             elif _writer_held(state):
                 # No handle on the sibling daemon; its socket is the only signal.
+                waited_on_sibling = True
                 time.sleep(interval)
+            elif waited_on_sibling and not respawned:
+                proc = spawn()
+                respawned = True
             else:
                 break
     raise RuntimeError(

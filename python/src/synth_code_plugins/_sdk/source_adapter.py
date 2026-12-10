@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import re
 import time
 from pathlib import Path
@@ -12,6 +14,31 @@ from .backend_process import BackendRefused
 from .contracts import Health
 
 _RESEARCH_OPERATION = re.compile(r"[a-f0-9]{64}")
+_SETTLED_STATUSES = frozenset(
+    {"completed", "succeeded", "failed", "stopped", "cancelled", "interrupted"}
+)
+_FLOAT_FORMAT = ".15g"
+
+
+def _canonical_value(value):
+    if type(value) is float and math.isfinite(value):
+        rounded = float(format(value, _FLOAT_FORMAT))
+        if rounded == 0.0:
+            return 0
+        return int(rounded) if rounded.is_integer() else rounded
+    if type(value) is dict:
+        return {key: _canonical_value(item) for key, item in sorted(value.items())}
+    if type(value) is list:
+        return [_canonical_value(item) for item in value]
+    return value
+
+
+def _payloads_equal(left: dict | None, right: dict) -> bool:
+    if left is None:
+        return False
+    return json.dumps(_canonical_value(left), sort_keys=True, separators=(",", ":")) == json.dumps(
+        _canonical_value(right), sort_keys=True, separators=(",", ":")
+    )
 
 
 def _is_research_glyph_output(path: Path, state: Path) -> bool:
@@ -97,7 +124,18 @@ def source_grant(endpoint, workspace, state, journal):
 
 
 def follow_public(
-    name, workspace, state, journal, permissions, authorize, source, endpoint
+    name,
+    workspace,
+    state,
+    journal,
+    permissions,
+    authorize,
+    source,
+    endpoint,
+    *,
+    stop_event=None,
+    stop_on_settled: bool = False,
+    sleep=time.sleep,
 ):
     from .contracts import Permission
     from .public_adapter import _invoke
@@ -117,6 +155,8 @@ def follow_public(
     )
     previous = None
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
         authorize()
         snapshot = source.gateway.send("source.snapshot", source=source.identity)
         args = {
@@ -127,6 +167,11 @@ def follow_public(
         }
         result = _invoke(name, "sample", args, permissions=grants, read_paths=paths)
         authorize()
+        finished = result.get("finished") if isinstance(result, dict) else None
+        if type(finished) is not bool:
+            raise BackendRefused(
+                "plugin_output_invalid", "source", "source_finished_flag"
+            )
         rows = result["events"]
         if not isinstance(rows, list) or len(rows) > 16:
             raise BackendRefused(
@@ -143,18 +188,17 @@ def follow_public(
                 case ["health", str(health)]:
                     source.health(Health(health))
                 case ["update", dict(payload)]:
-                    if payload != previous:
+                    if not _payloads_equal(previous, payload):
                         source.update(payload)
                         previous = payload
                 case _:
                     raise BackendRefused(
                         "plugin_output_invalid", "source", "undeclared_source_operation"
                     )
-        if result["finished"] or (previous or {}).get("status") in {
-            "completed",
-            "succeeded",
-            "failed",
-            "stopped",
-        }:
+        if finished or (
+            stop_on_settled and (previous or {}).get("status") in _SETTLED_STATUSES
+        ):
             return
-        time.sleep(1)
+        if stop_event is not None and stop_event.is_set():
+            return
+        sleep(1)

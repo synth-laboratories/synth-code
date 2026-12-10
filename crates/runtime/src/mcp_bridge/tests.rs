@@ -542,3 +542,66 @@ async fn bridge_tools_are_offered_only_when_the_turn_lists_a_server() -> Result<
     assert_eq!(offered_names(&adapter.requests[1])?, offered, "a replay offers the same tools");
     Ok(())
 }
+
+/// SYN-6598 (MCP Phase 4): side agents (`role = "sideagent"`) may run read-class MCP calls,
+/// while write-class calls are refused `mcp_tool_not_granted` with zero approval card proposed.
+#[tokio::test]
+async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
+    let fixture = Fixture::new("sideagent-ro")?;
+    let host = fixture.host();
+    let workspace = fixture.dir.clone();
+    // Seed a valid host-call cause for `turn-side` so `record_pin` can append `mcp.catalog.pinned`.
+    fixture.with_db(|db| {
+        db.execute(
+            "INSERT INTO mcp_host_calls(run,turn,step,call_id,op,request,request_digest,workspace,role,actor,cause)
+             VALUES(?1,'turn-side',0,'seed','call','{}','d',?2,'sideagent','advisor',?3)",
+            rusqlite::params![RUN, workspace.to_str().unwrap_or_default(), fixture.cause],
+        )?;
+        Ok(())
+    })?;
+    let read_req = HostRequest {
+        call_id: "side-read".to_owned(),
+        intent: Intent::Call {
+            server: "linear".to_owned(),
+            tool: "list_issues".to_owned(),
+            arguments: r#"{"team":"SYN"}"#.to_owned(),
+        },
+        workspace: workspace.clone(),
+        role: "sideagent".to_owned(),
+        actor: "advisor".to_owned(),
+    };
+    let read_res = resolve(&fixture.journal, host.clone(), RUN, "turn-side", &read_req).await?;
+    let Resolution::Settled { output: read_out, .. } = read_res else {
+        anyhow::bail!("expected sideagent read to settle without card");
+    };
+    assert!(read_out.contains("\"status\":\"complete\""), "{read_out}");
+    assert!(read_out.contains("\"ok\":true"), "{read_out}");
+
+    let write_req = HostRequest {
+        call_id: "side-write".to_owned(),
+        intent: Intent::Call {
+            server: "linear".to_owned(),
+            tool: "save_issue".to_owned(),
+            arguments: r#"{"title":"blocked"}"#.to_owned(),
+        },
+        workspace: workspace.clone(),
+        role: "sideagent".to_owned(),
+        actor: "advisor".to_owned(),
+    };
+    let write_res = resolve(&fixture.journal, host.clone(), RUN, "turn-side", &write_req).await?;
+    let Resolution::Settled { output: write_out, .. } = write_res else {
+        anyhow::bail!("sideagent write must never propose an approval card");
+    };
+    assert!(write_out.contains("mcp_tool_not_granted"), "{write_out}");
+
+    // Positive control: core calling the same write tool still proposes an approval card.
+    let core_write = HostRequest {
+        call_id: "core-write".to_owned(),
+        role: "core".to_owned(),
+        actor: "core".to_owned(),
+        ..write_req
+    };
+    let core_res = resolve(&fixture.journal, host, RUN, "turn-side", &core_write).await?;
+    assert!(matches!(core_res, Resolution::ProposeWrite { ref tool, .. } if tool == "save_issue"));
+    Ok(())
+}

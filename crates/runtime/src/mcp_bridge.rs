@@ -250,14 +250,21 @@ pub(crate) fn dispatch(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall
     if crate::edition::require(Some(step.run), crate::edition::EditionFeature::Mcp).is_err() {
         return Ok(refused(ToolRefusalCode::UnknownTool));
     }
-    if let Some(code) = crate::agent_tools::check_grant(tx, step, call.name)? {
+    let role = crate::messaging::role_class(tx, step.run, step.actor)?;
+    if role == "sideagent" {
+        // SYN-6598: side-agent MCP requires both `[temper.tools.sideagent]` and an explicit
+        // agent-profile `tools` entry (anonymous `side` without a profile entry gets none).
+        let side_allowed = crate::agent_tools::side_tools(tx, step.run, step.actor)?;
+        if !side_allowed.iter().any(|tool| tool == call.name) {
+            return Ok(refused(ToolRefusalCode::ToolNotGranted));
+        }
+    } else if let Some(code) = crate::agent_tools::check_grant(tx, step, call.name)? {
         return Ok(refused(code));
     }
     let Some(intent) = intent(call.name, call.arguments) else {
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
     };
     let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0))?;
-    let role = crate::messaging::role_class(tx, step.run, step.actor)?;
     let request = serde_json::to_string(&intent)?;
     let digest = hex(request.as_bytes());
     tx.execute(
@@ -487,6 +494,13 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &s
                     let body = to_raw_value(&json!({"server": server, "tool": tool, "arguments": arguments, "digest": pin.digest, "class": ToolClass::Read}))?;
                     settled(host_op(host, HostOp::Call, workspace, role, body).await?)
                 }
+                // SYN-6598 (MCP Phase 4): side agents may use read-only MCP tools only; never propose a write card.
+                Some(ToolClass::Write) if role == "sideagent" => settled(Err(HostRefusal {
+                    code: McpRefusalCode::McpToolNotGranted,
+                    stage: "grant".into(),
+                    cause: format!("side agents have read-only MCP access; write tool {tool} on {server} is refused"),
+                    retryable: false,
+                })),
                 Some(ToolClass::Write) => Ok(Resolution::ProposeWrite { pin, tool: tool.clone(), arguments }),
                 None => settled(Err(HostRefusal {
                     code: McpRefusalCode::McpToolUnknown,

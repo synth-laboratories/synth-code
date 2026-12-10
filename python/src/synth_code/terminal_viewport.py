@@ -49,7 +49,6 @@ class TerminalViewport:
         self.projected: Sequence = []
         self.group_rows: dict[str, int] = {}
         self.side_rows: list = []
-        self.summary = ""
         self._pin_positions = PinPositions()
         self._transcript_key = None
         self._side_key = None
@@ -63,7 +62,7 @@ class TerminalViewport:
         self._transcript_key = None
 
     def update(
-        self, panes, capacity, offset, *, follow, trace, side_binding,
+        self, panes, capacity, offset, *, follow, trace, side_models,
         active_approval: str | None = None,
     ) -> int:
         journal, host = self.journal, self.surfaces.host
@@ -98,12 +97,12 @@ class TerminalViewport:
             panels.group,
             panels.selected,
             panels.detail,
-            side_binding,
+            tuple(side_models.items()),
             panes.side_width,
             capacity,
         )
         if panels.group and side_key != self._side_key:
-            self.side_rows = panels.rows(journal.timeline, panes.side_width, capacity, side_binding)
+            self.side_rows = panels.rows(journal.timeline, panes.side_width, capacity, side_models=side_models)
         self._side_key = side_key
         return offset
 
@@ -172,7 +171,7 @@ class TerminalViewport:
         journal, host = self.journal, self.surfaces.host
         base_row, pill = self._pin_positions.base_row(offset)
         anchor = self.transcript.viewport_anchor(base_row) if not follow else None
-        rows, self.summary = self.transcript.project(
+        rows, _ = self.transcript.project(
             journal.timeline,
             self.commands,
             journal.panels,

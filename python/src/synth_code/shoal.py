@@ -5,13 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import select
 import ssl
-from collections.abc import Mapping
-from dataclasses import dataclass
+import stat
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from functools import cache
-from time import monotonic
+from time import monotonic, time
 from urllib import error, parse, request
 
 import certifi
@@ -20,7 +25,10 @@ from .accounting import receipt_accounting
 from .limits import LIMITS
 
 __all__ = [
+    "AttemptCustodyLost",
+    "CUSTODY_POLL_SECONDS",
     "FunctionCall",
+    "RetryState",
     "SameOrigin",
     "StepInvalid",
     "StepInvalidCode",
@@ -35,6 +43,7 @@ __all__ = [
     "step_body",
     "step_idempotency_key",
     "step_messages",
+    "supervisor_custody",
     "tls_context",
     "turn_conversation_key",
 ]
@@ -80,6 +89,133 @@ class ResponseProgressTimeout(TimeoutError):
     """A started SSE response stopped producing model output."""
 
 
+class AttemptCustodyLost(RuntimeError):
+    """Supervising runtime custody ended before an outbound provider POST."""
+
+    code = "attempt_custody_lost"
+
+    def __init__(self, reason: str = "supervisor_custody_lost") -> None:
+        self.reason = reason
+        super().__init__(f"{self.code}: {reason}")
+
+
+class RetryState(StrEnum):
+    """Observed backoff phase reported while waiting to retry an unstarted provider call."""
+
+    ADMISSION_BACKOFF = "admission_backoff"
+    UPSTREAM_THROTTLE = "upstream_throttle"
+
+
+def _stream_fd(stream: object) -> int | None:
+    fileno = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        fd = fileno()
+    except (OSError, ValueError):
+        return None
+    return fd if type(fd) is int and fd >= 0 else None
+
+
+def _inspect_peer_fd(fd: int, *, explicit: bool) -> int | None | bool:
+    """Return `fd` if it is a pipe or socket to poll, `None` to ignore, or `False` if closed."""
+    if fd < 0:
+        return False if explicit else None
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return False if explicit else None
+    return fd if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) else None
+
+
+def supervisor_custody(
+    *,
+    parent_pid: int | None = None,
+    stdin_fd: int | None = None,
+    stdout_fd: int | None = None,
+    watch_stdio: bool = False,
+) -> Callable[[], bool]:
+    """Build a non-blocking liveness probe tied to the supervising process and its stdio pipes."""
+    expected_ppid = os.getppid() if parent_pid is None else parent_pid
+    candidates: list[tuple[int, bool]] = []
+    if stdin_fd is not None:
+        candidates.append((stdin_fd, True))
+    elif watch_stdio and (resolved := _stream_fd(sys.stdin)) is not None:
+        candidates.append((resolved, False))
+    if stdout_fd is not None:
+        candidates.append((stdout_fd, True))
+    elif watch_stdio and (resolved := _stream_fd(sys.stdout)) is not None:
+        candidates.append((resolved, False))
+    watched: list[int] = []
+    for fd, explicit in candidates:
+        inspected = _inspect_peer_fd(fd, explicit=explicit)
+        if inspected is False:
+            return lambda: False
+        if type(inspected) is int:
+            watched.append(inspected)
+    watched_fds = tuple(watched)
+    if expected_ppid <= 0 or (parent_pid is not None and parent_pid == 1 and not watched_fds):
+        return lambda: False
+    disconnect_mask = select.POLLHUP | select.POLLERR | select.POLLNVAL
+
+    def held() -> bool:
+        if os.getppid() != expected_ppid:
+            return False
+        for fd in watched_fds:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLHUP | select.POLLERR)
+                events = poller.poll(0)
+            except OSError:
+                return False
+            if any(revents & disconnect_mask for _, revents in events):
+                return False
+        return True
+
+    return held
+
+
+def _require_custody(has_custody: Callable[[], bool]) -> None:
+    if not has_custody():
+        raise AttemptCustodyLost()
+
+
+def _utc_timestamp(epoch_seconds: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _sleep_with_custody(
+    delay: float,
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    has_custody: Callable[[], bool],
+    slice_seconds: float | None = None,
+) -> None:
+    """Sleep `delay` seconds in bounded slices, re-checking custody before and after each slice."""
+    _require_custody(has_custody)
+    if delay <= 0:
+        return
+    bound = CUSTODY_POLL_SECONDS if slice_seconds is None else slice_seconds
+    if not math.isfinite(bound) or bound <= 0:
+        raise ValueError("custody poll slice must be positive and finite")
+    end = clock() + delay
+    while True:
+        _require_custody(has_custody)
+        left = end - clock()
+        if left <= 0:
+            return
+        step = min(left, bound)
+        before = clock()
+        sleep(step)
+        if clock() <= before:
+            end -= step
+
+
 class SameOrigin(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise ValueError("Inference credential redirect refused")
@@ -96,7 +232,7 @@ def opener() -> request.OpenerDirector:
     return request.build_opener(SameOrigin(), request.HTTPSHandler(context=tls_context()))
 
 
-def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clock=monotonic):
+def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clock=monotonic, response_id=None):
     if response.headers.get_content_type() != "text/event-stream":
         body = response.read(line_bytes + 1)
         if len(body) > line_bytes:
@@ -106,12 +242,24 @@ def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clo
     event_size = 0
     pieces = []
     deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
+    queued = False
 
     def consume():
-        nonlocal deadline
+        nonlocal deadline, queued
         event = json.loads(b"\n".join(pieces))
         kind = event.get("type")
         delta = event.get("delta")
+        envelope = event.get("response")
+        if response_id is not None and isinstance(envelope, dict) and envelope.get("id") == response_id:
+            if kind == "response.created" and envelope.get("status") == "queued":
+                queued = True
+                if on_event is not None:
+                    on_event({"type": "synth_code.shoal_queued"})
+            elif kind == "response.in_progress" and queued:
+                queued = False
+                deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
+                if on_event is not None:
+                    on_event({"type": "synth_code.shoal_dispatched"})
         if kind in _PROGRESS_DELTAS and isinstance(delta, str) and delta:
             deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
         if on_event is not None:
@@ -154,7 +302,7 @@ def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clo
     raise ShoalError("incomplete_stream")
 
 
-def _endpoint():
+def _endpoint(*, side=False):
     """Resolve the Shoal origin and credential: (origin, token, organization, fixture)."""
     from .edition import beta_env, qualification_shoal_origin
     from .enrollment import SHOAL
@@ -178,8 +326,10 @@ def _endpoint():
         raise ValueError("Invalid Shoal origin")
     from .grant import read
 
-    token, organization = ("fixture-only", None) if fixture else read(origin)
-    return origin, token, organization, fixture
+    if fixture:
+        return origin, "fixture-only", None, True
+    token, organization = read(origin, side=True) if side else read(origin)
+    return origin, token, organization, False
 
 
 # Single-shot turns share the step output budget: Inkling spends reasoning tokens from the
@@ -199,9 +349,10 @@ def turn_conversation_key(identity: str) -> str:
     return hashlib.sha256(f"{identity}\x1fturn".encode()).hexdigest()
 
 
-def infer_turn(turn, on_delta=None, *, on_event=None):
+def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None):
     from .edition import beta_env
 
+    custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
     origin, token, organization, fixture = _endpoint()
     return request_turn(
         turn,
@@ -214,24 +365,48 @@ def infer_turn(turn, on_delta=None, *, on_event=None):
         on_delta=on_delta,
         on_event=on_event,
         checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
+        effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
+        has_custody=custody,
     )
 
 
-def infer_step(step, *, on_event=None):
+def infer_step(step, *, on_event=None, has_custody=None):
     """Send one version-3 `step` frame to Shoal and return its step receipt."""
+    from .account_http import AdapterError
     from .edition import beta_env
+    from .provider_fault import Code, ProviderFault, exception_fault, side_route_fault
 
-    origin, token, organization, fixture = _endpoint()
-    return request_step(
-        step,
-        origin=origin,
-        token=token,
-        organization=organization,
-        fixture=fixture,
-        opener=opener(),
-        on_event=on_event,
-        checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
-    )
+    side = step.get("role") == "side"
+    custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
+    try:
+        origin, token, organization, fixture = _endpoint(side=side)
+    except (ShoalError, AdapterError) as error:
+        fault = exception_fault(error)
+        if side:
+            fault = side_route_fault(fault)
+        if fault.code in {Code.SIGNED_OUT, Code.SIDE_ROUTE_BUDGET_EXHAUSTED}:
+            raise ProviderFault(replace(fault, stage="admission")) from error
+        raise
+    try:
+        return request_step(
+            step,
+            origin=origin,
+            token=token,
+            organization=organization,
+            fixture=fixture,
+            opener=opener(),
+            on_event=on_event,
+            checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
+            effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
+            has_custody=custody,
+        )
+    except (ShoalError, ProviderFault) as error:
+        if side:
+            fault = exception_fault(error)
+            scoped = side_route_fault(fault)
+            if scoped is not fault:
+                raise ProviderFault(scoped) from error
+        raise
 
 
 def request_turn(
@@ -247,6 +422,7 @@ def request_turn(
     checkpoint=None,
     on_event=None,
     effort=None,
+    has_custody=None,
 ):
     """One single-shot turn. `effort` is the admitted offer's reasoning effort on a
     catalog-bound Gateway session, which must repeat it; hosted Shoal passes None."""
@@ -274,6 +450,7 @@ def request_turn(
         budgets=budgets,
         on_delta=on_delta,
         on_event=on_event,
+        has_custody=has_custody,
     )
     served = _served(result, organization=organization, checkpoint=checkpoint)
     messages = output_messages(result)
@@ -371,11 +548,15 @@ def _refusal_retry_after(payload: object, headers: object) -> float | None:
 # delegation: two subagents stepping at once); transient admission/capacity holds share this
 # bounded wait budget.
 ADMISSION_WAIT_SECONDS = LIMITS.provider_admission_wait_seconds
+CUSTODY_POLL_SECONDS = LIMITS.provider_retry_custody_poll_seconds
 ERROR_BODY_BYTES_MAX = LIMITS.shoal_error_body_bytes_max
 _ADMISSION_BACKOFF_SECONDS = (0.25, 0.5, 1.0, 2.0)
-_ADMISSION_REFUSALS = frozenset({
+_SINGLE_FLIGHT_REFUSALS = frozenset({
     "prior_call_in_flight",
     "rate_hold",
+})
+_ADMISSION_REFUSALS = frozenset({
+    *_SINGLE_FLIGHT_REFUSALS,
     "call_in_progress",
     "concurrency_hold",
     "account_rate_limited",
@@ -394,23 +575,120 @@ _ADMISSION_REFUSALS = frozenset({
 })
 
 
-def _post(data, key, *, origin, token, opener, budgets, on_delta, on_event, clock=monotonic, sleep=None):
-    """POST once; wait out admission refusals for at most `ADMISSION_WAIT_SECONDS`.
+# Shoal's code when the model supplier answered HTTP 429 before producing anything: Shoal
+# proves no execution and releases the hold, but it has accepted the request and stores it as
+# failed under its Idempotency-Key, so a re-send with that key replays the failure. A retry
+# therefore sends a key derived per attempt (dspy-live-1209b seq 574: OpenRouter absorber 429).
+UPSTREAM_THROTTLES = frozenset({"upstream_rate_limit_exceeded"})
+UPSTREAM_THROTTLE_WAIT_SECONDS = LIMITS.provider_upstream_throttle_wait_seconds
+_UPSTREAM_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+# The synthetic stream event a throttle retry reports to `on_event` (the adapter frames it).
+RETRYING_EVENT = "synth_code.retrying"
+_MODEL_OUTPUT_EVENTS = _PROGRESS_DELTAS | {"response.output_item.added"}
 
-    The refused attempt never reached the provider, so the retry reuses the Idempotency-Key.
+
+def upstream_retry_key(key: str, attempt: int) -> str:
+    """The Idempotency-Key of throttle retry `attempt` (1-based) of a call first sent as `key`."""
+    return hashlib.sha256(f"{key}:upstream-throttle:{attempt}".encode()).hexdigest()
+
+
+def _post(
+    data,
+    key,
+    *,
+    origin,
+    token,
+    opener,
+    budgets,
+    on_delta,
+    on_event,
+    clock=monotonic,
+    sleep=None,
+    fail_fast_single_flight: bool = False,
+    has_custody: Callable[[], bool] | None = None,
+    wall_clock: Callable[[], float] = time,
+):
+    """POST; wait out admission refusals, then supplier throttles that produced no output.
+
+    An admission refusal never reached the provider, so its retry reuses the Idempotency-Key.
+    When `fail_fast_single_flight` is True (the runtime confirms sibling calls are in flight on
+    the same credential lane), single-flight holds (`prior_call_in_flight`, `rate_hold`) return
+    immediately on the first refusal so the runtime can lower credential concurrency and re-queue
+    at the gate instead of spinning ~60 s inside the adapter (SYN-6598).
+    A supplier throttle was accepted and stored as failed, so its retry derives a new key and
+    waits at most `UPSTREAM_THROTTLE_WAIT_SECONDS` in total.
     """
     from time import sleep as default_sleep
 
     sleep = sleep or default_sleep
+    custody = supervisor_custody() if has_custody is None else has_custody
+    deadline = clock() + UPSTREAM_THROTTLE_WAIT_SECONDS
+    throttles = 0
+    output = False
+
+    def observed(event):
+        nonlocal output
+        output = output or event.get("type") in _MODEL_OUTPUT_EVENTS
+        if on_event is not None:
+            on_event(event)
+
+    while True:
+        output = False
+        try:
+            return _admitted(
+                data, upstream_retry_key(key, throttles) if throttles else key,
+                origin=origin, token=token, opener=opener, budgets=budgets,
+                on_delta=on_delta, on_event=observed if on_event is not None else None,
+                clock=clock, sleep=sleep, fail_fast_single_flight=fail_fast_single_flight,
+                has_custody=custody, wall_clock=wall_clock,
+            )
+        except ShoalError as refusal:
+            if refusal.code not in UPSTREAM_THROTTLES or output:
+                raise
+            # Each wait stays under the runtime's adapter idle bound; a retrying frame precedes it.
+            delay = min(
+                refusal.retry_after if refusal.retry_after is not None
+                else _UPSTREAM_BACKOFF_SECONDS[min(throttles, len(_UPSTREAM_BACKOFF_SECONDS) - 1)],
+                _UPSTREAM_BACKOFF_SECONDS[-1],
+            )
+            if delay > deadline - clock():
+                raise
+            throttles += 1
+            if on_event is not None:
+                on_event({
+                    "type": RETRYING_EVENT,
+                    "state": RetryState.UPSTREAM_THROTTLE.value,
+                    "attempt": throttles + 1,
+                    "code": refusal.code,
+                    "cause": refusal.code,
+                    "upstream_status": refusal.status,
+                    "retry_after_seconds": delay,
+                    "delay_seconds": delay,
+                    "retry_at": _utc_timestamp(wall_clock() + delay),
+                })
+            _sleep_with_custody(delay, clock=clock, sleep=sleep, has_custody=custody)
+
+
+def _admitted(data, key, *, origin, token, opener, budgets, on_delta, on_event, clock, sleep,
+              fail_fast_single_flight, has_custody, wall_clock):
+    """POST once; wait out admission refusals for at most `ADMISSION_WAIT_SECONDS`.
+
+    The refused attempt never reached the provider, so the retry reuses the Idempotency-Key.
+    A single-flight hold returns at once when `fail_fast_single_flight` (see `_post`).
+    Custody is verified before each sleep slice and immediately prior to every outbound POST.
+    """
     deadline = clock() + ADMISSION_WAIT_SECONDS
     attempt = 0
     while True:
+        _require_custody(has_custody)
         try:
             return _post_once(
                 data, key, origin=origin, token=token, opener=opener, budgets=budgets,
                 on_delta=on_delta, on_event=on_event,
             )
         except ShoalError as refusal:
+            if fail_fast_single_flight and not refusal.response_started and refusal.code in _SINGLE_FLIGHT_REFUSALS:
+                raise
             remaining = deadline - clock()
             if refusal.response_started or refusal.code not in _ADMISSION_REFUSALS or remaining <= 0:
                 raise
@@ -421,10 +699,24 @@ def _post(data, key, *, origin, token, opener, budgets, on_delta, on_event, cloc
                 if delay > remaining:
                     raise
             attempt += 1
-            sleep(delay)
+            if on_event is not None:
+                on_event({
+                    "type": RETRYING_EVENT,
+                    "state": RetryState.ADMISSION_BACKOFF.value,
+                    "attempt": attempt + 1,
+                    "code": refusal.code,
+                    "cause": refusal.code,
+                    "upstream_status": refusal.status,
+                    "retry_after_seconds": delay,
+                    "delay_seconds": delay,
+                    "retry_at": _utc_timestamp(wall_clock() + delay),
+                })
+            _sleep_with_custody(delay, clock=clock, sleep=sleep, has_custody=has_custody)
 
 
 def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event):
+    from .shoal_cancellation import Requested, cancel
+
     req = request.Request(
         origin.rstrip("/") + "/v1/responses",
         data=json.dumps(data).encode(),
@@ -440,17 +732,24 @@ def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event)
             response_id = (
                 raw_response_id
                 if isinstance(raw_response_id, str)
-                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_response_id)
+                and re.fullmatch(r"resp_[A-Za-z0-9_-]{1,123}", raw_response_id)
                 else None
             )
             try:
+                if response_id is not None and on_event is not None:
+                    on_event({"type": "synth_code.shoal_accepted", "response_id": response_id})
                 result = response_body(
                     response,
                     on_delta,
                     on_event,
                     line_bytes=budgets.provider_line_bytes,
                     stream_bytes=budgets.adapter_stdout_bytes,
+                    response_id=response_id,
                 )
+            except Requested as interruption:
+                if response_id is None:
+                    raise
+                raise cancel(origin, token, response_id, opener) from interruption
             except ShoalError as failure:
                 failure.response_started = True
                 failure.shoal_response_id = response_id
@@ -799,6 +1098,7 @@ def request_step(
     on_event=None,
     checkpoint=None,
     effort=None,
+    has_custody=None,
 ):
     """One stateless step. Returns the step receipt fields; the adapter never runs a tool."""
     from .provider_frames import AdapterBudgets
@@ -807,6 +1107,9 @@ def request_step(
     body = step_body(step, stream=on_event is not None, effort=effort)
     role = StepRole(step["role"])
     key = step_idempotency_key(step["identity"], step["step"])
+    raw_fail_fast = step.get("fail_fast_single_flight", False)
+    if type(raw_fail_fast) is not bool:
+        raise _refuse_request("fail_fast_single_flight is not a bool")
     result = _post(
         body,
         budget_resend_key(key, step.get("budget_resend")),
@@ -816,6 +1119,8 @@ def request_step(
         budgets=budgets,
         on_delta=None,
         on_event=on_event,
+        fail_fast_single_flight=raw_fail_fast,
+        has_custody=has_custody,
     )
     served = _served(result, organization=organization, checkpoint=checkpoint)
     messages = step_messages(result)

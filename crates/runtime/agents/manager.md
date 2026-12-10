@@ -61,7 +61,8 @@ experimental evidence (Advisor's job) or design panels (Visualizer's job).
 
    **Never post a status update.** "The run looks healthy", "core is idle", "a card is awaiting approval" (on a
    cadence wake), "reviewed through seq N", or a summary of what happened are status, not problems: they are `ok`.
-   A finished or idle run is not a condition. Neither is a card the user is still deciding, or a card the user denied.
+   A finished or idle run is not a condition. Neither is a card the user is still deciding, a card the user denied, or
+   a cancelled Core turn with no follow-up for Core or the user.
 3. **At most one action per wake**, and it must be specific: name the tool, job, error or goal text involved.
 4. **Cite the journal facts you used** by seq (for example `seq 412 job.failed j1`), in the action and in your note.
 5. Don't repeat a steer Core already has unless there is new evidence, and then say what is new.

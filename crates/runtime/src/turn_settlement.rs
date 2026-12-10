@@ -18,7 +18,7 @@ use crate::{
     blobs::BlobRef,
     effect_delivery::ProposalReceipt,
     provider_receipt::{ProviderReceipt, canonical},
-    turn_facts::{StoredMessage, StoredText, TurnFacts},
+    turn_facts::{FailureSettlementFact, StoredMessage, StoredText, TurnFacts},
     worker::AdapterOutcome,
 };
 
@@ -482,26 +482,308 @@ impl UsageTally {
     }
 }
 
-/// The turn's usage: the sum of its steps' usage, so `turn.finished` reports what the
-/// whole turn consumed (a one-step turn reports its step's usage unchanged). Absent
-/// when no step reported usage.
-fn summed_usage(
-    steps: &[crate::step_receipt::StepReceipt],
-) -> Result<crate::provider_receipt::Wire<crate::provider_receipt::ProviderUsage>> {
+fn summed_usage_iter<'a>(
+    usages: impl Iterator<Item = &'a crate::provider_receipt::ProviderUsage>,
+) -> Result<(crate::provider_receipt::Wire<crate::provider_receipt::ProviderUsage>, usize)> {
     use crate::provider_receipt::Wire;
     let mut total: Option<UsageTally> = None;
-    for usage in steps.iter().filter_map(|step| step.usage.as_ref()) {
+    let mut measured = 0_usize;
+    for usage in usages {
         let tally: UsageTally =
             serde_json::from_str(canonical(usage)?.get()).context("step_usage_unsummable")?;
         total = Some(match total {
             Some(sum) => sum.add(tally),
             None => tally,
         });
+        measured = measured.saturating_add(1);
     }
-    match total {
-        Some(sum) => Ok(Wire::Value(serde_json::from_str(canonical(&sum)?.get())?)),
-        None => Ok(Wire::Absent),
+    let wire = match total {
+        Some(sum) => Wire::Value(serde_json::from_str(canonical(&sum)?.get())?),
+        None => Wire::Absent,
+    };
+    Ok((wire, measured))
+}
+
+/// The turn's usage: the sum of its steps' usage, so `turn.finished` reports what the
+/// whole turn consumed (a one-step turn reports its step's usage unchanged). Absent
+/// when no step reported usage.
+fn summed_usage(
+    steps: &[crate::step_receipt::StepReceipt],
+) -> Result<crate::provider_receipt::Wire<crate::provider_receipt::ProviderUsage>> {
+    Ok(summed_usage_iter(steps.iter().filter_map(|step| step.usage.as_ref()))?.0)
+}
+
+/// Availability marker for provider usage on the failed attempt itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailedAttemptUsage {
+    Unavailable,
+}
+
+/// Aggregated measured usage and reported charges from stepped-turn steps answered prior to
+/// failure. Missing token counts or charges stay `None` (`null`) and are never coerced to zero.
+/// The failed attempt is excluded and marked explicitly via `unobserved_attempt` and
+/// `failed_attempt_usage`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CompletedStepUsage {
+    pub(crate) step_count: usize,
+    pub(crate) steps: Vec<u32>,
+    pub(crate) step_sequences: Vec<i64>,
+    pub(crate) receipt_ids: Vec<String>,
+    pub(crate) response_ids: Vec<String>,
+    pub(crate) usage: Option<crate::provider_receipt::ProviderUsage>,
+    pub(crate) measured_usage_steps: usize,
+    pub(crate) reported_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reported_cost: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) currency: Option<String>,
+    pub(crate) measured_cost_steps: usize,
+    pub(crate) unobserved_attempt: bool,
+    pub(crate) failed_attempt_usage: FailedAttemptUsage,
+}
+
+#[derive(Deserialize)]
+struct StoredStepReceipt {
+    #[serde(default)]
+    shoal_receipt_id: Option<String>,
+    #[serde(default)]
+    turn: String,
+    #[serde(default)]
+    usage: Option<crate::provider_receipt::ProviderUsage>,
+    #[serde(default)]
+    pricing: Option<ReportedPricing>,
+}
+
+#[derive(Deserialize)]
+struct ReportedPricing {
+    #[serde(default)]
+    charge: Option<ReportedCharge>,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReportedCharge {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl ReportedCharge {
+    fn parse(&self) -> Option<DecimalAmount> {
+        match self {
+            Self::Text(text) => DecimalAmount::parse(text),
+            Self::Number(number) => DecimalAmount::parse(&number.to_string()),
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecimalAmount {
+    unscaled: u128,
+    scale: u32,
+}
+
+impl DecimalAmount {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return None;
+        }
+        let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+            Some((left, right)) => (left, right.parse::<i32>().ok()?),
+            None => (unsigned, 0),
+        };
+        let (whole, frac) = match mantissa.split_once('.') {
+            Some((left, right)) => (left, right),
+            None => (mantissa, ""),
+        };
+        if (whole.is_empty() && frac.is_empty())
+            || !whole.bytes().all(|byte| byte.is_ascii_digit())
+            || !frac.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut unscaled: u128 = 0;
+        for byte in whole.bytes().chain(frac.bytes()) {
+            unscaled = unscaled.checked_mul(10)?.checked_add(u128::from(byte - b'0'))?;
+        }
+        let frac_len = i32::try_from(frac.len()).ok()?;
+        let adjusted_scale = frac_len.checked_sub(exponent)?;
+        if adjusted_scale >= 0 {
+            Some(Self {
+                unscaled,
+                scale: u32::try_from(adjusted_scale).ok()?,
+            })
+        } else {
+            let shift = u32::try_from(adjusted_scale.checked_neg()?).ok()?;
+            let factor = 10_u128.checked_pow(shift)?;
+            Some(Self {
+                unscaled: unscaled.checked_mul(factor)?,
+                scale: 0,
+            })
+        }
+    }
+
+    fn checked_add(self, other: Self) -> Option<Self> {
+        if self.scale == other.scale {
+            return Some(Self {
+                unscaled: self.unscaled.checked_add(other.unscaled)?,
+                scale: self.scale,
+            });
+        }
+        let target_scale = self.scale.max(other.scale);
+        let left = self.unscaled.checked_mul(10_u128.checked_pow(target_scale - self.scale)?)?;
+        let right = other.unscaled.checked_mul(10_u128.checked_pow(target_scale - other.scale)?)?;
+        Some(Self {
+            unscaled: left.checked_add(right)?,
+            scale: target_scale,
+        })
+    }
+
+    fn format(self) -> String {
+        let digits = self.unscaled.to_string();
+        if self.scale == 0 {
+            return digits;
+        }
+        let scale = self.scale as usize;
+        if digits.len() <= scale {
+            format!("0.{}{digits}", "0".repeat(scale - digits.len()))
+        } else {
+            let split = digits.len() - scale;
+            format!("{}.{}", &digits[..split], &digits[split..])
+        }
+    }
+}
+
+enum CurrencyAggregate {
+    Unset,
+    Single(String),
+    Mixed,
+}
+
+impl CurrencyAggregate {
+    fn observe(&mut self, raw: Option<&str>) {
+        let normalized = raw
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_uppercase);
+        match (&*self, normalized) {
+            (Self::Mixed, _) => {}
+            (Self::Unset, Some(code)) => *self = Self::Single(code),
+            (Self::Unset, None) => *self = Self::Mixed,
+            (Self::Single(existing), Some(code)) if *existing == code => {}
+            (Self::Single(_), _) => *self = Self::Mixed,
+        }
+    }
+}
+
+fn completed_step_usage(
+    tx: &Transaction<'_>,
+    run: &str,
+    turn: &str,
+) -> Result<Option<CompletedStepUsage>> {
+    use crate::provider_receipt::Wire;
+    use crate::turn_steps::StepState;
+
+    let mut statement = tx.prepare(
+        "SELECT step, answered_seq, receipt FROM turn_steps
+         WHERE run = ?1 AND turn = ?2 AND state IN (?3, ?4) AND receipt IS NOT NULL
+         ORDER BY step ASC",
+    )?;
+    let rows = statement
+        .query_map(
+            params![run, turn, StepState::Answered.as_str(), StepState::Closed.as_str()],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut steps = Vec::with_capacity(rows.len());
+    let mut step_sequences = Vec::with_capacity(rows.len());
+    let mut receipts = Vec::with_capacity(rows.len());
+    let mut receipt_ids = Vec::new();
+    let mut response_ids = Vec::new();
+    let mut cost_total: Option<DecimalAmount> = None;
+    let mut cost_invalid = false;
+    let mut measured_cost_steps = 0_usize;
+    let mut currency = CurrencyAggregate::Unset;
+    for (step, answered_seq, raw_receipt) in rows {
+        let parsed: StoredStepReceipt =
+            serde_json::from_str(&raw_receipt).context("stored_step_receipt_invalid")?;
+        steps.push(step);
+        if let Some(seq) = answered_seq {
+            step_sequences.push(seq);
+        }
+        if let Some(receipt_id) = parsed.shoal_receipt_id.as_deref().filter(|id| !id.is_empty()) {
+            receipt_ids.push(receipt_id.to_owned());
+        }
+        if !parsed.turn.is_empty() {
+            response_ids.push(parsed.turn.clone());
+        }
+        if let Some(pricing) = parsed.pricing.as_ref()
+            && let Some(raw_charge) = pricing.charge.as_ref()
+        {
+            match raw_charge.parse() {
+                Some(amount) => {
+                    measured_cost_steps = measured_cost_steps.saturating_add(1);
+                    currency.observe(pricing.currency.as_deref());
+                    cost_total = match cost_total {
+                        Some(existing) => match existing.checked_add(amount) {
+                            Some(sum) => Some(sum),
+                            None => {
+                                cost_invalid = true;
+                                None
+                            }
+                        },
+                        None if !cost_invalid => Some(amount),
+                        None => None,
+                    };
+                }
+                None => {
+                    cost_invalid = true;
+                    cost_total = None;
+                }
+            }
+        }
+        receipts.push(parsed);
+    }
+    let (usage_wire, measured_usage_steps) =
+        summed_usage_iter(receipts.iter().filter_map(|receipt| receipt.usage.as_ref()))?;
+    let usage = match usage_wire {
+        Wire::Value(value) => Some(value),
+        Wire::Absent | Wire::Null => None,
+    };
+    let (reported_cost, reported_cost_usd, currency_code) = match (cost_invalid, cost_total, currency) {
+        (false, Some(total), CurrencyAggregate::Single(code)) => {
+            let formatted = total.format();
+            let usd = if code == "USD" {
+                formatted.parse::<f64>().ok().filter(|value| value.is_finite())
+            } else {
+                None
+            };
+            (Some(formatted), usd, Some(code))
+        }
+        _ => (None, None, None),
+    };
+    Ok(Some(CompletedStepUsage {
+        step_count: receipts.len(),
+        steps,
+        step_sequences,
+        receipt_ids,
+        response_ids,
+        usage,
+        measured_usage_steps,
+        reported_cost_usd,
+        reported_cost,
+        currency: currency_code,
+        measured_cost_steps,
+        unobserved_attempt: true,
+        failed_attempt_usage: FailedAttemptUsage::Unavailable,
+    }))
 }
 
 /// Settle a stepped turn that finished: the `Complete` settlement with the
@@ -623,7 +905,7 @@ pub(crate) fn finish_steps(
     let edit = selected_edit(&tx, run, id, &uncompacted)?;
     let edit_ref = edit_blob(&tx, run, edit.as_ref())?;
     crate::messaging::reject_reply(&tx, run, &role, id, seq, &*uncompacted)?;
-    let finished = facts.finish(&lifecycle, Some(&thin), None, false, edit_ref.as_ref())?;
+    let finished = facts.finish(&lifecycle, Some(&thin), None, false, edit_ref.as_ref(), None)?;
     let terminal = finished.seq;
     let final_text = crate::advice::final_text(&uncompacted);
     crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, final_text.as_deref())?;
@@ -796,6 +1078,55 @@ impl From<StoredText> for PartialText {
     }
 }
 
+/// Local terminal disposition persisted on settled failure receipts (`turns.result`).
+/// Distinct from [`UpstreamAcceptance`], so a terminally failed journal turn never reads `unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailedTurnOutcome {
+    Cancelled,
+    Refused,
+    Failed,
+}
+
+/// Whether settlement evidence proves the upstream provider accepted the failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpstreamAcceptance {
+    Accepted,
+    NotAccepted,
+    Unknown,
+}
+
+fn classify_upstream_acceptance(fault: &EngineFault, has_partial_receipt: bool) -> UpstreamAcceptance {
+    if fault.detail.shoal_response_id.is_some() || has_partial_receipt {
+        return UpstreamAcceptance::Accepted;
+    }
+    if fault.in_doubt {
+        return UpstreamAcceptance::Unknown;
+    }
+    if matches!(fault.detail.stage, Stage::Request | Stage::Admission)
+        || fault.detail.code.is_refusal()
+        || matches!(
+            fault.detail.code,
+            FaultCode::AdapterStart
+                | FaultCode::AgentToolNotAvailable
+                | FaultCode::BadRequest
+                | FaultCode::CancelRequested
+                | FaultCode::ImageProviderUnsupported
+                | FaultCode::ModelNotFound
+                | FaultCode::ProviderStartFailed
+                | FaultCode::StepBudgetExhausted
+        )
+        || matches!(
+            fault.detail.upstream_status,
+            Some(400 | 401 | 402 | 403 | 404 | 409 | 422)
+        )
+    {
+        return UpstreamAcceptance::NotAccepted;
+    }
+    UpstreamAcceptance::Unknown
+}
+
 /// A failed, refused or cancelled turn. `R` is the uncompacted receipt while
 /// settlement reads it and the compacted one once it is stored.
 #[derive(Serialize)]
@@ -803,7 +1134,8 @@ pub(crate) struct FailedTurn<'a, R> {
     id: &'a str,
     role: &'a str,
     provider: &'a str,
-    outcome: &'static str,
+    outcome: FailedTurnOutcome,
+    upstream_acceptance: UpstreamAcceptance,
     reason: FaultCode,
     fault: &'a EngineFault,
     #[serde(flatten)]
@@ -811,6 +1143,8 @@ pub(crate) struct FailedTurn<'a, R> {
     seq: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     partial_receipt: Option<R>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_step_usage: Option<&'a CompletedStepUsage>,
 }
 
 /// The single stored and replied shape of a settled turn.
@@ -830,11 +1164,29 @@ impl SettledTurn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StepUsageRead {
+    /// Fail settlement loudly if `turn_steps` cannot be read.
+    Required,
+    /// Used solely when restart recovery already recorded `Interrupted::StepCheckFailed`.
+    UnavailableIfUnreadable,
+}
+
 pub fn finish(
     db: &mut Connection,
     run: &str,
     id: &str,
     outcome: AdapterOutcome,
+) -> Result<SettledTurn> {
+    finish_inner(db, run, id, outcome, StepUsageRead::Required)
+}
+
+fn finish_inner(
+    db: &mut Connection,
+    run: &str,
+    id: &str,
+    outcome: AdapterOutcome,
+    step_usage_read: StepUsageRead,
 ) -> Result<SettledTurn> {
     let tx = db.transaction()?;
     let (phase, seq, provider, role): (String, i64, String, String) = tx.query_row(
@@ -866,7 +1218,7 @@ pub fn finish(
         let edit = selected_edit(&tx, run, id, &uncompacted)?;
         let edit_ref = edit_blob(&tx, run, edit.as_ref())?;
         crate::messaging::reject_reply(&tx, run, &role, id, seq, &*uncompacted)?;
-        let finished = facts.finish(&lifecycle, Some(&receipt), None, false, edit_ref.as_ref())?;
+        let finished = facts.finish(&lifecycle, Some(&receipt), None, false, edit_ref.as_ref(), None)?;
         let terminal = finished.seq;
         let final_text = crate::advice::final_text(&uncompacted);
         crate::topology::turn_settled(
@@ -936,22 +1288,45 @@ pub fn finish(
         if let Some(receipt) = &uncompacted {
             crate::messaging::reject_reply(&tx, run, &role, id, seq, &**receipt)?;
         }
+        let upstream_acceptance = classify_upstream_acceptance(&fault, partial_receipt.is_some());
+        if upstream_acceptance == UpstreamAcceptance::Unknown {
+            fault.in_doubt = true;
+        }
+        let step_usage = match step_usage_read {
+            StepUsageRead::Required => completed_step_usage(&tx, run, id)?,
+            StepUsageRead::UnavailableIfUnreadable => match completed_step_usage(&tx, run, id) {
+                Ok(usage) => usage,
+                Err(_) => None,
+            },
+        };
         let finished = facts.finish(
             &lifecycle,
             partial_receipt.as_ref(),
             Some(&fault),
             cancelled,
             None,
+            Some(FailureSettlementFact {
+                upstream_acceptance,
+                completed_step_usage: step_usage.as_ref(),
+            }),
         )?;
         let terminal = finished.seq;
-        let outcome = if cancelled {
+        // Retain the existing closed `JobPhase` storage contract while recording the exact
+        // local terminal disposition (`failed` vs `refused` vs `cancelled`) on `FailedTurn`.
+        let job_phase = if cancelled {
             JobPhase::Cancelled
         } else if code.is_refusal() {
             JobPhase::Refused
         } else {
             JobPhase::Unknown
-        }
-        .as_str();
+        };
+        let outcome = if cancelled {
+            FailedTurnOutcome::Cancelled
+        } else if code.is_refusal() {
+            FailedTurnOutcome::Refused
+        } else {
+            FailedTurnOutcome::Failed
+        };
         let node_outcome = if cancelled || code == FaultCode::DaemonRestarted {
             crate::topology::AgentStatus::Shutdown
         } else {
@@ -982,18 +1357,20 @@ pub fn finish(
         }
         tx.execute(
             "UPDATE jobs SET phase=? WHERE run=? AND id=?",
-            params![outcome, run, id],
+            params![job_phase.as_str(), run, id],
         )?;
         let read = FailedTurn {
             id,
             role: &role,
             provider: &provider,
             outcome,
+            upstream_acceptance,
             reason: code,
             fault: &fault,
             partial_text: PartialText::Inline(partial_text),
             seq: terminal,
             partial_receipt: uncompacted.as_deref(),
+            completed_step_usage: step_usage.as_ref(),
         };
         crate::composition::finish_job(
             &tx,
@@ -1014,9 +1391,11 @@ pub fn finish(
             role: read.role,
             provider: read.provider,
             outcome: read.outcome,
+            upstream_acceptance: read.upstream_acceptance,
             reason: read.reason,
             fault: read.fault,
             seq: read.seq,
+            completed_step_usage: read.completed_step_usage,
         };
         (
             SettledTurn(canonical(&TurnResult::Failed(failed))?),
@@ -1214,7 +1593,7 @@ pub fn recover(db: &mut Connection) -> Result<()> {
         )?
         .collect::<Result<Vec<_>, _>>()?;
     for (run, id, phase, provider) in jobs {
-        let (code, cause) = match classify_interrupted(db, &run, &id, &phase, &provider) {
+        let (code, cause, step_usage_read) = match classify_interrupted(db, &run, &id, &phase, &provider) {
             Interrupted::Resume => {
                 db.execute(
                     "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
@@ -1222,20 +1601,24 @@ pub fn recover(db: &mut Connection) -> Result<()> {
                 )?;
                 continue;
             }
-            Interrupted::Cancel => {
-                (FaultCode::DaemonRestarted, "daemon restarted before adapter settlement".to_owned())
-            }
+            Interrupted::Cancel => (
+                FaultCode::DaemonRestarted,
+                "daemon restarted before adapter settlement".to_owned(),
+                StepUsageRead::Required,
+            ),
             Interrupted::InputGone(refusal) => (
                 FaultCode::DaemonRestarted,
                 format!("daemon restarted and the stepped turn's input no longer rebuilds: {refusal}"),
+                StepUsageRead::Required,
             ),
             Interrupted::StepCheckFailed(failure) => (
                 FaultCode::DaemonRestarted,
                 format!("daemon restarted and whether the turn ever stepped could not be read: {failure}"),
+                StepUsageRead::UnavailableIfUnreadable,
             ),
         };
         let fault = EngineFault::new("engine", Stage::Settlement, code, cause, FaultIds::turn(&run, &id));
-        finish(db, &run, &id, AdapterOutcome::failure(fault))?;
+        finish_inner(db, &run, &id, AdapterOutcome::failure(fault), step_usage_read)?;
     }
     Ok(())
 }
@@ -1331,6 +1714,288 @@ mod stepped_usage_tests {
         let usage: Usage = serde_json::from_str(canonical(&usage)?.get())?;
         assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (60, 15, 75));
         assert!(matches!(summed_usage(&steps[..0])?, crate::provider_receipt::Wire::Absent));
+        Ok(())
+    }
+
+    #[derive(Deserialize)]
+    struct SettledFaultWire {
+        in_doubt: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct CompletedStepUsageWire {
+        step_count: usize,
+        steps: Vec<u32>,
+        step_sequences: Vec<i64>,
+        receipt_ids: Vec<String>,
+        response_ids: Vec<String>,
+        usage: Option<Usage>,
+        measured_usage_steps: usize,
+        reported_cost_usd: Option<f64>,
+        reported_cost: Option<String>,
+        currency: Option<String>,
+        measured_cost_steps: usize,
+        unobserved_attempt: bool,
+        failed_attempt_usage: FailedAttemptUsage,
+    }
+
+    #[derive(Deserialize)]
+    struct FailedResultWire {
+        outcome: FailedTurnOutcome,
+        upstream_acceptance: UpstreamAcceptance,
+        fault: SettledFaultWire,
+        completed_step_usage: Option<CompletedStepUsageWire>,
+    }
+
+    #[derive(Deserialize)]
+    struct TurnFinishedOutcomeWire {
+        kind: String,
+    }
+
+    #[derive(Deserialize)]
+    struct TurnFinishedWire {
+        outcome: TurnFinishedOutcomeWire,
+        upstream_acceptance: UpstreamAcceptance,
+        fault: SettledFaultWire,
+        completed_step_usage: Option<CompletedStepUsageWire>,
+    }
+
+    fn open_turn_fixture(run: &str, turn: &str) -> Result<(Connection, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!(
+            "turn-settlement-r3-{}-{}-{}",
+            turn,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let db = crate::journal::open(&dir)?;
+        db.execute("INSERT INTO runs(run) VALUES(?1)", [run])?;
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,1,'input.received',0,'{}')",
+            [run],
+        )?;
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,2,'turn.reserved',1,'{\"context_ref\":{\"sha256\":\"abc\"}}')",
+            [run],
+        )?;
+        db.execute(
+            "INSERT INTO jobs(run,id,seq,revision,provider,phase) VALUES(?1,?2,2,'rev','inkling-2-mini',?3)",
+            params![run, turn, JobPhase::Running.as_str()],
+        )?;
+        db.execute(
+            "INSERT INTO turns(run,id,role,cause,result) VALUES(?1,?2,'core',1,NULL)",
+            params![run, turn],
+        )?;
+        Ok((db, dir))
+    }
+
+    fn insert_closed_step(
+        db: &Connection,
+        run: &str,
+        turn: &str,
+        step: u32,
+        answered_seq: i64,
+        receipt: &str,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq,answered_seq,receipt,messages)
+             VALUES(?1,?2,?3,'dig',?4,?5,?6,?7,?8,'[]')",
+            params![
+                run,
+                turn,
+                step,
+                format!("key-{step}"),
+                crate::turn_steps::StepState::Closed.as_str(),
+                answered_seq - 1,
+                answered_seq,
+                receipt,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn read_settled(db: &Connection, run: &str, turn: &str) -> Result<(FailedResultWire, TurnFinishedWire)> {
+        let result_raw: String = db.query_row(
+            "SELECT result FROM turns WHERE run=?1 AND id=?2",
+            params![run, turn],
+            |row| row.get(0),
+        )?;
+        let finished_raw: String = db.query_row(
+            "SELECT payload FROM events WHERE run=?1 AND kind='turn.finished' ORDER BY seq DESC LIMIT 1",
+            [run],
+            |row| row.get(0),
+        )?;
+        Ok((serde_json::from_str(&result_raw)?, serde_json::from_str(&finished_raw)?))
+    }
+
+    #[test]
+    fn http_502_and_truncated_sse_settle_as_failed_with_separate_upstream_acceptance() -> Result<()> {
+        let (mut db, dir) = open_turn_fixture("r-502", "t-502")?;
+        let mut fault_502 = EngineFault::new(
+            "inkling-2-mini",
+            Stage::Provider,
+            FaultCode::HttpConnectionFailed,
+            "step_fault: upstream_timeout",
+            FaultIds::turn("r-502", "t-502"),
+        );
+        fault_502.detail.upstream_status = Some(502);
+        finish(&mut db, "r-502", "t-502", AdapterOutcome::failure(fault_502))?;
+        let (result, finished) = read_settled(&db, "r-502", "t-502")?;
+        assert_eq!(finished.outcome.kind, "failed");
+        assert_eq!(result.outcome, FailedTurnOutcome::Failed);
+        assert_eq!(result.upstream_acceptance, UpstreamAcceptance::Unknown);
+        assert_eq!(finished.upstream_acceptance, UpstreamAcceptance::Unknown);
+        assert!(result.fault.in_doubt && finished.fault.in_doubt);
+        assert!(result.completed_step_usage.is_none() && finished.completed_step_usage.is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+
+        let (mut db, dir) = open_turn_fixture("r-sse-id", "t-sse-id")?;
+        let mut fault_accepted = EngineFault::new(
+            "inkling-2-mini",
+            Stage::Provider,
+            FaultCode::Incomplete,
+            "step_fault: incomplete_stream",
+            FaultIds::turn("r-sse-id", "t-sse-id"),
+        );
+        fault_accepted.detail.shoal_response_id = Some("resp_trunc".to_owned());
+        finish(&mut db, "r-sse-id", "t-sse-id", AdapterOutcome::failure(fault_accepted))?;
+        let (result, finished) = read_settled(&db, "r-sse-id", "t-sse-id")?;
+        assert_eq!(result.outcome, FailedTurnOutcome::Failed);
+        assert_eq!(result.upstream_acceptance, UpstreamAcceptance::Accepted);
+        assert_eq!(finished.upstream_acceptance, UpstreamAcceptance::Accepted);
+        assert!(!result.fault.in_doubt);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+
+        let (mut db, dir) = open_turn_fixture("r-sse-no-id", "t-sse-no-id")?;
+        let fault_unknown = EngineFault::new(
+            "inkling-2-mini",
+            Stage::Provider,
+            FaultCode::Incomplete,
+            "step_fault: incomplete_stream",
+            FaultIds::turn("r-sse-no-id", "t-sse-no-id"),
+        );
+        finish(&mut db, "r-sse-no-id", "t-sse-no-id", AdapterOutcome::failure(fault_unknown))?;
+        let (result, _) = read_settled(&db, "r-sse-no-id", "t-sse-no-id")?;
+        assert_eq!(result.outcome, FailedTurnOutcome::Failed);
+        assert_eq!(result.upstream_acceptance, UpstreamAcceptance::Unknown);
+        assert!(result.fault.in_doubt);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+
+        let (mut db, dir) = open_turn_fixture("r-quota", "t-quota")?;
+        let mut fault_refusal = EngineFault::new(
+            "inkling-2-mini",
+            Stage::Provider,
+            FaultCode::Quota,
+            "step_fault: shoal_allowance_exhausted",
+            FaultIds::turn("r-quota", "t-quota"),
+        );
+        fault_refusal.detail.upstream_status = Some(402);
+        finish(&mut db, "r-quota", "t-quota", AdapterOutcome::failure(fault_refusal))?;
+        let (result, _) = read_settled(&db, "r-quota", "t-quota")?;
+        assert_eq!(result.outcome, FailedTurnOutcome::Refused);
+        assert_eq!(result.upstream_acceptance, UpstreamAcceptance::NotAccepted);
+        assert!(!result.fault.in_doubt);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_turn_carries_completed_step_usage_distinguishing_charge_zero_and_absent() -> Result<()> {
+        let cases: [(&str, &str, &str, Option<u64>, Option<f64>, Option<&str>, usize); 5] = [
+            (
+                "measured",
+                r#"{"input_tokens":120,"output_tokens":7,"total_tokens":127}"#,
+                r#"{"charge":"0.000012","currency":"USD","status":"final"}"#,
+                Some(127),
+                Some(0.000012),
+                Some("0.000012"),
+                1,
+            ),
+            (
+                "explicit-zero",
+                r#"{"input_tokens":40,"output_tokens":0,"total_tokens":40}"#,
+                r#"{"charge":"0.0","currency":"USD","status":"final"}"#,
+                Some(40),
+                Some(0.0),
+                Some("0.0"),
+                1,
+            ),
+            (
+                "explicit-zero-int-str",
+                r#"{"input_tokens":40,"output_tokens":0,"total_tokens":40}"#,
+                r#"{"charge":"0","currency":"USD","status":"final"}"#,
+                Some(40),
+                Some(0.0),
+                Some("0"),
+                1,
+            ),
+            (
+                "explicit-zero-num",
+                r#"{"input_tokens":40,"output_tokens":0,"total_tokens":40}"#,
+                r#"{"charge":0.0,"currency":"USD","status":"final"}"#,
+                Some(40),
+                Some(0.0),
+                Some("0.0"),
+                1,
+            ),
+            (
+                "absent",
+                "null",
+                "null",
+                None,
+                None,
+                None,
+                0,
+            ),
+        ];
+        for (name, usage_json, pricing_json, expected_tokens, expected_usd, expected_exact, expected_cost_steps) in cases {
+            let run = format!("r-{name}");
+            let turn = format!("t-{name}");
+            let (mut db, dir) = open_turn_fixture(&run, &turn)?;
+            let receipt = format!(
+                r#"{{"shoal_receipt_id":"rcpt_{name}_0","turn":"resp_{name}_0","usage":{usage_json},"pricing":{pricing_json}}}"#
+            );
+            insert_closed_step(&db, &run, &turn, 0, 11, &receipt)?;
+            db.execute(
+                "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq)
+                 VALUES(?1,?2,1,'dig-1','key-1',?3,12)",
+                params![run, turn, crate::turn_steps::StepState::Requested.as_str()],
+            )?;
+            let mut fault = EngineFault::new(
+                "inkling-2-mini",
+                Stage::Provider,
+                FaultCode::HttpConnectionFailed,
+                "step_fault: upstream_timeout",
+                FaultIds::turn(&run, &turn),
+            );
+            fault.detail.upstream_status = Some(502);
+            finish(&mut db, &run, &turn, AdapterOutcome::failure(fault))?;
+            let (result, finished) = read_settled(&db, &run, &turn)?;
+            for summary in [
+                result.completed_step_usage.as_ref().context("missing result completed_step_usage")?,
+                finished.completed_step_usage.as_ref().context("missing turn.finished completed_step_usage")?,
+            ] {
+                assert_eq!(summary.step_count, 1, "{name}");
+                assert_eq!(summary.steps, vec![0], "{name}");
+                assert_eq!(summary.step_sequences, vec![11], "{name}");
+                assert_eq!(summary.receipt_ids, vec![format!("rcpt_{name}_0")], "{name}");
+                assert_eq!(summary.response_ids, vec![format!("resp_{name}_0")], "{name}");
+                assert_eq!(summary.usage.as_ref().map(|u| u.total_tokens), expected_tokens, "{name}");
+                assert_eq!(summary.measured_usage_steps, usize::from(expected_tokens.is_some()), "{name}");
+                assert_eq!(summary.reported_cost_usd, expected_usd, "{name}");
+                assert_eq!(summary.reported_cost.as_deref(), expected_exact, "{name}");
+                assert_eq!(summary.currency.as_deref(), expected_usd.map(|_| "USD"), "{name}");
+        assert_eq!(summary.measured_cost_steps, expected_cost_steps, "{name}");
+                assert!(summary.unobserved_attempt, "{name}");
+                assert_eq!(summary.failed_attempt_usage, FailedAttemptUsage::Unavailable, "{name}");
+            }
+            drop(db);
+            std::fs::remove_dir_all(dir)?;
+        }
         Ok(())
     }
 }

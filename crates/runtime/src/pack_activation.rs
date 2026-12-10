@@ -9,15 +9,264 @@
 //!   settled `succeeded` with a typed receipt naming the pack, `enabled: true`, and its 64-hex
 //!   backend environment digest.
 
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use engine_core::lifecycle::EffectPhase;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::edition::{EDITION, Edition, PUBLIC_BUNDLED_PACKS, require_bundled_pack};
 use crate::files::Action;
+
+/// Declared startup activation mode for a bundled pack (mirrors
+/// `synth_code_plugins._sdk.contracts.Activation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PackActivation {
+    /// Always enabled and cannot be disabled. Never valid for isolated backend packs.
+    Always,
+    /// Enabled on a fresh session unless disabled by the user-level persistent preference
+    /// or a committed per-run `pack-setting-*` disable effect; can be disabled and re-enabled.
+    DefaultOn,
+    /// Enabled only when matched from workspace detection.
+    WorkspaceDetect,
+    /// Starts off until explicitly enabled by the owner or an approved `enable_pack`.
+    Explicit,
+}
+
+impl PackActivation {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "always" => Ok(Self::Always),
+            "default_on" => Ok(Self::DefaultOn),
+            "workspace_detect" => Ok(Self::WorkspaceDetect),
+            "explicit" => Ok(Self::Explicit),
+            other => bail!("pack_manifest_invalid: unknown activation '{other}'"),
+        }
+    }
+}
+
+/// Bundled packs whose `plugin.toml` declares `activation = "default_on"` (SYN-6645).
+pub(crate) const DEFAULT_ON_PACKS: &[&str] = &[
+    "glyph",
+    "pressure",
+    "subagents",
+    "tanha",
+];
+
+pub(crate) const PREFERENCE_FILENAME: &str = "side-agents-preference.json";
+pub(crate) const PREFERENCE_SCHEMA: &str = "synth.side-agents-preference.v1";
+const PREFERENCE_MAX_BYTES: u64 = 16_384;
+const SIDE_AGENT_PACK: &str = "subagents";
+const LEGACY_OFF_PACKS: &[&str] = &["glyph", "pressure", "subagents", "tanha"];
+
+/// Default startup activation mode for bundled `pack`.
+pub(crate) fn default_activation(pack: &str) -> PackActivation {
+    match pack {
+        "core" => PackActivation::Always,
+        _ if DEFAULT_ON_PACKS.contains(&pack) => PackActivation::DefaultOn,
+        _ => PackActivation::Explicit,
+    }
+}
+
+/// Whether a pack with `mode` can be disabled by the owner.
+pub(crate) const fn can_disable(mode: PackActivation) -> bool {
+    !matches!(mode, PackActivation::Always)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SideAgentsPreference {
+    schema: String,
+    enabled: bool,
+    disabled_packs: Vec<String>,
+    updated_at: String,
+    app_version: String,
+    updated_by: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PREFERENCE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn default_preference_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SYNTH_CODE_STATE_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("synth-code"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/synth-code"))
+}
+
+/// Whether the user-level persistent preference file in `dir` allows `default_on` `pack`.
+///
+/// Missing state directories or files default to `true`. Symlinks, non-regular entries,
+/// oversized files, unknown fields, and malformed JSON fail closed with an error.
+pub(crate) fn preference_allows_pack_in(dir: &Path, pack: &str) -> Result<bool> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("preference_unreadable: {}", dir.display())
+            });
+        }
+    };
+    ensure!(
+        dir_meta.file_type().is_dir(),
+        "preference_path_invalid: state directory must be a real directory"
+    );
+    let path = dir.join(PREFERENCE_FILENAME);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(error).context("preference_symlink_refused: preference file must not be a symlink");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("preference_unreadable: {}", path.display())
+            });
+        }
+    };
+    let meta = file.metadata().context("preference_unreadable: failed to stat preference file")?;
+    ensure!(
+        meta.file_type().is_file(),
+        "preference_not_regular: preference path must be a regular file"
+    );
+    ensure!(
+        meta.len() <= PREFERENCE_MAX_BYTES,
+        "preference_corrupt: preference file exceeds byte limit"
+    );
+    let mut raw = Vec::new();
+    file.take(PREFERENCE_MAX_BYTES + 1)
+        .read_to_end(&mut raw)
+        .context("preference_unreadable: failed to read preference file")?;
+    ensure!(
+        (raw.len() as u64) <= PREFERENCE_MAX_BYTES,
+        "preference_corrupt: preference file exceeds byte limit"
+    );
+    let pref: SideAgentsPreference =
+        serde_json::from_slice(&raw).context("preference_corrupt: invalid JSON payload")?;
+    ensure!(
+        pref.schema == PREFERENCE_SCHEMA,
+        "preference_schema_invalid: unsupported schema '{}'",
+        pref.schema
+    );
+    ensure!(
+        pref.updated_by == "owner",
+        "preference_corrupt: updated_by must be 'owner'"
+    );
+    ensure!(
+        !pref.updated_at.trim().is_empty(),
+        "preference_corrupt: updated_at must be non-empty"
+    );
+    ensure!(
+        !pref.app_version.trim().is_empty(),
+        "preference_corrupt: app_version must be non-empty"
+    );
+    let mut seen = HashSet::with_capacity(pref.disabled_packs.len());
+    for entry in &pref.disabled_packs {
+        ensure!(
+            !entry.is_empty() && seen.insert(entry.as_str()),
+            "preference_corrupt: disabled_packs must contain unique non-empty pack names"
+        );
+    }
+    if !pref.enabled {
+        if pack == SIDE_AGENT_PACK {
+            return Ok(false);
+        }
+        // Older clients generated this entire list from a single side-agent toggle.
+        if seen.len() == LEGACY_OFF_PACKS.len()
+            && LEGACY_OFF_PACKS.iter().all(|entry| seen.contains(entry))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(!seen.contains(pack))
+}
+
+fn db_state_dir(db: &Connection) -> Option<PathBuf> {
+    let dir = crate::research_actions::state_directory(db).ok()?;
+    (!dir.as_os_str().is_empty()).then_some(dir)
+}
+
+/// Whether the preference applicable to daemon `state_dir` allows `default_on` `pack`.
+///
+/// If `state_dir/side-agents-preference.json` exists (including as a symlink, so tampering fails
+/// closed), it is authoritative for that state directory; otherwise the user-level state root
+/// (`SYNTH_CODE_STATE_DIR`, `XDG_STATE_HOME/synth-code`, or `$HOME/.local/state/synth-code`) applies.
+pub(crate) fn preference_allows_pack_for_state(state_dir: &Path, pack: &str) -> Result<bool> {
+    let dir_meta = match std::fs::symlink_metadata(state_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return preference_allows_pack(pack),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("preference_unreadable: {}", state_dir.display())
+            });
+        }
+    };
+    ensure!(
+        dir_meta.file_type().is_dir(),
+        "preference_path_invalid: state directory must be a real directory"
+    );
+    let path = state_dir.join(PREFERENCE_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => preference_allows_pack_in(state_dir, pack),
+        Err(error) if error.kind() == ErrorKind::NotFound => preference_allows_pack(pack),
+        Err(error) => Err(error).with_context(|| {
+            format!("preference_unreadable: {}", path.display())
+        }),
+    }
+}
+
+fn preference_allows_pack_for_db(db: &Connection, pack: &str) -> Result<bool> {
+    match db_state_dir(db) {
+        Some(dir) => preference_allows_pack_for_state(&dir, pack),
+        None => preference_allows_pack(pack),
+    }
+}
+
+fn default_on_sealed_digest(db: &Connection, pack: &str) -> Result<Option<String>> {
+    if default_activation(pack) != PackActivation::DefaultOn {
+        return Ok(None);
+    }
+    if !preference_allows_pack_for_db(db, pack)? {
+        return Ok(None);
+    }
+    let Some(dir) = db_state_dir(db) else {
+        return Ok(None);
+    };
+    crate::default_pack_seals::read_sealed_digest_in(&dir, pack)
+}
+
+fn preference_allows_pack(pack: &str) -> Result<bool> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_PREFERENCE_DIR.with(|cell| cell.borrow().clone()) {
+        return preference_allows_pack_in(&dir, pack);
+    }
+    let Some(dir) = default_preference_dir() else {
+        return Ok(true);
+    };
+    preference_allows_pack_in(&dir, pack)
+}
 
 /// Every bundled pack that carries an isolated backend environment (`PUBLIC_PACKS` in
 /// `synth_code_plugins/_sdk/backend_environment.py`).
@@ -29,6 +278,19 @@ pub(crate) const ENABLEABLE_PACKS: &[&str] = &[
     "pressure",
     "tanha",
 ];
+
+/// Shipped in-process adapters enabled by an owner settings effect. They do
+/// not use the isolated backend or add a Core `enable_pack` grant.
+const OWNER_INLINE_PACKS: &[&str] = &["dspy", "tracepress"];
+
+/// Journal-backed owner approval for an inline pack. The CLI verifies the
+/// current installed wheel RECORD before using the granted adapter.
+pub(crate) fn owner_inline_approval(db: &Connection, run: &str, pack: &str) -> Result<Option<bool>> {
+    if !OWNER_INLINE_PACKS.contains(&pack) || !PUBLIC_BUNDLED_PACKS.contains(&pack) {
+        return Ok(None);
+    }
+    Ok(Some(active_render_digest(db, run, pack)?.is_some()))
+}
 
 /// Whether `pack` can be enabled through `enable_pack` in the compiled edition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +324,7 @@ pub(crate) fn eligibility(run: &str, pack: &str) -> PackEligibility {
 /// The latest committed pack-setting record for a pack in one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackSetting {
+    cursor: i64,
     pub(crate) enabled: bool,
     pub(crate) digest: Option<String>,
 }
@@ -95,9 +358,9 @@ pub(crate) fn is_hex64(value: &str) -> bool {
 pub(crate) fn latest_setting(db: &Connection, run: &str, pack: &str) -> Result<Option<PackSetting>> {
     let target = format!("synth-plugin-{pack}.json");
     let enable_action = serde_json::to_string(&Action::EnablePack)?;
-    let row: Option<(Option<String>, String, Option<String>)> = db
+    let row: Option<(Option<String>, String, Option<String>, i64)> = db
         .query_row(
-            "SELECT f.action, e.body, f.output
+            "SELECT f.action, e.body, f.output, e.cursor
              FROM effects e
              LEFT JOIN file_actions f USING(run, id)
              WHERE e.run = ?1
@@ -134,10 +397,10 @@ pub(crate) fn latest_setting(db: &Connection, run: &str, pack: &str) -> Result<O
                )
              ORDER BY e.cursor DESC LIMIT 1",
             params![run, target, EffectPhase::Succeeded.as_str(), enable_action],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((action, body, output)) = row else {
+    let Some((action, body, output, cursor)) = row else {
         return Ok(None);
     };
     if action.as_deref() == Some(enable_action.as_str()) {
@@ -151,6 +414,7 @@ pub(crate) fn latest_setting(db: &Connection, run: &str, pack: &str) -> Result<O
             return Ok(None);
         }
         return Ok(Some(PackSetting {
+            cursor,
             enabled: true,
             digest: Some(receipt.digest),
         }));
@@ -163,19 +427,46 @@ pub(crate) fn latest_setting(db: &Connection, run: &str, pack: &str) -> Result<O
     }
     let digest = parsed.digest.filter(|value| is_hex64(value));
     Ok(Some(PackSetting {
+        cursor,
         enabled: parsed.enabled,
         digest,
     }))
 }
 
-/// Whether the latest authorized committed setting for `pack` in `run` enables it.
+/// Whether `pack` is effectively enabled in `run`.
+///
+/// Edition eligibility applies first. `PackActivation::Always` packs stay enabled. When `run`
+/// holds an authorized committed `pack-setting-*` record it is authoritative (so a per-run
+/// disable overrides `default_on` and a per-run enable overrides a persisted off-switch). With
+/// no committed setting, `PackActivation::DefaultOn` follows the user-level persistent
+/// preference (defaulting to enabled when absent and failing closed on symlink or corruption).
 pub(crate) fn is_enabled(db: &Connection, run: &str, pack: &str) -> Result<bool> {
-    Ok(latest_setting(db, run, pack)?.is_some_and(|setting| setting.enabled))
+    if require_bundled_pack(run, pack).is_err() {
+        return Ok(false);
+    }
+    let mode = default_activation(pack);
+    if !can_disable(mode) {
+        return Ok(true);
+    }
+    if let Some(setting) = latest_setting(db, run, pack)? {
+        return Ok(setting.enabled);
+    }
+    match mode {
+        PackActivation::Always => Ok(true),
+        PackActivation::DefaultOn => preference_allows_pack_for_db(db, pack),
+        PackActivation::WorkspaceDetect | PackActivation::Explicit => Ok(false),
+    }
 }
 
 /// The active 64-hex backend digest when `pack` is currently enabled in `run`.
 pub(crate) fn active_render_digest(db: &Connection, run: &str, pack: &str) -> Result<Option<String>> {
-    Ok(latest_setting(db, run, pack)?.and_then(|setting| setting.enabled.then_some(setting.digest).flatten()))
+    if require_bundled_pack(run, pack).is_err() {
+        return Ok(None);
+    }
+    if let Some(setting) = latest_setting(db, run, pack)? {
+        return Ok(setting.enabled.then_some(setting.digest).flatten());
+    }
+    default_on_sealed_digest(db, pack)
 }
 
 /// Whether `envs_root/<digest>` is materialized and sealed (`envs_root/<digest>.sha256` regular
@@ -211,9 +502,47 @@ pub(crate) fn environment_sealed(digest: &str) -> bool {
     environment_sealed_in(&PathBuf::from(home).join(".synth-code/plugins/envs"), digest)
 }
 
-/// Whether `pack` is both enabled in `run`'s journal with a valid digest AND materialized on disk.
+/// Whether `pack` is both enabled in `run` (by committed setting or offline-sealed `default_on`
+/// bootstrap) with a valid digest AND materialized on disk.
 pub(crate) fn is_ready(db: &Connection, run: &str, pack: &str) -> Result<bool> {
-    Ok(active_render_digest(db, run, pack)?.is_some_and(|digest| environment_sealed(&digest)))
+    if require_bundled_pack(run, pack).is_err() {
+        return Ok(false);
+    }
+    let (cursor, digest) = if let Some(setting) = latest_setting(db, run, pack)? {
+        if !setting.enabled {
+            return Ok(false);
+        }
+        let Some(digest) = setting.digest else {
+            return Ok(false);
+        };
+        (setting.cursor, digest)
+    } else {
+        let Some(digest) = default_on_sealed_digest(db, pack)? else {
+            return Ok(false);
+        };
+        (0, digest)
+    };
+    if !environment_sealed(&digest) {
+        return Ok(false);
+    }
+    let (action, stage, cause) = match pack {
+        "glyph" => (Action::GlyphMount, "mount", "approved_glyph_enable_required"),
+        "hillclimb" => (Action::HillclimbLaunch, "dispatch", "approved_enable_required"),
+        _ => return Ok(true),
+    };
+    // A worker using the current bundle can invalidate the old environment's seal.
+    // Compare the dispatch cursor so a delayed refusal cannot undo a newer approval.
+    let refused: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e JOIN file_actions f
+         ON f.run=e.run AND f.id=json_extract(e.payload,'$.effect')
+         WHERE e.run=?1 AND f.action=?5 AND seq>?2 AND kind='effect.refused'
+           AND json_extract(payload,'$.dispatch_seq')>?2
+           AND json_extract(payload,'$.refusal.code')='plugin_disabled'
+           AND json_extract(payload,'$.refusal.stage')=?3
+           AND json_extract(payload,'$.refusal.cause')=?4)",
+        params![run, cursor, stage, cause, serde_json::to_string(&action)?], |row| row.get(0),
+    )?;
+    Ok(!refused)
 }
 
 #[cfg(test)]
@@ -236,6 +565,8 @@ mod tests {
 
     impl Drop for JournalFixture {
         fn drop(&mut self) {
+            TEST_ENVS_ROOT.with(|cell| cell.borrow_mut().take());
+            TEST_PREFERENCE_DIR.with(|cell| cell.borrow_mut().take());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -249,6 +580,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir)?;
+        TEST_PREFERENCE_DIR.with(|cell| *cell.borrow_mut() = Some(dir.join("user-state")));
         let mut db = crate::journal::open(&dir)?;
         let tx = db.transaction()?;
         tx.execute("INSERT INTO runs VALUES(?)", [RUN])?;
@@ -326,58 +658,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn core_enable_pack_requires_owner_approval_and_yields_to_disable() -> Result<()> {
-        let mut f = fixture("core-enable")?;
-        let backend_digest = "a".repeat(64);
-        assert!(!is_enabled(&f.db, RUN, "glyph")?);
-        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
-
-        // Unapproved Core enable_pack is ignored.
-        record_core_enable(&mut f.db, &CoreEnable {
-            pack: "glyph", effect: "pack-setting-00000000000000000000000000000001",
-            effect_digest: "d1", approved_digest: None, approved_by_owner: true,
-            backend_digest: &backend_digest, cursor: 10,
-        })?;
-        assert!(!is_enabled(&f.db, RUN, "glyph")?);
-
-        // Self-approved by Core (not owner) is ignored.
-        record_core_enable(&mut f.db, &CoreEnable {
-            pack: "glyph", effect: "pack-setting-00000000000000000000000000000002",
-            effect_digest: "d2", approved_digest: Some("d2"), approved_by_owner: false,
-            backend_digest: &backend_digest, cursor: 20,
-        })?;
-        assert!(!is_enabled(&f.db, RUN, "glyph")?);
-
-        // Owner-approved with mismatched digest is ignored.
-        record_core_enable(&mut f.db, &CoreEnable {
-            pack: "glyph", effect: "pack-setting-00000000000000000000000000000003",
-            effect_digest: "d3", approved_digest: Some("wrong"), approved_by_owner: true,
-            backend_digest: &backend_digest, cursor: 30,
-        })?;
-        assert!(!is_enabled(&f.db, RUN, "glyph")?);
-
-        // Owner-approved with matching digest enables the pack and exposes its render digest.
-        record_core_enable(&mut f.db, &CoreEnable {
-            pack: "glyph", effect: "pack-setting-00000000000000000000000000000004",
-            effect_digest: "d4", approved_digest: Some("d4"), approved_by_owner: true,
-            backend_digest: &backend_digest, cursor: 40,
-        })?;
-        assert!(is_enabled(&f.db, RUN, "glyph")?);
-        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, Some(backend_digest.clone()));
-
-        // A subsequent owner disable wins.
-        let tx = f.db.transaction()?;
+    fn record_owner_setting(db: &mut Connection, pack: &str, effect: &str, enabled: bool, cursor: i64) -> Result<()> {
+        let target = format!("synth-plugin-{pack}.json");
+        let tx = db.transaction()?;
         append_explicit(
             &tx,
             RUN,
             "effect.proposed",
             1,
-            json!({"effect": "pack-setting-disable-1", "target": "synth-plugin-glyph.json"}),
+            json!({"effect": effect, "target": target}),
             FactMetadata {
                 actor: ActorRef::Owner,
                 cause: CauseRef::System("owner_proposal"),
-                subject: SubjectId::Effect("pack-setting-disable-1"),
+                subject: SubjectId::Effect(effect),
                 turn: None,
                 kind_version: 1,
             },
@@ -386,17 +679,168 @@ mod tests {
             "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES(?,?,?,?,?,?,?)",
             params![
                 RUN,
-                "pack-setting-disable-1",
-                "synth-plugin-glyph.json",
-                json!({"pack": "glyph", "enabled": false}).to_string(),
-                "d5",
+                effect,
+                target,
+                json!({"pack": pack, "enabled": enabled}).to_string(),
+                format!("owner-{cursor}"),
                 EffectPhase::Succeeded.as_str(),
-                50
+                cursor
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn inline_owner_approval_tracks_enable_and_disable_without_core_grant() -> Result<()> {
+        let mut fixture = fixture("owner-inline")?;
+        for (index, pack) in OWNER_INLINE_PACKS.iter().enumerate() {
+            assert_eq!(eligibility(RUN, pack), PackEligibility::Unknown);
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+
+            let effect = format!("pack-setting-inline-enable-{index}");
+            record_owner_setting(&mut fixture.db, pack, &effect, true, 10)?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+            fixture.db.execute(
+                "UPDATE effects SET body=?1 WHERE run=?2 AND id=?3",
+                params![
+                    json!({"pack": pack, "enabled": true, "digest": "a".repeat(64)}).to_string(),
+                    RUN,
+                    effect,
+                ],
+            )?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(true));
+
+            let disable = format!("pack-setting-inline-disable-{index}");
+            record_owner_setting(&mut fixture.db, pack, &disable, false, 20)?;
+            assert_eq!(owner_inline_approval(&fixture.db, RUN, pack)?, Some(false));
+        }
+        assert_eq!(owner_inline_approval(&fixture.db, RUN, "glyph")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn core_enable_pack_requires_owner_approval_and_yields_to_disable() -> Result<()> {
+        let mut f = fixture("core-enable")?;
+        let backend_digest = "a".repeat(64);
+        // `hillclimb` stays explicit (starts off); `glyph` starts enabled via `default_on`
+        // with no committed setting or render digest until explicitly approved and sealed.
+        assert!(!is_enabled(&f.db, RUN, "hillclimb")?);
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+        assert_eq!(latest_setting(&f.db, RUN, "glyph")?, None);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
+
+        // Unapproved Core enable_pack is ignored.
+        record_core_enable(&mut f.db, &CoreEnable {
+            pack: "glyph", effect: "pack-setting-00000000000000000000000000000001",
+            effect_digest: "d1", approved_digest: None, approved_by_owner: true,
+            backend_digest: &backend_digest, cursor: 10,
+        })?;
+        assert_eq!(latest_setting(&f.db, RUN, "glyph")?, None);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
+
+        // Self-approved by Core (not owner) is ignored.
+        record_core_enable(&mut f.db, &CoreEnable {
+            pack: "glyph", effect: "pack-setting-00000000000000000000000000000002",
+            effect_digest: "d2", approved_digest: Some("d2"), approved_by_owner: false,
+            backend_digest: &backend_digest, cursor: 20,
+        })?;
+        assert_eq!(latest_setting(&f.db, RUN, "glyph")?, None);
+
+        // Owner-approved with mismatched digest is ignored.
+        record_core_enable(&mut f.db, &CoreEnable {
+            pack: "glyph", effect: "pack-setting-00000000000000000000000000000003",
+            effect_digest: "d3", approved_digest: Some("wrong"), approved_by_owner: true,
+            backend_digest: &backend_digest, cursor: 30,
+        })?;
+        assert_eq!(latest_setting(&f.db, RUN, "glyph")?, None);
+
+        // Owner-approved with matching digest records the enable and exposes its render digest.
+        record_core_enable(&mut f.db, &CoreEnable {
+            pack: "glyph", effect: "pack-setting-00000000000000000000000000000004",
+            effect_digest: "d4", approved_digest: Some("d4"), approved_by_owner: true,
+            backend_digest: &backend_digest, cursor: 40,
+        })?;
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, Some(backend_digest));
+
+        // A subsequent owner disable overrides both the committed enable and `default_on`.
+        record_owner_setting(&mut f.db, "glyph", "pack-setting-disable-1", false, 50)?;
         assert!(!is_enabled(&f.db, RUN, "glyph")?);
         assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn default_on_honors_preference_committed_override_and_fails_closed() -> Result<()> {
+        assert_eq!(PackActivation::parse("always")?, PackActivation::Always);
+        assert_eq!(PackActivation::parse("default_on")?, PackActivation::DefaultOn);
+        assert_eq!(PackActivation::parse("workspace_detect")?, PackActivation::WorkspaceDetect);
+        assert_eq!(PackActivation::parse("explicit")?, PackActivation::Explicit);
+        assert!(PackActivation::parse("poll").is_err());
+        assert!(!can_disable(PackActivation::Always));
+        assert!(can_disable(PackActivation::DefaultOn));
+        assert!(can_disable(PackActivation::Explicit));
+
+        let mut f = fixture("default-on")?;
+        let state_dir = f.dir.join("user-state");
+        assert!(is_enabled(&f.db, RUN, "core")?);
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+        assert!(!is_enabled(&f.db, RUN, "containers")?);
+        assert!(!is_enabled(&f.db, RUN, "harbor")?);
+
+        // An explicit pack preference is independent of the role toggle.
+        std::fs::create_dir_all(&state_dir)?;
+        let pref_path = state_dir.join(PREFERENCE_FILENAME);
+        std::fs::write(
+            &pref_path,
+            json!({
+                "schema": PREFERENCE_SCHEMA,
+                "enabled": false,
+                "disabled_packs": ["glyph", "subagents"],
+                "updated_at": "2026-12-09T06:00:00Z",
+                "app_version": "0.0.4",
+                "updated_by": "owner"
+            })
+            .to_string(),
+        )?;
+        assert!(is_enabled(&f.db, RUN, "core")?);
+        assert!(!is_enabled(&f.db, RUN, "glyph")?);
+
+        // Committed per-run owner enable takes precedence over the persisted off-switch.
+        record_owner_setting(&mut f.db, "glyph", "pack-setting-enable-1", true, 10)?;
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+
+        // Committed per-run owner disable takes precedence back over the enable.
+        record_owner_setting(&mut f.db, "glyph", "pack-setting-disable-2", false, 20)?;
+        assert!(!is_enabled(&f.db, RUN, "glyph")?);
+
+        // Corrupt JSON fails closed for a pack without a committed per-run setting.
+        std::fs::write(&pref_path, "{not-json")?;
+        assert!(preference_allows_pack_in(&state_dir, "glyph").is_err());
+
+        // Unknown field fails closed (`deny_unknown_fields`).
+        std::fs::write(
+            &pref_path,
+            json!({
+                "schema": PREFERENCE_SCHEMA,
+                "enabled": true,
+                "disabled_packs": [],
+                "updated_at": "2026-12-09T06:00:00Z",
+                "app_version": "0.0.4",
+                "updated_by": "owner",
+                "extra": 1
+            })
+            .to_string(),
+        )?;
+        assert!(preference_allows_pack_in(&state_dir, "glyph").is_err());
+
+        // Symlinked preference file fails closed.
+        let target = f.dir.join("real-pref.json");
+        std::fs::write(&target, "{}")?;
+        std::fs::remove_file(&pref_path)?;
+        std::os::unix::fs::symlink(&target, &pref_path)?;
+        assert!(preference_allows_pack_in(&state_dir, "glyph").is_err());
         Ok(())
     }
 
@@ -441,5 +885,58 @@ mod tests {
             };
             assert_eq!(eligibility(RUN, scoped), expected, "{scoped}");
         }
+    }
+
+    #[test]
+    fn default_on_bootstrap_seal_sets_ready_and_respects_state_opt_out_and_disable() -> Result<()> {
+        let mut f = fixture("default-on-seal")?;
+        let envs = f.dir.join("envs");
+        let digest = "d".repeat(64);
+        std::fs::create_dir_all(envs.join(&digest))?;
+        std::fs::write(envs.join(format!("{digest}.sha256")), "seal\n")?;
+        TEST_ENVS_ROOT.with(|cell| *cell.borrow_mut() = Some(envs));
+
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+        assert!(!is_ready(&f.db, RUN, "glyph")?);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
+
+        let mut seals = std::collections::BTreeMap::new();
+        seals.insert(
+            "glyph".to_owned(),
+            crate::default_pack_seals::DefaultPackSeal::Sealed {
+                digest: digest.clone(),
+            },
+        );
+        crate::default_pack_seals::write_seals_in(&f.dir, &seals)?;
+        assert!(is_ready(&f.db, RUN, "glyph")?);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, Some(digest.clone()));
+        assert!(!is_enabled(&f.db, RUN, "hillclimb")?);
+        assert!(!is_ready(&f.db, RUN, "hillclimb")?);
+
+        // The legacy role opt-out retains a default-on Glyph seal and disables subagents.
+        let state_pref = f.dir.join(PREFERENCE_FILENAME);
+        std::fs::write(
+            &state_pref,
+            json!({
+                "schema": PREFERENCE_SCHEMA,
+                "enabled": false,
+                "disabled_packs": ["glyph", "pressure", "subagents", "tanha"],
+                "updated_at": "2026-12-09T14:00:00Z",
+                "app_version": "0.0.4",
+                "updated_by": "owner"
+            })
+            .to_string(),
+        )?;
+        assert!(!preference_allows_pack_in(&f.dir, "subagents")?);
+        assert!(is_enabled(&f.db, RUN, "glyph")?);
+        assert!(is_ready(&f.db, RUN, "glyph")?);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, Some(digest));
+
+        // A per-run owner disable still overrides the default seal.
+        record_owner_setting(&mut f.db, "glyph", "pack-setting-disable-default", false, 15)?;
+        assert!(!is_enabled(&f.db, RUN, "glyph")?);
+        assert!(!is_ready(&f.db, RUN, "glyph")?);
+        assert_eq!(active_render_digest(&f.db, RUN, "glyph")?, None);
+        Ok(())
     }
 }

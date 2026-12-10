@@ -74,6 +74,33 @@ fn monitor_ids(tx: &Transaction) -> Result<Vec<String>> {
     Ok(crate::monitors::store::list(tx, RUN)?.into_iter().map(|stored| stored.monitor.id).collect())
 }
 
+#[test]
+fn revising_a_stalled_panel_keeps_its_badge_until_the_source_changes() -> Result<()> {
+    let mut j = journal("revise-stalled")?;
+    let tx = j.db.transaction()?;
+    let args = mount("score", "timeline");
+    call(&tx, j.cause, "mount-dynamic", &args)?;
+    tx.execute("UPDATE side_panels_v1 SET stalled_at_seq=?1", [j.cause])?;
+    call(&tx, j.cause, "revise-dynamic", &args)?;
+    let events = facts(&tx, "panel.updated")?;
+    assert_eq!(events[1]["stalled"], true);
+
+    let snapshot = crate::surface::native::WORKSPACE_SCORE_SOURCE;
+    tx.execute(
+        "INSERT INTO surface_sources VALUES(?,?,?,?)",
+        params![RUN, snapshot, r#"{"views":["glyph-status"]}"#, j.cause],
+    )?;
+    let switched = json!({
+        "op":"revise","panel_id":"score","source":snapshot,
+        "view_spec":{"view":"glyph-status","stale_after_ms":STALE_MS}
+    });
+    call(&tx, j.cause, "revise-snapshot", &switched)?;
+    let events = facts(&tx, "panel.updated")?;
+    assert_eq!(events[2]["stalled"], false);
+    assert_eq!(monitor_ids(&tx)?, ["panel.score.shape"]);
+    Ok(())
+}
+
 fn facts(tx: &Transaction, kind: &str) -> Result<Vec<Value>> {
     let mut statement = tx.prepare("SELECT payload FROM events WHERE run=? AND kind=? ORDER BY seq")?;
     let rows = statement.query_map([RUN, kind], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -131,6 +158,59 @@ fn mount_creates_owned_monitors_and_stale_badges_until_fresh_data_then_retire_de
 }
 
 #[test]
+fn owner_unmount_retires_pending_panel_wakes_and_undo_restores_only_the_view() -> Result<()> {
+    let mut journal = journal("owner-unmount")?;
+    let cause = journal.cause;
+    let tx = journal.db.transaction()?;
+    call(&tx, cause, "owner-unmount-panel", &mount("progress", "timeline"))?;
+    tx.commit()?;
+    pass(&mut journal.db, 1_000)?;
+    let stalled_at = 1_000 + ms(STALE_MS)?;
+    pass(&mut journal.db, stalled_at)?;
+    pass(&mut journal.db, stalled_at + 1)?;
+    let pending: String = journal.db.query_row(
+        "SELECT q.id FROM input_queue q JOIN events e ON q.run=e.run AND q.message_seq=e.seq
+         WHERE q.run=? AND e.kind='wake.fired' AND json_extract(e.payload,'$.key')=?",
+        params![RUN, "monitor:panel.progress.stale"],
+        |row| row.get(0),
+    )?;
+    assert!(matches!(crate::input_queue::get(&journal.db, RUN, &pending)?.outcome, engine_core::lifecycle::Input::Queued));
+
+    let revision = crate::surface::view::load(&journal.db, RUN)?.revision;
+    let unmount = serde_json::from_value(json!({
+        "action": "apply", "args": {"expected_revision": revision, "changes": [{"change":"unmount","id":"progress"}]},
+    }))?;
+    crate::surface::view::manage(&mut journal.db, RUN, &unmount)?;
+
+    let tx = journal.db.transaction()?;
+    assert!(monitor_ids(&tx)?.is_empty());
+    assert!(super::mounted(&tx, RUN, "progress")?.is_none());
+    let ended = super::ended_wake_key("progress");
+    let wake_count: i64 = tx.query_row(
+        "SELECT count(*) FROM wakes WHERE run=? AND key=?", params![RUN, ended], |row| row.get(0),
+    )?;
+    assert_eq!(wake_count, 0);
+    assert!(matches!(
+        crate::input_queue::get(&tx, RUN, &pending)?.outcome,
+        engine_core::lifecycle::Input::NotDelivered { .. }
+    ));
+    let observation = crate::journal::append_test_fact(&tx, RUN, "test.data", cause, Empty {})?;
+    tx.execute("UPDATE surface_sources SET seq=? WHERE run=? AND source=?", params![observation, RUN, SOURCE])?;
+    tx.commit()?;
+    pass(&mut journal.db, stalled_at + 2)?;
+    let tx = journal.db.transaction()?;
+    assert!(facts(&tx, "panel.fresh")?.is_empty());
+    tx.commit()?;
+
+    let undo = serde_json::from_value(json!({"action":"undo","args":{"expected_revision":revision + 1}}))?;
+    crate::surface::view::manage(&mut journal.db, RUN, &undo)?;
+    assert_eq!(crate::surface::view::load(&journal.db, RUN)?.layout.mounts.len(), 1);
+    let tx = journal.db.transaction()?;
+    assert!(monitor_ids(&tx)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn mounting_a_mounted_panel_revises_it_in_place() -> Result<()> {
     let mut journal = journal("remount")?;
     let cause = journal.cause;
@@ -156,6 +236,36 @@ fn retiring_an_unknown_panel_is_a_typed_refusal() -> Result<()> {
     let output = call(&tx, cause, "c1", &json!({"op":"retire","panel_id":"nope"}))?;
     assert_eq!(output, json!({"status":"refused","refusal":{"code":"panel_unknown"}}));
     assert!(facts(&tx, "panel.updated")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn panel_unknown_reports_sorted_active_mounted_panel_ids_for_current_run() -> Result<()> {
+    let mut journal = journal("unknown-mounted-ids")?;
+    let cause = journal.cause;
+    let tx = journal.db.transaction()?;
+    call(&tx, cause, "m1", &mount("zeta-panel", "timeline"))?;
+    call(&tx, cause, "m2", &mount("alpha-panel", "timeline"))?;
+    tx.execute("INSERT INTO runs VALUES('other-run')", [])?;
+    tx.execute(
+        "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec,stalled_at_seq) VALUES('other-run','foreign-panel',?,?,?,NULL)",
+        params![ACTOR, SOURCE, r#"{"view":"timeline","stale_after_ms":5000}"#],
+    )?;
+    let expected = json!({"status":"refused","refusal":{"code":"panel_unknown","mounted_panel_ids":["alpha-panel","zeta-panel"]}});
+    let revise_missing = json!({"op":"revise","panel_id":"missing","source":SOURCE,"view_spec":{"view":"timeline","stale_after_ms":STALE_MS}});
+    assert_eq!(call(&tx, cause, "r1", &revise_missing)?, expected);
+    assert_eq!(call(&tx, cause, "d1", &json!({"op":"retire","panel_id":"missing"}))?, expected);
+
+    call(&tx, cause, "ret-a", &json!({"op":"retire","panel_id":"alpha-panel"}))?;
+    assert_eq!(
+        call(&tx, cause, "r2", &revise_missing)?,
+        json!({"status":"refused","refusal":{"code":"panel_unknown","mounted_panel_ids":["zeta-panel"]}})
+    );
+    call(&tx, cause, "ret-z", &json!({"op":"retire","panel_id":"zeta-panel"}))?;
+    assert_eq!(
+        call(&tx, cause, "r3", &revise_missing)?,
+        json!({"status":"refused","refusal":{"code":"panel_unknown"}})
+    );
     Ok(())
 }
 
@@ -372,7 +482,12 @@ fn a_side_mount_is_projected_into_the_glyph_layout_and_retire_removes_it() -> Re
         "UPDATE surface_sources SET registration=?1 WHERE run=?2 AND source=?3",
         params![r#"{"views":["timeline","table"]}"#, RUN, SOURCE],
     )?;
-    call(&tx, cause, "c1", &mount("progress", "timeline"))?;
+    let mut request = mount("progress", "timeline");
+    request["view_spec"]["slot"] = json!("footer");
+    assert_eq!(call(&tx, cause, "bad-slot", &request)?["refusal"]["code"], "side_slot_required");
+    assert_eq!(layout_mounts(&tx)?, json!([]));
+    request["view_spec"]["slot"] = json!("right.bottom");
+    call(&tx, cause, "c1", &request)?;
     let mounts = layout_mounts(&tx)?;
     assert_eq!(mounts.as_array().map(Vec::len), Some(1), "{mounts}");
     assert_eq!(mounts[0]["id"], "progress");
@@ -384,8 +499,39 @@ fn a_side_mount_is_projected_into_the_glyph_layout_and_retire_removes_it() -> Re
     let mounts = layout_mounts(&tx)?;
     assert_eq!(mounts.as_array().map(Vec::len), Some(1), "{mounts}");
     assert_eq!(mounts[0]["view_id"], "table");
+    assert_eq!(mounts[0]["slot"], "right.bottom");
     call(&tx, cause, "c3", &json!({"op":"retire","panel_id":"progress"}))?;
     assert_eq!(layout_mounts(&tx)?, json!([]));
+    Ok(())
+}
+
+#[test]
+fn visualizer_revision_keeps_the_owner_review_on_the_same_source_view() -> Result<()> {
+    use engine_core::view_state::{Change, Manage};
+    let mut journal = journal("owner-review")?;
+    let cause = journal.cause;
+    let tx = journal.db.transaction()?;
+    tx.execute("UPDATE surface_sources SET registration=?1 WHERE run=?2 AND source=?3",
+        params![r#"{"views":["timeline","table"]}"#, RUN, SOURCE])?;
+    call(&tx, cause, "mount", &mount("review", "timeline"))?;
+    tx.commit()?;
+
+    let state = crate::surface::view::load(&journal.db, RUN)?;
+    let mut owner_mount = state.layout.mounts[0].clone();
+    owner_mount.review_criterion = Some(serde_json::from_value(json!("Preserve iron"))?);
+    owner_mount.review_checks = Some(serde_json::from_value(json!({
+        "positive_mean_gain":true, "preserve_achievement":"collect_iron", "positive_ci_lower_bound":false}))?);
+    crate::surface::view::manage(&mut journal.db, RUN, &Manage::Apply {
+        expected_revision: state.revision, changes: vec![Change::Mount { mount: owner_mount.clone() }]})?;
+    let tx = journal.db.transaction()?;
+    call(&tx, cause, "same", &mount("review", "timeline"))?;
+    let revised = crate::surface::view::load(&tx, RUN)?;
+    assert_eq!(revised.layout.mounts[0].review_criterion, owner_mount.review_criterion);
+    assert_eq!(revised.layout.mounts[0].review_checks, owner_mount.review_checks);
+    call(&tx, cause, "different", &mount("review", "table"))?;
+    let changed = crate::surface::view::load(&tx, RUN)?;
+    assert!(changed.layout.mounts[0].review_criterion.is_none());
+    assert!(changed.layout.mounts[0].review_checks.is_none());
     Ok(())
 }
 
@@ -447,6 +593,9 @@ fn a_terminal_campaign_source_is_never_badged_stale() -> Result<()> {
     let cause = journal.cause;
     let tx = journal.db.transaction()?;
     call(&tx, cause, "c1", &mount("progress", "timeline"))?;
+    crate::journal::append_test_fact(&tx, RUN, "view.mounted", cause, json!({
+        "source": SOURCE, "producer_run": "producer"
+    }))?;
     crate::journal::append_test_fact(&tx, RUN, "source.fact", cause, json!({
         "source": SOURCE, "plugin": "glyph", "id": "job-final", "kind": "state",
         "payload": {"run": "producer", "hillclimb": {"lifecycle": "completed"}}}))?;
@@ -457,5 +606,120 @@ fn a_terminal_campaign_source_is_never_badged_stale() -> Result<()> {
     pass(&mut journal.db, stalled_at + 1)?;
     let tx = journal.db.transaction()?;
     assert!(facts(&tx, "panel.stale")?.is_empty(), "a terminal campaign source was badged stale");
+    let fires: i64 = tx.query_row(
+        "SELECT sum(coalesce(json_extract(state,'$.fire_count'),0)) FROM monitors_v1 WHERE run=?1",
+        [RUN], |row| row.get(0),
+    )?;
+    assert_eq!(fires, 0, "a terminal panel changed the Manager digest through monitor fire counts");
+    Ok(())
+}
+
+#[test]
+fn paired_comparison_round_trips_and_invalid_fields_write_nothing() -> Result<()> {
+    use engine_core::view_state::{EpisodeComparison, MaxDrop};
+
+    let mut journal = journal("paired-comparison")?;
+    let cause = journal.cause;
+    let tx = journal.db.transaction()?;
+    let mut request = mount("paired", "timeline");
+    let mut comparison = json!({
+        "title":"Matched returns","rows":["episodes"],"episode":"id",
+        "fields":["before","after"],"references":[]
+    });
+    let older: EpisodeComparison = serde_json::from_value(comparison.clone())?;
+    assert!(older.valid());
+    assert_eq!(serde_json::to_value(older)?, comparison);
+
+    let pair = json!({"baseline":"before","candidate":"after","unit":"pp","max_drop":0.25});
+    for (call_id, field, bad) in [
+        ("same", "candidate", json!("before")),
+        ("unknown", "candidate", json!("unknown")),
+        ("empty-unit", "unit", json!("  ")),
+    ] {
+        comparison["paired"] = pair.clone();
+        comparison["paired"][field] = bad;
+        request["view_spec"]["comparison"] = comparison.clone();
+        assert_eq!(call(&tx, cause, call_id, &request)?["refusal"]["code"], "comparison_invalid");
+    }
+    assert!(facts(&tx, "panel.updated")?.is_empty());
+    assert!(monitor_ids(&tx)?.is_empty());
+    assert_eq!(layout_mounts(&tx)?, json!([]));
+    for invalid in [-1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(MaxDrop::try_from(invalid).is_err());
+    }
+    comparison["paired"] = json!({"baseline":"before","candidate":"after","max_drop":0});
+    let no_unit_spec: EpisodeComparison = serde_json::from_value(comparison.clone())?;
+    assert!(no_unit_spec.valid());
+    assert!(serde_json::to_value(no_unit_spec)?["paired"].get("unit").is_none());
+
+    comparison["paired"] = pair;
+    request["view_spec"]["comparison"] = comparison.clone();
+    call(&tx, cause, "valid", &request)?;
+    assert_eq!(layout_mounts(&tx)?[0]["comparison"], comparison);
+    assert_eq!(facts(&tx, "panel.updated")?[0]["view_spec"]["comparison"], comparison);
+    Ok(())
+}
+
+#[test]
+fn handoff_projection_requires_the_captured_forward_and_unique_current_row() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let tx = db.transaction()?;
+    tx.execute_batch(r#"
+        CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,payload TEXT);
+        CREATE TABLE inbox(run TEXT,seq INTEGER,recipient TEXT,consumed INTEGER);
+        CREATE TABLE surface_fact_heads(run TEXT,source TEXT,kind TEXT,seq INTEGER);
+        INSERT INTO events VALUES
+          ('panel-tools-run',2,'source.fact','{"source":"jobs","kind":"state","payload":{"results":{"rows":[{"id":"E1","score":2,"trace":"E1/trace"}]}}}'),
+          ('panel-tools-run',3,'agent.message','{"from":"advisor","to":"core"}'),
+          ('panel-tools-run',4,'advisor.review.finished','{"schema_version":1,"outcome":"recommend","review_id":"review-a","message_seq":3,"evidence":[{"source":"jobs","seq":2,"record":"E1"}]}'),
+          ('panel-tools-run',5,'agent.message','{"from":"core","to":"visualizer","forward_message_seq":3,"review_seq":4}');
+        INSERT INTO surface_fact_heads VALUES ('panel-tools-run','jobs','state',2);
+        INSERT INTO inbox VALUES ('panel-tools-run',5,'visualizer',6);
+    "#)?;
+    let step = StepContext { run: RUN, identity: IDENTITY, turn: TURN, step: 0, actor: "visualizer", cause: 7 };
+    let spec: super::ViewSpec = serde_json::from_value(json!({
+        "view":"timeline","stale_after_ms":5000,
+        "comparison":{"title":"Rollouts","rows":["state","results","rows"],"episode":"id","fields":["score"],"references":["trace"]}
+    }))?;
+    let source = serde_json::from_value(json!(SOURCE))?;
+    let anchor = super::HandoffAnchor { forwarded_message_seq: 5, producer_seq: 2, record: "E1".into() };
+    let projection = super::handoff_projection(&tx, &step, &source, &spec, &anchor)?
+        .expect("current captured comparison row should qualify");
+    assert_eq!(projection.review_id, "review-a");
+    assert_eq!(projection.message_seq, 3);
+    assert_eq!(projection.producer_seq, 2);
+    assert!(projection.evidence_record.is_none());
+    tx.execute("UPDATE events SET payload=json_set(payload,'$.evidence[0].record','E1/trace') WHERE seq=4", [])?;
+    let projection = super::handoff_projection(&tx, &step, &source, &spec, &anchor)?
+        .expect("uniquely cited receipt should bind its episode");
+    assert_eq!(projection.record, "E1");
+    assert_eq!(projection.evidence_record.as_deref(), Some("E1/trace"));
+
+    let mut unscoped = spec.clone();
+    unscoped.comparison.as_mut().expect("fixture is a comparison").rows[0] = "evaluation".into();
+    assert!(super::handoff_projection(&tx, &step, &source, &unscoped, &anchor)?.is_none());
+    unscoped.comparison.as_mut().expect("fixture is a comparison").rows.remove(0);
+    assert!(super::handoff_projection(&tx, &step, &source, &unscoped, &anchor)?.is_none());
+
+    let wrong_source = serde_json::from_value(json!("foreign"))?;
+    assert!(super::handoff_projection(&tx, &step, &wrong_source, &spec, &anchor)?.is_none());
+    let wrong_record = super::HandoffAnchor { record: "E2".into(), ..anchor };
+    assert!(super::handoff_projection(&tx, &step, &source, &spec, &wrong_record)?.is_none());
+    let anchor = super::HandoffAnchor { record: "E1".into(), ..wrong_record };
+    let comparison = spec.comparison.as_ref().expect("fixture is a comparison");
+    let citations = [super::HandoffCitation { source: SOURCE.into(), seq: 2, record: "E1/trace".into() }];
+    assert!(super::comparison_citation(
+        &json!({"results":{"rows":[{"id":"E1","trace":"E1/trace"},{"id":"E2","trace":"E1/trace"}]}}),
+        "state", comparison, "E1", &citations,
+    ).is_none());
+    assert!(super::comparison_citation(
+        &json!({"results":{"rows":[{"id":"E1","trace":"E1/trace"},{"id":"E1"}]}}),
+        "state", comparison, "E1", &citations,
+    ).is_none());
+    tx.execute("UPDATE inbox SET consumed=NULL", [])?;
+    assert!(super::handoff_projection(&tx, &step, &source, &spec, &anchor)?.is_none());
+    tx.execute("UPDATE inbox SET consumed=6", [])?;
+    tx.execute("UPDATE surface_fact_heads SET seq=8", [])?;
+    assert!(super::handoff_projection(&tx, &step, &source, &spec, &anchor)?.is_none());
     Ok(())
 }

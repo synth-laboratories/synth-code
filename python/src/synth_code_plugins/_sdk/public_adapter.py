@@ -15,11 +15,20 @@ from .render_wire import decode_render_reply
 
 __all__ = ["decode_render_reply", "load_public", "owner", "scoped_render_pack"]
 
+_ADAPTER_TIMEOUT_SECONDS = 3
+# Each description and feed sample starts a cold sandbox; a sample also
+# waits for the native fold. Rendering keeps its interactive deadline.
+_GLYPH_FEED_TIMEOUT_SECONDS = 10
+_GLYPH_FEED_VERBS = frozenset({"describe", "sample"})
+
 owner = ContextVar("pack_owner", default=None)
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pack-render")
 
 
 def _invoke(name, verb, args, *, permissions=(), read_paths=()):
+    timeout = _ADAPTER_TIMEOUT_SECONDS
+    if name == "glyph" and verb in _GLYPH_FEED_VERBS:
+        timeout = _GLYPH_FEED_TIMEOUT_SECONDS
     with tempfile.TemporaryDirectory(prefix="pack-view-") as scratch:
         return invoke_backend(
             Path(sys.executable),
@@ -28,7 +37,7 @@ def _invoke(name, verb, args, *, permissions=(), read_paths=()):
             Path(scratch),
             permissions,
             {"version": 1, "pack": name, "verb": verb, "arguments": args},
-            timeout=3,
+            timeout=timeout,
             read_paths=read_paths,
         )
 
@@ -49,6 +58,10 @@ def _render_arguments(view, fact, live, context):
         "rows": context.rows,
         "selected": context.selected_key,
         "tier_columns": tier_width(context),
+        **({"review_checks": context.review_checks}
+           if view in {"glyph-job", "glyph-evidence"} and getattr(context, "review_checks", None) else {}),
+        **({"review_criterion": context.review_criterion}
+           if view in {"glyph-job", "glyph-evidence"} and getattr(context, "review_criterion", None) else {}),
     }
 
 
@@ -109,7 +122,14 @@ def _unsupported(*_args):
 def load_public(name):
     import json
 
+    from synth_code.default_pack_seals import read_default_on_seal
     from synth_code.plugin_commands import _latest
+    from synth_code.side_agents_preference import (
+        SideAgentsPreferenceError,
+        default_manifest_activation,
+        preference_state_dir_for,
+        resolve_pack_activation,
+    )
 
     from .backend_environment import bundled_backend, verified_environment
 
@@ -120,17 +140,29 @@ def load_public(name):
     if client.viewer is not None:
         return None
     previous = _latest(client, name)
-    if not previous:
-        return None
-    grant = json.loads(previous["content"])
-    if not grant.get("enabled"):
-        return None
-    backend = bundled_backend(name)
-    if grant.get("digest") != backend.digest:
-        raise BackendRefused("plugin_approval_invalid", "activate", "backend_changed")
-    if not verified_environment(
-        backend, Path.home() / ".synth-code" / "plugins" / "envs"
-    ):
+    envs_root = Path.home() / ".synth-code" / "plugins" / "envs"
+    if previous:
+        grant = json.loads(previous["content"])
+        if not grant.get("enabled"):
+            return None
+        backend = bundled_backend(name)
+        if grant.get("digest") != backend.digest:
+            raise BackendRefused("plugin_approval_invalid", "activate", "backend_changed")
+    else:
+        try:
+            pref_dir = preference_state_dir_for(client.state)
+            enabled = resolve_pack_activation(name, default_manifest_activation(name), state_dir=pref_dir)
+        except SideAgentsPreferenceError as error:
+            raise BackendRefused(error.code, "activate", error.detail) from error
+        if not enabled:
+            return None
+        seal_entry = read_default_on_seal(client.state, name)
+        if seal_entry is None or seal_entry["status"] != "sealed":
+            return None
+        backend = bundled_backend(name)
+        if seal_entry["digest"] != backend.digest:
+            return None
+    if not verified_environment(backend, envs_root):
         return None
     description = _invoke(name, "describe", {})
     from functools import partial
@@ -141,6 +173,21 @@ def load_public(name):
 
     def require_grant():
         current = _latest(client, name)
+        if previous is None:
+            if current is not None:
+                raise BackendRefused("plugin_disabled", "dispatch", "activation_changed")
+            try:
+                still_enabled = resolve_pack_activation(
+                    name,
+                    default_manifest_activation(name),
+                    state_dir=preference_state_dir_for(client.state),
+                )
+            except SideAgentsPreferenceError as error:
+                raise BackendRefused(error.code, "dispatch", error.detail) from error
+            seal_now = read_default_on_seal(client.state, name)
+            if not still_enabled or seal_now != {"status": "sealed", "digest": backend.digest}:
+                raise BackendRefused("plugin_disabled", "dispatch", "activation_changed")
+            return
         if (
             not current
             or current.get("content") != previous.get("content")

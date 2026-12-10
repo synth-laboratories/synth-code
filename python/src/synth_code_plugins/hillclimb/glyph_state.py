@@ -14,7 +14,7 @@ from synth_code_plugins._sdk.records import COUNT, NUMBER, record, sequence, tex
 
 from .operator_snapshot import read_snapshot
 
-__all__ = ["OPERATOR_SCHEMA", "STATE_SCHEMA", "follow", "project_state"]
+__all__ = ["OPERATOR_SCHEMA", "STATE_SCHEMA", "follow", "project_state", "publish_fact"]
 
 _ROWS = {
     "pareto": ("policy", "score", "parent"),
@@ -68,6 +68,7 @@ OPERATOR_SCHEMA = record(
     ("run",),
     run=text(128),
     status=text(32),
+    watermark=COUNT,
     project=sequence(
         record(("name", "status"), name=text(256), status=text(32)),
         _LIMIT,
@@ -86,6 +87,9 @@ OPERATOR_SCHEMA = record(
             project=text(256),
             status=text(32),
             reply_action=text(128),
+            limit_event_id=text(36),
+            event_id=text(36),
+            reply_event_ids=sequence(text(36), 4),
         ),
         _LIMIT,
     ),
@@ -102,6 +106,23 @@ OPERATOR_SCHEMA = record(
             budget=NUMBER,
             forecast=NUMBER,
             forecast_text=text(64),
+        ),
+        _LIMIT,
+    ),
+    limit_decision=sequence(
+        record(
+            ("event_id", "project_id", "project", "scope", "action", "observed"),
+            event_id=text(36),
+            project_id=text(128),
+            project=text(256),
+            scope=text(32),
+            action=text(8),
+            observed=NUMBER,
+            meter=text(128),
+            unit=text(32),
+            budget=NUMBER,
+            source=text(32),
+            reset_at=text(64),
         ),
         _LIMIT,
     ),
@@ -167,12 +188,20 @@ def project_state(fold: dict) -> dict:
     return state
 
 
-def _publish_fact(source, payload: dict) -> None:
+def publish_fact(source, payload: dict) -> None:
+    """Publish ``payload`` as the source's latest fact unless the gateway already holds it."""
     latest = source.gateway.send("source.snapshot", source=source.identity).get("facts", {})
     fact = latest.get("state", {}).get("fact", {})
-    if fact.get("payload") != payload:
-        digest = sha256(json.dumps([fact.get("id"), payload], sort_keys=True).encode()).hexdigest()
-        source.fact(f"{source.job_key}-{digest[:32]}", payload)
+    previous = fact.get("payload")
+    if previous == payload:
+        return
+    if isinstance(previous, dict) and previous.get("status") == payload.get("status") == "recorded":
+        prior = previous.get("watermark")
+        next_watermark = payload.get("watermark")
+        if prior is not None and (next_watermark is None or next_watermark <= prior):
+            raise ValueError("Hillclimb operator snapshot is stale or conflicts with its watermark")
+    digest = sha256(json.dumps([fact.get("id"), payload], sort_keys=True).encode()).hexdigest()
+    source.fact(f"{source.job_key}-{digest[:32]}", payload)
 
 
 def follow(source, endpoint: str | None) -> None:
@@ -181,7 +210,7 @@ def follow(source, endpoint: str | None) -> None:
     path = Path(endpoint).resolve(strict=True)
     if source.spec.id == "hillclimb-operator" and (snapshot := read_snapshot(path)) is not None:
         source.bind_job(snapshot["run"], {"run": snapshot["run"]})
-        _publish_fact(source, snapshot)
+        publish_fact(source, snapshot)
         source.health(Health.STALE)
         return
     previous = None
@@ -200,7 +229,7 @@ def follow(source, endpoint: str | None) -> None:
         elif previous["run"] != run_id:
             raise ValueError("Glyph source changed its Hillclimb run identity")
         if payload != previous:
-            _publish_fact(source, payload)
+            publish_fact(source, payload)
             source.update(payload)
             previous = payload
         if payload["status"] in {"completed", "failed", "cancelled"}:

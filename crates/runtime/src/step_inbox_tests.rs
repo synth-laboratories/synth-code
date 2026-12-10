@@ -120,6 +120,15 @@ async fn steer_queued_during_step_two_reaches_step_three_once() -> Result<()> {
         scalar(&journal.db, "SELECT requested_seq FROM turn_steps WHERE run=? AND step=2")?
     );
     assert_eq!(turn_start_mail(&journal.db)?, "[]");
+    locked(&journal.db, |db| {
+        queue(db, "advisor", "new recommendation still pending")?;
+        let tx = db.transaction()?;
+        let core = NodeActor { run: RUN, id: "core" };
+        let prior = serde_json::to_value(core.last_answered_advice(&tx)?)?;
+        assert_eq!(prior["message"], STEER);
+        assert!(prior["event"].as_i64().is_some());
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -347,5 +356,47 @@ async fn side_turn_leaves_its_inbox_for_turn_start() -> Result<()> {
     assert!(adapter.requests.iter().all(|(_, body)| !body.contains(STEER)));
     assert_eq!(scalar(&journal.db, "SELECT count(*) FROM turn_step_inbox WHERE run=?")?, 0);
     assert_eq!(occurrences(&turn_start_mail(&journal.db)?, STEER), 1);
+    Ok(())
+}
+
+/// A requested Core step may have consumed a row before any provider answered.
+#[tokio::test]
+async fn manager_machinery_mail_requires_the_answered_core_step() -> Result<()> {
+    for healthy in [false, true] {
+        let journal = journal(if healthy { "manager-mail-control" } else { "manager-mail-fault" })?;
+        let delivered = "Alternate decision input: verify the paired rollout.";
+        let user = user()?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let mut adapter = SteerAdapter::new(&journal.db, 2);
+        adapter.queue_at.push((0, "advisor".into(), delivered.into()));
+        adapter.fail_at = (!healthy).then_some(1);
+        let outcome = drive(&journal.db, &registry, &turn(&journal, &user), &mut adapter).await;
+        assert_eq!(outcome.is_ok(), healthy);
+        assert!(!adapter.request(0).contains(delivered));
+        assert!(adapter.request(1).contains(delivered));
+        locked(&journal.db, |db| {
+            let tx = db.transaction()?;
+            let (message, consumed): (i64, i64) = tx.query_row(
+                "SELECT seq,consumed FROM inbox WHERE run=? AND recipient=? AND message=?",
+                rusqlite::params![RUN, "core", delivered],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let answered: Option<i64> = tx.query_row(
+                "SELECT answered_seq FROM turn_steps WHERE run=? AND requested_seq=?",
+                rusqlite::params![RUN, consumed],
+                |row| row.get(0),
+            )?;
+            assert_eq!(answered.is_some(), healthy);
+            let actor = NodeActor { run: RUN, id: "core" };
+            let readback = serde_json::to_value(actor.last_answered_advice(&tx)?)?;
+            if healthy {
+                assert_eq!(readback["message"], delivered);
+                assert_eq!(readback["event"], message);
+            } else {
+                assert!(readback.is_null());
+            }
+            Ok(())
+        })?;
+    }
     Ok(())
 }

@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.0.4 (2026-12-10)
+
+Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
+
+### Default-on side agents and provider routing
+
+- Side agents (**Manager**, **Advisor**, and **Visualizer**) are now enabled by default and run on **Inkling** through your Synth plan (`/login synth`), with **GPT** through your ChatGPT sign-in (`/login codex`) also supported for core, side, or both roles (`/providers set synth|codex core|side|both`, `/model`). Manage the preference from the CLI with `synth-code side-agents status|on|off`.
+- Added standalone side-agent MCP and draft verification. Use an explicit review run, such as `synth-code --run review-draft serve-mcp` or `synth-code --run verify-draft-example verify-draft REQUEST.json`.
+
+### Bundled plugin packs and TracePress diagnosis
+
+- Added **`tracepress`**, **`dspy`**, and **`gepa-ai`** (with pure-Python `synth_code.gepa_ai_state` and `synth_code.gepa_ai_trace` producer helpers) to the public export alongside `containers`, `core`, `glyph`, `harbor`, `hillclimb`, `jobs`, `pressure`, `subagents`, and `tanha`.
+- TracePress raw-journal normalization now inspects nested `source.fact` verification rows (including `heldout-verification` and `row_identity`-indexed measurements) to catch omitted `candidate_reward` entries, explicit row errors, and paired reward regressions with exact `open-step` references and exemptions for complete or in-progress rows.
+- Removed the unused beta-only `build_lane` permission from Hillclimb's exported `plugin.toml`.
+
+### Memory, research records, walkthroughs, and hosted artifacts
+
+- Shipped local scoped memory (`synth-code memory`, `pressure`, and `tanha` packs), workspace research records, and structured finished-result walkthroughs.
+- Shipped hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`, `archive-artifact`, `restore-artifact`).
+- Shipped saved Temper review workflows (`synth-code review-workflow`, `synth-code review-selection`) and kept local resource review (pause and dispute) available on the public edition.
+
+### Glyph views, Rex Lua, MCP and runtime hygiene
+
+- MCP owner connections can discover and inspect Glyph Studio panels from the same workspace, run and state directory. An explicit socket selection is available via `--glyph-panel`.
+- Enabled Glyph autoresearch views (`ar-single`, `ar-swarm`) alongside evaluation, optimizer, and evidence inspection views (targeting `synth-glyph` 0.0.5).
+- Documented workspace customization in [Customize](docs/CUSTOMIZE.md), covering profiles, `AGENTS.md`, provider routing, MCP, playbooks, compiled limits, and Rex Lua setup for macOS desktop status and resume.
+- Added automatic idle exit for detached workspace runtimes. Inspect them with `synth-code runtimes`, or stop a single workspace with `synth-code runtimes stop --workspace "$PWD"`. Stop idle runtimes with `synth-code runtimes stop --idle`, or all runtimes with no work in flight using `synth-code runtimes stop --all`. Add `--force` to include active work.
+
+- Added the DSPy and gepa-ai agent skills, their operator guides, and the TracePress guide. Core can request owner approval to run a confined Python script and read its results.
+
+### Not in public 0.0.4
+
+- **Synth Index**, hosted cloud swarm commands (`swarm-start`, `swarm-file`, `swarm-result`), and MCP approval grants remain outside the public 0.0.4 build (deferred to later releases / beta-only).
+
 ## 0.0.3 (2026-12-08)
 
 ### Side agents: Manager, Advisor and Visualizer (optional, off by default)
@@ -57,7 +91,7 @@
 - Memory (`synth-code memory` and the `pressure` and `tanha` packs) and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`). In 0.0.3 these commands are not in help and are refused with `edition_unavailable`.
 - Standalone `gepa-ai` panels, and the Hillclimb AR-single and AR-swarm views.
 - Advisor monitors on any source through approved probes.
-- Index.
+- Index (planned for a later release).
 
 ## 0.0.2 (2026-12-05)
 
@@ -65,7 +99,6 @@
 - Glyph views and skills, with optional bundled Harbor and Hillclimb views.
 - Rex panel integration on macOS, including source navigation from the transcript.
 - Known macOS Rex limitation (builds 2275, 2304 and 2308). Command-click on a tool link opens the macOS URL handler. Use an in-pane click, or select the tool with Ctrl+N and press Enter, `f` or `F`.
-- Hosted artifacts are planned for 0.0.3 and Index for 0.0.4.
 
 ### Fixes
 
@@ -100,5 +133,5 @@
 
 Multi-agent work is not in 0.0.1. Hosted artifacts and Index are also not in 0.0.1; their commands are refused with `edition_unavailable`.
 
-- 0.0.3: hosted artifacts — publishing, sharing and unsharing.
-- 0.0.4: Index.
+- 0.0.4: hosted artifacts — publishing, sharing and unsharing.
+- Later release: Index.

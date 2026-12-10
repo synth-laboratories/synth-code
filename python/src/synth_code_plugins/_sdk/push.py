@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+from .backend_process import BackendRefused
 from .contracts import Health, JsonObject
 from .job_binding import JobAnchor
 from .pack import Pack, SourcePublisher
@@ -30,6 +31,10 @@ def publish(
         adapter(source, endpoint)
     except KeyboardInterrupt:
         source.health(Health.STALE)
+    except BackendRefused:
+        if source.last_health is not Health.IN_DOUBT:
+            source.health(Health.ERROR)
+        raise
     except (OSError, ValueError, TypeError, KeyError):
         source.health(Health.ERROR)
         raise

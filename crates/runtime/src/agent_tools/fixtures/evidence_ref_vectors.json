@@ -1,0 +1,138 @@
+{
+ "valid": [
+  {
+   "text": "failed eval hc://01a2c0de-6486-7000-8000-00000000c0de/glyph.ndjson#seq=14@9000:abababababababababababababababababababababababababababababababab.",
+   "refs": [
+    {
+     "run": "01a2c0de-6486-7000-8000-00000000c0de",
+     "source": "glyph",
+     "locator": {
+      "kind": "seq",
+      "value": 14
+     },
+     "revision": {
+      "bytes": 9000,
+      "sha256": "abababababababababababababababababababababababababababababababab"
+     }
+    }
+   ]
+  },
+  {
+   "text": "see hc://run_1/research_log.jsonl#L4@0:abababababababababababababababababababababababababababababababab, and hc://b77/receipts.json#candidate=2@120:abababababababababababababababababababababababababababababababab",
+   "refs": [
+    {
+     "run": "run_1",
+     "source": "research_log",
+     "locator": {
+      "kind": "line",
+      "value": 4
+     },
+     "revision": {
+      "bytes": 0,
+      "sha256": "abababababababababababababababababababababababababababababababab"
+     }
+    },
+    {
+     "run": "b77",
+     "source": "receipts",
+     "locator": {
+      "kind": "candidate",
+      "value": "2"
+     },
+     "revision": {
+      "bytes": 120,
+      "sha256": "abababababababababababababababababababababababababababababababab"
+     }
+    }
+   ]
+  },
+  {
+   "text": "(hc://r/receipts.json#candidate=sha256:fa11ed00cand2222@5:abababababababababababababababababababababababababababababababab)",
+   "refs": [
+    {
+     "run": "r",
+     "source": "receipts",
+     "locator": {
+      "kind": "candidate",
+      "value": "sha256:fa11ed00cand2222"
+     },
+     "revision": {
+      "bytes": 5,
+      "sha256": "abababababababababababababababababababababababababababababababab"
+     }
+    }
+   ]
+  },
+  {
+   "text": "best hc://gepa-ai:77:3f160c295000/receipts.json#candidate=2@120:abababababababababababababababababababababababababababababababab",
+   "refs": [
+    {
+     "run": "gepa-ai:77:3f160c295000",
+     "source": "receipts",
+     "locator": {
+      "kind": "candidate",
+      "value": "2"
+     },
+     "revision": {
+      "bytes": 120,
+      "sha256": "abababababababababababababababababababababababababababababababab"
+     }
+    }
+   ]
+  },
+  {
+   "text": "no citations here",
+   "refs": []
+  }
+ ],
+ "invalid": [
+  {
+   "text": "hc://r/research_log.jsonl#L4",
+   "code": "ref_shape_invalid"
+  },
+  {
+   "text": "hc://r/notes.txt#L4@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_source_unknown"
+  },
+  {
+   "text": "hc://r/research_log.jsonl#L0@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_locator_invalid"
+  },
+  {
+   "text": "hc://r/research_log.jsonl#seq=4@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_locator_invalid"
+  },
+  {
+   "text": "hc://r/glyph.ndjson#seq=014@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_locator_invalid"
+  },
+  {
+   "text": "hc://r/glyph.ndjson#seq=14@1:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+   "code": "ref_revision_invalid"
+  },
+  {
+   "text": "hc://r/glyph.ndjson#seq=14@01:abababababababababababababababababababababababababababababababab",
+   "code": "ref_revision_invalid"
+  },
+  {
+   "text": "hc://r$/glyph.ndjson#seq=14@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_shape_invalid"
+  },
+  {
+   "text": "hc://r!x/glyph.ndjson#seq=14@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_shape_invalid"
+  },
+  {
+   "text": "hc:///glyph.ndjson#seq=14@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_run_invalid"
+  },
+  {
+   "text": "hc://r/glyph.ndjson#seq=1@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=2@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=3@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=4@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=5@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=6@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=7@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=8@1:abababababababababababababababababababababababababababababababab hc://r/glyph.ndjson#seq=9@1:abababababababababababababababababababababababababababababababab",
+   "code": "refs_too_many"
+  },
+  {
+   "text": "hc://run/x/glyph.ndjson#seq=14@1:abababababababababababababababababababababababababababababababab",
+   "code": "ref_source_unknown"
+  }
+ ]
+}

@@ -21,11 +21,24 @@ from .registry import workspace
 
 def run(argv: list[str], stdin: str, ctx: Context | None = None) -> str:
     parser = argparse.ArgumentParser(prog="synth_code.mcp_host")
-    parser.add_argument("op", choices=sorted(OPS))
+    parser.add_argument("op", choices=sorted((*OPS, "serve-broker")))
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--role")
+    parser.add_argument("--via-broker", type=Path, default=None, help="Forward op to a running MCP broker Unix socket")
+    parser.add_argument("--socket", type=Path, default=None, help="Unix socket path for serve-broker")
+    parser.add_argument("--idle-seconds", type=float, default=None, help="Idle timeout for serve-broker")
     args = parser.parse_args(argv)
     try:
+        if args.op == "serve-broker":
+            import asyncio
+
+            from .broker import serve_broker
+
+            if args.socket is None:
+                raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "serve-broker requires --socket")
+            resolved_home = ctx.home if ctx is not None else None
+            asyncio.run(serve_broker(args.socket, home=resolved_home, idle_timeout=args.idle_seconds))
+            return json.dumps({"ok": True, "socket": str(args.socket), "stopped": True}, ensure_ascii=True, sort_keys=True)
         if len(stdin.encode()) > LIMITS.mcp_host_stdin_bytes_max:
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "request over mcp_host_stdin_bytes_max")
         try:
@@ -34,9 +47,14 @@ def run(argv: list[str], stdin: str, ctx: Context | None = None) -> str:
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"request is not JSON: {error}") from None
         if not isinstance(request, dict):
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "request must be a JSON object")
-        ctx = ctx or Context()
-        ctx.workspace = workspace(args.workspace, args.role)
-        response = anyio.run(OPS[args.op], ctx, request)
+        if args.via_broker is not None:
+            from .broker import call_broker
+
+            response = call_broker(args.via_broker, args.op, request, workspace=args.workspace, role=args.role)
+        else:
+            ctx = ctx or Context()
+            ctx.workspace = workspace(args.workspace, args.role)
+            response = anyio.run(OPS[args.op], ctx, request)
     except McpRefusal as refusal:
         response = refusal.payload()
     text = redact(json.dumps(response, ensure_ascii=True, sort_keys=True))

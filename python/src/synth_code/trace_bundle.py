@@ -63,11 +63,13 @@ class EventClass(Enum):
     EFFECT = "effect"
     AGENT_MESSAGE = "agent_message"
     ADVICE = "advice"
+    PANEL = "panel"
     UNCLASSIFIED = "unclassified"
 
 
 # Add a new journal kind here (one row) when its lane lands.
 _EXACT: dict[str, EventClass] = {
+    "panel.updated": EventClass.PANEL,
     "agent.message": EventClass.AGENT_MESSAGE,
     "agent.message_refused": EventClass.AGENT_MESSAGE,
     "message.completed": EventClass.MESSAGE,

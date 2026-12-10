@@ -4,7 +4,7 @@
 use super::store::{self, Approval};
 use crate::profile_agents::{ToolCatalog, store as profiles};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRegistry, ToolSurface};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, Transaction, params};
 use std::path::PathBuf;
 
@@ -126,9 +126,11 @@ fn probe_monitor_is_an_approval_and_approval_stores_it() -> Result<()> {
         bail!("approved probe stored");
     };
     assert_eq!((stored.approval, stored.monitor.owner_role.as_str()), (Approval::Approved, "manager"));
-    // Named absence: an approved probe is not observable yet, so the ticker never fires it.
+    // No `binding` row in this test journal: approved probe fails closed (`probe_workspace_unbound`)
+    // without spawning or firing a wake.
     crate::wakes::ticker::journal_pass(&tx, 1_000)?;
     assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 0);
+    assert_eq!(count(&tx, super::facts::MONITOR_PROBE_REFUSED)?, 1);
     Ok(())
 }
 
@@ -330,4 +332,326 @@ fn core_receives_and_dispatches_monitor_tools_on_every_surface_even_with_subagen
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+#[test]
+fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result<()> {
+    let mut journal = journal("advisor-probe-e2e")?;
+    let ws = journal.dir.join("workspace");
+    std::fs::create_dir_all(ws.join("scripts"))?;
+    let script_path = ws.join("scripts/watch_queue.sh");
+    std::fs::write(
+        &script_path,
+        "cat queue.json\n",
+    )?;
+    let queue_path = ws.join("queue.json");
+    std::fs::write(
+        &queue_path,
+        r#"{"status":"running","fields":{"queue_depth":null,"ready":0.0},"evidence_ref":"probe://queue/rev@1:aaaa"}"#,
+    )?;
+    {
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [ws.to_string_lossy().as_ref()])?;
+        tx.commit()?;
+    }
+
+    let changed_spec = r#"{"source":{"type":"probe","command":"sh scripts/watch_queue.sh"},"condition":{"type":"changed"},
+        "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
+        "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+    let floor_spec = r#"{"source":{"type":"probe","command":"sh scripts/watch_queue.sh"},
+        "condition":{"type":"threshold","field":"queue_depth","op":"lt","value":0.1},
+        "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
+        "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+
+    let (eff_changed, dig_changed, eff_floor, dig_floor) = {
+        let tx = journal.db.transaction()?;
+        let ToolDispatch::AwaitingApproval { effect_id: e1, digest: d1 } =
+            dispatch(&tx, "advisor", journal.cause, "p-c1", "monitor_create", &args("queue-changed", changed_spec))?
+        else {
+            bail!("changed probe did not await approval");
+        };
+        let ToolDispatch::AwaitingApproval { effect_id: e2, digest: d2 } =
+            dispatch(&tx, "advisor", journal.cause, "p-c2", "monitor_create", &args("queue-floor", floor_spec))?
+        else {
+            bail!("floor probe did not await approval");
+        };
+        let body: String = tx.query_row("SELECT body FROM effects WHERE run=? AND id=?", [RUN, e1.as_str()], |r| r.get(0))?;
+        let parsed: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(parsed["script_path"], "scripts/watch_queue.sh");
+        assert!(parsed["script_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        // Before approval: ticker runs nothing and fires nothing.
+        crate::wakes::ticker::journal_pass(&tx, 1_000)?;
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 0);
+        tx.commit()?;
+        (e1, d1, e2, d2)
+    };
+
+    approve_and_deliver(&mut journal, &eff_changed, &dig_changed)?;
+    approve_and_deliver(&mut journal, &eff_floor, &dig_floor)?;
+
+    {
+        let tx = journal.db.transaction()?;
+        assert!(store::load_probe_pin(&tx, RUN, "queue-changed")?.is_some());
+        // Pass 1 (baseline): `changed` establishes baseline; `queue_depth: null` must NOT trigger `< 0.1`.
+        crate::wakes::ticker::journal_pass(&tx, 10_000)?;
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 0);
+        // Pass 2 (unchanged digest after interval): silence invariant.
+        crate::wakes::ticker::journal_pass(&tx, 15_000)?;
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 0);
+        tx.commit()?;
+    }
+
+    // Mutate the arbitrary watched source (not the probe script): both monitors fire once.
+    std::fs::write(
+        &queue_path,
+        r#"{"status":"running","fields":{"queue_depth":0.05,"pending":null},"evidence_ref":"probe://queue/rev@2:bbbb"}"#,
+    )?;
+    {
+        let tx = journal.db.transaction()?;
+        let pass = crate::wakes::ticker::journal_pass(&tx, 20_000)?;
+        assert_eq!(pass.fired.len(), 2, "{:?}", pass.fired);
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 2);
+        let payload: String = tx.query_row(
+            "SELECT payload FROM events WHERE run=? AND kind='monitor.fired' ORDER BY seq DESC LIMIT 1",
+            [RUN],
+            |r| r.get(0),
+        )?;
+        let fired_json: serde_json::Value = serde_json::from_str(&payload)?;
+        assert_eq!(fired_json["evidence_ref"], "probe://queue/rev@2:bbbb");
+        assert_eq!(fired_json["unavailable_fields"]["pending"], "null");
+        // Verify queued wake for advisor carries judge context just like built-in Hillclimb monitors.
+        let text: String = tx.query_row(
+            "SELECT json_extract(entry,'$.submission.parts[0].text') FROM input_queue WHERE run=? AND target='advisor' ORDER BY rowid DESC LIMIT 1",
+            [RUN],
+            |r| r.get(0),
+        )?;
+        let parsed_text: serde_json::Value = serde_json::from_str(&text)?;
+        assert!(parsed_text.get("wake").is_some(), "missing wake in {parsed_text}");
+        assert!(parsed_text.get("judge").is_some(), "advisor probe wake missing judge context: {parsed_text}");
+
+        // Pass 4 (same digest after interval): ZERO duplicate wakes on both `changed` and `threshold`.
+        let quiet = crate::wakes::ticker::journal_pass(&tx, 25_000)?;
+        assert!(quiet.fired.is_empty(), "unchanged probe digest re-fired: {:?}", quiet.fired);
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 2);
+        tx.commit()?;
+    }
+
+    // Tamper the probe script after approval: refused fail-closed, never fires.
+    std::fs::write(&script_path, "printf '%s' '{\"fields\":{\"queue_depth\":0.01}}'\n")?;
+    {
+        let tx = journal.db.transaction()?;
+        let after_tamper = crate::wakes::ticker::journal_pass(&tx, 30_000)?;
+        assert!(after_tamper.fired.is_empty());
+        assert_eq!(count(&tx, super::facts::MONITOR_PROBE_REFUSED)?, 2);
+        let err_payload: String = tx.query_row(
+            "SELECT payload FROM events WHERE run=? AND kind='monitor.probe.refused' LIMIT 1",
+            [RUN],
+            |r| r.get(0),
+        )?;
+        assert!(err_payload.contains("probe_digest_mismatch"), "{err_payload}");
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn script_tampered_between_proposal_and_approval_is_refused_at_delivery() -> Result<()> {
+    let mut journal = journal("pre-approve-tamper")?;
+    let ws = journal.dir.join("workspace");
+    std::fs::create_dir_all(&ws)?;
+    let script = ws.join("probe.py");
+    std::fs::write(&script, "print('{\"status\":\"running\"}')\n")?;
+    let spec = r#"{"source":{"type":"probe","command":"python3 probe.py"},"condition":{"type":"changed"},
+        "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
+        "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+    let (effect, digest) = {
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [ws.to_string_lossy().as_ref()])?;
+        let ToolDispatch::AwaitingApproval { effect_id, digest } =
+            dispatch(&tx, "advisor", journal.cause, "t1", "monitor_create", &args("p-tamper", spec))?
+        else {
+            bail!("expected awaiting approval");
+        };
+        tx.commit()?;
+        (effect_id, digest)
+    };
+    // Modify script before delivery.
+    std::fs::write(&script, "print('{\"status\":\"failed\"}')\n")?;
+    approve_and_deliver(&mut journal, &effect, &digest)?;
+    let tx = journal.db.transaction()?;
+    assert_eq!(effect_phase(&tx, &effect)?, "refused");
+    assert!(store::load(&tx, RUN, "p-tamper")?.is_none());
+    assert!(store::load_probe_pin(&tx, RUN, "p-tamper")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn probe_expiry_after_fire_run_scoped_and_pinned_match_hillclimb_parity() -> Result<()> {
+    let mut journal = journal("probe-expiry")?;
+    let ws = journal.dir.join("workspace");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::write(ws.join("done.json"), r#"{"status":"finished"}"#)?;
+    {
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [ws.to_string_lossy().as_ref()])?;
+        let mk = |id: &str, expires: &str, retention: &str| -> Result<super::model::Monitor> {
+            let raw = format!(
+                r#"{{"source":{{"type":"probe","command":"cat done.json"}},"condition":{{"type":"finished"}},
+                "every":{{"type":"interval","ms":1000}},"debounce_ms":0,"cooldown_ms":0,
+                "on_fire":{{"badge":{{"type":"none"}}}},"expires":{expires},"retention":"{retention}"}}"#
+            );
+            Ok(super::model::Monitor { id: id.into(), owner_role: "advisor".into(), spec: serde_json::from_str(&raw)? })
+        };
+        for m in [
+            mk("once", r#"{"type":"after_fire"}"#, "run_scoped")?,
+            mk("scoped", r#"{"type":"run_end"}"#, "run_scoped")?,
+            mk("pinned", r#"{"type":"run_end"}"#, "pinned")?,
+        ] {
+            let _ = store::create(&tx, RUN, &m)?;
+            store::approve(&tx, RUN, &m.id)?.map_err(|r| anyhow::anyhow!("{r:?}"))?;
+        }
+        let p1 = crate::wakes::ticker::journal_pass(&tx, 1_000)?;
+        assert_eq!(p1.fired.len(), 3);
+        // Next tick expires `once` and deletes its pin without re-firing any monitor.
+        let p2 = crate::wakes::ticker::journal_pass(&tx, 2_000)?;
+        assert!(p2.fired.is_empty());
+        assert!(store::load(&tx, RUN, "once")?.is_none());
+        assert!(store::load_probe_pin(&tx, RUN, "once")?.is_none());
+        // Updating `pinned` with a different probe command revokes approval & deletes old pin.
+        let updated_spec: super::model::MonitorSpec = serde_json::from_str(
+            r#"{"source":{"type":"probe","command":"cat other.json"},"condition":{"type":"finished"},
+            "every":{"type":"interval","ms":1000},"debounce_ms":0,"cooldown_ms":0,
+            "on_fire":{"badge":{"type":"none"}},"expires":{"type":"run_end"},"retention":"pinned"}"#,
+        )?;
+        assert!(matches!(
+            store::update(&tx, RUN, "advisor", false, "pinned", &updated_spec)?,
+            Err(store::MonitorRefusal::ProbeNeedsApproval { .. })
+        ));
+        assert!(store::load_probe_pin(&tx, RUN, "pinned")?.is_none());
+        store::approve(&tx, RUN, "pinned")?.map_err(|r| anyhow::anyhow!("{r:?}"))?;
+        // Run end drops `scoped` + pin while retaining `pinned` + pin.
+        assert_eq!(store::clear_run_end(&tx, RUN)?, 1);
+        assert!(store::load(&tx, RUN, "scoped")?.is_none());
+        assert!(store::load_probe_pin(&tx, RUN, "scoped")?.is_none());
+        assert!(store::load(&tx, RUN, "pinned")?.is_some());
+        assert!(store::load_probe_pin(&tx, RUN, "pinned")?.is_some());
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_both_causes() -> Result<()> {
+    let mut journal = journal("identical-update")?;
+    let source = "craftax-update-test";
+    let watch_spec = r#"{"source":{"type":"hillclimb","run":"craftax-update-test"},
+        "condition":{"type":"threshold","field":"held_out_score","op":"lt","value":0.5},
+        "every":{"type":"on_commit"},"debounce_ms":0,"cooldown_ms":0,
+        "on_fire":{"badge":{"type":"none"}},"expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+    let source_seq = {
+        let tx = journal.db.transaction()?;
+        let created = output(dispatch(&tx, "advisor", journal.cause, "u1", "monitor_create", &args("floor", watch_spec))?)?;
+        assert_eq!(created["output"]["status"], "applied", "{created}");
+        let seq = crate::journal::append_test_fact(
+            &tx,
+            RUN,
+            "source.fact",
+            journal.cause,
+            serde_json::json!({
+                "source": source,
+                "plugin": "hillclimb",
+                "kind": "state",
+                "payload": {"status": "idle", "hillclimb": {"lifecycle": "running", "selected_dev": 0.60, "held_out": {"score": 0.40, "mean_delta": 0.02, "pairs": 24}}}
+            }),
+        )?;
+        tx.execute(
+            "INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)",
+            params![RUN, source, serde_json::json!({"source": source, "plugin": "hillclimb"}).to_string(), journal.cause],
+        )?;
+        tx.execute(
+            "INSERT INTO surface_fact_heads(run,source,kind,seq) VALUES(?,?,'state',?)",
+            params![RUN, source, seq],
+        )?;
+        let pass = crate::wakes::ticker::journal_pass(&tx, 1_000)?;
+        assert_eq!(pass.fired.len(), 1);
+        let before = store::load(&tx, RUN, "floor")?
+            .context("monitor missing before identical update")?;
+        assert_eq!(before.state.fire_count, 1);
+
+        // Cross-owner replay is refused before equality check.
+        let denied = output(dispatch(&tx, "visualizer", seq, "u2", "monitor_update", &args("floor", watch_spec))?)?;
+        assert_eq!(denied["output"]["refusal"]["code"], "not_owner", "{denied}");
+
+        // Owner replay of the identical spec returns `applied` and triggers zero new facts or wakes.
+        let same = output(dispatch(&tx, "advisor", seq, "u3", "monitor_update", &args("floor", watch_spec))?)?;
+        assert_eq!(same["output"], serde_json::json!({"status": "applied", "id": "floor"}));
+        assert_eq!(store::load(&tx, RUN, "floor")?.as_ref(), Some(&before));
+        assert!(crate::wakes::ticker::journal_pass(&tx, 2_000)?.fired.is_empty());
+        assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 1);
+        tx.commit()?;
+        seq
+    };
+
+    // Reopen the SQLite journal (simulated restart) and replay the identical update again.
+    let mut reopened = crate::journal::open(&journal.dir)?;
+    let tx = reopened.transaction()?;
+    let before_reopen = store::load(&tx, RUN, "floor")?.context("monitor missing after restart")?;
+    let edit_step_cause = crate::journal::append_test_fact(&tx, RUN, "test.step", source_seq, serde_json::json!({}))?;
+    let same_after = output(dispatch(&tx, "advisor", edit_step_cause, "u4", "monitor_update", &args("floor", watch_spec))?)?;
+    assert_eq!(same_after["output"], serde_json::json!({"status": "applied", "id": "floor"}));
+    assert_eq!(
+        store::load(&tx, RUN, "floor")?.as_ref(),
+        Some(&before_reopen)
+    );
+    assert!(crate::wakes::ticker::journal_pass(&tx, 3_000)?.fired.is_empty());
+    assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 1);
+    assert_eq!(count(&tx, crate::wakes::WAKE_FIRED)?, 1);
+
+    // Genuine threshold change crosses the boundary and preserves BOTH the edit cause and producer source seq.
+    let wider_spec = watch_spec.replace("0.5", "0.7");
+    let edited = output(dispatch(&tx, "advisor", edit_step_cause, "u5", "monitor_update", &args("floor", &wider_spec))?)?;
+    assert_eq!(edited["output"]["status"], "applied", "{edited}");
+    let after_edit_pass = crate::wakes::ticker::journal_pass(&tx, 4_000)?;
+    assert_eq!(after_edit_pass.fired.len(), 1);
+    assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 2);
+    let (cause, raw_payload): (i64, String) = tx.query_row(
+        "SELECT cause, payload FROM events WHERE run=? AND kind='monitor.fired' ORDER BY seq DESC LIMIT 1",
+        [RUN],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let payload: serde_json::Value = serde_json::from_str(&raw_payload)?;
+    assert_eq!(cause, source_seq, "monitor.fired cause must remain the producer's supporting fact");
+    assert_eq!(payload["edit_cause_seq"], serde_json::json!(edit_step_cause));
+    assert_eq!(payload["source_evidence"]["source_id"], source);
+    assert_eq!(payload["source_evidence"]["fact_seq"], serde_json::json!(source_seq));
+    assert_eq!(payload["evidence_ref"], format!("source:{source}/state@{source_seq}"));
+
+    // Deleting the monitor prevents any later revision or delivery.
+    let listed = output(dispatch(&tx, "advisor", edit_step_cause, "u6", "monitor_list", "{}")?)?;
+    let occurrences = listed["output"]["occurrences"]
+        .as_array()
+        .context("monitor list missing its occurrences array")?;
+    assert!(!occurrences.is_empty());
+    let deleted = output(dispatch(&tx, "advisor", edit_step_cause, "u7", "monitor_delete", r#"{"id":"floor"}"#)?)?;
+    assert_eq!(deleted["output"]["status"], "applied", "{deleted}");
+    let later_seq = crate::journal::append_test_fact(
+        &tx,
+        RUN,
+        "source.fact",
+        edit_step_cause,
+        serde_json::json!({
+            "source": source,
+            "plugin": "hillclimb",
+            "kind": "state",
+            "payload": {"status": "idle", "hillclimb": {"lifecycle": "running", "selected_dev": 0.60, "held_out": {"score": 0.05, "mean_delta": 0.01, "pairs": 24, "ci_low": -0.02, "ci_high": 0.04}}}
+        }),
+    )?;
+    tx.execute(
+        "UPDATE surface_fact_heads SET seq=?3 WHERE run=?1 AND source=?2 AND kind='state'",
+        params![RUN, source, later_seq],
+    )?;
+    assert!(crate::wakes::ticker::journal_pass(&tx, 5_000)?.fired.is_empty());
+    assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 2);
+    assert_eq!(count(&tx, super::facts::MONITOR_EVIDENCE_REVISED)?, 0);
+    Ok(())
 }

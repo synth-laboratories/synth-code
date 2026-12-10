@@ -6,6 +6,7 @@ mod follow;
 mod observe;
 pub(crate) mod register_op;
 mod row;
+pub(crate) mod view_intent_op; // SYN-6551
 
 use anyhow::{Context, Result, ensure};
 use engine_core::limits::{
@@ -25,7 +26,7 @@ pub(crate) use observe::{JUDGMENT_FIELD, judgment_backlog, observe};
 
 /// The journal kind every bridge fact uses.
 pub(crate) const EVENT_KIND: &str = "glyph.event";
-const REGISTERED_KIND: &str = "glyph.source.registered";
+pub(crate) const REGISTERED_KIND: &str = "glyph.source.registered";
 const MS_PER_SECOND: u64 = 1_000;
 
 /// Migration step `glyph_v1` (lane:glyph).
@@ -66,6 +67,8 @@ pub(crate) fn migrate_lifecycle(tx: &Transaction<'_>) -> Result<()> {
 
 /// Run lifecycles a producer reports when its run failed or cannot say how it ended.
 const FAILED_LIFECYCLES: [&str; 2] = ["failed", "in_doubt"];
+/// Run lifecycles that end the run; a later non-terminal snapshot never replaces one.
+const TERMINAL_LIFECYCLES: [&str; 4] = ["completed", "failed", "in_doubt", "cancelled"];
 
 /// Whether `stream`'s last run lifecycle is a failure (lane:advfail).
 pub(crate) fn lifecycle_failed(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<bool> {
@@ -331,10 +334,15 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
         }
         Class::Metric { name, value } => sample(tx, source, &name, value, observed_ms)?,
         // lane:advfail: the run's lifecycle, kept for `observe` (failed/in_doubt read Failed).
+        // lane:scriptlaunch (SYN-6629): a run's producers (a launched script and the worker that
+        // closes it after a kill) are read in directory order, not write order, so a terminal
+        // lifecycle is never replaced by a non-terminal one read later in the same pass.
         Class::Progress { lifecycle } => {
             tx.execute(
-                "UPDATE glyph_sources SET lifecycle=? WHERE run=? AND stream=?",
-                params![lifecycle, source.run, source.stream],
+                "UPDATE glyph_sources SET lifecycle=?1 WHERE run=?2 AND stream=?3
+                 AND (?1 IN (?4,?5,?6,?7) OR lifecycle IS NULL OR lifecycle NOT IN (?4,?5,?6,?7))",
+                params![lifecycle, source.run, source.stream,
+                    TERMINAL_LIFECYCLES[0], TERMINAL_LIFECYCLES[1], TERMINAL_LIFECYCLES[2], TERMINAL_LIFECYCLES[3]],
             )?;
         }
         Class::Ended => return Ok(true),
@@ -428,6 +436,16 @@ fn journal(tx: &Transaction<'_>, source: &Followed, kind: Kind, ids: Value, valu
         "INSERT INTO glyph_kind_counts(run,stream,kind,count) VALUES(?,?,?,1)
          ON CONFLICT(run,stream,kind) DO UPDATE SET count=count+1",
         params![source.run, source.stream, kind.as_str()],
+    )?;
+    crate::surface::native::record_script_launch_event(
+        tx,
+        &source.run,
+        &source.stream,
+        seq,
+        kind.as_str(),
+        &ids,
+        &values,
+        observed_ms,
     )?;
     Ok(())
 }

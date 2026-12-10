@@ -47,11 +47,13 @@ def available_models(provider, workspace=None):
         return {
             model: {
                 "tier": "standard",
-                "efforts": list(codex_sub.EFFORTS),
-                "default": codex_sub.DEFAULT_EFFORT,
+                "efforts": list(spec.efforts),
+                "default": spec.default_effort,
+                "max_output_tokens": spec.max_output_tokens,
+                "wire_max_output_tokens": spec.wire_max_output_tokens,
                 "service_tiers": {"standard": "default"},
             }
-            for model in codex_sub.MODELS
+            for model, spec in codex_sub.MODEL_CATALOG.items()
         }
     raise ValueError("This provider does not expose selectable models")
 
@@ -189,8 +191,25 @@ def codex(*, probe_usage: bool = False) -> AccountStatus:
     return codex_sub.status(probe_usage=probe_usage)
 
 
-def synth_login(action="synth"):
-    """Run Synth, Codex or MCP server sign-in, or report status."""
+def _format_synth_login_result(result: dict) -> str:
+    account_state = result.get("account_state")
+    if account_state != "verified":
+        return f"Synth account sign-in failed: {account_state or 'account_unverified'}"
+    grant = result.get("inference_grant")
+    if grant in ("verified", "configured_unverified"):
+        return "Synth account verified · Inkling active"
+    return f"Synth account verified · Inkling unavailable ({grant or 'unreported'}) · run synth-code login --with-inkling"
+
+
+def _run_synth_login(device: bool) -> str:
+    if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+        return "Synth uses SYNTH_CODE_CUSTOMER_KEY · update or unset it to change accounts"
+    result = account.lifecycle("login", device=device, account_only=False, renew=True)
+    return _format_synth_login_result(result)
+
+
+def synth_login(action="synth", *, _login_fn=None, _browser_available=None):
+    """Run Synth (with Inkling lease enrollment), Codex, or MCP server sign-in, or report status."""
     if action == "mcp" or action.startswith("mcp "):
         return _mcp_login(action.removeprefix("mcp").strip())
     if action not in ("", "status", "synth", "synth device", "codex"):
@@ -201,23 +220,30 @@ def synth_login(action="synth"):
         from . import codex_sub
 
         return codex_sub.login()
+    from . import oauth
+
+    use_device = True if action == "synth device" else not (_browser_available or oauth.browser_available)()
+    runner = _login_fn or _run_synth_login
     import curses
 
-    from .account import reauthenticate
-
-    curses.def_prog_mode()
-    curses.endwin()
+    suspended = False
     try:
-        return reauthenticate(True if action == "synth device" else None)
+        curses.def_prog_mode()
+        curses.endwin()
+        suspended = True
+    except curses.error:
+        suspended = False
+    try:
+        return runner(use_device)
     except ImportError:
         return "Install synth-code[synth] to sign in"
-    except RuntimeError as error:
-        # account.reauthenticate carries the refusal code: "Synth account sign-in failed: <code>".
+    except (RuntimeError, AdapterError) as error:
         return str(error)
     except KeyboardInterrupt:
         return "Synth sign-in canceled"
     finally:
-        curses.reset_prog_mode()
+        if suspended:
+            curses.reset_prog_mode()
 
 
 def _mcp_login(server_id):
@@ -243,6 +269,12 @@ OPTIONS = (
 )
 
 
+DEFAULT_SIDE_PROVIDER = "inkling-2-mini"
+DEFAULT_PROVIDER_ORDER = ("inkling-2-mini", "chatgpt-subscription")
+PROVIDER_LOGIN_COMMANDS = {
+    "inkling-2-mini": "/login synth or synth-code login --with-inkling",
+    "chatgpt-subscription": "/login codex",
+}
 BINDINGS = {"synth": "inkling-2-mini", "codex": "chatgpt-subscription"}
 ROLE_FIELDS = {"core": ("core",), "side": ("side",), "both": ("core", "side")}
 ROLE_LABELS = {"core": "Core + subagents", "side": "Side agents", "both": "Both"}

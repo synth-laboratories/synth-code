@@ -12,11 +12,21 @@ from .omission import fit_rows, fit_tail, more_marker
 from .view import fit_cells, sanitize_text
 
 
+class PanelCaption(str):
+    """Carries the approved panel identity through terminal row composition."""
+
+    def __new__(cls, text: str, panel_id: str):
+        caption = super().__new__(cls, text)
+        caption.panel_id = panel_id
+        return caption
+
+
 class AgentUi:
     def __init__(self) -> None:
         self.revision = 0
         self.presentation: dict = {}
         self.pending: dict | None = None
+        self.panel_revisions: dict[str, int] = {}
         self.positioned = None
         self.can_undo = False
         self._trace_scope: str | None = None
@@ -37,6 +47,7 @@ class AgentUi:
             self.revision = revision
             self.presentation = state["presentation"]
             self.pending = state["pending"]
+            self.panel_revisions = state.get("panel_revisions", {})
             self.can_undo = state.get("undo_from", 0) > 0
             if ui_trace.enabled():
                 self._trace_apply(previous, presentation, pending, state, event)
@@ -148,7 +159,9 @@ class AgentUi:
         self.positioned = intent
         return viewport.visible_row(row)
 
-    def inline(self, host, timeline, width: int, limit: int, *, compact: bool) -> list:
+    def inline(
+        self, host, timeline, width: int, limit: int, *, compact: bool, panel_rows=None
+    ) -> list:
         if limit <= 0:
             return []
         if prompt := self.confirmation(width):
@@ -189,20 +202,49 @@ class AgentUi:
                 rows.append(("muted", more_marker(earlier, "earlier lines")))
             rows.extend(("muted", sanitize_text(line)) for line in tail)
         if compact:
-            rows.extend(self.panels_rows(host, width, limit - len(rows), compact=True))
+            rows.extend(
+                self.panels_rows(
+                    host, width, limit - len(rows), compact=True, panel_rows=panel_rows
+                )
+            )
         return _fit_agent_rows(rows, limit)
 
-    def panels_rows(self, host, width: int, limit: int, *, compact: bool = False) -> list:
+    def panel_caption(self, panel_id: str) -> PanelCaption:
+        panel = self.panels[panel_id]
+        caption = f"Agent · {panel['view']} · {panel['source']}"
+        if sum(other == panel for other in self.panels.values()) > 1:
+            caption = f"{caption} · {panel_id}"
+        return PanelCaption(caption, panel_id)
+
+    def panels_rows(
+        self, host, width: int, limit: int, *, compact: bool = False, panel_rows=None
+    ) -> list:
         if limit <= 0 or not self.panels:
             return []
+        mounted = {(mount.source_id, mount.view_id) for mount in host.layout.mounts}
+        panels = [
+            (panel_id, panel)
+            for panel_id, panel in self.panels.items()
+            if (panel["source"], panel["view"]) not in mounted
+        ]
+        if not panels:
+            return []
         rows = []
-        size = max(1, limit // len(self.panels))
-        for panel in self.panels.values():
+        size = max(1, limit // len(panels))
+        for panel_id, panel in panels:
             if len(rows) >= limit:
                 break
             # The source names what the panel shows; a view id alone ("score") does not (live16-visfix).
-            rows.append(("status", f"Agent · {panel['view']} · {panel['source']}"))
+            rows.append(("status", self.panel_caption(panel_id)))
             if size == 1:
+                continue
+            custom = (
+                panel_rows(panel_id, width, size - 1, compact=compact)
+                if panel_rows is not None
+                else None
+            )
+            if custom is not None:
+                rows.extend(custom[:size - 1])
                 continue
             lines = host.single(panel["view"], panel["source"], width, size - 1, compact=compact)
             rows.extend((line.style.value, line.text) for line in lines[:size - 1])

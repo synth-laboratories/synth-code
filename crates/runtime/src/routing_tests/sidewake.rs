@@ -75,7 +75,7 @@ fn configured(name: &str) -> Result<(Directory, Connection)> {
 }
 
 /// The shipped defaults with the `disabled` entries off. The shipped Advisor also wakes on
-/// `source.registered` (its launch setup turn), so a Visualizer-only path turns it off.
+/// registrations with a matching launch monitor template, so a Visualizer-only path turns it off.
 fn configured_without(name: &str, disabled: &[&str]) -> Result<(Directory, Connection)> {
     let directory = Directory(std::env::temp_dir().join(format!(
         "sidewake-{name}-{}-{}",
@@ -267,7 +267,7 @@ fn a_signal_between_configure_and_the_first_pass_fires() -> Result<()> {
     let (_directory, mut db) = configured("runstart-gap")?;
     let tx = db.transaction()?;
     let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |r| r.get(0))?;
-    let signal = append_explicit(&tx, RUN, "source.registered", cause, json!({"id":"probe","source":"probe"}), FactMetadata {
+    let signal = append_explicit(&tx, RUN, "source.registered", cause, json!({"id":"probe","source":"probe","plugin":"hillclimb"}), FactMetadata {
         actor: ActorRef::Engine,
         cause: CauseRef::System("sidewake_test"),
         subject: SubjectId::Run(RUN),

@@ -9,7 +9,7 @@ use super::schema::{
     JsonType::{Integer, Object, String as Text},
     PluginData, Schema,
 };
-use super::source::{NativeFact, Registration, record_native};
+use super::source::{NativeFact, Registration, ensure_registered, record_native, registered_dialect};
 use crate::run_facts::{ActorRef, CauseRef};
 
 pub(crate) const CONSTRAINT: &str = "tanha.constraint.recorded";
@@ -27,6 +27,9 @@ pub(crate) const WORKSPACE_EVALUATION_FAILED: &str = "workspace.evaluation.faile
 /// lane:bridge: the built-in dialect (and plugin) of [`WORKSPACE_EVALUATION`]; its first fact
 /// registers `native-workspace`, the source the evaluation's Glyph stream is also named.
 pub(crate) const WORKSPACE_DIALECT: &str = "workspace";
+pub(crate) const WORKSPACE_SCORE_SOURCE: &str = "native-workspace-scores";
+/// Dialect registered in `surface_sources` for accepted `script_launch` Glyph streams.
+pub(crate) const SCRIPT_LAUNCH_DIALECT: &str = "glyph-script-launch";
 
 /// Built-in dialects whose lazy registration is a launch of new work, not bookkeeping.
 const LAUNCH_DIALECTS: [&str; 2] = ["hillclimb", WORKSPACE_DIALECT]; // lane:bridge
@@ -49,8 +52,136 @@ pub(crate) fn registration_wakes(payload: &str) -> Result<bool> {
     }
     let registered: Registered<'_> =
         serde_json::from_str(payload).context("wake_signal_source_registered_payload_invalid")?;
-    Ok(!is_native_source(&registered.source)
+    Ok(registered.source == WORKSPACE_SCORE_SOURCE
+        || !is_native_source(&registered.source)
         || LAUNCH_DIALECTS.iter().any(|dialect| registered.source.strip_prefix("native-") == Some(*dialect)))
+}
+
+pub(crate) fn record_workspace_score(
+    tx: &Transaction<'_>,
+    run: &str,
+    cause: i64,
+    operation: &str,
+    mean_reward: f64,
+    delta: Option<f64>,
+) -> Result<i64> {
+    let mut metrics = vec![serde_json::json!({"name": "Mean reward", "value": mean_reward})];
+    if let Some(delta) = delta {
+        metrics.push(serde_json::json!({"name": "Delta vs incumbent", "value": delta}));
+    }
+    record_workspace_score_state(tx, run, cause, operation, ActorRef::Agent("core"), serde_json::json!({
+        "run": run, "status": "ended",
+        "planned": 1, "ended": 1, "judged": 1, "queued": 0, "running": 0,
+        "metrics": metrics,
+    }))
+}
+
+pub(crate) fn record_workspace_score_state(
+    tx: &Transaction<'_>,
+    run: &str,
+    cause: i64,
+    operation: &str,
+    actor: ActorRef<'_>,
+    state: serde_json::Value,
+) -> Result<i64> {
+    let registration = Registration::workspace_score()?;
+    record_native(
+        tx,
+        run,
+        &registration,
+        NativeFact {
+            cause,
+            id: operation,
+            kind: "state",
+            payload: state,
+            actor,
+            cause_ref: CauseRef::System("native_domain_fact"),
+            turn: None,
+        },
+    )
+}
+
+pub(crate) struct ScriptLaunchBinding<'a> {
+    pub(crate) effect: &'a str,
+    pub(crate) operation_id: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) stream: &'a str,
+    pub(crate) window_ms: u64,
+}
+
+/// Project an accepted `script_launch` binding onto the session-facing `surface_sources` table.
+/// Idempotent across replay/reconciliation when given the effect's immutable `origin_seq` and
+/// identical launch binding; conflicting registrations or facts fail closed.
+pub(crate) fn record_script_launch(
+    tx: &Transaction<'_>,
+    run: &str,
+    cause: i64,
+    binding: ScriptLaunchBinding<'_>,
+) -> Result<i64> {
+    let registration = Registration::script_launch(binding.stream)?;
+    ensure_registered(tx, run, &registration, cause)?;
+    record_native(
+        tx,
+        run,
+        &registration,
+        NativeFact {
+            cause,
+            id: binding.operation_id,
+            kind: "launch",
+            payload: serde_json::json!({
+                "effect": binding.effect,
+                "operation_id": binding.operation_id,
+                "run_id": binding.run_id,
+                "stream": binding.stream,
+                "status": "started",
+                "window_ms": binding.window_ms,
+            }),
+            actor: crate::run_facts::ActorRef::Engine,
+            cause_ref: CauseRef::Effect(binding.effect),
+            turn: None,
+        },
+    )
+}
+
+/// Mirror a bridge-ingested `glyph.event` onto the session-facing surface when `stream` is a
+/// registered `script_launch` source, leaving unrelated `glyph_sources` unchanged.
+#[allow(clippy::too_many_arguments, clippy::disallowed_types)]
+pub(crate) fn record_script_launch_event(
+    tx: &Transaction<'_>,
+    run: &str,
+    stream: &str,
+    seq: i64,
+    kind: &str,
+    ids: &serde_json::Value,
+    values: &serde_json::Value,
+    observed_at: i64,
+) -> Result<()> {
+    if registered_dialect(tx, run, stream)?.as_deref() != Some(SCRIPT_LAUNCH_DIALECT) {
+        return Ok(());
+    }
+    let registration = Registration::script_launch(stream)?;
+    let fact_id = format!("glyph-{seq}");
+    record_native(
+        tx,
+        run,
+        &registration,
+        NativeFact {
+            cause: seq,
+            id: &fact_id,
+            kind: "event",
+            payload: serde_json::json!({
+                "source": stream,
+                "kind": kind,
+                "ids": ids,
+                "values": values,
+                "observed_at": observed_at,
+            }),
+            actor: crate::run_facts::ActorRef::Engine,
+            cause_ref: CauseRef::System("glyph_bridge"),
+            turn: None,
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn record_kind(fact: &crate::protocol::Fact) -> &'static str {

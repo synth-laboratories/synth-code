@@ -23,6 +23,34 @@ fn fixture(db: Connection) -> Result<Connection> {
     Ok(db)
 }
 
+#[test]
+fn glyph_signals_only_changed_paired_evidence_and_cites_the_fact() -> Result<()> {
+    let mut db = fixture(Connection::open_in_memory()?)?;
+    let schema = json!({"type":"object","properties":{
+        "hillclimb":{"type":"object","properties":{"paired_worlds":{"type":"array",
+            "items":{"type":"string"}}},"additionalProperties":false},
+        "heartbeat":{"type":"integer"}},"additionalProperties":false});
+    let source = request(&mut db, json!({"op":"source.register","source":"trial","plugin":"glyph",
+        "dialect":"progress","dialect_version":1,"schema_ref":"test.state","transport":"push",
+        "bounds":{"max_payload_bytes":1024},"facts":{"state":schema},
+        "streams":{"status":{"mode":"latest_value","schema":schema}}}))?;
+    for (id, worlds, heartbeat) in [
+        ("empty", vec![], 0), ("first", vec!["a"], 1), ("first", vec!["a"], 1),
+        ("heartbeat", vec!["a"], 2), ("second", vec!["a","b"], 3),
+    ] {
+        request(&mut db, json!({"op":"source.fact","source":"trial","dialect":"progress",
+            "dialect_version":1,"kind":"state","id":id,"cause":source["seq"],
+            "payload":{"hillclimb":{"paired_worlds":worlds},"heartbeat":heartbeat}}))?;
+    }
+    let mut query = db.prepare("SELECT json_extract(f.payload,'$.id') FROM events e
+        JOIN events f ON e.run=f.run AND e.cause=f.seq AND f.kind='source.fact'
+        WHERE e.run=? AND e.kind='glyph.paired_evidence' AND e.cause=json_extract(e.payload,'$.source_fact')
+        AND json_extract(e.payload,'$.source')='trial' ORDER BY e.seq")?;
+    let facts = query.query_map([RUN], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+    assert_eq!(facts, ["first","second"]);
+    Ok(())
+}
+
 fn register(db: &mut Connection, key: &str, condition: &Condition) -> Result<()> {
     let tx = db.transaction()?;
     wakes::register(&tx, RUN, ROLE, key, condition)?;
@@ -412,6 +440,64 @@ fn fired_deadline_wake_starts_exactly_one_side_turn_across_restart() -> Result<(
     Ok(())
 }
 
+fn queued_wakes(db: &Connection, role: &str) -> Result<Vec<i64>> {
+    let mut statement = db.prepare(
+        "SELECT message_seq FROM input_queue WHERE run=?1 AND target=?2 AND status='queued' ORDER BY message_seq",
+    )?;
+    let seqs = statement.query_map([RUN, role], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(seqs)
+}
+
+/// Acceptance (dspy-live-1209d): a side agent that is behind a chatty monitor holds one queued
+/// wake per key, not one per fire, so the run's shared pending limit stays free and a Core wake
+/// fired after the storm is still queued. Before coalescing, fire 129 refused the enqueue and
+/// every later pass failed with `input_limit`, wedging the run's ticker.
+#[test]
+fn a_chatty_side_monitor_holds_one_queued_wake_and_core_still_queues() -> Result<()> {
+    let mut db = configured(Connection::open_in_memory()?)?;
+    let fires = engine_core::input_queue::PENDING_PER_RUN_MAX as i64 + 72;
+    let mut last = 0;
+    for at_ms in 1..=fires {
+        register_as(&mut db, "side", "monitor:chatty", &Condition::Deadline { at_ms })?;
+        let pass = tick(&mut db, at_ms)?;
+        assert_eq!(pass.fired.len(), 1, "fire {at_ms}");
+        last = pass.fired[0].seq;
+    }
+    assert_eq!(queued_wakes(&db, "side")?, [last], "the side agent holds only the newest fire");
+    let superseded: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE run=?1 AND kind='input.not_delivered'",
+        [RUN],
+        |r| r.get(0),
+    )?;
+    assert_eq!(superseded, fires - 1, "every older fire is settled, not dropped silently");
+    register_as(&mut db, "side", "monitor:other", &Condition::Deadline { at_ms: fires + 1 })?;
+    register_as(&mut db, "core", "monitor:finished", &Condition::Deadline { at_ms: fires + 1 })?;
+    assert_eq!(tick(&mut db, fires + 1)?.fired.len(), 2);
+    assert_eq!(queued_wakes(&db, "side")?.len(), 2, "another key is its own wake");
+    assert_eq!(queued_wakes(&db, "core")?.len(), 1, "Core's wake was refused behind the side backlog");
+    Ok(())
+}
+
+/// Coalescing covers monitor and deadline fires only: each signal fire names a distinct event
+/// (here two registered sources; in a run, two owner questions to a busy side agent), so a
+/// later fire of the same signal key must not supersede an earlier one that is still queued.
+#[test]
+fn same_key_signal_fires_with_different_events_both_stay_queued() -> Result<()> {
+    let mut db = configured(Connection::open_in_memory()?)?;
+    let sources = Condition::Signal { source: SignalSource::SourceRegistered };
+    let mut seqs = Vec::new();
+    for (at_ms, source) in [(1, "first"), (2, "second")] {
+        register_as(&mut db, "side", "signal:sources", &sources)?;
+        let seq = emit(&mut db, "source.registered", json!({"source": source}))?;
+        let pass = tick(&mut db, at_ms)?;
+        assert_eq!(pass.fired.len(), 1, "{source}");
+        assert_eq!(pass.fired[0].trigger, Trigger::Signal { kind: "source.registered".into(), seq });
+        seqs.push(pass.fired[0].seq);
+    }
+    assert_eq!(queued_wakes(&db, "side")?, seqs, "a signal fire superseded a distinct earlier event");
+    Ok(())
+}
+
 #[test]
 fn schedule_wake_refuses_an_empty_key_and_an_unknown_role() -> Result<()> {
     use crate::domain_refusal::DomainRefusalCode;
@@ -636,8 +722,55 @@ mod runstart {
         };
         assert_eq!((active.version, &active.agents), (2, &agents), "applied at configure");
         tick(&mut db, 1_000)?;
-        assert_eq!(live(&db)?, vec![signal("advisor", "source.registered", SignalSource::SourceRegistered)]);
+        assert_eq!(
+            live(&db)?,
+            vec![
+                signal("advisor", "glyph.paired_exception", SignalSource::PairedException),
+                signal("advisor", "glyph.source.registered", SignalSource::GlyphSourceRegistered),
+                signal("advisor", "source.monitorable", SignalSource::MonitorableSource),
+                signal("advisor", "user.asked:advisor", SignalSource::UserAsked { role: "advisor".into() }),
+            ]
+        );
         assert_eq!(armed_count(&db)?, 1, "the empty start arms nothing; the configured set arms once");
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_source_registered_wakes_advisor_once_and_skips_native_workspace() -> Result<()> {
+        let (mut db, _) = seeded_empty_then_advisor(6)?;
+        tick(&mut db, 1_000)?;
+        emit(
+            &mut db,
+            crate::glyph_bridge::REGISTERED_KIND,
+            json!({"source": crate::research_evaluation::STREAM, "endpoint": "/tmp/ws.ndjson"}),
+        )?;
+        assert!(tick(&mut db, 2_000)?.fired.is_empty(), "native-workspace must not double-wake on glyph.source.registered");
+        let seq = emit(
+            &mut db,
+            crate::glyph_bridge::REGISTERED_KIND,
+            json!({"source": "eval-stream-1", "endpoint": "/tmp/eval-1.ndjson"}),
+        )?;
+        let fired = tick(&mut db, 3_000)?.fired;
+        assert_eq!(fired.len(), 1, "advisor should wake once: {fired:?}");
+        assert_eq!((fired[0].role.as_str(), fired[0].key.as_str()), ("advisor", "signal:glyph.source.registered"));
+        assert_eq!(
+            fired[0].trigger,
+            crate::wakes::Trigger::Signal { kind: crate::glyph_bridge::REGISTERED_KIND.to_owned(), seq }
+        );
+        assert!(tick(&mut db, 4_000)?.fired.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn monitorable_registration_only_wakes_for_a_matching_role_template() -> Result<()> {
+        let (mut db, _) = seeded_empty_then_advisor(6)?;
+        tick(&mut db, 1_000)?;
+        emit(&mut db, "source.registered", json!({"source":"unconfigured","plugin":"glyph"}))?;
+        assert!(tick(&mut db, 2_000)?.fired.is_empty());
+        let seq = emit(&mut db, "source.registered", json!({"source":"hillclimb-campaign","plugin":"glyph"}))?;
+        let pass = tick(&mut db, 3_000)?;
+        assert_eq!(pass.fired.len(), 1);
+        assert_eq!(pass.fired[0].trigger, Trigger::Signal { kind: "source.registered".into(), seq });
         Ok(())
     }
 
@@ -677,7 +810,7 @@ mod runstart {
         // the unchanged check the Manager's cadence moves to the re-arm time (125_000).
         let mut db = configured(Some(only_enabled(&["manager", "advisor"])?))?;
         tick(&mut db, 1_000)?;
-        assert!(live(&db)?.contains(&signal("advisor", "source.registered", SignalSource::SourceRegistered)));
+        assert!(live(&db)?.contains(&signal("advisor", "source.monitorable", SignalSource::MonitorableSource)));
         request(&mut db, json!({"op":"configure","profile":{
             "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual",
             "subagents":"on","agents":only_enabled(&["manager", "visualizer"])?
@@ -693,6 +826,7 @@ mod runstart {
                 signal("manager", "job.failed", SignalSource::JobFailed),
                 signal("manager", "user.asked:manager", SignalSource::UserAsked { role: "manager".into() }),
                 cadence("visualizer", 905_000),
+                signal("visualizer", "glyph.source.registered", SignalSource::GlyphSourceRegistered),
                 signal("visualizer", "panel.stale", SignalSource::PanelStale),
                 signal("visualizer", "source.registered", SignalSource::SourceRegistered),
                 signal("visualizer", "user.asked:visualizer", SignalSource::UserAsked { role: "visualizer".into() }),
@@ -703,7 +837,7 @@ mod runstart {
             [RUN],
             |r| r.get(0),
         )?;
-        assert_eq!(cleared, 1, "the removed agent's wake is cleared");
+        assert_eq!(cleared, 4, "all four active Advisor policy wakes are cleared");
         assert_eq!(armed_count(&db)?, 2);
         Ok(())
     }
@@ -741,12 +875,16 @@ mod runstart {
             vec![
                 // advisor: its grade.recorded wake is the advice path (SYN-6423), not a
                 // policy wake; source.registered is its launch setup wake (SYN-6427).
-                signal("advisor", "source.registered", SignalSource::SourceRegistered),
+                signal("advisor", "glyph.paired_exception", SignalSource::PairedException),
+                signal("advisor", "glyph.source.registered", SignalSource::GlyphSourceRegistered),
+                signal("advisor", "source.monitorable", SignalSource::MonitorableSource),
+                signal("advisor", "user.asked:advisor", SignalSource::UserAsked { role: "advisor".into() }),
                 cadence("manager", 121_000),
                 signal("manager", "approval.pending>10min", SignalSource::ApprovalPending { minutes: 10 }),
                 signal("manager", "job.failed", SignalSource::JobFailed),
                 signal("manager", "user.asked:manager", SignalSource::UserAsked { role: "manager".into() }),
                 cadence("visualizer", 901_000),
+                signal("visualizer", "glyph.source.registered", SignalSource::GlyphSourceRegistered),
                 signal("visualizer", "panel.stale", SignalSource::PanelStale),
                 signal("visualizer", "source.registered", SignalSource::SourceRegistered),
                 signal("visualizer", "user.asked:visualizer", SignalSource::UserAsked { role: "visualizer".into() }),
@@ -897,4 +1035,296 @@ mod runstart {
         assert_eq!(staged, 0);
         Ok(())
     }
+}
+
+
+/// A terminal producer's unchanged panel does not need another periodic review.
+#[test]
+fn idle_visualizer_cadence_skips_without_hiding_new_evidence_or_owner_requests() -> Result<()> {
+    let visualizer = "visualizer";
+    for state in [
+        json!({"run":"producer","hillclimb":{"lifecycle":"completed"}}),
+        json!({"run":"producer","hillclimb":{"lifecycle":"in_doubt"}}),
+    ] {
+        let mut db = fixture(Connection::open_in_memory()?)?;
+        request(&mut db, json!({"op":"configure","profile":{
+            "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+            "wake":"manual","subagents":"on"
+        }}))?;
+        emit(&mut db, "view.mounted", json!({"source":"craftax","producer_run":"producer"}))?;
+        emit(&mut db, "source.fact", json!({"source":"craftax","kind":"state","payload":state}))?;
+        db.execute(
+            "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec)
+             VALUES(?1,'progress',?2,'craftax','{}')",
+            rusqlite::params![RUN, visualizer],
+        )?;
+        tick(&mut db, 1_000)?;
+        let first = tick(&mut db, 901_000)?.fired.into_iter()
+            .find(|wake| wake.role == visualizer && wake.key == "cadence")
+            .context("the first cadence must review")?;
+        let turn = format!("woken-{}", first.seq);
+        db.execute(
+            "INSERT INTO turns(run,id,role,cause,result)
+             VALUES(?1,?2,?3,?4,'{}')",
+            rusqlite::params![RUN, turn, visualizer, first.seq],
+        )?;
+        tick(&mut db, 905_000)?;
+        assert!(tick(&mut db, 1_805_000)?.fired.iter().all(|wake| wake.role != visualizer));
+        assert!(tick(&mut db, 2_705_000)?.fired.iter().all(|wake| wake.role != visualizer));
+        let skips = skipped_facts(&db)?;
+        assert_eq!(skips.len(), 2);
+        assert!(skips.iter().all(|skip| skip["reason"] == "idle_terminal_panels"));
+
+        emit(&mut db, "input.received", json!({
+            "id":"ask-visualizer","from":"owner","target":visualizer,
+            "parts":[{"type":"text","text":"Review this result."}]
+        }))?;
+        assert!(tick(&mut db, 2_705_001)?.fired.iter().any(|wake|
+            wake.role == visualizer && wake.key == "signal:user.asked:visualizer"
+        ));
+        emit(&mut db, "source.fact", json!({
+            "source":"different-source","kind":"result","payload":{"score":0.8}
+        }))?;
+        assert!(tick(&mut db, 3_605_000)?.fired.iter().any(|wake|
+            wake.role == visualizer && wake.key == "cadence"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_revision_preserves_surviving_signal_cursor_and_avoids_duplicate_fire() -> Result<()> {
+    let mut agents = crate::profile_agents::defaults()?;
+    for agent in &mut agents {
+        agent.enabled = agent.name == "advisor";
+    }
+    let mut db = fixture(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+        "wake":"manual","subagents":"on","agents":agents
+    }}))?;
+    tick(&mut db, 1_000)?;
+    // Stage a profile revision before the paired signal commits so max(profiles.seq) < signal_seq.
+    let mut revised = agents;
+    revised[1].wake.signals.retain(|sig| sig.0 != "source.monitorable");
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+        "wake":"manual","subagents":"on","agents":revised
+    }}))?;
+    let signal_seq = emit(&mut db, "glyph.paired_evidence", json!({
+        "source": "paired-priority",
+        "source_fact": 2,
+        "owner_checks_applied": true,
+        "owner_check_unresolved": true,
+        "improvement_preserves_all": false
+    }))?;
+    let first = tick(&mut db, 2_000)?.fired;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key, "signal:glyph.paired_exception");
+    let cursor_after_fire: i64 = db.query_row(
+        "SELECT after_seq FROM wakes WHERE run=?1 AND role='advisor' AND key='signal:glyph.paired_exception'",
+        [RUN],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor_after_fire, signal_seq);
+
+    // Apply the staged revision while the woken turn is still running; it must neither reset
+    // `after_seq` back to the earlier configure seq nor fire `signal_seq` a second time.
+    crate::wakes::policy::turn_version(&db, RUN, "boundary-turn")?;
+    assert!(tick(&mut db, 3_000)?.fired.is_empty(), "profile revision re-fired the paired signal");
+    let (state, cursor_after_rearm): (String, i64) = db.query_row(
+        "SELECT state, after_seq FROM wakes WHERE run=?1 AND role='advisor' AND key='signal:glyph.paired_exception'",
+        [RUN],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(state, "fired");
+    assert_eq!(cursor_after_rearm, signal_seq);
+    let dropped_state: String = db.query_row(
+        "SELECT state FROM wakes WHERE run=?1 AND role='advisor' AND key='signal:source.monitorable'",
+        [RUN],
+        |r| r.get(0),
+    )?;
+    assert_eq!(dropped_state, "cleared");
+    Ok(())
+}
+
+#[test]
+fn wake_delivery_ledger_prevents_redelivery_across_cursor_rewind_and_restart() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "sc-wakes-ledger-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("journal.sqlite");
+    let signal_seq;
+    let expected_input;
+    {
+        let mut db = fixture(Connection::open(&path)?)?;
+        let condition = Condition::Signal { source: SignalSource::PairedException };
+        register(&mut db, "signal:glyph.paired_exception", &condition)?;
+        signal_seq = emit(&mut db, "glyph.paired_evidence", json!({
+            "source": "paired-priority",
+            "source_fact": 1,
+            "owner_checks_applied": true,
+            "owner_check_unresolved": true
+        }))?;
+        let fired = tick(&mut db, 1_000)?.fired;
+        assert_eq!(fired.len(), 1);
+        expected_input = format!("woken-{}", fired[0].seq);
+    }
+    let mut reopened = initialize(Connection::open(&path)?)?;
+    reopened.execute(
+        "UPDATE wakes SET state='live', after_seq=0 WHERE run=?1 AND key='signal:glyph.paired_exception'",
+        [RUN],
+    )?;
+    assert!(tick(&mut reopened, 2_000)?.fired.is_empty(), "rewound cursor re-delivered a persisted trigger");
+    let (disposition, input_id): (String, Option<String>) = reopened.query_row(
+        "SELECT disposition, input_id FROM wake_deliveries WHERE run=?1 AND trigger_seq=?2",
+        rusqlite::params![RUN, signal_seq],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(disposition, "queued");
+    assert_eq!(input_id.as_deref(), Some(expected_input.as_str()));
+    drop(reopened);
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn removing_role_marks_queued_and_inflight_deliveries_role_removed_and_keeps_completed() -> Result<()> {
+    let mut initial = crate::profile_agents::defaults()?;
+    for agent in &mut initial {
+        agent.enabled = agent.name == "advisor";
+    }
+    let mut db = fixture(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+        "wake":"manual","subagents":"on","agents":initial
+    }}))?;
+    tick(&mut db, 1_000)?;
+
+    // 1) Completed delivery prior to removal.
+    let done_sig = emit(&mut db, "glyph.paired_evidence", json!({
+        "source": "s", "source_fact": 1, "owner_checks_applied": true, "owner_check_unresolved": true
+    }))?;
+    let done_wake = tick(&mut db, 2_000)?.fired.remove(0);
+    db.execute(
+        "INSERT INTO turns(run,id,role,cause,result) VALUES(?1,?2,'advisor',?3,'{}')",
+        rusqlite::params![RUN, format!("woken-{}", done_wake.seq), done_wake.seq],
+    )?;
+    tick(&mut db, 3_000)?; // marks completed and re-arms
+
+    // 2) In-flight delivery (admitted turn, result IS NULL).
+    let inflight_sig = emit(&mut db, "glyph.paired_evidence", json!({
+        "source": "s", "source_fact": 2, "owner_checks_applied": true, "owner_check_unresolved": true
+    }))?;
+    let inflight_wake = tick(&mut db, 4_000)?.fired.remove(0);
+    let inflight_id = format!("woken-{}", inflight_wake.seq);
+    db.execute(
+        "UPDATE input_queue SET entry=json_set(entry,'$.outcome',json('{\"status\":\"admitted\",\"turn\":\"t\"}'))
+         WHERE run=?1 AND id=?2",
+        rusqlite::params![RUN, inflight_id],
+    )?;
+    db.execute(
+        "INSERT INTO turns(run,id,role,cause,result) VALUES(?1,?2,'advisor',?3,NULL)",
+        rusqlite::params![RUN, inflight_id, inflight_wake.seq],
+    )?;
+
+    // 3) Still-queued delivery on another signal of the same role.
+    let queued_sig = emit(&mut db, crate::glyph_bridge::REGISTERED_KIND, json!({
+        "source": "craftax-live", "endpoint": "/tmp/c.ndjson"
+    }))?;
+    let queued_wake = tick(&mut db, 5_000)?.fired.remove(0);
+    let queued_id = format!("woken-{}", queued_wake.seq);
+
+    // Disable advisor via configure and advance turn boundary.
+    let mut removed = crate::profile_agents::defaults()?;
+    for agent in &mut removed {
+        agent.enabled = agent.name == "manager";
+    }
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+        "wake":"manual","subagents":"on","agents":removed
+    }}))?;
+    crate::wakes::policy::turn_version(&db, RUN, "remove-advisor")?;
+    tick(&mut db, 6_000)?;
+
+    let row_for = |seq: i64| -> Result<(String, Option<String>)> {
+        Ok(db.query_row(
+            "SELECT disposition, detail FROM wake_deliveries WHERE run=?1 AND role='advisor' AND trigger_seq=?2",
+            rusqlite::params![RUN, seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    assert_eq!(row_for(done_sig)?, ("completed".to_owned(), None));
+    assert_eq!(row_for(inflight_sig)?, ("role_removed".to_owned(), Some("in_flight".to_owned())));
+    assert_eq!(row_for(queued_sig)?, ("role_removed".to_owned(), Some("queued".to_owned())));
+    let queued_status: String = db.query_row(
+        "SELECT status FROM input_queue WHERE run=?1 AND id=?2",
+        rusqlite::params![RUN, queued_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(queued_status, "not_delivered");
+    let role_removed_skips = skipped_facts(&db)?
+        .into_iter()
+        .filter(|skip| skip["reason"] == "role_removed")
+        .count();
+    assert_eq!(role_removed_skips, 2);
+    // Subsequent ticker passes are idempotent and do not duplicate role_removed skip facts.
+    tick(&mut db, 7_000)?;
+    assert_eq!(
+        skipped_facts(&db)?.into_iter().filter(|skip| skip["reason"] == "role_removed").count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn visualizer_deduplicates_glyph_and_native_registration_on_logical_source_identity() -> Result<()> {
+    let mut agents = crate::profile_agents::defaults()?;
+    for agent in &mut agents {
+        agent.enabled = agent.name == "visualizer";
+    }
+    let mut db = fixture(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"configure","profile":{
+        "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini",
+        "wake":"manual","subagents":"on","agents":agents
+    }}))?;
+    tick(&mut db, 1_000)?;
+    let glyph_seq = emit(&mut db, crate::glyph_bridge::REGISTERED_KIND, json!({
+        "source": "craftax", "endpoint": "/tmp/craftax.ndjson"
+    }))?;
+    let native_seq = emit(&mut db, "source.registered", json!({
+        "source": "craftax", "plugin": "glyph", "dialect": "returns"
+    }))?;
+    let fired = tick(&mut db, 2_000)?.fired;
+    assert_eq!(fired.len(), 1, "one Glyph attach must wake Visualizer once: {fired:?}");
+    assert_eq!(fired[0].trigger, Trigger::Signal {
+        kind: crate::glyph_bridge::REGISTERED_KIND.to_owned(),
+        seq: glyph_seq,
+    });
+    let dedup_disp: String = db.query_row(
+        "SELECT disposition FROM wake_deliveries WHERE run=?1 AND role='visualizer' AND trigger_seq=?2",
+        rusqlite::params![RUN, native_seq],
+        |r| r.get(0),
+    )?;
+    assert_eq!(dedup_disp, "deduplicated");
+
+    // Settle the first wake; a distinct source registration still wakes Visualizer once.
+    db.execute(
+        "INSERT INTO turns(run,id,role,cause,result) VALUES(?1,?2,'visualizer',?3,'{}')",
+        rusqlite::params![RUN, format!("woken-{}", fired[0].seq), fired[0].seq],
+    )?;
+    tick(&mut db, 3_000)?;
+    let other_seq = emit(&mut db, "source.registered", json!({
+        "source": "harbor-eval", "plugin": "harbor", "dialect": "status"
+    }))?;
+    let second = tick(&mut db, 4_000)?.fired;
+    assert_eq!(second.len(), 1, "distinct source registration must still wake Visualizer: {second:?}");
+    assert_eq!(second[0].trigger, Trigger::Signal {
+        kind: "source.registered".to_owned(),
+        seq: other_seq,
+    });
+    Ok(())
 }

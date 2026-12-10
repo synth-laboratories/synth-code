@@ -7,8 +7,8 @@ from typing import Any
 
 from ..limits import LIMITS
 from . import catalog as catalogs
-from . import trust
-from .auth import Mode
+from . import policy, resources, trust
+from .auth import Mode, validate_account_label
 from .calls import call, check_arguments, check_live_digest, pinned_tool, shape, spill
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef, ToolClass, Workspace, always_show, load
@@ -35,14 +35,23 @@ def _field(request: dict[str, Any], name: str, kind: type) -> Any:
 
 def _server(ctx: Context, server_id: str) -> ServerDef:
     server = load(ctx.home, server_id)
+    policy.check(ctx.home, server)
     ctx.workspace.check_server(server_id)
     if ctx.workspace.grants is not None:
         trust.check(ctx.home, ctx.workspace.directory, server)
     return server
 
 
-async def fetch_catalog(ctx: Context, server: ServerDef) -> dict[str, Any]:
-    async with connect(ctx.home, server, ctx.mode, **ctx.auth_options) as live:
+def _connect_options(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
+    options = dict(ctx.auth_options)
+    if "account" in request and request["account"] is not None:
+        options["account_label"] = validate_account_label(request["account"])
+    return options
+
+
+async def fetch_catalog(ctx: Context, server: ServerDef, *, auth_options: dict[str, Any] | None = None) -> dict[str, Any]:
+    options = ctx.auth_options if auth_options is None else auth_options
+    async with connect(ctx.home, server, ctx.mode, **options) as live:
         try:
             raw = await catalogs.list_tools(live.session)
         except McpRefusal:
@@ -58,7 +67,7 @@ async def full_catalog(ctx: Context, request: dict[str, Any]) -> tuple[ServerDef
     """The pinned (or freshly fetched) catalog with full schemas, filtered to the granted tools."""
     server = _server(ctx, _field(request, "server", str))
     cached = None if request.get("refresh") is True else catalogs.pinned(ctx.home, server, None)
-    result = cached if cached is not None else await fetch_catalog(ctx, server)
+    result = cached if cached is not None else await fetch_catalog(ctx, server, auth_options=_connect_options(ctx, request))
     tools = [t for t in result["tools"] if ctx.workspace.permits(server.id, t["name"])]
     return server, {**result, "tools": tools}
 
@@ -80,14 +89,16 @@ async def op_catalog(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _default_servers(ctx: Context) -> list[str]:
-    """No `servers` named: every server the workspace enables and the user trusts. An untrusted
-    repo entry is skipped here; naming it explicitly refuses `mcp_workspace_untrusted`."""
+    """No `servers` named: every server the workspace enables, the admin allows and the user trusts.
+    An untrusted or admin-denied entry is skipped here; naming it explicitly refuses typed."""
     if ctx.workspace.grants is None or ctx.workspace.directory is None:
         return []
-    return [
-        s for s in sorted(ctx.workspace.grants)
-        if trust.is_trusted(ctx.home, ctx.workspace.directory, load(ctx.home, s))
-    ]
+    kept: list[str] = []
+    for s in sorted(ctx.workspace.grants):
+        server = load(ctx.home, s)
+        if policy.is_allowed(ctx.home, server) and trust.is_trusted(ctx.home, ctx.workspace.directory, server):
+            kept.append(s)
+    return kept
 
 
 async def op_search(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
@@ -125,14 +136,17 @@ async def op_call(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
     ctx.workspace.check_tool(server.id, tool)
     if claimed not in (ToolClass.READ, ToolClass.WRITE):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "request field 'class' must be read or write")
+    if ctx.workspace.role == "sideagent" and (claimed == ToolClass.WRITE or entry["class"] != ToolClass.READ):
+        raise McpRefusal(Code.TOOL_NOT_GRANTED, Stage.GRANT, f"side agents have read-only MCP access; {tool!r} refused")
     if claimed == ToolClass.READ and entry["class"] != ToolClass.READ:
         raise McpRefusal(Code.TOOL_NOT_GRANTED, Stage.GRANT, f"{tool!r} is a write; it needs an approved effect")
     arguments = check_arguments(entry, request.get("arguments"))
+    options = _connect_options(ctx, request)
     write = entry["class"] == ToolClass.WRITE
     issued = False
     shaped: dict[str, Any] | None = None
     try:
-        async with connect(ctx.home, server, ctx.mode, **ctx.auth_options) as live:
+        async with connect(ctx.home, server, ctx.mode, **options) as live:
             await check_live_digest(live.session, server, live.instructions, digest)
             issued = True
             try:
@@ -160,4 +174,67 @@ async def op_run(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
                             lambda: _server(ctx, server.id))
 
 
-OPS = {"catalog": op_catalog, "search": op_search, "describe": op_describe, "call": op_call, "run": op_run}
+async def op_resources(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
+    """Phase 4: list MCP resources with bounded pagination."""
+    server = _server(ctx, _field(request, "server", str))
+    async with connect(ctx.home, server, ctx.mode, **_connect_options(ctx, request)) as live:
+        try:
+            items = await resources.list_resources(live.session, ctx.call_timeout)
+        except McpRefusal:
+            raise
+        except Exception as error:  # noqa: BLE001
+            raise translate(error, live.auth, Stage.CATALOG) from None
+    return {"ok": True, "server": server.id, "identity": server.identity, "resources": items}
+
+
+async def op_resource_read(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
+    """Phase 4: read one MCP resource URI with bounded size and 0600 spill."""
+    server = _server(ctx, _field(request, "server", str))
+    uri = _field(request, "uri", str)
+    async with connect(ctx.home, server, ctx.mode, **_connect_options(ctx, request)) as live:
+        try:
+            return await resources.read_resource(ctx.home, server, live.session, uri, ctx.call_timeout)
+        except McpRefusal:
+            raise
+        except Exception as error:  # noqa: BLE001
+            raise translate(error, live.auth, Stage.CALL) from None
+
+
+async def op_prompts(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
+    """Phase 4: list MCP prompts with bounded pagination."""
+    server = _server(ctx, _field(request, "server", str))
+    async with connect(ctx.home, server, ctx.mode, **_connect_options(ctx, request)) as live:
+        try:
+            items = await resources.list_prompts(live.session, ctx.call_timeout)
+        except McpRefusal:
+            raise
+        except Exception as error:  # noqa: BLE001
+            raise translate(error, live.auth, Stage.CATALOG) from None
+    return {"ok": True, "server": server.id, "identity": server.identity, "prompts": items}
+
+
+async def op_prompt_get(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
+    """Phase 4: resolve one MCP prompt with bounded size and 0600 spill."""
+    server = _server(ctx, _field(request, "server", str))
+    name = _field(request, "name", str)
+    arguments = request.get("arguments")
+    async with connect(ctx.home, server, ctx.mode, **_connect_options(ctx, request)) as live:
+        try:
+            return await resources.get_prompt(ctx.home, server, live.session, name, arguments, ctx.call_timeout)
+        except McpRefusal:
+            raise
+        except Exception as error:  # noqa: BLE001
+            raise translate(error, live.auth, Stage.CALL) from None
+
+
+OPS = {
+    "catalog": op_catalog,
+    "search": op_search,
+    "describe": op_describe,
+    "call": op_call,
+    "run": op_run,
+    "resources": op_resources,
+    "resource_read": op_resource_read,
+    "prompts": op_prompts,
+    "prompt_get": op_prompt_get,
+}

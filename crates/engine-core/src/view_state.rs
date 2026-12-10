@@ -98,6 +98,108 @@ pub struct CursorBinding {
     pub channel: CursorName,
 }
 
+/// A renderer reads these field names from the mounted source, never from another run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeComparison {
+    pub title: String,
+    pub rows: Vec<String>,
+    pub episode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<EpisodeOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<PairedComparison>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeOrder {
+    pub field: String,
+    pub direction: OrderDirection,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedComparison {
+    pub baseline: String,
+    pub candidate: String,
+    pub max_drop: MaxDrop,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+/// Private storage ensures all instances are finite, making equality reflexive.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(try_from = "f64")]
+pub struct MaxDrop(f64);
+
+impl Eq for MaxDrop {}
+
+impl TryFrom<f64> for MaxDrop {
+    type Error = &'static str;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if value.is_finite() && value >= 0.0 {
+            Ok(Self(value))
+        } else {
+            Err("max_drop must be finite and nonnegative")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderDirection { Ascending, Descending }
+
+impl EpisodeComparison {
+    pub fn valid(&self) -> bool {
+        let label = |s: &str, max| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+        label(&self.title, 96) && label(&self.episode, 64)
+            && (1..=4).contains(&self.rows.len()) && (1..=3).contains(&self.fields.len())
+            && self.subject.as_ref().is_none_or(|field| label(field, 64))
+            && self.order_by.as_ref().is_none_or(|order| self.fields.contains(&order.field))
+            && self.paired.as_ref().is_none_or(|pair| {
+                pair.baseline != pair.candidate
+                    && self.fields.contains(&pair.baseline)
+                    && self.fields.contains(&pair.candidate)
+                    && pair.unit.as_ref().is_none_or(|unit| label(unit, 32))
+            })
+            && self.references.len() <= 3
+            && self.rows.iter().chain(&self.fields).chain(&self.references).all(|s| label(s, 64))
+            && self.fields.iter().enumerate().all(|(index, s)| !self.fields[..index].contains(s))
+    }
+}
+
+/// Paired evidence the owner asked to check before advancing a candidate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedReviewChecks {
+    pub positive_mean_gain: bool,
+    pub preserve_achievement: ItemId,
+    pub positive_ci_lower_bound: bool,
+}
+
+/// User-visible criterion attached to this run's source-view mount.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String")]
+pub struct ReviewCriterion(String);
+
+impl TryFrom<String> for ReviewCriterion {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+            return Err("review criterion must be a single line of 1–256 bytes");
+        }
+        Ok(Self(value))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
@@ -109,11 +211,17 @@ pub struct Mount {
     pub density: Density,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_rows: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_criterion: Option<ReviewCriterion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_checks: Option<PairedReviewChecks>,
     pub emits: Option<CursorBinding>,
     pub consumes: Option<CursorBinding>,
     /// The side-agent role whose `panel_update` mounted this panel; absent for owner mounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<EpisodeComparison>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -309,6 +417,8 @@ pub enum Refusal {
     MissingFocus,
     #[error("mount does not exist")]
     MissingMount,
+    #[error("invalid episode comparison on mount")]
+    InvalidComparison,
     #[error("layout has duplicate mount IDs")]
     DuplicateMount,
     #[error("layout has duplicate tool pins")]
@@ -608,6 +718,9 @@ impl Layout {
         bound(self.mounts.len(), MAX_MOUNTS)?;
         bound(self.pins.len(), MAX_PINS)?;
         bound(self.activity_groups.len(), MAX_ACTIVITY_GROUPS)?;
+        if self.mounts.iter().any(|m| m.comparison.as_ref().is_some_and(|spec| !spec.valid())) {
+            return Err(Refusal::InvalidComparison);
+        }
         let mounts: BTreeSet<_> = self.mounts.iter().map(|mount| &mount.id).collect();
         if mounts.len() != self.mounts.len() {
             return Err(Refusal::DuplicateMount);

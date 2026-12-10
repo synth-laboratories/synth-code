@@ -119,6 +119,40 @@ pub(super) fn target(name: &str) -> Result<(File, CString)> {
     }
     Ok((dir, leaf))
 }
+/// [`target`] for an approved create: missing intermediate directories are made (`0o755` less
+/// umask), because the card names the full path and its parents are part of what the owner
+/// approved. Every component is still opened `O_NOFOLLOW | O_DIRECTORY`, so a symlinked or
+/// non-directory parent refuses exactly as in [`target`].
+pub(super) fn target_creating(name: &str) -> Result<(File, CString)> {
+    validate_target(name, DomainRefusalCode::InvalidTarget, None)?;
+    let mut parts = name.split('/').collect::<Vec<_>>();
+    let leaf = CString::new(parts.pop().context("empty_target")?)?;
+    let mut dir = File::open(".")?;
+    for part in parts {
+        let part = CString::new(part)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        dir = match open_at(&dir, &part, flags) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                mkdir_at(&dir, &part)?;
+                open_at(&dir, &part, flags).map_err(path_error)?
+            }
+            opened => opened.map_err(path_error)?,
+        };
+    }
+    Ok((dir, leaf))
+}
+fn mkdir_at(parent: &File, name: &CStr) -> Result<()> {
+    // SAFETY: name is nul terminated and parent remains open throughout the syscall.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // A concurrent create made it first: the O_NOFOLLOW open that follows decides.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(path_error(error));
+        }
+    }
+    parent.sync_all()?;
+    Ok(())
+}
 pub fn absent(name: &str) -> Result<()> {
     let (dir, leaf) = target(name)?;
     match open_at(&dir, &leaf, libc::O_RDONLY | libc::O_NONBLOCK) {
@@ -166,12 +200,16 @@ pub fn read(name: &str) -> Result<ReadFile<'_>> {
 }
 
 pub(super) fn ensure_revision(dir: &File, leaf: &CStr, expected: &str) -> Result<()> {
+    read_revision(dir, leaf, expected).map(|_| ())
+}
+
+pub(super) fn read_revision(dir: &File, leaf: &CStr, expected: &str) -> Result<Vec<u8>> {
     let data = read_at(dir, leaf)?;
     ensure!(
         format!("{:x}", Sha256::digest(&data)) == expected,
         DomainRefusalCode::TargetRevisionConflict.required(None, "target_revision_matches")
     );
-    Ok(())
+    Ok(data)
 }
 
 fn read_at(dir: &File, leaf: &CStr) -> Result<Vec<u8>> {
@@ -344,6 +382,7 @@ pub enum Action {
     HillclimbLaunch,
     GlyphMount,
     WorkspaceEvaluate,
+    WorkspaceCompare,
     /// An approval-gated bundled pack enablement; delivery verifies the pack and materializes its env.
     EnablePack,
     /// An approval-gated agent profile change (SIDE_AGENTS_SPEC §0.1); delivery stages it.
@@ -355,13 +394,15 @@ pub enum Action {
     MemoryAdopt,
     /// An approval-gated MCP write (MCP_PLAN.md §4.3): delivery runs the host `call` op.
     McpCall,
+    /// An approval-gated agent-written script run as a confined background job (SYN-6629).
+    ScriptLaunch,
 }
 
 impl Action {
     pub(crate) fn is_research(&self) -> bool {
         matches!(
             self,
-            Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::EnablePack
+            Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::WorkspaceCompare | Self::EnablePack | Self::ScriptLaunch
         )
     }
 

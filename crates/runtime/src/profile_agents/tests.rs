@@ -16,6 +16,7 @@ const TOOLS: &[&str] = &[
     "notify_user",
     "read_journal",
     "panel_update",
+    "author_glyph_view", // SYN-6504
     "read_file",
     "count_bytes",
     "monitor_create",
@@ -27,7 +28,16 @@ const TOOLS: &[&str] = &[
     "playbook_rollback", // lane:playbook
     "hillclimb_read",  // lane:advisoragent
     "glyph_summarize", // lane:advisoragent
+    "hillclimb_evidence", // lane:advisoragent (SYN-6492)
     "memory_read",     // lane:memory
+    "research_record_append", // lane:memory (SYN-6638)
+    "research_record_query", // lane:memory (SYN-6638)
+    "research_record_withdraw", // lane:memory (SYN-6638)
+    "research_record_verify_citations", // lane:memory (SYN-6638)
+    "research_record_summary", // lane:memory (SYN-6638)
+    "result_walkthrough_compile_and_file", // lane:memory (SYN-6647)
+    "result_walkthrough_read", // lane:memory (SYN-6647)
+    "finish_review",   // SYN-6624 typed Advisor review outcome
 ];
 
 fn catalog() -> ToolCatalog<'static> {
@@ -250,6 +260,7 @@ fn wake_signals_parse_into_the_closed_source_set() -> Result<()> {
         ("grade.recorded", SignalSource::GradeRecorded),
         ("job.finished", SignalSource::JobFinished),
         ("job.failed", SignalSource::JobFailed),
+        ("glyph.source.registered", SignalSource::GlyphSourceRegistered),
         ("source.registered", SignalSource::SourceRegistered),
         ("panel.stale", SignalSource::PanelStale),
         (
@@ -350,5 +361,39 @@ fn monitor_templates_revise_applies_rolls_back_and_refuses_invalid() -> Result<(
     agent_rollback(&db, RUN, &ChangeActor::User, &rollback, &catalog())?;
     ensure!(store::begin_turn(&db, RUN, "t3")? == 3);
     ensure!(advisor_templates(&db)? == before, "rollback restores the earlier templates");
+    Ok(())
+}
+
+#[test]
+fn monitor_authority_matches_default_grants_and_refuses_contradictions() -> Result<()> {
+    let agents = defaults()?;
+    let authority_of = |name: &str| {
+        agents.iter().find(|entry| entry.name == name).map(AgentEntry::monitor_authority)
+    };
+    assert_eq!(authority_of("manager"), Some(MonitorAuthority::CrossAgent));
+    assert_eq!(authority_of("advisor"), Some(MonitorAuthority::OwnOnly));
+    assert_eq!(authority_of("visualizer"), Some(MonitorAuthority::OwnOnly));
+
+    let mut no_cross_tool = defaults()?;
+    no_cross_tool[0].tools = vec!["notify_user".into(), "monitor_list".into()];
+    assert_eq!(
+        validate(&no_cross_tool, &catalog()),
+        Err(AgentRefusal::ContradictoryMonitorGrant {
+            agent: "manager".into(),
+            stage: "profile_validation",
+            cause: "manage_monitors_true_without_cross_agent_tool".into(),
+        })
+    );
+
+    let mut templates_without_create = defaults()?;
+    templates_without_create[1].tools.retain(|tool| tool != "monitor_create");
+    assert_eq!(
+        validate(&templates_without_create, &catalog()),
+        Err(AgentRefusal::ContradictoryMonitorGrant {
+            agent: "advisor".into(),
+            stage: "profile_validation",
+            cause: "monitor_templates_without_monitor_create".into(),
+        })
+    );
     Ok(())
 }

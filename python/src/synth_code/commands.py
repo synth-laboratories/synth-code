@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, TypeAlias
@@ -21,6 +21,7 @@ __all__ = [
     "Command",
     "CommandResult",
     "CommandSpec",
+    "Dock",
     "EnterCompletion",
     "Failed",
     "FollowLink",
@@ -62,6 +63,18 @@ class Overlay:
     """The command rendered text for the detail overlay."""
 
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Dock:
+    """The command's answer docks above the composer; the transcript stays in view (`/context`).
+
+    ``render(width)`` lays the answer out for the pane width on every frame: lines of segments
+    with ``text``, ``style`` and ``bold`` (`context_panel.Segment`). Esc closes the dock and the
+    next submitted input replaces it.
+    """
+
+    render: Callable[[int], Sequence[Sequence[object]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +237,7 @@ class Operate:
 
 
 CommandResult: TypeAlias = (
-    Overlay | StatusRow | View | Action | AgentUi | Layout | Panel | OpenRun | SelectEvent
+    Overlay | Dock | StatusRow | View | Action | AgentUi | Layout | Panel | OpenRun | SelectEvent
     | FollowLink | Research | Cancel | Steer | Withdraw | Failed | Skills | Operate | NotifyChange
 )
 # The client is the attached `client.Client`; typed loosely here to keep this module import-light.

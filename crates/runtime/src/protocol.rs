@@ -58,6 +58,12 @@ pub enum Command {
     SourceRegister(crate::surface::Registration),
     #[serde(rename = "glyph.register")]
     GlyphRegister(crate::glyph_bridge::register_op::Request), // lane:glyph2
+    #[serde(rename = "glyph.view_intent.record")]
+    GlyphViewIntentRecord(crate::glyph_bridge::view_intent_op::RecordRequest), // SYN-6551
+    #[serde(rename = "glyph.view_intent.resolve")]
+    GlyphViewIntentResolve(crate::glyph_bridge::view_intent_op::ResolveRequest), // SYN-6551
+    #[serde(rename = "hillclimb.evidence.bind")]
+    EvidenceBind(crate::agent_tools::evidence_bind_op::Request), // SYN-6492
     #[serde(rename = "memory.read.record")]
     MemoryReadRecord(crate::memory_read_op::Request), // SYN-6247
     #[serde(rename = "source.fact")]
@@ -158,6 +164,8 @@ pub enum Command {
         at: Option<u64>,
         before: Option<u64>,
     },
+    #[serde(rename = "hillclimb.results")]
+    HillclimbResults { producer_run: Option<String> },
     #[serde(rename = "nodes.active")]
     ActiveNodes,
     Resume,
@@ -177,6 +185,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         requires: Vec<crate::composition::Requirement>,
     },
+    #[serde(rename = "workflow.replay")]
+    ReplayWorkflow { machine: crate::composition::Machine, revision: String, event: i64 },
+    #[serde(rename = "workflow.bind")]
+    BindWorkflow { workspace: String, machine: crate::composition::Machine, revision: String, active: bool },
+    #[serde(rename = "workflow.preview_trigger")]
+    PreviewTrigger {
+        machine: crate::composition::Machine,
+        event: i64,
+    },
     #[serde(rename = "hillclimb.campaign.revise")]
     HillclimbCampaign(crate::hillclimb::Campaign),
     #[serde(rename = "hillclimb.candidate.freeze")]
@@ -185,6 +202,8 @@ pub enum Command {
     HillclimbGrade(crate::hillclimb::Grade),
     #[serde(rename = "core.intent.submit")]
     CoreIntent(crate::hillclimb::WakeIntent),
+    #[serde(rename = "review.decision.open")]
+    ReviewDecisionOpen(crate::handoff_decision::DecisionBinding),
     Watch {
         after: u64,
         limit: Option<u64>,
@@ -235,6 +254,8 @@ pub enum Command {
         profile: crate::profiles::Profile,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        initial_side_models: Vec<crate::models::SideModelBinding>,
     },
     SetModel {
         role: String,
@@ -281,7 +302,13 @@ pub enum Command {
     Approve {
         effect: String,
         digest: String,
+        /// Also approve later cards from this tool, or every later card, for the rest of this
+        /// runtime process (SYN-6659).
+        #[serde(default)]
+        scope: crate::approval_grants::ApprovalScope,
     },
+    /// End every approval grant for the run (SYN-6659).
+    ClearGrants,
     Execute {
         effect: String,
     },

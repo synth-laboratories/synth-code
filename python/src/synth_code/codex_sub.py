@@ -13,7 +13,7 @@ import shutil
 import stat
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib import error, request
@@ -29,13 +29,22 @@ __all__ = [
     "DEFAULT_MODEL",
     "EFFORTS",
     "MODELS",
+    "MODEL_CATALOG",
     "PROVIDER_ID",
+    "TERMINAL_USAGE_LIMIT_CODES",
+    "TRANSIENT_THROTTLE_CODES",
     "CodexAuth",
+    "ModelSpec",
+    "SchemaIncompatibility",
+    "audit_tool_schema_strictness",
+    "audit_tool_schemas",
     "auth_path",
+    "classify_step_usage",
     "infer_step",
     "login",
     "read_auth",
     "request_step",
+    "resolve_output_token_cap",
     "status",
     "step_body",
 ]
@@ -45,16 +54,191 @@ CHATGPT_CODEX_ORIGIN = "https://chatgpt.com/backend-api/codex"
 CHATGPT_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_EFFORT = "medium"
-MODELS: tuple[str, ...] = (
-    "gpt-6.2-sol",
-    "gpt-6.1-terra",
-    "gpt-6-luna",
-    "gpt-5.4",
-    "gpt-5.3-codex",
-    "gpt-5.2-codex",
-    "gpt-5-mini",
-)
 EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_CODEX_WIRE_CAP_REASON = "chatgpt_codex_responses_rejects_max_output_tokens"
+TRANSIENT_THROTTLE_CODES: frozenset[str] = frozenset(
+    {"rate_limit_exceeded", "upstream_rate_limit_exceeded", "too_many_requests"}
+)
+TERMINAL_USAGE_LIMIT_CODES: frozenset[str] = frozenset(
+    {
+        "usage_limit_reached",
+        "upstream_usage_limit_reached",
+        "weekly_allowance_exhausted",
+        "free_allowance_exhausted",
+    }
+)
+_OUTPUT_PROGRESS_EVENTS: frozenset[str] = frozenset(
+    {
+        "response.output_text.delta",
+        "response.function_call_arguments.delta",
+        "response.output_item.added",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpec:
+    """Explicit per-model capability and wire contract entry for ChatGPT Codex Responses."""
+
+    model: str
+    max_output_tokens: int
+    efforts: tuple[str, ...] = EFFORTS
+    default_effort: str = DEFAULT_EFFORT
+    # ChatGPT's /backend-api/codex/responses rejects wire `max_output_tokens` and `max_tool_calls` (HTTP 400).
+    wire_max_output_tokens: bool = False
+    wire_max_output_tokens_reason: str | None = _CODEX_WIRE_CAP_REASON
+    wire_max_tool_calls: bool = False
+
+
+MODEL_CATALOG: Mapping[str, ModelSpec] = {
+    "gpt-6.2-sol": ModelSpec("gpt-6.2-sol", max_output_tokens=32_768),
+    "gpt-6.1-terra": ModelSpec("gpt-6.1-terra", max_output_tokens=32_768),
+    "gpt-6-luna": ModelSpec("gpt-6-luna", max_output_tokens=32_768),
+    "gpt-5.4": ModelSpec("gpt-5.4", max_output_tokens=32_768),
+    "gpt-5.3-codex": ModelSpec("gpt-5.3-codex", max_output_tokens=32_768),
+    "gpt-5.2-codex": ModelSpec("gpt-5.2-codex", max_output_tokens=32_768),
+    "gpt-5-mini": ModelSpec("gpt-5-mini", max_output_tokens=16_384),
+}
+MODELS: tuple[str, ...] = tuple(MODEL_CATALOG)
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaIncompatibility:
+    """One reason a function tool schema cannot enable OpenAI Responses `strict: true`."""
+
+    tool: str
+    path: str
+    code: str
+    detail: str
+
+
+def resolve_output_token_cap(model: str, requested: object = None) -> tuple[int, bool]:
+    """Return `(effective_ceiling, send_on_wire)` derived from `MODEL_CATALOG`."""
+    spec = MODEL_CATALOG.get(model)
+    if spec is None:
+        raise shoal.StepInvalid(
+            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
+            f"model {model!r} is not supported by {PROVIDER_ID}",
+        )
+    if requested is None:
+        return spec.max_output_tokens, spec.wire_max_output_tokens
+    if type(requested) is not int or requested <= 0:
+        raise shoal.StepInvalid(
+            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
+            f"max_output_tokens must be a positive integer, got {requested!r}",
+        )
+    return min(requested, spec.max_output_tokens), spec.wire_max_output_tokens
+
+
+def _audit_schema_node(
+    tool_name: str,
+    schema: object,
+    path: str,
+    issues: list[SchemaIncompatibility],
+) -> None:
+    if not isinstance(schema, Mapping):
+        issues.append(SchemaIncompatibility(tool_name, path, "schema_not_object", "schema node must be a JSON object"))
+        return
+    if "oneOf" in schema:
+        issues.append(SchemaIncompatibility(tool_name, f"{path}.oneOf", "unsupported_one_of", "strict mode disallows oneOf"))
+    schema_type = schema.get("type")
+    if schema_type is None and not any(key in schema for key in ("anyOf", "oneOf", "allOf", "$ref")):
+        issues.append(SchemaIncompatibility(tool_name, path, "missing_type", "strict mode expects an explicit schema type"))
+    is_object = schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type) or "properties" in schema
+    if is_object:
+        if schema.get("additionalProperties") is not False:
+            issues.append(
+                SchemaIncompatibility(
+                    tool_name,
+                    path,
+                    "additional_properties_not_false",
+                    "object schema must set additionalProperties to false",
+                )
+            )
+        props = schema.get("properties")
+        if props is not None:
+            if not isinstance(props, Mapping):
+                issues.append(SchemaIncompatibility(tool_name, f"{path}.properties", "invalid_properties", "properties must be a mapping"))
+            else:
+                required_raw = schema.get("required")
+                required = set(required_raw) if isinstance(required_raw, list) and all(isinstance(item, str) for item in required_raw) else set()
+                for prop_name, prop_schema in props.items():
+                    if prop_name not in required:
+                        issues.append(
+                            SchemaIncompatibility(
+                                tool_name,
+                                f"{path}.properties.{prop_name}",
+                                "optional_property_not_required",
+                                "strict mode requires every property to appear in required",
+                            )
+                        )
+                    _audit_schema_node(tool_name, prop_schema, f"{path}.properties.{prop_name}", issues)
+                for req_name in sorted(required):
+                    if req_name not in props:
+                        issues.append(
+                            SchemaIncompatibility(
+                                tool_name,
+                                f"{path}.required.{req_name}",
+                                "unknown_required_property",
+                                "required property is absent from properties",
+                            )
+                        )
+    is_array = schema_type == "array" or (isinstance(schema_type, list) and "array" in schema_type)
+    if is_array:
+        if "items" not in schema or not isinstance(schema["items"], Mapping):
+            issues.append(SchemaIncompatibility(tool_name, path, "missing_items", "array schema must define object items"))
+        else:
+            _audit_schema_node(tool_name, schema["items"], f"{path}.items", issues)
+    for combiner in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(combiner)
+        if isinstance(branches, list):
+            for idx, branch in enumerate(branches):
+                _audit_schema_node(tool_name, branch, f"{path}.{combiner}[{idx}]", issues)
+    for defs_key in ("$defs", "definitions"):
+        defs = schema.get(defs_key)
+        if isinstance(defs, Mapping):
+            for def_name, def_schema in defs.items():
+                _audit_schema_node(tool_name, def_schema, f"{path}.{defs_key}.{def_name}", issues)
+
+
+def audit_tool_schema_strictness(tool: Mapping[str, object]) -> tuple[SchemaIncompatibility, ...]:
+    """Audit a single function tool definition against OpenAI Responses strict-schema rules."""
+    if tool.get("type") != "function":
+        return ()
+    name = str(tool.get("name") or "<unnamed>")
+    parameters = tool.get("parameters")
+    if not isinstance(parameters, Mapping):
+        return (SchemaIncompatibility(name, "parameters", "missing_parameters", "function tool lacks object parameters"),)
+    issues: list[SchemaIncompatibility] = []
+    if parameters.get("type") != "object":
+        issues.append(SchemaIncompatibility(name, "parameters", "parameters_not_object", "root parameters type must be object"))
+    _audit_schema_node(name, parameters, "parameters", issues)
+    return tuple(issues)
+
+
+def audit_tool_schemas(tools: object) -> tuple[SchemaIncompatibility, ...]:
+    """Audit a sequence of tool definitions and return every strict-mode incompatibility found."""
+    if not isinstance(tools, list):
+        return ()
+    issues: list[SchemaIncompatibility] = []
+    for tool in tools:
+        if isinstance(tool, Mapping):
+            issues.extend(audit_tool_schema_strictness(tool))
+    return tuple(issues)
+
+
+def _prepare_tool(tool: object) -> object:
+    if not isinstance(tool, Mapping) or tool.get("type") != "function":
+        return tool
+    parameters = tool.get("parameters")
+    if not isinstance(parameters, Mapping) or parameters.get("type") != "object":
+        raise shoal.StepInvalid(
+            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
+            f"tool {tool.get('name')!r} parameters must be a JSON object schema",
+        )
+    issues = audit_tool_schema_strictness(tool)
+    requested_strict = tool.get("strict") is not False
+    return {**tool, "strict": requested_strict and not issues}
 _KNOWN_PLANS: Mapping[str, str] = {
     "plus": "Plus",
     "pro": "Pro",
@@ -338,44 +522,51 @@ def step_body(step: Mapping[str, object]) -> dict[str, object]:
             shoal.StepInvalidCode.STEP_REQUEST_INVALID,
             f"effort {effort!r} is not supported by {PROVIDER_ID}",
         )
+    spec = MODEL_CATALOG[model]
     body = shoal.step_body({**step, "provider": shoal.STEP_MODEL}, stream=True, effort=None)
     body["model"] = model
     body["store"] = False
     body["stream"] = True
     if effort is not None:
         body["reasoning"] = {"effort": effort}
-    # ChatGPT's /backend-api/codex/responses rejects max_output_tokens and max_tool_calls.
-    body.pop("max_output_tokens", None)
-    body.pop("max_tool_calls", None)
-    # OpenAI Responses strict mode rejects optional properties omitted from `required`
-    # (used by Synth Code built-in and pack tool schemas); the runtime validates every call strictly.
+    ceiling, send_cap = resolve_output_token_cap(model, body.get("max_output_tokens"))
+    if send_cap:
+        body["max_output_tokens"] = ceiling
+    else:
+        body.pop("max_output_tokens", None)
+    if not spec.wire_max_tool_calls:
+        body.pop("max_tool_calls", None)
     if isinstance(body.get("tools"), list):
-        body["tools"] = [
-            {**tool, "strict": False} if isinstance(tool, Mapping) and tool.get("type") == "function" else tool
-            for tool in body["tools"]
-        ]
+        body["tools"] = [_prepare_tool(tool) for tool in body["tools"]]
     return body
 
 
-def _post(
-    body: Mapping[str, object],
+def _parse_error_payload(raw: bytes) -> object:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _post_once(
+    req: request.Request,
     *,
-    origin: str,
-    auth: CodexAuth,
     opener,
     budgets: AdapterBudgets,
     on_event=None,
 ) -> Mapping[str, object]:
-    url = origin.rstrip("/") + "/responses"
-    headers = {
-        "Authorization": f"Bearer {auth.access_token}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "Originator": "synth-code",
-    }
-    if auth.account_id:
-        headers["ChatGPT-Account-Id"] = auth.account_id
-    req = request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    stream_usage: list[Mapping[str, object]] = []
+
+    def observe(event: object) -> None:
+        if isinstance(event, Mapping):
+            kind = event.get("type")
+            if kind == "response.completed" and isinstance(event.get("usage"), Mapping):
+                stream_usage.append(event["usage"])
+            elif kind == "token_count" and isinstance(event.get("usage"), Mapping):
+                stream_usage.append(event["usage"])
+        if on_event is not None:
+            on_event(event)
+
     try:
         with opener.open(req, timeout=shoal.SOCKET_IDLE_TIMEOUT_SECONDS) as response:
             # ChatGPT's Codex Responses endpoint streams SSE for `stream: true` even when
@@ -391,13 +582,14 @@ def _post(
             result = shoal.response_body(
                 response,
                 None,
-                on_event,
+                observe,
                 line_bytes=budgets.provider_line_bytes,
                 stream_bytes=budgets.adapter_stdout_bytes,
             )
     except error.HTTPError as exc:
-        raw = exc.read(65_536)
+        raw = exc.read(LIMITS.account_http_response_bytes_max)
         code = shoal.refusal_code(raw)
+        retry_after = shoal._refusal_retry_after(_parse_error_payload(raw), exc.headers)
         if exc.code in (401, 403) and code in (
             None,
             "untyped_http_error",
@@ -407,11 +599,97 @@ def _post(
         ):
             code = "codex_auth_expired"
         elif exc.code == 429 and code in (None, "untyped_http_error"):
-            code = "usage_limit_reached"
-        raise shoal.ShoalError(code or f"http_{exc.code}", status=exc.code) from exc
+            code = "rate_limit_exceeded" if retry_after is not None else "usage_limit_reached"
+        raise shoal.ShoalError(code or f"http_{exc.code}", status=exc.code, retry_after=retry_after) from exc
     if not isinstance(result, Mapping):
         raise shoal.ShoalError("invalid_response")
+    if result.get("usage") is None and stream_usage:
+        return {**result, "usage": stream_usage[-1]}
     return result
+
+
+def _post(
+    body: Mapping[str, object],
+    *,
+    origin: str,
+    auth: CodexAuth,
+    opener,
+    budgets: AdapterBudgets,
+    on_event=None,
+    clock=None,
+    sleep=None,
+) -> Mapping[str, object]:
+    """POST to Codex Responses, retrying pre-output transient 429 throttles under a hard bound."""
+    from time import monotonic, sleep as default_sleep
+
+    now = clock or monotonic
+    pause = sleep or default_sleep
+    url = origin.rstrip("/") + "/responses"
+    headers = {
+        "Authorization": f"Bearer {auth.access_token}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "Originator": "synth-code",
+    }
+    if auth.account_id:
+        headers["ChatGPT-Account-Id"] = auth.account_id
+    payload = json.dumps(body).encode("utf-8")
+    deadline = now() + shoal.UPSTREAM_THROTTLE_WAIT_SECONDS
+    throttles = 0
+    while True:
+        output_seen = False
+
+        def track_output(event: object) -> None:
+            nonlocal output_seen
+            if isinstance(event, Mapping) and event.get("type") in _OUTPUT_PROGRESS_EVENTS:
+                output_seen = True
+            if on_event is not None:
+                on_event(event)
+
+        req = request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            return _post_once(req, opener=opener, budgets=budgets, on_event=track_output)
+        except shoal.ShoalError as refusal:
+            if (
+                refusal.status != 429
+                or refusal.code not in TRANSIENT_THROTTLE_CODES
+                or refusal.code in TERMINAL_USAGE_LIMIT_CODES
+                or output_seen
+            ):
+                raise
+            backoff_table = shoal._UPSTREAM_BACKOFF_SECONDS
+            fallback_delay = backoff_table[min(throttles, len(backoff_table) - 1)]
+            delay = min(
+                refusal.retry_after if refusal.retry_after is not None else fallback_delay,
+                backoff_table[-1],
+            )
+            if delay < 0 or delay > deadline - now():
+                raise
+            throttles += 1
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": shoal.RETRYING_EVENT,
+                        "attempt": throttles + 1,
+                        "code": refusal.code,
+                        "upstream_status": refusal.status,
+                        "delay_seconds": delay,
+                    }
+                )
+            pause(delay)
+
+
+def classify_step_usage(raw_usage: object):
+    """Map raw Codex Responses usage payload to tagged `Usage` without coercing cost to zero."""
+    from .side_agents_preference import TokenCounts, Usage
+
+    if raw_usage is None:
+        return Usage.unreported("not_reported_by_codex")
+    cleaned = _summable_usage(raw_usage)
+    tokens = TokenCounts.from_mapping(cleaned) if cleaned is not None else None
+    if tokens is None:
+        return Usage.unreported("invalid_usage_from_codex")
+    return Usage.included_in_subscription(tokens)
 
 
 def request_step(
@@ -422,6 +700,8 @@ def request_step(
     opener=None,
     on_event=None,
     fixture: bool = False,
+    clock=None,
+    sleep=None,
 ) -> dict[str, object]:
     """Execute one stateless v3 step against the ChatGPT Codex Responses endpoint."""
     budgets = AdapterBudgets.resolve(step)
@@ -435,6 +715,8 @@ def request_step(
         opener=opener or shoal.opener(),
         budgets=budgets,
         on_event=on_event,
+        clock=clock,
+        sleep=sleep,
     )
     messages = shoal.step_messages(result)
     calls = shoal.function_calls(result, tools_enabled=role.uses_tools or bool(step.get("tools")))
@@ -468,7 +750,13 @@ def _summable_usage(usage: object) -> dict[str, object] | None:
     if not isinstance(usage, Mapping):
         return None
     cleaned = _summable_map(usage)
-    return cleaned or None
+    if not cleaned:
+        return None
+    inp = cleaned.get("input_tokens")
+    out = cleaned.get("output_tokens")
+    if "total_tokens" not in cleaned and type(inp) is int and type(out) is int:
+        cleaned["total_tokens"] = inp + out
+    return cleaned
 
 
 def _summable_map(mapping: Mapping[str, object]) -> dict[str, object]:
@@ -487,5 +775,13 @@ def _summable_map(mapping: Mapping[str, object]) -> dict[str, object]:
 
 def infer_step(step: Mapping[str, object], *, on_event=None) -> dict[str, object]:
     """Resolve local Codex OAuth credentials and execute one stateless step."""
-    auth = read_auth()
+    from .provider_fault import Code, ProviderFault, exception_fault
+
+    try:
+        auth = read_auth()
+    except shoal.ShoalError as error:
+        fault = exception_fault(error)
+        if fault.code is Code.SIGNED_OUT:
+            raise ProviderFault(replace(fault, stage="admission")) from error
+        raise
     return request_step(step, auth=auth, on_event=on_event)

@@ -126,3 +126,44 @@ fn viewer_cli_fails_closed_on_empty_or_control_override() {
     assert!(viewer_cli_from(Some(std::ffi::OsString::from("   "))).is_err());
     assert!(viewer_cli_from(Some(std::ffi::OsString::from("synth-code\n"))).is_err());
 }
+
+#[test]
+fn source_view_args_bind_stable_distinct_instance_id_per_operation() -> anyhow::Result<()> {
+    use engine_core::effect_delivery::Attempt;
+    use engine_core::lifecycle::OperationId;
+
+    let attempt_a = Attempt { operation: OperationId("a".repeat(64)), dispatch_seq: 1 };
+    let attempt_a_retry = Attempt { operation: OperationId("a".repeat(64)), dispatch_seq: 2 };
+    let attempt_b = Attempt { operation: OperationId("b".repeat(64)), dispatch_seq: 1 };
+    let instance_a = view_instance_id(&attempt_a)?;
+    assert_eq!(instance_a, view_instance_id(&attempt_a_retry)?);
+    let instance_b = view_instance_id(&attempt_b)?;
+    assert_ne!(instance_a, instance_b);
+
+    let viewer = ViewerLaunch {
+        state: PathBuf::from("/tmp/state"),
+        run: "run-1".into(),
+        source_id: "src-1".into(),
+        view_id: "glyph-job".into(),
+        key: PathBuf::from("/tmp/state/.key"),
+    };
+    let target = SourceView {
+        session_id: "session:s1".into(),
+        parent_block_id: "block:b1".into(),
+        source_id: "src-1".into(),
+        view_id: "glyph-job".into(),
+        expected_label: "Reader A".into(),
+        revision: None,
+        trial: None,
+    };
+    let args: Vec<String> = source_view_args(&viewer, &target, &instance_a)
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let flag_pos = args
+        .iter()
+        .position(|arg| arg == "--instance")
+        .ok_or_else(|| anyhow::anyhow!("Rex launch arguments are missing --instance"))?;
+    assert_eq!(args.get(flag_pos + 1).map(String::as_str), Some(instance_a.as_str()));
+    Ok(())
+}

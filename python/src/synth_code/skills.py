@@ -11,7 +11,7 @@ from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
 
-from . import edition
+from . import downloaded_packs, downloaded_skills, edition
 from .edition import EditionUnavailable, Feature, require_skill_action
 from .limits import LIMITS
 from .omission import clip_chars
@@ -19,7 +19,20 @@ from .omission import clip_chars
 # Skills every edition offers, and the edition-gated ones with the feature they belong to.
 SHIPPED_SKILLS = ("synth-code", "rex")
 _GLYPH_PACK = "synth_code_plugins.glyph"
+_PLUGINS_PACKAGE = "synth_code_plugins"
+# Match the shipped guide catalog's public pack ids. Python package names use underscores.
+_PACK_GUIDES = (
+    "containers", "core", "dspy", "gepa-ai", "glyph", "harbor",
+    "hillclimb", "jobs", "pressure", "subagents", "tanha", "tracepress",
+)
 _GLYPH_SKILLS = ("glyph-emit", "glyph-views", "glyph-sources", "tui-control")
+# Skills another bundled pack ships under `synth_code_plugins/<pack>/skills/<name>/SKILL.md`, by
+# name; offered while `/skills` offers the pack's own guide (`plugin_guides`).
+_PACK_SKILLS = {
+    "dspy-build": "dspy",
+    "gepa-ai-optimize": "gepa-ai",
+    "hillclimb-launch": "hillclimb",
+}
 FEATURE_SKILLS: dict[str, Feature] = {"subagent-delegation": Feature.MULTI_AGENT}
 
 _REX_GUIDE = """
@@ -195,12 +208,94 @@ def rex(args, workspace, *, run: Runner = subprocess.run):
     return result.stdout
 
 
+def plugin_guides() -> tuple[str, ...]:
+    """Bundled plugins whose `SKILL.md` `/skills` lists and reads, by plugin id (`/skills read hillclimb`).
+
+    The runtime's compiled guide catalog (`src/guides.rs`, owner view `guides`) decides what
+    reaches the core agent (its guide index and `read_guide`: agent guides only). Of these,
+    only agent guides can be pinned; operator guides refuse (`operator_guides`).
+    tests/test_skills_plugin_guides.py keeps every name here in that catalog under the same path.
+    """
+    if find_spec(_PLUGINS_PACKAGE) is None:
+        return ()
+    return tuple(
+        name
+        for name in _PACK_GUIDES
+        if _pack_directory(name).joinpath("SKILL.md").is_file()
+    )
+
+
+def _pack_directory(name: str):
+    return files(_PLUGINS_PACKAGE).joinpath(name.replace("-", "_"))
+
+
+def plugin_guide(name: str) -> str:
+    """A bundled plugin's usage guide: its `SKILL.md`."""
+    return _pack_directory(name).joinpath("SKILL.md").read_text(encoding="utf-8")
+
+
+# How `/skills list` marks a guide written for the owner (readable, never given to core).
+OPERATOR_MARK = "(operator-only)"
+
+
+class GuideOperatorOnly(ValueError):
+    """A pin of an operator guide: a pin reaches core's turns, and core cannot follow it.
+
+    `code` matches the runtime's `read_guide` refusal (`src/guides.rs`).
+    """
+
+    code = "guide_operator_only"
+
+    def __init__(self, name: str, audience: str):
+        super().__init__(f"{self.code}: guide {name} has audience {audience}; read it with /skills read {name}")
+        self.name = name
+        self.audience = audience
+
+
+def guide_audience(text: str) -> str | None:
+    """A guide's frontmatter `audience:` (`agent` or `operator`), else `None`."""
+    return guide_field(text, "audience")
+
+
+def guide_field(text: str, field: str) -> str | None:
+    if not text.startswith("---\n"):
+        return None
+    head, found, _ = text[4:].partition("\n---")
+    if not found:
+        return None
+    for line in head.splitlines():
+        key, colon, value = line.partition(":")
+        if colon and key.strip() == field:
+            return value.strip().strip('"') or None
+    return None
+
+
+def pack_skills() -> tuple[str, ...]:
+    """Skills bundled under a pack's `skills/` directory whose pack `/skills` offers."""
+    offered = plugin_guides()
+    return tuple(name for name, pack in _PACK_SKILLS.items() if pack in offered)
+
+
+def operator_guides() -> tuple[str, ...]:
+    """Bundled plugin and Glyph guides written for the owner, not core (docs/engine-v2/GUIDE_AUDIENCE.md).
+
+    The owner can still list and read them (`/skills read NAME`); they are never pinned into a
+    core turn, and the runtime's guide index and `read_guide` never serve them.
+    """
+    glyph = _GLYPH_SKILLS if find_spec(_GLYPH_PACK) is not None else ()
+    return tuple(name for name in (*glyph, *plugin_guides(), *pack_skills(), *downloaded_packs.installed(), *downloaded_skills.names()) if guide_audience(guide(name)) != "agent")
+
+
 def available_skills() -> tuple[str, ...]:
     """Skills this edition offers; a gated skill appears only where its feature ships."""
+    return tuple(dict.fromkeys((*bundled_skills(), *downloaded_packs.installed(), *downloaded_skills.names())))
+
+
+def bundled_skills() -> tuple[str, ...]:
     glyph_skills = _GLYPH_SKILLS if find_spec(_GLYPH_PACK) is not None else ()
     return SHIPPED_SKILLS + glyph_skills + tuple(
         name for name, feature in FEATURE_SKILLS.items() if edition.feature_available(feature)
-    )
+    ) + plugin_guides() + pack_skills()
 
 
 def guide(name, *, run: Runner = subprocess.run):
@@ -211,12 +306,18 @@ def guide(name, *, run: Runner = subprocess.run):
     if name == "rex":
         return rex(["show"], None, run=run)
     if name in _GLYPH_SKILLS and find_spec(_GLYPH_PACK) is not None:
-        return files(_GLYPH_PACK).joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
+        return _pack_directory("glyph").joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
     if name == "subagent-delegation":
         return (Path(__file__).parent / "guides/subagent-delegation/SKILL.md").read_text(
             encoding="utf-8"
         )
-    raise ValueError("Unknown skill")
+    if name in plugin_guides():
+        return plugin_guide(name)
+    if name in pack_skills():
+        return _pack_directory(_PACK_SKILLS[name]).joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
+    if name in downloaded_packs.installed():
+        return downloaded_packs.load(name).skill
+    return downloaded_skills.read(name)
 
 
 def revision(text):
@@ -272,8 +373,9 @@ def action(client, verb, name=None, workspace=None, operation=None, *, run: Runn
     from .session import latest, revise
 
     if verb in ("list", "search"):
+        operator = operator_guides()
         return [
-            skill
+            f"{skill} {OPERATOR_MARK}" if skill in operator else skill
             for skill in available_skills()
             if not name or name.lower() in skill
         ]
@@ -283,8 +385,11 @@ def action(client, verb, name=None, workspace=None, operation=None, *, run: Runn
         return guide(name, run=run)
     if verb in ("preview", "setup"):
         return setup_one(workspace, name, preview=verb == "preview", run=run)
-    if verb not in ("pin", "unpin") or name not in (*SHIPPED_SKILLS, *_GLYPH_SKILLS):
+    if verb not in ("pin", "unpin") or name not in (*SHIPPED_SKILLS, *_GLYPH_SKILLS, *plugin_guides(), *pack_skills(), *downloaded_packs.installed(), *downloaded_skills.names()):
         raise ValueError("Unknown skill operation")
+    if verb == "pin" and name in operator_guides():
+        # A pin reaches core's turns; core has no tool to follow an operator guide.
+        raise GuideOperatorOnly(name, guide_audience(guide(name)) or "undeclared")
     key = "skill-" + name
     prior = latest(client, client.run, key)
     text = "unpinned"

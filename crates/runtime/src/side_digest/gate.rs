@@ -80,7 +80,10 @@ pub(crate) fn gate(db: &mut Connection, run: &str, turn: &str, role: &str) -> Re
     super::spend::record_threshold(&tx, run, role, digest.through_seq, digest.spend)?;
     let hash = digest.hash()?;
     let unchanged = checkpoint.as_ref().is_some_and(|c| c.checkpoint_hash == hash);
-    let skip = agent.wake.skip_when_unchanged && unchanged && woken(&tx, run, turn)? == Woken::Cadence;
+    let skip = agent.wake.skip_when_unchanged
+        && unchanged
+        && woken(&tx, run, turn)? == Woken::Cadence
+        && !consumed_inbox(&tx, run, turn)?;
     let (kind, decision, gate) = if skip {
         let decision = Decision {
             role: role.to_owned(),
@@ -188,4 +191,85 @@ fn woken(db: &Connection, run: &str, turn: &str) -> Result<Woken> {
         .optional()?
         .flatten();
     Ok(if key.as_deref() == Some(CADENCE_KEY) { Woken::Cadence } else { Woken::Other })
+}
+
+fn consumed_inbox(db: &Connection, run: &str, turn: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events e
+             WHERE e.run=?1 AND e.kind='turn.reserved'
+               AND (
+                   json_extract(e.payload,'$.id')=?2
+                   OR EXISTS(SELECT 1 FROM fact_metadata m WHERE m.run=e.run AND m.seq=e.seq AND m.turn=?2)
+               )
+               AND json_type(e.payload,'$.inbox')='array'
+               AND json_array_length(e.payload,'$.inbox') > 0
+         )",
+        params![run, turn],
+        |row| row.get(0),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cadence_turn_with_consumed_inbox_message_is_not_skipped() -> Result<()> {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "side-digest-gate-inbox-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+        )));
+        std::fs::create_dir_all(&dir.0)?;
+        let mut db = crate::journal::open(&dir.0)?;
+        let run = "gate-inbox-run";
+        let (empty_cadence, inbox_cadence) = {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO runs VALUES(?)", [run])?;
+            tx.execute("INSERT INTO run_state VALUES(?,'active')", [run])?;
+            let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+            let agents = crate::profile_agents::defaults().map_err(anyhow::Error::msg)?;
+            store::seed(&tx, run, &agents, &catalog, &store::ChangeActor::User)?;
+            let first = append_explicit(
+                &tx, run, WAKE_FIRED, 0,
+                json!({"key": CADENCE_KEY, "role": "manager", "trigger": {"deadline": {"at_ms": 1000}}, "observed_at": 1000}),
+                FactMetadata { actor: ActorRef::Engine, cause: CauseRef::System("wake"), subject: SubjectId::Wake(CADENCE_KEY), turn: None, kind_version: 1 },
+            )?;
+            let second = append_explicit(
+                &tx, run, WAKE_FIRED, first,
+                json!({"key": CADENCE_KEY, "role": "manager", "trigger": {"deadline": {"at_ms": 2000}}, "observed_at": 2000}),
+                FactMetadata { actor: ActorRef::Engine, cause: CauseRef::System("wake"), subject: SubjectId::Wake(CADENCE_KEY), turn: None, kind_version: 1 },
+            )?;
+            let second_turn = format!("{WOKEN_INPUT_PREFIX}{second}");
+            append_explicit(
+                &tx, run, "turn.reserved", second,
+                json!({"id": second_turn, "role": "manager", "inbox": []}),
+                FactMetadata { actor: ActorRef::Engine, cause: CauseRef::System("wake"), subject: SubjectId::Turn(&second_turn), turn: Some(&second_turn), kind_version: 1 },
+            )?;
+            let third = append_explicit(
+                &tx, run, WAKE_FIRED, second,
+                json!({"key": CADENCE_KEY, "role": "manager", "trigger": {"deadline": {"at_ms": 3000}}, "observed_at": 3000}),
+                FactMetadata { actor: ActorRef::Engine, cause: CauseRef::System("wake"), subject: SubjectId::Wake(CADENCE_KEY), turn: None, kind_version: 1 },
+            )?;
+            let third_turn = format!("{WOKEN_INPUT_PREFIX}{third}");
+            append_explicit(
+                &tx, run, "turn.reserved", third,
+                json!({"id": third_turn, "role": "manager", "inbox": [{"event": 1, "message": "check stalled job", "from": "core"}]}),
+                FactMetadata { actor: ActorRef::Engine, cause: CauseRef::System("wake"), subject: SubjectId::Turn(&third_turn), turn: Some(&third_turn), kind_version: 1 },
+            )?;
+            tx.commit()?;
+            assert!(matches!(gate(&mut db, run, &format!("{WOKEN_INPUT_PREFIX}{first}"), "manager")?, Gate::Review { .. }));
+            (second_turn, third_turn)
+        };
+        assert!(matches!(gate(&mut db, run, &empty_cadence, "manager")?, Gate::Skip { .. }));
+        assert!(matches!(gate(&mut db, run, &inbox_cadence, "manager")?, Gate::Review { .. }));
+        Ok(())
+    }
 }

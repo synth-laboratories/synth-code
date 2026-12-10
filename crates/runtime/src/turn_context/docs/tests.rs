@@ -127,6 +127,11 @@ fn section(kind: &str, role: &str, rel: &str) -> Result<String> {
     Ok(format!("\n\n<{kind} role=\"{role}\" path=\"{rel}\">\n{}\n</{kind}>", pack(rel)?))
 }
 
+/// The guide index section every core turn ends with (SYN-6628).
+fn guide_index_section() -> String {
+    format!("\n\n<guide_index role=\"core\" path=\"{}\">\n{}\n</guide_index>", crate::guides::INDEX_PATH, crate::guides::index().trim_end())
+}
+
 /// A side agent's playbook section: the `agent.playbook/<agent>` document, seeded from the pack.
 fn playbook_section(agent: &str) -> Result<String> {
     let body = pack(&format!("synth_code_plugins/subagents/playbooks/{agent}.md"))?;
@@ -139,7 +144,10 @@ async fn each_role_gets_its_doc_and_side_agents_their_playbook() -> Result<()> {
     let fixture = fixture("golden")?;
     let core = first_request(&fixture, "t-core", "core").await?;
     assert_eq!(core.role, "core");
-    assert_eq!(core.instructions, format!("{}{}", STEP_INSTRUCTIONS, section("role_doc", "core", "agents/core.md")?));
+    assert_eq!(
+        core.instructions,
+        format!("{}{}{}", STEP_INSTRUCTIONS, section("role_doc", "core", "agents/core.md")?, guide_index_section())
+    );
 
     with(&fixture, |db| {
         db.execute(
@@ -209,7 +217,7 @@ async fn recorded_sha_follows_the_doc_and_a_started_turn_keeps_its_revision() ->
     assert_eq!(second[0].sha256.as_deref(), Some(sha("core doc v2\n").as_str()));
     assert_eq!((first[0].role.as_str(), first[0].path.as_deref(), first[0].state.as_str()), ("core", Some("agents/core.md"), "used"));
     let replay = with(&fixture, |db| super::instructions(db, RUN, "t1", StepRole::Core))?;
-    assert!(replay.ends_with("core doc v1\n</role_doc>"), "{replay}");
+    assert!(replay.contains("core doc v1\n</role_doc>"), "{replay}");
     // Recording is once per turn: a restarted start keeps the first revision.
     with(&fixture, |db| {
         let tx = db.transaction()?;
@@ -234,10 +242,11 @@ async fn a_missing_doc_is_a_typed_absence_and_the_turn_runs() -> Result<()> {
     let fixture = fixture("missing")?;
     workspace_policy(&fixture, "context_doc = \"agents/absent.md\"\n")?;
     let request = first_request(&fixture, "t-missing", "core").await?;
-    assert_eq!(request.instructions, STEP_INSTRUCTIONS);
+    assert_eq!(request.instructions, format!("{STEP_INSTRUCTIONS}{}", guide_index_section()));
     let docs = with(&fixture, |db| recorded(db, RUN, "t-missing"))?;
+    assert_eq!(docs.iter().map(|doc| doc.kind).collect::<Vec<_>>(), [DocKind::RoleDoc, DocKind::GuideIndex]);
     assert_eq!(
-        docs,
+        docs[..1],
         [RecordedDoc {
             kind: DocKind::RoleDoc,
             role: "core".into(),
@@ -410,5 +419,225 @@ fn memory_index_is_fixed_at_session_start_and_read_once() -> Result<()> {
     let text = with(&fixture, |db| instructions(db, RUN, "m2", StepRole::Core))?;
     assert!(text.contains("<memory_index role=\"core\""), "{text}");
     assert!(text.contains("Cheap first") && !text.contains("changed mid-session"), "{text}");
+    Ok(())
+}
+
+/// Package B1: Advisor shares the session-pinned MEMORY.md index so `memory record` entries are
+/// visible even before Core takes a turn, and reuses the same blob without duplicating the read.
+#[test]
+fn advisor_reads_shared_memory_index_and_shares_pin_with_core() -> Result<()> {
+    let fixture = fixture("advisor-memory-index")?;
+    let memory = fixture.dir.join("memory");
+    std::fs::create_dir_all(memory.join(".git/refs/heads"))?;
+    std::fs::write(memory.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(memory.join(".git/refs/heads/main"), "def456\n")?;
+    std::fs::write(memory.join("MEMORY.md"), "# Standards\n- tanha/iron · standard · Keep Collect Iron @def45678\n")?;
+    crate::turn_context::memory_index::TEST_ROOT.with(|root| *root.borrow_mut() = Some(memory.clone()));
+    let result = (|| -> Result<_> {
+        let first = with(&fixture, |db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO turns(run,id,role,cause) VALUES(?,?,?,?)", params![RUN, "a1", "advisor", fixture.cause])?;
+            let read = record(&tx, RUN, "a1")?;
+            tx.commit()?;
+            Ok(read)
+        })?;
+        std::fs::write(memory.join("MEMORY.md"), "# updated mid-session\n")?;
+        let second = with(&fixture, |db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO turns(run,id,role,cause) VALUES(?,?,?,?)", params![RUN, "c1", "core", fixture.cause])?;
+            let read = record(&tx, RUN, "c1")?;
+            tx.commit()?;
+            Ok(read)
+        })?;
+        Ok((first, second))
+    })();
+    crate::turn_context::memory_index::TEST_ROOT.with(|root| *root.borrow_mut() = None);
+    let (first, second) = result?;
+    let read = first.context("first advisor turn journals the shared memory index read")?;
+    assert_eq!(read.commit, "def456");
+    assert!(second.is_none(), "subsequent core turn reuses advisor's pinned memory index");
+    let advisor_text = with(&fixture, |db| instructions(db, RUN, "a1", StepRole::Side))?;
+    assert!(advisor_text.contains("<memory_index role=\"advisor\""), "{advisor_text}");
+    assert!(advisor_text.contains("Keep Collect Iron") && !advisor_text.contains("updated mid-session"), "{advisor_text}");
+    let core_text = with(&fixture, |db| instructions(db, RUN, "c1", StepRole::Core))?;
+    assert!(core_text.contains("Keep Collect Iron") && !core_text.contains("updated mid-session"), "{core_text}");
+    Ok(())
+}
+
+/// SYN-6628 fixture: `$HOME` is `<fixture>/home`, the bound workspace `~/repo/pkg`. A file above
+/// `$HOME` (`<fixture>/AGENTS.md`) is outside the search and must never be read.
+fn agents_workspace(fixture: &Fixture) -> Result<PathBuf> {
+    let home = fixture.dir.join("home");
+    let workspace = home.join("repo/pkg");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::write(fixture.dir.join("AGENTS.md"), "above home\n")?;
+    crate::turn_context::agents_md::TEST_HOME.with(|root| *root.borrow_mut() = Some(home));
+    with(fixture, |db| {
+        db.execute("INSERT OR REPLACE INTO binding VALUES(1,?)", [workspace.to_str().context("utf8")?])?;
+        Ok(())
+    })?;
+    Ok(workspace)
+}
+
+fn clear_agents_home() {
+    crate::turn_context::agents_md::TEST_HOME.with(|root| *root.borrow_mut() = None);
+}
+
+fn agents_rows(fixture: &Fixture, turn: &str) -> Result<Vec<(String, String, String, String)>> {
+    with(fixture, |db| {
+        let mut statement = db.prepare(
+            "SELECT role,path,origin,state FROM turn_context_docs WHERE run=?1 AND turn=?2 AND kind='agents_md' ORDER BY ord",
+        )?;
+        let rows = statement
+            .query_map(params![RUN, turn], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// SYN-6628: core reads every AGENTS.md from the workspace up to `$HOME`, outermost first, after
+/// its role doc; side agents read none.
+#[test]
+fn agents_md_from_workspace_and_ancestors_reach_core_outermost_first() -> Result<()> {
+    let fixture = fixture("agents-order")?;
+    let workspace = agents_workspace(&fixture)?;
+    let repo = workspace.parent().context("repo")?;
+    std::fs::write(repo.join("AGENTS.md"), "repo rules\n")?;
+    std::fs::write(workspace.join("AGENTS.md"), "pkg rules\n")?;
+    std::fs::create_dir_all(fixture.dir.join("home/AGENTS.md"))?; // a directory is no instructions file
+    start(&fixture, "a1", "core")?;
+    start(&fixture, "a-side", "manager")?;
+    clear_agents_home();
+    let rows = agents_rows(&fixture, "a1")?;
+    let (outer, nearer) = (repo.join("AGENTS.md"), workspace.join("AGENTS.md"));
+    assert_eq!(
+        rows,
+        [
+            ("core".into(), outer.display().to_string(), "~/repo/AGENTS.md".into(), "used".into()),
+            ("core".into(), nearer.display().to_string(), "~/repo/pkg/AGENTS.md".into(), "used".into()),
+        ]
+    );
+    let docs = with(&fixture, |db| recorded(db, RUN, "a1"))?;
+    assert_eq!(
+        docs.iter().map(|doc| doc.kind).collect::<Vec<_>>(),
+        [DocKind::RoleDoc, DocKind::AgentsMd, DocKind::AgentsMd, DocKind::GuideIndex]
+    );
+    let text = with(&fixture, |db| instructions(db, RUN, "a1", StepRole::Core))?;
+    let expected = format!(
+        "<agents_md role=\"core\" path=\"{}\">\nProject instructions (AGENTS.md at {}):\nrepo rules\n</agents_md>\n\n<agents_md role=\"core\" path=\"{}\">\nProject instructions (AGENTS.md at {}):\npkg rules\n</agents_md>",
+        outer.display(), outer.display(), nearer.display(), nearer.display()
+    );
+    assert!(text.ends_with(&format!("{expected}{}", guide_index_section())), "{text}");
+    assert!(text.find("</role_doc>") < text.find("<agents_md"), "after the role doc: {text}");
+    assert!(!text.contains("above home"), "{text}");
+    assert!(agents_rows(&fixture, "a-side")?.is_empty(), "side agents never read AGENTS.md");
+    Ok(())
+}
+
+/// No AGENTS.md anywhere records nothing and leaves the instructions unchanged.
+#[test]
+fn no_agents_md_records_nothing() -> Result<()> {
+    let fixture = fixture("agents-none")?;
+    agents_workspace(&fixture)?;
+    start(&fixture, "n1", "core")?;
+    clear_agents_home();
+    assert!(agents_rows(&fixture, "n1")?.is_empty());
+    let text = with(&fixture, |db| instructions(db, RUN, "n1", StepRole::Core))?;
+    assert_eq!(text, format!("{}{}{}", STEP_INSTRUCTIONS, section("role_doc", "core", "agents/core.md")?, guide_index_section()));
+    Ok(())
+}
+
+/// Later core turns reuse the session-start bodies even after the files change or appear.
+#[test]
+fn a_later_core_turn_reuses_the_recorded_agents_md() -> Result<()> {
+    let fixture = fixture("agents-session")?;
+    let workspace = agents_workspace(&fixture)?;
+    std::fs::write(workspace.join("AGENTS.md"), "session start rules\n")?;
+    start(&fixture, "s1", "core")?;
+    std::fs::write(workspace.join("AGENTS.md"), "changed mid-session\n")?;
+    std::fs::write(workspace.parent().context("repo")?.join("AGENTS.md"), "added mid-session\n")?;
+    start(&fixture, "s2", "core")?;
+    clear_agents_home();
+    assert_eq!(agents_rows(&fixture, "s2")?, agents_rows(&fixture, "s1")?);
+    let (first, second) = with(&fixture, |db| Ok((recorded(db, RUN, "s1")?, recorded(db, RUN, "s2")?)))?;
+    assert_eq!(first[1].sha256, second[1].sha256);
+    let text = with(&fixture, |db| instructions(db, RUN, "s2", StepRole::Core))?;
+    assert!(text.contains("session start rules"), "{text}");
+    assert!(!text.contains("changed mid-session") && !text.contains("added mid-session"), "{text}");
+    Ok(())
+}
+
+/// A body over 32 KiB keeps its first bytes, cut at a character boundary, recorded `truncated`.
+#[test]
+fn an_oversized_agents_md_is_capped_and_recorded_truncated() -> Result<()> {
+    let fixture = fixture("agents-cap")?;
+    let workspace = agents_workspace(&fixture)?;
+    let cap = crate::turn_context::agents_md::BODY_MAX_BYTES;
+    // One ASCII byte then 3-byte characters: the cap lands inside a character.
+    let body = format!("x{}", "€".repeat(cap / 3 + 10));
+    assert_ne!((cap - 1) % 3, 0, "the cap must split a character");
+    std::fs::write(workspace.join("AGENTS.md"), &body)?;
+    start(&fixture, "c1", "core")?;
+    start(&fixture, "c2", "core")?;
+    clear_agents_home();
+    assert_eq!(agents_rows(&fixture, "c1")?[0].3, "truncated");
+    assert_eq!(agents_rows(&fixture, "c2")?[0].3, "truncated", "the reused row keeps its state");
+    let kept = 1 + (cap - 1) / 3 * 3;
+    let docs = with(&fixture, |db| recorded(db, RUN, "c1"))?;
+    let sha = |body: &str| format!("{:x}", Sha256::digest(body.as_bytes()));
+    assert_eq!(docs[1].sha256.as_deref(), Some(sha(&body[..kept]).as_str()));
+    let text = with(&fixture, |db| instructions(db, RUN, "c2", StepRole::Core))?;
+    assert!(text.contains(&format!("{}\n</agents_md>", &body[..kept])), "renders the capped body");
+    Ok(())
+}
+
+/// SYN-6628: an AGENTS.md that cannot be read or is not UTF-8 is a recorded row with its code and
+/// no body; the turn runs without it, and a later core turn reuses the row.
+#[test]
+fn an_unreadable_or_non_utf8_agents_md_is_recorded_and_the_turn_runs() -> Result<()> {
+    let fixture = fixture("agents-errors")?;
+    let workspace = agents_workspace(&fixture)?;
+    let repo = workspace.parent().context("repo")?;
+    // A self-referential symlink fails `metadata` with a loop error, even as root.
+    std::os::unix::fs::symlink("AGENTS.md", repo.join("AGENTS.md"))?;
+    std::fs::write(workspace.join("AGENTS.md"), [0x66, 0x6f, 0xff, 0x0a])?;
+    start(&fixture, "e1", "core")?;
+    start(&fixture, "e2", "core")?;
+    clear_agents_home();
+    let states = |turn: &str| -> Result<Vec<String>> { Ok(agents_rows(&fixture, turn)?.into_iter().map(|row| row.3).collect()) };
+    assert_eq!(states("e1")?, ["agents_md_unreadable", "agents_md_not_utf8"]);
+    assert_eq!(states("e2")?, states("e1")?, "the reused rows keep their codes");
+    let docs = with(&fixture, |db| recorded(db, RUN, "e2"))?;
+    assert!(docs.iter().filter(|doc| doc.kind == DocKind::AgentsMd).all(|doc| doc.sha256.is_none()));
+    let text = with(&fixture, |db| instructions(db, RUN, "e2", StepRole::Core))?;
+    assert!(!text.contains("<agents_md"), "{text}");
+    Ok(())
+}
+
+/// SYN-6628: `read_guide` records a `guide` row in state `read` once per turn; the instructions
+/// never re-render its body (it arrived as the tool result), and side agents get no guide index.
+#[test]
+fn a_read_guide_is_recorded_once_and_never_rendered() -> Result<()> {
+    let fixture = fixture("guide-read")?;
+    start(&fixture, "g1", "core")?;
+    start(&fixture, "g-side", "manager")?;
+    let guide = crate::guides::find("glyph-views").context("glyph-views guide")?;
+    for _ in 0..2 {
+        with(&fixture, |db| {
+            let tx = db.transaction()?;
+            record_guide_read(&tx, RUN, "g1", "core", guide)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    let docs = with(&fixture, |db| recorded(db, RUN, "g1"))?;
+    let kinds: Vec<_> = docs.iter().map(|doc| (doc.kind, doc.state.as_str())).collect();
+    assert_eq!(kinds, [(DocKind::RoleDoc, "used"), (DocKind::GuideIndex, "used"), (DocKind::Guide, "read")]);
+    assert_eq!(docs[2].sha256.as_deref(), Some(guide.sha256().as_str()));
+    assert_eq!(docs[2].path.as_deref(), Some(guide.path));
+    let text = with(&fixture, |db| instructions(db, RUN, "g1", StepRole::Core))?;
+    assert!(text.contains("- glyph-views (") && !text.contains(guide.body.trim_end()), "{text}");
+    let side = with(&fixture, |db| recorded(db, RUN, "g-side"))?;
+    assert!(side.iter().all(|doc| doc.kind != DocKind::GuideIndex));
     Ok(())
 }

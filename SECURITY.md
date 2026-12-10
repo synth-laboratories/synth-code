@@ -6,7 +6,7 @@ Report vulnerabilities privately to **josh@usesynth.ai**. Include the Synth Code
 
 ## What the agent can do
 
-Inkling acts only through four workspace tools. There is no shell and no command execution.
+Workspace file access goes strictly through four workspace tools (`read_file`, `count_bytes`, `create_file`, `replace_file`). Additional runtime, memory/research-record, monitor, Glyph view, and enabled bundled-pack or MCP server tools are scoped explicitly per role profile. There is no arbitrary workspace shell execution tool in public 0.0.4.
 
 - `read_file` and `count_bytes` read files inside the workspace.
 - `create_file` and `replace_file` propose a change to a file inside the workspace. The change is written only after you approve it. A denied change leaves the file untouched.
@@ -17,7 +17,7 @@ What the tools read is sent to Synth with the turn. See [Data and network](docs/
 
 ## Sign-in and spending
 
-Synth sign-in is the only sign-in. `synth-code login --device --with-inkling --ceiling-micros N` grants Inkling use capped at `N` millionths of a dollar. Paid funding is used only when you pass `--allow-paid`. `synth-code logout` removes the sign-in.
+Public 0.0.4 supports Synth sign-in (for Inkling) and ChatGPT / Codex subscription sign-in (`/login codex`, for GPT; see [Data and network](docs/NETWORK.md)). `synth-code login --device --with-inkling --ceiling-micros N` grants Inkling use capped at `N` millionths of a dollar (default `50000`, $0.05). Paid funding is used only when you pass `--allow-paid`. `synth-code logout` removes the Synth sign-in.
 
 ## Credentials
 
