@@ -54,7 +54,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap netcat-openbsd
+          sudo apt-get install -y --no-install-recommends apparmor-profiles apparmor-utils bubblewrap netcat-openbsd
+          # Ubuntu's packaged profile permits namespace setup for this executable only.
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          bwrap --unshare-all --cap-drop ALL --ro-bind /usr /usr --symlink usr/lib /lib \
+            --symlink usr/lib64 /lib64 --dev /dev --proc /proc -- /usr/bin/true
       - name: Check, test and lint the public-edition workspace
         run: |
           cargo check --workspace --locked --features synth-code-runtime/public-edition
