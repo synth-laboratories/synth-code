@@ -15,7 +15,7 @@ use crate::monitors::model::{
     ProducerDisposition, Source, SourceEvidenceRef, SourceStatus,
 };
 use crate::monitors::probe_runner::{
-    PROBE_DEFAULT_TIMEOUT, PROBE_PASS_BUDGET, ProbeAuth, ProbeRunnerConfig, run_probe,
+    PROBE_PASS_BUDGET, ProbeAuth, ProbeRunnerConfig, run_probe,
 };
 use crate::monitors::store::{
     NewOccurrence, ProbeApprovalPin, StoredMonitor, bound_workspace,
@@ -687,26 +687,19 @@ impl JournalSources<'_> {
         pin: Option<&ProbeApprovalPin>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Result<ObservedReading, ObservationRefused>> {
-        let timeout = match deadline {
-            Some(pass_end) => {
-                let remaining = pass_end.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    let budget_ms = u64::try_from(PROBE_PASS_BUDGET.as_millis()).unwrap_or(u64::MAX);
-                    return Ok(Err(ObservationRefused::ProbeFailed {
-                        error: ProbeObservationError::ProbePassBudgetExceeded { budget_ms },
-                    }));
-                }
-                PROBE_DEFAULT_TIMEOUT.min(remaining)
-            }
-            None => PROBE_DEFAULT_TIMEOUT,
-        };
+        if deadline.is_some_and(|pass_end| std::time::Instant::now() >= pass_end) {
+            let budget_ms = u64::try_from(PROBE_PASS_BUDGET.as_millis()).unwrap_or(u64::MAX);
+            return Ok(Err(ObservationRefused::ProbeFailed {
+                error: ProbeObservationError::ProbePassBudgetExceeded { budget_ms },
+            }));
+        }
         let Some(workspace) = bound_workspace(self.tx)? else {
             return Ok(Err(ObservationRefused::ProbeFailed {
                 error: ProbeObservationError::ProbeWorkspaceUnbound,
             }));
         };
         let mut config = ProbeRunnerConfig::new(workspace);
-        config.timeout = timeout;
+        config.pass_deadline = deadline;
         let auth = ProbeAuth { approval: stored.approval, pin };
         Ok(run_probe(command, auth, &config, self.observed_at).map(|reading| ObservedReading {
             observation: reading.observation,

@@ -129,6 +129,17 @@ pub(super) fn build_sandboxed_command(
         ephemeral.staged_script.as_deref(),
     )?;
     let mut cmd = Command::new(SANDBOX_EXEC_BIN);
+    let mut profile = MAC_SEATBELT_PROFILE.to_owned();
+    if let Some(framework) =
+        resolved_prog.and_then(super::probe_macos_python::framework_for_executable)
+    {
+        cmd.arg("-D").arg(param_kv("python_framework=", framework));
+        // Keep the grant limited to the interpreter's selected framework, not its Xcode bundle.
+        profile.push_str(concat!(
+            r#"(allow file-read* (subpath (param "python_framework")))"#,
+            "\n",
+        ));
+    }
     cmd.args([
         OsString::from("-D"),
         param_kv("workspace=", workspace_real),
@@ -137,7 +148,7 @@ pub(super) fn build_sandboxed_command(
         OsString::from("-D"),
         param_kv("tmpdir=", &ephemeral.tmpdir),
         OsString::from("-p"),
-        OsString::from(MAC_SEATBELT_PROFILE),
+        OsString::from(profile),
     ])
     .args(inner)
     .current_dir(&cwd)
