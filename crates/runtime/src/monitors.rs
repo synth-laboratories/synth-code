@@ -24,6 +24,7 @@ pub(crate) mod facts;
 pub(crate) mod model;
 pub(crate) mod probe;
 pub(crate) mod probe_runner;
+pub(crate) mod probe_stderr;
 pub(crate) mod store;
 pub(crate) mod tick;
 pub(crate) mod tools;

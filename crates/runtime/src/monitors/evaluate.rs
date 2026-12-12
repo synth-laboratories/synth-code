@@ -27,6 +27,37 @@ pub(crate) struct ProbeRetryState {
     pub(crate) retry_after_ms: Option<u64>,
     pub(crate) last_error_code: String,
     pub(crate) quarantined: bool,
+    /// What the owner sees about the last failure (SYN-6709); absent on rows saved before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_failure: Option<ProbeFailure>,
+}
+
+/// Detail captured from one failed probe run, before attempt/quarantine are known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProbeFailureDetail {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<i32>,
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) stderr_tail: Vec<String>,
+    /// Where to go instead when the probe tried to do a job probes cannot (SYN-6711).
+    pub(crate) hint: Option<&'static str>,
+}
+
+/// The last probe failure as stored in monitor state and shown by `monitor_list` (SYN-6709).
+/// `stderr_tail` is bounded and redacted by [`super::probe_stderr::stderr_tail`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProbeFailure {
+    pub(crate) code: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) stderr_tail: Vec<String>,
+    pub(crate) attempt: u32,
+    pub(crate) quarantined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hint: Option<String>,
 }
 
 /// Latest retained occurrence projection mirrored on live monitors for tool and MCP inspection.
@@ -316,6 +347,7 @@ pub(crate) fn record_probe_failure(
     observed_at: u64,
     error_code: &str,
     retryable: bool,
+    detail: ProbeFailureDetail,
 ) -> MonitorState {
     let failures = state
         .probe_retry
@@ -338,6 +370,16 @@ pub(crate) fn record_probe_failure(
         retry_after_ms,
         last_error_code: error_code.to_owned(),
         quarantined,
+        last_failure: Some(ProbeFailure {
+            code: error_code.to_owned(),
+            exit_code: detail.exit_code,
+            signal: detail.signal,
+            elapsed_ms: detail.elapsed_ms,
+            stderr_tail: detail.stderr_tail,
+            attempt: failures,
+            quarantined,
+            hint: detail.hint.map(str::to_owned),
+        }),
     });
     next
 }

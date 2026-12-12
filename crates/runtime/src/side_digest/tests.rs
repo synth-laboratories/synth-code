@@ -111,7 +111,7 @@ fn record_refused_workspace_evaluate(
         "stage": "evaluate",
         "cause": cause_text,
     });
-    let refused_seq = append_fact(
+    append_fact(
         tx,
         "effect.refused",
         reservation,
@@ -135,7 +135,12 @@ fn record_refused_workspace_evaluate(
     .to_string();
     record_call_settled(tx, &key, call_id, &output)?;
     close_step(tx, &key)?;
-    Ok(refused_seq)
+    let settled_seq = tx.query_row(
+        "SELECT max(seq) FROM events WHERE run=?1 AND kind=?2",
+        params![RUN, crate::turn_steps::TOOL_SETTLED],
+        |row| row.get(0),
+    )?;
+    Ok(settled_seq)
 }
 
 /// SYN-6426 / SYN-6430: Temper stepped calls keep their canonical `turn_step_calls.name`
@@ -299,8 +304,7 @@ fn refused_effects_populate_failures_with_typed_refusal_and_bounded_cause() -> R
             error_class: Some("rejected".into()),
             stage: None,
             cause: Some("target_already_exists: policy.py".into()),
-            // Run-wide: the refusal before the checkpoint has the same (no tool, `rejected`).
-            repeat: 2,
+            repeat: 1,
         }
     );
 
@@ -324,7 +328,7 @@ fn failures_respect_digest_rows_max_and_flag_truncation() -> Result<()> {
             json!({
                 "effect": format!("eff-{index}"),
                 "refusal": {
-                    "code": "workspace_evaluator_refused",
+                    "code": format!("workspace_evaluator_refused_{index}"),
                     "stage": "evaluate",
                     "cause": format!("evaluator_exit_1 #{index}"),
                 }
@@ -347,7 +351,7 @@ fn failures_respect_digest_rows_max_and_flag_truncation() -> Result<()> {
             json!({
                 "effect": format!("eff-extra-{extra}"),
                 "refusal": {
-                    "code": "workspace_evaluator_refused",
+                    "code": format!("workspace_evaluator_refused_extra_{extra}"),
                     "stage": "evaluate",
                     "cause": format!("evaluator_exit_1 extra #{extra}"),
                 }
@@ -395,11 +399,11 @@ fn repeated_refused_workspace_evaluate_surfaces_tool_name_and_code() -> Result<(
         assert_eq!(row.arguments_digest.as_deref(), Some(first_digest));
         assert_eq!(row.result, ToolResult::Reported { outcome: ToolOutcome::Failed, exit_code: None });
     }
-    assert_eq!(digest.content.failures.len(), 3);
-    for (index, failure) in digest.content.failures.iter().enumerate() {
+    assert_eq!(digest.content.failures.len(), 1, "repeated refusals collapse into one row");
+    for failure in &digest.content.failures {
         match failure {
             Failure::Effect { tool, error_class, stage, cause: actual_cause, repeat, .. } => {
-                assert_eq!(*repeat, u64::try_from(index)? + 1, "run-wide repeat count");
+                assert_eq!(*repeat, 3, "consecutive repeat count");
                 assert_eq!(tool.as_deref(), Some("workspace_evaluate"));
                 assert_eq!(error_class.as_deref(), Some("workspace_evaluator_refused"));
                 assert_eq!(stage.as_deref(), Some("evaluate"));
@@ -410,9 +414,54 @@ fn repeated_refused_workspace_evaluate_surfaces_tool_name_and_code() -> Result<(
     }
 
     let section = digest.context_section()?;
-    assert_eq!(section.matches(r#""tool":"workspace_evaluate""#).count(), 6, "{section}");
-    assert_eq!(section.matches(r#""error_class":"workspace_evaluator_refused""#).count(), 3, "{section}");
+    assert_eq!(section.matches(r#""tool":"workspace_evaluate""#).count(), 4, "{section}");
+    assert_eq!(section.matches(r#""error_class":"workspace_evaluator_refused""#).count(), 1, "{section}");
     assert!(!section.contains(r#""tool":"command""#), "{section}");
+    Ok(())
+}
+
+/// SYN-6707: immediate native refusals are counted from settlements, including earlier
+/// reviews of the same streak. Successful settlements interrupt effect-backed streaks too.
+#[test]
+fn settled_refusal_streaks_cross_checkpoints_and_reset_on_success() -> Result<()> {
+    let mut journal = open_journal("settled-refusal-streaks")?;
+    let tx = journal.db.transaction()?;
+    let record_read = |step, output| -> Result<()> {
+        let key = StepKey { run: RUN, turn: CORE_TURN, step };
+        let request = raw(r#"{"input":[]}"#)?;
+        let receipt = raw(r#"{"response":"ok"}"#)?;
+        let call = StepCall {
+            call_id: format!("call-{step}"),
+            name: "read_file".to_owned(),
+            arguments: r#"{"path":"missing"}"#.to_owned(),
+        };
+        record_requested(&tx, &key, journal.reservation, &request)?;
+        record_answered(&tx, &key, &receipt, &[], std::slice::from_ref(&call))?;
+        record_call_settled(&tx, &key, &call.call_id, output)?;
+        close_step(&tx, &key)
+    };
+    let refused = r#"{"status":"refused","code":"target_not_found"}"#;
+    let complete = r#"{"status":"complete"}"#;
+    record_read(0, refused)?;
+    record_read(1, refused)?;
+    let checkpoint = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |row| row.get(0))?;
+    record_read(2, refused)?;
+    record_read(3, complete)?;
+    record_refused_workspace_evaluate(&tx, journal.reservation, 4, "eval-a", "effect-a", "{}", "blocked")?;
+    record_read(5, complete)?;
+    record_refused_workspace_evaluate(&tx, journal.reservation, 6, "eval-b", "effect-b", "{}", "blocked")?;
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, checkpoint, "mgr-1", None)?;
+    let [immediate, first_effect, second_effect] = digest.content.failures.as_slice() else {
+        anyhow::bail!("expected three distinct refusal streaks: {:?}", digest.content.failures);
+    };
+    assert!(matches!(immediate, Failure::Tool { tool, error_class, repeat: 3, .. }
+        if tool.as_deref() == Some("read_file") && error_class.as_deref() == Some("target_not_found")));
+    assert!(matches!(first_effect, Failure::Effect { effect, repeat: 1, .. }
+        if effect.as_deref() == Some("effect-a")));
+    assert!(matches!(second_effect, Failure::Effect { effect, repeat: 1, .. }
+        if effect.as_deref() == Some("effect-b")));
     Ok(())
 }
 
@@ -578,5 +627,128 @@ fn flat_non_measurement_source_fact_null_is_not_flagged_as_unmeasured() -> Resul
     assert_eq!(digest.content.source_facts.len(), 1);
     assert_eq!(digest.content.source_facts[0].source.as_deref(), Some("native-playbook"));
     assert!(digest.content.source_facts[0].unmeasured_fields.is_empty());
+    Ok(())
+}
+
+fn probe_refused(tx: &Transaction<'_>, cause: i64, monitor: &str, stderr: &str) -> Result<i64> {
+    append_fact(
+        tx,
+        crate::monitors::facts::MONITOR_PROBE_REFUSED,
+        cause,
+        json!({
+            "monitor_id": monitor,
+            "error": {"code": "probe_non_zero_exit", "exit_code": 1, "signal": null, "stderr_preview": stderr},
+            "observed_at": 1,
+        }),
+        None,
+    )
+}
+
+fn probe_rows(failures: &[Failure]) -> Vec<(String, Option<String>, Option<String>, bool, u64)> {
+    failures
+        .iter()
+        .filter_map(|failure| match failure {
+            Failure::Probe { monitor, code, stderr, quarantined, repeat, .. } => {
+                Some((monitor.clone(), code.clone(), stderr.clone(), *quarantined, *repeat))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// SYN-6707: three refusals of one probe read as one row with repeat 3 and the last stderr
+/// line; two refusals of another monitor stay below the threshold and never merge with it.
+#[test]
+fn repeated_probe_refusals_collapse_into_one_row_with_repeat() -> Result<()> {
+    let mut journal = open_journal("probe-repeat")?;
+    let tx = journal.db.transaction()?;
+    for index in 0..3 {
+        probe_refused(&tx, journal.reservation, "mon-score", &format!("Traceback\nValueError: bad row {index}"))?;
+    }
+    for _ in 0..2 {
+        probe_refused(&tx, journal.reservation, "mon-other", "boom")?;
+    }
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    assert_eq!(
+        probe_rows(&digest.content.failures),
+        vec![(
+            "mon-score".to_owned(),
+            Some("probe_non_zero_exit".to_owned()),
+            Some("ValueError: bad row 2".to_owned()),
+            false,
+            3
+        )],
+    );
+    let section = digest.context_section()?;
+    assert!(section.contains(r#""kind":"probe""#), "{section}");
+    Ok(())
+}
+
+/// SYN-6707: a quarantine fact (matched by kind name) lists its monitor at once, and joins the
+/// refusals of the same monitor and code.
+#[test]
+fn probe_quarantine_lists_monitor_and_joins_its_refusals() -> Result<()> {
+    let mut journal = open_journal("probe-quarantine")?;
+    let tx = journal.db.transaction()?;
+    probe_refused(&tx, journal.reservation, "mon-q", "first")?;
+    probe_refused(&tx, journal.reservation, "mon-q", "second")?;
+    probe_refused(&tx, journal.reservation, "mon-q", "third")?;
+    append_fact(
+        &tx,
+        "monitor.probe.quarantined",
+        journal.reservation,
+        json!({
+            "monitor_id": "mon-q",
+            "owner": "core",
+            "failure": {"code": "probe_non_zero_exit", "exit_code": 2, "signal": null, "elapsed_ms": 40, "stderr_tail": ["traceback", "fatal: quarantined"]},
+            "wake": "probe mon-q quarantined",
+        }),
+        None,
+    )?;
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    assert_eq!(
+        probe_rows(&digest.content.failures),
+        vec![("mon-q".to_owned(), Some("probe_non_zero_exit".to_owned()), Some("fatal: quarantined".to_owned()), true, 3)],
+    );
+    Ok(())
+}
+
+/// SYN-6707 on the recorded Craftax 0.0.5 run: the probe refusals the Manager's first review
+/// covered (seq < 118: three `coop-dev-baseline` exits at 41/49/62 and one diagnostic-probe
+/// malformed output at 105), appended as recorded, read as a repeat-3 probe failure row in
+/// today's digest. Only the refusal rows are loaded: the other kinds in the window need the
+/// turn/job/effect tables the recorded slice does not carry.
+#[cfg(not(feature = "public-edition"))]
+#[test]
+fn craftax_005_first_digest_has_a_repeat_3_probe_failure_row() -> Result<()> {
+    use crate::craftax_005_fixture::{FIRST_DIGEST_SEQ, of_kind, seq};
+    let mut journal = open_journal("craftax-005")?;
+    let tx = journal.db.transaction()?;
+    let window: Vec<Value> = of_kind(crate::monitors::facts::MONITOR_PROBE_REFUSED)
+        .into_iter()
+        .filter(|event| seq(event) < FIRST_DIGEST_SEQ)
+        .collect();
+    assert!(window.len() >= 3, "fixture window holds the probe burst");
+    for event in &window {
+        append_fact(&tx, crate::monitors::facts::MONITOR_PROBE_REFUSED, journal.reservation, event["payload"].clone(), None)?;
+    }
+    tx.commit()?;
+
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    let rows = serde_json::to_value(&digest.content.failures)?;
+    let rows = rows.as_array().ok_or_else(|| anyhow::anyhow!("expected digest failure rows"))?;
+    assert!(
+        rows.iter().any(|row| row["kind"] == "probe"
+            && row["monitor"] == "coop-dev-baseline"
+            && row["code"] == "probe_non_zero_exit"
+            && row["stderr"] == "ModuleNotFoundError: No module named 'team'"
+            && row["repeat"] == 3),
+        "{rows:?}"
+    );
+    assert!(digest.context_section()?.contains(r#""kind":"probe""#));
     Ok(())
 }

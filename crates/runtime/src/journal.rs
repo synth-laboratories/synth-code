@@ -187,6 +187,7 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::HillclimbResults { .. }
             | Command::Trace { .. }
             | Command::Preview { .. }
+            | Command::CommandLog { .. }
             | Command::Documents { .. }
             | Command::Playbook { .. } // lane:playbook2
             | Command::Read { .. } => true,
@@ -681,7 +682,8 @@ pub fn apply_writer(
         Command::Start
         | Command::Record { .. }
         | Command::Trace { .. }
-        | Command::Preview { .. } => bail!("unexpected_dispatch"),
+        | Command::Preview { .. }
+        | Command::CommandLog { .. } => bail!("unexpected_dispatch"),
         Command::Read { .. } => bail!("unexpected_dispatch"),
         Command::Propose {
             cause,

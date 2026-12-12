@@ -13,6 +13,7 @@ from synth_glyph import Writer
 from .history import completed_receipt, events
 from .history_wire import input_text, message_text, turn_steps
 from .native import product_version
+from .side_quiet import is_quiet_side_message
 
 __all__ = ["JournalProjector", "export_atif", "export_glyph", "sync_parent"]
 
@@ -169,7 +170,7 @@ def export_atif(client) -> dict:
         payload = event["payload"]
         if kind == "input.received":
             role, text = "user", input_text(payload["parts"])
-        elif kind == "message.completed":
+        elif kind == "message.completed" and not is_quiet_side_message(payload):
             role, text = "agent", message_text(client, payload)
         else:
             continue

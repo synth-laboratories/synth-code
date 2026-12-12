@@ -5,10 +5,19 @@ from decimal import Decimal
 from enum import StrEnum
 
 from . import account
-from .account_http import SERVICE_HTTP, AdapterCode, AdapterError, api
+from .account_http import INKLING, SERVICE_HTTP, AdapterCode, AdapterError, api
 from .edition import beta_env
+from .model_privacy import INKLING_RETENTION, privacy
 
 SERVICE_TIERS = ("standard", "fast", "ultrafast")
+
+
+def synth_model_details(model):
+    """Picker details for a Synth model; Free-plan models carry their retention line."""
+    entry = privacy(model)
+    if entry is None:
+        return {"label": model}
+    return {"label": entry.label, "privacy": entry.lines}
 
 
 def service_tiers(model):
@@ -39,8 +48,11 @@ def preview_tier(tier, details):
 
 
 def available_models(provider, workspace=None):
-    if provider == "inkling-2-mini":
-        return {provider: {"tier": "standard", "service_tiers": {"standard": "default"}}}
+    if provider == INKLING:
+        return {
+            provider: synth_model_details(provider)
+            | {"tier": "standard", "service_tiers": {"standard": "default"}}
+        }
     if provider == "chatgpt-subscription":
         from . import codex_sub
 
@@ -56,6 +68,31 @@ def available_models(provider, workspace=None):
             for model, spec in codex_sub.MODEL_CATALOG.items()
         }
     raise ValueError("This provider does not expose selectable models")
+
+
+def selectable_models(provider, workspace=None, supported_model_ids=None):
+    """Intersect the owner target's supported models with the verified lease's catalog."""
+    if provider != INKLING or supported_model_ids is None:
+        return available_models(provider, workspace)
+    if not isinstance(supported_model_ids, list) or any(
+        not isinstance(model, str) or not model for model in supported_model_ids
+    ):
+        raise ValueError("Synth Code could not verify which models this runtime supports.")
+    from . import enrollment
+
+    try:
+        _, lease = enrollment.active(include_model_catalog=True)
+    except AdapterError as error:
+        raise ValueError(
+            "Synth Code could not check your available Synth models. Check your sign-in and try again."
+        ) from error
+    eligible = frozenset(lease["eligible_model_ids"])
+    return {
+        model: synth_model_details(model)
+        | {"tier": "standard", "service_tiers": {"standard": "default"}}
+        for model in supported_model_ids
+        if model in eligible
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,17 +231,22 @@ def codex(*, probe_usage: bool = False) -> AccountStatus:
 def _format_synth_login_result(result: dict) -> str:
     account_state = result.get("account_state")
     if account_state != "verified":
-        return f"Synth account sign-in failed: {account_state or 'account_unverified'}"
+        return "Synth could not verify your account. Run /login synth again in a minute."
     grant = result.get("inference_grant")
     if grant in ("verified", "configured_unverified"):
         return "Synth account verified · Inkling active"
-    return f"Synth account verified · Inkling unavailable ({grant or 'unreported'}) · run synth-code login --with-inkling"
+    return f"Synth account verified · {account.inference_login_hint(grant or 'unreported')}"
+
+
+def synth_login_options(device: bool) -> dict:
+    """``account.lifecycle("login")`` options for ``/login synth``: enroll Inkling, renew consent."""
+    return {"device": device, "account_only": False, "renew": True}
 
 
 def _run_synth_login(device: bool) -> str:
     if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         return "Synth uses SYNTH_CODE_CUSTOMER_KEY · update or unset it to change accounts"
-    result = account.lifecycle("login", device=device, account_only=False, renew=True)
+    result = account.lifecycle("login", **synth_login_options(device))
     return _format_synth_login_result(result)
 
 
@@ -237,8 +279,10 @@ def synth_login(action="synth", *, _login_fn=None, _browser_available=None):
         return runner(use_device)
     except ImportError:
         return "Install synth-code[synth] to sign in"
-    except (RuntimeError, AdapterError) as error:
-        return str(error)
+    except oauth.SignInTimedOut as error:
+        return f"{error} Run /login synth to try again."
+    except (RuntimeError, AdapterError):
+        return "Synth sign-in could not finish. Check your connection and run /login synth again."
     except KeyboardInterrupt:
         return "Synth sign-in canceled"
     finally:
@@ -272,7 +316,7 @@ OPTIONS = (
 DEFAULT_SIDE_PROVIDER = "inkling-2-mini"
 DEFAULT_PROVIDER_ORDER = ("inkling-2-mini", "chatgpt-subscription")
 PROVIDER_LOGIN_COMMANDS = {
-    "inkling-2-mini": "/login synth or synth-code login --with-inkling",
+    "inkling-2-mini": "/login synth or synth-code login",
     "chatgpt-subscription": "/login codex",
 }
 BINDINGS = {"synth": "inkling-2-mini", "codex": "chatgpt-subscription"}
@@ -347,6 +391,8 @@ def picker_lines(futures, selected, profile=None, action="login"):
             label_width = max((len(name) for name, _ in details), default=0)
             for name, value in details:
                 lines.append(f"      {name:<{label_width}}   {value or 'Unavailable'}")
+            if OPTIONS[index][1] == "synth":
+                lines.append(f"      {INKLING_RETENTION.label} · {INKLING_RETENTION.summary}")
             if profile is not None:
                 lines.append(
                     f"      Roles   {assigned_roles(profile, BINDINGS[OPTIONS[index][1]])}"

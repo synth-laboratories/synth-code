@@ -67,3 +67,46 @@ fn the_lifecycle_migration_adds_its_column_once() -> Result<()> {
     assert_eq!(columns, 1);
     Ok(())
 }
+
+#[test]
+fn command_wake_includes_exit_and_duration_even_without_finalize() -> Result<()> {
+    for (name, lifecycle, exit, expected) in [
+        ("command-timeout", "failed", -15, SourceStatus::Failed),
+        ("command-error", "failed", 3, SourceStatus::Failed),
+        ("command-clean", "completed", 0, SourceStatus::Finished),
+    ] {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let file = dir.join("producer.ndjson");
+        let mut db = crate::journal::open(&dir)?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO runs VALUES(?)", [RUN])?;
+        tx.execute("INSERT INTO run_state VALUES(?,'active')", [RUN])?;
+        crate::journal::append_test_fact(&tx, RUN, "run.started", 0, json!({}))?;
+        register(&tx, RUN, &Registration {
+            stream: name.into(), endpoint: file.clone(), window_ms: None, stall_ms: None,
+        })?;
+        let body = json!({
+            "closed_by": "worker", "exit_status": exit, "duration_ms": 90176, "lifecycle": lifecycle,
+        });
+        append(&file, &row(1, "command:progress", "child", body.clone()))?;
+        pass(&tx, 100)?;
+        let read = |at| observe(&tx, RUN, name, at)?.map_err(|refused| anyhow::anyhow!("{refused:?}"));
+        assert!(read(100)?.fields.is_empty());
+        append(&file, &row(2, "command:progress", RUN_ID, body))?;
+        if exit == 0 {
+            append(&file, &row(3, "finalize", RUN_ID, json!({})))?;
+        }
+        pass(&tx, 101)?;
+        let first = read(101)?;
+        assert_eq!(first.status, expected);
+        assert_eq!(first.fields.get("exit_status"), Some(&f64::from(exit)));
+        assert_eq!(first.fields.get("duration_ms"), Some(&90176.0));
+        pass(&tx, 102)?;
+        assert_eq!(read(102)?.digest, first.digest);
+        tx.commit()?;
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}

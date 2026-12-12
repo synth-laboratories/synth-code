@@ -545,15 +545,25 @@ def _compose_footer(
     right_edge = width - 2
     footer_gap = len(" · ")
     footer_min = min(LIMITS.footer_status_min_cells, right_edge // 2)
-    # The status reservation yields to the summary down to a floor: with the three-cell gap
-    # (e73b828e) a fixed half-row reservation starved the summary at widths 18-22.
-    summary_spare = right_edge - left - footer_gap - LIMITS.footer_summary_min_cells
-    footer_min = min(footer_min, max(summary_spare, LIMITS.footer_status_floor_cells))
+    status_floor = LIMITS.footer_status_floor_cells
+    summary_floor = LIMITS.footer_summary_min_cells
+    available_gap = right_edge - left - status_floor - summary_floor
+    # Keep the notice's visible prefix when ellipsizing. If both fields already fit,
+    # the ellipsis can take one cell from the decorative gap.
+    if (
+        summary
+        and available_gap >= footer_gap
+        and cell_width(sanitize_text(footer_status)) > status_floor
+    ):
+        status_floor += 1
+        footer_gap = min(footer_gap, available_gap - 1)
+    summary_spare = right_edge - left - footer_gap - summary_floor
+    footer_min = min(footer_min, max(summary_spare, status_floor))
     footer_min = cell_width(fit_cells(primary_status, footer_min))
     summary_room = right_edge - left - footer_min - footer_gap
     label = (
         fit_cells(summary, summary_room).rstrip(" ·")
-        if summary_room >= LIMITS.footer_summary_min_cells
+        if summary_room >= summary_floor
         else ""
     )
     label_cells = cell_width(label)

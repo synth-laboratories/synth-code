@@ -69,9 +69,9 @@ Report the development score separately. If the source read fails, describe whic
   `evidence` index, correct that entry or omit it when the other citations support the action.
   Put an episode ID and its producer receipt in separate evidence entries. When Core can inspect a
   useful measurement while further decision evidence is pending, recommend that inspection.
-- **Your final reply is still shown to the user as a chat line,** so it is exactly `ok` unless you acted on this
-  wake (including after a setup turn or any wake with no evidence to judge): never a setup report, a monitor list,
-  a running tally or a "nothing to judge yet" status.
+- **Your final reply is exactly `ok` unless you acted on this wake** (including after a setup turn or any wake with
+  no evidence to judge). The runtime records `ok` as a quiet check and does not show it to the user. Never write a
+  setup report, a monitor list, a running tally or a "nothing to judge yet" status.
 
 ## When you speak
 

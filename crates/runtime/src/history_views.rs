@@ -116,13 +116,17 @@ fn public_side_agents(
         .into_iter()
         .filter(|agent| agent.role == RoleClass::Side)
         .map(|agent| {
-            let signals = policy::conditions(&agent, 0)?
+            let mut signals: Vec<String> = policy::conditions(&agent, 0)?
                 .into_iter()
                 .filter(|(_, condition)| matches!(condition, Condition::Signal { .. }))
                 .filter_map(|(key, _)| {
                     key.strip_prefix(policy::SIGNAL_KEY_PREFIX).map(str::to_owned)
                 })
                 .collect();
+            // Graded evidence uses advice-keyed wakes instead of a persistent role wake.
+            if agent.wake.signals.iter().any(|signal| signal.0 == "grade.recorded") {
+                signals.push("grade.recorded".to_owned());
+            }
             let playbook = match agent.prompt {
                 PromptSource::Document { id } => Some(id),
                 PromptSource::Inline { .. } => None,

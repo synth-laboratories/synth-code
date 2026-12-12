@@ -206,6 +206,8 @@ pub(super) fn prepare(
         | Action::ScriptLaunch => anyhow::bail!("research_effect_requires_research_authority"),
         Action::AgentProfile | Action::MonitorProbe | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
         Action::McpCall => anyhow::bail!("mcp_effect_requires_mcp_host"), // lane:mcpbridge
+        // SYN-6712: delivered by the command launcher through the retained effect root.
+        Action::CommandRun => anyhow::bail!(crate::command_run::NOT_A_FILE_EFFECT),
         Action::ReadExternal => anyhow::bail!("external_read_requires_external_read_authority"),
         Action::Create => Publication::Create,
         Action::Replace => {

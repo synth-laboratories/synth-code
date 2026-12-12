@@ -10,6 +10,9 @@ pub const PROVIDER_CREDENTIAL_FOREGROUND_BURST: u8 = 3;
 /// Total admission attempts for Core and delegates before reporting a typed wait expiry.
 /// count, resource, at limit: typed_refusal. src/credential_gate.rs
 pub const PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS: u8 = 3;
+/// Maximum fresh Core continuations after confirmed completed-empty responses in one turn.
+/// count, resource, at limit: typed_refusal. src/completed_empty_step.rs
+pub const COMPLETED_EMPTY_CONTINUATIONS_MAX: u8 = 3;
 /// Concurrent in-flight calls allowed per ChatGPT/Codex subscription credential; ChatGPT has no single-call-per-reservation gateway lock.
 /// count, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT: usize = 4;
@@ -22,6 +25,9 @@ pub const PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS: u8 = 2;
 /// Pause before re-sending a step the Gateway refused at call admission (its ~5 s admission budget ran out on a slow dependency).
 /// seconds, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS: u64 = 2;
+/// Wall time one approved monitor probe may run before its process group is killed; two probes' worth is the ticker pass budget, kept under the 8 s journal timeout.
+/// seconds, resource, at limit: typed_refusal. src/monitors/probe_runner.rs
+pub const PROBE_TIMEOUT_SECONDS: u64 = 2;
 /// Longest one admission attempt waits for a credential in-flight slot; same bound as provider_admission_wait_seconds.
 /// seconds, resource, at limit: typed_refusal. src/credential_gate.rs
 pub const PROVIDER_CREDENTIAL_WAIT_SECONDS: u64 = 60;
@@ -37,6 +43,42 @@ pub const INPUT_BYTES_MAX: usize = 2_048;
 /// Largest file a turn may generate (also src/files.rs MAX). SYN-6449 first pass: raise or chunk writes.
 /// bytes, product, at limit: typed_refusal. src/turn_settlement.rs (MAX_GENERATED_FILE_BYTES), src/files.rs (MAX)
 pub const GENERATED_FILE_BYTES_MAX: usize = 24_576;
+/// Largest file read_file reads part of with offset and limit (SYN-6688). Each ranged read hashes the whole file for its sha256 revision; one read still returns at most generated_file_bytes_max.
+/// bytes, resource, at limit: typed_refusal. src/files.rs (RANGE_FILE_MAX)
+pub const READ_RANGE_FILE_BYTES_MAX: usize = 67_108_864;
+/// Inkling 2 Mini's context window: Shoal's registry (shoal/v2/registry.py context_tokens) and its pre-dispatch check, which refuses a larger request with context_budget_exceeded (observed on staging 2026-12-11).
+/// tokens, resource, at limit: typed_refusal. src/step_context.rs
+pub const INKLING_CONTEXT_WINDOW_TOKENS: u64 = 262_144;
+/// Assumed context window for any model whose window the client does not know (ChatGPT subscription, Swarms). Conservative and unverified per model: a checkpoint comes early rather than a refusal.
+/// tokens, resource, at limit: checkpoint. src/step_context.rs
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+/// Ember 1.1 staging catalog bound at Shoal 60c6227b. Shoal compares rendered UTF-8 JSON byte count, framing allowance, and output token reservation against this bound. Keep the 128,000-token client fallback as an independent pressure trigger.
+/// bytes, resource, at limit: checkpoint. src/step_context.rs
+pub const EMBER_SHOAL_CONTEXT_BYTES: u64 = 262_144;
+/// Framing allowance in Shoal 60c6227b's Utf8ByteUpperBoundCounter.
+/// bytes, resource, at limit: checkpoint. src/step_context.rs
+pub const EMBER_SHOAL_FRAMING_BYTES: u64 = 1_024;
+/// Percent of the window a step's reported input must reach before old tool outputs are hidden. Below it a turn's input is sent whole. Run 3's Core turns crossed it at steps 11 and 34.
+/// count, resource, at limit: hide_stub. src/step_context.rs
+pub const TURN_CONTEXT_HIDE_FROM_PERCENT: u64 = 25;
+/// Most recent steps whose tool outputs always stay whole. Run 3: tool output was 62-96% of each Core turn's input growth; a replay keeping 8 steps whole ended near 70k tokens instead of 217k.
+/// count, resource, at limit: hide_stub. src/step_context.rs
+pub const TURN_CONTEXT_KEEP_WHOLE_STEPS: u32 = 8;
+/// Hidden outputs advance in blocks of this many steps, so the request prefix, and Shoal's prefix cache (94-98% of run 3's Core input), stays stable between blocks.
+/// count, resource, at limit: hide_stub. src/step_context.rs
+pub const TURN_CONTEXT_HIDE_BLOCK_STEPS: u32 = 16;
+/// Tool outputs at or under this size are never hidden: a stub would save little. About half of run 3's Core outputs were larger.
+/// bytes, resource, at limit: hide_stub. src/step_context.rs
+pub const TURN_CONTEXT_HIDE_OUTPUT_BYTES_MIN: usize = 2_048;
+/// Bytes of tool output counted as one token when projecting the next step's input. Run 3 measured 0.44-0.51 tokens per byte, so 2 errs toward an early checkpoint.
+/// bytes, resource, at limit: checkpoint. src/step_context.rs
+pub const TURN_CONTEXT_OUTPUT_BYTES_PER_TOKEN: u64 = 2;
+/// Percent of the window the projected next input must reach before the turn asks for a checkpoint. 75% of Inkling's window is Shoal's own compact_at_tokens (196,608).
+/// count, resource, at limit: checkpoint. src/step_context.rs
+pub const TURN_CONTEXT_CHECKPOINT_AT_PERCENT: u64 = 75;
+/// Steps after a turn's start or its last checkpoint before another checkpoint may be asked for, so a turn whose prompt alone is large cannot loop on checkpoints.
+/// count, resource, at limit: checkpoint. src/step_context.rs
+pub const TURN_CONTEXT_CHECKPOINT_STEPS_MIN: u32 = 8;
 /// Messages per turn; semantics unverified (SYN-6449 first pass: confirm, justify or remove).
 /// count, product, at limit: typed_refusal. src/node_actor.rs
 pub const TURN_MESSAGES_MAX: u32 = 8;
@@ -121,9 +163,6 @@ pub const WORKER_SLOTS: u32 = 8;
 /// Worker slots non-core roles leave free so core can always take a turn.
 /// count, product, at limit: typed_refusal. src/roles.rs (via src/temper_config.rs)
 pub const CORE_RESERVED_SLOTS: u32 = 1;
-/// Model steps one turn may take before it fails with step_budget_exhausted.
-/// count, resource, at limit: typed_refusal. src/turn_steps.rs
-pub const TURN_STEP_BUDGET: u32 = 32;
 /// Nesting depth of delegated agents; bounds the recursive lineage and close walks.
 /// count, resource, at limit: typed_refusal. src/topology.rs
 pub const AGENT_DEPTH_MAX: u8 = 4;
@@ -178,6 +217,9 @@ pub const ACTIVITY_GROUP_TOOLS_MAX: usize = 32;
 /// Time between ticker passes while a run has a live monitor or a followed Glyph source, so a stalled source is badged and a Glyph end is read in an otherwise idle daemon.
 /// seconds, resource, at limit: poll_interval. src/wakes/ticker.rs
 pub const SIDE_LIVE_POLL_SECONDS: u64 = 1;
+/// Operation prefix in the durable command Glyph stream ID; must match command_stream_prefix_chars.
+/// chars, product, at limit: typed_refusal. command_run.rs
+pub const COMMAND_STREAM_PREFIX_CHARS: usize = 12;
 /// Characters of an effect refusal's cause (one printable line) that reach core's tool output and the effect.refused fact, so core and the TUI can say why an approved effect was refused; the full text stays in the fact's detail.
 /// chars, resource, at limit: expand_row. src/effect_refusal.rs
 pub const TOOL_REFUSAL_CAUSE_CHARS_MAX: usize = 240;

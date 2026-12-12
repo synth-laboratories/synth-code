@@ -60,6 +60,21 @@ pub(crate) struct StepAccounting {
     pub(crate) funding_source: AccountingField,
 }
 
+/// A provider-completed ordinary step that produced no visible output.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StepDisposition {
+    CompletedEmpty,
+}
+
+impl StepDisposition {
+    pub(crate) const fn wire_name(self) -> &'static str {
+        match self {
+            Self::CompletedEmpty => "completed_empty",
+        }
+    }
+}
+
 /// The complete `step.receipt` payload (envelope `version`/`kind` stripped).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +95,9 @@ pub(crate) struct StepReceipt {
     pub(crate) fixture: bool,
     pub(crate) history_verified: bool,
     pub(crate) function_calls: Vec<FunctionCallRequest>,
+    /// Only present when the adapter verified an ordinary completed-empty envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disposition: Option<StepDisposition>,
     /// Which credential a side step presented (SYN-6436 per-role grants). Absent means the
     /// adapter declared no lane: it presents the one shared credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +110,18 @@ pub(crate) struct StepReceipt {
     /// Set by the runtime, never by the adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) budget_wait: Option<crate::budget_settle::BudgetSettleWait>,
+}
+
+impl StepReceipt {
+    pub(crate) fn confirmed_empty(&self) -> bool {
+        self.disposition == Some(StepDisposition::CompletedEmpty)
+            && self.provider == DispatchProvider::Inkling
+            && self.model == STEP_MODEL
+            && self.messages.is_empty()
+            && self.function_calls.is_empty()
+            && valid_shoal_response_id(&self.turn)
+            && self.usage.as_ref().is_some_and(valid_completed_empty_usage)
+    }
 }
 
 /// The text-only receipt a faulted step carries as `partial_receipt`. It never
@@ -149,6 +179,8 @@ pub(crate) struct ExpectedStep {
     /// `shoal.py` `step_idempotency_key(identity, step)`, journaled at `step.requested`.
     pub(crate) request_idempotency_key: String,
     pub(crate) byte_limit: usize,
+    pub(crate) checkpoint_request: bool,
+    pub(crate) allow_completed_empty: bool,
 }
 
 /// Every reason a step receipt is refused. Closed; each maps to one fault code.
@@ -161,6 +193,7 @@ pub(crate) enum StepRefusal {
     IdempotencyKeyMismatch,
     MissingTurn,
     EmptyStepOutput,
+    InvalidCompletedEmptyReceipt,
     MalformedFunctionCall { index: usize, cause: &'static str },
     DuplicateCallId { index: usize },
     PartialWithFunctionCalls,
@@ -184,6 +217,7 @@ impl fmt::Display for StepRefusal {
             Self::IdempotencyKeyMismatch => f.write_str("step_receipt_idempotency_key_mismatch"),
             Self::MissingTurn => f.write_str("missing_provider_turn"),
             Self::EmptyStepOutput => f.write_str("empty_step_output"),
+            Self::InvalidCompletedEmptyReceipt => f.write_str("invalid_completed_empty_receipt"),
             Self::MalformedFunctionCall { index, cause } => {
                 write!(f, "malformed_function_call: function_calls[{index}] {cause}")
             }
@@ -261,7 +295,15 @@ pub(crate) fn admit_step(
             return Err(StepRefusal::DuplicateCallId { index });
         }
     }
-    if receipt.messages.is_empty() && receipt.function_calls.is_empty() {
+    if expected.checkpoint_request && !receipt.function_calls.is_empty() {
+        return Err(StepRefusal::MalformedFunctionCall { index: 0, cause: "checkpoint requested without tools" });
+    }
+    let empty = receipt.messages.is_empty() && receipt.function_calls.is_empty();
+    if receipt.disposition == Some(StepDisposition::CompletedEmpty) {
+        if !expected.allow_completed_empty || expected.checkpoint_request || !receipt.confirmed_empty() {
+            return Err(StepRefusal::InvalidCompletedEmptyReceipt);
+        }
+    } else if !expected.checkpoint_request && empty {
         return Err(StepRefusal::EmptyStepOutput);
     }
     let canonical = canonical(&receipt).map_err(|error| StepRefusal::Malformed {
@@ -275,6 +317,36 @@ pub(crate) fn admit_step(
         });
     }
     Ok(AdmittedStep { receipt, canonical })
+}
+
+pub(crate) fn valid_shoal_response_id(id: &str) -> bool {
+    id.strip_prefix("resp_").is_some_and(|suffix| {
+        (1..=123).contains(&suffix.len())
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+#[derive(Deserialize)]
+struct CompletedEmptyUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    output_tokens_details: Option<CompletedEmptyOutputTokenDetails>,
+}
+
+#[derive(Deserialize)]
+struct CompletedEmptyOutputTokenDetails {
+    reasoning_tokens: u64,
+}
+
+fn valid_completed_empty_usage(usage: &ProviderUsage) -> bool {
+    let parsed = serde_json::to_string(usage)
+        .and_then(|encoded| serde_json::from_str::<CompletedEmptyUsage>(&encoded));
+    parsed.is_ok_and(|usage| {
+        usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens)
+            && usage.output_tokens_details.map_or(0, |details| details.reasoning_tokens)
+                == usage.output_tokens
+    })
 }
 
 /// The persisted turn receipt of a stepped turn (contract §4).
@@ -342,6 +414,8 @@ pub(crate) mod tests {
             step,
             request_idempotency_key: KEY.to_owned(),
             byte_limit: 64 * 1024,
+            checkpoint_request: false,
+            allow_completed_empty: true,
         }
     }
 

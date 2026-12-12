@@ -5,8 +5,10 @@ use super::{enqueue, facts, jobs::Claim};
 use crate::run_facts::{ActorRef, CauseRef};
 use crate::surface::native;
 use anyhow::{Context, Result, ensure};
+use engine_core::lifecycle::OperationId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const RUN: &str = "advice-wake";
@@ -258,6 +260,88 @@ fn advice_turn_steps_as_the_grade_subscriber_and_fires_a_keyed_wake() -> Result<
         fired["trigger"] == json!({"signal":{"kind":native::PAIRED_GRADE,"seq":grade}}),
         "wake.fired trigger: {fired}"
     );
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+fn measurement_job(candidate: &str, seed: &str) -> OperationId {
+    OperationId(format!("{:x}", Sha256::digest(format!("job-{candidate}-{seed}"))))
+}
+
+fn record_measurement(db: &mut Connection, dir: &Path, candidate: &str, seed: &str) -> Result<i64> {
+    let tx = db.transaction()?;
+    let cause = latest(&tx)?;
+    let step = crate::tool_registry::StepContext {
+        run: RUN, identity: "grade", step: 0, turn: "core-turn", actor: "core", cause,
+    };
+    let job = measurement_job(candidate, seed);
+    let glyph = crate::research_actions::mounted_glyph_path(dir, &job)?;
+    let root = glyph.parent().context("command job root")?;
+    if !root.join("job.json").exists() {
+        std::fs::create_dir_all(glyph.join("producers"))?;
+        crate::glyph_bridge::register_op::follow_launched(
+            &tx, RUN, &crate::command_run::stream_id(&job), &glyph,
+            engine_core::limits::SCRIPT_LAUNCH_WINDOW_MS,
+        )?;
+        std::fs::write(root.join("job.json"), json!({
+            "schema": "synth-code.command-job.v1", "operation": job.0, "writes": [],
+        }).to_string())?;
+        std::fs::write(root.join("exit.json"), r#"{"ending":"exited","status":0,"code":null,"duration_ms":9}"#)?;
+    }
+    let payload = json!({
+        "metric": "iron achievements",
+        "value": 1,
+        "higher_is_better": true,
+        "seeds": [seed],
+        "candidate": candidate,
+        "job": job.0,
+    });
+    ensure!(matches!(
+        crate::grade_record::record(&tx, &step, &payload.to_string())?,
+        crate::tool_registry::ToolDispatch::Completed { .. },
+    ));
+    let seq = tx.query_row(
+        "SELECT MAX(seq) FROM native_domain_events WHERE run=?1 AND kind=?2",
+        params![RUN, native::MEASUREMENT_GRADE],
+        |row| row.get::<_, i64>(0),
+    )?;
+    tx.commit()?;
+    Ok(seq)
+}
+
+#[test]
+fn command_measurements_reserve_one_advisor_review_of_matched_candidates() -> Result<()> {
+    let dir = dir("command-measurements")?;
+    let mut db = started(&dir)?;
+    ensure!(tick(&mut db)? == 0, "no measurements leave the Advisor quiet");
+    record_measurement(&mut db, &dir, "baseline", "1")?;
+    record_measurement(&mut db, &dir, "candidate-a", "2")?;
+    record_measurement(&mut db, &dir, "candidate-a", "1")?;
+    let candidate_a = record_measurement(&mut db, &dir, "candidate-a", "1")?;
+    ensure!(tick(&mut db)? == 0, "unmatched seeds and a duplicate candidate cannot complete the comparison");
+    let candidate_b = record_measurement(&mut db, &dir, "candidate-b", "1")?;
+    ensure!(tick(&mut db)? == 1, "one wake after the second distinct matched candidate");
+    record_measurement(&mut db, &dir, "candidate-b", "1")?;
+    ensure!(tick(&mut db)? == 0, "duplicate scoring keeps the established review");
+    ensure!(queued_inputs(&db)? == vec![format!("wake-{candidate_b}")]);
+    let (wake_seq, payload): (i64, String) = db.query_row(
+        "SELECT a.wake,e.payload FROM advice a JOIN events e ON e.run=a.run AND e.seq=a.wake WHERE a.run=?",
+        [RUN],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let wake: serde_json::Value = serde_json::from_str(&payload)?;
+    ensure!(wake["role"] == "advisor", "the grade subscriber owns the review");
+    let observations = wake["measurements"]["observations"].as_array().context("comparison observations")?;
+    ensure!(observations.iter().any(|row| row["seq"] == candidate_a));
+    ensure!(observations.iter().any(|row| row["seq"] == candidate_b));
+    let tx = db.transaction()?;
+    let (prompt, _) = super::wake_delivery(
+        &tx, RUN, &format!("wake-{candidate_b}"), "advisor", wake_seq, &rev(&tx)?, &payload, "",
+    )?;
+    ensure!(prompt.contains("promotion") && prompt.contains("held-out evidence"));
+    ensure!(prompt.contains(&measurement_job("candidate-a", "1").0));
+    ensure!(prompt.contains(&measurement_job("candidate-b", "1").0));
+    drop(tx);
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

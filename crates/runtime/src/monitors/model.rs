@@ -393,11 +393,12 @@ pub(crate) enum ProbeObservationError {
     /// Sandboxed subprocess failed to spawn.
     ProbeSpawnFailed { cause: String },
     /// Sandboxed subprocess exceeded its wall-clock timeout; its process group was killed.
-    ProbeTimeout { timeout_ms: u64, group_killed: bool },
+    ProbeTimeout { timeout_ms: u64, group_killed: bool, elapsed_ms: u64 },
     /// Probe stdout exceeded the bounded byte cap (refused fail-closed, never silently truncated).
     ProbeOutputTooLarge { max_bytes: usize },
     /// Probe exited non-zero or was terminated by a signal.
-    ProbeNonZeroExit { exit_code: Option<i32>, signal: Option<i32>, stderr_preview: String },
+    /// `stderr_tail` is the bounded, redacted last lines (SYN-6709).
+    ProbeNonZeroExit { exit_code: Option<i32>, signal: Option<i32>, stderr_preview: String, stderr_tail: Vec<String> },
     /// Probe stdout was not a valid structured JSON observation.
     ProbeMalformedOutput { cause: String },
     /// Earlier probes consumed this ticker pass's synchronous wall budget; deferred to next pass.
@@ -437,10 +438,41 @@ impl ProbeObservationError {
         )
     }
 
+    /// Exit code, signal, elapsed time and stderr tail kept in monitor state (SYN-6709).
+    pub(crate) fn failure_detail(&self) -> super::evaluate::ProbeFailureDetail {
+        let mut detail = super::evaluate::ProbeFailureDetail::default();
+        match self {
+            Self::ProbeNonZeroExit { exit_code, signal, stderr_tail, .. } => {
+                detail.exit_code = *exit_code;
+                detail.signal = *signal;
+                detail.stderr_tail = stderr_tail.clone();
+                if stderr_tail.iter().any(|line| is_write_denial(line)) {
+                    detail.hint = Some(PROBE_COMMAND_RUN_HINT);
+                }
+            }
+            Self::ProbeTimeout { elapsed_ms, .. } => {
+                detail.elapsed_ms = Some(*elapsed_ms);
+                detail.hint = Some(PROBE_COMMAND_RUN_HINT);
+            }
+            _ => {}
+        }
+        detail
+    }
+
     /// Pass-budget deferral leaves failure counters unchanged so the probe runs next pass.
     pub(crate) const fn is_pass_deferred(&self) -> bool {
         matches!(self, Self::ProbePassBudgetExceeded { .. })
     }
+}
+
+/// Hint on a probe that timed out or tried to write: probes only observe (SYN-6711).
+pub(crate) const PROBE_COMMAND_RUN_HINT: &str = "probes only observe (read-only, offline, short time limit); run builds, benchmarks and anything that writes with command_run";
+
+/// Sandbox write denials as the OS reports them (Seatbelt: EPERM; bwrap read-only bind: EROFS).
+fn is_write_denial(line: &str) -> bool {
+    ["Operation not permitted", "Read-only file system", "Permission denied"]
+        .iter()
+        .any(|needle| line.contains(needle))
 }
 
 /// Why an observation cannot be evaluated (the per-evaluation bound).

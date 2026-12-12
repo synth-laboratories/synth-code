@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from urllib.error import URLError
 
-from .account_http import AdapterError
+from .account_http import AdapterError, FreeUsageRefusal
+from .lease_renewal import LeaseRenewalFailed
 from .limits import LIMITS
 from .omission import clip_chars
 from .shoal import AttemptCustodyLost, ShoalError
@@ -68,7 +69,7 @@ _ENTITLEMENT = {
             "api_key_revoked",
             "interactive_account_grant_required",
             "shoal_inference_grant_required",
-            "shoal_session_expired",
+            FreeUsageRefusal.SESSION_EXPIRED,
             "customer_grant_required",
             "customer_credential_unavailable",
             "inference_grant_expired",
@@ -86,6 +87,7 @@ _ENTITLEMENT = {
             "shoal_session_scope_refused",
             "insufficient_scope",
             "inkling_unavailable",
+            FreeUsageRefusal.ACCOUNT_INELIGIBLE,
             "inference_grant_scope_mismatch",
             "inference_grant_organization_mismatch",
             "inference_grant_origin_mismatch",
@@ -97,7 +99,8 @@ _ENTITLEMENT = {
             "shoal_allowance_exhausted",
             "shoal_session_budget_exhausted",
             "free_allowance_exhausted",
-            "weekly_allowance_exhausted",
+            FreeUsageRefusal.ALLOWANCE_EXHAUSTED,
+            FreeUsageRefusal.LEASE_CAP_REACHED,
             "run_budget_below_call_bound",
             "credit_balance_exhausted",
             "spend_entitlement_exceeded",
@@ -135,9 +138,16 @@ _ENTITLEMENT = {
     "prior_call_in_flight": Code.RATE_LIMIT_EXCEEDED,
     # The same pre-dispatch concurrent-call hold, as the slot Gateway names it.
     "rate_hold": Code.RATE_LIMIT_EXCEEDED,
+    # Shoal refuses, before dispatch, a request whose rendered input plus the output reserve
+    # does not fit the model's context window (shoal/v2/context.py); observed on staging
+    # 2026-12-11 as HTTP 400. Turns have no step limit, so this is how a long turn ends.
+    "context_budget_exceeded": Code.CONTEXT_WINDOW_EXCEEDED,
+    # The same check at dispatch, when the window changed after admission (shoal/v2/service.py).
+    "dispatch_context_limit_changed": Code.CONTEXT_WINDOW_EXCEEDED,
     "max_tool_calls_exceeded": Code.OUTPUT_BUDGET_EXCEEDED,
     "incomplete_stream": Code.INCOMPLETE,
     "incomplete_response": Code.INCOMPLETE,
+    "shoal_response_cancelled": Code.INTERRUPTED,
     "response_too_large": Code.INCOMPLETE,
 }
 
@@ -195,10 +205,10 @@ _SIGN_IN_HINT = {
         (
             "interactive_account_grant_required",
             "shoal_inference_grant_required",
-            "shoal_session_expired",
+            FreeUsageRefusal.SESSION_EXPIRED,
             "inference_grant_expired",
         ),
-        "/login synth or synth-code login --with-inkling",
+        "/login synth or synth-code login",
     ),
     **dict.fromkeys(
         (
@@ -211,13 +221,27 @@ _SIGN_IN_HINT = {
 }
 
 
+_RENEWAL_CODE = {
+    "allowance": Code.QUOTA,
+    "sign_in": Code.SIGNED_OUT,
+    "unreachable": Code.PROVIDER_UNAVAILABLE,
+}
+
+
 def _http_fault(base: str, status: int | None, cause: str) -> Fault:
     """Classify by the refusal's base code; fall back to the HTTP status."""
     classification = _ENTITLEMENT.get(base)
     if classification is None:
         classification = _HTTP.get(status, Code.PROVIDER_ERROR)
-    hint = _SIGN_IN_HINT.get(base)
-    formatted_cause = f"{cause} ({hint})" if hint and hint not in cause else cause
+    refusal = FreeUsageRefusal.parse(base)
+    if refusal is FreeUsageRefusal.LEASE_CAP_REACHED:
+        # The runtime matches this upstream code to wait for sibling calls to settle.
+        formatted_cause = base
+    elif refusal is not None:
+        formatted_cause = refusal.message
+    else:
+        hint = _SIGN_IN_HINT.get(base)
+        formatted_cause = f"{cause} ({hint})" if hint and hint not in cause else cause
     return Fault(
         classification,
         clip_chars(formatted_cause, LIMITS.provider_fault_cause_chars),
@@ -259,6 +283,15 @@ def exception_fault(error: Exception) -> Fault:
         if error.response_started:
             return replace(fault, retryable=False, shoal_response_id=error.shoal_response_id)
         return fault
+    if isinstance(error, LeaseRenewalFailed):
+        # One plain line with a next step; not retryable, so the runtime does not loop.
+        return Fault(
+            _RENEWAL_CODE[error.reason],
+            # The full message once; later turns name the code so the line is not repeated.
+            clip_chars(error.message if error.first else error.code, LIMITS.provider_fault_cause_chars),
+            stage=error.stage,
+            retryable=False,
+        )
     if isinstance(error, AdapterError):
         return _http_fault(error.kind.base, error.kind.status, error.code)
     if isinstance(error, TimeoutError):

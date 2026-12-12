@@ -208,11 +208,6 @@ impl<'a> Turn<'a> {
 
     /// A stepped turn's failure: a transport error keeps its typed fault code.
     pub(crate) fn step_failed(&self, error: anyhow::Error) -> AdapterOutcome {
-        if let Some(fault) = error.downcast_ref::<crate::turn_steps::StepFault>()
-            .and_then(crate::turn_steps::StepFault::budget_fault)
-        {
-            return AdapterOutcome::failure(fault);
-        }
         match error.downcast_ref::<crate::step_transport::StepTransportError>() {
             Some(transport) => AdapterOutcome::failure(transport.engine_fault(
                 self.service,

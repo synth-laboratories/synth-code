@@ -23,13 +23,23 @@ import certifi
 
 from .accounting import receipt_accounting
 from .limits import LIMITS
+from .shoal_stream import (
+    PROGRESS_DELTAS,
+    ResponseCursor,
+    ShoalError,
+    StreamInterrupted,
+    require_served_model,
+    response_body,
+)
 
 __all__ = [
-    "AttemptCustodyLost",
     "CUSTODY_POLL_SECONDS",
+    "AttemptCustodyLost",
     "FunctionCall",
+    "LeaseRoute",
     "RetryState",
     "SameOrigin",
+    "ShoalError",
     "StepInvalid",
     "StepInvalidCode",
     "StepRole",
@@ -40,6 +50,8 @@ __all__ = [
     "refusal_code",
     "request_step",
     "request_turn",
+    "resend_after_renewal",
+    "response_body",
     "step_body",
     "step_idempotency_key",
     "step_messages",
@@ -51,42 +63,8 @@ __all__ = [
 # The runtime owns the total adapter deadline. Let a queued response stay quiet
 # on the socket longer than a short connect-style timeout would allow.
 SOCKET_IDLE_TIMEOUT_SECONDS = LIMITS.provider_socket_idle_timeout_seconds
-STREAM_PROGRESS_TIMEOUT_SECONDS = LIMITS.provider_stream_progress_timeout_seconds
-_PROGRESS_DELTAS = frozenset({
-    "response.output_text.delta",
-    "response.refusal.delta",
-    "response.reasoning_text.delta",
-    "response.reasoning_summary_text.delta",
-    "response.function_call_arguments.delta",
-})
-
-
-class ShoalError(RuntimeError):
-    def __init__(
-        self,
-        code: str,
-        *,
-        status: int | None = None,
-        stage: str | None = None,
-        retry_after: float | None = None,
-    ):
-        self.code = code
-        self.status = status
-        # The refusing service's stage when its body names one (Gateway `call_admission`).
-        self.stage = stage
-        # Server-requested retry delay in seconds (from JSON `retry_after_ms` or HTTP `Retry-After`).
-        self.retry_after = retry_after
-        self.response_started = False
-        self.shoal_response_id: str | None = None
-        super().__init__(
-            f"Shoal HTTP {status}: {code}"
-            if status is not None
-            else f"Shoal failed: {code}"
-        )
-
-
-class ResponseProgressTimeout(TimeoutError):
-    """A started SSE response stopped producing model output."""
+SHOAL_PROVIDER = "inkling-2-mini"
+STEP_MODEL = "inkling-2-mini"
 
 
 class AttemptCustodyLost(RuntimeError):
@@ -232,76 +210,6 @@ def opener() -> request.OpenerDirector:
     return request.build_opener(SameOrigin(), request.HTTPSHandler(context=tls_context()))
 
 
-def response_body(response, on_delta, on_event, *, line_bytes, stream_bytes, clock=monotonic, response_id=None):
-    if response.headers.get_content_type() != "text/event-stream":
-        body = response.read(line_bytes + 1)
-        if len(body) > line_bytes:
-            raise ValueError("Response exceeded byte limit")
-        return json.loads(body)
-    size = 0
-    event_size = 0
-    pieces = []
-    deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
-    queued = False
-
-    def consume():
-        nonlocal deadline, queued
-        event = json.loads(b"\n".join(pieces))
-        kind = event.get("type")
-        delta = event.get("delta")
-        envelope = event.get("response")
-        if response_id is not None and isinstance(envelope, dict) and envelope.get("id") == response_id:
-            if kind == "response.created" and envelope.get("status") == "queued":
-                queued = True
-                if on_event is not None:
-                    on_event({"type": "synth_code.shoal_queued"})
-            elif kind == "response.in_progress" and queued:
-                queued = False
-                deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
-                if on_event is not None:
-                    on_event({"type": "synth_code.shoal_dispatched"})
-        if kind in _PROGRESS_DELTAS and isinstance(delta, str) and delta:
-            deadline = clock() + STREAM_PROGRESS_TIMEOUT_SECONDS
-        if on_event is not None:
-            on_event(event)
-        if kind == "response.output_text.delta" and on_delta is not None:
-            on_delta(event["delta"])
-        elif kind == "response.completed":
-            return event["response"]
-        elif kind == "response.incomplete":
-            raise ShoalError("incomplete_response")
-        elif kind in ("error", "response.failed"):
-            code = event.get("code") or (
-                event.get("response", {}).get("error") or {}
-            ).get("code")
-            raise ShoalError(code if isinstance(code, str) else "untyped_stream_error")
-        return None
-
-    while line := response.readline(line_bytes + 1):
-        if clock() >= deadline:
-            raise ResponseProgressTimeout("Shoal stream stopped producing model output")
-        size += len(line)
-        event_size += len(line)
-        if size > stream_bytes or event_size > line_bytes:
-            raise ShoalError("response_too_large")
-        line = line.rstrip(b"\r\n")
-        if line.startswith(b"data:"):
-            data = line[5:].lstrip()
-            if data == b"[DONE]":
-                break
-            pieces.append(data)
-        elif not line:
-            event_size = 0
-            if pieces:
-                complete = consume()
-                pieces.clear()
-                if complete is not None:
-                    return complete
-    if pieces and (complete := consume()) is not None:
-        return complete
-    raise ShoalError("incomplete_stream")
-
-
 def _endpoint(*, side=False):
     """Resolve the Shoal origin and credential: (origin, token, organization, fixture)."""
     from .edition import beta_env, qualification_shoal_origin
@@ -332,6 +240,69 @@ def _endpoint(*, side=False):
     return origin, token, organization, False
 
 
+SESSION_EXPIRED = "shoal_session_expired"
+
+
+def _renew_refused_session() -> object:
+    from .lease_renewal import renew_refused_session
+
+    return renew_refused_session()
+
+
+def _renewable(origin: str) -> bool:
+    from .grant import renewable
+
+    return renewable(origin)
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseRoute:
+    """How an inference call resolves and renews its credential; tests inject fakes."""
+
+    # Resolved at call time so the live module function is always used.
+    endpoint: Callable[..., tuple] = lambda *, side=False: _endpoint(side=side)
+    renew: Callable[[], object] = _renew_refused_session
+    renewable: Callable[[str], bool] = _renewable
+
+
+def _refused_before_acceptance(refusal: ShoalError) -> bool:
+    """Shoal refused the bearer as expired before accepting the call.
+
+    The 401 arrives before admission, so no response id exists and nothing is stored under
+    the Idempotency-Key: one resend with the same key cannot run or charge the call twice.
+    Anything that started a response or named a response id is never resent.
+    """
+    return (
+        refusal.code == SESSION_EXPIRED
+        and refusal.status == 401
+        and not refusal.response_started
+        and refusal.shoal_response_id is None
+    )
+
+
+def resend_after_renewal(send, route: LeaseRoute, *, side: bool = False):
+    """Send once; if Shoal refused the session lease as expired before accepting the call,
+    renew the lease once and resend once (SYN-6704). When the stored lease already changed
+    (another process renewed it), resend on that lease without renewing again.
+
+    Only the main renewing lease qualifies (not a fixture, grant file, supplied session, or
+    the side route). A failed renewal raises its own plain error instead of resending.
+    """
+    endpoint = route.endpoint(side=side)
+    try:
+        return send(endpoint)
+    except ShoalError as refusal:
+        origin, _token, _organization, fixture = endpoint
+        if side or fixture or not _refused_before_acceptance(refusal) or not route.renewable(origin):
+            raise
+    # Another process may have renewed already; renewing again would revoke its fresh lease.
+    current = route.endpoint(side=side)
+    if current[1] != endpoint[1]:
+        return send(current)
+    route.renew()
+    return send(route.endpoint(side=side))
+
+
 # Single-shot turns share the step output budget: Inkling spends reasoning tokens from the
 # same `max_output_tokens`, so no role (side included) gets a lower provider cap.
 TURN_OUTPUT_TOKENS = LIMITS.step_output_tokens
@@ -349,64 +320,84 @@ def turn_conversation_key(identity: str) -> str:
     return hashlib.sha256(f"{identity}\x1fturn".encode()).hexdigest()
 
 
-def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None):
+def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None, route: LeaseRoute | None = None):
     from .edition import beta_env
 
+    _check_grant_file_model(_selected_model(turn))
     custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
-    origin, token, organization, fixture = _endpoint()
-    return request_turn(
-        turn,
-        origin=origin,
-        token=token,
-        organization=organization,
-        fixture=fixture,
-        output_limit=TURN_OUTPUT_TOKENS,
-        opener=opener(),
-        on_delta=on_delta,
-        on_event=on_event,
-        checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
-        effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
-        has_custody=custody,
-    )
 
-
-def infer_step(step, *, on_event=None, has_custody=None):
-    """Send one version-3 `step` frame to Shoal and return its step receipt."""
-    from .account_http import AdapterError
-    from .edition import beta_env
-    from .provider_fault import Code, ProviderFault, exception_fault, side_route_fault
-
-    side = step.get("role") == "side"
-    custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
-    try:
-        origin, token, organization, fixture = _endpoint(side=side)
-    except (ShoalError, AdapterError) as error:
-        fault = exception_fault(error)
-        if side:
-            fault = side_route_fault(fault)
-        if fault.code in {Code.SIGNED_OUT, Code.SIDE_ROUTE_BUDGET_EXHAUSTED}:
-            raise ProviderFault(replace(fault, stage="admission")) from error
-        raise
-    try:
-        return request_step(
-            step,
+    def send(endpoint):
+        origin, token, organization, fixture = endpoint
+        return request_turn(
+            turn,
             origin=origin,
             token=token,
             organization=organization,
             fixture=fixture,
+            output_limit=TURN_OUTPUT_TOKENS,
             opener=opener(),
+            on_delta=on_delta,
             on_event=on_event,
             checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
             effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
             has_custody=custody,
         )
-    except (ShoalError, ProviderFault) as error:
-        if side:
+
+    return resend_after_renewal(send, route or LeaseRoute())
+
+
+def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | None = None):
+    """Send one version-3 `step` frame to Shoal and return its step receipt."""
+    from .account_http import AdapterError
+    from .edition import beta_env
+    from .provider_fault import Code, ProviderFault, exception_fault, side_route_fault
+
+    _check_grant_file_model(_selected_model(step))
+    side = step.get("role") == "side"
+    custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
+    route = route or LeaseRoute()
+
+    def admitted(call):
+        try:
+            return call()
+        except (ShoalError, AdapterError) as error:
             fault = exception_fault(error)
-            scoped = side_route_fault(fault)
-            if scoped is not fault:
-                raise ProviderFault(scoped) from error
-        raise
+            if side:
+                fault = side_route_fault(fault)
+            if fault.code in {Code.SIGNED_OUT, Code.SIDE_ROUTE_BUDGET_EXHAUSTED}:
+                raise ProviderFault(replace(fault, stage="admission")) from error
+            raise
+
+    def send(endpoint):
+        origin, token, organization, fixture = endpoint
+        try:
+            return request_step(
+                step,
+                origin=origin,
+                token=token,
+                organization=organization,
+                fixture=fixture,
+                opener=opener(),
+                on_event=on_event,
+                checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
+                effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
+                has_custody=custody,
+            )
+        except (ShoalError, ProviderFault) as error:
+            if side:
+                fault = exception_fault(error)
+                scoped = side_route_fault(fault)
+                if scoped is not fault:
+                    raise ProviderFault(scoped) from error
+            raise
+
+    # Credential reads and renewal map to admission faults exactly as the first read does.
+    guarded = LeaseRoute(
+        endpoint=lambda *, side: admitted(lambda: route.endpoint(side=side)),
+        renew=lambda: admitted(route.renew),
+        renewable=route.renewable,
+    )
+    return resend_after_renewal(send, guarded, side=side)
 
 
 def request_turn(
@@ -430,9 +421,10 @@ def request_turn(
 
     if effort is not None and effort not in GATEWAY_EFFORTS:
         raise ValueError(f"effort {effort!r} is not a Gateway effort")
+    model = _selected_model(turn)
     budgets = AdapterBudgets.resolve(turn)
     data = {
-        "model": "inkling-2-mini",
+        "model": model,
         "input": turn["context"],
         "max_output_tokens": output_limit,
         "prompt_cache_key": turn_conversation_key(turn["request_identity"]),
@@ -452,12 +444,12 @@ def request_turn(
         on_event=on_event,
         has_custody=has_custody,
     )
-    served = _served(result, organization=organization, checkpoint=checkpoint)
+    served = _served(result, organization=organization, checkpoint=checkpoint, expected_model=model)
     messages = output_messages(result)
     if not messages:
         raise ValueError("Missing model output")
     return {
-        "provider": "inkling-2-mini",
+        "provider": SHOAL_PROVIDER,
         "organization": organization,
         "request_idempotency_key": key,
         **served,
@@ -584,7 +576,7 @@ UPSTREAM_THROTTLE_WAIT_SECONDS = LIMITS.provider_upstream_throttle_wait_seconds
 _UPSTREAM_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 # The synthetic stream event a throttle retry reports to `on_event` (the adapter frames it).
 RETRYING_EVENT = "synth_code.retrying"
-_MODEL_OUTPUT_EVENTS = _PROGRESS_DELTAS | {"response.output_item.added"}
+_MODEL_OUTPUT_EVENTS = PROGRESS_DELTAS | {"response.output_item.added"}
 
 
 def upstream_retry_key(key: str, attempt: int) -> str:
@@ -607,6 +599,7 @@ def _post(
     fail_fast_single_flight: bool = False,
     has_custody: Callable[[], bool] | None = None,
     wall_clock: Callable[[], float] = time,
+    resume_stream: bool = False,
 ):
     """POST; wait out admission refusals, then supplier throttles that produced no output.
 
@@ -640,7 +633,7 @@ def _post(
                 origin=origin, token=token, opener=opener, budgets=budgets,
                 on_delta=on_delta, on_event=observed if on_event is not None else None,
                 clock=clock, sleep=sleep, fail_fast_single_flight=fail_fast_single_flight,
-                has_custody=custody, wall_clock=wall_clock,
+                has_custody=custody, wall_clock=wall_clock, resume_stream=resume_stream,
             )
         except ShoalError as refusal:
             if refusal.code not in UPSTREAM_THROTTLES or output:
@@ -670,7 +663,7 @@ def _post(
 
 
 def _admitted(data, key, *, origin, token, opener, budgets, on_delta, on_event, clock, sleep,
-              fail_fast_single_flight, has_custody, wall_clock):
+              fail_fast_single_flight, has_custody, wall_clock, resume_stream):
     """POST once; wait out admission refusals for at most `ADMISSION_WAIT_SECONDS`.
 
     The refused attempt never reached the provider, so the retry reuses the Idempotency-Key.
@@ -684,7 +677,8 @@ def _admitted(data, key, *, origin, token, opener, budgets, on_delta, on_event, 
         try:
             return _post_once(
                 data, key, origin=origin, token=token, opener=opener, budgets=budgets,
-                on_delta=on_delta, on_event=on_event,
+                on_delta=on_delta, on_event=on_event, resume_stream=resume_stream,
+                has_custody=has_custody,
             )
         except ShoalError as refusal:
             if fail_fast_single_flight and not refusal.response_started and refusal.code in _SINGLE_FLIGHT_REFUSALS:
@@ -714,11 +708,69 @@ def _admitted(data, key, *, origin, token, opener, budgets, on_delta, on_event, 
             _sleep_with_custody(delay, clock=clock, sleep=sleep, has_custody=has_custody)
 
 
-def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event):
+def _validated_response_id(value: object) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"resp_[A-Za-z0-9_-]{1,123}", value) else None
+
+
+def _stream_disconnected(cause: str, response_id: str | None, *, status: int | None = None):
+    from .provider_fault import Code, Fault, ProviderFault
+
+    return ProviderFault(Fault(
+        Code.RESPONSE_STREAM_DISCONNECTED, cause, status, shoal_response_id=response_id,
+    ))
+
+
+def _resume_step_response(
+    url, token, opener, cursor, *, budgets, on_event, expected_model, has_custody
+):
+    from .provider_fault import ProviderFault, exception_fault
+
+    on_event({"type": "synth_code.shoal_resuming"})
+    query = parse.urlencode({"stream": "true", "starting_after": cursor.sequence})
+    lookup = request.Request(
+        f"{url}/{cursor.response_id}?{query}",
+        headers={"Authorization": f"Bearer {token}"},
+        method="GET",
+    )
+    cursor.resuming = True
+    try:
+        _require_custody(has_custody)
+        with opener.open(lookup, timeout=SOCKET_IDLE_TIMEOUT_SECONDS) as response:
+            if response.headers.get("X-Shoal-Response-Id") != cursor.response_id:
+                raise StreamInterrupted("shoal_resume_response_id_mismatch")
+            return response_body(
+                response, None, on_event,
+                line_bytes=budgets.provider_line_bytes,
+                stream_bytes=budgets.adapter_stdout_bytes,
+                response_id=cursor.response_id, expected_model=expected_model, cursor=cursor,
+            )
+    except error.HTTPError as failure:
+        with failure:
+            raise _stream_disconnected(
+                "shoal_resume_refused", cursor.response_id, status=failure.code
+            ) from failure
+    except StreamInterrupted as failure:
+        raise _stream_disconnected(failure.code, cursor.response_id) from failure
+    except AttemptCustodyLost as failure:
+        raise _stream_disconnected("shoal_resume_custody_lost", cursor.response_id) from failure
+    except OSError as failure:
+        raise _stream_disconnected("shoal_resume_transport_failed", cursor.response_id) from failure
+    except ShoalError as failure:
+        # Readback is already bound to an accepted POST. A terminal provider refusal cannot
+        # enter the POST admission, credential renewal, or supplier throttle retry policy.
+        failure.response_started = True
+        failure.shoal_response_id = cursor.response_id
+        raise ProviderFault(exception_fault(failure)) from failure
+
+
+def _post_once(
+    data, key, *, origin, token, opener, budgets, on_delta, on_event, resume_stream, has_custody,
+):
     from .shoal_cancellation import Requested, cancel
 
-    req = request.Request(
-        origin.rstrip("/") + "/v1/responses",
+    url = origin.rstrip("/") + "/v1/responses"
+    submission = request.Request(
+        url,
         data=json.dumps(data).encode(),
         headers={
             "Authorization": "Bearer " + token,
@@ -726,43 +778,41 @@ def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event)
             "Idempotency-Key": key,
         },
     )
+    response_id = None
+    cursor = None
     try:
-        with opener.open(req, timeout=SOCKET_IDLE_TIMEOUT_SECONDS) as response:
-            raw_response_id = response.headers.get("X-Shoal-Response-Id")
-            response_id = (
-                raw_response_id
-                if isinstance(raw_response_id, str)
-                and re.fullmatch(r"resp_[A-Za-z0-9_-]{1,123}", raw_response_id)
-                else None
-            )
-            try:
+        try:
+            with opener.open(submission, timeout=SOCKET_IDLE_TIMEOUT_SECONDS) as response:
+                response_id = _validated_response_id(response.headers.get("X-Shoal-Response-Id"))
+                cursor = (
+                    ResponseCursor.retained(response_id, response.headers.get("X-Shoal-Data-Retention"))
+                    if resume_stream else None
+                )
                 if response_id is not None and on_event is not None:
                     on_event({"type": "synth_code.shoal_accepted", "response_id": response_id})
-                result = response_body(
-                    response,
-                    on_delta,
-                    on_event,
+                return response_body(
+                    response, on_delta, on_event,
                     line_bytes=budgets.provider_line_bytes,
                     stream_bytes=budgets.adapter_stdout_bytes,
-                    response_id=response_id,
+                    response_id=response_id, expected_model=data.get("model"), cursor=cursor,
                 )
-            except Requested as interruption:
-                if response_id is None:
-                    raise
-                raise cancel(origin, token, response_id, opener) from interruption
-            except ShoalError as failure:
-                failure.response_started = True
-                failure.shoal_response_id = response_id
+        except StreamInterrupted as failure:
+            if not resume_stream:
                 raise
-            except (OSError, ValueError) as failure:
-                from dataclasses import replace
-
-                from .provider_fault import ProviderFault, exception_fault
-
-                if response_id is None:
-                    raise
-                fault = replace(exception_fault(failure), shoal_response_id=response_id)
-                raise ProviderFault(fault) from failure
+            if cursor is None or not cursor.can_resume:
+                raise _stream_disconnected("shoal_resume_unavailable", response_id) from failure
+            return _resume_step_response(
+                url, token, opener, cursor, budgets=budgets, on_event=on_event,
+                expected_model=data.get("model"), has_custody=has_custody,
+            )
+    except Requested as interruption:
+        if response_id is None:
+            raise
+        raise cancel(origin, token, response_id, opener) from interruption
+    except ShoalError as failure:
+        failure.response_started = True
+        failure.shoal_response_id = response_id
+        raise
     except error.HTTPError as exc:
         try:
             raw = exc.read(ERROR_BODY_BYTES_MAX + 1)
@@ -783,11 +833,18 @@ def _post_once(data, key, *, origin, token, opener, budgets, on_delta, on_event)
         if isinstance(exc.reason, TimeoutError):
             raise TimeoutError("Shoal response timed out") from exc
         raise
-    return result
+    except (OSError, ValueError) as failure:
+        from .provider_fault import ProviderFault, exception_fault
+
+        if response_id is None:
+            raise
+        fault = replace(exception_fault(failure), shoal_response_id=response_id)
+        raise ProviderFault(fault) from failure
 
 
-def _served(result, *, organization, checkpoint):
+def _served(result, *, organization, checkpoint, expected_model=STEP_MODEL):
     """Check the served envelope and return the receipt fields Shoal reported."""
+    require_served_model(result, expected_model)
     shoal_meta = result.get("shoal") if isinstance(result.get("shoal"), dict) else {}
     pricing = (
         shoal_meta.get("pricing") if isinstance(shoal_meta.get("pricing"), dict) else {}
@@ -811,10 +868,8 @@ def _served(result, *, organization, checkpoint):
         )
         if field in pricing
     }
-    if result.get("model") != "inkling-2-mini" or (
-        checkpoint and served_checkpoint != checkpoint
-    ):
-        raise ValueError("Served model or checkpoint differs from grant")
+    if checkpoint and served_checkpoint != checkpoint:
+        raise ValueError("Served checkpoint differs from grant")
     if (
         organization
         and result.get("organization_id")
@@ -846,9 +901,13 @@ def output_messages(result):
 # --- Temper tool loop: one stateless Responses step (TEMPER_TOOL_LOOP.md sections 2, 5, 6) ---
 
 STEP_FRAME_VERSION = 3
-STEP_MODEL = "inkling-2-mini"
-# Shoal's per-step cap on returned function calls (contract section 6).
+# The shared decoder also serves Codex. Shoal applies a stricter serial policy
+# whenever parallel_tool_calls is false, even if the caller offers a larger cap.
 MAX_TOOL_CALLS = LIMITS.step_tool_calls_max
+SERIAL_TOOL_CALLS = LIMITS.shoal_serial_tool_calls_max
+SERIAL_TOOL_INSTRUCTION = (
+    "Make at most one tool call per response. Wait for its result before calling another tool."
+)
 # One output cap for every role. Function-call arguments may carry up to 24 KiB of file
 # content plus JSON escaping, and Inkling spends reasoning tokens from the same budget, so a
 # side step gets no lower provider cap: its brevity comes from its instructions.
@@ -890,6 +949,12 @@ class StepInvalid(ValueError):
         self.code = code
         self.cause = cause
         super().__init__(f"{code}: {cause}")
+
+
+class StepDisposition(StrEnum):
+    """Additional terminal facts attached to a validated provider step receipt."""
+
+    COMPLETED_EMPTY = "completed_empty"
 
 
 @dataclass(frozen=True, slots=True)
@@ -949,6 +1014,23 @@ def _nonempty(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _selected_model(frame: Mapping[str, object]) -> str:
+    model = frame.get("model")
+    if model is None:
+        return STEP_MODEL
+    if not isinstance(model, str) or not model or not model.isprintable() or model.strip() != model:
+        raise _refuse_request("model is not a non-empty model ID")
+    return model
+
+
+def _check_grant_file_model(model: str) -> None:
+    from .edition import beta_env
+
+    # The beta grant-file format is read by grant.read as a single-model Inkling grant.
+    if model != STEP_MODEL and beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE"):
+        raise ShoalError("inference_grant_scope_mismatch", status=403)
+
+
 def _input_item(index: int, item: object) -> Mapping[str, object]:
     if not isinstance(item, Mapping) or item.get("type") not in INPUT_ITEM_TYPES:
         raise _refuse_request(f"input[{index}] is not a message, function_call or function_call_output")
@@ -987,8 +1069,8 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
         raise _refuse_request(f"effort {effort!r} is not a Gateway effort")
     if step.get("version") != STEP_FRAME_VERSION or step.get("kind") != "step":
         raise _refuse_request("frame is not version 3 kind step")
-    if step.get("provider") != STEP_MODEL:
-        raise _refuse_request(f"provider is not {STEP_MODEL}")
+    if step.get("provider") != SHOAL_PROVIDER:
+        raise _refuse_request(f"provider is not {SHOAL_PROVIDER}")
     try:
         role = StepRole(step.get("role"))
     except ValueError as error:
@@ -1007,9 +1089,15 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
     if not isinstance(tools, list):
         raise _refuse_request("tools is not a list")
     tool_choice = step.get("tool_choice", "auto" if role.uses_tools else "none")
+    if "checkpoint_request" in step and (
+        step["checkpoint_request"] is not True or not role.uses_tools or tool_choice != "none"
+    ):
+        raise _refuse_request("checkpoint_request requires a Core or delegate step with tools off")
     if role.uses_tools:
-        if tool_choice != "auto":
-            raise _refuse_request(f"{role} steps use tool_choice auto")
+        # A checkpoint step (Temper `step_context`, owner 2026-12-11) keeps the turn's tools but
+        # turns them off with tool_choice none, so it answers with text only.
+        if tool_choice not in ("auto", "none"):
+            raise _refuse_request(f"{role} steps use tool_choice auto, or none for a checkpoint")
     # SYN-6425: a side step carries its effective tool set (class grant intersected with the
     # agent's profile `tools`). Tools go with tool_choice auto, no tools with none; a forced
     # tool_choice, or auto over an empty set, is refused.
@@ -1023,7 +1111,7 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
     if limit != role.output_limit:
         raise _refuse_request(f"max_output_tokens for {role} is {role.output_limit}, not {limit!r}")
     body: dict[str, object] = {
-        "model": STEP_MODEL,
+        "model": _selected_model(step),
         "instructions": step["instructions"],
         "input": [dict(_input_item(i, item)) for i, item in enumerate(items)],
         "tools": [dict(_tool(i, tool)) for i, tool in enumerate(tools)],
@@ -1033,19 +1121,24 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
         "prompt_cache_key": step_conversation_key(step["identity"], role),
         "stream": stream,
     }
-    if _offers_tools(role, step):
-        body["max_tool_calls"] = MAX_TOOL_CALLS
+    if offers_tools(role, step):
+        body["max_tool_calls"] = SERIAL_TOOL_CALLS
     if effort is not None:
         body["reasoning"] = {"effort": effort}
     return body
 
 
-def _offers_tools(role: StepRole, step: Mapping[str, object]) -> bool:
-    """Core and Delegate steps always use tools; a side step only when it carries some."""
+def offers_tools(role: StepRole, step: Mapping[str, object]) -> bool:
+    """Core and Delegate steps use tools, except a checkpoint step (tool_choice none); a side
+    step only when it carries some."""
+    if step.get("tool_choice") == "none":
+        return False
     return role.uses_tools or bool(step.get("tools"))
 
 
-def function_calls(result: Mapping[str, object], *, tools_enabled: bool) -> list[FunctionCall]:
+def function_calls(
+    result: Mapping[str, object], *, tools_enabled: bool, maximum: int = MAX_TOOL_CALLS
+) -> list[FunctionCall]:
     """Strictly parse `function_call` output items. Unknown names pass: Rust settles them `unknown_tool`."""
     calls: list[FunctionCall] = []
     seen: set[str] = set()
@@ -1074,9 +1167,9 @@ def function_calls(result: Mapping[str, object], *, tools_enabled: bool) -> list
         calls.append(FunctionCall(fields["id"], fields["call_id"], fields["name"], fields["arguments"]))
     if calls and not tools_enabled:
         raise StepInvalid(StepInvalidCode.FUNCTION_CALL_BUDGET_EXCEEDED, "function call on a step without tools")
-    if len(calls) > MAX_TOOL_CALLS:
+    if len(calls) > maximum:
         raise StepInvalid(
-            StepInvalidCode.FUNCTION_CALL_BUDGET_EXCEEDED, f"{len(calls)} calls exceed max_tool_calls {MAX_TOOL_CALLS}"
+            StepInvalidCode.FUNCTION_CALL_BUDGET_EXCEEDED, f"{len(calls)} calls exceed max_tool_calls {maximum}"
         )
     return calls
 
@@ -1085,6 +1178,47 @@ def step_messages(result: Mapping[str, object]) -> list[dict[str, object]]:
     """Text parts with content. Inkling opens an empty `message` beside every function call;
     it carries nothing, so it is not a message. `reasoning` items are never messages."""
     return [message for message in output_messages(result) if message["text"]]
+
+
+def _confirmed_empty_core_output(result: Mapping[str, object]) -> bool:
+    """Require a bounded completed response identity and usage with no visible tokens."""
+    if _validated_response_id(result.get("id")) is None:
+        return False
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    input_tokens, output_tokens, total_tokens = (
+        usage.get(name) for name in ("input_tokens", "output_tokens", "total_tokens")
+    )
+    if any(type(value) is not int or not 0 <= value < 2**64 for value in (
+        input_tokens, output_tokens, total_tokens
+    )):
+        return False
+    if total_tokens != input_tokens + output_tokens:
+        return False
+    details = usage.get("output_tokens_details")
+    reasoning_tokens = 0 if details is None else (
+        details.get("reasoning_tokens") if isinstance(details, dict) else None
+    )
+    if type(reasoning_tokens) is not int or reasoning_tokens != output_tokens:
+        return False
+    output = result.get("output")
+    if not isinstance(output, list):
+        return False
+    for item in output:
+        if not isinstance(item, dict) or item.get("status", "completed") != "completed":
+            return False
+        if item.get("type") == "reasoning":
+            continue
+        parts = item.get("content")
+        if item.get("type", "message") != "message" or not isinstance(parts, list):
+            return False
+        if any(
+            not isinstance(part, dict) or part.get("type") != "output_text" or part.get("text") != ""
+            for part in parts
+        ):
+            return False
+    return True
 
 
 def request_step(
@@ -1106,6 +1240,11 @@ def request_step(
     budgets = AdapterBudgets.resolve(step)
     body = step_body(step, stream=on_event is not None, effort=effort)
     role = StepRole(step["role"])
+    enabled = offers_tools(role, step)
+    if enabled:
+        # The supplier sees the serial rule even when it ignores the wire flag.
+        # Leave tool-less checkpoints, Codex and the journaled input untouched.
+        body["instructions"] = f"{step['instructions']}\n\n{SERIAL_TOOL_INSTRUCTION}"
     key = step_idempotency_key(step["identity"], step["step"])
     raw_fail_fast = step.get("fail_fast_single_flight", False)
     if type(raw_fail_fast) is not bool:
@@ -1121,14 +1260,20 @@ def request_step(
         on_event=on_event,
         fail_fast_single_flight=raw_fail_fast,
         has_custody=has_custody,
+        resume_stream=on_event is not None,
     )
-    served = _served(result, organization=organization, checkpoint=checkpoint)
+    served = _served(
+        result, organization=organization, checkpoint=checkpoint, expected_model=body["model"]
+    )
     messages = step_messages(result)
-    calls = function_calls(result, tools_enabled=_offers_tools(role, step))
-    if not messages and not calls:
-        raise StepInvalid(StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
+    calls = function_calls(result, tools_enabled=enabled, maximum=SERIAL_TOOL_CALLS)
+    disposition = {}
+    if not messages and not calls and step.get("checkpoint_request") is not True:
+        if role is not StepRole.CORE or body["model"] != STEP_MODEL or not _confirmed_empty_core_output(result):
+            raise StepInvalid(StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
+        disposition["disposition"] = StepDisposition.COMPLETED_EMPTY
     return {
-        "provider": STEP_MODEL,
+        "provider": SHOAL_PROVIDER,
         "organization": organization,
         "request_idempotency_key": key,
         **served,
@@ -1139,4 +1284,5 @@ def request_step(
         "usage": result.get("usage"),
         "fixture": fixture,
         "history_verified": False,
+        **disposition,
     }

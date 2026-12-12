@@ -28,6 +28,7 @@ import tomllib
 import zipfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -55,7 +56,9 @@ JOURNAL_TIMEOUT_SECONDS = 2
 DAEMON_SOCKET_TIMEOUT_SECONDS = 2
 CHANGELOG_CHARS_MAX = 480
 PROGRESS_BAR_CELLS_MAX = 32
-VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev\d+)?", re.ASCII)
+STABLE_VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
+NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d{10}", re.ASCII)
+VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev\d{10})?", re.ASCII)
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GLYPH_WHEEL = re.compile(
     r"synth_glyph-\d+\.\d+\.\d+-py3-none-(macosx_11_0_arm64|linux_x86_64|manylinux_2_28_x86_64)\.whl",
@@ -73,6 +76,11 @@ PIXELS = (
     "  █  █  ███  █  █ █   █   █ █ █ █ █",
     "███  █  █ █  █  █ █   ███ ███ ██  ███",
 )
+
+
+class ReleaseChannel(StrEnum):
+    STABLE = "stable"
+    NIGHTLY = "nightly"
 
 
 class InstallRefused(RuntimeError):
@@ -161,7 +169,12 @@ def _index() -> dict:
         result = json.loads(content)
         if not isinstance(result, dict) or not isinstance(result.get("versions"), dict):
             raise ValueError  # noqa: TRY004 - a malformed payload is a ValueError the except below maps to its typed refusal
-        if not isinstance(result.get("latest"), str) or not VERSION.fullmatch(result["latest"]):
+        if not isinstance(result.get("latest"), str) or not STABLE_VERSION.fullmatch(result["latest"]):
+            raise ValueError
+        nightly = result.get("latest_nightly")
+        if nightly is not None and (
+            not isinstance(nightly, str) or not NIGHTLY_VERSION.fullmatch(nightly)
+        ):
             raise ValueError
         return result
     except OSError as cause:
@@ -208,9 +221,14 @@ class Release:
     glyph: GlyphRelease | None = None
 
     @classmethod
-    def select(cls, index: dict, version: str | None) -> Release:
+    def select(
+        cls, index: dict, version: str | None, *, channel: ReleaseChannel = ReleaseChannel.STABLE,
+    ) -> Release:
         target, tag = _platform()
-        version = version or index["latest"]
+        if version is None:
+            version = index.get("latest_nightly") if channel is ReleaseChannel.NIGHTLY else index["latest"]
+            if version is None:
+                raise InstallRefused("release_unavailable", "resolve", "No nightly release is available")
         if not VERSION.fullmatch(version):
             raise InstallRefused("release_version_invalid", "resolve", "Specify a release version such as 0.0.2")
         try:
@@ -489,7 +507,7 @@ def _installed_version(launcher: Path) -> str:
 
 def install_release(
     version: str | None, *, state: Path | None = None, workspace: Path | None = None,
-    expected_previous: Path | None = None,
+    expected_previous: Path | None = None, channel: ReleaseChannel = ReleaseChannel.STABLE,
 ) -> None:
     _platform()
     screen = Screen.stdout()
@@ -497,7 +515,7 @@ def install_release(
     if state is not None:
         _check_workspaces(state)
     index = _index()
-    release = Release.select(index, version)
+    release = Release.select(index, version, channel=channel)
     root = _root()
     bin_dir = Path(_run_uv(uv, ["tool", "dir", "--bin"]))
     with _lock(root, exclusive=True):
@@ -686,9 +704,14 @@ def bootstrap() -> None:
     parser = argparse.ArgumentParser(description="Install Synth Code")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--no-modify-path", action="store_true")
-    parser.add_argument("--version")
+    release = parser.add_mutually_exclusive_group()
+    release.add_argument("--version")
+    release.add_argument("--channel", type=ReleaseChannel, choices=list(ReleaseChannel))
     args = parser.parse_args()
-    install_release(args.version)
+    if args.channel is None:
+        install_release(args.version)
+    else:
+        install_release(None, channel=args.channel)
     uv = _uv()
     bin_dir = _run_uv(uv, ["tool", "dir", "--bin"])
     if bin_dir not in os.get_exec_path():
@@ -699,7 +722,7 @@ def bootstrap() -> None:
         else:
             screen.line(f"Add {bin_dir} to PATH to run Synth Code.")
     Screen.stdout().line(
-        "synth-code login --device --with-inkling --ceiling-micros 1000000\n"
+        "synth-code login\n"
         'synth-code --workspace "$PWD"'
     )
 
@@ -719,7 +742,11 @@ def _cached_notice(cache: Path) -> dict:
         if (
             isinstance(item, dict) and isinstance(item.get("checked"), (float, int))
             and (item.get("latest") is None or (
-                isinstance(item.get("latest"), str) and VERSION.fullmatch(item["latest"])
+                isinstance(item.get("latest"), str) and STABLE_VERSION.fullmatch(item["latest"])
+            ))
+            and (item.get("latest_nightly") is None or (
+                isinstance(item.get("latest_nightly"), str)
+                and NIGHTLY_VERSION.fullmatch(item["latest_nightly"])
             ))
         ):
             return item
@@ -753,13 +780,17 @@ def _refresh_notice() -> None:
         notice["checked"] = checked
         _write_notice(cache, notice)  # Reserve the day even if the process is interrupted.
         try:
-            notice["latest"] = _index()["latest"]
+            index = _index()
+            notice["latest"] = index["latest"]
+            notice["latest_nightly"] = index.get("latest_nightly")
         except InstallRefused:
             return
         _write_notice(cache, notice)
 
 
 def _available_release(version: str, *, offline: bool) -> str | None:
+    if not VERSION.fullmatch(version):
+        return None
     try:
         config = _config()
         if offline or config.get("offline") or not config.get("update_notice", True):
@@ -774,7 +805,12 @@ def _available_release(version: str, *, offline: bool) -> str | None:
     except (OSError, ValueError):
         return None
     latest = notice.get("latest")
-    if latest and VERSION.fullmatch(version) and _version_key(latest) > _version_key(version):
+    nightly = notice.get("latest_nightly")
+    if NIGHTLY_VERSION.fullmatch(version) and nightly and (
+        not latest or _version_key(nightly) > _version_key(latest)
+    ):
+        latest = nightly
+    if latest and _version_key(latest) > _version_key(version):
         return latest
     return None
 
@@ -845,14 +881,27 @@ def startup(
     return launcher
 
 
-def update(*, version: str | None, rollback: bool, state: Path, workspace: Path, offline: bool) -> None:
+def update(
+    *, version: str | None, rollback: bool, state: Path, workspace: Path, offline: bool,
+    installed_version: str | None = None, channel: ReleaseChannel | None = None,
+) -> None:
     try:
         if rollback:
             rollback_release(state, workspace)
         elif offline or _config().get("offline"):
             raise InstallRefused("update_offline", "resolve", "Release downloads are disabled in offline mode")
         else:
-            install_release(version, state=state, workspace=workspace)
+            if version is None and channel is None and installed_version and NIGHTLY_VERSION.fullmatch(installed_version):
+                index = _index()
+                candidates = (index["latest"], index.get("latest_nightly"))
+                version = max((item for item in candidates if item), key=_version_key)
+                if _version_key(version) <= _version_key(installed_version):
+                    Screen.stdout().line(f"Synth Code {installed_version} is current")
+                    return
+            if channel is None:
+                install_release(version, state=state, workspace=workspace)
+            else:
+                install_release(version, state=state, workspace=workspace, channel=channel)
     except OSError as cause:
         code = "disk_full" if cause.errno == errno.ENOSPC else "install_io_failed"
         raise InstallRefused(code, "filesystem", "Could not write the managed installation") from cause

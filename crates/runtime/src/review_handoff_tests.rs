@@ -793,3 +793,19 @@ fn withdrawal_fences_queued_paired_advice_across_journal_restart() -> Result<()>
     assert!(actor.last_answered_advice(&tx)?.is_none());
     Ok(())
 }
+
+
+#[test]
+fn native_command_measurement_cites_only_its_own_job() {
+    use super::verify::command_measurement_job;
+    let fact = json!({
+        "kind": crate::surface::native::MEASUREMENT_GRADE,
+        "payload": {"job": "receipt-one", "candidate": "measured-policy"},
+    });
+    assert!(command_measurement_job(&fact, "native-experiment", "receipt-one"));
+    assert!(!command_measurement_job(&fact, "native-experiment", "unrelated-job"));
+    assert!(!command_measurement_job(&fact, "native-experiment", "measured-policy"));
+    assert!(!command_measurement_job(&fact, "other-experiment", "receipt-one"));
+    let wrong_kind = json!({"kind": "experiment.other", "payload": {"job": "receipt-one"}});
+    assert!(!command_measurement_job(&wrong_kind, "native-experiment", "receipt-one"));
+}

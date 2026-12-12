@@ -141,7 +141,7 @@ fn list_handler(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -
 
 pub(crate) const CREATE: LaneTool = LaneTool {
     name: "monitor_create",
-    description: "Create a monitor you own: a typed condition over a source, evaluated by the ticker with no model call. You are woken with an input when it fires. A probe source runs a command and needs the user's approval first.",
+    description: "Create a monitor you own: a typed condition over a source, evaluated by the ticker with no model call. You are woken with an input when it fires. A probe source runs a command and needs the user's approval first. Probes observe; they never build, run benchmarks or write files. A probe runs read-only and offline in a sandbox with PATH=/usr/bin:/bin, may write only /dev/null, and runs for at most 2 seconds. Failures record the exit status and stderr tail. The first failure and any quarantine wake the owner. Use command_run for builds, benchmarks and anything that writes.",
     parameters: CREATE_SCHEMA,
     handler: create_handler,
 };

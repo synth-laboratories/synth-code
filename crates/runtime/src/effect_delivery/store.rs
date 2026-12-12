@@ -51,11 +51,17 @@ struct VersionedWitness {
     file: FileWitness,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum RecordedRefusal<'a> {
+    Adapter(&'a crate::effect_refusal::EffectRefusal),
+    FileAuthority(&'a crate::fault::Refusal),
+}
+
 pub(super) struct Resolution<'a> {
     pub output: Option<Box<RawValue>>,
     pub failure: Option<&'a str>,
-    /// lane:refusecause: the adapter's typed refusal; the fact names it only when present.
-    pub refusal: Option<&'a crate::effect_refusal::EffectRefusal>,
+    pub refusal: Option<RecordedRefusal<'a>>,
 }
 
 struct EffectRow {
@@ -369,7 +375,7 @@ pub(crate) fn propose(
     Ok(ProposalReceipt { effect, digest })
 }
 
-fn intent_digest(action: &Action, name: &str, body: &str, before: Option<&str>) -> Result<String> {
+pub(crate) fn intent_digest(action: &Action, name: &str, body: &str, before: Option<&str>) -> Result<String> {
     let canonical = if action == &Action::Create {
         serde_json::to_vec(&(name, body))?
     } else {
@@ -399,8 +405,8 @@ pub(super) fn append_change(
     persist_change(transaction, previous, change, resolution, None, "local_owner")
 }
 
-/// Approval by a standing owner policy (a session grant), naming that policy as the actor.
-#[cfg(not(feature = "public-edition"))]
+/// Approval by a standing owner policy (a session grant, or the read-only command rule), naming
+/// that policy as the actor. The fact keeps owner authority (`actor_ref` owner).
 pub(super) fn append_policy_approve(
     transaction: &Transaction,
     previous: &FileEffect,
@@ -498,7 +504,7 @@ fn persist_change(
         "cancelled_by": cancelled.as_ref().map(|cause| cause.operation),
         "previous_effect_seq": previous.cursor,
     });
-    if let Some(typed) = resolution.as_ref().and_then(|resolution| resolution.refusal) {
+    if let Some(typed) = resolution.as_ref().and_then(|resolution| resolution.refusal.as_ref()) {
         payload["refusal"] = serde_json::to_value(typed)?; // lane:refusecause
     }
     if matches!(change, EffectChange::Approve | EffectChange::Deny) {

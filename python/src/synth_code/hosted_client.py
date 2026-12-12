@@ -11,9 +11,11 @@ from enum import StrEnum
 from urllib.parse import urlsplit
 
 from synth_ai import SynthClient
+from synth_ai.errors import SynthError
 
 from .edition import beta_env
 from .limits import LIMITS
+from .synth_authority import AuthorityRefused, SynthAuthority
 
 PRODUCTION_ORIGIN = "https://api.usesynth.ai"
 FIXTURE_TOKEN = "fixture-only"
@@ -65,12 +67,18 @@ def customer() -> SynthClient:
             raise HostedBindingInvalid("the staging route needs the staging automation key")
         if origin is None or urlsplit(origin).scheme != "https" or origin == PRODUCTION_ORIGIN:
             raise HostedBindingInvalid("the staging route needs an https non-production SYNTH_API_BASE_URL")
-    else:
-        from synth_ai.auth import status
-
-        origin = status().base_url
-        if token and origin != PRODUCTION_ORIGIN:
+    elif token:
+        origin = SynthAuthority.for_build().api_base
+        if origin != PRODUCTION_ORIGIN:
             raise HostedBindingInvalid("a customer key is bound to the production Synth origin")
+    else:
+        # Let the same credential lock own refreshes for hosted and inference callers.
+        try:
+            origin, token = SynthAuthority.for_build().credentials()
+        except AuthorityRefused as error:
+            raise SynthError(f"Synth sign-in unavailable: {error.code.value}") from error
+        if not token:
+            raise SynthError("Set SYNTH_API_KEY or run synth login")
     return SynthClient(
         api_key=token,
         base_url=origin,

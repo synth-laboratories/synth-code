@@ -136,6 +136,9 @@ domain_refusal_codes! {
     ActiveProfileRequired => ("active_profile_required", Admission),
     AssessmentIdentityConflict => ("assessment_identity_conflict", Admission),
     BoundedRegularFileRequired => ("bounded_regular_file_required", Admission),
+    JsonArrayRequired => ("json_array_required", Request),
+    JsonIndexOutOfRange => ("json_index_out_of_range", Request),
+    JsonItemTooLarge => ("json_item_too_large", Admission),
     CampaignRevisionConflict => ("campaign_revision_conflict", Admission),
     CampaignRevisionLimit => ("campaign_revision_limit", Admission),
     CampaignRevisionRequired => ("campaign_revision_required", Admission),
@@ -224,6 +227,7 @@ domain_refusal_codes! {
     TargetAlreadyExists => ("target_already_exists", Admission),
     TargetRevisionConflict => ("target_revision_conflict", Admission),
     RecordedRevisionUnavailable => ("recorded_revision_unavailable", Admission),
+    FileChangedOutsideRun => ("file_changed_outside_run", Admission), // SYN-6694
     TerminalConflict => ("terminal_conflict", Admission),
     TurnOutstanding => ("turn_outstanding", Admission),
     UnknownExperimentSource => ("unknown_experiment_source", Admission),

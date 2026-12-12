@@ -262,6 +262,18 @@ def read_plan(
     return plan
 
 
+def _usd_from_micros(micros: int | None) -> str | None:
+    """Dollars for a spend amount stored in millionths of a dollar; ``None`` stays unavailable.
+
+    Whole cents show two decimals; smaller amounts keep their sub-cent digits.
+    """
+    if micros is None:
+        return None
+    if micros % 10_000 == 0:
+        return f"${micros / 1_000_000:,.2f}"
+    return f"${micros / 1_000_000:,.6f}".rstrip("0")
+
+
 def render_plan(plan: Mapping, width: int) -> str:
     """Read-only inspector for the same native receipts used by the approval interaction."""
     from .cells import wrap_cells
@@ -302,8 +314,8 @@ def render_plan(plan: Mapping, width: int) -> str:
         fields.extend(
             (
                 ("Source receipt", observed["receipt"]),
-                ("Confirmed spend micros", observed["confirmed_usd_micros"]),
-                ("Outstanding spend micros", observed["outstanding_usd_micros"]),
+                ("Confirmed spend", _usd_from_micros(observed["confirmed_usd_micros"])),
+                ("Outstanding spend", _usd_from_micros(observed["outstanding_usd_micros"])),
                 ("Billing settlement", observed["authoritative_provider_settlement"]),
             )
         )

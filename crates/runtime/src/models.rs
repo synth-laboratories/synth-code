@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 
 const STANDARD_SERVICE_TIER: &str = "default";
 pub(crate) const SIDE_AGENT_ROLES: &[&str] = &["advisor", "manager", "visualizer"];
+const SHOAL_MODELS: &[&str] = &[crate::step_receipt::STEP_MODEL];
+const CORE_SHOAL_MODELS: &[&str] = &[crate::step_receipt::STEP_MODEL, "ember-1.1"];
 pub(crate) const CHATGPT_SUBSCRIPTION_DEFAULT_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const CHATGPT_SUBSCRIPTION_MODELS: &[&str] = &[
     "gpt-6.2-sol",
@@ -159,7 +161,7 @@ pub fn set<'a>(
         DomainRefusalCode::ProviderRetired.required(Some(run), "model_provider_dispatchable")
     );
     if let Some(model) = model {
-        validate(run, provider, model)?;
+        validate(run, role, provider, model)?;
     }
     validate_effort(run, provider, effort)?;
     let tx = db.transaction()?;
@@ -295,7 +297,7 @@ pub(crate) fn apply_initial_side_models(
             binding.provider == provider,
             DomainRefusalCode::ModelProviderMismatch.required(Some(run), "provider_matches_role")
         );
-        validate(run, provider, &binding.model)?;
+        validate(run, "side", provider, &binding.model)?;
         validate_effort(run, provider, binding.effort.as_deref())?;
         write_selection(tx, run, role, provider.id(), Some(&binding.model), binding.effort.as_deref())?;
     }
@@ -315,17 +317,21 @@ fn validate_effort(run: &str, provider: Provider, effort: Option<&str>) -> Resul
     Ok(())
 }
 
-fn validate(run: &str, provider: Provider, model: &str) -> Result<()> {
-    let valid = match provider {
-        Provider::Retired => false,
-        Provider::Inkling => model == "inkling-2-mini",
-        Provider::ChatGptSubscription => CHATGPT_SUBSCRIPTION_MODELS.contains(&model),
-    };
+fn validate(run: &str, role: &str, provider: Provider, model: &str) -> Result<()> {
     ensure!(
-        valid,
+        supported_model_ids(provider.id(), role).contains(&model),
         DomainRefusalCode::InvalidProviderModel.required(Some(run), "model_supported_for_provider")
     );
     Ok(())
+}
+
+fn supported_model_ids(provider: &str, role: &str) -> &'static [&'static str] {
+    match (provider, role) {
+        ("inkling-2-mini", "core") => CORE_SHOAL_MODELS,
+        ("inkling-2-mini", _) => SHOAL_MODELS,
+        ("chatgpt-subscription", _) => CHATGPT_SUBSCRIPTION_MODELS,
+        _ => &[],
+    }
 }
 
 fn explicit(db: &Connection, run: &str, role: &str, provider: &str) -> Result<Option<String>> {
@@ -502,7 +508,7 @@ pub fn service_tier(
 
 fn default_model(provider: &str) -> Result<Option<&'static str>> {
     match provider {
-        "inkling-2-mini" => Ok(Some("inkling-2-mini")),
+        "inkling-2-mini" => Ok(Some(crate::step_receipt::STEP_MODEL)),
         "chatgpt-subscription" => Ok(Some(CHATGPT_SUBSCRIPTION_DEFAULT_MODEL)),
         "synth-swarms" => Ok(None),
         _ => anyhow::bail!(
@@ -562,6 +568,7 @@ pub(crate) struct ModelTarget {
     role: String,
     provider: &'static str,
     model: String,
+    supported_model_ids: &'static [&'static str],
     service_tier: Option<String>,
     // Providers with configurable reasoning effort (chatgpt-subscription) carry their
     // active effort (or null when using the model default); others omit the field.
@@ -609,6 +616,7 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
         snapshot.targets.push(ModelTarget {
             service_tier: service_tier(db, run, &role, provider, Some(&model))?,
             effort,
+            supported_model_ids: supported_model_ids(provider, &role),
             role: role.clone(),
             provider,
             model,
@@ -683,6 +691,19 @@ mod tests {
             let side_json = serde_json::to_value(side)?;
             assert_eq!(core_json.get("effort"), Some(&serde_json::json!("high")));
             assert_eq!(side_json.get("effort"), None);
+            assert_eq!(core_json["supported_model_ids"], serde_json::json!(CHATGPT_SUBSCRIPTION_MODELS));
+            assert_eq!(side_json["supported_model_ids"], serde_json::json!(["inkling-2-mini"]));
+            assert!(validate(run, "side", Provider::Inkling, "ember-1.1").is_err());
+            assert!(validate(run, "core", Provider::Inkling, "muse-ember-1.1").is_err());
+
+            let mut shoal_profile = serde_json::to_value(&profile)?;
+            shoal_profile["core"] = serde_json::json!("inkling-2-mini");
+            let shoal_profile: Profile = serde_json::from_value(shoal_profile)?;
+            let shoal_snapshot = snapshot(&db, run, Some(&shoal_profile))?;
+            let shoal_core = shoal_snapshot.targets.iter().find(|t| t.role == "core")
+                .context("Shoal Core target missing")?;
+            assert_eq!(shoal_core.supported_model_ids, &["inkling-2-mini", "ember-1.1"]);
+            validate(run, "core", Provider::Inkling, "ember-1.1")?;
 
             // Clearing explicit effort keeps the field present as null for chatgpt-subscription.
             set(

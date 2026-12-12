@@ -22,10 +22,10 @@ uv tool install synth-code
 ## Sign in
 
 ```sh
-synth-code login --device --with-inkling --ceiling-micros 1000000
+synth-code login
 ```
 
-Finish the sign-in in your browser. `--ceiling-micros` caps what Inkling may spend under this sign-in, in millionths of a dollar. This example sets a $1.00 ceiling. The CLI defaults to $0.05 if you omit the flag. Paid funding requires `--allow-paid`. Inside the app, use `/login synth` for Synth (Inkling) or `/login codex` for ChatGPT (GPT).
+Finish the sign-in in your browser; this also sets up Inkling. Inside the app, use `/login synth` for Synth (Inkling) or `/login codex` for ChatGPT (GPT).
 
 ## Run
 
@@ -34,6 +34,16 @@ synth-code --workspace "$PWD"
 ```
 
 Approved file edits, tool actions, and decisions are recorded in the workspace journal. Detach with `/exit` and reopen the same state with `synth-code --workspace "$PWD" attach` without replaying completed turns. Every write waits for an explicit owner approval in the public edition.
+
+## Privacy
+
+<!-- model-privacy:begin (generated from python/synth_code/model_privacy.py) -->
+
+**Inkling 2 Mini**. Shoal keeps Free-plan prompts and outputs temporarily in memory. Served by Synth or Prime Intellect via OpenRouter. Shoal requests zero retention and no data collection on OpenRouter. OpenRouter's policy and exceptions apply. [OpenRouter retention policy](https://openrouter.ai/docs/guides/features/zdr) (read 2026-12-11).
+
+Shoal may retain usage metadata. Synth Code saves run history locally.
+
+<!-- model-privacy:end -->
 
 ## More
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from urllib import error, request
 
 from .limits import LIMITS
@@ -14,6 +15,35 @@ INKLING = "inkling-2-mini"
 
 
 SERVICE_HTTP = "service_http"
+
+
+class FreeUsageRefusal(StrEnum):
+    """The Core/Shoal free-usage refusal codes supported by sign-in."""
+
+    ALLOWANCE_EXHAUSTED = "weekly_allowance_exhausted"
+    LEASE_CAP_REACHED = "shoal_budget_limit_exceeded"
+    SESSION_EXPIRED = "shoal_session_expired"
+    ACCOUNT_INELIGIBLE = "free_usage_account_ineligible"
+
+    @property
+    def message(self) -> str:
+        return {
+            self.ALLOWANCE_EXHAUSTED: "You've used your free allowance. Try again after it resets.",
+            self.LEASE_CAP_REACHED: (
+                "This session has reached its usage limit. Sign in again to start a new session."
+            ),
+            self.SESSION_EXPIRED: "Your Synth session expired. Sign in again to continue.",
+            self.ACCOUNT_INELIGIBLE: (
+                "This account is not eligible for free usage. Sign in with an eligible Synth account."
+            ),
+        }[self]
+
+    @classmethod
+    def parse(cls, code: str) -> FreeUsageRefusal | None:
+        try:
+            return cls(code)
+        except ValueError:
+            return None
 
 
 @dataclass(frozen=True, slots=True)

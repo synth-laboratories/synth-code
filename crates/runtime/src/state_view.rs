@@ -87,18 +87,24 @@ pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<V
     let activity = statement
         .query_map(params![run, cursor, SIDE_ACTIVITY_ROWS_MAX], |row| {
             Ok((
-                row.get(0)?,
-                row.get(1)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get(3)?,
+                row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                row.get(6)?,
-                row.get(7)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?
         .map(|row| {
             let (role, turn, phase, inference_at, call, reply, model, effort) = row?;
+            let reply = match reply {
+                Some(text) if crate::side_outcome::is_quiet_side_reply(db, run, &role, &text)? => {
+                    Some(crate::side_outcome::QUIET_CHECK_SUMMARY.to_owned())
+                }
+                other => other,
+            };
             Ok(SideActivity {
                 role,
                 turn,
@@ -288,6 +294,27 @@ mod tests {
             rows[0].inference_summary.as_deref(),
             Some("hillclimb_status")
         );
+        Ok(())
+    }
+
+    /// SYN-6706: a side agent's quiet `ok` reads as a quiet check, not as the reply text.
+    #[test]
+    fn side_activity_shows_quiet_check_for_quiet_reply() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE jobs(run TEXT,id TEXT,phase TEXT,seq INTEGER);
+             CREATE TABLE turns(run TEXT,id TEXT,role TEXT);
+             CREATE TABLE turn_steps(run TEXT,turn TEXT,answered_seq INTEGER);
+             CREATE TABLE events(run TEXT,seq INTEGER,payload TEXT);
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT);
+             INSERT INTO jobs VALUES ('r','m1','complete',1);
+             INSERT INTO turns VALUES ('r','m1','manager');
+             INSERT INTO turn_steps VALUES ('r','m1',3);
+             INSERT INTO events VALUES
+               ('r',3,'{"receipt":{"messages":[{"text":" OK "}]},"function_calls":[]}');"#,
+        )?;
+        let rows = side_activity(&db, "r", 9)?;
+        assert_eq!(rows[0].inference_summary.as_deref(), Some(crate::side_outcome::QUIET_CHECK_SUMMARY));
         Ok(())
     }
 }

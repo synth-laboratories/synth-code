@@ -133,10 +133,7 @@ fn tampered_command_post_approval_refused_before_spawn() {
 #[test]
 fn tampered_workspace_script_post_approval_refused_before_spawn() {
     let tw = TempWorkspace::new("tamper-script");
-    tw.write(
-        "scripts/watch.sh",
-        "printf '%s' '{\"fields\":{\"x\":1}}'\n",
-    );
+    tw.write("scripts/watch.sh", "printf '%s' '{\"fields\":{\"x\":1}}'\n");
     let cmd = "sh scripts/watch.sh";
     let pin = approved_pin(cmd, &tw.workspace);
     assert_eq!(pin.script_path.as_deref(), Some("scripts/watch.sh"));
@@ -444,15 +441,17 @@ fn runaway_sleep_probe_is_killed_at_timeout_with_group_cleanup() {
         &cfg,
         100,
     );
-    assert_eq!(
-        res,
+    match res {
         Err(ObservationRefused::ProbeFailed {
-            error: ProbeObservationError::ProbeTimeout {
-                timeout_ms: 150,
-                group_killed: true
-            }
-        })
-    );
+            error:
+                ProbeObservationError::ProbeTimeout {
+                    timeout_ms: 150,
+                    group_killed: true,
+                    elapsed_ms,
+                },
+        }) => assert!(elapsed_ms >= 150, "elapsed {elapsed_ms} below timeout"),
+        other => panic!("expected ProbeTimeout, got {other:?}"),
+    }
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "timeout overran: {:?}",
@@ -545,10 +544,267 @@ fn nonzero_exit_does_not_fabricate_zero_and_sanitizes_stderr() {
                     exit_code: Some(7),
                     signal: None,
                     stderr_preview,
+                    stderr_tail,
                 },
         }) => {
             assert_eq!(stderr_preview, "boom with bell");
+            assert_eq!(
+                stderr_tail,
+                vec!["first line".to_owned(), "boom with bell".to_owned()]
+            );
         }
         other => panic!("expected ProbeNonZeroExit(7), got {other:?}"),
     }
+}
+
+#[test]
+fn nonzero_exit_keeps_last_twenty_stderr_lines_within_byte_bound() {
+    use crate::monitors::probe_stderr::{PROBE_STDERR_TAIL_BYTES_MAX, PROBE_STDERR_TAIL_LINES_MAX};
+    let tw = TempWorkspace::new("tail30");
+    tw.write(
+        "fail30.sh",
+        "i=1\nwhile [ $i -le 30 ]; do echo \"line $i\" >&2; i=$((i+1)); done\nexit 1\n",
+    );
+    let cmd = "sh fail30.sh";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        99,
+    );
+    let Err(ObservationRefused::ProbeFailed {
+        error:
+            ProbeObservationError::ProbeNonZeroExit {
+                exit_code: Some(1),
+                signal: None,
+                stderr_tail,
+                ..
+            },
+    }) = err
+    else {
+        panic!("expected ProbeNonZeroExit(1), got {err:?}");
+    };
+    assert_eq!(stderr_tail.len(), PROBE_STDERR_TAIL_LINES_MAX);
+    assert_eq!(stderr_tail.first().map(String::as_str), Some("line 11"));
+    assert_eq!(stderr_tail.last().map(String::as_str), Some("line 30"));
+    assert!(stderr_tail.iter().map(String::len).sum::<usize>() <= PROBE_STDERR_TAIL_BYTES_MAX);
+}
+
+#[test]
+fn signal_killed_probe_records_signal() {
+    let tw = TempWorkspace::new("sigkill");
+    tw.write("die.sh", "echo dying >&2\nkill -9 $$\n");
+    let cmd = "sh die.sh";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        99,
+    );
+    match err {
+        // Direct child killed: `signal`. Under a wrapping sandbox shell the kill surfaces as the
+        // shell convention 128 + 9; either way the failure keeps the stderr before death.
+        Err(ObservationRefused::ProbeFailed {
+            error:
+                ProbeObservationError::ProbeNonZeroExit {
+                    exit_code: None | Some(137),
+                    signal,
+                    stderr_tail,
+                    ..
+                },
+        }) if signal.is_none_or(|signal| signal == 9) => {
+            assert_eq!(stderr_tail, vec!["dying".to_owned()])
+        }
+        other => panic!("expected signal 9 or exit 137, got {other:?}"),
+    }
+}
+
+#[test]
+fn stderr_with_fake_token_is_redacted() {
+    let tw = TempWorkspace::new("redact");
+    // Assemble the synthetic token so the fixture still exercises the redactor's full pattern.
+    let fake_token = concat!("sk-", "FAKEfake1234567890abcd");
+    let script = format!("echo 'auth failed for {fake_token}' >&2\necho 'API_TOKEN=hunter2hunter2' >&2\nexit 1\n");
+    tw.write("leak.sh", &script);
+    let cmd = "sh leak.sh";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        99,
+    );
+    let Err(ObservationRefused::ProbeFailed {
+        error:
+            ProbeObservationError::ProbeNonZeroExit {
+                stderr_tail,
+                stderr_preview,
+                ..
+            },
+    }) = err
+    else {
+        panic!("expected ProbeNonZeroExit, got {err:?}");
+    };
+    let joined = format!("{stderr_preview}\n{}", stderr_tail.join("\n"));
+    assert!(!joined.contains(fake_token), "{joined}");
+    assert!(!joined.contains("hunter2"), "{joined}");
+    assert_eq!(
+        stderr_tail,
+        vec![
+            "auth failed for [redacted]".to_owned(),
+            "API_TOKEN=[redacted]".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn chatty_probe_keeps_true_stderr_tail_past_input_cap() {
+    let line = "noise-".repeat(16);
+    let lines = PROBE_STDERR_BYTES_MAX / line.len() + 64;
+    let tw = TempWorkspace::new("chatty");
+    tw.write(
+        "chatty.sh",
+        &format!(
+            "echo 'head line' >&2\ni=0\nwhile [ $i -lt {lines} ]; do echo '{line}' >&2; i=$((i+1)); done\necho 'final line' >&2\nexit 3\n"
+        ),
+    );
+    let cmd = "sh chatty.sh";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let err = run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        99,
+    );
+    let Err(ObservationRefused::ProbeFailed {
+        error:
+            ProbeObservationError::ProbeNonZeroExit {
+                exit_code: Some(3),
+                stderr_preview,
+                stderr_tail,
+                ..
+            },
+    }) = err
+    else {
+        panic!("expected ProbeNonZeroExit(3), got {err:?}");
+    };
+    assert_eq!(stderr_preview, "final line");
+    assert_eq!(stderr_tail.last().map(String::as_str), Some("final line"));
+    assert!(
+        !stderr_tail.iter().any(|kept| kept == "head line"),
+        "prefix kept instead of tail"
+    );
+}
+
+fn run_approved(cmd: &str, tw: &TempWorkspace) -> Result<ProbeReading, ObservationRefused> {
+    let pin = approved_pin(cmd, &tw.workspace);
+    run_probe(
+        cmd,
+        ProbeAuth {
+            approval: Approval::Approved,
+            pin: Some(&pin),
+        },
+        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        70,
+    )
+}
+
+#[test]
+fn staged_python_script_imports_sibling_module_read_only() {
+    let tw = TempWorkspace::new("sibling-import");
+    tw.write("pkg/team.py", "QUEUE = 9\n");
+    tw.write(
+        "pkg/run.py",
+        r#"import json, team
+try:
+    open(team.__file__ + ".w", "w").write("bad")
+    wrote = 1
+except OSError:
+    wrote = 0
+print(json.dumps({"status": "running", "fields": {"queue": team.QUEUE, "wrote": wrote}}))
+"#,
+    );
+    let reading = run_approved("python3 pkg/run.py", &tw).unwrap();
+    assert_eq!(reading.observation.fields.get("queue"), Some(&9.0));
+    assert_eq!(reading.observation.fields.get("wrote"), Some(&0.0));
+    assert!(!tw.workspace.join("pkg/team.py.w").exists());
+}
+
+#[test]
+fn sibling_import_through_symlink_out_of_workspace_is_refused() {
+    let tw = TempWorkspace::new("sibling-symlink");
+    let outside = fs::canonicalize(&tw.outside).unwrap().join("team.py");
+    fs::write(&outside, "QUEUE = 9\n").unwrap();
+    tw.write(
+        "pkg/run.py",
+        "import json, team\nprint(json.dumps({\"status\": \"running\", \"fields\": {\"queue\": team.QUEUE}}))\n",
+    );
+    symlink(&outside, tw.workspace.join("pkg/team.py")).unwrap();
+    let err = run_approved("python3 pkg/run.py", &tw).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ObservationRefused::ProbeFailed {
+                error: ProbeObservationError::ProbeNonZeroExit { .. }
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn script_outside_workspace_is_still_refused_with_sibling_imports() {
+    let tw = TempWorkspace::new("sibling-outside");
+    let outside = fs::canonicalize(&tw.outside).unwrap().join("run.py");
+    fs::write(&outside, "print(1)\n").unwrap();
+    let cmd = format!("python3 {}", outside.display());
+    assert!(matches!(
+        compute_approval_pin(&cmd, Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbePathEscape { .. })
+    ));
+}
+
+#[test]
+fn probe_timeout_is_its_own_named_limit_under_journal_timeout() {
+    assert_eq!(
+        PROBE_DEFAULT_TIMEOUT,
+        Duration::from_secs(engine_core::limits::PROBE_TIMEOUT_SECONDS)
+    );
+    assert_eq!(
+        ProbeRunnerConfig::new(PathBuf::from("/")).timeout,
+        PROBE_DEFAULT_TIMEOUT
+    );
+    // `journal_actor::JOURNAL_TIMEOUT` is 8 s; one ticker pass must finish well inside it.
+    assert!(PROBE_PASS_BUDGET < Duration::from_secs(8));
+    assert!(PROBE_DEFAULT_TIMEOUT <= PROBE_PASS_BUDGET);
+}
+
+#[test]
+fn probe_that_writes_to_workspace_fails_with_command_run_hint() {
+    let tw = TempWorkspace::new("write-hint");
+    tw.write("probes/w.sh", "printf bad > out.txt\n");
+    let err = run_approved("sh probes/w.sh", &tw).unwrap_err();
+    let ObservationRefused::ProbeFailed { error } = err else {
+        panic!("{err:?}");
+    };
+    let detail = error.failure_detail();
+    assert!(
+        detail.hint.is_some_and(|hint| hint.contains("command_run")),
+        "{error:?}"
+    );
+    assert!(!tw.workspace.join("out.txt").exists());
 }

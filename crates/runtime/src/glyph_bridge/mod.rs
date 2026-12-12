@@ -338,6 +338,15 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
         // closes it after a kill) are read in directory order, not write order, so a terminal
         // lifecycle is never replaced by a non-terminal one read later in the same pass.
         Class::Progress { lifecycle } => {
+            // A failed worker never emits finalize. Close the two samples in this
+            // transaction so even the first failed wake carries the terminal values.
+            if source.stream.starts_with(crate::command_run::STREAM_PREFIX)
+                && let Some((status, duration_ms)) = row.command_exit()
+            {
+                sample(tx, source, "exit_status", Some(f64::from(status)), observed_ms)?;
+                sample(tx, source, "duration_ms", Some(f64::from(duration_ms)), observed_ms)?;
+                close_windows(tx, source, observed_ms, true)?;
+            }
             tx.execute(
                 "UPDATE glyph_sources SET lifecycle=?1 WHERE run=?2 AND stream=?3
                  AND (?1 IN (?4,?5,?6,?7) OR lifecycle IS NULL OR lifecycle NOT IN (?4,?5,?6,?7))",

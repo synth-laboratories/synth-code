@@ -7,12 +7,15 @@ import shlex
 import sys
 import tempfile
 import traceback
+from collections.abc import Mapping
 from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 from . import approvals, history, installer, ui_trace
+from .approval_errors import DeliveryState
 from .client import Client, Rejected, bound_workspace
 from .edition import (
     BUILD_EDITION,
@@ -117,6 +120,7 @@ class CliInputError(Exception):
         hint: str | None = None,
         ids: dict[str, object] | None = None,
         exit_code: int = 2,
+        plain: bool = False,
     ):
         super().__init__(detail)
         self.code = code
@@ -124,6 +128,11 @@ class CliInputError(Exception):
         self.hint = hint
         self.ids = ids
         self.exit_code = exit_code
+        self.plain = plain
+
+    def plain_text(self) -> str:
+        """The refusal as plain sentences, without its internal code (SYN-6701)."""
+        return self.detail + (" " + self.hint if self.hint else "")
 
     def payload(self) -> dict[str, object]:
         body: dict[str, object] = {
@@ -335,6 +344,62 @@ def _execute(client: Client, effect: str) -> None:
     print(json.dumps(result, ensure_ascii=True))
 
 
+# `approve` approved the effect but could not confirm it was applied: not a failure, not a success.
+APPROVE_UNCERTAIN_EXIT = 3
+
+
+def _approve(client: Client, effect: str, digest: str, *, apply: bool) -> None:
+    """Approve EFFECT if DIGEST still matches, then apply it the way the app's approve key does.
+
+    With `apply=False` the effect is only approved, and the output names the `execute` step
+    still needed. A refusal keeps the daemon's code, the stage it stopped at and the next step.
+    """
+    if not apply:
+        result = client.send("approve", effect=effect, digest=digest)
+        print(json.dumps({
+            "effect": effect,
+            "approved": True,
+            "applied": False,
+            "next": f"synth-code execute {effect}",
+            **({"result": result} if result is not None else {}),
+        }, ensure_ascii=True))
+        return
+    try:
+        outcome = approvals.approve_with_receipt(client, effect, digest)
+    except approvals.ApprovalStale as stale:
+        raise CliInputError(
+            stale.code,
+            str(stale),
+            hint="Run `synth-code approvals --json` and approve with the current digest.",
+            ids={"op": "approve", "effect": effect, "shown": digest, "current": stale.card.digest},
+        ) from stale
+    except approvals.ApprovalFailed as failed:
+        hint = failed.recovery or (
+            f"Run `synth-code approvals --json` to see whether {effect} is still pending, "
+            "and `synth-code trace` for the record."
+        )
+        raise CliInputError(
+            failed.code,
+            str(failed),
+            hint=hint,
+            ids={"op": failed.stage.value, "effect": effect,
+                 "delivery_state": failed.delivery_state.value, "retryable": failed.retryable},
+        ) from failed
+    receipt = outcome.receipt
+    uncertain = receipt is not None and receipt.delivery_state == DeliveryState.DELIVERY_UNCERTAIN.value
+    print(json.dumps({
+        "effect": effect,
+        "approved": True,
+        "applied": not uncertain,
+        "message": outcome.message,
+        **({"receipt": receipt.to_dict()} if receipt is not None else {}),
+        **({"next": f"Run `synth-code approvals --json` and `synth-code trace` to see whether {effect} "
+                    "was applied; do not approve it again."} if uncertain else {}),
+    }, ensure_ascii=True))
+    if uncertain:
+        raise SystemExit(APPROVE_UNCERTAIN_EXIT)
+
+
 def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
     """Persist an unexpected CLI traceback to a log file and return (report_id, log_path)."""
     report_id = f"sc-{uuid4().hex[:12]}"
@@ -385,7 +450,10 @@ def main(*, launcher=None):
     try:
         return _main(launcher=launcher)
     except CliInputError as refusal:
-        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        if refusal.plain:
+            print(refusal.plain_text(), file=sys.stderr)
+        else:
+            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         raise SystemExit(refusal.exit_code) from refusal
     except installer.InstallRefused as refusal:
         installer.print_refusal(refusal)
@@ -536,16 +604,73 @@ def _refuse_omitted_command(argv, omitted) -> None:
         require_job_action(parsed.verb)
 
 
-def _main(*, launcher):
-    omitted = _omitted_commands()
-    _refuse_omitted_command(sys.argv[1:], omitted)
-    parser = argparse.ArgumentParser(parents=[_global_options()])
+def add_login_parser(subs: Any) -> argparse.ArgumentParser:
+    """Register ``synth-code login`` and its options on ``subs``.
+
+    Spending and lease options stay for internal scripts but are hidden from public
+    help (SYN-6702); a plain ``synth-code login`` is the public sign-in.
+    """
+    login = subs.add_parser("login")
+    login.add_argument("--device", action="store_true")
+    login.add_argument(
+        "--json", action="store_true", help="Print the full account receipt as JSON"
+    )
+    login.add_argument(
+        "--with-inkling",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    login.add_argument(
+        "--account-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    if feature_available(Feature.INDEX):
+        login.add_argument(
+            "--with-index",
+            action="store_true",
+            help="Request Index read and search access",
+        )
+    login.add_argument("--ceiling-micros", type=int, help=argparse.SUPPRESS)
+    login.add_argument(
+        "--allow-paid",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    login.add_argument(
+        "--renew",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    return login
+
+
+def login_lifecycle_options(args: Mapping[str, Any]) -> dict[str, Any]:
+    """``account.lifecycle("login")`` options for parsed ``synth-code login`` arguments.
+
+    A plain login enrolls Inkling like ``/login synth`` (SYN-6699); only ``--account-only``
+    skips enrollment and revokes an existing lease.
+    """
+    return {
+        "device": args["device"],
+        "account_only": args["account_only"],
+        "ceiling_micros": args["ceiling_micros"],
+        "allow_paid": args["allow_paid"],
+        "renew": args["renew"],
+        "with_index": args.get("with_index", False),
+    }
+
+
+def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argparse.ArgumentParser:
+    """The full CLI parser for this edition; omitted feature commands are not registered."""
+    parser = argparse.ArgumentParser(prog=prog, parents=[_global_options()])
     parser.add_argument("--version", action=_ProductVersion)
     subs = parser.add_subparsers(dest="op")
     update = subs.add_parser("update", help="Install a release or restore the previous one")
     release = update.add_mutually_exclusive_group()
     release.add_argument("--version")
     release.add_argument("--rollback", action="store_true")
+    release.add_argument("--channel", type=installer.ReleaseChannel, choices=list(installer.ReleaseChannel))
     from . import plugin_commands, profile_cli, side_agents_preference
 
     plugin_commands.parsers(subs.add_parser("plugins"))
@@ -672,9 +797,18 @@ def _main(*, launcher):
     sub.add_argument("name")
     sub.add_argument("query")
     subs.add_parser("approvals").add_argument("--json", action="store_true")
-    sub = subs.add_parser("approve")
+    sub = subs.add_parser(
+        "approve",
+        help="Approve a pending effect and apply it",
+        description="Approve EFFECT if DIGEST still matches what synth-code approvals showed, then apply it.",
+    )
     sub.add_argument("effect", help="Pending effect ID from synth-code approvals")
     sub.add_argument("digest", help="Full digest from synth-code approvals")
+    sub.add_argument(
+        "--no-apply",
+        action="store_true",
+        help="Approve only; apply later with synth-code execute EFFECT",
+    )
     subs.add_parser("execute").add_argument("effect")
     sub = subs.add_parser("record")
     for key in ("id", "kind", "summary"):
@@ -712,30 +846,14 @@ def _main(*, launcher):
     account_parser.add_argument("--since", help="UTC usage window start (RFC 3339)")
     account_parser.add_argument("--until", help="UTC usage window end (RFC 3339)")
     account_parser.add_argument("--cursor", help="Continuation cursor for usage records")
-    login = subs.add_parser("login")
-    login.add_argument("--device", action="store_true")
-    login.add_argument(
-        "--with-inkling",
-        action="store_true",
-        help="Authorize a bounded Inkling session",
+    account_parser.add_argument(
+        "--json", action="store_true", help="Print the full account receipt as JSON"
     )
-    if feature_available(Feature.INDEX):
-        login.add_argument(
-            "--with-index",
-            action="store_true",
-            help="Request Index read and search access",
-        )
-    login.add_argument("--ceiling-micros", type=int, default=50_000)
-    login.add_argument(
-        "--allow-paid",
-        action="store_true",
-        help="Allow paid or non-Free plan funding for Inkling",
-    )
-    login.add_argument(
-        "--renew",
-        action="store_true",
-        help="Renew OAuth consent and inference lease",
-    )
+    if "feedback" not in omitted:
+        feedback_parser = subs.add_parser("feedback", help="Send feedback to Synth")
+        feedback_parser.add_argument("message")
+        feedback_parser.add_argument("--report-id", type=UUID, help="Reuse an unconfirmed report ID")
+    add_login_parser(subs)
     subs.add_parser("html")
     export_parser = subs.add_parser("export")
     export_parser.add_argument("--format", choices=("metadata", "atif", "glyph", "trace-bundle"), default="metadata")
@@ -942,9 +1060,33 @@ def _main(*, launcher):
     # The memory commands are never registered when omitted: their modules may be absent.
     for name in omitted:
         subs.choices.pop(name, None)
+    return parser
+
+
+def _main(*, launcher):
+    omitted = _omitted_commands()
+    _refuse_omitted_command(sys.argv[1:], omitted)
+    parser = build_parser(omitted)
+    research = require_feature(Feature.RESEARCH) if feature_available(Feature.RESEARCH) else None
     args = vars(parser.parse_args())
     offline = args.pop("offline")
     trace_path = args.pop("ui_trace")
+    if args["op"] == "feedback":
+        feedback = require_feature(Feature.FEEDBACK)
+
+        if offline:
+            raise CliInputError("feedback_offline", "Feedback requires a connection to Synth.")
+        report_id = args["report_id"] or uuid4()
+        try:
+            receipt = feedback.submit(args["message"], report_id)
+        except feedback.FeedbackError as error:
+            raise CliInputError(
+                "feedback_unconfirmed" if error.uncertain else "feedback_refused",
+                str(error),
+                ids={"report_id": str(report_id)},
+            ) from error
+        print(json.dumps(receipt))
+        return
     if trace_path is not None and args.get("op") != "export":
         ui_trace.install(ui_trace.TraceFile(trace_path.resolve()))
     export_ui_trace = trace_path if args.get("op") == "export" else None
@@ -974,9 +1116,12 @@ def _main(*, launcher):
             parser.error("update requires owner scope")
         workspace = _resolve_workspace(args["workspace"])
         state = args["state"] or state_for(workspace)
+        from .native import product_version
+
         installer.update(
             version=args["version"], rollback=args["rollback"],
             state=state, workspace=workspace, offline=offline,
+            installed_version=product_version(), channel=args["channel"],
         )
         return
     if args["op"] == "glyph-recipe":
@@ -1485,14 +1630,25 @@ def _dispatch_owner(
                     view = client.send("owner_view")
                     active_profile = view.get("profile") or active_profile
             if model_choice is not None or effort_choice is not None:
+                selections = []
                 for role in ("core", "side"):
                     role_provider = active_profile.get(role)
                     if not role_provider:
                         continue
-                    selected_model = model_choice
-                    if selected_model is None:
-                        catalog = subscriptions.available_models(role_provider)
-                        selected_model = next(iter(catalog))
+                    catalog = subscriptions.available_models(role_provider)
+                    if model_choice is not None and model_choice not in catalog:
+                        raise CliInputError(
+                            "invalid_provider_model",
+                            f"{model_choice} is unavailable as an initial model for {role}.",
+                            hint=(
+                                "Choose a model shared by Core and side agents, "
+                                "or use /model to select for one role."
+                            ),
+                            ids={"role": role, "provider": role_provider, "model": model_choice},
+                        )
+                    selected_model = model_choice if model_choice is not None else next(iter(catalog))
+                    selections.append((role, role_provider, selected_model))
+                for role, role_provider, selected_model in selections:
                     client.send(
                         "set_model",
                         role=role,
@@ -1800,11 +1956,20 @@ def _dispatch_owner(
     if op == "execute":
         _execute(client, args["effect"])
         return
+    if op == "approve":
+        _approve(client, args["effect"], args["digest"], apply=not args["no_apply"])
+        return
     if op == "approvals":
         data = approvals.listing(client, history.events(client), include_effect_state=True)
         print(json.dumps(data) if args["json"] else approvals.format_listing(data, full_digest=True))
         return
     if op == "cancel":
+        from .command_launch import cancel_job  # SYN-6712: a command job id cancels the job
+
+        cancelled = cancel_job(client.state, args["subject"])
+        if cancelled is not None:
+            print(json.dumps({"job": args["subject"], "cancelled": cancelled}))
+            return
         args = {"id": args["subject"]}
     if op == "steer":
         args["operation"] = args["operation"] or uuid4().hex
@@ -1871,48 +2036,51 @@ def _dispatch_owner(
             from .account import account_status
 
             status = account_status(**options)
-        print(json.dumps(status))
+        if args["json"] or options["include_records"]:
+            print(json.dumps(status))
+        else:
+            from .account_summary import account_summary_lines
+
+            print("\n".join(account_summary_lines(status)))
         return
     if op == "login":
-        if (
-            args["device"]
-            and not (sys.stdin.isatty() and sys.stdout.isatty())
-            and os.environ.get("SYNTH_CODE_ALLOW_HEADLESS_DEVICE_LOGIN") != "1"
-        ):
-            raise CliInputError(
-                "tty_required_for_device_login",
-                "Interactive device sign-in (`synth-code login --device`) requires an interactive terminal (TTY).",
-                hint="Run `synth-code login --device` in an interactive terminal, or set SYNTH_CODE_ALLOW_HEADLESS_DEVICE_LOGIN=1 for an automated browser harness.",
-                ids={"op": "login"},
-            )
-        from .account import BrowserLoginRequiresTTY, InvalidInferenceConsent, lifecycle
+        from .account import InvalidInferenceConsent, lifecycle, login_line
+        from .oauth import SignInTimedOut
 
+        plain = not args["json"]
         try:
             result = lifecycle(
                 "login",
-                device=args["device"],
-                account_only=not args["with_inkling"],
-                ceiling_micros=args["ceiling_micros"],
-                allow_paid=args["allow_paid"],
-                renew=args["renew"],
-                with_index=args.get("with_index", False),
+                **login_lifecycle_options(args),
                 allow_browser_login=sys.stdin.isatty() and sys.stderr.isatty(),
             )
         except InvalidInferenceConsent as error:
             raise CliInputError(
                 "invalid_inference_consent",
-                "Inkling consent requires a ceiling of 1 to 1000000 micros. "
-                "Paid funding requires --with-inkling.",
+                "The Inkling spending limit asked for this sign-in is not allowed. "
+                "Run `synth-code login` with no other options to use the standard limit.",
                 ids={"op": "login"},
+                plain=plain,
             ) from error
-        except BrowserLoginRequiresTTY as error:
+        except SignInTimedOut as error:
             raise CliInputError(
-                "tty_required_for_browser_login",
-                str(error),
-                hint="Run `synth-code login` in an interactive terminal to complete browser sign-in.",
+                "login_timed_out",
+                f"{error} Run `synth-code login` to try again, "
+                "or `synth-code login --device` to sign in with a code instead.",
                 ids={"op": "login"},
+                plain=plain,
             ) from error
-        print(json.dumps(result))
+        except RuntimeError as error:
+            prefix = "Synth account request failed: "
+            if not str(error).startswith(prefix):
+                raise
+            raise CliInputError(
+                str(error).removeprefix(prefix),
+                "Sign-in could not finish. Check your connection and run `synth-code login` again.",
+                ids={"op": "login"},
+                plain=plain,
+            ) from error
+        print(json.dumps(result) if args["json"] else login_line(result))
         return
     if op == "swarm-start":
         identity = args.pop("id")

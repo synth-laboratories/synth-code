@@ -379,6 +379,7 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
         let parsed: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(parsed["script_path"], "scripts/watch_queue.sh");
         assert!(parsed["script_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(parsed["script_siblings"].as_str().is_some_and(|s| s.contains("read live")));
         // Before approval: ticker runs nothing and fires nothing.
         crate::wakes::ticker::journal_pass(&tx, 1_000)?;
         assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 0);
@@ -441,7 +442,12 @@ fn advisor_proposes_approves_fires_and_judges_arbitrary_probe_source() -> Result
     {
         let tx = journal.db.transaction()?;
         let after_tamper = crate::wakes::ticker::journal_pass(&tx, 30_000)?;
-        assert!(after_tamper.fired.is_empty());
+        // Never fires the monitor; the non-retryable refusal quarantines and wakes the owner once.
+        assert!(
+            after_tamper.fired.iter().all(|wake| wake.key.starts_with("probe_quarantined:")),
+            "tampered probe fired a monitor wake: {:?}",
+            after_tamper.fired
+        );
         assert_eq!(count(&tx, super::facts::MONITOR_PROBE_REFUSED)?, 2);
         let err_payload: String = tx.query_row(
             "SELECT payload FROM events WHERE run=? AND kind='monitor.probe.refused' LIMIT 1",
@@ -653,5 +659,138 @@ fn identical_monitor_update_is_noop_across_restart_while_threshold_edit_retains_
     assert!(crate::wakes::ticker::journal_pass(&tx, 5_000)?.fired.is_empty());
     assert_eq!(count(&tx, super::facts::MONITOR_FIRED)?, 2);
     assert_eq!(count(&tx, super::facts::MONITOR_EVIDENCE_REVISED)?, 0);
+    Ok(())
+}
+
+#[test]
+fn first_failed_probe_wakes_core_once_across_journal_reopen() -> Result<()> {
+    let mut journal = journal("first-probe-failure")?;
+    let workspace = journal.dir.join("workspace");
+    std::fs::create_dir_all(workspace.join("scripts"))?;
+    std::fs::write(workspace.join("scripts/fail.sh"), "echo boom >&2\nexit 1\n")?;
+    let spec = r#"{"source":{"type":"probe","command":"sh scripts/fail.sh"},"condition":{"type":"changed"},
+        "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
+        "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+    let (effect, digest) = {
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [workspace.to_string_lossy().as_ref()])?;
+        let ToolDispatch::AwaitingApproval { effect_id, digest } =
+            dispatch(&tx, "core", journal.cause, "first-fail-create", "monitor_create", &args("first-fail", spec))?
+        else {
+            bail!("probe did not request approval");
+        };
+        tx.commit()?;
+        (effect_id, digest)
+    };
+    approve_and_deliver(&mut journal, &effect, &digest)?;
+
+    let tx = journal.db.transaction()?;
+    let pass = crate::wakes::ticker::journal_pass(&tx, 10_000)?;
+    let wake = pass.fired.iter()
+        .find(|wake| wake.key == "probe_failed:first-fail")
+        .context("first-failure wake missing")?;
+    assert_eq!(wake.role, "core");
+    let crate::wakes::Trigger::Signal { seq: failure_seq, kind } = &wake.trigger else {
+        bail!("probe failure wake was not a signal");
+    };
+    assert_eq!(kind, super::facts::MONITOR_PROBE_REFUSED);
+    let fact_kind: String = tx.query_row(
+        "SELECT kind FROM events WHERE run=? AND seq=?", params![RUN, failure_seq], |row| row.get(0),
+    )?;
+    assert_eq!(fact_kind, super::facts::MONITOR_PROBE_REFUSED);
+    let input: String = tx.query_row(
+        "SELECT json_extract(entry,'$.submission.parts[0].text') FROM input_queue
+         WHERE run=? AND target='core' AND json_extract(entry,'$.submission.parts[0].text') LIKE '%probe_failed:first-fail%'",
+        [RUN], |row| row.get(0),
+    )?;
+    let input: serde_json::Value = serde_json::from_str(&input)?;
+    let message = input["wake"]["detail"]["message"].as_str().context("wake message")?;
+    assert!(message.ends_with("(exit 1): boom"), "{message}");
+    let listed = serde_json::to_value(super::tools::monitor_list(&tx, RUN, super::tools::ListArgs {})?)?;
+    let failure = &listed["monitors"][0]["state"]["probe_retry"]["last_failure"];
+    assert_eq!((failure["exit_code"].as_i64(), failure["stderr_tail"][0].as_str()), (Some(1), Some("boom")));
+    assert_eq!(failure["quarantined"], false);
+    tx.commit()?;
+
+    journal.db = crate::journal::open(&journal.dir)?;
+    let tx = journal.db.transaction()?;
+    let early = crate::wakes::ticker::journal_pass(&tx, 10_001)?;
+    assert!(early.fired.iter().all(|wake| wake.key != "probe_failed:first-fail"));
+    assert_eq!(count(&tx, super::facts::MONITOR_PROBE_REFUSED)?, 1, "retry still in backoff");
+    let retry = crate::wakes::ticker::journal_pass(&tx, 100_000)?;
+    assert!(retry.fired.iter().all(|wake| wake.key != "probe_failed:first-fail"));
+    assert_eq!(count(&tx, super::facts::MONITOR_PROBE_REFUSED)?, 2, "retry added one failure");
+    assert_eq!(count(&tx, super::facts::MONITOR_PROBE_QUARANTINED)?, 0);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn failing_probe_quarantines_and_wakes_owner_once_with_exit_and_redacted_stderr() -> Result<()> {
+    // Guard (SYN-6709): `tick` reports the quarantine transition once, the ticker journals
+    // `monitor.probe.quarantined` and fires one signal wake keyed to the monitor.
+    let mut journal = journal("quarantine-wake")?;
+    let ws = journal.dir.join("workspace");
+    std::fs::create_dir_all(ws.join("scripts"))?;
+    std::fs::write(
+        ws.join("scripts/fail.sh"),
+        "echo 'token=abc123secretvalue upstream refused' >&2\necho 'second line' >&2\nexit 4\n",
+    )?;
+    let spec = r#"{"source":{"type":"probe","command":"sh scripts/fail.sh"},"condition":{"type":"changed"},
+        "every":{"type":"interval","ms":5000},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
+        "expires":{"type":"run_end"},"retention":"run_scoped"}"#;
+    let (effect, digest) = {
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO binding(id,target) VALUES(1,?)", [ws.to_string_lossy().as_ref()])?;
+        let ToolDispatch::AwaitingApproval { effect_id, digest } =
+            dispatch(&tx, "advisor", journal.cause, "p-q1", "monitor_create", &args("failing", spec))?
+        else {
+            bail!("failing probe did not await approval");
+        };
+        tx.commit()?;
+        (effect_id, digest)
+    };
+    approve_and_deliver(&mut journal, &effect, &digest)?;
+
+    let tx = journal.db.transaction()?;
+    let mut quarantine_wakes = Vec::new();
+    let mut at = 10_000_i64;
+    for _ in 0..(super::evaluate::PROBE_RETRY_MAX_ATTEMPTS + 2) {
+        let pass = crate::wakes::ticker::journal_pass(&tx, at)?;
+        quarantine_wakes.extend(pass.fired.into_iter().filter(|wake| wake.key.starts_with("probe_quarantined:")));
+        at += 100_000_000;
+    }
+    assert_eq!(quarantine_wakes.len(), 1, "exactly one quarantine wake: {quarantine_wakes:?}");
+    let wake = &quarantine_wakes[0];
+    assert_eq!((wake.role.as_str(), wake.key.as_str()), ("advisor", "probe_quarantined:failing"));
+    assert_eq!(count(&tx, super::facts::MONITOR_PROBE_QUARANTINED)?, 1);
+    let text: String = tx.query_row(
+        "SELECT json_extract(entry,'$.submission.parts[0].text') FROM input_queue
+         WHERE run=? AND target='advisor' AND json_extract(entry,'$.submission.parts[0].text') LIKE '%probe_quarantined:failing%'",
+        [RUN],
+        |r| r.get(0),
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&text)?;
+    let message = parsed["wake"]["detail"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("(exit 4)"), "exit code missing: {message}");
+    assert!(message.ends_with(": token=[redacted] upstream refused"), "stderr first line: {message}");
+    assert!(!text.contains("abc123secretvalue"), "secret leaked: {text}");
+    // `monitor_list` shows the stored failure to every role.
+    let listed = serde_json::to_value(super::tools::monitor_list(&tx, RUN, super::tools::ListArgs {})?)?;
+    let failure = listed["monitors"]
+        .as_array()
+        .and_then(|monitors| monitors.iter().find(|row| row["monitor"]["id"] == "failing"))
+        .map(|row| row["state"]["probe_retry"]["last_failure"].clone())
+        .unwrap_or_default();
+    assert_eq!(
+        (&failure["code"], &failure["exit_code"], &failure["quarantined"], &failure["stderr_tail"][0]),
+        (
+            &serde_json::json!("probe_non_zero_exit"),
+            &serde_json::json!(4),
+            &serde_json::json!(true),
+            &serde_json::json!("token=[redacted] upstream refused")
+        ),
+        "monitor_list failure: {listed}"
+    );
     Ok(())
 }

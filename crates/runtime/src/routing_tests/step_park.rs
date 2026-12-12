@@ -73,20 +73,6 @@ fn record(sent: &Sent, request: &RawValue) -> Result<usize> {
     Ok(sent.len() - 1)
 }
 
-/// Every step asks for one more `read_file`, so a resumed turn runs into the Temper step limit.
-struct Looping {
-    sent: Sent,
-}
-
-impl StepTransport for Looping {
-    async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
-        let idempotency_key = super::step_route::adapter_key(request, idempotency_key)?;
-        let step = record(&self.sent, request)?;
-        let call = format!(r#"{{"call_id":"r{step}","name":"read_file","arguments":"{{\"path\":\"notes/seed.txt\"}}"}}"#);
-        scripted_receipt(&idempotency_key, step, &call)
-    }
-}
-
 /// Every step is throttled by the supplier: the adapter's typed `rate_limit_exceeded` fault.
 struct Throttled {
     sent: Sent,
@@ -473,27 +459,6 @@ async fn deny_and_resume<T: StepTransport>(
     locked(&fixture.db, |db| {
         Ok(db.query_row("SELECT result FROM turns WHERE run=?1 AND id=?2", [RUN, TURN], |row| row.get(0))?)
     })
-}
-
-/// SYN-6660: an approval resume that runs into the Temper step limit settles with
-/// `step_budget_exhausted`, not a generic `adapter_transport` fault (dspy-live-1209).
-#[tokio::test]
-async fn step_park_resume_reports_the_step_limit() -> Result<()> {
-    let fixture = fixture("resume-budget")?;
-    std::fs::write("notes/seed.txt", "seed")?;
-    let sent: Sent = Arc::default();
-    let looped = Arc::clone(&sent);
-    let result = deny_and_resume(
-        &fixture,
-        &sent,
-        Box::new(move |_: &crate::step_loop::OwnedStepTurn, _| Ok(Looping { sent: Arc::clone(&looped) })),
-    )
-    .await?;
-    assert!(result.contains(r#""step_budget_exhausted""#), "{result}");
-    assert!(!result.contains(r#""adapter_transport""#), "{result}");
-    let budget = locked(&fixture.db, |db| Ok(crate::temper_config::load(db)?.limits().turn_step_budget))?;
-    assert_eq!(sent_len(&sent)?, usize::try_from(budget)?, "steps 0..budget-1 were each sent once");
-    Ok(())
 }
 
 /// SYN-6660: a supplier throttle during an approval resume keeps its typed code and

@@ -7,6 +7,11 @@
 //! malformed file is `temper_config_invalid`. Nothing here names an agent: `core` and
 //! `subagent` are role classes; every other `[temper.roles.<name>]` is a side agent's
 //! profile-data defaults, which the single-agent public edition ignores.
+//!
+//! A retired key (`KeyStatus::Retired`) still parses, so a workspace file written before it was
+//! retired keeps loading, and its value limits nothing. On 2026-12-11, when the owner removed
+//! the turn step limit, `limits.turn_step_budget` and the planned, never enforced
+//! `roles.subagent_step_budget` were both retired.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -25,6 +30,8 @@ const POLICY_FILE: &str = "synth-code.toml";
 pub(crate) enum KeyStatus {
     Enforced,
     Planned,
+    /// Accepted and ignored, so older workspace files still load.
+    Retired,
 }
 
 /// Every `[temper.limits]` and `[temper.roles.*]` key the parser accepts, with its status.
@@ -32,7 +39,7 @@ pub(crate) const KEYS: &[(&str, KeyStatus)] = &[
     ("limits.worker_slots", KeyStatus::Enforced),
     ("limits.core_reserved_slots", KeyStatus::Enforced),
     ("limits.monitor_reserved_slots", KeyStatus::Enforced),
-    ("limits.turn_step_budget", KeyStatus::Enforced),
+    ("limits.turn_step_budget", KeyStatus::Retired),
     ("limits.max_agent_depth", KeyStatus::Enforced),
     ("limits.messages_per_turn", KeyStatus::Enforced),
     ("limits.queued_messages_per_node", KeyStatus::Enforced),
@@ -42,7 +49,7 @@ pub(crate) const KEYS: &[(&str, KeyStatus)] = &[
     ("roles.max_concurrent_subagents", KeyStatus::Enforced),
     ("roles.max_subagents_per_run", KeyStatus::Enforced),
     ("roles.max_turns", KeyStatus::Enforced),
-    ("roles.subagent_step_budget", KeyStatus::Planned),
+    ("roles.subagent_step_budget", KeyStatus::Retired),
     ("roles.enabled", KeyStatus::Planned),
     ("roles.heartbeat", KeyStatus::Planned),
     ("roles.skip_unchanged", KeyStatus::Planned),
@@ -75,7 +82,9 @@ struct LimitKeys {
     worker_slots: Option<u32>,
     core_reserved_slots: Option<u32>,
     monitor_reserved_slots: Option<u32>,
-    turn_step_budget: Option<u32>,
+    /// Retired 2026-12-11 (turns have no step limit): any value parses and is ignored.
+    #[serde(rename = "turn_step_budget")]
+    _retired_turn_step_budget: Option<serde::de::IgnoredAny>,
     max_agent_depth: Option<u8>,
     messages_per_turn: Option<u32>,
     queued_messages_per_node: Option<u64>,
@@ -102,7 +111,10 @@ pub(crate) struct RoleSettings {
     pub(crate) max_concurrent_subagents: Option<u64>,
     pub(crate) max_subagents_per_run: Option<u64>,
     pub(crate) max_turns: Option<u32>,
-    pub(crate) subagent_step_budget: Option<u32>,
+    /// Retired 2026-12-11 (turns have no step limit); planned, never enforced. Any value
+    /// parses and is ignored.
+    #[serde(rename = "subagent_step_budget")]
+    _retired_subagent_step_budget: Option<serde::de::IgnoredAny>,
     pub(crate) enabled: Option<bool>,
     pub(crate) heartbeat: Option<String>,
     pub(crate) skip_unchanged: Option<bool>,
@@ -138,7 +150,6 @@ pub(crate) struct Limits {
     pub(crate) worker_slots: u32,
     pub(crate) core_reserved_slots: u32,
     pub(crate) monitor_reserved_slots: u32,
-    pub(crate) turn_step_budget: u32,
     pub(crate) max_agent_depth: u8,
     pub(crate) messages_per_turn: u32,
     pub(crate) queued_messages_per_node: u64,
@@ -263,12 +274,6 @@ pub(crate) fn resolve(workspace: &str) -> Result<TemperConfig> {
         worker_slots,
         core_reserved_slots,
         monitor_reserved_slots,
-        turn_step_budget: bounded(
-            "turn_step_budget",
-            w.turn_step_budget.or(s.turn_step_budget),
-            1,
-            limits::TURN_STEP_BUDGET,
-        )?,
         max_agent_depth: bounded(
             "max_agent_depth",
             w.max_agent_depth.or(s.max_agent_depth),
@@ -317,7 +322,7 @@ fn merged(workspace: RoleSettings, shipped: RoleSettings) -> RoleSettings {
         max_concurrent_subagents: workspace.max_concurrent_subagents.or(shipped.max_concurrent_subagents),
         max_subagents_per_run: workspace.max_subagents_per_run.or(shipped.max_subagents_per_run),
         max_turns: workspace.max_turns.or(shipped.max_turns),
-        subagent_step_budget: workspace.subagent_step_budget.or(shipped.subagent_step_budget),
+        _retired_subagent_step_budget: None,
         enabled: workspace.enabled.or(shipped.enabled),
         heartbeat: workspace.heartbeat.or(shipped.heartbeat),
         skip_unchanged: workspace.skip_unchanged.or(shipped.skip_unchanged),

@@ -15,6 +15,8 @@ __all__ = ["LIMITS", "Limits"]
 
 @dataclass(frozen=True, slots=True)
 class Limits:
+    # bytes, resource, at limit: typed_refusal. feedback.py
+    feedback_message_bytes_max: int = 4000
     # bytes, product, at limit: typed_refusal. session.py
     user_message_bytes_max: int = 2048
     # bytes, product, at limit: expand_row. paste_blob.py
@@ -43,6 +45,8 @@ class Limits:
     wire_identifier_max: int = 4096
     # count, product, at limit: typed_refusal. shoal.py
     step_tool_calls_max: int = 8
+    # count, product, at limit: typed_refusal. shoal.py
+    shoal_serial_tool_calls_max: int = 1
     # tokens, resource, at limit: typed_refusal. shoal.py
     step_output_tokens: int = 12288
     # seconds, resource, at limit: typed_refusal. shoal.py
@@ -59,6 +63,12 @@ class Limits:
     provider_stream_progress_timeout_seconds: int = 90
     # seconds, resource, at limit: typed_refusal. account_http.py
     account_http_timeout_seconds: int = 20
+    # micros, resource, at limit: typed_refusal. account.py
+    default_inference_ceiling_micros: int = 50000
+    # seconds, resource, at limit: poll_interval. lease_renewal.py
+    lease_renewal_threshold_seconds: int = 300
+    # seconds, resource, at limit: poll_interval. lease_renewal.py
+    lease_renewal_cooldown_seconds: int = 60
     # lines, display, at limit: expand_row. approvals.py
     approval_preview_lines: int = 12
     # rows, display, at limit: paginate. approvals.py
@@ -245,6 +255,10 @@ class Limits:
     iteration_observation_bytes_max: int = 1950
     # seconds, resource, at limit: typed_refusal. oauth.py, synth_authority.py
     oauth_http_timeout_seconds: int = 30
+    # seconds, resource, at limit: typed_refusal. synth_authority.py
+    credential_lock_wait_seconds: int = 30
+    # seconds, resource, at limit: poll_interval. synth_authority.py
+    credential_lock_poll_seconds: float = 0.05
     # count, resource, at limit: typed_refusal. oauth.py
     oauth_device_polls_min: int = 256
     # bytes, resource, at limit: typed_refusal. research_actions.py
@@ -433,6 +447,16 @@ class Limits:
     workspace_evaluator_timeout_seconds: int = 30
     # chars, display, at limit: expand_row. approvals.py
     approval_hash_chars_shown: int = 12
+    # chars, display, at limit: drop_flagged. approvals.py
+    approval_probe_command_chars_max: int = 2048
+    # chars, product, at limit: typed_refusal. command_launch.py
+    command_stream_prefix_chars: int = 12
+    # count, resource, at limit: drop_flagged. command_supervisor.py
+    command_inventory_entries_max: int = 4096
+    # count, resource, at limit: drop_flagged. command_supervisor.py
+    command_inventory_depth_max: int = 64
+    # count, resource, at limit: drop_flagged. command_supervisor.py
+    command_result_files_max: int = 32
     # count, resource, at limit: poll_interval. scripts/rc_battery.py
     rc_battery_host_load5_max: float = 12.0
     # seconds, resource, at limit: poll_interval. scripts/rc_battery.py

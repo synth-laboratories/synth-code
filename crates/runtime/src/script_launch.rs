@@ -134,16 +134,6 @@ pub(crate) fn credential_name_refusal(name: &str) -> Option<&'static str> {
     None
 }
 
-/// `read_file` on a `.env` or `.env.*` file: the typed refusal naming `credential_list`.
-/// Credentials cross by name, never by file contents.
-pub(crate) fn credential_file_refusal(path: &str) -> Option<EffectRefusal> {
-    let name = Path::new(path).file_name()?.to_str()?;
-    (name == ".env" || name.starts_with(".env.")).then(|| EffectRefusal {
-        code: "credential_file_refused".to_owned(),
-        stage: "read".to_owned(),
-        cause: format!("{name} holds credentials: call credential_list for names and pass them to script_launch"),
-    })
-}
 
 /// A PEP 508 project name with optional `==`/`>=`/`<` pins; no URLs, paths, extras or flags.
 fn package_requirement(requirement: &str) -> bool {

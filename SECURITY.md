@@ -6,18 +6,28 @@ Report vulnerabilities privately to **josh@usesynth.ai**. Include the Synth Code
 
 ## What the agent can do
 
-Workspace file access goes strictly through four workspace tools (`read_file`, `count_bytes`, `create_file`, `replace_file`). Additional runtime, memory/research-record, monitor, Glyph view, and enabled bundled-pack or MCP server tools are scoped explicitly per role profile. There is no arbitrary workspace shell execution tool in public 0.0.4.
+The four workspace tools are `read_file`, `count_bytes`, `create_file`, and `replace_file`. Each role also has its own set of runtime, plugin and MCP tools.
 
 - `read_file` and `count_bytes` read files inside the workspace.
-- `create_file` and `replace_file` propose a change to a file inside the workspace. The change is written only after you approve it. A denied change leaves the file untouched.
-- Every approved write is journaled before it is applied, so a restart or reattach does not apply it twice or send the turn again.
-- There is no mode that skips approval.
+- `create_file` and `replace_file` propose changes. You can approve or deny each change, including a restore of an earlier edit. A denial leaves the file untouched.
+- Core can run a confined shell command. A read-only command runs without an approval card when it requests no writable workspace paths and no network access. It can write to its private temporary directory.
+- Commands that request workspace writes or network access require approval. The card shows the command, working directory, timeout, writable paths and network setting.
 
-What the tools read is sent to Synth with the turn. See [Data and network](docs/NETWORK.md).
+File contents and command output can reach the model provider assigned to that role. See [Data and network](docs/NETWORK.md).
 
 ## Sign-in and spending
 
-Public 0.0.4 supports Synth sign-in (for Inkling) and ChatGPT / Codex subscription sign-in (`/login codex`, for GPT; see [Data and network](docs/NETWORK.md)). `synth-code login --device --with-inkling --ceiling-micros N` grants Inkling use capped at `N` millionths of a dollar (default `50000`, $0.05). Paid funding is used only when you pass `--allow-paid`. `synth-code logout` removes the Synth sign-in.
+Synth Code supports Synth sign-in (for Inkling) and ChatGPT / Codex subscription sign-in (`/login codex`, for GPT; see [Data and network](docs/NETWORK.md)). `synth-code login` signs in to Synth and grants Inkling use within your plan's limits. `synth-code logout` removes the Synth sign-in.
+
+## Privacy
+
+<!-- model-privacy:begin (generated from python/synth_code/model_privacy.py) -->
+
+**Inkling 2 Mini**. Shoal keeps Free-plan prompts and outputs temporarily in memory. Served by Synth or Prime Intellect via OpenRouter. Shoal requests zero retention and no data collection on OpenRouter. OpenRouter's policy and exceptions apply. [OpenRouter retention policy](https://openrouter.ai/docs/guides/features/zdr) (read 2026-12-11).
+
+Shoal may retain usage metadata. Synth Code saves run history locally.
+
+<!-- model-privacy:end -->
 
 ## Credentials
 
@@ -31,7 +41,7 @@ The Synth SDK (`synth-ai`) owns the Synth credential file, `~/.config/synth/cred
 
 ## Telemetry
 
-Synth Code has no telemetry and no crash reporting. See [Data and network](docs/NETWORK.md) for every host it contacts and what it sends.
+Synth Code sends no automatic client telemetry or crash reports. See [Data and network](docs/NETWORK.md) for sign-in records and network calls.
 
 ## Local data
 

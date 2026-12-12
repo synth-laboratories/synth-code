@@ -6,6 +6,7 @@ mod store;
 use self::file_authority::{ApplyFailure, FileLookup, FileWitness, Prepared};
 use self::store::{FileEffect, append_change};
 use crate::domain_refusal::DomainRefusalCode;
+use crate::fault::{Refusal, RefusalCode};
 use crate::tool_registry::{ToolRefusalCode, effect_refusal_code};
 use crate::turn_actor::JobPhase;
 use anyhow::{Context, Result, ensure};
@@ -21,6 +22,8 @@ use serde_json::value::{RawValue, to_raw_value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) use store::{ProposalReceipt, propose};
+#[cfg(test)]
+pub(crate) use store::intent_digest;
 pub use store::{ProposalOrigin, SCHEMA};
 
 const LEASE_MILLIS: u64 = 30_000;
@@ -91,6 +94,33 @@ pub(crate) fn approve_yolo(
         store::append_yolo_approve(transaction, &effect)?;
     }
     Ok(())
+}
+
+/// The decision actor on a command the read-only rule approved.
+pub(crate) const READ_ONLY_COMMAND_ACTOR: &str = "read_only_command";
+
+/// Owner, 2026-12-11: a `command_run` card that writes nothing and keeps the network off needs
+/// no owner decision, in both editions (`command_run::is_read_only`). Only a card still awaiting
+/// its first decision. Records `effect.approved` with actor `read_only_command`, under owner
+/// authority like every standing policy; returns whether it approved.
+pub(crate) fn approve_read_only_command(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
+    let effect = FileEffect::read(transaction, run, id)?;
+    if effect.state != Effect::Proposed
+        || effect.action != crate::files::Action::CommandRun
+        || !crate::command_run::is_read_only(&effect.body)?
+    {
+        return Ok(false);
+    }
+    store::append_policy_approve(transaction, &effect, READ_ONLY_COMMAND_ACTOR)?;
+    Ok(true)
+}
+
+/// A read-only command can resume delivery after its approval has committed.
+pub(crate) fn read_only_command_approved(connection: &Connection, run: &str, id: &str) -> Result<bool> {
+    let effect = FileEffect::read(connection, run, id)?;
+    Ok(effect.state == Effect::Approved
+        && effect.action == crate::files::Action::CommandRun
+        && crate::command_run::is_read_only(&effect.body)?)
 }
 
 /// Approval by a session grant (SYN-6659): only a card still awaiting its first decision.
@@ -202,13 +232,26 @@ struct DeliveryFailure {
     code: ToolRefusalCode,
     /// The adapter's typed refusal, when it reported one (lane:refusecause).
     refusal: Option<crate::effect_refusal::EffectRefusal>,
+    /// The file authority's refusal, retained in the journal for side-agent review.
+    file_revision_conflict: Option<Box<Refusal>>,
 }
 
 impl DeliveryFailure {
     fn from_error(error: &anyhow::Error) -> Self {
         let refusal = crate::effect_refusal::of_error(error);
         let code = if refusal.is_some() { ToolRefusalCode::ResearchEffectRefused } else { effect_refusal_code(error) };
-        Self { detail: error.to_string(), code, refusal }
+        let file_revision_conflict = error
+            .downcast_ref::<Refusal>()
+            .filter(|refusal| refusal.code == RefusalCode::Domain(DomainRefusalCode::TargetRevisionConflict))
+            .cloned()
+            .map(Box::new);
+        Self { detail: error.to_string(), code, refusal, file_revision_conflict }
+    }
+
+    fn recorded_refusal(&self) -> Option<store::RecordedRefusal<'_>> {
+        self.refusal.as_ref().map(store::RecordedRefusal::Adapter).or_else(|| {
+            self.file_revision_conflict.as_deref().map(store::RecordedRefusal::FileAuthority)
+        })
     }
 }
 
@@ -310,7 +353,9 @@ pub(crate) fn execute(
 
 impl Pending {
     fn new(connection: &Connection, prior: FileEffect, probe: Probe) -> Result<Self> {
-        let state = prior.action.is_research().then(|| crate::research_actions::state_directory(connection)).transpose()?;
+        // SYN-6712: an approved command launches through the same retained effect root and adapter.
+        let retained = prior.action.is_research() || prior.action == crate::files::Action::CommandRun;
+        let state = retained.then(|| crate::research_actions::state_directory(connection)).transpose()?;
         let attempt = prior.attempt()?;
         Ok(Self {
             prior,
@@ -600,6 +645,7 @@ impl Pending {
                     detail: format!("{cause:#}"),
                     code: effect_refusal_code(&cause),
                     refusal: None,
+                    file_revision_conflict: None,
                 }),
             );
             Checkpoint::Dispatched(settlement).commit(connection, notify_commit)?;
@@ -713,7 +759,12 @@ impl Settlement {
                     }
                     .context("journal_effect_refusal_unchanged")?,
                     None,
-                    Some(DeliveryFailure { detail: refusal, code: refused_code, refusal: None }),
+                    Some(DeliveryFailure {
+                        detail: refusal,
+                        code: refused_code,
+                        refusal: None,
+                        file_revision_conflict: None,
+                    }),
                 ),
             }
         } else {
@@ -728,6 +779,7 @@ impl Settlement {
             )?;
         }
         if current.action == crate::files::Action::WorkspaceEvaluate && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::research_evaluation::record_evaluation(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, output.as_deref().context("workspace_evaluation_missing_result")?)?; } // lane:bridge
+        if current.action == crate::files::Action::CommandRun && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::command_run::record_started(&transaction, &self.run, &self.id, &self.attempt.operation, output.as_deref().context("command_run_missing_result")?)?; } // SYN-6712
         if current.action == crate::files::Action::ScriptLaunch && matches!(self.outcome, Outcome::Dispatch(DispatchOutcome::Succeeded) | Outcome::Lookup(LookupOutcome::Succeeded)) { crate::script_launch::record_launch(&transaction, &self.run, &self.id, &self.attempt.operation, output.as_deref().context("script_launch_missing_result")?)?; } // lane:scriptlaunch
         if current.action == crate::files::Action::WorkspaceEvaluate && settled_refused(self.outcome) { crate::research_evaluation::record_failure(&transaction, &self.run, &self.id, i64::try_from(current.cursor)?, &self.attempt.operation, failure.as_ref().map_or(ToolRefusalCode::ResearchEffectRefused, |failure| failure.code), failure.as_ref().and_then(|failure| failure.refusal.as_ref()))?; } // lane:advfail
         let settled = append_change(
@@ -737,7 +789,7 @@ impl Settlement {
             Some(store::Resolution {
                 output,
                 failure: failure.as_ref().map(|failure| failure.detail.as_str()),
-                refusal: failure.as_ref().and_then(|failure| failure.refusal.as_ref()),
+                refusal: failure.as_ref().and_then(DeliveryFailure::recorded_refusal),
             }),
         )?;
         if current.name == crate::approval_summary::POLICY
@@ -986,7 +1038,6 @@ mod advfail_tests {
             ensure!(stdout.contains("1 passed"), "isolated test did not run: {stdout}");
             return Ok(());
         }
-        use crate::fault::Refusal;
         use sha2::{Digest, Sha256};
 
         let dir = std::env::current_dir()?;
@@ -1055,6 +1106,16 @@ mod advfail_tests {
         let replay = run_execute(&mut db)?;
         assert_eq!(first["code"], "target_revision_conflict");
         assert_eq!(replay, first, "replay dropped or altered the typed file refusal");
+        let digest = crate::side_digest::build(&db, run, "manager", 0, "review", None)?;
+        let [crate::side_digest::Failure::Effect { effect, error_class, stage, repeat, .. }] =
+            digest.content.failures.as_slice()
+        else {
+            anyhow::bail!("expected the file refusal in the Manager digest: {:?}", digest.content.failures);
+        };
+        assert_eq!(effect.as_deref(), Some(receipt.effect.as_str()));
+        assert_eq!(error_class.as_deref(), Some("target_revision_conflict"));
+        assert_eq!(stage.as_deref(), Some("admission"));
+        assert_eq!(*repeat, 1);
         assert_eq!(std::fs::read_to_string(dir.join("note.txt"))?, owner_edit);
         Ok(())
     }

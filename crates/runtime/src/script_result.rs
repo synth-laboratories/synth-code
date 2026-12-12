@@ -90,7 +90,7 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 }
 
-fn read_head(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_head(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
     let file = open_nofollow(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -101,7 +101,7 @@ fn read_head(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// The last `maximum` bytes of `path` and the file's full length.
-fn read_tail(path: &Path, maximum: u64) -> std::io::Result<(Vec<u8>, u64)> {
+pub(crate) fn read_tail(path: &Path, maximum: u64) -> std::io::Result<(Vec<u8>, u64)> {
     let mut file = open_nofollow(path)?;
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(maximum)))?;
@@ -230,7 +230,7 @@ fn log_tail(path: &Path, secrets: Option<&[Vec<u8>]>) -> Value {
 }
 
 /// UTF-8 text unless it holds a NUL or an invalid sequence (a sequence cut at the end is text).
-fn utf8_text(bytes: &[u8]) -> bool {
+pub(crate) fn utf8_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0)
         && match std::str::from_utf8(bytes) {
             Ok(_) => true,
@@ -274,7 +274,7 @@ fn entry_names(directory: &File) -> Vec<CString> {
 /// Every regular file under the output directory, opened by descriptor with O_NOFOLLOW and
 /// O_NONBLOCK: a symlink a running script plants (or swaps in) is never followed, and a FIFO
 /// never blocks the daemon.
-fn output_entries(root: &Path) -> (Vec<(String, File)>, usize) {
+pub(crate) fn output_entries(root: &Path) -> (Vec<(String, File)>, usize) {
     let Ok(top) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)

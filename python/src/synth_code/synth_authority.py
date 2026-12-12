@@ -22,11 +22,16 @@ without the extra.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
+import stat
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
@@ -48,6 +53,7 @@ __all__ = [
     "AuthorityRefusal",
     "AuthorityRefused",
     "SynthAuthority",
+    "credential_file_lock",
     "default_credential_file",
     "sdk_error",
 ]
@@ -59,6 +65,9 @@ class AuthorityRefusal(StrEnum):
     CREDENTIAL_FILE_UNREADABLE = "credential_file_unreadable"
     CREDENTIAL_FILE_INVALID = "credential_file_invalid"
     CREDENTIAL_FILE_PERMISSIONS = "credential_file_permissions"
+    CREDENTIAL_STORE_BUSY = "credential_store_busy"
+    CREDENTIAL_LOCK_UNSAFE = "unsafe_credential_lock"
+    CREDENTIAL_LOCK_UNAVAILABLE = "credential_lock_unavailable"
     TOKEN_NOT_REFRESHABLE = "token_not_refreshable"
     TOKEN_REFRESH_REJECTED = "token_refresh_rejected"
     TOKEN_REFRESH_UNAVAILABLE = "token_refresh_unavailable"
@@ -79,6 +88,85 @@ class AuthorityRefused(Exception):
         self.stage = stage
         self.status = status
         self.cause = cause
+
+
+_credential_locks = threading.local()
+
+
+@contextmanager
+def credential_file_lock(path: Path, *, create: bool = True) -> Iterator[None]:
+    """Serialize credential transactions with account flows across threads and processes."""
+    if not create and not path.exists():
+        yield
+        return
+
+    lock_path = path.with_name(path.name + ".synth-code.lock")
+    try:
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(
+            lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+        )
+    except OSError as error:
+        code = (
+            AuthorityRefusal.CREDENTIAL_LOCK_UNSAFE
+            if error.errno == errno.ELOOP
+            else AuthorityRefusal.CREDENTIAL_LOCK_UNAVAILABLE
+        )
+        raise AuthorityRefused(
+            code, stage="credential_file.lock", cause=type(error).__name__
+        ) from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise AuthorityRefused(
+                AuthorityRefusal.CREDENTIAL_LOCK_UNSAFE,
+                stage="credential_file.lock",
+                cause="credential lock must be a user-owned private regular file",
+            )
+        # Account flows can call credentials again in the same thread. An
+        # independent thread or a forked process must still acquire the flock.
+        identity = (os.getpid(), info.st_dev, info.st_ino)
+        held: set[tuple[int, int, int]] = getattr(_credential_locks, "held", set())
+        _credential_locks.held = held
+        if identity in held:
+            yield
+            return
+        _acquire_credential_lock(descriptor)
+        held.add(identity)
+        try:
+            yield
+        finally:
+            held.remove(identity)
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _acquire_credential_lock(descriptor: int) -> None:
+    deadline = time.monotonic() + LIMITS.credential_lock_wait_seconds
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining_seconds = deadline - time.monotonic()
+            if remaining_seconds <= 0:
+                raise AuthorityRefused(
+                    AuthorityRefusal.CREDENTIAL_STORE_BUSY,
+                    stage="credential_file.lock",
+                    cause="another operation holds the credential store lock",
+                ) from None
+            time.sleep(min(remaining_seconds, LIMITS.credential_lock_poll_seconds))
+        except OSError as error:
+            raise AuthorityRefused(
+                AuthorityRefusal.CREDENTIAL_LOCK_UNAVAILABLE,
+                stage="credential_file.lock",
+                cause=type(error).__name__,
+            ) from error
 
 
 def sdk_error(command: str) -> type[Exception]:
@@ -285,17 +373,24 @@ class SynthAuthority:
             expires_at=record.expires_at if record is not None else None,
         )
 
-    def credentials(self, base_url: str | None = None) -> tuple[str, str | None]:
+    def credentials(
+        self, base_url: str | None = None, *, oauth_only: bool = False
+    ) -> tuple[str, str | None]:
         """The bearer for ``base_url``, refreshing a stored OAuth token near expiry."""
         base = self._base(base_url)
-        key = os.getenv("SYNTH_API_KEY")
+        key = None if oauth_only else os.getenv("SYNTH_API_KEY")
         if key:
             return base, key
         record = self.read_tokens().get(base)
         if record is None:
             return base, None
         if record.expires_at <= time.time() + 30:
-            record = self._refresh(base, record)
+            with credential_file_lock(self.credential_file):
+                record = self.read_tokens().get(base)
+                if record is None:
+                    return base, None
+                if record.expires_at <= time.time() + 30:
+                    record = self._refresh(base, record)
         return base, record.access_token
 
     def _refresh(self, base: str, record: CredentialRecord) -> CredentialRecord:

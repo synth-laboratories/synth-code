@@ -19,6 +19,7 @@ from .commands import (
     CommandResult,
     Dock,
     Failed,
+    Feedback,
     FollowLink,
     Layout,
     Link,
@@ -35,6 +36,7 @@ from .commands import (
     Steer,
     View,
     Withdraw,
+    WorkflowInspection,
 )
 from .commands import (
     CommandSpec as _Spec,
@@ -392,10 +394,23 @@ def records_failed_outcome(draft: str) -> bool:
     return draft.split()[0] in _RECORDED_PICKER_FAILURES
 
 
+def retain_draft(draft: str) -> bool:
+    words = draft.split(maxsplit=1)
+    if not words or not words[0].startswith("/"):
+        return True
+    spec = _LOOKUP.get(words[0][1:])
+    return spec is None or spec.retain_draft
+
+
 def _login(command: Command, client: Client) -> StatusRow:
     if client.viewer is not None:
         raise ValueError("Login requires the owner terminal")
     return StatusRow(subscriptions.synth_login(command.rest))
+
+
+def _feedback(command: Command, _client: Client) -> Feedback:
+    feedback = require_feature(Feature.FEEDBACK)
+    return Feedback(feedback.validate_message(command.rest))
 
 
 def _view(view: View):
@@ -539,10 +554,10 @@ def _diff_overlay(command: Command, client: Client) -> Overlay:
     return Overlay(_diff(client, command.rest))
 
 
-def _inspect_workflow(command: Command, client: Client) -> Overlay:
+def _inspect_workflow(command: Command, client: Client) -> WorkflowInspection:
     workflow = require_feature(Feature.REVIEW_WORKFLOW)
     workspace = bound_workspace(client).resolve()
-    return Overlay(workflow.inspect_from_terminal(client, shlex.split(command.rest), workspace))
+    return WorkflowInspection(workflow.inspect_from_terminal(client, shlex.split(command.rest), workspace))
 
 
 def _save_workflow(command: Command, client: Client) -> Overlay:
@@ -583,6 +598,7 @@ _COMMANDS = (
     _Spec("yolo", "", "Allow workspace writes for the core agent", handler=_action(Action.PICKER)),
     _Spec("providers", "[set PROVIDER ROLE]", "Inspect accounts and assign providers", handler=_action(Action.PICKER)),
     _Spec("login", "[status|synth|synth device|codex|mcp ID]", "Check or connect your Synth or Codex account", handler=_login),
+    _Spec("feedback", "MESSAGE", "Send feedback to Synth", retain_draft=False, handler=_feedback),
     _Spec("layout", "[ACTION]", "Manage mounted views", handler=_layout),
     _Spec("subagents", "[open|close]", "Inspect delegated agents", handler=_panel),
     _Spec("sideagents", "[open|close]", "Show or hide side agents", ("side",), handler=_panel),
@@ -607,6 +623,7 @@ _COMMANDS = (
         handler=_save_workflow,
     ),
     _Spec("event", "SEQ", "Inspect a journal event", handler=_event),
+    _Spec("command-log", "JOB [stdout|stderr] [OFFSET]", "Read command output", handler=_operate),
     _Spec("cause", "", "Inspect the selected event’s cause", handler=_link(Link.CAUSE)),
     _Spec("grade", "", "Inspect the selected panel’s grade", handler=_link(Link.GRADE)),
     _Spec("constraint", "", "Inspect the selected panel’s constraint", handler=_link(Link.CONSTRAINT)),

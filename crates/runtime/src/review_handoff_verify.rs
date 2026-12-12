@@ -88,6 +88,13 @@ fn load_source_fact(
     Ok(Some((digest, fact, board)))
 }
 
+/// A native command measurement cites the job whose successful readback Core recorded.
+pub(super) fn command_measurement_job(fact: &Value, source: &str, record: &str) -> bool {
+    source == "native-experiment"
+        && fact.get("kind").and_then(Value::as_str) == Some(crate::surface::native::MEASUREMENT_GRADE)
+        && fact.pointer("/payload/job").and_then(Value::as_str) == Some(record)
+}
+
 pub(super) fn record_exists(value: &Value, record: &str) -> bool {
     match value {
         Value::Object(fields) => fields.iter().any(|(field, value)| {
@@ -221,9 +228,10 @@ pub(super) fn verify_evidence_ref(
             ))),
         };
     }
-    if !fact
-        .get("payload")
-        .is_some_and(|value| record_exists(value, &reference.record))
+    if !command_measurement_job(&fact, &reference.source, &reference.record)
+        && !fact
+            .get("payload")
+            .is_some_and(|value| record_exists(value, &reference.record))
     {
         return Ok(EvidenceOutcome::Refused(unverified_evidence(index, &reference.source)));
     }

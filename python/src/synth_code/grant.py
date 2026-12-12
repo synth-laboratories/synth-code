@@ -12,7 +12,12 @@ from .edition import beta_env
 from .shoal import ShoalError
 
 
-def read(origin, *, side=False):
+def read(origin, *, side=False, session_credential=None):
+    """The (token, organization) for `origin`.
+
+    `session_credential` is the renewing lease reader used when no grant file or session
+    token is supplied; it defaults to the process-wide renewer (SYN-6704) and tests inject a fake.
+    """
     path = beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE")
     if path:
         fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -51,9 +56,25 @@ def read(origin, *, side=False):
             from .side_enrollment import active_side_credential
 
             return active_side_credential()
-        token, lease = enrollment.active()
+        if session_credential is None:
+            from .lease_renewal import session_credential
+
+        token, lease = session_credential()
         return token, lease["binding"]["org_id"]
     return token, beta_env("SYNTH_CODE_ORG")
+
+
+def renewable(origin):
+    """Whether `read(origin)` hands out the renewing Inkling session lease (SYN-6704).
+
+    Only that lease may be renewed after Shoal refuses it; a grant file or a supplied
+    session token is owned by its issuer.
+    """
+    if beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE") or beta_env("SYNTH_CODE_INFERENCE_SESSION"):
+        return False
+    from . import enrollment
+
+    return origin.rstrip("/") == enrollment.SHOAL
 
 
 def _is_private_regular_file(path_str: str) -> bool:

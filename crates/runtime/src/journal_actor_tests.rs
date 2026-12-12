@@ -667,7 +667,7 @@ fn owner_view_public_side_roster_tracks_active_version_and_opt_out() -> Result<(
     assert_eq!(agents[0]["heartbeat"], "120s");
     assert_eq!(agents[0]["playbook"], "agent.playbook/manager");
     assert!(agents[1]["signals"].as_array().context("advisor signals")?.iter()
-        .all(|signal| signal != "grade.recorded"));
+        .any(|signal| signal == "grade.recorded"));
     assert!(crate::profile_agents::store::active(&db, RUN)?.is_none());
 
     crate::wakes::policy::seed(&db, RUN)?;

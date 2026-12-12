@@ -17,8 +17,8 @@ pub const DEFAULT_ATTENTION_NOTIFY: bool = false;
 pub const DEFAULT_ATTENTION_LIMIT: u8 = 8;
 pub const MAX_ATTENTION_LIMIT: u8 = engine_core::limits::ATTENTION_LIMIT_MAX;
 
-/// Strip the retired `turn_limit` key from stored revisions. Nothing ever enforced it (the per-turn
-/// bound is `turn_steps::STEP_BUDGET`), so removal changes no behavior. Revision ids are kept: they
+/// Strip the retired `turn_limit` key from stored revisions. Nothing ever enforced it (turns have
+/// no step limit), so removal changes no behavior. Revision ids are kept: they
 /// name history, and nothing recomputes them from the stored config. Configure refuses the key.
 pub(crate) const RETIRE_TURN_LIMIT: &str = "UPDATE profiles SET config=json_remove(config,'$.turn_limit')
     WHERE json_valid(config) AND json_type(config,'$.turn_limit') IS NOT NULL;";

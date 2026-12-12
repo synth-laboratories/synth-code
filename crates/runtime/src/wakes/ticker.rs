@@ -15,7 +15,7 @@ use crate::monitors::model::{
     ProducerDisposition, Source, SourceEvidenceRef, SourceStatus,
 };
 use crate::monitors::probe_runner::{
-    PROBE_DEFAULT_TIMEOUT, PROBE_PASS_BUDGET, ProbeAuth, ProbeRunnerConfig, run_probe,
+    PROBE_PASS_BUDGET, ProbeAuth, ProbeRunnerConfig, run_probe,
 };
 use crate::monitors::store::{
     NewOccurrence, ProbeApprovalPin, StoredMonitor, bound_workspace,
@@ -96,12 +96,27 @@ pub(crate) fn journal_pass(tx: &rusqlite::Transaction<'_>, observed_ms: i64) -> 
             probe_deadline: pass_deadline,
         };
         let outcome = crate::monitors::tick::tick(tx, &run, observed_at, &mut observer)?;
+        let first_probe_failures: BTreeMap<_, _> = outcome.first_probe_failures.iter()
+            .map(|notice| (notice.monitor_id.as_str(), notice))
+            .collect();
         for (monitor_id, refusal) in &outcome.refused {
-            if let ObservationRefused::ProbeFailed { error } = refusal
-                && !error.is_pass_deferred()
-            {
-                crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, error, observed_at)?;
+            let first = first_probe_failures.get(monitor_id.as_str()).copied();
+            let fact_seq = match (refusal, first) {
+                (ObservationRefused::ProbeFailed { error }, _) if !error.is_pass_deferred() => {
+                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, error, observed_at)?
+                }
+                (_, Some(notice)) => {
+                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, &notice.failure, observed_at)?
+                }
+                _ => continue,
+            };
+            if let Some(notice) = first {
+                pass.fired.push(super::fire_probe_failure(tx, &run, notice, fact_seq, observed_ms)?);
             }
+        }
+        for quarantined in &outcome.quarantined {
+            let fact_seq = crate::monitors::facts::record_probe_quarantined(tx, &run, quarantined, observed_at)?;
+            pass.fired.push(super::fire_probe_failure(tx, &run, quarantined, fact_seq, observed_ms)?);
         }
         for truncated in &outcome.truncated {
             crate::monitors::facts::record_backlog_truncated(tx, &run, truncated, observed_at)?; // lane:glyphdur2
@@ -672,26 +687,19 @@ impl JournalSources<'_> {
         pin: Option<&ProbeApprovalPin>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Result<ObservedReading, ObservationRefused>> {
-        let timeout = match deadline {
-            Some(pass_end) => {
-                let remaining = pass_end.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    let budget_ms = u64::try_from(PROBE_PASS_BUDGET.as_millis()).unwrap_or(u64::MAX);
-                    return Ok(Err(ObservationRefused::ProbeFailed {
-                        error: ProbeObservationError::ProbePassBudgetExceeded { budget_ms },
-                    }));
-                }
-                PROBE_DEFAULT_TIMEOUT.min(remaining)
-            }
-            None => PROBE_DEFAULT_TIMEOUT,
-        };
+        if deadline.is_some_and(|pass_end| std::time::Instant::now() >= pass_end) {
+            let budget_ms = u64::try_from(PROBE_PASS_BUDGET.as_millis()).unwrap_or(u64::MAX);
+            return Ok(Err(ObservationRefused::ProbeFailed {
+                error: ProbeObservationError::ProbePassBudgetExceeded { budget_ms },
+            }));
+        }
         let Some(workspace) = bound_workspace(self.tx)? else {
             return Ok(Err(ObservationRefused::ProbeFailed {
                 error: ProbeObservationError::ProbeWorkspaceUnbound,
             }));
         };
         let mut config = ProbeRunnerConfig::new(workspace);
-        config.timeout = timeout;
+        config.pass_deadline = deadline;
         let auth = ProbeAuth { approval: stored.approval, pin };
         Ok(run_probe(command, auth, &config, self.observed_at).map(|reading| ObservedReading {
             observation: reading.observation,

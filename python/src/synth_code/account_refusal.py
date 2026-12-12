@@ -29,6 +29,7 @@ _HINTS = {
 # Authority refusals whose next action is not signing in again.
 _AUTHORITY_HINTS = {
     AuthorityRefusal.CREDENTIAL_FILE_PERMISSIONS: "The Synth credential file is readable by other users; restrict it with `chmod 600 ~/.config/synth/credentials.json`",
+    AuthorityRefusal.CREDENTIAL_STORE_BUSY: "Wait for the other Synth sign-in or credential refresh to finish, then retry",
     AuthorityRefusal.TOKEN_REFRESH_UNAVAILABLE: "The Synth sign-in service is unreachable; check the network and retry",
 }
 _DEFAULT_HINT = "The Synth account service refused the request; retry, or sign in again with `synth-code login --device`"

@@ -56,6 +56,14 @@ _RESERVED_PREFIXES = ("SYNTH_CODE_", "PYTHON", "LD_", "DYLD_", "LC_", "XDG_")
 _FIELDS = {"name", "script", "script_sha256", "inputs", "timeout_seconds", "network", "credentials", "packages"}
 
 
+# Isolated Python ignores the dev launcher's PYTHONPATH. Use the running package's roots.
+_SUPERVISOR_BOOTSTRAP = """import runpy, sys
+sys.path[0:0] = sys.argv[1:-1]
+sys.argv = ["synth_code.script_supervisor", sys.argv[-1]]
+runpy.run_module("synth_code.script_supervisor", run_name="__main__", alter_sys=True)
+"""
+
+
 def stream_id(name: str, operation: str) -> str:
     """The Glyph stream one launch registers: unique per dispatch operation."""
     return f"{name}-{operation[:12]}"
@@ -288,6 +296,7 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
         builder,
         command,
         default_env_cache,
+        host_import_roots,
         package_env,
     )
 
@@ -333,7 +342,8 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
     (root / "job.json").write_text(json.dumps(job, separators=(",", ":")), encoding="utf-8")
     with (root / "worker.log").open("ab") as log:
         worker = subprocess.Popen(
-            [sys.executable, "-I", "-m", "synth_code.script_supervisor", str(root)],
+            [sys.executable, "-I", "-B", "-c", _SUPERVISOR_BOOTSTRAP,
+             *map(str, host_import_roots()), str(root)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root,
             env={"LC_ALL": "C", **credentials}, start_new_session=True,
         )

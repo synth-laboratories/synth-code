@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 const MS_PER_MINUTE: i64 = 60_000;
 
 /// The closed set of journal kinds `grade.recorded` observes: a paired experiment
-/// grade and a hillclimb grade. The first is the source's primary kind.
-pub(crate) const GRADE_KINDS: &[&str] = &[crate::surface::native::PAIRED_GRADE, HILLCLIMB_GRADE];
+/// grade, a hillclimb grade, and a recorded command measurement.
+pub(crate) const GRADE_KINDS: &[&str] = &[
+    crate::surface::native::PAIRED_GRADE,
+    HILLCLIMB_GRADE,
+    crate::surface::native::MEASUREMENT_GRADE,
+];
 
 /// The journal kind of a hillclimb grade (written by `hillclimb`).
 pub(crate) const HILLCLIMB_GRADE: &str = "hillclimb.grade.recorded";

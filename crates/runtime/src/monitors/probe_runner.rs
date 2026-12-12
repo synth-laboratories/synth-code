@@ -11,6 +11,9 @@
 //! 5. Probe stdout is parsed strictly by [`probe_output`], keeping `Unavailable` distinct from `0.0`.
 #[path = "probe_command.rs"]
 mod probe_command;
+#[cfg(target_os = "macos")]
+#[path = "probe_macos_python.rs"]
+mod probe_macos_python;
 #[path = "probe_output.rs"]
 mod probe_output;
 #[path = "probe_sandbox.rs"]
@@ -20,7 +23,7 @@ use super::model::{ObservationRefused, ProbeObservationError};
 use super::store::{Approval, ProbeApprovalPin};
 use engine_core::limits::{
     FRAME_BYTES_MAX, INPUT_BYTES_MAX, MONITOR_NAME_CHARS_MAX, MONITOR_OBSERVATION_FIELDS_MAX,
-    PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS, STEP_INBOX_BYTES, TOOL_REFUSAL_CAUSE_CHARS_MAX,
+    PROBE_TIMEOUT_SECONDS, STEP_INBOX_BYTES, TOOL_REFUSAL_CAUSE_CHARS_MAX,
 };
 use probe_command::{ScriptOperand, is_trusted_system_path, locate_script_operand, parse_command};
 pub(crate) use probe_output::{ProbeReading, parse_probe_output};
@@ -32,7 +35,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Upper bound on probe stdout JSON bytes (`limits.toml`: `rust_step_inbox_bytes`).
 pub(crate) const PROBE_STDOUT_BYTES_MAX: usize = STEP_INBOX_BYTES;
@@ -46,12 +49,12 @@ pub(super) const PROBE_ARGS_MAX: usize = MONITOR_OBSERVATION_FIELDS_MAX;
 pub(super) const PROBE_ERROR_CAUSE_CHARS_MAX: usize = TOOL_REFUSAL_CAUSE_CHARS_MAX;
 /// Maximum characters admitted for `evidence_ref` / explicit `digest` / `shape` (`limits.toml`).
 pub(super) const PROBE_LABEL_CHARS_MAX: usize = MONITOR_NAME_CHARS_MAX;
-/// Default per-probe wall timeout; kept under `journal_actor::JOURNAL_TIMEOUT` (8 s).
-pub(crate) const PROBE_DEFAULT_TIMEOUT: Duration =
-    Duration::from_secs(PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS);
-/// Aggregate synchronous probe budget per ticker pass (half of `JOURNAL_TIMEOUT`).
-pub(crate) const PROBE_PASS_BUDGET: Duration =
-    Duration::from_secs(PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS * 2);
+/// Default per-probe wall timeout (`limits.toml`: `probe_timeout_seconds`); kept under
+/// `journal_actor::JOURNAL_TIMEOUT` (8 s).
+pub(crate) const PROBE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECONDS);
+/// Aggregate synchronous probe budget per ticker pass: two probe timeouts, half of
+/// `JOURNAL_TIMEOUT`.
+pub(crate) const PROBE_PASS_BUDGET: Duration = Duration::from_secs(PROBE_TIMEOUT_SECONDS * 2);
 
 pub(super) const SAFE_PATH: &str = "/usr/bin:/bin";
 pub(super) const TRUSTED_BIN_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
@@ -69,6 +72,7 @@ pub(crate) struct ProbeRunnerConfig {
     pub(crate) workspace_root: PathBuf,
     pub(crate) relative_cwd: Option<PathBuf>,
     pub(crate) timeout: Duration,
+    pub(crate) pass_deadline: Option<Instant>,
     pub(crate) max_stdout_bytes: usize,
 }
 
@@ -78,8 +82,33 @@ impl ProbeRunnerConfig {
             workspace_root,
             relative_cwd: None,
             timeout: PROBE_DEFAULT_TIMEOUT,
+            pass_deadline: None,
             max_stdout_bytes: PROBE_STDOUT_BYTES_MAX,
         }
+    }
+
+    fn run_within_pass<T>(
+        &self,
+        timeout: Duration,
+        run: impl FnOnce(Duration) -> Result<T, ProbeObservationError>,
+    ) -> Result<T, ProbeObservationError> {
+        let Some(deadline) = self.pass_deadline else {
+            return run(timeout);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let pass_budget_exceeded = || ProbeObservationError::ProbePassBudgetExceeded {
+            budget_ms: u64::try_from(PROBE_PASS_BUDGET.as_millis()).unwrap_or(u64::MAX),
+        };
+        if remaining.is_zero() {
+            return Err(pass_budget_exceeded());
+        }
+        run(timeout.min(remaining)).map_err(|error| {
+            if remaining < timeout && Instant::now() >= deadline {
+                pass_budget_exceeded()
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -89,6 +118,19 @@ pub(super) struct VerifiedScript {
     pub(super) bytes: Vec<u8>,
     pub(super) sha256: String,
 }
+
+impl VerifiedScript {
+    /// The script's own workspace folder (`""` for the workspace root), put first on the
+    /// staged copy's import path so `import sibling` resolves (SYN-6710). The sandbox already
+    /// grants the whole workspace read-only, so this widens nothing: siblings are read live
+    /// (not digest-pinned), stay read-only, and a symlink out of the workspace is still denied.
+    pub(super) fn source_dir(&self) -> &str {
+        self.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
+/// Card note for a pinned script: its siblings are imported from the workspace as they are.
+pub(crate) const SCRIPT_SIBLINGS_NOTE: &str = "only this script is digest-pinned; modules it imports from its own folder are read live, read-only";
 
 /// Lowercase 64-character SHA-256 hex digest.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -181,6 +223,11 @@ pub(crate) fn run_probe(
         (Some(op), Some(_)) if op.is_executable => None,
         _ => Some(resolve_trusted_executable(&argv[0]).map_err(fail)?),
     };
+    #[cfg(target_os = "macos")]
+    let resolved_prog = resolved_prog
+        .map(|program| probe_macos_python::resolve_python_shim(program, config))
+        .transpose()
+        .map_err(fail)?;
     let mut cmd = build_sandboxed_command(
         &workspace_real,
         rel_cwd.as_deref(),
@@ -191,8 +238,11 @@ pub(crate) fn run_probe(
         staged_input.as_ref(),
     )
     .map_err(fail)?;
-    let stdout =
-        execute_bounded(&mut cmd, config.timeout, config.max_stdout_bytes).map_err(fail)?;
+    let stdout = config
+        .run_within_pass(config.timeout, |timeout| {
+            execute_bounded(&mut cmd, timeout, config.max_stdout_bytes)
+        })
+        .map_err(fail)?;
     parse_probe_output(&stdout, observed_at_ms)
 }
 

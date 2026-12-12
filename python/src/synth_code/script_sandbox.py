@@ -17,6 +17,7 @@ roots after the environment's site-packages, so the script's packages win and
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -24,8 +25,11 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
@@ -34,18 +38,27 @@ from pathlib import Path
 from .limits import LIMITS
 
 __all__ = (
+    "COMMAND_CREDENTIAL_PATHS",
     "Builder",
+    "CommandConfinement",
+    "CommandPathCode",
+    "CommandPathRefused",
     "Confinement",
     "EnvInstallFailed",
     "PackageEnv",
     "SandboxUnavailable",
     "builder",
     "command",
+    "command_confinement",
+    "command_path",
+    "command_run_argv",
+    "command_search_path",
     "default_env_cache",
     "ensure_env",
     "host_import_roots",
     "interpreter",
     "package_env",
+    "prepare_command_writes",
     "requirement_refusal",
 )
 
@@ -73,9 +86,10 @@ _BOOTSTRAP = """import resource, runpy, sys
 cpu, fsize = int(sys.argv[1]), int(sys.argv[2])
 resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
 resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-sys.argv = sys.argv[3:]
-sys.path.insert(0, ".")
-runpy.run_path(sys.argv[0], run_name="__main__")
+script, *roots = sys.argv[3:]
+sys.argv = [script]
+sys.path[0:0] = [".", *roots]
+runpy.run_path(script, run_name="__main__")
 """
 # A PEP 508 project name with optional ==, >= or < pins; no URLs, paths, extras, markers or flags.
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
@@ -87,10 +101,44 @@ _READY = "ready.json"
 _SYSTEM_BIN = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
 
 
+# SYN-6712 `command_run`: an owner-approved shell command reads anything except the user's
+# credential locations, writes only the card's paths and its private temp directory, may exec
+# binaries anywhere, and has no network unless the card says `on`. Mach services are limited to
+# the ones libc and the toolchains need (never the keychain's SecurityServer).
+_COMMAND_MAC_PROFILE = """(version 1)
+(deny default)
+(allow process-fork process-exec process-info* signal)
+(allow sysctl-read)
+(allow ipc-posix-shm-read* ipc-posix-shm-write-data ipc-posix-sem)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd") (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.CoreServices.coreservicesd") (global-name "com.apple.coreservices.launchservicesd"))
+(allow file-read*)
+(allow file-ioctl)
+"""
+# Outbound IP and name resolution only, as for scripts: no Unix-domain sockets (agent.sock, Docker's).
+_COMMAND_MAC_NETWORK = """(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
+(allow system-socket)
+(allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent"))
+"""
+# Home-relative credential locations a command never reads, on either platform.
+COMMAND_CREDENTIAL_PATHS = (
+    ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".docker", ".kube", ".codex",
+    ".synth-code", ".config/gcloud", ".config/gh", ".azure", ".pypirc", ".npmrc", "Library/Keychains",
+)
+
+
 def _search_path() -> tuple[str, ...]:
     """The user's tool directories (uv's standalone installer, cargo), then the system's."""
     home = Path.home()
     return (str(home / ".local" / "bin"), str(home / ".cargo" / "bin"), *_SYSTEM_BIN)
+
+
+def command_search_path() -> tuple[str, ...]:
+    """The PATH an approved command runs with: the user's tool directories, then the system's."""
+    return _search_path()
 
 
 class SandboxUnavailable(StrEnum):
@@ -319,8 +367,14 @@ def command(confinement: Confinement, python: Path) -> list[str]:
     prefix = Path(sys.base_prefix).resolve(strict=True)
     venv = Path(sys.prefix).resolve(strict=True)
     code = host_import_roots()
-    entrypoint = [str(python), "-I", "-B", "-c", _BOOTSTRAP, str(confinement.timeout_seconds),
-                  str(LIMITS.script_launch_output_bytes_max), confinement.script]
+    # The sandbox binds the real environment directory. Resolve installer aliases
+    # such as current/venv while preserving the interpreter's virtual environment.
+    interpreter = python.parent.resolve() / python.name
+    # Explicit package environments already append host roots via their .pth file.
+    bootstrap_roots = code if confinement.env is None else ()
+    entrypoint = [str(interpreter), "-I", "-B", "-c", _BOOTSTRAP, str(confinement.timeout_seconds),
+                  str(LIMITS.script_launch_output_bytes_max), confinement.script,
+                  *map(str, bootstrap_roots)]
     # The package environment, or (no packages) a path already readable.
     env = confinement.env if confinement.env is not None else venv
     if sys.platform == "darwin":
@@ -355,4 +409,180 @@ def command(confinement: Confinement, python: Path) -> list[str]:
                      "--bind", str(confinement.output), str(confinement.output),
                      "--chdir", str(confinement.snapshot)))
         return [*argv, "--", *entrypoint]
+    raise ValueError(SandboxUnavailable.PLATFORM.value)
+
+
+class CommandPathCode(StrEnum):
+    INVALID = "command_path_invalid"
+    ESCAPES_WORKSPACE = "command_path_escapes_workspace"
+    CWD_MISSING = "command_cwd_missing"
+    WRITE_UNAVAILABLE = "command_write_path_unavailable"
+
+
+class CommandPathRefused(ValueError):
+    """A card path that is invalid or unavailable at launch."""
+
+    def __init__(self, code: CommandPathCode, path: str) -> None:
+        super().__init__(f"{code}: {path}")
+        self.code = code
+        self.path = path
+
+
+@dataclass(frozen=True, slots=True)
+class CommandConfinement:
+    """Where one approved command runs: all paths are resolved real paths."""
+
+    workspace: Path
+    cwd: Path
+    writes: tuple[Path, ...]
+    tmp: Path
+    home: Path
+    network: bool
+
+
+def command_path(workspace: Path, relative: str) -> Path:
+    """The real path of a workspace-relative card path; refuses any symlink that leaves the workspace.
+
+    Missing tails are allowed (``mkdir -p out`` creates ``out``): the deepest existing ancestor is
+    resolved and must sit inside the real workspace, and the missing parts are appended lexically.
+    """
+    real = workspace.resolve(strict=True)
+    parts = [part for part in relative.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise CommandPathRefused(CommandPathCode.INVALID, relative)
+    current = real
+    for index, part in enumerate(parts):
+        candidate = current / part
+        if not os.path.lexists(candidate):
+            return current.joinpath(*parts[index:])
+        try:
+            current = candidate.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise CommandPathRefused(CommandPathCode.INVALID, relative) from error
+        if not current.is_relative_to(real):
+            raise CommandPathRefused(CommandPathCode.ESCAPES_WORKSPACE, relative)
+    return current
+
+
+def command_confinement(workspace: Path, cwd: str, writes: list[str], tmp: Path, home: Path,
+                        network: bool) -> CommandConfinement:
+    """Resolve a card's cwd and writes. Raises CommandPathRefused."""
+    real = workspace.resolve(strict=True)
+    directory = real if cwd in ("", ".") else command_path(real, cwd)
+    if not directory.is_dir():
+        raise CommandPathRefused(CommandPathCode.CWD_MISSING, cwd)
+    return CommandConfinement(real, directory, tuple(command_path(real, path) for path in writes),
+                              tmp.resolve(strict=True), home.resolve(), network)
+
+
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@contextmanager
+def _walk_directory(root: int, parts: Sequence[str], *, create: bool) -> Iterator[int]:
+    descriptor = os.dup(root)
+    try:
+        for part in parts:
+            if create:
+                # The next open verifies the type even when this name already exists.
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=descriptor)
+            parent = descriptor
+            descriptor = os.open(part, _DIRECTORY_FLAGS, dir_fd=parent)
+            os.close(parent)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_bind_source(parent: int, relative: Path) -> None:
+    # Bubblewrap needs an existing bind source. Keep a regular file when the card
+    # already names one. Missing paths denote directories, as in the original launcher.
+    with suppress(FileExistsError):
+        os.mkdir(relative.name, dir_fd=parent)
+    mode = os.stat(relative.name, dir_fd=parent, follow_symlinks=False).st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise CommandPathRefused(CommandPathCode.INVALID, str(relative))
+
+
+def prepare_command_writes(confinement: CommandConfinement, *, bind: bool) -> None:
+    """Prepare only the approved parents and paths needed for write mounts."""
+    if not confinement.writes:
+        return
+    try:
+        root = os.open("/", _DIRECTORY_FLAGS)
+    except OSError as error:
+        raise CommandPathRefused(CommandPathCode.WRITE_UNAVAILABLE, ".") from error
+    relative = Path(".")
+    try:
+        # Reopen the canonical workspace without following symlinks in any component.
+        with _walk_directory(root, confinement.workspace.parts[1:], create=False) as workspace:
+            for path in confinement.writes:
+                relative = path.relative_to(confinement.workspace)
+                if not relative.parts:
+                    raise CommandPathRefused(CommandPathCode.INVALID, str(relative))
+                with _walk_directory(workspace, relative.parts[:-1], create=True) as parent:
+                    if bind:
+                        _prepare_bind_source(parent, relative)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise CommandPathRefused(CommandPathCode.INVALID, str(relative)) from error
+        raise CommandPathRefused(CommandPathCode.WRITE_UNAVAILABLE, str(relative)) from error
+    finally:
+        os.close(root)
+
+
+def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[str]:
+    params: dict[str, Path] = {"tmp": confinement.tmp}
+    params.update({f"w{i}": path for i, path in enumerate(confinement.writes)})
+    credentials = [confinement.home / relative for relative in COMMAND_CREDENTIAL_PATHS]
+    params.update({f"c{i}": path for i, path in enumerate(credentials)})
+    denied = " ".join(f'(subpath (param "c{i}"))' for i in range(len(credentials)))
+    writable = " ".join(f'(subpath (param "w{i}"))' for i in range(len(confinement.writes)))
+    profile = (_COMMAND_MAC_PROFILE
+               + f"(deny file-read* {denied})\n"
+               # The job's temp dir and the card's writes stay readable even under a denied home path.
+               + f'(allow file-read* (subpath (param "tmp")) {writable})\n'
+               + f'(allow file-write* (subpath (param "tmp")) {writable} (literal "/dev/null")'
+               + ' (literal "/dev/tty") (regex #"^/dev/fd/"))\n'
+               + (_COMMAND_MAC_NETWORK if confinement.network else ""))
+    defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
+    return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *program]
+
+
+def _command_linux(confinement: CommandConfinement, program: list[str]) -> list[str]:
+    bwrap = Path("/usr/bin/bwrap")
+    if not bwrap.exists():
+        raise ValueError(SandboxUnavailable.BWRAP_MISSING.value)
+    argv = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
+    if confinement.network:
+        argv.append("--share-net")
+    # Everything read-only, then the credential locations hidden, then the card's writes bound.
+    argv.extend(("--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"))
+    system_tmp = Path("/tmp")
+    if system_tmp in confinement.workspace.parents:
+        # The private tmp mount masks host files, including temporary git worktrees.
+        workspace = str(confinement.workspace)
+        argv.extend(("--ro-bind", workspace, workspace))
+    for relative in COMMAND_CREDENTIAL_PATHS:
+        hidden = confinement.home / relative
+        if hidden.is_dir():
+            argv.extend(("--tmpfs", str(hidden)))
+        elif hidden.exists():
+            argv.extend(("--ro-bind", "/dev/null", str(hidden)))
+    for path in (confinement.tmp, *confinement.writes):
+        argv.extend(("--bind", str(path), str(path)))
+    return [*argv, "--chdir", str(confinement.cwd), "--", *program]
+
+
+def command_run_argv(confinement: CommandConfinement, program: list[str]) -> list[str]:
+    """The argv that runs ``program`` under the command profile. Raises ValueError(SandboxUnavailable).
+
+    On Linux every write path must exist first (bwrap binds existing paths); the launcher creates
+    missing ones as directories. On macOS the seatbelt rule covers a path that does not exist yet.
+    """
+    if sys.platform == "darwin":
+        return _command_mac(confinement, program)
+    if sys.platform == "linux":
+        return _command_linux(confinement, program)
     raise ValueError(SandboxUnavailable.PLATFORM.value)

@@ -26,6 +26,7 @@ from .cells import cell_width, fit_cells, sanitize_text, wrap_cells
 from .client import Rejected
 from .edition import BUILD_EDITION, auto_approve_available
 from .limits import LIMITS
+from .redact import redact
 from .wire import IDENTIFIER_MAX, WireError, WireFault, ident, opt_text
 
 PREVIEW_LINES = LIMITS.approval_preview_lines
@@ -42,6 +43,8 @@ _WORKSPACE_EVALUATE = "workspace_evaluate"
 _WORKSPACE_COMPARE = "workspace_compare"
 _ENABLE_PACK = "enable_pack"
 _SCRIPT_LAUNCH = "script_launch"  # lane:scriptlaunch SYN-6629
+_COMMAND_RUN = "command_run"  # SYN-6712: a flat card (src/command_run.rs CommandCard), not research arguments
+COMMAND_RUN_LABEL = "run command"
 _RESEARCH_APPROVALS = {
     _HILLCLIMB_LAUNCH: "paid spend",
     _GLYPH_MOUNT: "mount panel",
@@ -62,9 +65,10 @@ _SYNTHETIC_TARGETS = {
     "agent-profile": "Agent profile change",
     "monitor-probe": "Monitor probe",
     "script-launch": "Script launch",
+    "command-run": "Command run",
 }
 _SYNTHETIC_TARGET_RE = re.compile(
-    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe|script-launch)-[0-9a-f]{16,64}\.json$"
+    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe|script-launch|command-run)-[0-9a-f]{16,64}\.json$"
 )
 # Hex digits of a pinned SHA-256 the preview shows; `v details` shows the whole value.
 HASH_SHOWN = LIMITS.approval_hash_chars_shown
@@ -221,7 +225,10 @@ def _pending_entry(entry: object, at: str) -> PendingEffect:
         effect,
         None if tool == _PLACEHOLDER_TOOL else tool,
         action
-        if action in (*_FILE_ACTIONS, *_RESEARCH_APPROVALS, _AGENT_PROFILE, _MONITOR_PROBE, _MCP_CALL, _READ_EXTERNAL)
+        if action in (
+            *_FILE_ACTIONS, *_RESEARCH_APPROVALS, _AGENT_PROFILE, _MONITOR_PROBE,
+            _MCP_CALL, _READ_EXTERNAL, _COMMAND_RUN,
+        )
         else None,
         turn,
         None,
@@ -413,8 +420,24 @@ class ApprovalCard:
         return CARD_TITLE
 
     @property
+    def engine_delivered_read(self) -> bool:
+        """The engine approves a confined read in the proposal transaction.
+
+        Check the source as well as its body. A file edit can contain identical JSON.
+        """
+        return (
+            self.fault is None
+            and self.source_action == _COMMAND_RUN
+            and self.source_tool == _COMMAND_RUN
+            and self.owner_decision is OwnerDecision.APPROVED
+            and read_only_command(self.content)
+        )
+
+    @property
     def queued(self) -> bool:
-        """Shown in the queue: decidable, awaiting apply, delivery uncertain, or faulted."""
+        """An approved read needs no owner action while the worker claims it."""
+        if self.engine_delivered_read:
+            return False
         return self.fault is not None or self.phase in _QUEUED_PHASES
 
     @property
@@ -439,6 +462,8 @@ class ApprovalCard:
             return MCP_CALL_LABEL
         if self.source_action == _READ_EXTERNAL:
             return READ_EXTERNAL_LABEL
+        if self.source_action == _COMMAND_RUN:
+            return COMMAND_RUN_LABEL
         if self.source_action in _RESEARCH_APPROVALS:
             return _RESEARCH_APPROVALS[self.source_action]
         if self.restore_sha256 is not None:
@@ -500,6 +525,18 @@ class ApprovalCard:
         return value if isinstance(value, str) else None
 
     @property
+    def probe(self) -> MonitorProbeProposal | None:
+        """A well-formed probe monitor card's proposal; None for every other card."""
+        if self.fault is not None or self.source_action != _MONITOR_PROBE:
+            return None
+        return monitor_probe(self.content)
+
+    @property
+    def probe_command(self) -> str | None:
+        """A probe monitor card's command, shown bounded and redacted (SYN-6696); else None."""
+        return shown_command(probe.command) if (probe := self.probe) is not None else None
+
+    @property
     def summary(self) -> str:
         """The one plain-language line the card shows first (SYN-6441).
 
@@ -522,8 +559,12 @@ class ApprovalCard:
             return script_launch_summary(self.content) + flag
         if self.fault is None and self.source_action == _MCP_CALL:
             return mcp_call_summary(self.content) + flag
+        if self.fault is None and self.source_action == _COMMAND_RUN:
+            return command_run_summary(self.content) + flag
         if self.fault is None and self.source_action == _READ_EXTERNAL:
             return read_external_summary(self.content) + flag
+        if (probe := self.probe_command) is not None:
+            return f"{MONITOR_PROBE_LABEL} · $ {probe}{flag}"
         if self.fault is None and self.restore_sha256 is not None:
             return f"{visible(self.path)} · sha256 {self.restore_sha256[:HASH_SHOWN]}…{flag}"
         return f"{visible(self.panel_name or self.path)} · {self.size}{flag}"
@@ -580,6 +621,12 @@ class ApprovalCard:
             self.fault is None
             and self.source_action == _SCRIPT_LAUNCH
             and (lines := script_launch_preview(self.content)) is not None
+        ):
+            return lines
+        if (
+            self.fault is None
+            and self.source_action == _COMMAND_RUN
+            and (lines := command_run_preview(self.content)) is not None
         ):
             return lines
         if self.fault is None and self.source_action == _ENABLE_PACK:
@@ -652,12 +699,26 @@ class MonitorProbeProposal:
     monitor: str
     command: str
     condition: str
+    script_path: str | None = None
+    script_siblings: str | None = None
+
+    def shown(self) -> dict:
+        """The `probe` object of `approvals --json` (SYN-6696): the command redacted and bounded."""
+        return {
+            "op": self.op, "owner": self.owner, "monitor": self.monitor,
+            "command": shown_command(self.command), "condition": self.condition,
+            "script_path": visible(self.script_path) if self.script_path is not None else None,
+            **({"script_siblings": visible(self.script_siblings)} if self.script_siblings is not None else {}),
+        }
 
     def lines(self) -> list[str]:
-        return [
+        lines = [
             visible(f"{self.op} · {self.owner} · {self.monitor} · when {self.condition}"),
             visible(f"$ {self.command}"),
         ]
+        if self.script_siblings is not None:
+            lines.append(visible(self.script_siblings))
+        return lines
 
 
 _PROBE_OPS = frozenset({"create", "update"})
@@ -678,7 +739,24 @@ def monitor_probe(content: str) -> MonitorProbeProposal | None:
     if not all(isinstance(value, str) and value for value in (*fields, kind)) or fields[0] not in _PROBE_OPS:
         return None
     op, owner, monitor, command = fields
-    return MonitorProbeProposal(op, owner, monitor, command, kind)
+    script_path = proposal.get("script_path")
+    script_path = script_path if isinstance(script_path, str) and script_path else None
+    script_siblings = proposal.get("script_siblings")
+    if script_siblings is not None and (
+        script_path is None or not isinstance(script_siblings, str) or not script_siblings.strip()
+    ):
+        return None
+    return MonitorProbeProposal(op, owner, monitor, command, kind, script_path, script_siblings)
+
+
+def shown_command(command: str) -> str:
+    """COMMAND as a card shows it: secrets redacted, whitespace runs joined into one space,
+    non-printables marked, and bounded with an ellipsis."""
+    redacted, _ = redact(command)
+    joined = " ".join(redacted.split())
+    if len(joined) > LIMITS.approval_probe_command_chars_max:
+        joined = joined[: LIMITS.approval_probe_command_chars_max - 1] + "…"
+    return visible(joined)
 
 
 def _glyph_panel_name_valid(name: object) -> bool:
@@ -784,6 +862,60 @@ def script_launch_preview(content: str) -> list[str] | None:
         lines.append(visible("packages · none"))
     lines.append(visible(f"timeout · {arguments.get('timeout_seconds')}s"))
     return lines
+
+
+def command_card(content: str) -> dict | None:
+    """A `command_run` card's fields (command, cwd, timeout_seconds, writes, network), or None.
+
+    The card body is the digest-bound effect content (src/command_run.rs `CommandCard`)."""
+    body = _json_dict(content)
+    if body is None or body.get("tool") != _COMMAND_RUN:
+        return None
+    command = body.get("command")
+    if not isinstance(command, dict):
+        return None
+    if command.get("kind") == "argv" and isinstance(command.get("argv"), list):
+        text = " ".join(map(str, command["argv"]))
+    elif command.get("kind") == "shell" and isinstance(command.get("command"), str):
+        text = command["command"]
+    else:
+        return None
+    writes = body.get("writes") if isinstance(body.get("writes"), list) else []
+    return {"command": text, "shell": command.get("kind") == "shell", "cwd": body.get("cwd"),
+            "timeout_seconds": body.get("timeout_seconds"), "writes": [str(path) for path in writes],
+            "network": body.get("network") == "on"}
+
+
+def read_only_command(content: str) -> bool:
+    """Mirror command_run::is_read_only. Either missing permission keeps the card."""
+    body = _json_dict(content)
+    return (
+        body is not None and body.get("tool") == _COMMAND_RUN
+        and body.get("writes") == [] and body.get("network") == "off"
+    )
+
+
+def command_run_summary(content: str) -> str:
+    """A `command_run` card's first line: the command, its network and its clock."""
+    card = command_card(content)
+    if card is None:
+        return "Command run"
+    network = "network: on" if card["network"] else "network: off"
+    return visible(f"Run command {card['command']} · {network} · ≤{card['timeout_seconds']}s")
+
+
+def command_run_preview(content: str) -> list[str] | None:
+    """Every field the owner approves: command, cwd, timeout, write paths and network."""
+    card = command_card(content)
+    if card is None:
+        return None
+    return [
+        visible(f"command · {'sh -c ' if card['shell'] else ''}{card['command']}"),
+        visible(f"cwd · {card['cwd']}"),
+        visible(f"timeout · {card['timeout_seconds']}s"),
+        visible(f"writes · {', '.join(card['writes']) if card['writes'] else 'none (read-only)'}"),
+        "network: on" if card["network"] else "network: off",
+    ]
 
 
 def _hillclimb_launch_preview(content: str, spend_cap: str | None) -> list[str] | None:
@@ -1304,7 +1436,7 @@ def paint_card(
     # A launch's line carries its capability disclosures (SYN-6431), so it wraps too.
     wraps = (
         card.fault is None
-        and card.source_action in (_WORKSPACE_EVALUATE, _HILLCLIMB_LAUNCH, _READ_EXTERNAL, _ENABLE_PACK)
+        and card.source_action in (_WORKSPACE_EVALUATE, _HILLCLIMB_LAUNCH, _READ_EXTERNAL, _ENABLE_PACK, _MONITOR_PROBE)
         and width >= 8
     )
     frame = len((title, identity, "hint"))  # rows around the summary and body
@@ -1928,21 +2060,7 @@ def listing(client, events=(), *, include_effect_state: bool = False) -> dict:
         states = {row["effect_id"]: row["effect_state"] for row in page["decisions"]}
     return {
         "grants": grants,
-        "pending": [
-            {
-                "effect": card.effect,
-                "tool": card.tool,
-                "path": card.path,
-                "action": card.action_label,
-                "size": card.size,
-                "digest": card.digest,
-                "phase": card.phase,
-                "owner_decision": card.owner_decision.value if card.owner_decision else None,
-                "delivery_phase": card.delivery_phase.value if card.delivery_phase else None,
-                **({"operation_id": card.operation} if card.operation else {}),
-            }
-            for card in queue.cards
-        ],
+        "pending": [_pending_row(card) for card in queue.cards],
         "decisions": [
             {"verdict": d.verdict, "effect": d.effect, "path": d.path, "at": d.at, "actor": d.actor,
              "cancelled_by": d.cancelled_by,
@@ -1950,6 +2068,43 @@ def listing(client, events=(), *, include_effect_state: bool = False) -> dict:
             for d in recent
         ],
     }
+
+
+def read_target(card: ApprovalCard) -> dict | None:
+    """The file an outside-workspace read card would read: tool, real path, size and SHA-256.
+
+    Taken from the runtime's digest-bound summary, so it is what approving the digest covers.
+    """
+    if card.source_action != _READ_EXTERNAL or card.fault is not None:
+        return None
+    return _read_external_summary_dict(card.content)
+
+
+def _pending_row(card: ApprovalCard) -> dict:
+    """One pending card as plain data; a read outside the workspace names its real file."""
+    target = read_target(card)
+    return {
+        "effect": card.effect,
+        "tool": card.tool,
+        "path": target["path"] if target else card.path,
+        "action": card.action_label,
+        "size": card.size,
+        "digest": card.digest,
+        "phase": card.phase,
+        "owner_decision": card.owner_decision.value if card.owner_decision else None,
+        "delivery_phase": card.delivery_phase.value if card.delivery_phase else None,
+        **({"operation_id": card.operation} if card.operation else {}),
+        **({"name": card.path, "target": target} if target else {}),
+        **({"probe": probe.shown()} if (probe := card.probe) is not None else {}),
+        **({"command": command} if (command := _command_row(card)) is not None else {}),
+    }
+
+
+def _command_row(card: ApprovalCard) -> dict | None:
+    """A command card's approved fields, for the listing and its JSON (SYN-6712)."""
+    if card.source_action != _COMMAND_RUN or card.fault is not None:
+        return None
+    return command_card(card.content)
 
 
 def _listing_decision(row: dict) -> str:
@@ -1971,7 +2126,15 @@ def format_listing(data: dict, *, full_digest: bool = False) -> str:
     if not pending:
         lines.append("  none")
     for item in pending:
-        description = f"  {item['effect']} · {item['tool']} · {item['path']} · {item['size']}"
+        target = item.get("target")
+        size = f"{target['bytes']} B · sha256 {target['sha256'][:HASH_SHOWN]}…" if target else item["size"]
+        probe = item.get("probe")
+        what = f"{MONITOR_PROBE_LABEL} · $ {probe['command']}" if probe else f"{visible(item['path'])} · {size}"
+        description = f"  {item['effect']} · {item['tool']} · {what}"
+        if (command := item.get("command")) is not None:
+            description = (f"  {item['effect']} · {item['tool']} · {visible(command['command'])} · cwd {command['cwd']}"
+                           f" · ≤{command['timeout_seconds']}s · writes {', '.join(command['writes']) or 'none'}"
+                           f" · network {'on' if command['network'] else 'off'}")
         digest = item["digest"]
         if full_digest:
             lines.extend((description, f"    Digest: {digest}"))

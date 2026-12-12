@@ -74,6 +74,14 @@ def _preview(text: str, width: int) -> str:
     )
 
 
+def _panel_title(label: str, width: int | None, *hints: str) -> str:
+    for hint in hints:
+        title = f"{label} · {hint}"
+        if width is None or fit_cells(title, width) == title:
+            return title
+    return label if width is None else fit_cells(label, width)
+
+
 @dataclass
 class Agent:
     name: str
@@ -488,15 +496,17 @@ class AgentPanels:
         ]
         return "Subagents · " + " · ".join(counts)
 
-    def title(self) -> str:
+    def title(self, *, width: int | None = None) -> str:
         if self.group == "subagents":
             if self.detail:
-                return "Subagents · Esc back"
+                return _panel_title("Subagents", width, "Esc back")
             if self.selected:
-                return "Subagents · ↑↓ · Enter open"
-            return "Subagents"
-        return "Side agents" + (
-            " · Esc back" if self.detail else " · ↑↓ select · Enter open"
+                return _panel_title("Subagents", width, "↑↓ · Enter open", "Enter open")
+            return _panel_title("Subagents", width)
+        if self.detail:
+            return _panel_title("Side agents", width, "Esc back")
+        return _panel_title(
+            "Side agents", width, "↑↓ select · Enter open", "↑↓ · Enter open", "Enter open"
         )
 
     def members(self):

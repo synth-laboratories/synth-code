@@ -24,6 +24,7 @@ __all__ = [
     "Dock",
     "EnterCompletion",
     "Failed",
+    "Feedback",
     "FollowLink",
     "Layout",
     "Link",
@@ -63,6 +64,11 @@ class Overlay:
     """The command rendered text for the detail overlay."""
 
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowInspection(Overlay):
+    """A workflow detail that the terminal can reopen after leaving the overlay."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,9 +242,14 @@ class Operate:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class Feedback:
+    message: str
+
+
 CommandResult: TypeAlias = (
     Overlay | Dock | StatusRow | View | Action | AgentUi | Layout | Panel | OpenRun | SelectEvent
-    | FollowLink | Research | Cancel | Steer | Withdraw | Failed | Skills | Operate | NotifyChange
+    | FollowLink | Research | Cancel | Steer | Withdraw | Failed | Skills | Operate | NotifyChange | Feedback
 )
 # The client is the attached `client.Client`; typed loosely here to keep this module import-light.
 Handler: TypeAlias = Callable[[Command, object], CommandResult]
@@ -256,6 +267,7 @@ class CommandSpec:
     destructive: bool = False
     # Arguments the single-agent public edition offers, where they differ from beta's.
     public_arguments: str | None = None
+    retain_draft: bool = True
     # Every entry names its handler: no slash command is dispatched outside the registry.
     handler: Handler = field(kw_only=True)
 

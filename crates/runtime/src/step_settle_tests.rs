@@ -48,22 +48,6 @@ fn step_recover_leaves_awaiting_approval_parked() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn approval_resume_reports_a_temper_step_limit() {
-    let error = crate::turn_steps::StepFault {
-        code: crate::turn_steps::StepFaultCode::BudgetExhausted,
-        run: RUN.into(),
-        turn: TURN.into(),
-        step: 32,
-        cause: "the last step still asked for tools".into(),
-    };
-    let fault = resume_fault(RUN, TURN, error.into());
-    assert_eq!(fault.detail.code, FaultCode::StepBudgetExhausted);
-    assert_eq!(fault.service, "temper");
-    assert!(matches!(fault.detail.stage, Stage::Journal));
-    assert_eq!(fault.label, "Turn step limit reached");
-}
-
 #[tokio::test]
 async fn step_resume_with_missing_turn_row_stays_parked() -> Result<()> {
     let (dir, db) = journal("rebuild")?;

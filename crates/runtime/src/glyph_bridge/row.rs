@@ -70,6 +70,22 @@ impl Row {
         self.body.get(name).cloned().unwrap_or(Value::Null)
     }
 
+    /// The command worker emits a single terminal snapshot, including on timeout.
+    /// Only read numeric exit evidence from that run, never from a child subject.
+    pub(super) fn command_exit(&self) -> Option<(i32, u32)> {
+        if self.kind != "command:progress" || self.subject != self.run_id
+            || self.body.get("closed_by")?.as_str()? != "worker"
+        {
+            return None;
+        }
+        let status = i32::try_from(self.body.get("exit_status")?.as_i64()?).ok()?;
+        let duration_ms = u32::try_from(self.body.get("duration_ms")?.as_u64()?).ok()?;
+        match (self.body.get("lifecycle")?.as_str()?, status) {
+            ("completed", 0) | ("failed", _) => Some((status, duration_ms)),
+            _ => None,
+        }
+    }
+
     pub(super) fn classify(&self) -> Class {
         let lifecycle = |kind, ids, values| Class::Lifecycle { kind, ids, values };
         match self.kind.as_str() {

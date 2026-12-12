@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     Bounded, CORE_ROLE, Content, DIGEST_ROWS_MAX, Digest, Failure, GOAL_BYTES_MAX, Goal, JobRow,
-    MonitorFire, MonitorRow, Notes, PendingApproval, SOURCE_FACT_FIELDS_MAX, SOURCE_FACTS_MAX,
+    MonitorFire, MonitorRow, Notes, PROBE_REPEAT_MIN, PendingApproval, SOURCE_FACT_FIELDS_MAX, SOURCE_FACTS_MAX,
     SourceFactRow, TURN_TEXT_BYTES_MAX, ToolOutcome, ToolResult, ToolRow, TurnRow, TurnText,
 };
 use engine_core::input_queue::Part;
@@ -27,6 +27,11 @@ const INPUT_RECEIVED: &str = "input.received";
 const EFFECT_PROPOSED: &str = "effect.proposed";
 const EFFECT_REFUSED: &str = "effect.refused";
 const SOURCE_FACT: &str = "source.fact";
+const PROBE_REFUSED: &str = crate::monitors::facts::MONITOR_PROBE_REFUSED;
+/// Written by the probe-quarantine branch; matched by name so the digest reads it once it lands.
+const PROBE_QUARANTINED: &str = "monitor.probe.quarantined";
+/// Probe failure facts read per review, newest first; older ones fall outside the digest.
+const PROBE_FACTS_SCAN_MAX: i64 = 1024;
 const MEASUREMENT_KIND: &str = "measurement";
 const SOURCE_FACT_SCAN_DEPTH_MAX: usize = 4;
 const SOURCE_FACT_ROWS_SCAN_MAX: usize = 256;
@@ -70,7 +75,8 @@ pub(crate) fn build(
             .filter(|turn| FAILED_PHASES.iter().any(|phase| turn.phase == phase.as_str()))
             .map(|turn| Failure::Turn { id: turn.id.clone(), role: turn.role.clone() }),
     );
-    failures.extend(refused_effects(db, run, since_seq)?);
+    failures.extend(refused_calls_and_effects(db, run, since_seq)?);
+    failures.extend(probe_failures(db, run, since_seq)?);
     let failures = bound(failures, &mut truncated);
     let pending_approvals = bound(pending_approvals(db, run)?, &mut truncated);
     let monitors = bound(monitors(db, run)?, &mut truncated);
@@ -262,30 +268,69 @@ fn bounded_field(raw: Option<&str>) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-/// Refused effects in the window (SYN-6426, SYN-6430), each with its proposing tool, its typed
-/// error class, its typed stage and bounded cause, and its repeat count over the whole run
-/// (same tool, same class).
-fn refused_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
+/// Use settlement order to distinguish consecutive typed refusals from retries interrupted
+/// by a different call. Count across review checkpoints, then select streaks ending in the window.
+fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
     let mut statement = db.prepare(
-        "WITH refused AS (
-             SELECT r.seq, json_extract(r.payload,'$.effect') AS effect,
-             coalesce(json_extract(r.payload,'$.refusal.code'),json_extract(r.payload,'$.fault')) AS class,
-             json_extract(r.payload,'$.refusal.stage') AS stage,
-             coalesce(json_extract(r.payload,'$.refusal.cause'),json_extract(r.payload,'$.detail')) AS cause,
-             coalesce(
-                 (SELECT nullif(trim(c.name),'') FROM turn_step_calls c
-                  WHERE c.run=r.run AND c.effect_id=json_extract(r.payload,'$.effect')
-                  ORDER BY c.step DESC LIMIT 1),
-                 (SELECT json_extract(p.payload,'$.action') FROM events p
-                  WHERE p.run=r.run AND p.kind=?2 AND json_extract(p.payload,'$.effect')=json_extract(r.payload,'$.effect')
-                  ORDER BY p.seq LIMIT 1)) AS tool
-             FROM events r WHERE r.run=?1 AND r.kind=?3)
-         SELECT a.seq,a.effect,a.tool,a.class,a.stage,a.cause,
-         (SELECT count(*) FROM refused b WHERE b.seq<=a.seq AND b.tool IS a.tool AND b.class IS a.class)
-         FROM refused a WHERE a.seq>?4 ORDER BY a.seq LIMIT ?5",
+        "WITH refused_effects AS (
+             SELECT seq, json_extract(payload,'$.effect') AS effect,
+                    json_extract(payload,'$.refusal.code') AS code,
+                    json_extract(payload,'$.fault') AS fault,
+                    json_extract(payload,'$.refusal.stage') AS stage,
+                    coalesce(json_extract(payload,'$.refusal.cause'),json_extract(payload,'$.detail')) AS cause
+             FROM events WHERE run=?1 AND kind=?2
+         ), settled AS (
+             SELECT e.seq,c.effect_id AS effect,nullif(trim(c.name),'') AS tool,
+                    CASE WHEN json_valid(c.output) THEN c.output END AS output
+             FROM events e JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
+             JOIN turn_step_calls c ON c.run=e.run AND c.turn=m.turn
+                  AND c.step=json_extract(e.payload,'$.step')
+                  AND c.call_id=json_extract(e.payload,'$.call_id')
+             WHERE e.run=?1 AND e.kind=?3
+         ), outcomes AS (
+             SELECT s.seq,s.effect,s.tool,
+                    CASE WHEN json_extract(s.output,'$.status')='refused' THEN
+                        coalesce(
+                            CASE WHEN json_type(s.output,'$.refusal.code')='text'
+                                 THEN nullif(json_extract(s.output,'$.refusal.code'),'') END,
+                            r.code,
+                            CASE WHEN json_type(s.output,'$.code')='text'
+                                 THEN nullif(json_extract(s.output,'$.code'),'') END)
+                    END AS class,
+                    coalesce(CASE WHEN json_type(s.output,'$.refusal.stage')='text'
+                                  THEN json_extract(s.output,'$.refusal.stage') END,r.stage) AS stage,
+                    coalesce(CASE WHEN json_type(s.output,'$.refusal.cause')='text'
+                                  THEN json_extract(s.output,'$.refusal.cause') END,r.cause) AS cause
+             FROM settled s LEFT JOIN refused_effects r ON r.seq=(
+                 SELECT max(seq) FROM refused_effects WHERE effect=s.effect AND seq<s.seq
+             )
+         ), numbered AS (
+             SELECT *,row_number() OVER (ORDER BY seq)
+                      -row_number() OVER (PARTITION BY tool,class ORDER BY seq) AS streak
+             FROM outcomes
+         ), streaks AS (
+             SELECT max(seq) AS seq,count(*) AS repeat FROM numbered
+             WHERE class IS NOT NULL AND tool IS NOT NULL GROUP BY tool,class,streak
+         )
+         SELECT o.seq,o.effect,o.tool,o.class,o.stage,o.cause,s.repeat,o.effect IS NULL
+         FROM streaks s JOIN outcomes o USING(seq) WHERE s.seq>?4
+         UNION ALL
+         SELECT r.seq,r.effect,
+                coalesce(
+                    (SELECT nullif(trim(c.name),'') FROM turn_step_calls c
+                     WHERE c.run=?1 AND c.effect_id=r.effect ORDER BY c.step DESC LIMIT 1),
+                    (SELECT json_extract(p.payload,'$.action') FROM events p
+                     WHERE p.run=?1 AND p.kind=?5 AND json_extract(p.payload,'$.effect')=r.effect
+                     ORDER BY p.seq LIMIT 1)),
+                coalesce(r.code,r.fault),r.stage,r.cause,1,0
+         FROM refused_effects r WHERE r.seq>?4 AND NOT EXISTS (
+             SELECT 1 FROM outcomes o WHERE o.effect=r.effect AND o.seq>r.seq
+                   AND o.class IS NOT NULL AND o.tool IS NOT NULL
+         )
+         ORDER BY 1 LIMIT ?6",
     )?;
     let raw = statement
-        .query_map(params![run, EFFECT_PROPOSED, EFFECT_REFUSED, since, limit()], |r| {
+        .query_map(params![run, EFFECT_REFUSED, crate::turn_steps::TOOL_SETTLED, since, EFFECT_PROPOSED, limit()], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -294,21 +339,120 @@ fn refused_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, u64>(6)?,
+                r.get::<_, bool>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(raw
         .into_iter()
-        .map(|(seq, effect, tool, class, stage, cause, repeat)| Failure::Effect {
-            seq,
-            effect: bounded_field(effect.as_deref()),
-            tool: bounded_field(tool.as_deref()),
-            error_class: bounded_field(class.as_deref()),
-            stage: bounded_field(stage.as_deref()),
-            cause: bounded_field(cause.as_deref()),
-            repeat,
+        .map(|(seq, effect, tool, class, stage, cause, repeat, immediate)| {
+            let tool = bounded_field(tool.as_deref());
+            let error_class = bounded_field(class.as_deref());
+            let stage = bounded_field(stage.as_deref());
+            let cause = bounded_field(cause.as_deref());
+            if immediate {
+                Failure::Tool {
+                    seq, tool, error_class, stage, cause, repeat,
+                }
+            } else {
+                Failure::Effect {
+                    seq, effect: bounded_field(effect.as_deref()), tool, error_class, stage, cause, repeat,
+                }
+            }
         })
         .collect())
+}
+
+/// One window row of a probe failure fact, with the fields both fact kinds carry.
+struct ProbeFact {
+    seq: i64,
+    quarantined: bool,
+    monitor: String,
+    code: Option<String>,
+    exit_code: Option<i64>,
+    stderr: Option<String>,
+}
+
+/// Probe refusals and quarantines in the window, one row per (monitor, code) that repeated
+/// [`PROBE_REPEAT_MIN`] times or was quarantined, ordered by latest `seq` (SYN-6707).
+fn probe_failures(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
+    let mut groups: Vec<Failure> = Vec::new();
+    for fact in probe_facts(db, run, since)? {
+        let found = groups.iter_mut().find(|row| {
+            matches!(row, Failure::Probe { monitor, code, .. } if *monitor == fact.monitor && *code == fact.code)
+        });
+        match found {
+            Some(Failure::Probe { seq, exit_code, stderr, quarantined, repeat, .. }) => {
+                *seq = fact.seq;
+                if !fact.quarantined {
+                    *repeat = repeat.saturating_add(1);
+                }
+                *quarantined |= fact.quarantined;
+                if fact.exit_code.is_some() {
+                    *exit_code = fact.exit_code;
+                }
+                if fact.stderr.is_some() {
+                    *stderr = fact.stderr;
+                }
+            }
+            _ => groups.push(Failure::Probe {
+                seq: fact.seq,
+                monitor: fact.monitor,
+                code: fact.code,
+                exit_code: fact.exit_code,
+                stderr: fact.stderr,
+                quarantined: fact.quarantined,
+                repeat: 1,
+            }),
+        }
+    }
+    groups.retain(|row| matches!(row, Failure::Probe { repeat, quarantined, .. } if *quarantined || *repeat >= PROBE_REPEAT_MIN));
+    groups.sort_by_key(|row| match row {
+        Failure::Probe { seq, .. } => *seq,
+        _ => 0,
+    });
+    Ok(groups)
+}
+
+fn probe_facts(db: &Connection, run: &str, since: i64) -> Result<Vec<ProbeFact>> {
+    let mut statement = db.prepare(
+        "SELECT seq,kind,
+         coalesce(json_extract(payload,'$.monitor_id'),json_extract(payload,'$.monitor'),json_extract(payload,'$.id')),
+         coalesce(json_extract(payload,'$.error.code'),json_extract(payload,'$.failure.code')),
+         coalesce(json_extract(payload,'$.error.exit_code'),json_extract(payload,'$.failure.exit_code')),
+         coalesce(json_extract(payload,'$.error.stderr_preview'),json_extract(payload,'$.failure.stderr_tail[#-1]'),
+                  json_extract(payload,'$.error.cause'))
+         FROM events WHERE run=?1 AND kind IN (?2,?3) AND seq>?4 ORDER BY seq DESC LIMIT ?5",
+    )?;
+    let mut rows = statement
+        .query_map(params![run, PROBE_REFUSED, PROBE_QUARANTINED, since, PROBE_FACTS_SCAN_MAX], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+    Ok(rows
+        .into_iter()
+        .map(|(seq, kind, monitor, code, exit_code, stderr)| ProbeFact {
+            seq,
+            quarantined: kind == PROBE_QUARANTINED,
+            monitor: bounded_field(monitor.as_deref()).unwrap_or_default(),
+            code: bounded_field(code.as_deref()),
+            exit_code,
+            stderr: last_line(stderr.as_deref()),
+        })
+        .collect())
+}
+
+/// The last non-blank line of `text`, bounded.
+fn last_line(text: Option<&str>) -> Option<String> {
+    bounded_field(text?.lines().rev().find(|line| !line.trim().is_empty()))
 }
 
 fn pending_approvals(db: &Connection, run: &str) -> Result<Vec<PendingApproval>> {

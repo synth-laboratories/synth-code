@@ -513,17 +513,18 @@ fn summed_usage(
     Ok(summed_usage_iter(steps.iter().filter_map(|step| step.usage.as_ref()))?.0)
 }
 
-/// Availability marker for provider usage on the failed attempt itself.
+/// Whether the failed attempt itself has a measured receipt in the step aggregate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FailedAttemptUsage {
     Unavailable,
+    RetainedInCompletedSteps,
 }
 
 /// Aggregated measured usage and reported charges from stepped-turn steps answered prior to
 /// failure. Missing token counts or charges stay `None` (`null`) and are never coerced to zero.
-/// The failed attempt is excluded and marked explicitly via `unobserved_attempt` and
-/// `failed_attempt_usage`.
+/// An unreceipted failed attempt is excluded and marked explicitly via
+/// `unobserved_attempt` and `failed_attempt_usage`.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CompletedStepUsage {
     pub(crate) step_count: usize,
@@ -553,6 +554,8 @@ struct StoredStepReceipt {
     usage: Option<crate::provider_receipt::ProviderUsage>,
     #[serde(default)]
     pricing: Option<ReportedPricing>,
+    #[serde(default)]
+    disposition: Option<crate::step_receipt::StepDisposition>,
 }
 
 #[derive(Deserialize)]
@@ -684,6 +687,7 @@ fn completed_step_usage(
     tx: &Transaction<'_>,
     run: &str,
     turn: &str,
+    observed_failed_response: Option<&str>,
 ) -> Result<Option<CompletedStepUsage>> {
     use crate::provider_receipt::Wire;
     use crate::turn_steps::StepState;
@@ -700,6 +704,7 @@ fn completed_step_usage(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
+        ensure!(observed_failed_response.is_none(), "completed_empty_failure_receipt_missing");
         return Ok(None);
     }
     let mut steps = Vec::with_capacity(rows.len());
@@ -753,6 +758,16 @@ fn completed_step_usage(
     }
     let (usage_wire, measured_usage_steps) =
         summed_usage_iter(receipts.iter().filter_map(|receipt| receipt.usage.as_ref()))?;
+    if let Some(response_id) = observed_failed_response {
+        ensure!(
+            receipts.last().is_some_and(|receipt| {
+                receipt.turn == response_id
+                    && receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty)
+                    && receipt.usage.is_some()
+            }),
+            "completed_empty_failure_receipt_mismatch"
+        );
+    }
     let usage = match usage_wire {
         Wire::Value(value) => Some(value),
         Wire::Absent | Wire::Null => None,
@@ -781,8 +796,12 @@ fn completed_step_usage(
         reported_cost,
         currency: currency_code,
         measured_cost_steps,
-        unobserved_attempt: true,
-        failed_attempt_usage: FailedAttemptUsage::Unavailable,
+        unobserved_attempt: observed_failed_response.is_none(),
+        failed_attempt_usage: if observed_failed_response.is_some() {
+            FailedAttemptUsage::RetainedInCompletedSteps
+        } else {
+            FailedAttemptUsage::Unavailable
+        },
     }))
 }
 
@@ -1292,9 +1311,14 @@ fn finish_inner(
         if upstream_acceptance == UpstreamAcceptance::Unknown {
             fault.in_doubt = true;
         }
+        let observed_failed_response = if code == FaultCode::EmptyStepOutputRecoveryExhausted {
+            Some(fault.detail.shoal_response_id.as_deref().context("completed_empty_failure_identity_missing")?)
+        } else {
+            None
+        };
         let step_usage = match step_usage_read {
-            StepUsageRead::Required => completed_step_usage(&tx, run, id)?,
-            StepUsageRead::UnavailableIfUnreadable => match completed_step_usage(&tx, run, id) {
+            StepUsageRead::Required => completed_step_usage(&tx, run, id, observed_failed_response)?,
+            StepUsageRead::UnavailableIfUnreadable => match completed_step_usage(&tx, run, id, observed_failed_response) {
                 Ok(usage) => usage,
                 Err(_) => None,
             },
@@ -1898,6 +1922,41 @@ mod stepped_usage_tests {
         assert_eq!(result.outcome, FailedTurnOutcome::Refused);
         assert_eq!(result.upstream_acceptance, UpstreamAcceptance::NotAccepted);
         assert!(!result.fault.in_doubt);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn completed_empty_exhaustion_settles_failed_with_both_measured_receipts() -> Result<()> {
+        let run = "completed-empty-accounting";
+        let turn = "turn-completed-empty";
+        let (mut db, dir) = open_turn_fixture(run, turn)?;
+        for (step, id) in [(0, "resp_first"), (1, "resp_second")] {
+            let receipt = format!(
+                r#"{{"turn":"{id}","shoal_receipt_id":"rcpt_{step}","disposition":"completed_empty","usage":{{"input_tokens":20,"output_tokens":1,"total_tokens":21,"output_tokens_details":{{"reasoning_tokens":1}}}},"pricing":{{"charge":"0.25","currency":"USD"}}}}"#
+            );
+            insert_closed_step(&db, run, turn, step, 11 + i64::from(step) * 2, &receipt)?;
+        }
+        let mut fault = EngineFault::new(
+            "temper", Stage::Provider, FaultCode::EmptyStepOutputRecoveryExhausted,
+            "completed empty again", FaultIds::turn(run, turn),
+        );
+        fault.detail.shoal_response_id = Some("resp_second".to_owned());
+        finish(&mut db, run, turn, AdapterOutcome::failure(fault))?;
+        let (result, finished) = read_settled(&db, run, turn)?;
+        ensure!(result.outcome == FailedTurnOutcome::Failed && finished.outcome.kind == "failed");
+        ensure!(result.upstream_acceptance == UpstreamAcceptance::Accepted);
+        ensure!(finished.upstream_acceptance == UpstreamAcceptance::Accepted);
+        ensure!(!result.fault.in_doubt);
+        for summary in [result.completed_step_usage, finished.completed_step_usage] {
+            let summary = summary.context("completed_empty_usage_missing")?;
+            ensure!(summary.step_count == 2 && summary.measured_usage_steps == 2);
+            ensure!(summary.response_ids == ["resp_first", "resp_second"]);
+            ensure!(summary.usage.context("usage_missing")?.total_tokens == 42);
+            ensure!(summary.measured_cost_steps == 2 && summary.reported_cost.as_deref() == Some("0.50"));
+            ensure!(!summary.unobserved_attempt && summary.failed_attempt_usage == FailedAttemptUsage::RetainedInCompletedSteps);
+        }
         drop(db);
         std::fs::remove_dir_all(dir)?;
         Ok(())

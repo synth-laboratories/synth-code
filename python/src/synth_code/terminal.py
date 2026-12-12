@@ -27,6 +27,7 @@ from .commands import (
     Cancel,
     Dock,
     Failed,
+    Feedback,
     FollowLink,
     Layout,
     Link,
@@ -41,6 +42,7 @@ from .commands import (
     SwitchRun,
     View,
     Withdraw,
+    WorkflowInspection,
 )
 from .composer_delivery import ComposerDelivery, DraftRevision
 from .composer_failed import FailedAction, NoFailedInput, act_on_oldest, failed_hint
@@ -229,6 +231,8 @@ def _run_terminal(
     # exact text, sending it reuses the input's id (`DraftRevision.RESEND`).
     restored_input = None
     pending = None
+    pending_feedback = None
+    feedback_attempt = None
     active_mode: UiMode = None
     completion_draft = None
     completion_index = 0
@@ -254,6 +258,7 @@ def _run_terminal(
         commands.append({"seq": journal.cursor, "kind": "terminal.command", "payload": payload})
 
     def store_view():
+        retain_draft = slash.retain_draft(draft)
         save(
             {
                 "commands": commands,
@@ -261,8 +266,8 @@ def _run_terminal(
                 "seen_findings": panels.seen,
                 "agent_ui": agent_ui,
                 "notify": ux.notifier.mode.value,
-                "draft": draft,
-                "caret": caret,
+                "draft": draft if retain_draft else "",
+                "caret": caret if retain_draft else 0,
                 "event": selected,
                 "trace": trace,
                 "offset": offset,
@@ -415,6 +420,20 @@ def _run_terminal(
                 overlay, overlay_command, detail_offset = result_overlay, pending_command, 0
             pending = None
             pending_command = ""
+        if pending_feedback is not None and pending_feedback.done():
+            feedback = require_feature(Feature.FEEDBACK)
+            try:
+                receipt = pending_feedback.result()
+            except feedback.FeedbackError as error:
+                status = str(error)
+                if not error.uncertain:
+                    feedback_attempt = None
+            except Exception as error:  # noqa: BLE001 -- Keep the composer usable on a worker failure.
+                status = f"Feedback failed: {error}"
+            else:
+                status = f"Feedback sent · {receipt['report_id']}"
+                feedback_attempt = None
+            pending_feedback = None
         win_size = inp.window_size()
         if win_size is not None and win_size != screen.getmaxyx():
             curses.resize_term(win_size[0], win_size[1])
@@ -603,7 +622,7 @@ def _run_terminal(
             side_offset=panels.offset if panels.group else 0,
             roster=panels.roster_rows(panes.side_width, side_models)
             if panes.side_start is not None and not panels.group and ui_clear else (),
-            panel_title=panels.title() if panels.group else "Views",
+            panel_title=panels.title(width=panes.side_width) if panels.group else "Views",
             mounted_inline=mounted_inline,
 
             panel_group=panels.group,
@@ -798,7 +817,7 @@ def _run_terminal(
                     if active_mode is None and not panels.focused
                     else []
                 )
-            if key == curses.KEY_F6 and active_mode is None:
+            if curses.KEY_F6 == key and active_mode is None:
                 if selected and pending is None and client.viewer is None and feature_available(Feature.REVIEW_WORKFLOW):
                     from .workflow_explain import native_review_overlay
 
@@ -938,7 +957,7 @@ def _run_terminal(
                         status = hint or status
                         continue
             if key in (2, curses.KEY_F2, curses.KEY_F3) and side_agents_available(client.edition, pack()):
-                group = "subagents" if key == curses.KEY_F3 else "side"
+                group = "subagents" if curses.KEY_F3 == key else "side"
                 panels.open(
                     None if panels.group == group else group, finding=group == "side"
                 )
@@ -1038,7 +1057,20 @@ def _run_terminal(
                     else:
                         command = slash.resolve(draft, client.edition, pack())
                         result = slash.dispatch(command, client)
-                        if command.name == "workflow" and isinstance(result, Overlay):
+                        if isinstance(result, Feedback):
+                            if pending_feedback is not None:
+                                status = "Feedback is already sending"
+                                continue
+                            if feedback_attempt is None or result.message != feedback_attempt[0]:
+                                feedback_attempt = (result.message, uuid4())
+                            feedback = require_feature(Feature.FEEDBACK)
+                            pending_feedback = submit_waking(feedback.submit, *feedback_attempt)
+                            status = "Sending feedback…"
+                            draft, caret, operation = "", 0, uuid4().hex
+                            input_history.reset()
+                            restored_input = None
+                            continue
+                        if isinstance(result, WorkflowInspection):
                             last_workflow_inspection = result.text
                         if result is Action.DETACH:
                             remember_command()

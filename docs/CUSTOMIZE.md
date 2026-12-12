@@ -31,7 +31,7 @@ Place `AGENTS.md` in your workspace root (or any ancestor directory up to `~`).
 
 Both subscription providers are first-class in v0.0.4:
 
-- **Synth (Inkling):** `/login synth` (or `/login synth device`, and `synth-code login --device --with-inkling --ceiling-micros 1000000` on the CLI).
+- **Synth (Inkling):** `/login synth` (or `/login synth device`, and `synth-code login` on the CLI).
 - **ChatGPT / Codex (GPT):** `/login codex`.
 - **Check auth state:** `/login status` or `synth-code account`.
 

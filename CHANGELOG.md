@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.5 (2026-12-11)
+
+- Sign in with `synth-code login`. Synth checks eligibility and enforces included usage on the server. `synth-code account` shows your plan and reported usage.
+- Agents can run approved workspace commands and read the results. Failed probes report the failure, and agents can request approval to restore their own edits.
+- The Manager focuses its messages on actionable problems. The Advisor can wake when a measurement finishes and read the result.
+- Synth records successful Synth Code account sign-ins. Package download counts come from aggregate PyPI statistics.
+
 ## 0.0.4 (2026-12-10)
 
 Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
@@ -13,7 +20,7 @@ Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 4
 
 - Added **`tracepress`**, **`dspy`**, and **`gepa-ai`** (with pure-Python `synth_code.gepa_ai_state` and `synth_code.gepa_ai_trace` producer helpers) to the public export alongside `containers`, `core`, `glyph`, `harbor`, `hillclimb`, `jobs`, `pressure`, `subagents`, and `tanha`.
 - TracePress raw-journal normalization now inspects nested `source.fact` verification rows (including `heldout-verification` and `row_identity`-indexed measurements) to catch omitted `candidate_reward` entries, explicit row errors, and paired reward regressions with exact `open-step` references and exemptions for complete or in-progress rows.
-- Removed the unused beta-only `build_lane` permission from Hillclimb's exported `plugin.toml`.
+- Removed the unused beta-only build lane permission from Hillclimb's exported `plugin.toml`.
 
 ### Memory, research records, walkthroughs, and hosted artifacts
 

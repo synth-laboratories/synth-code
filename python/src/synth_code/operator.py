@@ -32,6 +32,26 @@ def format_preview(data):
     return f"{data['phase']} · {data['digest']}\n" + "\n".join(diff)
 
 
+def _command_log(client, arguments: str) -> str:
+    if client.viewer is not None:
+        raise ValueError("Command logs are available to the run owner")
+    words = arguments.split()
+    if not words:
+        raise ValueError("Usage: /command-log JOB [stdout|stderr] [OFFSET]")
+    job, *parameters = words
+    stream = parameters.pop(0) if parameters and parameters[0] in {"stdout", "stderr"} else None
+    if len(parameters) > 1 or parameters and not (parameters[0].isascii() and parameters[0].isdecimal()):
+        raise ValueError("Usage: /command-log JOB [stdout|stderr] [OFFSET]")
+    offset = int(parameters[0]) if parameters else 0
+    page = client.send("command_log", job=job, stream=stream, offset=offset)
+    if page["text"] is None:
+        return "Command log unavailable"
+    label = f"Command {page['stream']} · {page['offset']} / {page['bytes']} B"
+    if page["next_offset"] is not None:
+        label += f" · Next {page['next_offset']}"
+    return f"{label}\n{page['text']}"
+
+
 def operator(client, workspace, command, identity=None):
     identity = identity or uuid4().hex
     verb, _, rest = command.partition(" ")
@@ -65,6 +85,8 @@ def operator(client, workspace, command, identity=None):
         )
     if verb == "review":
         return preview(client, rest)
+    if verb == "command-log":
+        return _command_log(client, rest)
     if verb in ("approve", "deny"):
         # Every form resolves through the pending queue and re-checks the digest the owner saw;
         # the policy effect is `/approve policy DIGEST` like any other.

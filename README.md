@@ -14,19 +14,27 @@ later, install with uv and sign in:
 
 ```sh
 uv tool install synth-code
-synth-code login --device --with-inkling --ceiling-micros 1000000
+synth-code login
 synth-code --workspace "$PWD"
 ```
 
-The device flow opens a bounded Inkling session (the example sets a $1.00 cap;
-omitting `--ceiling-micros` uses the $0.05 CLI default). You can also sign in
+`synth-code login` signs you in to Synth in your browser and sets up Inkling
+(add `--device` to use a device code instead). You can also sign in
 to ChatGPT inside the app with `/login codex` and assign providers with
 `/providers set synth|codex core|side|both`. See the
 [install guide](docs/INSTALL.md) for account and platform details.
 
-Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 404. Use `synth-code side-agents off` to continue with Core.
+## Privacy
 
-## What ships in 0.0.4
+<!-- model-privacy:begin (generated from python/synth_code/model_privacy.py) -->
+
+**Inkling 2 Mini**. Shoal keeps Free-plan prompts and outputs temporarily in memory. Served by Synth or Prime Intellect via OpenRouter. Shoal requests zero retention and no data collection on OpenRouter. OpenRouter's policy and exceptions apply. [OpenRouter retention policy](https://openrouter.ai/docs/guides/features/zdr) (read 2026-12-11).
+
+Shoal may retain usage metadata. Synth Code saves run history locally.
+
+<!-- model-privacy:end -->
+
+## What ships in 0.0.5
 
 - **Default-on side agents** with Manager, Advisor, and Visualizer running next
   to Core under your approvals, plus `synth-code side-agents on|off|status` and

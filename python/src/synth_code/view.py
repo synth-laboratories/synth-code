@@ -342,8 +342,8 @@ class InputDecoder:
         if stroke in ("\x03", 3):
             self.esc_buf = ""
             return [(InputEventKind.INTERRUPT, 0)]
-        if timed_out := self.on_timeout(now):
-            return [(timed_out, 0), *self.feed(stroke, now)]
+        # Only a poll with no ready bytes can establish input idleness.
+        # A redraw may delay processing the rest of an already queued escape sequence.
         if self.esc_buf:
             if not isinstance(stroke, str):
                 bare_esc = self.esc_buf == "\x1b"
@@ -1053,9 +1053,18 @@ def workspace_view(state: Path, run: str, name: str | None):
 
 def label(event):
     from .file_edit_facts import is_file_edit
+    from .side_quiet import ACTED_OUTCOME, SIDE_OUTCOME_KIND, is_quiet_side_message
     from .slash import public_role
 
     payload = event["payload"]
+    if event["kind"] == SIDE_OUTCOME_KIND and payload.get("outcome") == ACTED_OUTCOME:
+        recap = payload.get("recap") or {}
+        text = recap.get("text") or f"Stored recap · {recap.get('text_ref', {}).get('bytes', 0)} bytes"
+        return f"{public_role(payload['role'])}  acted · {text}"
+    if event["kind"] == SIDE_OUTCOME_KIND or (
+        event["kind"] == "message.completed" and is_quiet_side_message(payload)
+    ):
+        return f"{public_role(payload['role'])}  quiet check"
     if event["kind"] == "message.completed":
         text = payload.get("text")
         if text is None:

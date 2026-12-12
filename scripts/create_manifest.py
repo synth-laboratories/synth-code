@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 
 if __package__:
@@ -28,12 +29,17 @@ def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict
     head, tree = git(public_source, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     verifier.require(head == public_commit, "Public checkout differs from the pinned commit")
     verifier.require(not git(public_source, "status", "--porcelain"), "Public checkout contains changes")
-    git(public_source, "cat-file", "-e", f"{head}:{verifier.EXPORT_PYPROJECT}")
+    project = tomllib.loads(git(public_source, "show", f"{head}:{verifier.EXPORT_PYPROJECT}")).get("project")
+    verifier.require(isinstance(project, dict), "Public source is missing the project table")
+    verifier.require(project.get("name") == verifier.PROJECT, "Public source project name differs from release")
+    declared_version = project.get("version")
+    verifier.require(isinstance(declared_version, str), "Public source is missing a string project version")
+    version = verifier.release_version(declared_version, verifier.Channel.STABLE)
     verifier.require(runtimes.keys() == verifier.RELEASE_PLATFORMS.keys(), "Runtime platform set differs from release")
 
     wheels = []
     for platform, native_platform in sorted(verifier.RELEASE_PLATFORMS.items()):
-        filename = verifier.wheel_filename(platform)
+        filename = verifier.wheel_filename(platform, version)
         wheels.append({
             "filename": filename,
             "native_platform": native_platform,
@@ -45,14 +51,14 @@ def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict
     manifest = {
         "schema": verifier.SCHEMA,
         "project": verifier.PROJECT,
-        "version": verifier.VERSION,
+        "version": version,
         "repository": verifier.REPOSITORY,
         "public_commit": head,
         "public_tree": tree,
         "wheels": wheels,
     }
     raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
-    verifier.verify_assets(assets, raw, export_tree=public_source)
+    verifier.verify_assets(assets, raw, export_tree=public_source, version=version)
     verifier.verify_checked_out(public_source, manifest)
     # Link the verified document into place without overwriting an existing manifest.
     destination = assets / "publish-manifest.json"

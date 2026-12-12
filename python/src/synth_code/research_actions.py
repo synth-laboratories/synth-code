@@ -30,6 +30,7 @@ from synth_code_plugins._sdk.public_adapter import owner
 
 from . import craftax_host, plugin_commands
 from .client import Client, Rejected
+from .edition import Feature, feature_available
 from .history import events
 from .limits import LIMITS
 from .research_events import research_event
@@ -816,6 +817,8 @@ def _deliver(
             if "review" in intent:
                 result["review"] = intent["review"]
         elif (pack, verb) == ("workspace", "compare"):
+            if not feature_available(Feature.REVIEW_WORKFLOW):
+                raise BackendRefused("edition_unavailable", "compare", "review_workflow is unavailable")
             from .native_workspace_comparison import launch
 
             result = launch(client, workspace, effect, operation, args)

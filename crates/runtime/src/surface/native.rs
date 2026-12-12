@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use super::schema::{
-    JsonType::{Integer, Object, String as Text},
+    JsonType::{Array, Boolean, Integer, Number, Object, String as Text},
     PluginData, Schema,
 };
 use super::source::{NativeFact, Registration, ensure_registered, record_native, registered_dialect};
@@ -14,6 +14,8 @@ use crate::run_facts::{ActorRef, CauseRef};
 
 pub(crate) const CONSTRAINT: &str = "tanha.constraint.recorded";
 pub(crate) const PAIRED_GRADE: &str = "experiment.paired_grade.recorded";
+/// SYN-6714: one measurement Core ran and recorded with `grade_record`.
+pub(crate) const MEASUREMENT_GRADE: &str = "experiment.measurement.recorded";
 pub(crate) const RECOMMENDATION: &str = "research.recommendation.recorded";
 pub(crate) const POLICY_SELECTED: &str = "research.policy.selected";
 pub(crate) const PANEL_REVISED: &str = "research.panel.revised";
@@ -280,6 +282,17 @@ fn catalog(kind: &str) -> Result<(&'static str, &'static str, BTreeMap<String, S
                 (
                     PAIRED_GRADE.into(),
                     Schema::object(&[("id", Text), ("pair", Object), ("profile", Text)]),
+                ),
+                (
+                    MEASUREMENT_GRADE.into(),
+                    Schema::object(&[
+                        ("metric", Text),
+                        ("value", Number),
+                        ("higher_is_better", Boolean),
+                        ("seeds", Array),
+                        ("candidate", Text),
+                        ("job", Text),
+                    ]),
                 ),
             ]),
         ),

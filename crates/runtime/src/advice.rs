@@ -14,6 +14,7 @@ pub(crate) mod delivery;
 mod evidence;
 pub(crate) mod facts;
 pub(crate) mod jobs;
+pub(crate) mod measurements;
 
 pub(crate) use evidence::Cohort;
 use evidence::{GradeEvidence, PairIdentity, ProviderReply, Wake};
@@ -94,9 +95,9 @@ pub(crate) fn comparison_key(
             "SELECT ?5 || CASE kind WHEN ?4 THEN json_array(?3,coalesce(json_extract(payload,'$.constraint'),cause), \
                json_extract(payload,'$.pair.baseline_hash'),json_extract(payload,'$.pair.candidate_hash'), \
                json_extract(payload,'$.pair.metric'),json_extract(payload,'$.pair.split')) \
-               ELSE json_array(?3,'hillclimb',seq) END \
-             FROM native_domain_events WHERE run=?1 AND seq=?2 AND kind IN (?4,?6)",
-            params![run, grade, rev, native::PAIRED_GRADE, COMPARISON_KEY_PREFIX, crate::wakes::condition::HILLCLIMB_GRADE],
+               WHEN ?6 THEN json_array(?3,'hillclimb',seq) ELSE json_array(?3,kind,seq) END \
+             FROM native_domain_events WHERE run=?1 AND seq=?2 AND kind IN (?4,?6,?7)",
+            params![run, grade, rev, native::PAIRED_GRADE, COMPARISON_KEY_PREFIX, crate::wakes::condition::HILLCLIMB_GRADE, native::MEASUREMENT_GRADE],
             |r| r.get(0),
         )
         .optional()?)
@@ -212,6 +213,9 @@ pub fn wake_delivery(
             .required(Some(run), "wake_turn_identity_matches")
             .with_turn(id)
     );
+    if let Some(comparison) = woken.measurements {
+        return Ok((format!("{context} Committed command measurements for this review: {}. Compare the two measured candidates with the baseline on the recorded seeds. Say whether either is ready for promotion, cite the measurement sequences and job receipts, and state which held-out evidence is missing.{ask}", serde_json::to_string(&comparison)?), None));
+    }
     if woken.intent.is_some() {
         ensure!(
             tx.query_row(
