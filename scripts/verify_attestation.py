@@ -12,8 +12,8 @@ from pypi_attestations import Attestation, Distribution, Provenance
 from sigstore.verify import policy
 from verify_publish import (
     PROJECT,
+    Channel,
     REPOSITORY,
-    VERSION,
     bounded_file,
     require,
     verify,
@@ -31,12 +31,12 @@ PUBLISHER = {
 LIMIT = 1024 * 1024
 
 
-def registry_signature(provenance: dict, local: dict) -> dict:
+def registry_signature(provenance: dict, local: dict, publisher: dict = PUBLISHER) -> dict:
     Provenance.model_validate(provenance)
     require(provenance["version"] == 1, "Unexpected provenance API version")
     bundles = provenance["attestation_bundles"]
     require(
-        len(bundles) == 1 and bundles[0]["publisher"] == PUBLISHER,
+        len(bundles) == 1 and bundles[0]["publisher"] == publisher,
         "Unexpected PyPI publisher identity",
     )
     attestations = bundles[0]["attestations"]
@@ -51,7 +51,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--tag")
+    parser.add_argument("--version", help="Required for nightly. Stable defaults to the version in --tag.")
+    parser.add_argument("--channel", type=Channel, choices=list(Channel), default=Channel.STABLE)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--repository-id", required=True)
     parser.add_argument("--registry", action="store_true")
@@ -59,15 +61,23 @@ def main() -> None:
     require(
         re.fullmatch(r"[1-9][0-9]*", args.repository_id), "Invalid GitHub repository ID"
     )
-    manifest = verify(args.assets, args.tag, args.manifest_sha256, repo=args.repo)
+    manifest = verify(
+        args.assets, args.tag, args.manifest_sha256, repo=args.repo,
+        version=args.version, channel=args.channel,
+    )
+    version = manifest["version"]
+    nightly = args.channel is Channel.NIGHTLY
+    branch = "refs/heads/nightly" if nightly else "refs/heads/main"
+    publisher = PUBLISHER | ({"workflow": "nightly.yml", "environment": "pypi-nightly"} if nightly else {})
+    identity_uri = f"https://github.com/{REPOSITORY}/.github/workflows/{publisher['workflow']}@{branch}"
     identity = policy.AllOf(
         [
             policy.OIDCIssuerV2("https://token.actions.githubusercontent.com"),
-            policy.Identity(identity=IDENTITY),
+            policy.Identity(identity=identity_uri),
             policy.OIDCSourceRepositoryURI(f"https://github.com/{REPOSITORY}"),
             policy.OIDCSourceRepositoryIdentifier(args.repository_id),
-            policy.OIDCSourceRepositoryRef("refs/heads/main"),
-            policy.OIDCBuildConfigURI(IDENTITY),
+            policy.OIDCSourceRepositoryRef(branch),
+            policy.OIDCBuildConfigURI(identity_uri),
         ]
     )
     for listed in manifest["wheels"]:
@@ -75,11 +85,11 @@ def main() -> None:
         local = json.loads(bounded_file(args.assets / f"{filename}.publish.attestation", LIMIT))
         attestation = local
         if args.registry:
-            endpoint = f"https://pypi.org/integrity/{PROJECT}/{VERSION}/{filename}/provenance"
+            endpoint = f"https://pypi.org/integrity/{PROJECT}/{version}/{filename}/provenance"
             with urllib.request.urlopen(endpoint, timeout=30) as response:
                 raw = response.read(LIMIT + 1)
             require(len(raw) <= LIMIT, "PyPI provenance exceeds its size limit")
-            attestation = registry_signature(json.loads(raw), local)
+            attestation = registry_signature(json.loads(raw), local, publisher)
             with (args.assets / f"{filename}.registry-provenance.json").open("xb") as stream:
                 stream.write(raw)
         predicate, body = Attestation.model_validate(attestation).verify(
@@ -95,7 +105,7 @@ def main() -> None:
                 "verified": True,
                 "registry": args.registry,
                 "repository_id": args.repository_id,
-                "publisher": PUBLISHER,
+                "publisher": publisher,
                 "wheel_sha256": {w["filename"]: w["sha256"] for w in manifest["wheels"]},
             },
             sort_keys=True,

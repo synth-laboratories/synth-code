@@ -16,7 +16,7 @@ yes=false
 for argument in "$@"; do
     case "$argument" in
         --yes) yes=true ;;
-        --no-modify-path | --version | --version=*) ;;
+        --no-modify-path | --version | --version=* | --channel | --channel=*) ;;
         -*) fail invalid_install_option ;;
     esac
 done

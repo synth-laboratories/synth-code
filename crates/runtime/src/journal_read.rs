@@ -31,6 +31,7 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::Read { .. }
                 | Command::Trace { .. }
                 | Command::Preview { .. }
+                | Command::CommandLog { .. }
         )
 }
 
@@ -175,6 +176,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 db, run, after, 100,
             )?));
         }
+        Command::CommandLog { job, stream, offset } => {
+            return CommandReply::encoded(&crate::command_result::owner_log(db, run, &job, stream, offset)?);
+        }
         Command::Preview { effect } => {
             let (name, content, digest, phase, cursor): (String, String, String, String, u64) = db
                 .query_row(
@@ -226,13 +230,9 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 }
                 None => (None, None),
             };
-            let restore_sha256 = if action.as_deref() == Some("replace") && db.query_row(
-                r#"SELECT EXISTS(SELECT 1 FROM effects e JOIN file_actions f USING(run,id)
-                   WHERE e.run=?1 AND e.id<>?2 AND e.name=?3 AND e.body=?4 AND e.phase='succeeded'
-                     AND f.action IN ('"create"','"replace"'))"#,
-                params![run, effect, name, content],
-                |row| row.get::<_, bool>(0),
-            )? {
+            let restore_sha256 = if action.as_deref() == Some("replace")
+                && crate::file_restore::is_restorable(db, run, &effect, &name, &content)?
+            {
                 Some(format!("{:x}", Sha256::digest(content.as_bytes())))
             } else {
                 None

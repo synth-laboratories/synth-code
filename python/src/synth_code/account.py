@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from enum import StrEnum
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any
 
 from . import edition
-from .account_http import AdapterCode, AdapterError, api
+from .account_http import AdapterCode, AdapterError, FreeUsageRefusal, api
+from .account_summary import free_usage_resumes_at, local_time_text, parse_instant
 from .edition import beta_env
 from .limits import LIMITS
 
@@ -20,13 +22,14 @@ if TYPE_CHECKING:
     from .synth_authority import SynthAuthority
 
 __all__ = [
+    "DEFAULT_INFERENCE_CEILING_MICROS",
     "PRODUCTION",
     "SDK_REDIRECT_VARIABLES",
     "USAGE_PERIODS",
     "AccountPayloadError",
     "AccountPrincipal",
     "AccountReceipt",
-    "BrowserLoginRequiresTTY",
+    "LoginPorts",
     "account_receipt",
     "account_status",
     "account_usage",
@@ -46,16 +49,11 @@ _RETIRED_TOP_LEVEL_FIELDS = frozenset({"org_id", "plan"})
 _PRINCIPAL_STRING_FIELDS = ("email", "user_id", "credential_kind", "principal_class")
 _PRINCIPAL_LIST_FIELDS = ("scopes", "permissions")
 
-
 CREDENTIAL_UNAVAILABLE = "customer_credential_unavailable"
 
 
 def _credential_unavailable(detail: str) -> AdapterError:
     return AdapterError(AdapterCode(CREDENTIAL_UNAVAILABLE, detail), uncertain=False)
-
-
-class BrowserLoginRequiresTTY(ValueError):
-    """Browser sign-in needs an interactive caller to complete OAuth consent."""
 
 
 class InvalidInferenceConsent(ValueError):
@@ -275,11 +273,13 @@ def customer() -> tuple[str, str]:
         from synth_ai.errors import SynthError
     except ImportError as error:
         raise AdapterError("customer_sdk_unavailable", uncertain=False) from error
-    from .synth_authority import AuthorityRefused
+    from .synth_authority import AuthorityRefusal, AuthorityRefused
 
     try:
         base, token = authority().credentials()
     except AuthorityRefused as error:
+        if error.code is AuthorityRefusal.CREDENTIAL_STORE_BUSY:
+            raise AdapterError(error.code.value, uncertain=False) from error
         raise _credential_unavailable(error.code.value) from error
     except SynthError as error:
         raise _credential_unavailable("sdk") from error
@@ -299,7 +299,6 @@ def account_receipt(base: str, token: str) -> dict[str, Any]:
     if expected and receipt.org_id != expected:
         raise AdapterError("account_org_mismatch", uncertain=False)
     return receipt.to_dict()
-
 
 
 def local_status() -> dict[str, Any]:
@@ -527,6 +526,13 @@ def account_status(
                 sdk, period=period, include_records=include_records, cursor=cursor, bounds=bounds
             )
         )
+        if result["usage_state"] == "ok":
+            from synth_ai.errors import SynthError
+
+            try:
+                result["auto_reload"] = {"enabled": sdk.billing.auto_reload().enabled}
+            except SynthError as error:
+                result["auto_reload_error"] = error.code
     result.update(authenticated=result["usage_state"] != "signed_out", account=receipt)
     return result
 
@@ -551,11 +557,10 @@ def reauthenticate(device: bool | None = None) -> str:
             sdk = authority()
             if device is None:
                 device = not oauth.browser_available()
-            if device:
-                oauth.login_device(sdk, show=oauth.show_device_code)
-            else:
-                oauth.login_pkce(sdk)
+            _oauth_sign_in(sdk, device, {})
             account_receipt(*customer())
+    except oauth.SignInTimedOut as error:
+        raise RuntimeError("Synth account sign-in failed: login_timed_out") from error
     except (SynthError, AuthorityRefused, AdapterError) as error:
         raise RuntimeError(f"Synth account sign-in failed: {_refusal_code(error)}") from error
     return "Synth account verified"
@@ -601,17 +606,178 @@ def index_access(
     return {"index_access": IndexAccess.VERIFIED.value}
 
 
+# Client-side default Inkling cap. Owner (SYN-6699): the server cap is authoritative; the
+# client keeps sending this until SYN-6705 enforces the cap on the server.
+DEFAULT_INFERENCE_CEILING_MICROS = LIMITS.default_inference_ceiling_micros
+
+
+@dataclass(frozen=True)
+class LoginPorts:
+    """The credential, account and Inkling-enrollment calls one lifecycle action makes.
+
+    Production builds them from ``account`` and ``enrollment``; tests pass fakes.
+    """
+
+    credential_lock: Callable[[bool], AbstractContextManager[None]]
+    authority: Callable[[], Any]
+    oauth_sign_in: Callable[[Any, bool, Mapping[str, Any]], None]
+    customer: Callable[[], tuple[str, str]]
+    account_receipt: Callable[[str, str], dict[str, Any]]
+    enroll: Callable[..., dict[str, Any]]
+    forget: Callable[..., dict[str, Any]]
+    active: Callable[[], tuple[Any, dict[str, Any]]]
+    browser_available: Callable[[], bool] = lambda: _browser_available()
+    # The usage summary's ``funding`` block, or None when it cannot be read (SYN-6701).
+    funding: Callable[[], Mapping[str, Any] | None] = lambda: None
+
+
+def current_funding() -> Mapping[str, Any] | None:
+    """This week's funding from Core's usage summary; None when it cannot be read.
+
+    Best effort: the login line falls back to "Inkling ready" rather than blocking sign-in.
+    """
+    from synth_ai import SynthClient
+    from synth_ai.errors import SynthError
+
+    try:
+        base, token = customer()
+        with SynthClient(
+            api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0
+        ) as sdk:
+            window = usage_window("current", now=datetime.now(UTC))
+            funding = sdk.account.usage_summary(**window).model_dump(mode="json").get("funding")
+    except (AdapterError, SynthError, OSError, ValueError):
+        return None
+    return funding if isinstance(funding, Mapping) else None
+
+
+def _browser_available() -> bool:
+    from . import oauth
+
+    return oauth.browser_available()
+
+
+def sign_in_with_fallback(
+    sdk: Any,
+    device: bool,
+    options: Mapping[str, Any],
+    *,
+    browser: Callable[..., None],
+    device_code: Callable[..., None],
+) -> None:
+    """Browser sign-in, switching to a device code when the browser does not open (SYN-6700)."""
+    from .oauth import BrowserUnavailable
+
+    if not device:
+        try:
+            browser(sdk, **options)
+            return
+        except BrowserUnavailable:
+            pass
+    device_code(sdk, **options)
+
+
+def _oauth_sign_in(sdk: Any, device: bool, options: Mapping[str, Any]) -> None:
+    from . import oauth
+
+    sign_in_with_fallback(
+        sdk,
+        device,
+        options,
+        browser=oauth.login_pkce,
+        device_code=lambda sdk, **rest: oauth.login_device(
+            sdk, show=oauth.show_device_code, **rest
+        ),
+    )
+
+
+def _default_ports() -> LoginPorts:
+    from . import enrollment
+
+    return LoginPorts(
+        credential_lock=lambda create: enrollment.changing_credentials(create=create),
+        authority=authority,
+        oauth_sign_in=_oauth_sign_in,
+        customer=customer,
+        account_receipt=account_receipt,
+        enroll=enrollment.enroll,
+        forget=enrollment.forget,
+        active=enrollment.active,
+        funding=current_funding,
+    )
+
+
+def _account_display(status: Mapping[str, Any]) -> str:
+    """The email or organization name of the signed-in account; never an ID."""
+    account = status.get("account")
+    if isinstance(account, Mapping):
+        principal = account.get("principal")
+        if isinstance(principal, Mapping) and isinstance(principal.get("email"), str):
+            return principal["email"]
+        if isinstance(account.get("organization"), str):
+            return account["organization"]
+    return "your Synth account"
+
+
+def login_line(status: Mapping[str, Any], *, tz: tzinfo | None = None) -> str:
+    """One plain sentence for a finished ``synth-code login`` (SYN-6701).
+
+    The full receipt (IDs, scopes, limits, usage) stays behind ``--json``.
+    """
+    if not status.get("authenticated"):
+        return "Not signed in. Run `synth-code login` to try again."
+    if status.get("account_state") != "verified":
+        return (
+            "Signed in to Synth, but the account could not be checked. "
+            "Run `synth-code login` again in a minute."
+        )
+    signed_in = "Signed in to Synth as " + _account_display(status)
+    grant = status.get("inference_grant")
+    if grant == "verified":
+        resumes = parse_instant(status.get("free_usage_resumes_at"))
+        if resumes is not None:
+            return f"{signed_in} \u00b7 Free usage used up until {local_time_text(resumes, tz)}"
+        return signed_in + " \u00b7 Inkling ready"
+    if grant == "account_only":
+        return signed_in + " \u00b7 Inkling not set up (account only)"
+    if grant == "configured_unverified":
+        return signed_in + " \u00b7 Inkling uses the session configured for this machine"
+    if isinstance(grant, str):
+        return f"{signed_in} · {inference_login_hint(grant)}"
+    return (
+        signed_in
+        + " \u00b7 Inkling isn't ready yet. Run `synth-code login` again to set it up."
+    )
+
+
+def inference_login_hint(grant: str) -> str:
+    """A safe account or grant outcome for the terminal and the CLI."""
+    base, _, _ = grant.partition(":")
+    refusal = FreeUsageRefusal.parse(base)
+    if base in {"shoal_allowance_exhausted", "included_allowance_reset_pending"}:
+        refusal = FreeUsageRefusal.ALLOWANCE_EXHAUSTED
+    if refusal is not None:
+        return refusal.message
+    return "Inkling isn't ready yet. Run `synth-code login` again to set it up."
+
+
 def lifecycle(
     action: str,
     device: bool = False,
     *,
     account_only: bool = False,
-    ceiling_micros: int = 50000,
+    ceiling_micros: int | None = None,
     allow_paid: bool = False,
     renew: bool = False,
     with_index: bool = False,
     allow_browser_login: bool = True,
+    ports: LoginPorts | None = None,
 ) -> dict[str, Any]:
+    """Run ``login``, ``logout`` or ``status``.
+
+    ``login`` enrolls Inkling by default (SYN-6699). The local lease is forgotten and its
+    parent key revoked only on ``logout`` or an explicit ``account_only`` login.
+    """
     if action not in _VALID_ACTIONS:
         raise ValueError(f"unknown_account_action:{action}")
     if with_index and not edition.feature_available(edition.Feature.INDEX):
@@ -620,13 +786,12 @@ def lifecycle(
 
     SynthError = sdk_error(action if action != "status" else "account")
 
+    ports = ports or _default_ports()
     try:
-        from .enrollment import changing_credentials
-
-        with changing_credentials(create=action == "login"):
+        with ports.credential_lock(action == "login"):
             return _lifecycle(
                 action, device, account_only, ceiling_micros, allow_paid, renew, with_index,
-                allow_browser_login=allow_browser_login,
+                allow_browser_login=allow_browser_login, ports=ports,
             )
     except (SynthError, AuthorityRefused) as error:
         raise RuntimeError(f"Synth account request failed: {_refusal_code(error)}") from error
@@ -636,28 +801,29 @@ def _lifecycle(
     action: str,
     device: bool,
     account_only: bool,
-    ceiling_micros: int,
+    ceiling_micros: int | None,
     allow_paid: bool,
     renew: bool,
     with_index: bool,
     *,
     allow_browser_login: bool,
+    ports: LoginPorts,
 ) -> dict[str, Any]:
-    from . import enrollment
-
-    if action == "login" and (
-        type(ceiling_micros) is not int
-        or not 1 <= ceiling_micros <= 1000000
-        or (account_only and allow_paid)
-    ):
-        raise InvalidInferenceConsent("invalid_inference_consent")
+    if action == "login":
+        if (account_only and allow_paid) or (
+            ceiling_micros is not None
+            and (type(ceiling_micros) is not int or not 1 <= ceiling_micros <= 1000000)
+        ):
+            raise InvalidInferenceConsent("invalid_inference_consent")
+        if allow_paid and ceiling_micros is None:
+            ceiling_micros = DEFAULT_INFERENCE_CEILING_MICROS
     removed = None
-    sdk = authority()
+    sdk = ports.authority()
     if action == "login" and with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         raise ValueError("index_consent_requires_interactive_signin")
     if action == "login" and (renew or with_index or sdk.status().source != "oauth"):
-        if not device and not allow_browser_login:
-            raise BrowserLoginRequiresTTY("Browser sign-in requires an interactive terminal (TTY).")
+        # SYN-6700: no terminal or no browser means a device code, never a refusal.
+        device = device or not allow_browser_login or not ports.browser_available()
         from . import oauth
 
         # Index permissions are requested only on explicit opt-in, never by default.
@@ -666,10 +832,7 @@ def _lifecycle(
             if with_index
             else {}
         )
-        if device:
-            oauth.login_device(sdk, show=oauth.show_device_code, **options)
-        else:
-            oauth.login_pkce(sdk, **options)
+        ports.oauth_sign_in(sdk, device, options)
     elif action == "logout":
         # Revoke the parent checkout key server-side while the OAuth grant is still
         # active so even a copied local Shoal session lease is invalidated immediately.
@@ -679,11 +842,13 @@ def _lifecycle(
                 "SYNTH_CODE_CUSTOMER_KEY"
             ):
                 try:
-                    logout_base, logout_bearer = customer()
+                    logout_base, logout_bearer = ports.customer()
                 except AdapterError:
                     logout_base = logout_bearer = None
-            removed = enrollment.forget(base=logout_base, bearer=logout_bearer)
+            removed = ports.forget(base=logout_base, bearer=logout_bearer)
         sdk.logout()
+        if removed and removed.get("remote_revocation") == "awaiting_oauth_revocation":
+            removed["remote_revocation"] = "revoked" if logout_bearer else "expires_independently"
     status = sdk.status().model_dump(mode="json")
     if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         status.update(authenticated=True, source="customer_environment")
@@ -698,7 +863,7 @@ def _lifecycle(
         status["account_state"] = "unauthenticated"
     else:
         try:
-            account = status["account"] = account_receipt(*customer())
+            account = status["account"] = ports.account_receipt(*ports.customer())
             status["account_state"] = "verified"
         except AdapterError as error:
             account = error
@@ -722,22 +887,23 @@ def _lifecycle(
                 "SYNTH_CODE_CUSTOMER_KEY"
             ):
                 try:
-                    account_base, account_bearer = customer()
+                    account_base, account_bearer = ports.customer()
                 except AdapterError:
                     account_base = account_bearer = None
-            enrollment.forget(base=account_base, bearer=account_bearer)
+            ports.forget(base=account_base, bearer=account_bearer)
         status["inference_grant"] = "account_only"
     elif status["account_state"] != "verified":
         status["inference_grant"] = "account_unverified"
     else:
         try:
             if action == "login":
-                lease = enrollment.enroll(ceiling_micros, allow_paid, renew=renew)
+                lease = ports.enroll(ceiling_micros, allow_paid, renew=renew)
             else:
-                lease = enrollment.active()[1]
+                lease = ports.active()[1]
             status.update(inference_grant="verified", inference=lease)
         except AdapterError as error:
-            status["inference_grant"] = str(error)
+            refusal = FreeUsageRefusal.parse(error.kind.base)
+            status["inference_grant"] = refusal.value if refusal is not None else str(error)
         except OSError as error:
             raise AdapterError(
                 f"inference_transport_error:{type(error).__name__}",
@@ -748,4 +914,15 @@ def _lifecycle(
                 f"inference_authority_corrupt:{type(error).__name__}",
                 uncertain=action == "login",
             ) from error
+    if status.get("inference_grant") == "verified":
+        # SYN-6701: a still-valid lease does not mean Inkling can run this week.
+        receipt_usage = account.get("usage") if isinstance(account, Mapping) else None
+        funding = (
+            receipt_usage.get("funding") if isinstance(receipt_usage, Mapping) else None
+        )
+        resumes = free_usage_resumes_at(
+            funding if isinstance(funding, Mapping) else ports.funding()
+        )
+        if resumes is not None:
+            status["free_usage_resumes_at"] = resumes.isoformat()
     return status

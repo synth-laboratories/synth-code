@@ -51,13 +51,6 @@ pub(crate) enum ApprovalSummary {
         tool: String,
         arguments: String,
     },
-    /// An approval-gated read/count of a regular file outside the workspace.
-    ReadExternal {
-        tool: &'static str,
-        path: String,
-        bytes: usize,
-        sha256: String,
-    },
     /// A bundled pack enablement card: "Enable <pack> pack".
     EnablePack {
         pack: String,

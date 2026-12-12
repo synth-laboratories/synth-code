@@ -719,8 +719,8 @@ def request_step(
         sleep=sleep,
     )
     messages = shoal.step_messages(result)
-    calls = shoal.function_calls(result, tools_enabled=role.uses_tools or bool(step.get("tools")))
-    if not messages and not calls:
+    calls = shoal.function_calls(result, tools_enabled=shoal.offers_tools(role, step))
+    if not messages and not calls and step.get("checkpoint_request") is not True:
         raise shoal.StepInvalid(shoal.StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
     requested_model = str(body["model"])
     return {

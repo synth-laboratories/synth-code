@@ -26,7 +26,6 @@ fn the_shipped_policy_resolves_to_the_generated_limits() -> Result<()> {
             worker_slots: limits::WORKER_SLOTS,
             core_reserved_slots: limits::CORE_RESERVED_SLOTS,
             monitor_reserved_slots: limits::MONITOR_RESERVED_SLOTS,
-            turn_step_budget: limits::TURN_STEP_BUDGET,
             max_agent_depth: limits::AGENT_DEPTH_MAX,
             messages_per_turn: limits::TURN_MESSAGES_MAX,
             queued_messages_per_node: limits::QUEUED_MESSAGES_MAX,
@@ -55,7 +54,6 @@ fn each_limit_key_overrides_within_bounds() -> Result<()> {
     assert_eq!(limits("worker_slots = 8", "worker_slots = 3")?.worker_slots, 3);
     assert_eq!(limits("core_reserved_slots = 1", "core_reserved_slots = 2")?.core_reserved_slots, 2);
     assert_eq!(limits("monitor_reserved_slots = 1", "monitor_reserved_slots = 2")?.monitor_reserved_slots, 2);
-    assert_eq!(limits("turn_step_budget = 32", "turn_step_budget = 5")?.turn_step_budget, 5);
     assert_eq!(limits("max_agent_depth = 4", "max_agent_depth = 2")?.max_agent_depth, 2);
     assert_eq!(limits("messages_per_turn = 8", "messages_per_turn = 1")?.messages_per_turn, 1);
     assert_eq!(limits("queued_messages_per_node = 32", "queued_messages_per_node = 3")?.queued_messages_per_node, 3);
@@ -76,8 +74,6 @@ fn a_value_outside_its_bounds_is_a_typed_config_error() {
         ("worker_slots = 8", "worker_slots = 0", "worker_slots"),
         ("core_reserved_slots = 1", "core_reserved_slots = 8", "core_reserved_slots"),
         ("monitor_reserved_slots = 1", "monitor_reserved_slots = 7", "monitor_reserved_slots"),
-        ("turn_step_budget = 32", "turn_step_budget = 33", "turn_step_budget"),
-        ("turn_step_budget = 32", "turn_step_budget = 0", "turn_step_budget"),
         ("max_agent_depth = 4", "max_agent_depth = 5", "max_agent_depth"),
         ("messages_per_turn = 8", "messages_per_turn = 9", "messages_per_turn"),
         ("queued_messages_per_node = 32", "queued_messages_per_node = 33", "queued_messages_per_node"),
@@ -108,11 +104,35 @@ fn unknown_keys_are_refused_typed() {
 
 #[test]
 fn a_workspace_key_left_out_takes_the_shipped_value() -> Result<()> {
-    let config = resolve("[temper.limits]\nturn_step_budget = 4\n[temper.roles.core]\nmax_subagents_per_run = 2\n")?;
-    assert_eq!(config.limits().turn_step_budget, 4);
-    assert_eq!(config.limits().worker_slots, limits::WORKER_SLOTS);
+    let config = resolve("[temper.limits]\nworker_slots = 4\n[temper.roles.core]\nmax_subagents_per_run = 2\n")?;
+    assert_eq!(config.limits().worker_slots, 4);
+    assert_eq!(config.limits().max_agent_depth, limits::AGENT_DEPTH_MAX);
     let core = config.delegation(RoleClass::Core)?;
     assert_eq!((core.concurrent, core.per_run), (limits::CORE_CONCURRENT_SUBAGENTS_MAX, Some(2)));
+    Ok(())
+}
+
+/// Owner, 2026-12-11: turns have no step limit. A workspace file that still sets the retired
+/// `turn_step_budget`, to any value, loads exactly as if it did not.
+#[test]
+fn a_retired_key_parses_and_changes_nothing() -> Result<()> {
+    for value in ["2", "0", "100000", "\"ninety-six\""] {
+        let config = resolve(&format!("[temper.limits]\nturn_step_budget = {value}\n"))?;
+        assert_eq!(config.limits(), resolve(SHIPPED_POLICY)?.limits(), "turn_step_budget = {value}");
+    }
+    assert!(KEYS.contains(&("limits.turn_step_budget", KeyStatus::Retired)));
+    Ok(())
+}
+
+#[test]
+fn a_retired_subagent_step_budget_parses_and_changes_nothing() -> Result<()> {
+    let shipped = resolve(SHIPPED_POLICY)?;
+    for value in ["32", "0", "100000", "\"thirty-two\""] {
+        let config = resolve(&format!("[temper.roles.core]\nsubagent_step_budget = {value}\n"))?;
+        assert_eq!(config.roles.core, shipped.roles.core, "subagent_step_budget = {value}");
+        assert_eq!(config.delegation(RoleClass::Core)?, shipped.delegation(RoleClass::Core)?);
+    }
+    assert!(KEYS.contains(&("roles.subagent_step_budget", KeyStatus::Retired)));
     Ok(())
 }
 

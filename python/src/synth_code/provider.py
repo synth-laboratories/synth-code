@@ -205,6 +205,8 @@ def infer_shoal_step(request, infer_step):
                 emit(frame("turn.progress", label="Queued at Shoal"))
             case "synth_code.shoal_dispatched":
                 emit(frame("turn.progress", label="Shoal dispatched request"))
+            case "synth_code.shoal_resuming":
+                emit(frame("turn.progress", label="Reconnecting to Shoal"))
             case "response.output_text.delta" if event.get("delta") != "":
                 # Inkling opens each call step with an empty text delta; reserving a message
                 # for it would surface a blank assistant message. Text starts at its first byte.

@@ -30,6 +30,7 @@ fault_codes! {
     AdapterProtocol => ("adapter_protocol", "Invalid provider adapter frame"),
     AgentToolNotAvailable => ("agent_tool_not_available", "Native agent tools are retired"),
     OutputBudgetExceeded => ("output_budget_exceeded", "Turn output budget exhausted"),
+    // Retired 2026-12-11 (turns have no step limit): nothing produces it; earlier journals decode.
     StepBudgetExhausted => ("step_budget_exhausted", "Turn step limit reached"),
 
     AdapterStart => ("adapter_start", "Could not start provider adapter"),
@@ -53,6 +54,7 @@ fault_codes! {
     ProviderStartFailed => ("provider_start_failed", "Could not start provider"),
     ImageProviderUnsupported => ("image_provider_unsupported", "Provider does not accept images"),
     ContextWindowExceeded => ("context_window_exceeded", "Provider context window exceeded"),
+    EmptyStepOutputRecoveryExhausted => ("empty_step_output_recovery_exhausted", "Provider returned another empty response after continuing"),
     SessionBudgetExceeded => ("session_budget_exceeded", "Provider session budget exhausted"),
     UsageLimitExceeded => ("usage_limit_exceeded", "Provider usage limit exhausted"),
     ApiKeySpendLimitExceeded => ("api_key_spend_limit_exceeded", "Provider API key spend limit exhausted"),

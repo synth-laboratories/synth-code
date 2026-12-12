@@ -6,7 +6,7 @@
 //! drift), a settled effect is never redispatched, and a pending approval parks the
 //! turn until `step_wake::settle_step_effect` records the owner's verdict.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -17,7 +17,7 @@ use crate::{
     step_receipt::{AdmittedStep, ExpectedStep, StepReceipt, StepsTurnReceipt, admit_step},
     tool_registry::{FunctionTool, StepContext, ToolCall, ToolDispatch, ToolRegistry},
     turn_steps::{
-        InputItem, NextAction, StepCall, StepFault, StepFaultCode, StepKey, close_step, next_action,
+        InputItem, NextAction, StepCall, StepKey, close_step, next_action,
         CallState, rebuild_input, record_answered, record_awaiting_approval, record_call_settled,
         record_requested, record_workspace_tools_started, unsettled_calls,
     },
@@ -104,6 +104,8 @@ struct StepRequest<'a> {
     input: Vec<InputItem>,
     tools: Vec<FunctionTool>,
     tool_choice: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_request: Option<bool>,
     parallel_tool_calls: bool,
     max_output_tokens: u32,
 }
@@ -157,13 +159,13 @@ pub(crate) trait StepJournal {
         crate::claim_nudge::nudge();
     }
 
-    /// Execute an already-approved effect off the journal writer (beta YOLO mode).
+    /// Execute an already-approved effect off the journal writer: a read-only command (both
+    /// editions), or a beta YOLO or session-grant approval.
     ///
     /// Production `Journal` routes through `Command::Execute` on `EffectLanes` (dedicated
     /// effect worker thread, serialized per run). In-process test journals settle inline.
     /// A typed delivery refusal that already settled the step call returns `Ok(())`; any
     /// unsettled fault propagates as `Err`.
-    #[cfg(not(feature = "public-edition"))]
     async fn execute_effect(&self, run: &str, effect: &str) -> Result<()> {
         let run = run.to_owned();
         let effect = effect.to_owned();
@@ -183,7 +185,6 @@ pub(crate) trait StepJournal {
     }
 }
 
-#[cfg(not(feature = "public-edition"))]
 pub(crate) fn step_call_settled(db: &Connection, run: &str, effect_id: &str) -> Result<bool> {
     let state: Option<String> = db
         .query_row(
@@ -306,10 +307,6 @@ fn review_retry(tx: &Transaction<'_>, turn: &StepTurn<'_>) -> Result<Option<u32>
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let next_step = last_step + 1;
-    let budget = crate::temper_config::load(tx)?.limits().turn_step_budget;
-    if next_step >= budget {
-        return Ok(None);
-    }
     let scheduled: Option<u32> = tx.query_row(
         "SELECT json_extract(e.payload,'$.next_step') FROM events e JOIN fact_metadata m USING(run,seq)
          WHERE e.run=? AND m.turn=? AND e.kind=?",
@@ -409,6 +406,11 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                 journal.calls_committed();
             }
             NextAction::AwaitApproval { effect_ids, .. } => {
+                // Owner, 2026-12-11: read-only commands start without a card, in both editions.
+                if crate::command_run::execute_read_only_in_turn(journal, turn.run, &effect_ids, cancelled).await? {
+                    journal.calls_committed();
+                    continue;
+                }
                 #[cfg(not(feature = "public-edition"))]
                 if auto_approve_effects(journal, &phase, &effect_ids, cancelled).await? {
                     journal.calls_committed();
@@ -432,15 +434,15 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                 let receipt = journal.transact(move |db| assemble(db, &shared.turn.view())).await?;
                 return Ok(StepLoopOutcome::Finished(receipt));
             }
-            NextAction::StepBudgetExhausted { budget } => {
-                return Err(StepFault {
-                    code: StepFaultCode::BudgetExhausted,
-                    run: turn.run.to_owned(),
-                    turn: turn.turn.to_owned(),
-                    step: budget,
-                    cause: "the last step still asked for tools".to_owned(),
-                }
-                .into());
+            NextAction::EmptyOutputExhausted { response_id, reason } => {
+                use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+                let mut fault = EngineFault::new(
+                    "temper", Stage::Provider, FaultCode::EmptyStepOutputRecoveryExhausted,
+                    reason.cause(),
+                    FaultIds::turn(turn.run, turn.turn),
+                );
+                fault.detail.shoal_response_id = Some(response_id);
+                return Err(fault.into());
             }
         }
     }
@@ -568,19 +570,35 @@ async fn run_step<J: StepJournal, T: StepTransport>(
     // lane:mcpinteg: decide the turn's MCP server line outside any journal phase, once per turn.
     mcp_server_line(journal, phase, step).await?;
     let shared = phase.clone();
-    let (request, requested) = journal.transact(move |db| {
+    let (request, requested, checkpoint_request) = journal.transact(move |db| {
         let turn = shared.turn.view();
         let registry = &shared.registry;
         let key = StepKey { run: turn.run, turn: turn.turn, step };
         let tx = db.transaction()?;
         let identity = key.identity(&tx)?;
+        let mut continuing_empty = false;
+        if let Some(previous) = step.checked_sub(1)
+            && crate::completed_empty_step::response_id(&tx, &key, previous)?.is_some()
+        {
+            use crate::completed_empty_step::Continuation;
+            let preceding = StepKey { step: previous, ..key };
+            let decision = crate::completed_empty_step::continuation(&tx, &preceding)?;
+            ensure!(decision == Continuation::Allowed, "{}", decision.cause());
+            continuing_empty = true;
+        }
         // lane:steerstep: a fresh Core/delegate step >= 1 journals the actor's queued inbox rows (SYN-6469).
         let drained = if turn.role.uses_tools() {
             crate::step_inbox::drain(&tx, &key, turn.actor)?
         } else {
             crate::step_inbox::Drained::none()
         };
-        let input = rebuild_input(&tx, turn.run, turn.turn, turn.user_input.to_owned())?;
+        let correction = match turn.actor {
+            "advisor" if is_review_retry(&tx, &key, ADVISOR_REVIEW_RETRY)? => Some(ADVISOR_REVIEW_RETRY_INSTRUCTION),
+            "core" if is_review_retry(&tx, &key, CORE_HANDOFF_RETRY)? => Some(CORE_HANDOFF_RETRY_INSTRUCTION),
+            _ => None,
+        };
+        // A correction or completed-empty continuation needs tools on its next step.
+        let checkpoints = turn.role.uses_tools() && correction.is_none() && !continuing_empty;
         // A side step stays tool-less unless its class is granted agent tools.
         let tools = if turn.role.uses_tools() {
             registry.step_definitions(&tx, &key, turn.actor)?
@@ -590,17 +608,28 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         // lane:mcpinteg: the turn's journaled MCP server line (host empty-query search; replays read the copy).
         let servers = if tools.iter().any(|tool| crate::mcp_bridge::is_bridge_tool(tool.name)) { crate::mcp_bridge::servers_line::journaled(&tx, turn.run, turn.turn)? } else { None }; // lane:mcpinteg
         let tools = crate::mcp_bridge::servers_line::offered(tools, servers.as_deref()); // lane:fixgate
-        let tool_choice = if tools.is_empty() { "none" } else { "auto" };
         let mut instructions = servers.map_or_else(|| turn.instructions.to_owned(), |line| format!("{}\n\n{line}", turn.instructions));
-        let correction = match turn.actor {
-            "advisor" if is_review_retry(&tx, &key, ADVISOR_REVIEW_RETRY)? => Some(ADVISOR_REVIEW_RETRY_INSTRUCTION),
-            "core" if is_review_retry(&tx, &key, CORE_HANDOFF_RETRY)? => Some(CORE_HANDOFF_RETRY_INSTRUCTION),
-            _ => None,
-        };
         if let Some(correction) = correction {
             instructions.push_str("\n\n");
             instructions.push_str(correction);
         }
+        if continuing_empty {
+            instructions.push_str("\n\n");
+            instructions.push_str(crate::completed_empty_step::CONTINUATION_INSTRUCTION);
+        }
+        let window = crate::step_context::window_tokens(turn.provider, turn.model);
+        let ember_request = (turn.provider == DispatchProvider::Inkling && turn.model == "ember-1.1")
+            .then_some(crate::step_context::EmberRequest {
+                user_input: turn.user_input,
+                instructions: &instructions,
+                tools: &tools,
+            });
+        let plan = crate::step_context::plan(
+            &tx, &key, turn.cause, window, checkpoints, ember_request.as_ref(),
+        )?;
+        let input = rebuild_input(&tx, turn.run, turn.turn, turn.user_input.to_owned(), &plan)?;
+        // A checkpoint step keeps the turn's tools but turns them off: it answers with text only.
+        let tool_choice = if tools.is_empty() || plan.checkpoint_request { "none" } else { "auto" };
         let wire_model = match turn.provider {
             DispatchProvider::Inkling if turn.model == crate::step_receipt::STEP_MODEL => None,
             _ => Some(turn.model),
@@ -618,6 +647,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             input,
             tools,
             tool_choice,
+            checkpoint_request: plan.checkpoint_request.then_some(true),
             parallel_tool_calls: false,
             max_output_tokens: turn.role.max_output_tokens(),
         })?;
@@ -627,7 +657,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         crate::delegation::retire_delivered_wake(&tx, &key, turn.actor, &drained, requested.seq)?; // lane:wakefix
         crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Request, request.get().as_bytes())?; // lane:traces
         tx.commit()?;
-        Ok((request, requested))
+        Ok((request, requested, plan.checkpoint_request))
     })
     .await?;
     let turn = phase.turn.view();
@@ -644,6 +674,8 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             step,
             request_idempotency_key: requested.idempotency_key,
             byte_limit: turn.byte_limit,
+            checkpoint_request,
+            allow_completed_empty: turn.role == StepRole::Core && turn.actor == "core",
         },
     )?;
     let messages: Vec<String> =
@@ -667,6 +699,10 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             let answered = record_answered(&tx, &key, &admitted.canonical, &messages, &calls)?;
             crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Response, admitted.canonical.get().as_bytes())?; // lane:traces
             if !answered.replayed {
+                if admitted.receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty) {
+                    crate::completed_empty_step::record(&tx, &key, answered.cause)?;
+                    close_step(&tx, &key)?;
+                }
                 record_workspace_tools_started(&tx, &key, turn.actor, turn.cause, &calls)?;
             }
             tx.commit()?;
@@ -702,6 +738,18 @@ fn dispatch_calls(
         // agent or lane tool outside the set is a typed `tool_not_granted` the model sees.
         let side_refusal = if turn.role.uses_tools() {
             None
+        } else if crate::tool_registry::is_side_read_tool(&call.name) {
+            // A read-only workspace tool runs for a side step only when it is in the step's
+            // effective set, and only on a workspace-relative path. Core and delegated workers
+            // read outside the workspace without approval (owner ruling 2026-12-10, SYN-6688);
+            // side agents were not widened, so an absolute path is not granted to them.
+            if !crate::agent_tools::side_tools(&tx, turn.run, turn.actor)?.contains(&call.name) {
+                Some(crate::tool_registry::ToolRefusalCode::ToolUnavailable)
+            } else if crate::tool_registry::names_absolute_path(&call.arguments) {
+                Some(crate::tool_registry::ToolRefusalCode::ToolNotGranted)
+            } else {
+                None
+            }
         } else if !crate::agent_tools::is_agent_or_lane_tool(&call.name) && !crate::mcp_bridge::is_bridge_tool(&call.name) {
             Some(crate::tool_registry::ToolRefusalCode::ToolUnavailable)
         } else if !crate::agent_tools::side_tools(&tx, turn.run, turn.actor)?.contains(&call.name) {
@@ -720,6 +768,11 @@ fn dispatch_calls(
         match &dispatch {
             ToolDispatch::AwaitingApproval { effect_id, .. } => {
                 record_awaiting_approval(&tx, &key, &call.call_id, effect_id)?;
+                // Commit a read-only decision together with the proposal so the
+                // owner view can never observe the command as a pending card.
+                if call.name == "command_run" {
+                    crate::effect_delivery::approve_read_only_command(&tx, turn.run, effect_id)?;
+                }
             }
             // The host request is journaled (`mcp_host_calls`); the call stays pending.
             ToolDispatch::AwaitingHost { .. } => {}

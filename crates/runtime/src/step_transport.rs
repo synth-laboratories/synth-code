@@ -676,9 +676,7 @@ impl<S: StepSink> AdapterStepTransport<S> {
                 StepFrame::ShoalAccepted { response_id } => {
                     if self.provider != crate::roles::DispatchProvider::Inkling
                         || accepted_response.is_some()
-                        || !response_id.starts_with("resp_")
-                        || !(6..=128).contains(&response_id.len())
-                        || !response_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+                        || !crate::step_receipt::valid_shoal_response_id(&response_id)
                     {
                         return Err(StepTransportError::Protocol {
                             cause: "invalid_shoal_acceptance_identity".to_owned(),
@@ -688,6 +686,13 @@ impl<S: StepSink> AdapterStepTransport<S> {
                     continue;
                 }
                 StepFrame::StepReceipt(receipt) => {
+                    if receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty)
+                        && accepted_response.as_deref().is_some_and(|id| id != receipt.turn.as_str())
+                    {
+                        return Err(StepTransportError::Protocol {
+                            cause: "completed_empty_shoal_response_id_mismatch".to_owned(),
+                        });
+                    }
                     if receipt.request_idempotency_key != idempotency_key {
                         return Err(StepTransportError::IdempotencyKeyMismatch {
                             expected: idempotency_key.to_owned(),

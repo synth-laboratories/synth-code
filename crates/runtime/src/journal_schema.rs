@@ -105,6 +105,8 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::mcp_bridge::servers_line::SCHEMA)?;
     // Migration step `step_inbox_v1` (lane:steerstep, SYN-6469): step-boundary inbox deliveries.
     tx.execute_batch(crate::step_inbox::SCHEMA)?;
+    // Migration step `step_context_v1` (owner, 2026-12-11): each step's context plan.
+    tx.execute_batch(crate::step_context::SCHEMA)?;
     tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)
     tx.execute_batch(crate::glyph_bridge::view_intent_op::SCHEMA)?; // SYN-6551
     tx.execute_batch(crate::agent_tools::author_view::SCHEMA)?; // SYN-6504

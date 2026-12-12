@@ -320,6 +320,9 @@ fn enable_pack_proposes_then_completes_already_enabled_and_unblocks_launch_and_m
 
 #[test]
 fn default_on_glyph_seal_admits_glyph_mount_without_manual_enable() -> Result<()> {
+    let _cwd = crate::step_loop::tests::CWD
+        .lock()
+        .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
     let mut f = fixture("default-on-glyph-mount")?;
     crate::pack_activation::TEST_PREFERENCE_DIR
         .with(|cell| *cell.borrow_mut() = Some(f.dir.join("user-state")));

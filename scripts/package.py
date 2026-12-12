@@ -18,6 +18,7 @@ import zipfile
 from enum import StrEnum
 from pathlib import Path
 
+from synth_code import versioning
 from synth_code.edition import Edition
 
 if __package__:
@@ -70,6 +71,7 @@ class PackageRefusal(StrEnum):
     PUBLIC_EXPORT_TREE_MISSING = "package_public_export_tree_missing"
     BACKEND_WHEEL_REFUSED = "package_backend_wheel_refused"
     TEMPER_PROVENANCE_MISSING = "package_temper_provenance_missing"
+    PUBLIC_VERSION_UNSTAMPED = "package_public_version_unstamped"
 
 
 class PackageRefused(ValueError):
@@ -159,8 +161,8 @@ def require_public_runtime(runtime: bytes, platform: str) -> None:
     require_minos_matches_tag(runtime, platform)
 
 
-def native_manifest(wheel_metadata: bytes, runtime: bytes, platform: str = PLATFORM_TAG) -> bytes:
-    """Bind the runtime bytes to the wheel version that `synth_code.native` verifies."""
+def wheel_version(wheel_metadata: bytes) -> str:
+    """The one version a wheel's METADATA names."""
     versions = [
         line.split(":", 1)[1].strip()
         for line in wheel_metadata.decode().splitlines()
@@ -168,8 +170,22 @@ def native_manifest(wheel_metadata: bytes, runtime: bytes, platform: str = PLATF
     ]
     if len(versions) != 1:
         raise WheelMetadataInvalid(f"wheel_metadata_version_count: {len(versions)}")
+    return versions[0]
+
+
+def require_public_version(wheel_metadata: bytes) -> versioning.BuildKind:
+    """A public wheel ships a release, a nightly or a stamped local build, never the bare X.Y.Z.dev0."""
+    version = wheel_version(wheel_metadata)
+    try:
+        return versioning.stamped_kind(version)
+    except versioning.VersionRefused as refused:
+        raise PackageRefused(PackageRefusal.PUBLIC_VERSION_UNSTAMPED, "version_check", refused.cause) from None
+
+
+def native_manifest(wheel_metadata: bytes, runtime: bytes, platform: str = PLATFORM_TAG) -> bytes:
+    """Bind the runtime bytes to the wheel version that `synth_code.native` verifies."""
     manifest = {
-        "version": versions[0],
+        "version": wheel_version(wheel_metadata),
         "sha256": hashlib.sha256(runtime).hexdigest(),
         "platform": platform,
     }
@@ -311,6 +327,7 @@ def bundle(
     )
     runtime = daemon.read_bytes()
     if edition is Edition.PUBLIC:
+        require_public_version(entries[metadata + "/METADATA"][0])
         require_public_runtime(runtime, tag)
     if edition is Edition.PUBLIC:
         if export_tree is None:

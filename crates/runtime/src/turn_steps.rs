@@ -10,7 +10,7 @@ use crate::adapter_frames::{Tool, ToolOutcome};
 use crate::journal::append_explicit;
 use crate::turn_facts::{AdapterFact, TurnFacts};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -100,12 +100,6 @@ INSERT OR IGNORE INTO step_namespace(id,journal) VALUES(1,lower(hex(randomblob(1
     Ok(())
 }
 
-/// Steps one turn may take before it fails with `step_budget_exhausted` (contract section 6):
-/// `[temper.limits] turn_step_budget`, bounded by the generated `TURN_STEP_BUDGET`.
-fn step_budget(tx: &Transaction) -> Result<u32> {
-    Ok(crate::temper_config::load(tx)?.limits().turn_step_budget)
-}
-
 pub(crate) const STEP_REQUESTED: &str = "step.requested";
 pub(crate) const STEP_ANSWERED: &str = "step.answered";
 pub(crate) const STEP_CLOSED: &str = "step.closed";
@@ -119,8 +113,6 @@ pub(crate) const TOOL_SETTLED: &str = "tool.settled";
 pub(crate) enum StepFaultCode {
     /// A replayed request's digest differs from the journaled one; it is never sent.
     RequestDrift,
-    /// The turn reached its step budget.
-    BudgetExhausted,
     /// A step was requested before the previous step closed, or out of sequence.
     OutOfOrder,
     /// A transition named a step or call the journal does not hold in the required state.
@@ -131,7 +123,6 @@ impl StepFaultCode {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::RequestDrift => "step_request_drift",
-            Self::BudgetExhausted => "step_budget_exhausted",
             Self::OutOfOrder => "step_out_of_order",
             Self::StateInvalid => "step_state_invalid",
         }
@@ -162,20 +153,6 @@ impl fmt::Display for StepFault {
 }
 
 impl std::error::Error for StepFault {}
-
-impl StepFault {
-    pub(crate) fn budget_fault(&self) -> Option<crate::fault::EngineFault> {
-        use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
-
-        (self.code == StepFaultCode::BudgetExhausted).then(|| EngineFault::new(
-            "temper",
-            Stage::Journal,
-            FaultCode::StepBudgetExhausted,
-            self.to_string(),
-            FaultIds::turn(&self.run, &self.turn),
-        ))
-    }
-}
 
 /// The address of one step.
 #[derive(Clone, Copy, Debug)]
@@ -291,7 +268,7 @@ pub(crate) fn record_workspace_tools_started(
         let (kind, target) = match call.name.as_str() {
             "read_file" | "count_bytes" => ("read", call.name.as_str()),
             "create_file" | "replace_file" => ("patch", call.name.as_str()),
-            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare" | "enable_pack" | "script_launch" => {
+            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare" | "enable_pack" | "script_launch" | crate::command_run::TOOL => {
                 ("command", call.name.as_str())
             }
             name if crate::mcp_bridge::is_bridge_tool(name) => { // lane:mcpbridge
@@ -302,7 +279,7 @@ pub(crate) fn record_workspace_tools_started(
                 continue;
             }
             crate::guides::TOOL => ("read", crate::guides::transcript_target(&call.arguments)),
-            crate::script_launch::CREDENTIAL_LIST | crate::script_result::TOOL => ("read", call.name.as_str()), // lane:scriptlaunch
+            crate::script_launch::CREDENTIAL_LIST | crate::script_result::TOOL | crate::command_result::TOOL => ("read", call.name.as_str()), // lane:scriptlaunch
             _ => continue,
         };
         // Older providers may use a call identity the transcript cannot display.
@@ -398,6 +375,9 @@ fn classify_workspace_refusal(
             (ToolOutcome::Failed, "Not a bounded regular file".to_owned())
         }
         Some("target_not_utf8") => (ToolOutcome::Failed, "File is not UTF-8 text".to_owned()),
+        Some("json_array_required") => (ToolOutcome::Failed, "Expected a JSON array".to_owned()),
+        Some("json_index_out_of_range") => (ToolOutcome::Failed, "JSON item index is out of range".to_owned()),
+        Some("json_item_too_large") => (ToolOutcome::Failed, "JSON item exceeded the read limit".to_owned()),
         Some("file_grew") => (ToolOutcome::Failed, "File exceeded size limit".to_owned()),
         Some("target_already_exists") => (ToolOutcome::Failed, "File already exists".to_owned()),
         Some("target_revision_conflict") => {
@@ -405,6 +385,9 @@ fn classify_workspace_refusal(
         }
         Some("recorded_revision_unavailable") => {
             (ToolOutcome::Failed, "File revision is unavailable in this run".to_owned())
+        }
+        Some("file_changed_outside_run") => {
+            (ToolOutcome::Failed, "File changed outside this run".to_owned())
         }
         Some("edit_too_large") => {
             (ToolOutcome::Failed, "File edit exceeds size limit".to_owned())
@@ -552,8 +535,8 @@ pub(crate) enum NextAction {
     AwaitApproval { step: u32, effect_ids: Vec<String> },
     /// The last step returned no function calls.
     Finished,
-    /// The turn used its `budget` steps and the last one still asked for tools.
-    StepBudgetExhausted { budget: u32 },
+    /// A confirmed-empty step has no authority for another continuation.
+    EmptyOutputExhausted { response_id: String, reason: crate::completed_empty_step::Continuation },
 }
 
 #[derive(Serialize)]
@@ -610,10 +593,6 @@ pub(crate) fn record_requested(
             ));
         }
         return Ok(Requested { idempotency_key, request_digest: digest, seq, replayed: true });
-    }
-    let budget = step_budget(tx)?;
-    if key.step >= budget {
-        return Err(key.fault(StepFaultCode::BudgetExhausted, format!("budget={budget}")));
     }
     let last = last_step(tx, key.run, key.turn)?;
     let in_order = match last {
@@ -805,6 +784,15 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
         return Ok(NextAction::SendStep { step, request_needs_resend: true });
     }
     let key = StepKey { run, turn, step };
+    if let Some(response_id) = crate::completed_empty_step::response_id(tx, &key, step)? {
+        use crate::completed_empty_step::Continuation;
+        return Ok(match crate::completed_empty_step::continuation(tx, &key)? {
+            Continuation::Allowed => NextAction::BuildNextStep {
+                step: step.checked_add(1).context("completed_empty_next_step_overflow")?,
+            },
+            reason => NextAction::EmptyOutputExhausted { response_id, reason },
+        });
+    }
     let calls = calls(tx, &key)?;
     let host = crate::mcp_bridge::awaiting_host(tx, &key)?; // lane:mcpbridge
     let pending: Vec<StepCall> = calls
@@ -827,12 +815,14 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
         return Ok(NextAction::AwaitApproval { step, effect_ids });
     }
     if calls.is_empty() {
+        // A checkpoint step answers with text only (tools off); the turn continues from it.
+        if crate::step_context::requested_checkpoint(tx, run, turn, step)? {
+            return Ok(NextAction::BuildNextStep { step: step + 1 });
+        }
         return Ok(NextAction::Finished);
     }
-    let budget = step_budget(tx)?;
-    if step + 1 >= budget {
-        return Ok(NextAction::StepBudgetExhausted { budget });
-    }
+    // No step limit (owner, 2026-12-11): a turn steps until the model stops calling tools;
+    // the model's context window is the only bound on its length.
     Ok(NextAction::BuildNextStep { step: step + 1 })
 }
 
@@ -865,22 +855,39 @@ pub(crate) enum InputItem {
 
 /// The next request's `input`: user input, then per answered step its assistant messages,
 /// its `function_call` items and their settled `function_call_output` items, in call order.
+///
+/// `plan` (`step_context`) fits a long turn in the window: steps before `plan.base` are replaced
+/// by the checkpoint that covers them (owner steering messages stay verbatim), large outputs of
+/// steps before `plan.hidden_through` are stubs, and a checkpoint request ends with the
+/// instruction to write one. `ContextPlan::WHOLE` renders every step whole.
 pub(crate) fn rebuild_input(
     tx: &Transaction,
     run: &str,
     turn: &str,
     user_input: Box<RawValue>,
+    plan: &crate::step_context::ContextPlan,
 ) -> Result<Vec<InputItem>> {
     let mut items = vec![InputItem::User(user_input)];
     let mut statement = tx.prepare(
-        "SELECT step,messages FROM turn_steps WHERE run=?1 AND turn=?2 AND state<>?3
+        "SELECT step,messages FROM turn_steps WHERE run=?1 AND turn=?2 AND state<>?3 AND step>=?4
          ORDER BY step",
     )?;
     let steps = statement
-        .query_map(params![run, turn, StepState::Requested.as_str()], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)))?
+        .query_map(params![run, turn, StepState::Requested.as_str(), plan.base], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // lane:steerstep: step-boundary deliveries, read from the journal (never the live inbox).
     let mut mail = crate::step_inbox::journaled(tx, run, turn)?.into_iter().peekable();
+    if let Some(checkpoint) = plan.checkpoint {
+        while let Some((_, content)) = mail.next_if(|(at, _)| *at <= checkpoint) {
+            items.push(InputItem::Message { kind: "message", role: "user", content });
+        }
+        let text = crate::step_context::checkpoint_text(tx, run, turn, checkpoint)?.unwrap_or_default();
+        items.push(InputItem::Message {
+            kind: "message",
+            role: "user",
+            content: crate::step_context::checkpoint_message(&text),
+        });
+    }
     for (step, messages) in steps {
         while let Some((_, content)) = mail.next_if(|(at, _)| *at <= step) {
             items.push(InputItem::Message { kind: "message", role: "user", content });
@@ -902,6 +909,11 @@ pub(crate) fn rebuild_input(
         }
         for row in calls {
             if let Some(output) = row.output {
+                let output = if plan.hides(step, output.len()) {
+                    crate::step_context::stub(step, output.len())
+                } else {
+                    output
+                };
                 items.push(InputItem::FunctionCallOutput {
                     kind: "function_call_output",
                     call_id: row.call.call_id,
@@ -911,6 +923,13 @@ pub(crate) fn rebuild_input(
         }
     }
     items.extend(mail.map(|(_, content)| InputItem::Message { kind: "message", role: "user", content }));
+    if plan.checkpoint_request {
+        items.push(InputItem::Message {
+            kind: "message",
+            role: "user",
+            content: crate::step_context::CHECKPOINT_INSTRUCTION.to_owned(),
+        });
+    }
     Ok(items)
 }
 
@@ -1291,7 +1310,7 @@ mod tests {
         answer(&tx, journal.cause, 1, &[call("c3", "create_file")])?;
         record_call_settled(&tx, &key(1), "c3", "out-3")?;
         let user = raw(r#"{"type":"message","role":"user","content":"hi"}"#)?;
-        let items = rebuild_input(&tx, RUN, TURN, user)?;
+        let items = rebuild_input(&tx, RUN, TURN, user, &crate::step_context::ContextPlan::WHOLE)?;
         assert_eq!(
             serde_json::to_string(&items)?,
             concat!(
@@ -1309,40 +1328,42 @@ mod tests {
         Ok(())
     }
 
+    /// Owner, 2026-12-11: a turn has no step limit. Well past the old budget of 96, a turn
+    /// whose last step still asked for tools steps again, and the next request is admitted.
     #[test]
-    fn step_budget_is_enforced() -> Result<()> {
-        let mut journal = journal("budget")?;
+    fn a_turn_has_no_step_limit() -> Result<()> {
+        let mut journal = journal("no-step-limit")?;
         let tx = journal.db.transaction()?;
-        let budget = engine_core::limits::TURN_STEP_BUDGET;
-        for step in 0..budget {
+        let steps = 200;
+        for step in 0..steps {
             let id = format!("c{step}");
             answer(&tx, journal.cause, step, &[call(&id, "read_file")])?;
             record_call_settled(&tx, &key(step), &id, "out")?;
             close_step(&tx, &key(step))?;
         }
-        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::StepBudgetExhausted { budget });
-        let over = record_requested(&tx, &key(budget), journal.cause, &raw("{}")?).err();
-        assert_eq!(over.as_ref().and_then(code), Some(StepFaultCode::BudgetExhausted));
-        let label = over.map(|error| error.to_string());
-        assert_eq!(label.as_deref().and_then(|text| text.split(' ').next()), Some("step_budget_exhausted"));
+        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::BuildNextStep { step: steps });
+        assert_eq!(refusal(record_requested(&tx, &key(steps), journal.cause, &raw("{}")?)), None);
         Ok(())
     }
 
-    /// SYN-6435: a workspace `synth-code.toml` next to the journal sets the step budget.
+    /// A workspace `synth-code.toml` written before 2026-12-11 may still set the retired
+    /// `turn_step_budget`; it loads, and the value limits nothing.
     #[test]
-    fn workspace_turn_step_budget_sets_the_budget() -> Result<()> {
-        let mut journal = journal("budget-workspace")?;
-        crate::temper_config::write_workspace_override(&journal.dir, "turn_step_budget = 32", "turn_step_budget = 2")?;
+    fn a_retired_workspace_step_budget_is_ignored() -> Result<()> {
+        let mut journal = journal("retired-step-budget")?;
+        crate::temper_config::write_workspace_override(
+            &journal.dir,
+            "[temper.limits]\n",
+            "[temper.limits]\nturn_step_budget = 2\n",
+        )?;
         let tx = journal.db.transaction()?;
-        for step in 0..2 {
+        for step in 0..3 {
             let id = format!("c{step}");
             answer(&tx, journal.cause, step, &[call(&id, "read_file")])?;
             record_call_settled(&tx, &key(step), &id, "out")?;
             close_step(&tx, &key(step))?;
         }
-        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::StepBudgetExhausted { budget: 2 });
-        let over = record_requested(&tx, &key(2), journal.cause, &raw("{}")?).err();
-        assert_eq!(over.as_ref().and_then(code), Some(StepFaultCode::BudgetExhausted));
+        assert_eq!(next_action(&tx, RUN, TURN)?, NextAction::BuildNextStep { step: 3 });
         Ok(())
     }
 

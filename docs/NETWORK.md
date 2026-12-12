@@ -1,22 +1,25 @@
 # Data and network
 
-Synth Code has no telemetry and no crash reporting. This page lists every host it contacts and what it sends.
+Synth Code sends no automatic client telemetry or crash reports. This page lists every host it contacts and what it sends.
 
 ## Synth hosts
 
-Synth Code does not contact Synth hosts at startup. It contacts them only when you sign in, when you check your account, or when you run a turn on a role configured for Synth's Inkling model.
+Synth Code contacts Synth hosts for sign-in, account checks, and Inkling turns.
 
 | Host | Used for |
 | --- | --- |
-| `api.usesynth.ai` | Synth account: sign-in, account status, balance |
+| `api.usesynth.ai` | Synth sign-in, account status, and balance |
 | `mcp.usesynth.ai` | Synth OAuth sign-in |
 | `shoal.usesynth.ai` | Inkling model inference |
 
 All three use HTTPS.
 
+Synth records a successful new Synth Code OAuth sign-in with your account ID,
+organization ID, time, and sign-in method.
+
 ## ChatGPT / Codex subscription host
 
-Synth Code supports ChatGPT / Codex subscriptions alongside Synth subscriptions as a first-class provider. It does not contact `chatgpt.com` at startup; it contacts it only when you check your Codex subscription status or run a turn on a role configured for the Codex subscription, using the local OAuth session written by `codex login` (never an API key).
+When you assign a role to Codex, Synth Code can check subscription usage at startup. It also contacts ChatGPT for status checks and turns on that role. These requests use the local OAuth session from `codex login`.
 
 | Host | Used for |
 | --- | --- |
@@ -42,7 +45,9 @@ A Codex subscription turn goes to `https://chatgpt.com/backend-api/codex/respons
 
 ## What turns send
 
-Each turn sends the model name, the conversation text, the definitions of the role's active tools (the four workspace tools `read_file`, `count_bytes`, `create_file`, and `replace_file`, plus the runtime and enabled bundled-pack tools granted to that role — such as monitors, journal/evidence reads, Glyph view authoring, memory/research-record tools, and any enabled MCP server tools), and the results of the tool calls the model made in this turn. A tool result can hold the contents of a workspace file the model read. A proposed `create_file` or `replace_file` change is held until you approve it; denied changes are reported to the model as denied and nothing is written.
+Each turn sends the model name, conversation, active tool definitions and tool results to the provider assigned to that role. Results can include file contents and command output.
+
+The four workspace tools are `read_file`, `count_bytes`, `create_file`, and `replace_file`. The role can also have runtime, plugin and MCP tools. File changes require approval. A confined read-only command can run without prompting. Commands that request network access or workspace writes require approval.
 
 ## Downloaded skills and packs
 

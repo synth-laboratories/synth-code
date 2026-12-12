@@ -9,7 +9,7 @@
 //! Approved probes execute via [`super::probe_runner`] inside an offline read-only sandbox
 //! with exact SHA-256 verification of the command text and any workspace script (SYN-6465).
 use super::model::{Monitor, MonitorSpec, Source};
-use super::probe_runner::{compute_approval_pin, constant_time_eq};
+use super::probe_runner::{SCRIPT_SIBLINGS_NOTE, compute_approval_pin, constant_time_eq};
 use super::store::{self, Approval, MonitorRefusal, ProbeApprovalPin};
 use super::tools::{Manage, MonitorToolOutput};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch};
@@ -44,6 +44,9 @@ pub(crate) struct ProbeProposal {
     /// Lowercase SHA-256 hex digest of `script_path` at proposal time; re-verified at delivery and exec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) script_sha256: Option<String>,
+    /// Shown with a pinned script: its sibling modules are read live, not pinned (SYN-6710).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) script_siblings: Option<String>,
     pub(crate) spec: MonitorSpec,
 }
 
@@ -143,6 +146,7 @@ pub(crate) fn propose(
         owner,
         id: id.to_owned(),
         command: command.to_owned(),
+        script_siblings: pin.script_path.as_ref().map(|_| SCRIPT_SIBLINGS_NOTE.to_owned()),
         script_path: pin.script_path,
         script_sha256: pin.script_sha256,
         spec: spec.clone(),

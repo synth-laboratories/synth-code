@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TextIO, TypeAlias
 
+from .side_quiet import is_quiet_side_message
 from .history_wire import message_text
 from .limits import LIMITS
 from .row_provenance import copied_text, painted_text
@@ -147,6 +148,8 @@ def latest_final_reply(timeline) -> dict | None:
             continue
         if not payload.get("text") and payload.get("text_ref") is None:
             continue
+        if is_quiet_side_message(payload):
+            continue  # SYN-6706: a side agent's quiet `ok` is never a reply to copy
         return payload
     return None
 

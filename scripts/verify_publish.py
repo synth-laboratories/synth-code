@@ -1,4 +1,4 @@
-"""Verify the selected Synth Code v0.0.4 assets before or after publication.
+"""Verify selected Synth Code release assets before or after publication.
 
 The public edition is proven by ``BUILD_EDITION = Edition.PUBLIC`` in
 ``synth_code/edition.py`` and by the native manifest ``scripts/package.py`` writes and
@@ -18,6 +18,7 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
+from datetime import date
 from dataclasses import dataclass
 from enum import StrEnum
 from email.parser import BytesParser
@@ -42,8 +43,9 @@ __all__ = [
 
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
-VERSION = "0.0.4"
-TAG = f"{PROJECT}-v{VERSION}"
+STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+NIGHTLY = re.compile(STABLE.pattern + r"\.dev([0-9]{8})[0-9]{2}")
+
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
 NATIVE_PREFIX = "synth_code/native/"
@@ -135,8 +137,25 @@ def refuse_unless(condition, code: PublishRefusal, stage: str, cause: str) -> No
         raise PublishRefused(code, stage, cause)
 
 
-def wheel_filename(platform: str) -> str:
-    return f"synth_code-{VERSION}-py3-none-{platform}.whl"
+class Channel(StrEnum):
+    STABLE = "stable"
+    NIGHTLY = "nightly"
+
+
+def release_version(version: str, channel: Channel) -> str:
+    pattern = NIGHTLY if channel is Channel.NIGHTLY else STABLE
+    match = pattern.fullmatch(version)
+    refuse_unless(match is not None, PublishRefusal.REQUEST_INVALID, "request", f"invalid {channel} version: {version}")
+    if channel is Channel.NIGHTLY and match is not None:
+        try:
+            date.fromisoformat(match[1])
+        except ValueError as error:
+            raise PublishRefused(PublishRefusal.REQUEST_INVALID, "request", "nightly date is invalid") from error
+    return version
+
+
+def wheel_filename(platform: str, version: str) -> str:
+    return f"synth_code-{version}-py3-none-{platform}.whl"
 
 
 def require(condition, message: str) -> None:
@@ -163,44 +182,66 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def request(tag: str, manifest_sha256: str) -> None:
-    refuse_unless(tag == TAG, PublishRefusal.REQUEST_INVALID, "request", f"expected release tag {TAG}, got {tag}")
+def request(
+    tag: str | None,
+    manifest_sha256: str,
+    *,
+    version: str | None = None,
+    channel: Channel = Channel.STABLE,
+) -> str:
+    """Validate the dispatch inputs and return their selected version."""
+    if version is None:
+        if channel is Channel.NIGHTLY:
+            raise PublishRefused(PublishRefusal.REQUEST_INVALID, "request", "nightly requires --version")
+        prefix = f"{PROJECT}-v"
+        if tag is None or not tag.startswith(prefix):
+            raise PublishRefused(PublishRefusal.REQUEST_INVALID, "request", f"expected stable tag {prefix}X.Y.Z")
+        version = tag.removeprefix(prefix)
+    release_version(version, channel)
+    expected_tag = None if channel is Channel.NIGHTLY else f"{PROJECT}-v{version}"
+    refuse_unless(
+        tag == expected_tag, PublishRefusal.REQUEST_INVALID, "request",
+        f"expected {channel} tag {expected_tag}, got {tag}",
+    )
     refuse_unless(
         re.fullmatch(r"[0-9a-f]{64}", manifest_sha256),
         PublishRefusal.REQUEST_INVALID,
         "request",
         "manifest sha256 is not 64 lowercase hex digits",
     )
+    return version
 
 
-def verify_source(repo: Path, tag: str, commit: str, tree: str) -> None:
+def verify_source(
+    repo: Path, tag: str | None, commit: str, tree: str, *,
+    version: str, channel: Channel = Channel.STABLE,
+) -> None:
     def git(*arguments: str) -> bytes:
         return subprocess.check_output(
             ["git", "--no-replace-objects", "-C", repo, *arguments], timeout=15
         ).strip()
 
-    require(
-        git("rev-parse", f"refs/tags/{tag}^{{commit}}").decode() == commit,
-        "Tag does not select the qualified public commit",
-    )
+    if channel is Channel.NIGHTLY:
+        require(
+            git("rev-parse", "HEAD", "refs/remotes/origin/nightly").decode().splitlines() == [commit, commit],
+            "Nightly must match the checkout and origin/nightly",
+        )
+    else:
+        require(
+            git("rev-parse", f"refs/tags/{tag}^{{commit}}").decode() == commit,
+            "Tag does not select the qualified public commit",
+        )
     require(
         git("rev-parse", f"{commit}^{{tree}}").decode() == tree,
         "Tagged source tree differs from the qualified export",
     )
-    subprocess.run(
-        [
-            "git",
-            "--no-replace-objects",
-            "-C",
-            repo,
-            "merge-base",
-            "--is-ancestor",
-            commit,
-            "refs/remotes/origin/main",
-        ],
-        check=True,
-        timeout=15,
-    )
+    if channel is Channel.STABLE:
+        subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "merge-base", "--is-ancestor",
+             commit, "refs/remotes/origin/main"],
+            check=True,
+            timeout=15,
+        )
     pyproject = EXPORT_PYPROJECT
     shown = subprocess.run(
         ["git", "--no-replace-objects", "-C", repo, "show", f"{commit}:{pyproject}"],
@@ -215,7 +256,7 @@ def verify_source(repo: Path, tag: str, commit: str, tree: str) -> None:
     )
     project = tomllib.loads(shown.stdout.decode())["project"]
     require(
-        (project["name"], project["version"]) == (PROJECT, VERSION),
+        (project["name"], project["version"]) == (PROJECT, version),
         "Tagged source package identity mismatch",
     )
 
@@ -230,7 +271,7 @@ class WheelEntry:
     source_commit: str
 
 
-def parse_manifest(raw: bytes) -> tuple[dict, tuple[WheelEntry, ...]]:
+def parse_manifest(raw: bytes, *, version: str) -> tuple[dict, tuple[WheelEntry, ...]]:
     manifest = json.loads(raw)
     schema = manifest.get("schema") if isinstance(manifest, dict) else None
     refuse_unless(
@@ -246,7 +287,7 @@ def parse_manifest(raw: bytes) -> tuple[dict, tuple[WheelEntry, ...]]:
         f"fields {sorted(manifest)}",
     )
     refuse_unless(
-        (manifest["project"], manifest["version"], manifest["repository"]) == (PROJECT, VERSION, REPOSITORY),
+        (manifest["project"], manifest["version"], manifest["repository"]) == (PROJECT, version, REPOSITORY),
         PublishRefusal.MANIFEST_INVALID,
         "manifest",
         "publication identity mismatch",
@@ -275,7 +316,7 @@ def parse_manifest(raw: bytes) -> tuple[dict, tuple[WheelEntry, ...]]:
     )
     for w in wheels:
         refuse_unless(
-            w.filename == wheel_filename(w.platform) and w.native_platform == RELEASE_PLATFORMS[w.platform],
+            w.filename == wheel_filename(w.platform, version) and w.native_platform == RELEASE_PLATFORMS[w.platform],
             PublishRefusal.MANIFEST_INVALID,
             "manifest",
             f"{w.platform}: filename {w.filename!r} / native platform {w.native_platform!r}",
@@ -327,7 +368,7 @@ def export_matcher(export_tree: Path):
     return PackageRefused, require_wheel_matches_export
 
 
-def python_files(entries: dict[str, tuple[bytes, int]], platform: str) -> dict[str, bytes]:
+def python_files(entries: dict[str, tuple[bytes, int]], platform: str, *, version: str) -> dict[str, bytes]:
     """Package files every platform wheel must share: no dist-info, no native runtime."""
     files = {
         name: data
@@ -335,13 +376,13 @@ def python_files(entries: dict[str, tuple[bytes, int]], platform: str) -> dict[s
         if not name.split("/", 1)[0].endswith(".dist-info") and not name.startswith(NATIVE_PREFIX)
     }
     try:
-        backend_wheels.verify(files, platform, f"synth_code-{VERSION}")
+        backend_wheels.verify(files, platform, f"synth_code-{version}")
     except backend_wheels.BackendWheelRefused as error:
         raise PublishRefused(PublishRefusal.WHEEL_NOT_FROM_EXPORT, f"backend_wheels:{platform}", str(error)) from error
     return files
 
 
-def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]]:
+def verify_wheel(assets: Path, entry: WheelEntry, *, version: str) -> dict[str, tuple[bytes, int]]:
     stage = f"wheel:{entry.platform}"
     wheel = assets / entry.filename
     refuse_unless(
@@ -350,7 +391,7 @@ def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]
         stage,
         entry.filename,
     )
-    metadata_path = f"synth_code-{VERSION}.dist-info"
+    metadata_path = f"synth_code-{version}.dist-info"
     with zipfile.ZipFile(wheel) as archive:
         infos = archive.infolist()
         refuse_unless(
@@ -397,7 +438,7 @@ def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]
     )
     hooks = [hook.decode() for hook in QUALIFICATION_HOOKS if hook in runtime]
     refuse_unless(not hooks, PublishRefusal.RUNTIME_HAS_QUALIFICATION_HOOKS, stage, ",".join(hooks))
-    expected_native = {"version": VERSION, "sha256": entry.native_sha256, "platform": entry.native_platform}
+    expected_native = {"version": version, "sha256": entry.native_sha256, "platform": entry.native_platform}
     refuse_unless(
         json.loads(member(NATIVE_MANIFEST)) == expected_native,
         PublishRefusal.NATIVE_MANIFEST_UNBOUND,
@@ -412,7 +453,7 @@ def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]
     )
     metadata = BytesParser().parsebytes(member(f"{metadata_path}/METADATA"))
     refuse_unless(
-        (metadata["Name"], metadata["Version"]) == (PROJECT, VERSION),
+        (metadata["Name"], metadata["Version"]) == (PROJECT, version),
         PublishRefusal.WHEEL_IDENTITY_MISMATCH,
         stage,
         f"{metadata['Name']} {metadata['Version']}",
@@ -429,13 +470,15 @@ def verify_wheel(assets: Path, entry: WheelEntry) -> dict[str, tuple[bytes, int]
 
 def verify(
     assets: Path,
-    tag: str,
+    tag: str | None,
     manifest_sha256: str,
     *,
     repo: Path | None = None,
     export_tree: Path | None = None,
+    version: str | None = None,
+    channel: Channel = Channel.STABLE,
 ) -> dict:
-    request(tag, manifest_sha256)
+    version = request(tag, manifest_sha256, version=version, channel=channel)
     raw = bounded_file(assets / "publish-manifest.json", 16_384)
     refuse_unless(
         sha(raw) == manifest_sha256,
@@ -443,15 +486,17 @@ def verify(
         "manifest",
         f"{sha(raw)} != selected {manifest_sha256}",
     )
-    manifest = verify_assets(assets, raw, export_tree=export_tree)
+    manifest = verify_assets(assets, raw, export_tree=export_tree, version=version)
     if repo is not None:
-        verify_source(repo, tag, manifest["public_commit"], manifest["public_tree"])
+        verify_source(repo, tag, manifest["public_commit"], manifest["public_tree"], version=version, channel=channel)
     return manifest
 
 
-def verify_assets(assets: Path, raw: bytes, *, export_tree: Path | None = None) -> dict:
+def verify_assets(
+    assets: Path, raw: bytes, *, export_tree: Path | None = None, version: str,
+) -> dict:
     """Verify manifest contents and wheel bytes before recording the manifest."""
-    manifest, wheels = parse_manifest(raw)
+    manifest, wheels = parse_manifest(raw, version=version)
     present = sorted(path.name for path in assets.glob("*.whl"))
     refuse_unless(
         present == sorted(w.filename for w in wheels),
@@ -459,7 +504,10 @@ def verify_assets(assets: Path, raw: bytes, *, export_tree: Path | None = None) 
         "assets",
         f"present {present}",
     )
-    contents = {w.platform: python_files(verify_wheel(assets, w), w.platform) for w in wheels}
+    contents = {
+        w.platform: python_files(verify_wheel(assets, w, version=version), w.platform, version=version)
+        for w in wheels
+    }
     source_contents = {
         platform: {name: data for name, data in files.items() if not backend_wheels.is_companion(name)}
         for platform, files in contents.items()
@@ -479,7 +527,7 @@ def verify_assets(assets: Path, raw: bytes, *, export_tree: Path | None = None) 
             try:
                 require_wheel_matches_export(
                     {n: (d, 0o644) for n, d in files.items()}, export_tree,
-                    platform=platform, distribution=f"synth_code-{VERSION}",
+                    platform=platform, distribution=f"synth_code-{version}",
                 )
             except package_refused as error:
                 raise PublishRefused(
@@ -534,8 +582,9 @@ def verify_registry_payload(payload: dict, manifest: dict) -> dict[str, str]:
     """Registry files must be exactly the manifest's wheels; returns filename -> download URL."""
     stage = "registry"
     info = payload["info"]
+    version = manifest["version"]
     refuse_unless(
-        (info["name"], info["version"]) == (PROJECT, VERSION),
+        (info["name"], info["version"]) == (PROJECT, version),
         PublishRefusal.REGISTRY_MISMATCH,
         stage,
         "package identity",
@@ -567,7 +616,7 @@ def verify_registry_payload(payload: dict, manifest: dict) -> dict[str, str]:
 
 
 def verify_registry(manifest: dict) -> None:
-    endpoint = f"https://pypi.org/pypi/{PROJECT}/{VERSION}/json"
+    endpoint = f"https://pypi.org/pypi/{PROJECT}/{manifest['version']}/json"
     # PyPI's per-version JSON can 404 for several minutes after an upload that the
     # project JSON and simple index already list (seen at 0.0.2): wait up to 10 minutes.
     for attempt in range(40):
@@ -596,7 +645,9 @@ def verify_registry(manifest: dict) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path)
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--tag")
+    parser.add_argument("--version", help="Required for nightly. Stable defaults to the version in --tag.")
+    parser.add_argument("--channel", type=Channel, choices=list(Channel), default=Channel.STABLE)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--export-tree", type=Path, help="exported public tree; wheels must match it")
@@ -607,13 +658,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--github-output", type=Path, help="append step outputs (wheels, manifest_sha256)")
     args = parser.parse_args(argv)
-    request(args.tag, args.manifest_sha256)
+    request(args.tag, args.manifest_sha256, version=args.version, channel=args.channel)
     if args.request_only:
         return
     if args.assets is None or args.repo is None:
         parser.error("--assets and --repo are required for release verification")
     manifest = verify(
-        args.assets, args.tag, args.manifest_sha256, repo=args.repo, export_tree=args.export_tree
+        args.assets, args.tag, args.manifest_sha256, repo=args.repo, export_tree=args.export_tree,
+        version=args.version, channel=args.channel
     )
     if args.check_git:
         verify_checked_out(args.repo, manifest)

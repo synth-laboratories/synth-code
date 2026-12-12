@@ -1,7 +1,7 @@
 //! The single integration point the ticker calls each pass.
 use super::evaluate::{
     MonitorState, MonitorVerdict, advance, carried, comparison_key, evaluate, expired, field,
-    record_probe_failure, supporting_cause_seq,
+    ProbeFailure, ProbeFailureDetail, record_probe_failure, supporting_cause_seq,
 };
 use super::model::{
     Condition, Every, Monitor, Observation, ObservationRefused, ProbeObservationError, Source,
@@ -112,6 +112,45 @@ pub(crate) struct TickOutcome {
     pub(crate) fired: Vec<FiredMonitor>,
     pub(crate) refused: Vec<(String, ObservationRefused)>,
     pub(crate) truncated: Vec<BacklogTruncated>,
+    /// First failures of approved probes since their last successful observation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) first_probe_failures: Vec<ProbeFailureNotice>,
+    /// Probe monitors quarantined this pass; the ticker wakes each owner once (SYN-6709).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quarantined: Vec<ProbeFailureNotice>,
+}
+
+/// The owner and diagnostic for a probe's first failure or quarantine transition.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct ProbeFailureNotice {
+    pub(crate) monitor_id: String,
+    pub(crate) owner_role: String,
+    pub(crate) failure: ProbeFailure,
+}
+
+impl ProbeFailureNotice {
+    /// The wake text: monitor, code, exit status, and the first kept stderr line (already
+    /// redacted). Re-approve the probe to lift the quarantine.
+    pub(crate) fn wake_message(&self) -> String {
+        let failure = &self.failure;
+        let first = failure.stderr_tail.first().map_or("(no stderr)", String::as_str);
+        let status = match (failure.exit_code, failure.signal, failure.elapsed_ms) {
+            (Some(code), _, _) => format!("exit {code}"),
+            (None, Some(signal), _) => format!("signal {signal}"),
+            (None, None, Some(elapsed)) => format!("timed out after {elapsed} ms"),
+            (None, None, None) => "no exit status".to_owned(),
+        };
+        let hint = failure.hint.as_deref().map_or(String::new(), |hint| format!(" ({hint})"));
+        let transition = if failure.quarantined {
+            format!("quarantined after {} failures", failure.attempt)
+        } else {
+            "failed".to_owned()
+        };
+        format!(
+            "probe monitor {} {transition}: {} ({status}): {first}{hint}",
+            self.monitor_id, failure.code
+        )
+    }
 }
 
 /// Evaluate every approved, due monitor of `run` at `observed_at_ms`, persist each
@@ -140,7 +179,7 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
             Ok(reading) => reading,
             Err(refusal) => {
                 if is_probe {
-                    persist_probe_refusal(tx, run, &monitor.id, &stored.state, observed_at_ms, &refusal)?;
+                    persist_probe_refusal(tx, run, &stored, observed_at_ms, &refusal, &mut outcome)?;
                 }
                 outcome.refused.push((monitor.id.clone(), refusal));
                 continue;
@@ -148,7 +187,7 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
         };
         if let Err(refusal) = reading.observation.check() {
             if is_probe {
-                persist_probe_refusal(tx, run, &monitor.id, &stored.state, observed_at_ms, &refusal)?;
+                persist_probe_refusal(tx, run, &stored, observed_at_ms, &refusal, &mut outcome)?;
             }
             outcome.refused.push((monitor.id.clone(), refusal));
             continue;
@@ -183,20 +222,37 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
 fn persist_probe_refusal(
     tx: &Transaction,
     run: &str,
-    id: &str,
-    state: &MonitorState,
+    stored: &StoredMonitor,
     observed_at_ms: u64,
     refusal: &ObservationRefused,
+    outcome: &mut TickOutcome,
 ) -> Result<()> {
-    let (code, retryable) = match refusal {
+    let (code, retryable, detail) = match refusal {
         ObservationRefused::ProbeFailed { error } if error.is_pass_deferred() => return Ok(()),
-        ObservationRefused::ProbeFailed { error } => (error.code(), error.is_retryable()),
-        ObservationRefused::TooManyEntries { .. } => ("too_many_entries", true),
-        ObservationRefused::FieldNotFinite { .. } => ("field_not_finite", true),
-        ObservationRefused::SourceNotObservable { .. } => ("source_not_observable", false),
+        ObservationRefused::ProbeFailed { error } => (error.code(), error.is_retryable(), error.failure_detail()),
+        ObservationRefused::TooManyEntries { .. } => ("too_many_entries", true, ProbeFailureDetail::default()),
+        ObservationRefused::FieldNotFinite { .. } => ("field_not_finite", true, ProbeFailureDetail::default()),
+        ObservationRefused::SourceNotObservable { .. } => ("source_not_observable", false, ProbeFailureDetail::default()),
     };
-    let next = record_probe_failure(state, observed_at_ms, code, retryable);
-    store::save_state(tx, run, id, &next)
+    let state = &stored.state;
+    let was_quarantined = state.probe_retry.as_ref().is_some_and(|retry| retry.quarantined);
+    let next = record_probe_failure(state, observed_at_ms, code, retryable, detail);
+    if !was_quarantined
+        && let Some(failure) = next.probe_retry.as_ref().and_then(|retry| retry.last_failure.clone())
+    {
+        if let Some(notices) = match (failure.quarantined, failure.attempt) {
+            (true, _) => Some(&mut outcome.quarantined),
+            (false, 1) => Some(&mut outcome.first_probe_failures),
+            (false, _) => None,
+        } {
+            notices.push(ProbeFailureNotice {
+                monitor_id: stored.monitor.id.clone(),
+                owner_role: stored.monitor.owner_role.clone(),
+                failure,
+            });
+        }
+    }
+    store::save_state(tx, run, &stored.monitor.id, &next)
 }
 
 /// One evaluation: the state after `observation`, or `None` when the monitor expired.

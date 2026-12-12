@@ -96,12 +96,27 @@ pub(crate) fn journal_pass(tx: &rusqlite::Transaction<'_>, observed_ms: i64) -> 
             probe_deadline: pass_deadline,
         };
         let outcome = crate::monitors::tick::tick(tx, &run, observed_at, &mut observer)?;
+        let first_probe_failures: BTreeMap<_, _> = outcome.first_probe_failures.iter()
+            .map(|notice| (notice.monitor_id.as_str(), notice))
+            .collect();
         for (monitor_id, refusal) in &outcome.refused {
-            if let ObservationRefused::ProbeFailed { error } = refusal
-                && !error.is_pass_deferred()
-            {
-                crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, error, observed_at)?;
+            let first = first_probe_failures.get(monitor_id.as_str()).copied();
+            let fact_seq = match (refusal, first) {
+                (ObservationRefused::ProbeFailed { error }, _) if !error.is_pass_deferred() => {
+                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, error, observed_at)?
+                }
+                (_, Some(notice)) => {
+                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, &notice.failure, observed_at)?
+                }
+                _ => continue,
+            };
+            if let Some(notice) = first {
+                pass.fired.push(super::fire_probe_failure(tx, &run, notice, fact_seq, observed_ms)?);
             }
+        }
+        for quarantined in &outcome.quarantined {
+            let fact_seq = crate::monitors::facts::record_probe_quarantined(tx, &run, quarantined, observed_at)?;
+            pass.fired.push(super::fire_probe_failure(tx, &run, quarantined, fact_seq, observed_ms)?);
         }
         for truncated in &outcome.truncated {
             crate::monitors::facts::record_backlog_truncated(tx, &run, truncated, observed_at)?; // lane:glyphdur2

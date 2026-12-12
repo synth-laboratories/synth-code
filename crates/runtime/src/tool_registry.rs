@@ -9,8 +9,8 @@
 
 use crate::domain_refusal::DomainRefusalCode;
 use crate::effect_delivery::{DeliveryReceipt, ProposalOrigin};
-use crate::fault::{Refusal, RefusalCode};
-use crate::files::Action;
+use crate::fault::{CheckValue, Refusal, RefusalCode};
+use crate::files::{Action, ByteRange, READ_BYTES_MAX, RANGE_LIMIT_MIN};
 use crate::journal::ProposalInput;
 use anyhow::{Context, Result};
 use rusqlite::Transaction;
@@ -18,6 +18,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
+
+mod read_file_range;
+use read_file_range::RangeOutput;
 
 /// Which tool families a registry advertises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +116,8 @@ pub(crate) enum ToolRefusalCode {
     CredentialFileRefused,
     /// `script_result` named a stream no `script_launch` of this run registered. // lane:scriptlaunch
     ScriptResultUnknownStream,
+    /// `command_result` named a job no `command_run` of this run started. // SYN-6713
+    CommandResultUnknownJob,
     /// A workspace or effect refusal from the file or effect authority.
     #[serde(untagged)]
     Domain(DomainRefusalCode),
@@ -232,6 +237,50 @@ pub(crate) fn effect_id(identity: &str, step: u32, call_id: &str) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathArgs {
+    path: String,
+}
+
+/// Strict tool schemas send null for unused selectors. Older callers may omit them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    path: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    json_index: Option<u64>,
+}
+
+enum ReadMode {
+    Whole,
+    Range(ByteRange),
+    JsonIndex(u64),
+}
+
+impl ReadArgs {
+    fn mode(&self) -> Result<ReadMode, ToolRefusalCode> {
+        let ranged = self.offset.is_some() || self.limit.is_some();
+        if let Some(index) = self.json_index {
+            if ranged {
+                return Err(ToolRefusalCode::ToolArgumentsInvalid);
+            }
+            return Ok(ReadMode::JsonIndex(index));
+        }
+        if !ranged {
+            return Ok(ReadMode::Whole);
+        }
+        let limit = self.limit.map_or(READ_BYTES_MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX).clamp(RANGE_LIMIT_MIN, READ_BYTES_MAX)
+        });
+        Ok(ReadMode::Range(ByteRange { offset: self.offset.unwrap_or(0), limit }))
+    }
+}
+
+/// Only the `path` of a path tool's arguments, for gates that inspect it before dispatch.
+#[derive(Deserialize)]
+struct PathField {
     path: String,
 }
 
@@ -389,14 +438,19 @@ impl ToolRegistry {
         Ok(tools)
     }
 
-    /// The side step's effective tools (`agent_tools::side_tools`) that this registry advertises;
+    /// The side step's effective tools (`agent_tools::side_tools`) that this registry advertises
+    /// (agent, MCP and lane tools, and the read-only workspace tools when the class grant and the
+    /// entry both name them);
     /// a side step uses tools only when this is non-empty, and then only these.
     pub(crate) fn side_definitions(&self, tx: &Transaction, run: &str, actor: &str) -> Result<Vec<FunctionTool>> {
         let granted = crate::agent_tools::side_tools(tx, run, actor)?;
         Ok(self
             .definitions()?
             .into_iter()
-            .filter(|tool| matches!(self.kind(tool.name), Some(ToolKind::Agent | ToolKind::Mcp)) && granted.iter().any(|g| g == tool.name))
+            .filter(|tool| {
+                let offered = matches!(self.kind(tool.name), Some(ToolKind::Agent | ToolKind::Mcp)) || is_side_read_tool(tool.name);
+                offered && granted.iter().any(|g| g == tool.name)
+            })
             .chain(self.lane_definitions(&granted)?)
             .collect())
     }
@@ -467,6 +521,24 @@ impl ToolRegistry {
             }
             return recover_refusal(crate::script_launch::credential_list(transaction, call.arguments));
         }
+        if call.name == crate::command_run::TOOL { // SYN-6712: hidden until delivery runs the job
+            if !crate::command_run::ADVERTISED {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return recover_refusal(crate::command_run::propose(transaction, step, call));
+        }
+        if call.name == crate::command_result::TOOL { // SYN-6713: the read side of command_run
+            if !crate::command_run::ADVERTISED || step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return recover_refusal(crate::command_result::read(transaction, step.run, call.arguments));
+        }
+        if call.name == crate::grade_record::TOOL { // SYN-6714: Core records each measurement it ran
+            if !crate::command_run::ADVERTISED || step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return recover_refusal(crate::grade_record::record(transaction, step, call.arguments));
+        }
         if call.name == crate::script_result::TOOL { // lane:scriptlaunch
             if step.actor != "core" {
                 return Ok(refused(ToolRefusalCode::UnknownTool));
@@ -517,12 +589,8 @@ impl ToolRegistry {
             (_, "hide_monitor") => parse(call.arguments).map(|args| crate::agent_tools::ui::hide_monitor(transaction, step, call, args)), // lane:uitools
             (_, "open_side_agent_panel") => parse(call.arguments).map(|args| crate::agent_tools::ui::open_side_agent_panel(transaction, step, call, args)), // lane:uitools
             (ToolKind::Agent, _) => return Ok(refused(ToolRefusalCode::ToolUnavailable)),
-            (_, "read_file") => parse(call.arguments).map(|args: PathArgs| {
-                read_file(transaction, step, call, &args.path)
-            }),
-            (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| {
-                count_bytes(transaction, step, call, &args.path)
-            }),
+            (_, "read_file") => parse(call.arguments).map(|args: ReadArgs| read_file(&args)),
+            (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| count_bytes(&args.path)),
             (_, "create_file") => parse(call.arguments).map(|args: CreateArgs| {
                 propose(transaction, step, call, Action::Create, args.path, args.content, None)
             }),
@@ -534,6 +602,21 @@ impl ToolRegistry {
             Err(code) => Ok(refused(code)),
         }
     }
+}
+
+/// The workspace tools a side step may run: read-only ones. The shipped `sideagent` grant
+/// leaves them out (SYN-6425); a workspace policy that grants one to the class, for an agent
+/// whose entry lists it, lets that side agent read workspace-relative files. Writes stay core's.
+const SIDE_READ_TOOLS: [&str; 2] = ["read_file", "count_bytes"];
+
+pub(crate) fn is_side_read_tool(name: &str) -> bool {
+    SIDE_READ_TOOLS.contains(&name)
+}
+
+/// Whether a path tool's arguments name an absolute path, or are not a path object at all
+/// (an unparseable call is treated as absolute, so it is refused, never dispatched).
+pub(crate) fn names_absolute_path(arguments: &str) -> bool {
+    serde_json::from_str::<PathField>(arguments).map_or(true, |args| args.path.starts_with('/'))
 }
 
 /// Every tool name the registry can dispatch or advertise, any edition: the profile's tool
@@ -595,6 +678,67 @@ struct ReadOutput<'a> {
 }
 
 #[derive(Serialize)]
+struct JsonIndexOutput<'a> {
+    path: &'a str,
+    sha256: String,
+    file_bytes: u64,
+    json_index: u64,
+    content: &'a str,
+}
+
+fn json_index_output(path: &str, index: u64, read: crate::files::JsonRead) -> Result<ToolDispatch> {
+    complete(&JsonIndexOutput {
+        path,
+        sha256: read.sha256,
+        file_bytes: read.file_bytes,
+        json_index: index,
+        content: read.content.get(),
+    })
+}
+
+/// The file's size when ERROR is a read cap refusing a file as too large.
+fn too_large(error: &anyhow::Error) -> Option<u64> {
+    let refusal = error.downcast_ref::<Refusal>()?;
+    match (&refusal.code, refusal.failed_check, &refusal.actual) {
+        (
+            RefusalCode::Domain(DomainRefusalCode::BoundedRegularFileRequired),
+            "file_bytes_lte",
+            CheckValue::Count(bytes),
+        ) => Some(*bytes),
+        _ => None,
+    }
+}
+
+/// A too-large read, refused with its size and how to read part of it (SYN-6688).
+fn too_large_refusal(bytes: u64) -> ToolDispatch {
+    let range_max = engine_core::limits::READ_RANGE_FILE_BYTES_MAX;
+    let cause = if bytes > range_max as u64 {
+        format!("file is {bytes} bytes, over the {range_max}-byte limit for any read_file call")
+    } else {
+        format!(
+            "file is {bytes} bytes; one read_file call returns at most {READ_BYTES_MAX} bytes. \
+             Use offset and limit in bytes for a slice, or set limit to null with a byte offset to fill a page. \
+             Continue only while next_offset is non-null. \
+             For a JSON array, pass json_index with offset and limit null to read one item"
+        )
+    };
+    let code = DomainRefusalCode::BoundedRegularFileRequired;
+    refused_with(
+        ToolRefusalCode::Domain(code),
+        crate::effect_refusal::EffectRefusal {
+            code: code.label().to_owned(),
+            stage: "admission".to_owned(),
+            cause: crate::effect_refusal::bounded_cause(&cause),
+        },
+    )
+}
+
+/// Refuse a too-large read with its size; pass every other error through.
+fn or_too_large(result: Result<ToolDispatch>) -> Result<ToolDispatch> {
+    result.or_else(|error| too_large(&error).map(too_large_refusal).ok_or(error))
+}
+
+#[derive(Serialize)]
 struct CountOutput<'a> {
     path: &'a str,
     bytes: usize,
@@ -617,15 +761,7 @@ enum ExternalReadTool {
     CountBytes,
 }
 
-impl ExternalReadTool {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::ReadFile => "read_file",
-            Self::CountBytes => "count_bytes",
-        }
-    }
-}
-
+/// The body of a `read_external` card proposed before SYN-6688; kept so journaled cards deliver.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalReadBody {
@@ -637,97 +773,103 @@ struct ExternalReadBody {
     summary: Box<RawValue>,
 }
 
-fn read_file(
-    transaction: &Transaction,
-    step: &StepContext<'_>,
-    call: &ToolCall<'_>,
-    path: &str,
-) -> Result<ToolDispatch> {
-    if let Some(refusal) = crate::script_launch::credential_file_refusal(path) { // lane:scriptlaunch
-        return Ok(refused_with(ToolRefusalCode::CredentialFileRefused, refusal));
+/// The credential refusal for the path Core named or for the file it resolves to, so a
+/// symlink to a credential file is refused like the file itself.
+fn credential_refusal(requested: &str, resolved: Option<&str>) -> Option<ToolDispatch> {
+    crate::credential_files::refusal(requested)
+        .or_else(|| resolved.and_then(crate::credential_files::refusal))
+        .map(|refusal| refused_with(ToolRefusalCode::CredentialFileRefused, refusal))
+}
+
+/// Read a whole file, byte range, or JSON array entry. An outside path is read directly, with no
+/// approval card: the owner's 2026-12-10 ruling follows Codex's default, where reading needs no
+/// approval and writes do. Credential files stay refused.
+fn read_file(args: &ReadArgs) -> Result<ToolDispatch> {
+    let path = args.path.as_str();
+    if let Some(refused) = credential_refusal(path, None) {
+        return Ok(refused);
     }
-    if path.starts_with('/') {
-        return match crate::files::inspect_external(path)? {
-            crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
-                let file = crate::files::read(&rel)?;
-                complete(&ReadOutput {
-                    path,
-                    sha256: file.sha256,
-                    content: file.content,
-                })
-            }
-            crate::files::ExternalReadTarget::OutsideWorkspace(info) => {
-                propose_external_read(transaction, step, call, ExternalReadTool::ReadFile, path, info)
-            }
-        };
+    let mode = match args.mode() {
+        Ok(mode) => mode,
+        Err(code) => return Ok(refused(code)),
+    };
+    if !path.starts_with('/') {
+        return read_workspace(path, path, mode);
     }
-    let file = crate::files::read(path)?;
-    complete(&ReadOutput {
-        path,
-        sha256: file.sha256,
-        content: file.content,
+    match crate::files::resolve_external(path)? {
+        crate::files::ExternalReadTarget::InsideWorkspace(rel) => match credential_refusal(path, Some(&rel)) {
+            Some(refused) => Ok(refused),
+            None => read_workspace(path, &rel, mode),
+        },
+        crate::files::ExternalReadTarget::OutsideWorkspace(canonical) => {
+            if let Some(refused) = credential_refusal(path, Some(&canonical)) {
+                return Ok(refused);
+            }
+            or_too_large(match mode {
+                ReadMode::Range(range) => crate::files::read_external_range(&canonical, range)
+                    .and_then(|read| complete(&RangeOutput::new(path, read, range.limit))),
+                ReadMode::JsonIndex(index) => crate::files::read_external_json_index(&canonical, index)
+                    .and_then(|read| json_index_output(path, index, read)),
+                ReadMode::Whole => crate::files::read_external(&canonical).and_then(|file| {
+                    complete(&ReadOutput {
+                        path,
+                        sha256: file.sha256,
+                        content: file.content,
+                    })
+                }),
+            })
+        }
+    }
+}
+
+/// Read workspace file NAME, reporting it under the path Core asked for.
+fn read_workspace(shown: &str, name: &str, mode: ReadMode) -> Result<ToolDispatch> {
+    or_too_large(match mode {
+        ReadMode::Range(range) => crate::files::read_range(name, range)
+            .and_then(|read| complete(&RangeOutput::new(shown, read, range.limit))),
+        ReadMode::JsonIndex(index) => crate::files::read_json_index(name, index)
+            .and_then(|read| json_index_output(shown, index, read)),
+        ReadMode::Whole => crate::files::read(name).and_then(|file| {
+            complete(&ReadOutput {
+                path: shown,
+                sha256: file.sha256,
+                content: file.content,
+            })
+        }),
     })
 }
 
-fn count_bytes(
-    transaction: &Transaction,
-    step: &StepContext<'_>,
-    call: &ToolCall<'_>,
-    path: &str,
-) -> Result<ToolDispatch> {
-    if path.starts_with('/') {
-        return match crate::files::inspect_external(path)? {
-            crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
-                let file = crate::files::read(&rel)?;
-                complete(&CountOutput {
-                    path,
-                    bytes: file.content.len(),
-                    sha256: file.sha256,
-                })
-            }
-            crate::files::ExternalReadTarget::OutsideWorkspace(info) => {
-                propose_external_read(transaction, step, call, ExternalReadTool::CountBytes, path, info)
-            }
-        };
+/// Count a file's bytes; like `read_file`, a path outside the workspace needs no approval.
+fn count_bytes(path: &str) -> Result<ToolDispatch> {
+    if let Some(refused) = credential_refusal(path, None) {
+        return Ok(refused);
     }
-    let file = crate::files::read(path)?;
-    complete(&CountOutput {
-        path,
-        bytes: file.content.len(),
-        sha256: file.sha256,
-    })
+    let (sha256, bytes) = if path.starts_with('/') {
+        match crate::files::resolve_external(path)? {
+            crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
+                if let Some(refused) = credential_refusal(path, Some(&rel)) {
+                    return Ok(refused);
+                }
+                let file = crate::files::read(&rel)?;
+                (file.sha256, file.content.len())
+            }
+            crate::files::ExternalReadTarget::OutsideWorkspace(canonical) => {
+                if let Some(refused) = credential_refusal(path, Some(&canonical)) {
+                    return Ok(refused);
+                }
+                let file = crate::files::read_external(&canonical)?;
+                (file.sha256, file.content.len())
+            }
+        }
+    } else {
+        let file = crate::files::read(path)?;
+        (file.sha256, file.content.len())
+    };
+    complete(&CountOutput { path, bytes, sha256 })
 }
 
-fn propose_external_read(
-    transaction: &Transaction,
-    step: &StepContext<'_>,
-    call: &ToolCall<'_>,
-    tool: ExternalReadTool,
-    requested_path: &str,
-    info: crate::files::ExternalReadInfo,
-) -> Result<ToolDispatch> {
-    let effect = effect_id(step.identity, step.step, call.call_id);
-    let summary = crate::approval_summary::ApprovalSummary::ReadExternal {
-        tool: tool.name(),
-        path: info.canonical_path.clone(),
-        bytes: info.bytes,
-        sha256: info.sha256.clone(),
-    };
-    let body = ExternalReadBody {
-        tool,
-        requested_path: requested_path.to_owned(),
-        path: info.canonical_path,
-        bytes: info.bytes,
-        sha256: info.sha256,
-        summary: to_raw_value(&summary)?,
-    };
-    let name = format!("read-external-{}.json", &effect[..32]);
-    let content = serde_json::to_string_pretty(&body)?;
-    propose(transaction, step, call, Action::ReadExternal, name, content, None)
-}
-
-/// Deliver an approved `Action::ReadExternal` effect by re-reading the exact canonical
-/// file and verifying its SHA-256 digest still matches the approved proposal.
+/// Deliver an approved `Action::ReadExternal` effect (a card proposed before SYN-6688) by
+/// re-reading the exact canonical file and verifying its SHA-256 still matches the proposal.
 pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
     let body: ExternalReadBody = serde_json::from_str(body).context("external_read_body_invalid")?;
     let file = crate::files::read_external_pinned(&body.path, &body.sha256)?;
@@ -763,23 +905,15 @@ fn replace_file(
             if !crate::research_actions::hex_digest(&restore_sha256, 64) {
                 return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
             }
-            let mut statement = transaction.prepare(
-                r#"SELECT e.body FROM effects e JOIN file_actions f USING(run,id)
-                   WHERE e.run=?1 AND e.name=?2 AND e.phase='succeeded'
-                     AND f.action IN ('"create"','"replace"') ORDER BY e.cursor DESC"#,
-            )?;
-            let mut rows = statement.query(rusqlite::params![step.run, path])?;
-            let mut content = None;
-            while let Some(row) = rows.next()? {
-                let body: String = row.get(0)?;
-                if format!("{:x}", Sha256::digest(body.as_bytes())) == restore_sha256 {
-                    content = Some(body);
-                    break;
+            // SYN-6694: a stored pre-image or applied content; refused if changed outside the run.
+            let history = crate::file_restore::load(transaction, step.run, &path)?;
+            match crate::file_restore::plan(&history, &before, &restore_sha256) {
+                Ok(content) => (path, content, before),
+                Err(refusal) => {
+                    let code = ToolRefusalCode::Domain(refusal.code());
+                    return Ok(refused_with(code, refusal.effect_refusal(&path)));
                 }
             }
-            let content = content.ok_or_else(|| DomainRefusalCode::RecordedRevisionUnavailable
-                .required(None, "recorded_workspace_revision_exists"))?;
-            (path, content, before)
         }
     };
     propose(transaction, step, call, Action::Replace, path, content, Some(before))
@@ -819,6 +953,7 @@ fn propose(
 }
 
 const PATH_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#;
+const READ_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":["integer","null"],"description":"For the whole file, set offset, limit and json_index to null. A byte offset of 0 starts a range. Use next_offset to continue."},"limit":{"type":["integer","null"],"description":"Maximum bytes for a targeted slice. With a byte offset, null fills a page up to the read cap."},"json_index":{"type":["integer","null"],"minimum":0,"description":"Zero-based index of an item in a top-level JSON array. Set offset and limit to null."}},"required":["path","offset","limit","json_index"],"additionalProperties":false}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#;
 const REPLACE_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"The complete new file. Every line not in content is deleted."},"before":{"type":"string"},"rewrite":{"type":["boolean","null"],"description":"true only when you mean to discard most of the existing file; otherwise null."}},"required":["path","content","before","rewrite"],"additionalProperties":false},{"type":"object","properties":{"path":{"type":"string"},"restore_sha256":{"type":"string"},"before":{"type":"string"}},"required":["path","restore_sha256","before"],"additionalProperties":false}]}"#;
 const DELEGATE_SCHEMA: &str = r#"{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string"},"goal":{"type":"string"}},"required":["id","goal"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"#;
@@ -832,13 +967,13 @@ const VIEW_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","propert
 static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     ToolSpec {
         name: "read_file",
-        description: "Read a UTF-8 workspace file (at most 24 KiB). Returns its content and sha256 revision.",
+        description: "Read a UTF-8 file by workspace-relative or absolute path. If you need the whole file and it fits one read, set offset, limit and json_index to null. To scan, start with offset=0 and limit=null to fill a page. For a targeted slice, set offset and limit in bytes. Continue only while next_offset is non-null. Use next_limit when supplied to read the rest in one call. For one item in a top-level JSON array, set a zero-based json_index with offset and limit null. The sha256 revision covers the whole file.",
         kind: ToolKind::Workspace,
-        parameters: PATH_SCHEMA,
+        parameters: READ_SCHEMA,
     },
     ToolSpec {
         name: "count_bytes",
-        description: "Count the bytes of a UTF-8 workspace file (at most 24 KiB).",
+        description: "Count the bytes of a UTF-8 file by workspace-relative or absolute path (at most 24 KiB).",
         kind: ToolKind::Workspace,
         parameters: PATH_SCHEMA,
     },
@@ -850,7 +985,7 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "replace_file",
-        description: "Propose replacing a workspace file. Pass content or restore_sha256 for a revision previously applied to the same path in this run. content becomes the whole file: send every line you keep, not only the changed ones. before is the current sha256 from read_file. The owner approves either mode.",
+        description: "Propose replacing a workspace file. Pass content, or restore_sha256 to undo: the sha256 of the file before any of this run's applied edits of the same path, or of content one of them wrote. content becomes the whole file: send every line you keep, not only the changed ones. before is the current sha256 from read_file. The owner approves either mode.",
         kind: ToolKind::Workspace,
         parameters: REPLACE_SCHEMA,
     },
@@ -1299,11 +1434,19 @@ mod tests {
     fn definitions_golden_public_vs_beta() -> Result<()> {
         let public = ToolRegistry::new(ToolSurface::Workspace);
         assert_eq!(names(&public)?, ["read_file", "count_bytes", "create_file", "replace_file", "mcp_search", "mcp_describe", "mcp_call", "mcp_run"]); // lane:mcpbridge lane:mcprun
+        let definitions = public.definitions()?;
+        let read = definitions[0].description;
+        assert!(read.contains("offset=0 and limit=null"));
+        assert!(read.contains("only while next_offset is non-null"));
+        let parameters: WireJson = serde_json::from_str(definitions[0].parameters.get())?;
+        let offset = parameters["properties"]["offset"]["description"].as_str().context("missing offset description")?;
+        assert!(offset.contains("For the whole file, set offset, limit and json_index to null."));
+        assert!(offset.contains("A byte offset of 0 starts a range."));
         assert_eq!(
-            serde_json::to_string(&public.definitions()?[3])?,
+            serde_json::to_string(&definitions[3])?,
             concat!(
                 r#"{"type":"function","name":"replace_file","description":"Propose replacing a workspace file. "#,
-                r#"Pass content or restore_sha256 for a revision previously applied to the same path in this run. "#,
+                r#"Pass content, or restore_sha256 to undo: the sha256 of the file before any of this run's applied edits of the same path, or of content one of them wrote. "#,
                 r#"content becomes the whole file: send every line you keep, not only the changed ones. "#,
                 r#"before is the current sha256 from read_file. The owner approves either mode.","#,
                 r#""parameters":{"type":"object","oneOf":["#,
@@ -1609,11 +1752,31 @@ mod tests {
         )?;
         let arguments = serde_json::json!({"path":"Cargo.toml", "before":before, "restore_sha256":restore});
         let arguments = arguments.to_string();
-        assert_eq!(
+        assert!(matches!(
             registry.dispatch(&tx, &context, &call("replace_file", &arguments))?,
-            refused(ToolRefusalCode::Domain(DomainRefusalCode::RecordedRevisionUnavailable)),
-        );
+            ToolDispatch::RefusedWith {
+                code: ToolRefusalCode::Domain(DomainRefusalCode::RecordedRevisionUnavailable),
+                ..
+            }
+        ));
         tx.execute("UPDATE effects SET phase='succeeded' WHERE run=?1 AND id='unapplied'", [RUN])?;
+        // SYN-6694: the file now differs from what the run last wrote, so the restore is refused.
+        assert!(matches!(
+            registry.dispatch(&tx, &context, &call("replace_file", &arguments))?,
+            ToolDispatch::RefusedWith {
+                code: ToolRefusalCode::Domain(DomainRefusalCode::FileChangedOutsideRun),
+                ..
+            }
+        ));
+        // A later applied edit wrote the current file: restoring the earlier revision proposes.
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES (?1,'later','Cargo.toml',?2,'d','succeeded',3)",
+            rusqlite::params![RUN, std::fs::read_to_string("Cargo.toml")?],
+        )?;
+        tx.execute(
+            "INSERT INTO file_actions(run,id,action) VALUES (?1,'later',?2)",
+            rusqlite::params![RUN, serde_json::to_string(&Action::Replace)?],
+        )?;
         let ToolDispatch::AwaitingApproval { effect_id, .. } =
             registry.dispatch(&tx, &context, &call("replace_file", &arguments))?
         else {
@@ -1643,6 +1806,121 @@ mod tests {
         assert_eq!(preview()?["before_content"], String::from_utf8(pinned)?);
         tx.execute("UPDATE effects SET phase='denied' WHERE run=?1 AND id='unapplied'", [RUN])?;
         assert!(preview()?.get("restore_sha256").is_none());
+        assert_eq!(crate::files::read("Cargo.toml")?.sha256, before);
+        Ok(())
+    }
+
+    /// SYN-6694: edit, edit again, then restore to the content before the first edit. That
+    /// content was uncommitted; only the run's stored pre-image holds it.
+    #[test]
+    fn restore_file_returns_to_the_uncommitted_session_start() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let mut journal = journal("restore-start")?;
+        let context = step(journal.cause);
+        let current = std::fs::read_to_string("Cargo.toml")?;
+        let before = crate::files::read("Cargo.toml")?.sha256;
+        let start = "# uncommitted session start\n[workspace]\n";
+        let first = "# first edit\n[workspace]\n";
+        let tx = journal.db.transaction()?;
+        let start_pin = crate::blobs::put(&tx, RUN, start.as_bytes())?.sha256;
+        let first_pin = crate::blobs::put(&tx, RUN, first.as_bytes())?.sha256;
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES \
+             (?1,'edit-1','Cargo.toml',?2,'d','succeeded',1), \
+             (?1,'edit-2','Cargo.toml',?3,'d','succeeded',2)",
+            rusqlite::params![RUN, first, current],
+        )?;
+        let replace = serde_json::to_string(&Action::Replace)?;
+        tx.execute(
+            "INSERT INTO file_actions(run,id,action,before) VALUES (?1,'edit-1',?2,?3),(?1,'edit-2',?2,?4)",
+            rusqlite::params![RUN, replace, start_pin, first_pin],
+        )?;
+        let arguments = serde_json::json!({"path":"Cargo.toml", "before":before, "restore_sha256":start_pin});
+        let ToolDispatch::AwaitingApproval { effect_id, .. } =
+            registry.dispatch(&tx, &context, &call("replace_file", &arguments.to_string()))?
+        else {
+            anyhow::bail!("restoring the session start must await one approval");
+        };
+        let request = serde_json::from_value(serde_json::json!({
+            "version":crate::protocol::WIRE_VERSION, "run":RUN,
+            "command":{"op":"preview", "effect":effect_id}
+        }))?;
+        let preview = serde_json::to_value(crate::journal::read(&tx, request)?)?;
+        // The card names the file, the hash it restores to, and the diff from the current text.
+        assert_eq!(preview["name"], "Cargo.toml");
+        assert_eq!(preview["restore_sha256"], start_pin);
+        assert_eq!(preview["content"], start);
+        assert_eq!(preview["before_content"], current);
+        assert_eq!(crate::files::read("Cargo.toml")?.sha256, before);
+        Ok(())
+    }
+
+    /// SYN-6717: a restore target held only by ANOTHER run's applied edit is unavailable, and
+    /// one this run holds but over the edit size limit is refused before any card exists.
+    #[test]
+    fn restore_file_refuses_another_runs_revision_and_an_oversized_target() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let mut journal = journal("restore-bounds")?;
+        let context = step(journal.cause);
+        let current = std::fs::read_to_string("Cargo.toml")?;
+        let before = crate::files::read("Cargo.toml")?.sha256;
+        let elsewhere = "# only another run wrote this\n[workspace]\n";
+        let oversized = format!("# {}\n", "x".repeat(24 * 1024));
+        let replace = serde_json::to_string(&Action::Replace)?;
+        let tx = journal.db.transaction()?;
+        tx.execute("INSERT INTO runs(run) VALUES ('other-run')", [])?;
+        let elsewhere_pin = crate::blobs::put(&tx, "other-run", elsewhere.as_bytes())?.sha256;
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES \
+             ('other-run','theirs','Cargo.toml',?1,'d','succeeded',1)",
+            [elsewhere],
+        )?;
+        tx.execute(
+            "INSERT INTO file_actions(run,id,action,before) VALUES ('other-run','theirs',?1,?2)",
+            rusqlite::params![replace, elsewhere_pin],
+        )?;
+        let restore = |target: &str| -> Result<ToolDispatch> {
+            let arguments = serde_json::json!({"path":"Cargo.toml", "before":before, "restore_sha256":target});
+            registry.dispatch(&tx, &context, &call("replace_file", &arguments.to_string()))
+        };
+        // Neither the other run's written content nor its pre-image is this run's revision.
+        for target in [crate::file_restore::sha256_hex(elsewhere), elsewhere_pin] {
+            assert!(matches!(
+                restore(&target)?,
+                ToolDispatch::RefusedWith {
+                    code: ToolRefusalCode::Domain(DomainRefusalCode::RecordedRevisionUnavailable),
+                    ..
+                }
+            ));
+        }
+        // This run's pre-image is over the 24 KiB edit limit: refused, no card.
+        let oversized_pin = crate::blobs::put(&tx, RUN, oversized.as_bytes())?.sha256;
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor) VALUES (?1,'shrink','Cargo.toml',?2,'d','succeeded',1)",
+            rusqlite::params![RUN, current],
+        )?;
+        tx.execute(
+            "INSERT INTO file_actions(run,id,action,before) VALUES (?1,'shrink',?2,?3)",
+            rusqlite::params![RUN, replace, oversized_pin],
+        )?;
+        assert_eq!(
+            restore(&oversized_pin)?,
+            ToolDispatch::Refused {
+                code: ToolRefusalCode::Domain(DomainRefusalCode::EditTooLarge)
+            }
+        );
+        let proposals: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM effects WHERE phase='proposed'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(proposals, 0);
         assert_eq!(crate::files::read("Cargo.toml")?.sha256, before);
         Ok(())
     }
@@ -1685,8 +1963,10 @@ mod tests {
         Ok(())
     }
 
+    /// SYN-6688, owner ruling 2026-12-10 (Codex's default): an outside file is read and counted
+    /// directly, with no approval card. Credential files stay refused, also through a symlink.
     #[test]
-    fn outside_workspace_absolute_regular_files_escalate_to_approval_and_verify_digest() -> Result<()> {
+    fn outside_workspace_files_read_directly_and_credentials_stay_refused() -> Result<()> {
         let _cwd = crate::step_loop::tests::CWD
             .lock()
             .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
@@ -1698,63 +1978,246 @@ mod tests {
         std::fs::create_dir_all(&external_dir)?;
         let external_file = external_dir.join("request.toml");
         std::fs::write(&external_file, "name = \"craftax\"\n")?;
-        let missing_file = external_dir.join("missing.toml");
+        std::fs::write(external_dir.join(".env"), "KEY=1\n")?;
+        std::fs::write(external_dir.join("id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\n")?;
+        std::os::unix::fs::symlink(external_dir.join(".env"), external_dir.join("notes.txt"))?;
         let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let args = |path: &std::path::Path| serde_json::json!({"path": path.to_string_lossy()}).to_string();
 
-        // Missing absolute file refuses with target_not_found (never proposes an approval card).
-        let missing_args = serde_json::json!({"path": missing_file.to_string_lossy()}).to_string();
         assert_eq!(
-            dispatch(&registry, "read_file", &missing_args)?,
+            dispatch(&registry, "read_file", &args(&external_dir.join("missing.toml")))?,
             ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::TargetNotFound) }
         );
-
-        // Directory outside workspace refuses with bounded_regular_file_required.
-        let dir_args = serde_json::json!({"path": external_dir.to_string_lossy()}).to_string();
         assert_eq!(
-            dispatch(&registry, "read_file", &dir_args)?,
-            ToolDispatch::Refused {
-                code: ToolRefusalCode::Domain(DomainRefusalCode::BoundedRegularFileRequired)
-            }
+            dispatch(&registry, "read_file", &args(&external_dir))?,
+            ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::BoundedRegularFileRequired) }
         );
-
-        // Absolute path pointing inside the workspace reads directly without an approval modal.
         let inside_abs = std::fs::canonicalize("Cargo.toml")?;
-        let inside_args = serde_json::json!({"path": inside_abs.to_string_lossy()}).to_string();
-        assert!(matches!(
-            dispatch(&registry, "read_file", &inside_args)?,
-            ToolDispatch::Completed { .. }
-        ));
+        assert!(matches!(dispatch(&registry, "read_file", &args(&inside_abs))?, ToolDispatch::Completed { .. }));
 
-        // Existing regular UTF-8 file outside workspace proposes Action::ReadExternal.
-        let mut journal = journal("external-read")?;
-        let context = step(journal.cause);
-        let ext_args = serde_json::json!({"path": external_file.to_string_lossy()}).to_string();
-        let tx = journal.db.transaction()?;
-        let proposed = registry.dispatch(&tx, &context, &call("read_file", &ext_args))?;
-        let ToolDispatch::AwaitingApproval { effect_id, .. } = proposed else {
-            anyhow::bail!("expected external read to propose approval: {proposed:?}");
+        let ToolDispatch::Completed { output_json } = dispatch(&registry, "read_file", &args(&external_file))? else {
+            anyhow::bail!("an outside read should complete without a card");
         };
-        let (action, body): (String, String) = tx.query_row(
-            "SELECT f.action, e.body FROM effects e JOIN file_actions f USING(run,id) WHERE e.run=? AND e.id=?",
-            rusqlite::params![RUN, effect_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        tx.commit()?;
-        assert_eq!(action, r#""read_external""#);
-        let delivered = super::deliver_external_read(&body)?;
-        let seen: ReadSeen = serde_json::from_str(delivered.get())?;
-        assert_eq!(seen.content, "name = \"craftax\"\n");
-        assert_eq!(seen.sha256.len(), 64);
+        let read: Envelope<ReadSeen> = serde_json::from_str(&output_json)?;
+        assert_eq!(read.output.path, external_file.to_string_lossy());
+        assert_eq!(read.output.content, "name = \"craftax\"\n");
+        let ToolDispatch::Completed { output_json } = dispatch(&registry, "count_bytes", &args(&external_file))? else {
+            anyhow::bail!("an outside count should complete without a card");
+        };
+        let count: Envelope<CountSeen> = serde_json::from_str(&output_json)?;
+        assert_eq!((count.output.bytes, count.output.sha256), (17, read.output.sha256));
 
-        // Mutating the file after proposal causes pinned delivery to refuse with TargetRevisionConflict.
+        for tool in ["read_file", "count_bytes"] {
+            for path in [external_dir.join(".env"), external_dir.join("notes.txt"), external_dir.join("id_ed25519")] {
+                let refused = dispatch(&registry, tool, &args(&path))?;
+                let ToolDispatch::RefusedWith { code, refusal } = refused else {
+                    anyhow::bail!("{tool} {path:?} should be refused as a credential file: {refused:?}");
+                };
+                assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::CredentialFileRefused, "credential_file_refused"));
+            }
+        }
+        let credential_alias = external_dir.join("notes.txt");
+        let select = serde_json::json!({"path": credential_alias, "json_index": 0}).to_string();
+        assert!(matches!(
+            dispatch(&registry, "read_file", &select)?,
+            ToolDispatch::RefusedWith { code: ToolRefusalCode::CredentialFileRefused, .. }
+        ));
+        assert_eq!(
+            dispatch(&registry, "read_file", r#"{"path":"Cargo.toml","offset":0,"json_index":0}"#)?,
+            ToolDispatch::Refused { code: ToolRefusalCode::ToolArgumentsInvalid }
+        );
+        let _ = std::fs::remove_dir_all(&external_dir);
+        Ok(())
+    }
+
+    /// A `read_external` card proposed before SYN-6688 still delivers, pinned to its digest.
+    #[test]
+    fn journaled_read_external_cards_still_deliver_pinned() -> Result<()> {
+        let external_dir = std::env::temp_dir().join(format!(
+            "sc-legacy-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir_all(&external_dir)?;
+        let external_file = external_dir.join("request.toml");
+        std::fs::write(&external_file, "name = \"craftax\"\n")?;
+        let canonical = std::fs::canonicalize(&external_file)?.to_string_lossy().into_owned();
+        let sha256 = format!("{:x}", Sha256::digest(b"name = \"craftax\"\n"));
+        let body = serde_json::json!({
+            "tool": "read_file", "requested_path": canonical, "path": canonical, "bytes": 17,
+            "sha256": sha256,
+            "summary": {"kind": "read_external", "tool": "read_file", "path": canonical, "bytes": 17, "sha256": sha256},
+        })
+        .to_string();
+        let seen: ReadSeen = serde_json::from_str(super::deliver_external_read(&body)?.get())?;
+        assert_eq!(seen.content, "name = \"craftax\"\n");
         std::fs::write(&external_file, "tampered = true\n")?;
         let changed = super::deliver_external_read(&body)
             .err()
-            .context("expected revision conflict after external file changed")?;
+            .context("expected revision conflict after the external file changed")?;
         assert_eq!(
             super::effect_refusal_code(&changed),
             ToolRefusalCode::Domain(DomainRefusalCode::TargetRevisionConflict)
         );
+        let _ = std::fs::remove_dir_all(&external_dir);
+        Ok(())
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct RangeSeen {
+        path: String,
+        sha256: String,
+        file_bytes: u64,
+        offset: u64,
+        content: String,
+        next_offset: Option<u64>,
+        next_limit: Option<u64>,
+    }
+
+    /// A test file, removed when dropped.
+    struct ScratchFile(PathBuf);
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn range_seen(dispatched: ToolDispatch) -> Result<RangeSeen> {
+        let ToolDispatch::Completed { output_json } = dispatched else {
+            anyhow::bail!("expected a ranged read to complete: {dispatched:?}");
+        };
+        let seen: Envelope<RangeSeen> = serde_json::from_str(&output_json)?;
+        assert_eq!(seen.status, "complete");
+        Ok(seen.output)
+    }
+
+    fn too_large_cause(dispatched: ToolDispatch) -> Result<String> {
+        let ToolDispatch::RefusedWith { code, refusal } = dispatched else {
+            anyhow::bail!("expected a too-large refusal with a cause: {dispatched:?}");
+        };
+        assert_eq!(code, ToolRefusalCode::Domain(DomainRefusalCode::BoundedRegularFileRequired));
+        assert_eq!(refusal.code, "bounded_regular_file_required");
+        Ok(refusal.cause)
+    }
+
+    /// SYN-6688: a workspace file over one read is refused with its size and how to read part
+    /// of it; offset and limit then read it in parts that cut only between characters.
+    #[test]
+    fn large_workspace_files_read_in_ranges() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let name = format!("sc-range-{}.txt", std::process::id());
+        // "é" is 2 bytes at READ_BYTES_MAX - 1, so a full first read ends inside it.
+        let text = format!("{}é{}", "a".repeat(READ_BYTES_MAX - 1), "b".repeat(9_000));
+        std::fs::write(&name, &text)?;
+        let _scratch = ScratchFile(PathBuf::from(&name));
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let read = |offset: serde_json::Value, limit: serde_json::Value| {
+            dispatch(&registry, "read_file", &serde_json::json!({"path": name, "offset": offset, "limit": limit}).to_string())
+        };
+
+        let cause = too_large_cause(read(serde_json::Value::Null, serde_json::Value::Null)?)?;
+        assert!(cause.contains(&format!("file is {} bytes", text.len())), "{cause}");
+        assert!(cause.contains("offset and limit") && cause.contains("next_offset"), "{cause}");
+
+        let first = range_seen(read(0.into(), READ_BYTES_MAX.into())?)?;
+        assert_eq!(first.path, name);
+        assert_eq!((first.offset, first.file_bytes), (0, text.len() as u64));
+        assert_eq!(first.content, "a".repeat(READ_BYTES_MAX - 1));
+        assert_eq!(first.sha256, format!("{:x}", Sha256::digest(text.as_bytes())));
+        let next = first.next_offset.context("first read should continue")?;
+        assert_eq!(next, (READ_BYTES_MAX - 1) as u64);
+        assert_eq!(first.next_limit, None);
+
+        let rest = range_seen(read(next.into(), serde_json::Value::Null)?)?;
+        assert_eq!(rest.content, format!("é{}", "b".repeat(9_000)));
+        assert_eq!((rest.offset, rest.next_offset), (next, None));
+        assert_eq!(rest.next_limit, None);
+        assert_eq!(rest.sha256, first.sha256);
+
+        // A start inside "é" moves forward to the next character.
+        let inside = range_seen(read(READ_BYTES_MAX.into(), 4.into())?)?;
+        assert_eq!(inside.offset, (READ_BYTES_MAX + 1) as u64);
+        assert_eq!(inside.content, "bbb");
+        assert_eq!(inside.next_offset, Some((READ_BYTES_MAX + 4) as u64));
+        let continuation = inside.next_offset.context("byte offset after the targeted slice")?;
+        let next_limit = inside.next_limit.context("remaining bytes fit in one larger page")?;
+        assert_eq!(next_limit, inside.file_bytes - continuation);
+        let final_page = range_seen(read(continuation.into(), next_limit.into())?)?;
+        assert_eq!(final_page.content, &text[continuation as usize..]);
+        assert_eq!((final_page.next_offset, final_page.next_limit), (None, None));
+
+        // A character cut off by the end of the file never completes: not UTF-8, as a whole
+        // read says, rather than a next_offset that never moves.
+        let mut cut = text.into_bytes();
+        cut.push(0xC3);
+        std::fs::write(&name, &cut)?;
+        let tail = (cut.len() - 3) as u64;
+        assert_eq!(
+            read(tail.into(), 10.into())?,
+            ToolDispatch::Refused { code: ToolRefusalCode::TargetNotUtf8 }
+        );
+        Ok(())
+    }
+
+    /// Strict tool schemas send offset and limit as null on every call: that reads the whole
+    /// file exactly as a path-only call does, and the side-read gate still sees the path.
+    #[test]
+    fn null_range_reads_the_whole_file_and_the_side_gate_reads_its_path() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        assert_eq!(
+            dispatch(&registry, "read_file", r#"{"path":"Cargo.toml","offset":null,"limit":null}"#)?,
+            dispatch(&registry, "read_file", r#"{"path":"Cargo.toml"}"#)?
+        );
+        assert!(!names_absolute_path(r#"{"path":"Cargo.toml","offset":null,"limit":null}"#));
+        assert!(names_absolute_path(r#"{"path":"/etc/hosts","offset":0,"limit":10}"#));
+        assert!(names_absolute_path("not json"));
+        // A limit below one character reads one character's worth; the reply says where to go on.
+        let tiny = range_seen(dispatch(&registry, "read_file", r#"{"path":"Cargo.toml","offset":0,"limit":0}"#)?)?;
+        assert_eq!(tiny.content.len(), RANGE_LIMIT_MIN);
+        assert_eq!(tiny.next_offset, Some(RANGE_LIMIT_MIN as u64));
+        assert_eq!(
+            dispatch(&registry, "read_file", r#"{"path":"Cargo.toml","offset":-1,"limit":null}"#)?,
+            refused(ToolRefusalCode::ToolArgumentsInvalid)
+        );
+        Ok(())
+    }
+
+    /// SYN-6688 outside the workspace: a too-large whole read is refused with its size, and
+    /// ranged reads return parts of it directly, with no approval card.
+    #[test]
+    fn large_outside_workspace_files_read_in_ranges() -> Result<()> {
+        let _cwd = crate::step_loop::tests::CWD
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+        let external_dir = std::env::temp_dir().join(format!(
+            "sc-external-range-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir_all(&external_dir)?;
+        let external_file = external_dir.join("decisions.json");
+        let text = format!("[{}]", vec!["{\"seed\":6737,\"action\":\"noop\"}"; 1_200].join(","));
+        assert!(text.len() > READ_BYTES_MAX);
+        std::fs::write(&external_file, &text)?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let path = external_file.to_string_lossy().into_owned();
+
+        let whole = serde_json::json!({"path": path, "offset": null, "limit": null}).to_string();
+        let cause = too_large_cause(dispatch(&registry, "read_file", &whole)?)?;
+        assert!(cause.contains(&format!("file is {} bytes", text.len())), "{cause}");
+
+        let ranged = serde_json::json!({"path": path, "offset": 100, "limit": 50}).to_string();
+        let seen = range_seen(dispatch(&registry, "read_file", &ranged)?)?;
+        assert_eq!(seen.path, path);
+        assert_eq!(seen.content, &text[100..150]);
+        assert_eq!((seen.offset, seen.file_bytes, seen.next_offset), (100, text.len() as u64, Some(150)));
+        assert_eq!(seen.sha256, format!("{:x}", Sha256::digest(text.as_bytes())));
         let _ = std::fs::remove_dir_all(&external_dir);
         Ok(())
     }

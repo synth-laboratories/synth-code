@@ -133,19 +133,15 @@ pub(crate) struct JobRow {
     pub(crate) payload: Box<serde_json::value::RawValue>,
 }
 
-/// A failure in the window: a failed job fact, a turn that settled failed, or a refused
-/// effect (a tool call the engine or its plugin refused after approval).
+/// A failed job, turn, settled tool call, effect, or monitor probe in the window.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Failure {
     Job { seq: i64 },
     Turn { id: String, role: String },
-    /// An `effect.refused` fact. `tool` is the proposing call's tool (`workspace_evaluate`):
-    /// its stepped call's name, else its `effect.proposed` action. `error_class` is the
-    /// refusal's typed code, else its fault. `stage` and `cause` are the typed refusal's, one
-    /// line and bounded. `repeat` counts the refusals of this tool with this class in the whole
-    /// run through this one (3 = the third), so a retry loop spanning several reviews still
-    /// reads as one (manager playbook M-H1).
+    /// A refused effect. When it settled a tool call, `seq` names the settlement and
+    /// `repeat` counts consecutive settled calls with the same tool and class.
+    /// Standalone effect facts have a repeat of one and keep their own journal sequence.
     Effect {
         seq: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,7 +156,39 @@ pub(crate) enum Failure {
         cause: Option<String>,
         repeat: u64,
     },
+    /// A typed refusal from a tool call that settled without proposing an effect.
+    Tool {
+        seq: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_class: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
+        repeat: u64,
+    },
+    /// Failed probes of one monitor with one code in the window (`monitor.probe.refused`,
+    /// `monitor.probe.quarantined`), collapsed to one row (SYN-6707). `seq` is the latest;
+    /// `repeat` counts them; `stderr` is the latest bounded stderr line (or cause). Listed at
+    /// [`PROBE_REPEAT_MIN`] repeats, or at once when the monitor was quarantined.
+    Probe {
+        seq: i64,
+        monitor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        quarantined: bool,
+        repeat: u64,
+    },
 }
+
+/// Failed probes of one monitor with one code needed before the digest lists them.
+pub(crate) const PROBE_REPEAT_MIN: u64 = 3;
 
 /// An approval still pending at build time (state, not window). Untagged: the two
 /// sources carry disjoint fields, and the provider row keeps its original wire shape.

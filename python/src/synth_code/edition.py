@@ -158,6 +158,7 @@ class EditionUnknown(ValueError):
 class Feature(StrEnum):
     """Beta-only surfaces whose modules the public export omits."""
 
+    FEEDBACK = "feedback"
     RESEARCH = "research"
     REVIEW_WORKFLOW = "review_workflow"
     CAMPAIGN = "campaign"
@@ -175,6 +176,7 @@ class Feature(StrEnum):
 # The only place the terminal names a module the public export excludes. Every use goes
 # through require_feature, so the export refuses with a typed error, never ImportError.
 FEATURE_MODULES: dict[Feature, str] = {
+    Feature.FEEDBACK: f"{__package__}.feedback",
     Feature.RESEARCH: f"{__package__}.research_cli",
     Feature.REVIEW_WORKFLOW: f"{__package__}.review_workflow",
     Feature.CAMPAIGN: f"{__package__}.campaign",
@@ -255,6 +257,7 @@ def require_feature(feature: Feature) -> ModuleType:
 # unless this build ships the subagents pack (PUBLIC_PACK_COMMANDS).
 PUBLIC_HIDDEN_COMMANDS = frozenset(
     {
+        "feedback",  # Voluntary feedback is scheduled for v0.0.6 (SYN-6739).
         "subagents",
         "sideagents",
         "yolo",
@@ -277,6 +280,7 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
 # not register them, so help never names them, and an invocation refuses typed
 # (edition_unavailable) before any of the feature's modules is imported.
 FEATURE_COMMANDS: dict[str, Feature] = {
+    "feedback": Feature.FEEDBACK,
     "swarm-start": Feature.HOSTED_SERVICES,
     "review-workflow": Feature.REVIEW_WORKFLOW,
     "review-selection": Feature.REVIEW_WORKFLOW,

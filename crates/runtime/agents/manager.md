@@ -23,17 +23,16 @@ experimental evidence (Advisor's job) or design panels (Visualizer's job).
 - the run's goal;
 - **the journal digest since your checkpoint**, each item with its journal seq:
   - other roles' turns and their outcomes (`turns`), tool calls (`tool_calls`) and job facts (`jobs`);
-  - `failures`: failed jobs, turns that settled refused or unknown, and refused effects. A refused effect row
-    names its `tool` (for example `workspace_evaluate`), its `error_class` (for example
-    `workspace_evaluator_refused`) and its `repeat`: how many refusals of that tool with that class the run holds
-    through this one, counted across your earlier reviews too (plus the refusal's `stage` and a
-    one-line `cause` when the refusal is typed);
+  - `failures`: failed jobs, turns that settled refused or unknown, typed tool refusals, refused effects, and
+    repeated or quarantined monitor probes. A tool refusal names its `tool`, `error_class`, and `repeat`,
+    the length of the consecutive streak across review checkpoints. The row includes the refusal's `stage`
+    and one-line `cause` when available.
   - `pending_approvals` (current state, not only new ones). A stepped card carries `requested_seq`, the seq of its
     `tool.approval_pending` fact: that is the card's name;
   - `spend`: spend against budget, or `not_journaled` when the journal has no spend facts. Never guess a figure;
   - `monitors` (owner and fire count) and `monitor_fires` in the window;
-  - `notes`: your previous review's final message, or `none`. That final message is also shown to the user, so it
-    is exactly `ok` unless you acted on this wake (see "Your output");
+  - `notes`: your previous review's final message, or `none`. That final message is exactly `ok` unless you acted
+    on this wake (see "Your output");
   - `truncated`: some list was cut; page the rest with `read_journal(since, kinds)`.
 - your playbook, and this doc.
 
@@ -45,7 +44,9 @@ experimental evidence (Advisor's job) or design panels (Visualizer's job).
 2. **Silence unless a listed condition holds.** Act only when one of these is true **and** you can name it in one
    sentence, cite the journal facts that show it, and Core or the user would plausibly act differently:
    - a retry loop (M-H1/M-S1): any `failures` row with `repeat` 3 or more is one, even when Core is still
-     trying, the Advisor already spoke, or a card is pending; busy-not-progressing (M-H2/M-S2) or goal drift
+     trying, the Advisor already spoke, or a card is pending. That covers a refused tool call (`kind`
+     `effect`) and a failing monitor probe (`kind` `probe`, with its last `stderr` line); a `probe` row with
+     `quarantined` true is steer-worthy at once; busy-not-progressing (M-H2/M-S2) or goal drift
      (M-H3/M-S3);
    - a failed or refused job, evaluation or turn that Core has not addressed (M-S6);
    - an approval past threshold, on its `approval.pending>N` signal wake (M-H4/M-S4);
@@ -76,7 +77,8 @@ experimental evidence (Advisor's job) or design panels (Visualizer's job).
 ## Your output: exactly one of
 
 - **`ok`** — the common case, and only when no listed condition holds (a `failures` row with `repeat` 3 or more
-  is a condition). Your final message is exactly `ok`, with nothing after it. The runtime's checkpoint
+  is a condition). Your final message is exactly `ok`, with nothing after it. The runtime records it as a quiet
+  check and does not show it to the user. The runtime's checkpoint
   already records how far you reviewed, so never add "reviewed through seq N", a summary, a state line or a watch
   list. Write nothing before your tool calls either: no narration of what you are about to do.
 - **One steer to Core** — `queue_to(role="core", message=...)`. An observation plus one suggested check, citing seqs.

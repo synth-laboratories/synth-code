@@ -20,7 +20,7 @@ use super::model::{ObservationRefused, ProbeObservationError};
 use super::store::{Approval, ProbeApprovalPin};
 use engine_core::limits::{
     FRAME_BYTES_MAX, INPUT_BYTES_MAX, MONITOR_NAME_CHARS_MAX, MONITOR_OBSERVATION_FIELDS_MAX,
-    PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS, STEP_INBOX_BYTES, TOOL_REFUSAL_CAUSE_CHARS_MAX,
+    PROBE_TIMEOUT_SECONDS, STEP_INBOX_BYTES, TOOL_REFUSAL_CAUSE_CHARS_MAX,
 };
 use probe_command::{ScriptOperand, is_trusted_system_path, locate_script_operand, parse_command};
 pub(crate) use probe_output::{ProbeReading, parse_probe_output};
@@ -46,12 +46,12 @@ pub(super) const PROBE_ARGS_MAX: usize = MONITOR_OBSERVATION_FIELDS_MAX;
 pub(super) const PROBE_ERROR_CAUSE_CHARS_MAX: usize = TOOL_REFUSAL_CAUSE_CHARS_MAX;
 /// Maximum characters admitted for `evidence_ref` / explicit `digest` / `shape` (`limits.toml`).
 pub(super) const PROBE_LABEL_CHARS_MAX: usize = MONITOR_NAME_CHARS_MAX;
-/// Default per-probe wall timeout; kept under `journal_actor::JOURNAL_TIMEOUT` (8 s).
-pub(crate) const PROBE_DEFAULT_TIMEOUT: Duration =
-    Duration::from_secs(PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS);
-/// Aggregate synchronous probe budget per ticker pass (half of `JOURNAL_TIMEOUT`).
-pub(crate) const PROBE_PASS_BUDGET: Duration =
-    Duration::from_secs(PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS * 2);
+/// Default per-probe wall timeout (`limits.toml`: `probe_timeout_seconds`); kept under
+/// `journal_actor::JOURNAL_TIMEOUT` (8 s).
+pub(crate) const PROBE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECONDS);
+/// Aggregate synchronous probe budget per ticker pass: two probe timeouts, half of
+/// `JOURNAL_TIMEOUT`.
+pub(crate) const PROBE_PASS_BUDGET: Duration = Duration::from_secs(PROBE_TIMEOUT_SECONDS * 2);
 
 pub(super) const SAFE_PATH: &str = "/usr/bin:/bin";
 pub(super) const TRUSTED_BIN_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
@@ -89,6 +89,20 @@ pub(super) struct VerifiedScript {
     pub(super) bytes: Vec<u8>,
     pub(super) sha256: String,
 }
+
+impl VerifiedScript {
+    /// The script's own workspace folder (`""` for the workspace root), put first on the
+    /// staged copy's import path so `import sibling` resolves (SYN-6710). The sandbox already
+    /// grants the whole workspace read-only, so this widens nothing: siblings are read live
+    /// (not digest-pinned), stay read-only, and a symlink out of the workspace is still denied.
+    pub(super) fn source_dir(&self) -> &str {
+        self.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
+/// Card note for a pinned script: its siblings are imported from the workspace as they are.
+pub(crate) const SCRIPT_SIBLINGS_NOTE: &str =
+    "only this script is digest-pinned; modules it imports from its own folder are read live, read-only";
 
 /// Lowercase 64-character SHA-256 hex digest.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

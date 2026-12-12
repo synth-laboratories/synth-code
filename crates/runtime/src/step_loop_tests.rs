@@ -448,6 +448,154 @@ async fn real_approve_execute_writes_once_across_retry_and_restart() -> Result<(
     Ok(())
 }
 
+/// One scripted `replace_file` call, as the provider would send it.
+fn replace_call(step: usize, arguments: serde_json::Value) -> Result<&'static str> {
+    let call = serde_json::json!({
+        "call_id": format!("c{step}"), "name": "replace_file", "arguments": arguments.to_string(),
+    });
+    Ok(Box::leak(serde_json::to_string(&call)?.into_boxed_str()))
+}
+
+/// Drives to the next parked call, approves it as the owner would, and executes it.
+async fn approve_next(
+    journal: &Journal,
+    registry: &ToolRegistry,
+    spec: &StepTurn<'_>,
+    adapter: &mut FakeAdapter,
+) -> Result<String> {
+    let effect_ids = parked(drive(&journal.db, registry, spec, adapter).await?)?;
+    let effect_id = effect_ids.first().cloned().ok_or_else(|| anyhow::anyhow!("no parked effect"))?;
+    approve(journal, &effect_id, &effect_digest(journal, &effect_id)?)?;
+    execute(journal, &effect_id)?;
+    assert_eq!(effect_phase(journal, &effect_id)?, "succeeded");
+    Ok(effect_id)
+}
+
+/// SYN-6694 end to end: edit, edit again, then an approved restore card puts back the
+/// uncommitted session-start bytes exactly, including how the file ends (no trailing newline,
+/// or a doubled one) when the edits ended it differently.
+#[tokio::test]
+async fn approved_restore_returns_the_file_to_session_start_bytes_exactly() -> Result<()> {
+    use crate::file_restore::sha256_hex;
+    for (label, start) in [
+        ("restore-no-newline", "line one\nline two"),
+        ("restore-double-newline", "line one\nline two\n\n"),
+        ("restore-crlf", "line one\r\nline two\r\n"),
+    ] {
+        let journal = journal(label)?;
+        let _workspace = bind_workspace(&journal)?;
+        let path = "notes/team.py";
+        std::fs::write(path, start)?;
+        let first = "line one\nline two\n";
+        let second = "line one\nline 2\n";
+        let script = vec![
+            replace_call(1, serde_json::json!({
+                "path": path, "content": first, "before": sha256_hex(start), "rewrite": true,
+            }))?,
+            replace_call(2, serde_json::json!({
+                "path": path, "content": second, "before": sha256_hex(first), "rewrite": true,
+            }))?,
+            replace_call(3, serde_json::json!({
+                "path": path, "before": sha256_hex(second), "restore_sha256": sha256_hex(start),
+            }))?,
+        ];
+        let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let mut adapter = FakeAdapter { script, requests: Vec::new() };
+        let spec = turn(&journal, &user);
+        approve_next(&journal, &registry, &spec, &mut adapter).await?;
+        assert_eq!(std::fs::read(path)?, first.as_bytes(), "{label}: first edit");
+        approve_next(&journal, &registry, &spec, &mut adapter).await?;
+        assert_eq!(std::fs::read(path)?, second.as_bytes(), "{label}: second edit");
+        let restore = approve_next(&journal, &registry, &spec, &mut adapter).await?;
+        // Byte for byte: the session start was never committed; only the run's pre-image held it.
+        assert_eq!(std::fs::read(path)?, start.as_bytes(), "{label}: restored bytes");
+        assert_eq!(call_state(&journal, &restore)?.0, "settled", "{label}");
+    }
+    Ok(())
+}
+
+/// SYN-6717: the restore card pins `before`; when the file changes after the card is made but
+/// before approval, executing it refuses with `target_revision_conflict` and keeps the change.
+#[tokio::test]
+async fn restore_card_refuses_when_the_file_changed_before_approval() -> Result<()> {
+    use crate::file_restore::sha256_hex;
+    let journal = journal("restore-pin-conflict")?;
+    let _workspace = bind_workspace(&journal)?;
+    let path = "notes/team.py";
+    let start = "line one\n";
+    let edited = "line 1\n";
+    let outside = "line one, edited by the owner\n";
+    std::fs::write(path, start)?;
+    let script = vec![
+        replace_call(1, serde_json::json!({
+            "path": path, "content": edited, "before": sha256_hex(start), "rewrite": true,
+        }))?,
+        replace_call(2, serde_json::json!({
+            "path": path, "before": sha256_hex(edited), "restore_sha256": sha256_hex(start),
+        }))?,
+    ];
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script, requests: Vec::new() };
+    let spec = turn(&journal, &user);
+    approve_next(&journal, &registry, &spec, &mut adapter).await?;
+    let effect_ids = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
+    let restore = effect_ids.first().cloned().ok_or_else(|| anyhow::anyhow!("no restore card"))?;
+    std::fs::write(path, outside)?;
+    approve(&journal, &restore, &effect_digest(&journal, &restore)?)?;
+    let error = execute(&journal, &restore).err().ok_or_else(|| anyhow::anyhow!("restore over a changed file must refuse"))?;
+    let refusal = error
+        .downcast_ref::<crate::fault::Refusal>()
+        .ok_or_else(|| anyhow::anyhow!("expected a typed Refusal, got {error:?}"))?;
+    assert_eq!(serde_json::to_value(refusal)?["code"], "target_revision_conflict");
+    assert_eq!(std::fs::read(path)?, outside.as_bytes());
+    Ok(())
+}
+
+/// SYN-6694 on the recorded Craftax 0.0.5 run, end to end: starting from the saved session-start
+/// bytes of `team.py`, the one approved `replace_file` edit applied before the restore (stand-in
+/// content; the fixture keeps only its digest) and then the recorded restore to the session-start
+/// sha. Recorded, the restore failed "revision unavailable"; today it writes the `.orig` bytes.
+#[cfg(not(feature = "public-edition"))]
+#[tokio::test]
+async fn craftax_005_restore_to_session_start_sha_writes_saved_original() -> Result<()> {
+    use anyhow::Context;
+    use crate::craftax_005_fixture::{SESSION_START_SHA, session_start_team_py};
+    use sha2::{Digest, Sha256};
+    let sha256_hex = |content: &str| format!("{:x}", Sha256::digest(content.as_bytes()));
+    let start = session_start_team_py();
+    assert_eq!(sha256_hex(&start), SESSION_START_SHA);
+    let journal = journal("craftax-005-restore")?;
+    let _workspace = bind_workspace(&journal)?;
+    let path = "benchmarks/additions-coop/team.py";
+    std::fs::create_dir_all("benchmarks/additions-coop")?;
+    std::fs::write(path, &start)?;
+    let first = format!("{start}# applied edit (stand-in)\n");
+    let script = vec![
+        replace_call(1, serde_json::json!({
+            "path": path, "content": first, "before": SESSION_START_SHA, "rewrite": true,
+        }))?,
+        replace_call(2, serde_json::json!({
+            "path": path, "before": sha256_hex(&first), "restore_sha256": SESSION_START_SHA,
+        }))?,
+    ];
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script, requests: Vec::new() };
+    let spec = turn(&journal, &user);
+    approve_next(&journal, &registry, &spec, &mut adapter).await?;
+    assert_eq!(std::fs::read(path)?, first.as_bytes());
+    let restore = approve_next(&journal, &registry, &spec, &mut adapter).await
+        .with_context(|| format!(
+            "recorded restore did not produce an applied approval; recorded_revision_unavailable={}",
+            adapter.requests.iter().any(|request| request.contains("recorded_revision_unavailable")),
+        ))?;
+    assert_eq!(std::fs::read(path)?, start.as_bytes());
+    assert_eq!(call_state(&journal, &restore)?.0, "settled");
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_deny_leaves_file_untouched_and_answers_denied() -> Result<()> {
     let journal = journal("real-deny")?;
@@ -607,27 +755,31 @@ async fn scoped_advisor_gets_at_most_one_correction_after_plain_final() -> Resul
     Ok(())
 }
 
+fn seed_forwarded_advisor_review(journal: &Journal, resolved: bool) -> Result<()> {
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        crate::journal::append_explicit(
+            &tx, RUN, "agent.message", journal.cause,
+            serde_json::json!({"from":"core","to":"visualizer","forward_message_seq":17,"review_seq":18}),
+            FactMetadata {
+                actor: ActorRef::Agent("core"), cause: CauseRef::Turn(TURN),
+                subject: SubjectId::Node("visualizer"), turn: Some(TURN), kind_version: 1,
+            },
+        )?;
+        if resolved {
+            append_test_fact(&tx, RUN, crate::handoff_disposition::RESOLVED,
+                             journal.cause, serde_json::json!({"message_seq":17}))?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn forwarded_advisor_review_gets_at_most_one_core_correction() -> Result<()> {
     for resolved in [false, true] {
         let journal = journal("core-handoff-closeout")?;
-        locked(&journal.db, |db| {
-            let tx = db.transaction()?;
-            crate::journal::append_explicit(
-                &tx, RUN, "agent.message", journal.cause,
-                serde_json::json!({"from":"core","to":"visualizer","forward_message_seq":17,"review_seq":18}),
-                FactMetadata {
-                    actor: ActorRef::Agent("core"), cause: CauseRef::Turn(TURN),
-                    subject: SubjectId::Node("visualizer"), turn: Some(TURN), kind_version: 1,
-                },
-            )?;
-            if resolved {
-                append_test_fact(&tx, RUN, crate::handoff_disposition::RESOLVED,
-                                 journal.cause, serde_json::json!({"message_seq":17}))?;
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
+        seed_forwarded_advisor_review(&journal, resolved)?;
         let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"review"}"#.to_owned())?;
         let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
         let mut adapter = FakeAdapter { script: Vec::new(), requests: Vec::new() };
@@ -740,10 +892,72 @@ async fn side_step_call_outside_its_effective_set_is_refused_typed() -> Result<(
     Ok(())
 }
 
-/// Manual mode escalates an outside-workspace absolute regular file read to an approval card,
-/// then returns the exact file content after owner approval and execution.
+/// A workspace policy that grants the `sideagent` class `read_file`, for an agent whose entry
+/// lists it, offers exactly that tool and runs it on a workspace-relative path. An absolute path
+/// is `tool_not_granted` (the 2026-12-10 outside-read ruling covers Core and delegates, not side
+/// agents) and a write tool stays `tool_unavailable`, granted or not.
 #[tokio::test]
-async fn manual_mode_escalates_external_read_to_approval_and_delivers_after_approve() -> Result<()> {
+async fn side_step_granted_read_file_reads_relative_workspace_paths_only() -> Result<()> {
+    // Guard: dropping `is_side_read_tool` from `side_definitions` offers nothing; dropping the
+    // absolute-path check in `dispatch_calls` reads (or proposes) the outside file; letting a
+    // `..` component through `files::validate_target` reads the file above the workspace.
+    let journal = journal("side-read")?;
+    std::fs::write(
+        journal.dir.join("synth-code.toml"),
+        crate::agent_tools::policy_with_side_grant(r#""read_file", "create_file""#)?,
+    )?;
+    let _workspace = bind_workspace(&journal)?;
+    std::fs::write(std::env::current_dir()?.join("notes").join("record.md"), "a dated record line\n")?;
+    let outside = journal.dir.join("outside.md");
+    std::fs::write(&outside, "outside the workspace\n")?;
+    // A relative path that climbs out of the workspace names a real file, so only the shared
+    // target check (no `.`-led component) stands between the side step and its content.
+    let above = std::env::current_dir()?.join("..").join("above.md");
+    std::fs::write(&above, "above the workspace\n")?;
+    locked(&journal.db, |db| seed_agents(db, manager_as_side(Some(&["read_file", "create_file"]))?))?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"tick"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    let absolute = serde_json::json!({ "path": outside.display().to_string() }).to_string();
+    let call = |id: &str, name: &str, arguments: &str| {
+        serde_json::json!({ "call_id": id, "name": name, "arguments": arguments }).to_string()
+    };
+    let script = [
+        call("c1", "read_file", r#"{"path":"notes/record.md"}"#),
+        call("c2", "read_file", &absolute),
+        call("c3", "create_file", r#"{"path":"notes/new.md","content":"x"}"#),
+        call("c4", "read_file", r#"{"path":"../above.md"}"#),
+        call("c5", "read_file", r#"{"path":"notes/../../above.md"}"#),
+    ]
+    .join(",");
+    let mut adapter = FakeAdapter { script: vec![Box::leak(script.into_boxed_str())], requests: Vec::new() };
+    let spec = StepTurn { actor: "side", role: StepRole::Side, instructions: StepRole::Side.instructions(), ..turn(&journal, &user) };
+    let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(matches!(outcome, StepLoopOutcome::Finished(_)));
+    let request: OfferedSide = serde_json::from_str(&adapter.requests[0])?;
+    let names: Vec<String> = request.tools.into_iter().map(|tool| tool.name).collect();
+    assert_eq!(names, ["read_file"]);
+    let outputs: Vec<(String, Option<String>)> = locked(&journal.db, |db| {
+        let mut statement = db.prepare("SELECT call_id,output FROM turn_step_calls WHERE run=? ORDER BY call_id")?;
+        let rows = statement
+            .query_map([RUN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    assert!(outputs[0].1.as_deref().is_some_and(|out| out.contains("a dated record line")), "{outputs:?}");
+    assert_eq!(outputs[1], ("c2".to_owned(), Some(r#"{"status":"refused","code":"tool_not_granted"}"#.to_owned())));
+    assert_eq!(outputs[2], ("c3".to_owned(), Some(r#"{"status":"refused","code":"tool_unavailable"}"#.to_owned())));
+    assert!(!std::env::current_dir()?.join("notes").join("new.md").exists());
+    for (id, output) in &outputs[3..] {
+        assert_eq!(output.as_deref(), Some(r#"{"status":"refused","code":"invalid_target"}"#), "{id}");
+    }
+    std::fs::remove_file(&above)?;
+    Ok(())
+}
+
+/// Manual mode reads an outside-workspace file directly: no approval card, the content reaches
+/// the next step (owner ruling 2026-12-10, Codex's default; SYN-6688).
+#[tokio::test]
+async fn manual_mode_reads_outside_files_without_a_card() -> Result<()> {
     let journal = journal("external-manual")?;
     let _workspace = bind_workspace(&journal)?;
     let outside = journal.dir.join("outside.toml");
@@ -759,15 +973,14 @@ async fn manual_mode_escalates_external_read_to_approval_and_delivers_after_appr
     let registry = ToolRegistry::new(ToolSurface::Workspace);
     let mut adapter = FakeAdapter { script: vec![call_static], requests: Vec::new() };
     let spec = turn(&journal, &user);
-    let effect_ids = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
-    assert_eq!(effect_ids.len(), 1);
-    let digest = effect_digest(&journal, &effect_ids[0])?;
-    approve(&journal, &effect_ids[0], &digest)?;
-    execute(&journal, &effect_ids[0])?;
     let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
-    assert!(matches!(outcome, StepLoopOutcome::Finished(_)));
+    assert!(matches!(outcome, StepLoopOutcome::Finished(_)), "the outside read should not park the turn");
     assert_eq!(adapter.requests.len(), 2);
     assert!(adapter.requests[1].contains("mode = manual_approved_payload"), "{}", adapter.requests[1]);
+    let proposed: i64 = locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT count(*) FROM events WHERE run=? AND kind='effect.proposed'", [RUN], |row| row.get(0))?)
+    })?;
+    assert_eq!(proposed, 0);
     Ok(())
 }
 
@@ -793,8 +1006,9 @@ fn append_reserved(journal: &Journal, role: &str, workspace_write: bool) -> Resu
     })
 }
 
-/// Beta YOLO mode auto-approves core workspace writes AND outside-workspace regular file reads
-/// without pausing on approval modals, recording explicit `yolo_policy` approval facts.
+/// Beta YOLO mode auto-approves core workspace writes without pausing on approval modals,
+/// recording explicit `yolo_policy` approval facts; the outside-workspace read after it needs no
+/// approval at all (owner ruling 2026-12-10, SYN-6688).
 /// Public edition NEVER auto-approves, even if a stored reservation sets `workspace_write: true`.
 #[tokio::test]
 async fn yolo_mode_auto_approves_core_effects_in_beta_and_parks_in_public() -> Result<()> {
@@ -835,8 +1049,77 @@ async fn yolo_mode_auto_approves_core_effects_in_beta_and_parks_in_public() -> R
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;
-        assert_eq!(actors, vec!["yolo_policy".to_owned(), "yolo_policy".to_owned()]);
+        assert_eq!(actors, vec!["yolo_policy".to_owned()]);
     }
+    Ok(())
+}
+
+const READ_ONLY_COMMAND: &str = r#"{"call_id":"c1","name":"command_run","arguments":"{\"argv\":[\"true\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":60,\"writes\":[],\"network\":\"off\"}"}"#;
+const WRITING_COMMAND: &str = r#"{"call_id":"c1","name":"command_run","arguments":"{\"argv\":[\"true\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":60,\"writes\":[\"out\"],\"network\":\"off\"}"}"#;
+
+fn approval_actors(journal: &Journal) -> Result<Vec<String>> {
+    locked(&journal.db, |db| {
+        let mut stmt = db.prepare(
+            "SELECT json_extract(payload,'$.actor') FROM events WHERE run=? AND kind='effect.approved' ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([RUN], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// Owner, 2026-12-11: a read-only `command_run` (writes=[], network off) starts without a
+/// card, in both editions, and the turn steps on instead of parking.
+#[tokio::test]
+async fn a_read_only_command_runs_without_a_card() -> Result<()> {
+    let journal = journal("read-only-command")?;
+    let _workspace = bind_workspace(&journal)?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"inspect"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script: vec![READ_ONLY_COMMAND], requests: Vec::new() };
+    let turn = turn(&journal, &user);
+    let phase = Phase {
+        turn: std::sync::Arc::new(OwnedStepTurn::new(&turn)),
+        registry: registry.clone(),
+    };
+    run_step(&journal.db, &phase, 0, &mut adapter).await?;
+    // Read the committed proposal before the delivery loop can start the job.
+    // In the old two-transaction flow this made a real owner card visible.
+    locked(&journal.db, |db| {
+        let action = {
+            let tx = db.transaction()?;
+            next_action(&tx, RUN, TURN)?
+        };
+        let NextAction::DispatchCalls { step, cause, calls } = action else {
+            anyhow::bail!("expected read-only command dispatch");
+        };
+        dispatch_calls(db, &registry, &turn, step, cause, &calls)?;
+        let pending: i64 = db.query_row(
+            "SELECT COUNT(*) FROM effects WHERE run=? AND phase='proposed'",
+            [RUN],
+            |row| row.get(0),
+        )?;
+        assert_eq!(pending, 0, "the owner sees no pending card after commit");
+        Ok(())
+    })?;
+    assert_eq!(approval_actors(&journal)?, vec![crate::effect_delivery::READ_ONLY_COMMAND_ACTOR.to_owned()]);
+    let outcome = drive(&journal.db, &registry, &turn, &mut adapter).await?;
+    assert!(matches!(outcome, StepLoopOutcome::Finished(_)), "a read-only command never parks");
+    assert_eq!(adapter.requests.len(), 2);
+    assert_eq!(approval_actors(&journal)?, vec![crate::effect_delivery::READ_ONLY_COMMAND_ACTOR.to_owned()]);
+    Ok(())
+}
+
+/// A command that writes still waits for the owner's card, in both editions.
+#[tokio::test]
+async fn a_writing_command_still_parks_for_the_owner() -> Result<()> {
+    let journal = journal("writing-command")?;
+    let _workspace = bind_workspace(&journal)?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"build"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script: vec![WRITING_COMMAND], requests: Vec::new() };
+    let effect_ids = parked(drive(&journal.db, &registry, &turn(&journal, &user), &mut adapter).await?)?;
+    assert_eq!(effect_ids.len(), 1);
+    assert!(approval_actors(&journal)?.is_empty(), "nothing approved it");
     Ok(())
 }
 
@@ -1061,3 +1344,169 @@ async fn recover_reconciles_dispatching_effect_after_inferred_incomplete_tool_fi
 // lane:steerstep
 #[path = "step_inbox_tests.rs"]
 mod step_inbox_tests;
+
+/// A long turn's adapter reports input near Inkling's window at steps 9 and 10.
+#[derive(Default)]
+struct LongTurnAdapter {
+    empty_checkpoint: bool,
+    plain_answer_step: Option<usize>,
+    requests: Vec<serde_json::Value>,
+}
+
+impl StepTransport for LongTurnAdapter {
+    async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
+        let body: serde_json::Value = serde_json::from_str(request.get())?;
+        let step = self.requests.len();
+        let checkpoint = body["tool_choice"] == "none";
+        let model = body["model"].as_str().unwrap_or(crate::step_receipt::STEP_MODEL).to_owned();
+        self.requests.push(body);
+        let (text, calls) = match step {
+            _ if checkpoint => ("Checkpoint: goal hi. Next: call no_such_tool once, then answer.".to_owned(), String::new()),
+            _ if self.plain_answer_step == Some(step) => (format!("said {step}"), String::new()),
+            0..=11 => (format!("said {step}"), format!(r#"{{"call_id":"c{step}","name":"no_such_tool","arguments":"{{}}"}}"#)),
+            _ => ("final answer".to_owned(), String::new()),
+        };
+        let input_tokens = match step {
+            0..=8 => 90_000,
+            9 | 10 => 200_000,
+            _ => 3_000,
+        };
+        let messages = if checkpoint && self.empty_checkpoint {
+            String::new()
+        } else {
+            serde_json::json!({
+                "message_id": format!("m{step}"), "index": 0, "phase": "final",
+                "text": text, "stream_final": true,
+            }).to_string()
+        };
+        let wire = format!(
+            r#"{{"provider":"inkling-2-mini","organization":null,"request_idempotency_key":"{idempotency_key}","shoal_receipt_id":"rcpt_{step}","accounting":{{"usage_record":{{"status":"unreported","reason":"not_reported_by_shoal"}},"funding_source":{{"status":"reported","value":"fs_1"}}}},"pricing":null,"model":"{model}","checkpoint":null,"turn":"resp_{step}","step":{step},"messages":[{messages}],"usage":{{"input_tokens":{input_tokens},"output_tokens":40,"total_tokens":{input_tokens}}},"fixture":false,"history_verified":false,"function_calls":[{calls}]}}"#
+        );
+        Ok(serde_json::from_str(&wire)?)
+    }
+}
+
+/// Owner, 2026-12-11: near the window the loop sends a checkpoint step (tools kept, `tool_choice`
+/// none, the instruction last), its call-less answer does not finish the turn, the next step
+/// starts from the checkpoint, and the turn's answer is its last step's, never the checkpoint.
+#[tokio::test]
+async fn a_long_turn_checkpoints_and_continues_to_its_own_answer() -> Result<()> {
+    let journal = journal("long-turn")?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = LongTurnAdapter::default();
+    let spec = turn(&journal, &user);
+    let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    let StepLoopOutcome::Finished(receipt) = outcome else {
+        anyhow::bail!("expected the turn to finish");
+    };
+    assert_eq!(adapter.requests.len(), 13);
+    let checkpoint = &adapter.requests[10];
+    assert_eq!(checkpoint["tool_choice"], "none");
+    assert!(checkpoint["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "{checkpoint}");
+    let last = checkpoint["input"].as_array().and_then(|input| input.last()).cloned().unwrap_or_default();
+    assert_eq!(last["content"], crate::step_context::CHECKPOINT_INSTRUCTION);
+    for (step, request) in adapter.requests.iter().enumerate() {
+        assert_eq!(request["tool_choice"] == "none", step == 10, "step {step}");
+    }
+    let after = &adapter.requests[11];
+    let input = after["input"].as_array().cloned().unwrap_or_default();
+    assert_eq!(input.len(), 2, "{after}");
+    assert_eq!(input[0]["content"], "hi");
+    assert_eq!(
+        input[1]["content"],
+        crate::step_context::checkpoint_message("Checkpoint: goal hi. Next: call no_such_tool once, then answer.")
+    );
+    assert_eq!(receipt.steps.len(), 13);
+    let answer = serde_json::to_string(&receipt.messages)?;
+    assert!(answer.contains("final answer") && !answer.contains("Checkpoint:"), "{answer}");
+    // Resume after finish re-sends nothing.
+    let again = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(matches!(again, StepLoopOutcome::Finished(_)));
+    assert_eq!(adapter.requests.len(), 13);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_checkpoint_receipt_continues_without_erasing_context() -> Result<()> {
+    let journal = journal("empty-checkpoint-transport")?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = LongTurnAdapter { empty_checkpoint: true, ..LongTurnAdapter::default() };
+    let outcome = drive(&journal.db, &registry, &turn(&journal, &user), &mut adapter).await?;
+    let StepLoopOutcome::Finished(receipt) = outcome else {
+        anyhow::bail!("expected the turn to finish");
+    };
+    assert_eq!(adapter.requests.len(), 13);
+    assert_eq!(adapter.requests[10]["checkpoint_request"], true);
+    assert_eq!(adapter.requests[11]["tool_choice"], "auto");
+    let input = serde_json::to_string(&adapter.requests[11]["input"])?;
+    assert!(input.contains("said 0") && !input.contains("Your checkpoint of them follows"));
+    assert!(receipt.steps[10].messages.is_empty());
+    let answer = serde_json::to_string(&receipt.messages)?;
+    assert!(answer.contains("final answer"), "{answer}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_handoff_retry_keeps_tools_and_defers_checkpoint() -> Result<()> {
+    let journal = journal("core-handoff-checkpoint")?;
+    seed_forwarded_advisor_review(&journal, false)?;
+    let user = to_raw_value(&serde_json::json!({"type":"message","role":"user","content":"review"}))?;
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    let mut adapter = LongTurnAdapter { plain_answer_step: Some(9), ..LongTurnAdapter::default() };
+    let outcome = drive(&journal.db, &registry, &turn(&journal, &user), &mut adapter).await?;
+    let StepLoopOutcome::Finished(receipt) = outcome else {
+        anyhow::bail!("expected the turn to finish");
+    };
+
+    assert_eq!(adapter.requests.len(), 13);
+    let retry = &adapter.requests[10];
+    assert_eq!(retry["tool_choice"], "auto", "the Core handoff retry needs tools");
+    assert_eq!(retry["checkpoint_request"], serde_json::Value::Null);
+    assert_eq!(retry["instructions"], format!("be brief\n\n{CORE_HANDOFF_RETRY_INSTRUCTION}"));
+    let tools = retry["tools"].as_array().ok_or_else(|| anyhow::anyhow!("expected retry tools"))?;
+    assert!(tools.iter().any(|tool| tool["name"] == "resolve_handoff"));
+
+    let checkpoint = &adapter.requests[11];
+    assert_eq!(checkpoint["tool_choice"], "none");
+    assert_eq!(checkpoint["checkpoint_request"], true);
+    assert_eq!(checkpoint["instructions"], "be brief");
+    let after = &adapter.requests[12];
+    assert_eq!(after["tool_choice"], "auto");
+    assert_eq!(after["instructions"], "be brief");
+    let answer = serde_json::to_string(&receipt.messages)?;
+    assert!(answer.contains("final answer"), "{answer}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_ember_checkpoints_on_bytes_before_the_reported_token_trigger() -> Result<()> {
+    let journal = journal("ember-byte-pressure")?;
+    let user = crate::step_surface::user_input(&"é".repeat(100_000))?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = LongTurnAdapter::default();
+    let mut spec = turn(&journal, &user);
+    spec.model = "ember-1.1";
+    let outcome = drive(&journal.db, &registry, &spec, &mut adapter).await?;
+    assert!(matches!(outcome, StepLoopOutcome::Finished(_)));
+    assert_eq!(adapter.requests[7]["tool_choice"], "auto");
+    assert_eq!(adapter.requests[8]["tool_choice"], "none");
+    assert_eq!(adapter.requests[8]["checkpoint_request"], true);
+    assert_eq!(adapter.requests[9]["tool_choice"], "auto");
+    locked(&journal.db, |db| {
+        let payload: String = db.query_row(
+            "SELECT payload FROM events WHERE run=? AND kind=?",
+            params![RUN, crate::step_context::CHECKPOINT_REQUESTED],
+            |row| row.get(0),
+        )?;
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        assert!(payload["projected_input_tokens"].as_u64().is_some_and(|count| count < 96_000));
+        assert!(payload["projected_input_bytes"].as_u64().is_some_and(|count| count > 200_000));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[path = "completed_empty_step_tests.rs"]
+mod completed_empty_step_tests;

@@ -162,7 +162,7 @@ pub(crate) const WORKSPACE_ROOT_HEADING: &str = "Workspace root (relative tool p
 \"this workspace\" or \"here\" in a request means this directory):";
 
 /// The runtime's workspace: its working directory, canonical. File tools resolve relative
-/// paths against it (`files::inspect_external`). `None` when it cannot be read, and then the
+/// paths against it (`files::resolve_external`). `None` when it cannot be read, and then the
 /// context simply does not name it.
 fn workspace_root() -> Option<String> {
     std::fs::canonicalize(".").ok()?.to_str().map(str::to_owned)

@@ -271,6 +271,7 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
             exit_code: Some(1),
             signal: None,
             stderr_preview: "err".into(),
+            stderr_tail: vec!["err".into()],
         },
     });
     let mut obs = ScriptedObserver {
@@ -283,13 +284,16 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
         .into(),
         calls: 0,
     };
-    tick(&tx, "r", 0, &mut obs).unwrap();
+    let observed = tick(&tx, "r", 0, &mut obs).unwrap();
+    assert!(observed.first_probe_failures.is_empty());
     assert_eq!(obs.calls, 1);
 
     // Failure 1 at t=1_000 -> retry_after = 1_000 + PROBE_RETRY_BASE_MS (3_000).
     let out1 = tick(&tx, "r", 1_000, &mut obs).unwrap();
     assert!(out1.fired.is_empty());
     assert_eq!(out1.refused.len(), 1);
+    assert_eq!(out1.first_probe_failures.len(), 1);
+    assert!(out1.quarantined.is_empty());
     let s1 = store::load(&tx, "r", "p-retry").unwrap().unwrap().state;
     assert_eq!(
         s1.last.as_ref().unwrap().digest,
@@ -309,7 +313,9 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
 
     // Failure 2 at retry_after -> exponential backoff (2x base).
     let t2 = 1_000 + PROBE_RETRY_BASE_MS;
-    tick(&tx, "r", t2, &mut obs).unwrap();
+    let out2 = tick(&tx, "r", t2, &mut obs).unwrap();
+    assert!(out2.quarantined.is_empty());
+    assert!(out2.first_probe_failures.is_empty());
     assert_eq!(obs.calls, 3);
     let retry2 = store::load(&tx, "r", "p-retry")
         .unwrap()
@@ -321,8 +327,10 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
 
     // Failure 3 reaches PROBE_RETRY_MAX_ATTEMPTS -> quarantined!
     let t3 = t2 + PROBE_RETRY_BASE_MS * 2;
-    tick(&tx, "r", t3, &mut obs).unwrap();
+    let out3 = tick(&tx, "r", t3, &mut obs).unwrap();
     assert_eq!(obs.calls, 4);
+    assert_eq!(out3.quarantined.len(), 1, "exactly one quarantine wake");
+    assert_eq!(out3.quarantined[0].wake_message(), format!("probe monitor p-retry quarantined after {PROBE_RETRY_MAX_ATTEMPTS} failures: probe_non_zero_exit (exit 1): err"));
     let retry3 = store::load(&tx, "r", "p-retry")
         .unwrap()
         .unwrap()
@@ -338,8 +346,14 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
         (PROBE_RETRY_MAX_ATTEMPTS, true, None)
     );
 
-    // Once quarantined, later ticks never run the probe.
-    tick(&tx, "r", t3 + 1_000_000, &mut obs).unwrap();
+    let failure = retry3.last_failure.clone().unwrap();
+    assert_eq!(
+        (failure.code.as_str(), failure.exit_code, failure.attempt, failure.quarantined, failure.stderr_tail.clone()),
+        ("probe_non_zero_exit", Some(1), PROBE_RETRY_MAX_ATTEMPTS, true, vec!["err".to_owned()])
+    );
+
+    // Once quarantined, later ticks never run the probe nor wake again.
+    assert!(tick(&tx, "r", t3 + 1_000_000, &mut obs).unwrap().quarantined.is_empty());
     assert_eq!(obs.calls, 4);
 
     // Re-approval clears quarantine; subsequent success clears retry state and fires on change.
@@ -350,6 +364,7 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
     obs.replies.push_back(Ok(updated));
     let recovered = tick(&tx, "r", t3 + 2_000_000, &mut obs).unwrap();
     assert_eq!(recovered.fired.len(), 1);
+    assert!(recovered.first_probe_failures.is_empty());
     assert!(
         store::load(&tx, "r", "p-retry")
             .unwrap()
@@ -367,7 +382,9 @@ fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
             actual: "b".into(),
         },
     }));
-    tick(&tx, "r", t3 + 2_010_000, &mut obs).unwrap();
+    let mismatch = tick(&tx, "r", t3 + 2_010_000, &mut obs).unwrap();
+    assert!(mismatch.first_probe_failures.is_empty());
+    assert_eq!(mismatch.quarantined.len(), 1, "one notice for immediate quarantine");
     let sec = store::load(&tx, "r", "p-retry")
         .unwrap()
         .unwrap()

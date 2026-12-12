@@ -7,6 +7,7 @@ pub(super) struct Wake {
     pub(super) intent: Option<i64>,
     pub(super) constraint: Option<i64>,
     pub(super) pair: Option<PairIdentity>,
+    pub(super) measurements: Option<super::measurements::Comparison>,
 }
 
 #[derive(Deserialize)]

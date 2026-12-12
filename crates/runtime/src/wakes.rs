@@ -23,7 +23,7 @@ use anyhow::Result;
 use engine_core::input_queue::{Part, Submission};
 use engine_core::lifecycle::EntityId;
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -630,7 +630,39 @@ pub(crate) fn fire_monitor_with_input(
         Trigger::Monitor(Box::new(payload)),
         observed_ms,
         SupersedeTarget::MonitorSource(source_json),
+        None,
     )
+}
+
+/// Wake the owner at the start of a failed probe sequence and at quarantine.
+/// The durable failure fact causes the wake and the input carries redacted diagnostics.
+pub(crate) fn fire_probe_failure(
+    tx: &Transaction<'_>,
+    run: &str,
+    notice: &crate::monitors::tick::ProbeFailureNotice,
+    fact_seq: i64,
+    observed_ms: i64,
+) -> Result<FiredWake> {
+    let monitor_id = &notice.monitor_id;
+    let (key, kind) = if notice.failure.quarantined {
+        ("probe_quarantined", crate::monitors::facts::MONITOR_PROBE_QUARANTINED)
+    } else {
+        ("probe_failed", crate::monitors::facts::MONITOR_PROBE_REFUSED)
+    };
+    let (fired, _) = emit_inner(
+        tx,
+        run.to_owned(),
+        notice.owner_role.clone(),
+        format!("{key}:{monitor_id}"),
+        Trigger::Signal {
+            kind: kind.to_owned(),
+            seq: fact_seq,
+        },
+        observed_ms,
+        SupersedeTarget::WakeKey,
+        Some(json!({ "monitor_id": monitor_id, "message": notice.wake_message() })),
+    )?;
+    Ok(fired)
 }
 
 /// Emit a replacement or resolution wake bound to an existing occurrence, superseding only
@@ -652,6 +684,7 @@ pub(crate) fn revise_monitor_wake(
         Trigger::Monitor(Box::new(payload)),
         observed_ms,
         SupersedeTarget::InputId(prior_input_id.to_owned()),
+        None,
     )?;
     let input_id = input_id.unwrap_or_else(|| TurnIdentity::Woken.input(fired.seq).0);
     Ok((fired, input_id))
@@ -671,7 +704,7 @@ fn emit(
     trigger: Trigger,
     observed_ms: i64,
 ) -> Result<(FiredWake, Option<String>)> {
-    emit_inner(tx, run, role, key, trigger, observed_ms, SupersedeTarget::WakeKey)
+    emit_inner(tx, run, role, key, trigger, observed_ms, SupersedeTarget::WakeKey, None)
 }
 
 fn emit_inner(
@@ -682,6 +715,7 @@ fn emit_inner(
     trigger: Trigger,
     observed_ms: i64,
     supersede: SupersedeTarget,
+    detail: Option<Value>,
 ) -> Result<(FiredWake, Option<String>)> {
     struct Row {
         run: String,
@@ -711,11 +745,14 @@ fn emit_inner(
             None,
         ));
     }
-    let woken = json!({
+    let mut woken = json!({
         "key": row.key,
         "trigger": &trigger,
         "observed_at": observed_ms,
     });
+    if let Some(detail) = detail {
+        woken["detail"] = detail;
+    }
     let seq = append_explicit(
         tx,
         &row.run,

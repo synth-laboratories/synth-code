@@ -179,9 +179,8 @@ class Footer:
         facts = tuple(cell for cell in (_lease_cell(self.accounting), _quota_cell(self.accounting.quota))
                       if cell is not None)
         panels = self.rex_panels
-        if panels is RexPanelStatus.UNAVAILABLE:
-            panel_cells = ("Rex panels unavailable",)
-            compact_panels = ("Rex unavailable",)
+        if panels is RexPanelStatus.NO_REX:
+            panel_cells = compact_panels = ("no Rex",)
         elif panels is None:
             panel_cells = compact_panels = ()
         else:

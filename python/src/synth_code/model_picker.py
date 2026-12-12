@@ -155,7 +155,8 @@ class ModelPicker:
 
     def open_models(self):
         self.catalog = self.submit(
-            subscriptions.available_models, self.target["provider"], self.workspace
+            subscriptions.selectable_models, self.target["provider"], self.workspace,
+            self.target.get("supported_model_ids") if self.target["role"] == "core" else None,
         )
         self.step = PickerStep.MODEL
         self.models = []
@@ -189,7 +190,8 @@ class ModelPicker:
             if not self.models:
                 return [("brand", title), ("muted", "Loading models…")]
             names = [
-                m + ("  (current)" if m == self.target["model"] else "")
+                self.details[m].get("label", m)
+                + ("  (current)" if m == self.target["model"] else "")
                 for m in self.models
             ]
             selected = self.index
@@ -201,6 +203,8 @@ class ModelPicker:
                 if i == selected
                 else ("detail", "  " + names[i])
             )
+        if self.step is PickerStep.MODEL and "privacy" in self.details[self.models[selected]]:
+            rows += [("muted", "  " + line) for line in self.details[self.models[selected]]["privacy"]]
         return rows
 
     def move(self, step):

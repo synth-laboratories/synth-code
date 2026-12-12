@@ -41,9 +41,9 @@ Advisor's job) or design panels (that is Visualizer's job).
 
 ## Heuristics
 
-- **M-H1.** Treat repeated identical failures (same tool, same error class, 3 or more times) as a loop. Steer with
-  the repeated error and one concrete alternative check. A refused effect counts: the digest's `failures` row
-  names its `tool` and `error_class`, and `repeat` counts it across your reviews, so `repeat` 3 is a loop even if
+- **M-H1.** Treat 3 or more consecutive refusals of the same tool with the same error class as a loop. Steer with
+  the repeated error and one concrete alternative check. The digest's `failures` row names the refused
+  `tool` and its `error_class`. The `repeat` count spans your reviews, so `repeat` 3 is a loop even if
   you saw the first two on an earlier wake. A pending card, Core still retrying, or an Advisor steer on the same
   failure does not cancel it. The digest row is enough: steer on the wake that shows it, without confirming
   through `read_journal` first; an empty `read_journal` (its `kinds` are fact kinds like `effect.refused`, not

@@ -19,6 +19,7 @@ from rich.style import Style
 from rich.theme import Theme
 
 from . import approvals
+from .account_http import FreeUsageRefusal
 from .activity_grouping import AutoEffectRows, ToolAnchor, ToolRows, group_members
 from .cells import cell_width, fit_cells, graphemes, sanitize_text
 from .file_edit_facts import is_file_edit
@@ -42,6 +43,7 @@ from .renderer_events import (
     render_event,
 )
 from .row_provenance import SourcedSpans, sourced_markdown, without_marker
+from .side_quiet import SideRecapTracker, is_quiet_acknowledgement, may_become_quiet_acknowledgement
 from .tool_render import tool_rows, width_cells
 from .transcript_frames import MessageCompleted, ToolOutcome
 from .transcript_placement import (
@@ -78,6 +80,8 @@ def turn_failure_label(data):
             return cancel_labels[cause]
         if cause == "max_tool_calls_exceeded":
             return "Inkling tool-call budget exhausted"
+        if cause == FreeUsageRefusal.LEASE_CAP_REACHED:
+            return FreeUsageRefusal.LEASE_CAP_REACHED.message
         return fault["label"]
     # Older journals stored only the reason. Their cancellation label is kept
     # so replay preserves the status row shown when the turn originally stopped.
@@ -263,6 +267,8 @@ class ConversationProjection:
         self._sequence_blocks: dict[int, int] = {}
         self.completed_messages = set()
         self._next_message_index = {}
+        # Side turns that already steered: their later replies are recaps (SYN-6706).
+        self._side_recaps = SideRecapTracker()
         self.tool_indices = {}
         self._tool_keys = {}
         self.tool_rows = {}
@@ -424,6 +430,7 @@ class ConversationProjection:
                 opened_by = ToolAnchor(event["run"], data["opened_by_turn"], data["tool_id"])
             self.nodes[node] = NodePresentation(data["class"], opened_by)
         elif kind == EventKind.TURN_RESERVED:
+            self._side_recaps.turn_boundary(role)
             cause = event.get("cause_ref") or {}
             self.turns[identity] = TurnPresentation(
                 role,
@@ -490,6 +497,7 @@ class ConversationProjection:
                 self._add("error" if job.state in {"failed", "timed_out", "launch_failed"} else "status",
                           "Job", job.notice)
         elif kind == EventKind.AGENT_NOTICE:
+            self._side_recaps.delivered(data.get("from"))
             # notify_user: a passive row naming the agent; no bell.
             warning = data["level"] == "warning"
             label = "warning" if warning else "notice"
@@ -563,6 +571,7 @@ class ConversationProjection:
             }.get(reason, f"Advance pending · {reason.replace('_', ' ').capitalize()}")
             self._add("status", "Core", text)
         elif kind == EventKind.AGENT_MESSAGE:
+            self._side_recaps.delivered(data.get("from"))
             style, sender = self._actor_for(data.get("from"))
             recipient = data.get("to")
             addressed_to_you = recipient in {"owner", "user"}
@@ -693,6 +702,7 @@ class ConversationProjection:
         role = event["payload"].get("role") or (turn.role if turn is not None else event.get("actor"))
         if isinstance(payload, TurnFinished):
             self._next_message_index.pop(identity, None)
+            self._side_recaps.turn_boundary(role)
         if not self._show_turn(identity, role):
             return
         match payload:
@@ -711,8 +721,14 @@ class ConversationProjection:
                     return
                 self._next_message_index[identity] = payload.index + 1
                 self.completed_messages.add(key)
-                if turn is None or not turn.structured_output:
-                    self._add(*self._actor_for(role), payload.text)
+                if turn is not None and turn.structured_output:
+                    return
+                style, speaker = self._actor_for(role)
+                if style == "side" and (
+                    is_quiet_acknowledgement(payload.text) or self._side_recaps.is_recap(role, payload.text)
+                ):
+                    return
+                self._add(style, speaker, payload.text)
             case ReasoningSummary():
                 self._add("activity", "", payload.text)
             case ToolStarted():
@@ -747,7 +763,11 @@ class ConversationProjection:
                     speaker = f"{speaker} #{reservation}"
                 match payload.outcome:
                     case TurnOutcome.CANCELLED:
-                        self._add("status", speaker, payload.cancelled_label)
+                        data = event["payload"]
+                        label = payload.cancelled_label
+                        if data["outcome"].get("reason") == "budget" and data.get("fault"):
+                            label = turn_failure_label(data)
+                        self._add("status", speaker, label)
                     case TurnOutcome.FAILED:
                         self._add("error", speaker, turn_failure_label(event["payload"]))
                     case TurnOutcome.UNKNOWN:
@@ -815,6 +835,11 @@ class ConversationProjection:
             if kind == "message" and turn is not None and turn.structured_output:
                 continue
             style, speaker = self._actor_for(role) if kind == "message" else ("activity", "")
+            # A side stream longer than a few bytes can no longer be `ok`: skip the join.
+            if style == "side" and stream.offset <= 8 and may_become_quiet_acknowledgement("".join(stream.parts)):
+                continue
+            if style == "side" and self._side_recaps.may_be_recap(role, stream.parts):
+                continue
             for index, parts in self._live_segments(stream):
                 block = (style, speaker, parts)
                 key = index, style, speaker

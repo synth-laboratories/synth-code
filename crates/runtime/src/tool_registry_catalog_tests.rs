@@ -15,7 +15,9 @@ fn configure_defaults(entries: Vec<crate::profile_agents::AgentEntry>) -> Result
     let dir = std::env::temp_dir().join(format!(
         "catalog-defaults-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
     ));
     std::fs::create_dir_all(&dir)?;
     let result = (|| {
@@ -42,8 +44,13 @@ fn shipped_default_agents_pass_configure() -> Result<()> {
     configure_defaults(crate::profile_agents::defaults()?)?;
     let mut stale = crate::profile_agents::defaults()?;
     stale[2].tools.push("panel_badge".into());
-    let refusal = configure_defaults(stale).err().context("an unowned tool is refused")?;
-    assert!(format!("{refusal:#}").contains("panel_badge"), "{refusal:#}");
+    let refusal = configure_defaults(stale)
+        .err()
+        .context("an unowned tool is refused")?;
+    assert!(
+        format!("{refusal:#}").contains("panel_badge"),
+        "{refusal:#}"
+    );
     Ok(())
 }
 
@@ -58,4 +65,25 @@ fn wake_and_monitor_tools_are_in_the_catalog_with_valid_schemas() -> Result<()> 
         assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
     }
     Ok(())
+}
+
+#[test]
+fn probe_tool_description_states_limits_and_points_to_command_run() {
+    let description = crate::monitors::tools::CREATE.description;
+    for needle in [
+        "never build, run benchmarks or write files",
+        "read-only and offline",
+        "PATH=/usr/bin:/bin",
+        "only /dev/null",
+        "The first failure and any quarantine wake the owner",
+        "Use command_run",
+    ] {
+        assert!(
+            description.contains(needle),
+            "missing {needle:?}: {description}"
+        );
+    }
+    assert!(description.contains(&format!(
+        "at most {} seconds", engine_core::limits::PROBE_TIMEOUT_SECONDS
+    )));
 }

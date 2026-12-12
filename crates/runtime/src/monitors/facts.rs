@@ -1,8 +1,8 @@
 //! The `monitor.fired` journal fact: one per fire, recorded in the ticker transaction just
 //! before the owner's wake, so the wake is caused by it and history shows why the agent woke.
-use super::model::{Observation, ProbeObservationError, ProducerDisposition};
+use super::model::{Observation, ProducerDisposition};
 use super::store::MonitorOccurrence;
-use super::tick::{BacklogTruncated, FiredMonitor};
+use super::tick::{BacklogTruncated, FiredMonitor, ProbeFailureNotice};
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::Result;
@@ -17,6 +17,8 @@ pub(crate) const MONITOR_EVIDENCE_REVISED: &str = "monitor.evidence.revised";
 pub(crate) const MONITOR_BACKLOG_TRUNCATED: &str = "monitor.backlog.truncated";
 /// An approved probe observation was refused fail-closed (SYN-6465).
 pub(crate) const MONITOR_PROBE_REFUSED: &str = "monitor.probe.refused";
+/// An approved probe just entered quarantine; its owner is woken once (SYN-6709).
+pub(crate) const MONITOR_PROBE_QUARANTINED: &str = "monitor.probe.quarantined";
 
 /// Closed delivery outcome recorded alongside each `monitor.evidence.revised` journal fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -203,7 +205,7 @@ pub(crate) fn record_probe_refused(
     tx: &Transaction<'_>,
     run: &str,
     monitor_id: &str,
-    error: &ProbeObservationError,
+    error: &impl Serialize,
     observed_at: u64,
 ) -> Result<i64> {
     let cause = tx
@@ -225,6 +227,41 @@ pub(crate) fn record_probe_refused(
             actor: ActorRef::Engine,
             cause: CauseRef::System("monitor_tick"),
             subject: SubjectId::Node(monitor_id),
+            turn: None,
+            kind_version: 1,
+        },
+    )
+}
+
+/// Record `{monitor_id, owner_role, failure, wake_text, observed_at}` when a probe enters
+/// quarantine. The owner's quarantine wake is caused by this fact (SYN-6709).
+pub(crate) fn record_probe_quarantined(
+    tx: &Transaction<'_>,
+    run: &str,
+    quarantined: &ProbeFailureNotice,
+    observed_at: u64,
+) -> Result<i64> {
+    let cause = tx
+        .query_row("SELECT max(seq) FROM events WHERE run=?", [run], |row| row.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten()
+        .unwrap_or(0);
+    append_explicit(
+        tx,
+        run,
+        MONITOR_PROBE_QUARANTINED,
+        cause,
+        json!({
+            "monitor_id": quarantined.monitor_id,
+            "owner_role": quarantined.owner_role,
+            "failure": quarantined.failure,
+            "wake_text": quarantined.wake_message(),
+            "observed_at": observed_at,
+        }),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::System("monitor_tick"),
+            subject: SubjectId::Node(&quarantined.monitor_id),
             turn: None,
             kind_version: 1,
         },

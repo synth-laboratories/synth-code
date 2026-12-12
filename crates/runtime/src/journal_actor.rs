@@ -647,7 +647,6 @@ impl crate::step_loop::StepJournal for Journal {
         submit(self, JournalMessage::Transact(phase), result, FaultIds::default(), true).await
     }
 
-    #[cfg(not(feature = "public-edition"))]
     async fn execute_effect(&self, run: &str, effect: &str) -> Result<()> {
         let request = Request {
             version: crate::protocol::WIRE_VERSION,

@@ -1,14 +1,21 @@
-# Build both v0.0.4 platform wheels from this tree and verify them as one release. Artifacts
-# only: publication stays the manual, owner-approved publish.yml run in the protected `pypi`
-# environment, which downloads this run's `release-v0.0.4` artifact (the step summary names
-# its manifest_sha256 and build_run_id inputs). No secrets. Uses scripts/package.py and
-# scripts/verify_publish.py.
 name: build-wheels
 on:
   workflow_dispatch:
   pull_request:
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: stable
+    outputs:
+      version:
+        value: ${{ jobs.verify.outputs.version }}
+      manifest_sha256:
+        value: ${{ jobs.verify.outputs.manifest_sha256 }}
 permissions:
   contents: read
+env:
+  RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
 concurrency:
   group: build-wheels-${{ github.ref }}
   cancel-in-progress: true
@@ -38,9 +45,42 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}
+      - name: Read the frozen release identity
+        run: |
+          set -euo pipefail
+          version="$(PYTHONPATH=scripts python - "$RELEASE_CHANNEL" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          from verify_publish import Channel, release_version
+          project = tomllib.loads(Path("python/pyproject.toml").read_text())
+          print(release_version(project["project"]["version"], Channel(sys.argv[1])))
+          PY
+          )"
+          if [[ "$RELEASE_CHANNEL" == nightly ]]; then
+            test "$GITHUB_REF" = refs/heads/nightly
+          fi
+          printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Set the macOS wheel deployment target
         if: runner.os == 'macOS'
         run: echo 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+      - name: Install Linux sandbox packages for nightly tests
+        if: inputs.channel == 'nightly' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apparmor-profiles apparmor-utils bubblewrap netcat-openbsd
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      - name: Qualify the nightly public source
+        if: inputs.channel == 'nightly'
+        run: |
+          set -euo pipefail
+          python scripts/verify_sources.py
+          python scripts/check_security.py
+          python scripts/test_nightly_release.py
+          git diff --check
+          cargo check --workspace --locked --features synth-code-runtime/public-edition
+          cargo test --workspace --locked --features synth-code-runtime/public-edition
+          cargo clippy --workspace --all-targets --locked --features synth-code-runtime/public-edition
       - name: Build the public-edition runtime path-clean
         run: |
           set -euo pipefail
@@ -50,8 +90,9 @@ jobs:
       - name: Build the pure wheel from the exported Python project
         run: |
           set -euo pipefail
-          python -m pip install 'uv==0.9.5'
-          uv build --wheel python --out-dir dist/pure
+          uv="$(python scripts/bootstrap_tools.py uv)"
+          dirname "$uv" >> "$GITHUB_PATH"
+          "$uv" build --wheel python --out-dir dist/pure
       - name: Fetch the hash-pinned backend wheels the pack locks name
         run: |
           set -euo pipefail
@@ -84,12 +125,12 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree . --backend-wheelhouse dist/backend-wheelhouse
-          test "$(ls dist/wheel)" = "synth_code-0.0.4-py3-none-${{ matrix.platform }}.whl"
-          python - "${{ matrix.platform }}" > dist/wheel/entry.json <<'PY'
+          test "$(ls dist/wheel)" = "synth_code-$RELEASE_VERSION-py3-none-${{ matrix.platform }}.whl"
+          python - "${{ matrix.platform }}" "$RELEASE_VERSION" > dist/wheel/entry.json <<'PY'
           import hashlib, json, sys, zipfile
           from pathlib import Path
-          platform = sys.argv[1]
-          wheel = Path(f"dist/wheel/synth_code-0.0.4-py3-none-{platform}.whl")
+          platform, version = sys.argv[1:]
+          wheel = Path(f"dist/wheel/synth_code-{version}-py3-none-{platform}.whl")
           with zipfile.ZipFile(wheel) as archive:
               runtime = archive.read("synth_code/native/synth-code-runtime")
           print(json.dumps({
@@ -101,6 +142,19 @@ jobs:
               "source_commit": "${{ github.sha }}",
           }))
           PY
+      - name: Smoke the installed nightly wheel
+        if: inputs.channel == 'nightly'
+        run: |
+          set -euo pipefail
+          mkdir -m 700 dist/smoke-home
+          uv venv --python "$(command -v python)" dist/base
+          uv pip install --python dist/base/bin/python dist/wheel/*.whl
+          uv pip freeze --python dist/base/bin/python > dist/base-requirements.txt
+          uv venv --python "$(command -v python)" dist/producer
+          uv pip install --python dist/producer/bin/python -r dist/base-requirements.txt 'dspy==3.5.0'
+          HOME="$PWD/dist/smoke-home" python scripts/run_wheel_smoke.py \
+            --python dist/base/bin/python --producer-python dist/producer/bin/python \
+            --entry dist/wheel/entry.json --project python/pyproject.toml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: wheel-${{ matrix.platform }}
@@ -108,6 +162,9 @@ jobs:
           if-no-files-found: error
   verify:
     needs: wheel
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      manifest_sha256: ${{ steps.release.outputs.manifest_sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -120,40 +177,53 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12.16'
+      - name: Scan the exported nightly checkout for secrets
+        if: inputs.channel == 'nightly'
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/synth-release-tools" go install github.com/zricethezav/gitleaks/v8@v8.30.1
+          "$RUNNER_TEMP/synth-release-tools/gitleaks" dir --redact --no-banner .
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           pattern: wheel-*
           path: artifacts/parts
       - name: Write the v3 publish manifest and verify both wheels as one release
+        id: release
         run: |
           set -euo pipefail
           mkdir -p artifacts/release
           cp artifacts/parts/*/*.whl artifacts/release/
           python - "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" <<'PY'
-          import hashlib, json, os, sys
+          import hashlib, json, os, sys, tomllib
           from pathlib import Path
           sys.path.insert(0, "scripts")
           import verify_publish as vp
           commit, tree = sys.argv[1:]
+          channel = vp.Channel(os.environ["RELEASE_CHANNEL"])
+          project = tomllib.loads(Path("python/pyproject.toml").read_text())
+          version = vp.release_version(project["project"]["version"], channel)
+          tag = f"{vp.PROJECT}-v{version}" if channel is vp.Channel.STABLE else None
           wheels = sorted(
               (json.loads(p.read_text()) for p in Path("artifacts/parts").glob("*/entry.json")),
               key=lambda w: w["platform"],
           )
           manifest = {
-              "schema": vp.SCHEMA, "project": vp.PROJECT, "version": vp.VERSION,
+              "schema": vp.SCHEMA, "project": vp.PROJECT, "version": version,
               "repository": vp.REPOSITORY, "public_commit": commit, "public_tree": tree,
               "wheels": wheels,
           }
           raw = json.dumps(manifest, sort_keys=True).encode()
           Path("artifacts/release/publish-manifest.json").write_bytes(raw)
-          vp.verify(Path("artifacts/release"), vp.TAG, hashlib.sha256(raw).hexdigest(), export_tree=Path("."))
           digest = hashlib.sha256(raw).hexdigest()
+          vp.verify(Path("artifacts/release"), tag, digest, export_tree=Path("."), version=version, channel=channel)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as result:
+              result.write(f"version={version}\nmanifest_sha256={digest}\n")
           print("publish-manifest sha256", digest)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(f"publish.yml inputs: manifest_sha256={digest} build_run_id={os.environ['GITHUB_RUN_ID']}\n")
+              summary.write(f"{channel} {version}: manifest_sha256={digest} build_run_id={os.environ['GITHUB_RUN_ID']}\n")
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-v0.0.4
+          name: release-v${{ steps.release.outputs.version }}
           path: artifacts/release/
           if-no-files-found: error

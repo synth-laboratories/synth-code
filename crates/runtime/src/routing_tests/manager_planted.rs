@@ -492,20 +492,20 @@ fn planted_refused_workspace_evaluate_loop_one_steer() -> Result<()> {
         assert!(digests.iter().all(|d| *d == digests[0]), "identical eval calls digest differently: {digests:?}");
         assert_eq!(
             sent[0].matches(r#"\"tool\":\"workspace_evaluate\""#).count(),
-            LOOP_REPEATS * 2,
-            "expected workspace_evaluate in both tool_calls and failures: {}",
+            LOOP_REPEATS + 1,
+            "expected workspace_evaluate in every tool_calls row and the one collapsed failure: {}",
             sent[0]
         );
         assert_eq!(
             sent[0].matches(r#"\"error_class\":\"workspace_evaluator_refused\""#).count(),
-            LOOP_REPEATS,
+            1,
             "expected typed refusal code in failures: {}",
             sent[0]
         );
         assert_eq!(
             sent[0].matches(r#"\"kind\":\"effect\""#).count(),
-            LOOP_REPEATS,
-            "expected Failure::Effect rows: {}",
+            1,
+            "expected one collapsed Failure::Effect row: {}",
             sent[0]
         );
         assert!(!sent[0].contains(r#"\"tool\":\"command\""#), "stepped call leaked command kind: {}", sent[0]);
@@ -718,12 +718,10 @@ async fn refused_evaluate(h: &Harness, effect: &'static str) -> Result<i64> {
     .await
 }
 
-/// lane:mgrloop. P1 (live16-onarm4): a refused `workspace_evaluate` loop is in the Manager's
-/// `failures`, by tool name and typed error class, with a run-wide repeat count, so M-H1 ("same
-/// tool, same error class, 3 or more times") is visible even when the loop spans reviews.
+/// Refused effects with no stepped-call custody remain visible as individual failures.
 #[test]
-fn refused_evaluate_loop_is_a_named_failure_with_repeats() -> Result<()> {
-    if in_child("journal::routing_tests::manager_planted::refused_evaluate_loop_is_a_named_failure_with_repeats")? {
+fn standalone_evaluator_effects_are_individual_refusals() -> Result<()> {
+    if in_child("journal::routing_tests::manager_planted::standalone_evaluator_effects_are_individual_refusals")? {
         return Ok(());
     }
     block_on(async {
@@ -745,15 +743,8 @@ fn refused_evaluate_loop_is_a_named_failure_with_repeats() -> Result<()> {
                 .collect())
         };
         let named = |repeat| (Some("workspace_evaluate".to_owned()), Some("workspace_evaluator_refused".to_owned()), repeat);
-        assert_eq!(failures(0)?, vec![named(1), named(2), named(3)], "refusals missing from failures");
-        assert_eq!(failures(first)?, vec![named(2), named(3)], "the repeat count restarts at the checkpoint");
-        let sent = heartbeat(&h, 250_000, &[STEER_CORE]).await?;
-        assert!(
-            sent[0].contains(r#"\"error_class\":\"workspace_evaluator_refused\",\"kind\":\"effect\",\"repeat\":3"#),
-            "the Manager's digest does not show the third refusal: {}",
-            sent[0]
-        );
-        assert_eq!(steers(&h.reader)?, 1);
+        assert_eq!(failures(0)?, vec![named(1); 3]);
+        assert_eq!(failures(first)?, vec![named(1); 2]);
         Ok(())
     })
 }

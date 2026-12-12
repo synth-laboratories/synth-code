@@ -18,14 +18,15 @@ from pydantic import ValidationError
 
 from .limits import LIMITS
 
-# All 9 scopes are declared in production ConsentScopes() on https://mcp.usesynth.ai:
+SYNTH_CODE_CLIENT_ID = "synth-code-cli"
+
+# These scopes are declared by Core’s consent scope registry.
 # - account:usage:read authorizes GET /v1/usage/summary in `synth-code account`
 # - account:limits:read authorizes GET /v1/limits and checkout-key scope intersection
 # - account:write authorizes DELETE /v1/api-keys/{key_id} so `synth-code logout`
 #   revokes the Shoal parent checkout key server-side instead of waiting for TTL expiry
 SYNTH_CODE_OAUTH_SCOPES = (
     "account:billing:read",
-    "account:billing:write",
     "account:limits:read",
     "account:usage:read",
     "account:write",
@@ -48,10 +49,36 @@ def _oauth_error(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
+class BrowserUnavailable(RuntimeError):
+    """The browser did not open, so sign-in switches to a device code."""
+
+
+class SignInTimedOut(RuntimeError):
+    """Browser sign-in did not finish before the timeout."""
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__(f"Sign-in did not finish within {_minutes(timeout)}.")
+        self.timeout = timeout
+
+
+def _minutes(seconds: float) -> str:
+    whole = max(1, math.ceil(seconds / 60))
+    return f"{whole} minute" + ("" if whole == 1 else "s")
+
+
 def show_authorization_url(url: str) -> None:
     """Tell the user where to sign in; stderr, because stdout carries command JSON."""
     print(
-        "Could not open a browser. Open this URL on this machine to sign in:\n" + url,
+        "Opening your browser to sign in\u2026 If it didn't open: " + url,
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def show_waiting(timeout: float) -> None:
+    """Say that sign-in is waiting for the browser, and for how long."""
+    print(
+        f"Waiting for you to finish signing in (up to {_minutes(timeout)})\u2026",
         file=sys.stderr,
         flush=True,
     )
@@ -86,10 +113,11 @@ def login_pkce(
 ) -> None:
     """Interactive browser PKCE S256 sign-in requesting Synth Code's full scope set.
 
-    When no browser opens, the authorization URL is shown instead and the loopback
-    callback keeps waiting until the timeout.
+    The authorization URL is always shown before the browser opens. When no browser
+    opens, ``BrowserUnavailable`` is raised so the caller can switch to a device code;
+    when no callback arrives in time, ``SignInTimedOut`` is raised.
     """
-    from synth_ai._auth_models import ClientRegistration, CredentialRecord, OAuthToken
+    from synth_ai._auth_models import CredentialRecord, OAuthToken
     from synth_ai.errors import SynthError
 
     base = sdk.status(base_url).base_url
@@ -125,25 +153,7 @@ def login_pkce(
     ):
         redirect = f"http://127.0.0.1:{server.server_port}/callback"
         metadata = sdk.discover(client, oauth)
-        try:
-            reg = client.post(
-                sdk.endpoint(metadata, "registration_endpoint", oauth),
-                json={
-                    "client_name": "Synth Code CLI",
-                    "redirect_uris": [redirect],
-                    "grant_types": ["authorization_code", "refresh_token"],
-                    "response_types": ["code"],
-                    "token_endpoint_auth_method": "none",
-                },
-            )
-        except httpx.TransportError as error:
-            raise SynthError("OAuth client registration failed") from error
-        if not reg.is_success:
-            raise SynthError("OAuth client registration refused: " + _oauth_error(reg))
-        try:
-            client_id = ClientRegistration.model_validate_json(reg.content).client_id
-        except ValidationError as error:
-            raise SynthError("OAuth client registration response invalid") from error
+        client_id = SYNTH_CODE_CLIENT_ID
         authorization = (
             sdk.endpoint(metadata, "authorization_endpoint", oauth)
             + "?"
@@ -160,8 +170,10 @@ def login_pkce(
                 }
             )
         )
+        show_url(authorization)
         if not (open_browser or webbrowser.open)(authorization):
-            show_url(authorization)
+            raise BrowserUnavailable("The browser did not open.")
+        show_waiting(timeout)
         deadline = time.monotonic() + timeout
         server.timeout = 1
         while not result and time.monotonic() < deadline:
@@ -169,7 +181,7 @@ def login_pkce(
         if "error" in result:
             raise SynthError("OAuth authorization refused: " + result["error"])
         if "code" not in result:
-            raise SynthError("OAuth authorization denied or timed out")
+            raise SignInTimedOut(timeout)
         try:
             tok_resp = client.post(
                 sdk.endpoint(metadata, "token_endpoint", oauth),
@@ -223,7 +235,7 @@ def login_device(
             response = client.post(
                 sdk.endpoint(metadata, "device_authorization_endpoint", oauth),
                 data={
-                    "client_id": sdk.DEVICE_CLIENT_ID,
+                    "client_id": SYNTH_CODE_CLIENT_ID,
                     "scope": " ".join(scopes),
                     "resource": oauth + "/mcp",
                 },
@@ -237,6 +249,7 @@ def login_device(
         except ValidationError as error:
             raise SynthError("Device sign-in response invalid") from error
         show(device)
+        show_waiting(float(device.expires_in))
         token_url = sdk.endpoint(metadata, "token_endpoint", oauth)
         interval = float(device.interval)
         deadline = clock() + device.expires_in
@@ -250,7 +263,7 @@ def login_device(
                     token_url,
                     data={
                         "grant_type": sdk.DEVICE_GRANT_TYPE,
-                        "client_id": sdk.DEVICE_CLIENT_ID,
+                        "client_id": SYNTH_CODE_CLIENT_ID,
                         "device_code": device.device_code,
                         "resource": oauth + "/mcp",
                     },
@@ -280,7 +293,7 @@ def login_device(
         records[base] = CredentialRecord(
             access_token=parsed.access_token,
             refresh_token=parsed.refresh_token,
-            client_id=sdk.DEVICE_CLIENT_ID,
+            client_id=SYNTH_CODE_CLIENT_ID,
             expires_at=time.time() + parsed.expires_in,
         )
         sdk.save_tokens(records)

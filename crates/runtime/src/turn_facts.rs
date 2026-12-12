@@ -411,6 +411,15 @@ impl TurnFacts<'_> {
 
     pub fn message(&self, message: &Message) -> Result<()> {
         ensure!(identity(&message.message_id), "invalid_message_identity");
+        // A replayed message that already settled as chat stays chat: `acted` depends on
+        // journal state (a later steer) that a replay must not reinterpret.
+        if !self.message_completed(&message.message_id)? {
+            if let Some(outcome) = crate::side_outcome::side_reply_outcome(
+                self.tx, self.run, self.turn, self.role, &message.text,
+            )? {
+                return self.side_outcome(outcome, message);
+            }
+        }
         let payload = CompletedMessageFact {
             message: StoredMessage {
                 message_id: message.message_id.clone(),
@@ -446,6 +455,52 @@ impl TurnFacts<'_> {
             payload,
         )?;
         Ok(())
+    }
+
+    fn message_completed(&self, message_id: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND cause=? AND kind='message.completed'
+             AND json_extract(payload,'$.message_id')=?)",
+            params![self.run, self.reservation, message_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// A side agent's bare `ok` (quiet) or post-steer recap (acted) settles as a
+    /// `side.outcome` fact, never as chat (SYN-6706).
+    fn side_outcome(&self, outcome: crate::side_outcome::SideOutcomeKind, message: &Message) -> Result<()> {
+        use crate::side_outcome::{SIDE_OUTCOME_KIND, SideOutcomeFact, SideOutcomeKind};
+        let recap = match outcome {
+            SideOutcomeKind::Quiet => None,
+            SideOutcomeKind::Acted => Some(self.inline_or_store(message.text.clone())?),
+        };
+        let payload = SideOutcomeFact {
+            outcome,
+            role: self.role.to_owned(),
+            turn: self.turn.to_owned(),
+            message_id: message.message_id.clone(),
+            index: message.index,
+            recap,
+        };
+        let prior: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT payload FROM events WHERE run=? AND cause=? AND kind=?
+             AND json_extract(payload,'$.message_id')=?",
+                params![self.run, self.reservation, SIDE_OUTCOME_KIND, message.message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(prior) = prior {
+            ensure!(
+                serde_json::from_str::<SideOutcomeFact>(&prior)
+                    .context("invalid_stored_side_outcome")?
+                    == payload,
+                "side_outcome_conflict"
+            );
+            return Ok(());
+        }
+        self.append(SIDE_OUTCOME_KIND, SubjectId::Turn(self.turn), payload)
     }
 
     pub(crate) fn finish(

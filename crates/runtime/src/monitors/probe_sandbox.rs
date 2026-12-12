@@ -1,5 +1,6 @@
 //! OS read-only, network-denied sandbox wrapping and process-group custody for probes (SYN-6465).
 use super::super::model::ProbeObservationError;
+use super::super::probe_stderr::{redact_line, stderr_tail};
 use super::probe_command::ScriptOperand;
 use super::{PROBE_STDERR_BYTES_MAX, SAFE_PATH, VerifiedScript, is_executable_file, sanitize_line};
 use crate::child_deadline::{Exit, Output, read_output, wait_exit};
@@ -109,7 +110,7 @@ pub(super) fn build_sandboxed_command(
     argv: &[String],
     resolved_prog: Option<&Path>,
     script_op: Option<&ScriptOperand>,
-    _verified_script: Option<&VerifiedScript>,
+    verified_script: Option<&VerifiedScript>,
 ) -> Result<Command, ProbeObservationError> {
     if !is_executable_file(Path::new(SANDBOX_EXEC_BIN)) {
         return Err(ProbeObservationError::ProbeSandboxUnavailable {
@@ -143,11 +144,14 @@ pub(super) fn build_sandboxed_command(
     .env_clear()
     .env("PATH", SAFE_PATH)
     .env("LC_ALL", "C")
-    .env("TMPDIR", &ephemeral.tmpdir)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .process_group(0);
+    .env("TMPDIR", &ephemeral.tmpdir);
+    if let Some(verified) = verified_script {
+        cmd.env("PYTHONPATH", workspace_real.join(verified.source_dir()));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
     Ok(cmd)
 }
 
@@ -230,18 +234,26 @@ pub(super) fn build_sandboxed_command(
         "--setenv",
         "TMPDIR",
         "/tmp",
-        "--",
-    ])
-    .args(inner)
-    .current_dir(workspace_real)
-    .env_clear()
-    .env("PATH", SAFE_PATH)
-    .env("LC_ALL", "C")
-    .env("TMPDIR", "/tmp")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .process_group(0);
+    ]);
+    // After `--clearenv`, which bwrap applies in argument order.
+    if let Some(verified) = verified_script {
+        let import_dir = match verified.source_dir() {
+            "" => "/workspace".to_owned(),
+            dir => format!("/workspace/{dir}"),
+        };
+        cmd.args(["--setenv", "PYTHONPATH", &import_dir]);
+    }
+    cmd.arg("--")
+        .args(inner)
+        .current_dir(workspace_real)
+        .env_clear()
+        .env("PATH", SAFE_PATH)
+        .env("LC_ALL", "C")
+        .env("TMPDIR", "/tmp")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
     Ok(cmd)
 }
 
@@ -429,13 +441,25 @@ fn spawn_stderr_reader(mut stderr: ChildStderr) -> io::Result<thread::JoinHandle
                 if read == 0 {
                     break;
                 }
-                if kept.len() < PROBE_STDERR_BYTES_MAX {
-                    let take = read.min(PROBE_STDERR_BYTES_MAX - kept.len());
-                    kept.extend_from_slice(&chunk[..take]);
-                }
+                keep_tail(&mut kept, &chunk[..read], PROBE_STDERR_BYTES_MAX);
             }
             kept
         })
+}
+
+/// Append `bytes` to `kept`, then drop the oldest bytes so at most `cap` remain: a chatty
+/// probe's failure detail is its last output, not the start of a kept prefix (SYN-6709).
+fn keep_tail(kept: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    kept.extend_from_slice(bytes);
+    if kept.len() > cap {
+        let excess = kept.len() - cap;
+        kept.drain(..excess);
+        // The cut lands mid-line: drop that fragment so a token missing its prefix is
+        // never kept unredacted.
+        if let Some(newline) = kept.iter().position(|byte| *byte == b'\n') {
+            kept.drain(..=newline);
+        }
+    }
 }
 
 pub(super) fn execute_bounded(
@@ -447,6 +471,7 @@ pub(super) fn execute_bounded(
     let spawn_err = |err: io::Error| ProbeObservationError::ProbeSpawnFailed {
         cause: sanitize_line(&err.to_string()),
     };
+    let started = Instant::now();
     let mut child = cmd.spawn().map_err(spawn_err)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let mut guard = ProcessGroupGuard::new(child);
@@ -476,6 +501,7 @@ pub(super) fn execute_bounded(
             return Err(ProbeObservationError::ProbeTimeout {
                 timeout_ms,
                 group_killed,
+                elapsed_ms: elapsed_ms(started),
             });
         }
         Err(err) => {
@@ -492,6 +518,7 @@ pub(super) fn execute_bounded(
             return Err(ProbeObservationError::ProbeTimeout {
                 timeout_ms,
                 group_killed,
+                elapsed_ms: elapsed_ms(started),
             });
         }
         Err(err) => {
@@ -515,9 +542,14 @@ pub(super) fn execute_bounded(
             exit_code: status.code(),
             signal: status.signal(),
             stderr_preview: preview,
+            stderr_tail: stderr_tail(&stderr_bytes),
         });
     }
     Ok(bytes)
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn stderr_preview(bytes: &[u8]) -> String {
@@ -528,5 +560,5 @@ fn stderr_preview(bytes: &[u8]) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    sanitize_line(last)
+    sanitize_line(&redact_line(last))
 }

@@ -10,7 +10,20 @@ use std::{
     path::{Component, Path},
 };
 
+mod json_selection;
+pub(crate) use json_selection::JsonRead;
+
 const MAX: usize = engine_core::limits::GENERATED_FILE_BYTES_MAX;
+/// Largest file a ranged `read_file` reads part of (SYN-6688).
+const RANGE_FILE_MAX: usize = engine_core::limits::READ_RANGE_FILE_BYTES_MAX;
+/// Bytes one `read` call pulls into the hasher during a ranged read; a buffer size, not a cap.
+const RANGE_CHUNK_BYTES: usize = 65_536;
+/// A UTF-8 character is at most 4 bytes, so a range start skips at most 3 continuation bytes.
+const UTF8_CONTINUATION_MAX: usize = 3;
+/// The most bytes one `read_file` call returns, whole or ranged.
+pub(crate) const READ_BYTES_MAX: usize = MAX;
+/// The smallest ranged read: one whole character of any width.
+pub(crate) const RANGE_LIMIT_MIN: usize = UTF8_CONTINUATION_MAX + 1;
 const EXTERNAL_PATH_BYTES_MAX: usize = engine_core::limits::EXTERNAL_PATH_BYTES_MAX;
 const TARGET_BYTES: u64 = 384;
 const TARGET_COMPONENTS: u64 = 12;
@@ -164,6 +177,10 @@ pub fn absent(name: &str) -> Result<()> {
     }
 }
 pub(super) fn regular(dir: &File, name: &CStr) -> Result<File> {
+    regular_within(dir, name, MAX as u64)
+}
+
+fn regular_within(dir: &File, name: &CStr, max: u64) -> Result<File> {
     let file = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK).map_err(path_error)?;
     let meta = file.metadata()?;
     ensure!(
@@ -171,15 +188,102 @@ pub(super) fn regular(dir: &File, name: &CStr) -> Result<File> {
         DomainRefusalCode::BoundedRegularFileRequired.required(None, "regular_file")
     );
     ensure!(
-        meta.len() <= MAX as u64,
-        DomainRefusalCode::BoundedRegularFileRequired.limit(
-            None,
-            "file_bytes_lte",
-            MAX as u64,
-            meta.len()
-        )
+        meta.len() <= max,
+        DomainRefusalCode::BoundedRegularFileRequired.limit(None, "file_bytes_lte", max, meta.len())
     );
     Ok(file)
+}
+
+/// A byte range `read_file` asks for with `offset` and `limit`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ByteRange {
+    pub(crate) offset: u64,
+    pub(crate) limit: usize,
+}
+
+/// Part of a file, read without holding more than the range in memory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RangeRead {
+    /// SHA-256 of the whole file: the revision `replace_file` names as `before`.
+    pub(crate) sha256: String,
+    pub(crate) file_bytes: u64,
+    /// The first byte returned: the requested offset, moved forward to a character boundary.
+    pub(crate) offset: u64,
+    pub(crate) content: String,
+    /// Where the next read continues; `None` once the content reaches the end of the file.
+    pub(crate) next_offset: Option<u64>,
+}
+
+/// Read RANGE of workspace file NAME (up to the ranged-read file cap).
+pub(crate) fn read_range(name: &str, range: ByteRange) -> Result<RangeRead> {
+    let (dir, leaf) = target(name)?;
+    range_of(regular_within(&dir, &leaf, RANGE_FILE_MAX as u64)?, range)
+}
+
+/// Select a top-level JSON array entry in a workspace file.
+pub(crate) fn read_json_index(name: &str, index: u64) -> Result<JsonRead> {
+    let (dir, leaf) = target(name)?;
+    json_selection::read(regular_within(&dir, &leaf, RANGE_FILE_MAX as u64)?, index)
+}
+
+/// Hash all of FILE and keep the bytes of RANGE, cut to whole UTF-8 characters.
+///
+/// A start inside a character moves forward to the next one; an end inside a character
+/// stops before it, and `next_offset` points at it. Bytes that are not UTF-8 inside the
+/// range, or a character cut off by the end of the file, refuse as `target_not_utf8`; the
+/// rest of the file is only hashed.
+fn range_of(mut file: File, range: ByteRange) -> Result<RangeRead> {
+    let start = range.offset;
+    let end = start.saturating_add(range.limit as u64);
+    let mut hasher = Sha256::new();
+    let mut window = Vec::with_capacity(range.limit.min(MAX));
+    let mut chunk = vec![0_u8; RANGE_CHUNK_BYTES];
+    let mut position: u64 = 0;
+    loop {
+        let count = match file.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if count == 0 {
+            break;
+        }
+        let bytes = &chunk[..count];
+        hasher.update(bytes);
+        let chunk_start = position;
+        position += count as u64;
+        ensure!(
+            position <= RANGE_FILE_MAX as u64,
+            DomainRefusalCode::FileGrew.limit(None, "file_bytes_lte", RANGE_FILE_MAX as u64, position)
+        );
+        let (low, high) = (start.max(chunk_start), end.min(position));
+        if low < high {
+            window.extend_from_slice(&bytes[(low - chunk_start) as usize..(high - chunk_start) as usize]);
+        }
+    }
+    let skip = window
+        .iter()
+        .take(UTF8_CONTINUATION_MAX)
+        .take_while(|byte| (**byte & 0xC0) == 0x80)
+        .count();
+    let body = &window[skip..];
+    let reaches_end = start.saturating_add(window.len() as u64) >= position;
+    let valid = match std::str::from_utf8(body) {
+        // A character cut by the range end continues in the next read; one cut by the end
+        // of the file never completes, so it refuses as not UTF-8 like a whole read does.
+        Err(error) if error.error_len().is_none() && !reaches_end => error.valid_up_to(),
+        _ => body.len(),
+    };
+    let content = String::from_utf8(body[..valid].to_vec())?;
+    let offset = start.min(position) + skip as u64;
+    let after = offset + valid as u64;
+    Ok(RangeRead {
+        sha256: format!("{:x}", hasher.finalize()),
+        file_bytes: position,
+        offset,
+        content,
+        next_offset: (after < position).then_some(after),
+    })
 }
 #[derive(Serialize)]
 pub(crate) struct ReadFile<'a> {
@@ -225,25 +329,21 @@ fn read_at(dir: &File, leaf: &CStr) -> Result<Vec<u8>> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ExternalReadInfo {
-    pub(crate) canonical_path: String,
-    pub(crate) bytes: usize,
-    pub(crate) sha256: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ExternalReadFile {
     pub(crate) canonical_path: String,
     pub(crate) sha256: String,
     pub(crate) content: String,
 }
 
+/// Where an absolute `read_file` / `count_bytes` path resolves.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExternalReadTarget {
     /// Absolute path that resolves to a valid workspace-relative target.
     InsideWorkspace(String),
-    /// Existing regular bounded UTF-8 file outside the workspace (or hidden path).
-    OutsideWorkspace(ExternalReadInfo),
+    /// A canonical path outside the workspace (or a hidden workspace path). It is read
+    /// directly, with no approval card: the owner's 2026-12-10 ruling follows Codex's default,
+    /// where reading needs no approval and writes do (SYN-6688).
+    OutsideWorkspace(String),
 }
 
 fn validate_external_path(raw: &str) -> Result<()> {
@@ -274,6 +374,10 @@ fn validate_external_path(raw: &str) -> Result<()> {
 }
 
 fn open_external_regular(canonical_path: &str) -> Result<File> {
+    open_external_regular_within(canonical_path, MAX as u64)
+}
+
+fn open_external_regular_within(canonical_path: &str, max: u64) -> Result<File> {
     let c_path = CString::new(canonical_path)
         .map_err(|_| DomainRefusalCode::InvalidTarget.required(None, "external_path_no_nul"))?;
     // SAFETY: c_path is NUL-terminated for the duration of the syscall.
@@ -289,13 +393,8 @@ fn open_external_regular(canonical_path: &str) -> Result<File> {
         DomainRefusalCode::BoundedRegularFileRequired.required(None, "regular_file")
     );
     ensure!(
-        meta.len() <= MAX as u64,
-        DomainRefusalCode::BoundedRegularFileRequired.limit(
-            None,
-            "file_bytes_lte",
-            MAX as u64,
-            meta.len()
-        )
+        meta.len() <= max,
+        DomainRefusalCode::BoundedRegularFileRequired.limit(None, "file_bytes_lte", max, meta.len())
     );
     Ok(file)
 }
@@ -312,11 +411,10 @@ fn read_external_bytes(canonical_path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Inspect an explicit absolute path for `read_file` / `count_bytes`: missing files,
-/// directories, devices, oversized files, and non-UTF-8 files fail immediately with typed
-/// domain codes; existing regular UTF-8 files outside the workspace return their canonical
-/// path, byte count, and SHA-256 digest for approval-gated reading.
-pub(crate) fn inspect_external(raw: &str) -> Result<ExternalReadTarget> {
+/// Resolve an explicit absolute path for `read_file` / `count_bytes`. A missing file refuses as
+/// `target_not_found`; a path inside the workspace comes back workspace-relative; any other
+/// path comes back canonical, for `read_external` or `read_external_range`.
+pub(crate) fn resolve_external(raw: &str) -> Result<ExternalReadTarget> {
     validate_external_path(raw)?;
     let canonical = std::fs::canonicalize(raw).map_err(path_error)?;
     let canonical_str = canonical
@@ -330,19 +428,37 @@ pub(crate) fn inspect_external(raw: &str) -> Result<ExternalReadTarget> {
     {
         return Ok(ExternalReadTarget::InsideWorkspace(rel_str.to_owned()));
     }
-    let data = read_external_bytes(&canonical_str)?;
-    let bytes = data.len();
-    let sha256 = format!("{:x}", Sha256::digest(&data));
-    let _validated = String::from_utf8(data)?;
-    Ok(ExternalReadTarget::OutsideWorkspace(ExternalReadInfo {
-        canonical_path: canonical_str,
-        bytes,
-        sha256,
-    }))
+    Ok(ExternalReadTarget::OutsideWorkspace(canonical_str))
 }
 
-/// Read an approved external regular UTF-8 file, verifying its canonical path and SHA-256
-/// digest still match the approved proposal.
+/// Read all of the regular UTF-8 file at CANONICAL_PATH, at most one read's worth.
+pub(crate) fn read_external(canonical_path: &str) -> Result<ExternalReadFile> {
+    let data = read_external_bytes(canonical_path)?;
+    let sha256 = format!("{:x}", Sha256::digest(&data));
+    let content = String::from_utf8(data)?;
+    Ok(ExternalReadFile {
+        canonical_path: canonical_path.to_owned(),
+        sha256,
+        content,
+    })
+}
+
+/// Read RANGE of the regular file at CANONICAL_PATH, up to the ranged-read file cap.
+pub(crate) fn read_external_range(canonical_path: &str, range: ByteRange) -> Result<RangeRead> {
+    range_of(open_external_regular_within(canonical_path, RANGE_FILE_MAX as u64)?, range)
+}
+
+/// Select a top-level JSON array entry at an admitted absolute path.
+pub(crate) fn read_external_json_index(canonical_path: &str, index: u64) -> Result<JsonRead> {
+    json_selection::read(
+        open_external_regular_within(canonical_path, RANGE_FILE_MAX as u64)?,
+        index,
+    )
+}
+
+/// Deliver a `read_external` card proposed before SYN-6688: re-read the exact canonical file
+/// and verify its SHA-256 still matches the approved proposal. Nothing proposes these cards
+/// any more; ones already in a journal still deliver.
 pub(crate) fn read_external_pinned(
     canonical_path: &str,
     expected_sha256: &str,
@@ -356,18 +472,12 @@ pub(crate) fn read_external_pinned(
         resolved_str == canonical_path,
         DomainRefusalCode::TargetRevisionConflict.required(None, "external_path_matches")
     );
-    let data = read_external_bytes(canonical_path)?;
-    let sha256 = format!("{:x}", Sha256::digest(&data));
+    let file = read_external(canonical_path)?;
     ensure!(
-        sha256 == expected_sha256,
+        file.sha256 == expected_sha256,
         DomainRefusalCode::TargetRevisionConflict.required(None, "target_revision_matches")
     );
-    let content = String::from_utf8(data)?;
-    Ok(ExternalReadFile {
-        canonical_path: canonical_path.to_owned(),
-        sha256,
-        content,
-    })
+    Ok(file)
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
@@ -377,7 +487,8 @@ pub enum Action {
     Create,
     Replace,
     CountBytes,
-    /// An approval-gated read/count of an existing regular UTF-8 file outside the workspace.
+    /// A read/count of a file outside the workspace, approval-gated before SYN-6688 (2026-12-10).
+    /// Nothing proposes it now; journaled ones still deliver through `read_external_pinned`.
     ReadExternal,
     HillclimbLaunch,
     GlyphMount,
@@ -396,6 +507,9 @@ pub enum Action {
     McpCall,
     /// An approval-gated agent-written script run as a confined background job (SYN-6629).
     ScriptLaunch,
+    /// An approval-gated shell command run as a confined detached job (SYN-6712); delivery
+    /// starts `synth_code.command_launch` through the retained effect root (not a file write).
+    CommandRun,
 }
 
 impl Action {

@@ -222,6 +222,11 @@ pub enum Command {
     Preview {
         effect: String,
     },
+    CommandLog {
+        job: String,
+        stream: Option<crate::command_result::Stream>,
+        offset: u64,
+    },
     EditRequest {
         id: String,
         name: String,

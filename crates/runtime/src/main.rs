@@ -20,6 +20,9 @@ mod domain_refusal;
 mod edition;
 mod effect_delivery;
 mod effect_refusal; // lane:refusecause
+mod file_restore; // SYN-6694
+#[cfg(all(test, not(feature = "public-edition")))]
+mod craftax_005_fixture; // SYN-6715 recorded-run replay inputs
 mod effect_worker;
 mod memory_effect;
 mod mcp_bridge; // lane:mcpbridge
@@ -30,6 +33,7 @@ mod research_actions;
 mod campaign_read; // lane:hcread
 mod approval_summary; // lane:cardux
 mod experiments;
+mod credential_files; // SYN-6688
 mod credential_gate;
 mod fault;
 mod file_edit_facts;
@@ -57,6 +61,9 @@ mod monitors;
 mod glyph_bridge; // lane:glyph
 mod research_evaluation; // lane:bridge
 mod script_launch; // lane:scriptlaunch SYN-6629
+mod command_run; // SYN-6712
+mod command_result; // SYN-6713
+mod grade_record; // SYN-6714
 mod script_result; // lane:scriptlaunch SYN-6629
 mod models;
 mod node_actor;
@@ -93,12 +100,15 @@ mod turn_actor;
 mod side_judge; // lane:advisoragent
 mod turn_context;
 mod turn_conversation;
+mod side_outcome;
 mod turn_facts;
 mod turn_lifecycle;
 mod turn_live;
 mod turn_settlement;
 mod step_loop;
+mod completed_empty_step;
 mod step_inbox; // lane:steerstep
+mod step_context;
 mod step_steering;
 mod step_surface;
 mod step_transport;

@@ -221,12 +221,17 @@ def plugin_guides() -> tuple[str, ...]:
     return tuple(
         name
         for name in _PACK_GUIDES
-        if _pack_directory(name).joinpath("SKILL.md").is_file()
+        if find_spec(_pack_module(name)) is not None and _pack_directory(name).joinpath("SKILL.md").is_file()
     )
 
 
+def _pack_module(name: str) -> str:
+    return f"{_PLUGINS_PACKAGE}.{name.replace('-', '_')}"
+
+
 def _pack_directory(name: str):
-    return files(_PLUGINS_PACKAGE).joinpath(name.replace("-", "_"))
+    # Resolve the concrete pack; editable installs can add an importer marker to the namespace.
+    return files(_pack_module(name))
 
 
 def plugin_guide(name: str) -> str:

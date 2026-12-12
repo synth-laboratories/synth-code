@@ -48,6 +48,14 @@ const RESEARCH_DELIVER_TIMEOUT: Duration = Duration::from_secs(50);
 const HILLCLIMB_DELIVER_TIMEOUT: Duration = Duration::from_secs(3660);
 const ENABLE_PACK_DELIVER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The Python adapter that delivers ACTION: an approved command has its own launcher (SYN-6712).
+fn adapter_module(action: &Action) -> &'static str {
+    match action {
+        Action::CommandRun => "synth_code.command_launch",
+        _ => "synth_code.research_actions",
+    }
+}
+
 fn deliver_timeout(action: &Action) -> Duration {
     match action {
         Action::EnablePack => ENABLE_PACK_DELIVER_TIMEOUT,
@@ -155,7 +163,10 @@ pub(crate) fn definitions() -> Result<Vec<FunctionTool>> {
         (SCRIPT, crate::script_launch::DESCRIPTION, crate::script_launch::SCHEMA),
         (crate::script_launch::CREDENTIAL_LIST, crate::script_launch::CREDENTIAL_LIST_DESCRIPTION, crate::script_launch::CREDENTIAL_LIST_SCHEMA),
         (crate::script_result::TOOL, crate::script_result::DESCRIPTION, crate::script_result::SCHEMA),
-    ].into_iter().map(|(name, description, schema)| Ok(FunctionTool {
+    ].into_iter().chain(crate::command_run::ADVERTISED.then_some((crate::command_run::TOOL, crate::command_run::DESCRIPTION, crate::command_run::SCHEMA))) // SYN-6712
+    .chain(crate::command_run::ADVERTISED.then_some((crate::command_result::TOOL, crate::command_result::DESCRIPTION, crate::command_result::SCHEMA))) // SYN-6713
+    .chain(crate::command_run::ADVERTISED.then_some((crate::grade_record::TOOL, crate::grade_record::DESCRIPTION, crate::grade_record::SCHEMA))) // SYN-6714
+    .into_iter().map(|(name, description, schema)| Ok(FunctionTool {
         kind: "function", name, description, parameters: serde_json::from_str(schema)?, strict: true,
     })).collect()
 }
@@ -890,7 +901,7 @@ pub(crate) fn deliver(
         .context("research_effect_adapter_missing")
         .map_err(ApplyFailure::Refused)?;
     let mut child = Command::new(python)
-        .args(["-I", "-m", "synth_code.research_actions", "deliver"])
+        .args(["-I", "-m", adapter_module(action), "deliver"])
         .arg(state)
         .args([run, effect, &operation.0])
         .stdin(Stdio::null())

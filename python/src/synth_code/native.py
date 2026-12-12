@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 
-from . import edition
+from . import edition, versioning
 
 DISTRIBUTION = "synth-code"
 NATIVE_ROOT = Path(__file__).with_name("native")
@@ -44,10 +44,10 @@ def product_version() -> str:
 
 
 def channel(version: str) -> str:
-    """Beta builds report the beta channel; public builds stable or nightly from the version."""
+    """Beta builds report the beta channel; public builds the kind of build their version names."""
     if edition.BUILD_EDITION is edition.Edition.BETA:
         return "beta"
-    return "nightly" if ".dev" in version else "stable"
+    return versioning.build_kind(version).value
 
 
 def version_line() -> str:

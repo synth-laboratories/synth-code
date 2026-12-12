@@ -631,3 +631,125 @@ fn pulse_updates_decode_into_the_closed_union_and_refuse_unknown_kinds() {
         );
     }
 }
+
+/// SYN-6706: a side agent's bare `ok` settles as a quiet `side.outcome`, never a chat message.
+#[test]
+fn side_turn_quiet_ok_records_quiet_outcome_and_no_message() -> Result<()> {
+    use crate::adapter_frames::{Message, MessagePhase};
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    start(&mut db)?;
+    let tx = db.transaction()?;
+    let reply = |id: &str, text: &str| Message {
+        message_id: id.into(),
+        index: 0,
+        phase: MessagePhase::Final,
+        text: text.into(),
+        stream_final: true,
+    };
+    let facts = |role| crate::turn_facts::TurnFacts {
+        tx: &tx,
+        run: RUN,
+        turn: TURN,
+        reservation: 1,
+        provider: "inkling-2-mini",
+        role,
+    };
+    let manager = facts("manager");
+    for (id, text) in [("quiet", "ok"), ("quiet-dot", " ok.\n"), ("quiet-upper", "OK")] {
+        manager.message(&reply(id, text))?;
+        manager.message(&reply(id, text))?;
+    }
+    manager.message(&reply("loud", "ok, I steered the core toward the failing test"))?;
+    facts("core").message(&reply("core-ok", "ok"))?;
+    let kinds = |kind: &str| -> Result<Vec<String>> {
+        let mut statement = tx.prepare(
+            "SELECT json_extract(payload,'$.message_id') FROM events WHERE run=? AND kind=? ORDER BY seq",
+        )?;
+        let ids = statement
+            .query_map([RUN, kind], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    };
+    assert_eq!(kinds("side.outcome")?, ["quiet", "quiet-dot", "quiet-upper"]);
+    assert_eq!(kinds("message.completed")?, ["loud", "core-ok"]);
+    let outcome: (String, String, String) = tx.query_row(
+        "SELECT json_extract(payload,'$.outcome'),json_extract(payload,'$.role'),
+                json_extract(payload,'$.turn')
+         FROM events WHERE run=? AND kind='side.outcome' ORDER BY seq LIMIT 1",
+        [RUN],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(outcome, ("quiet".into(), "manager".into(), TURN.into()));
+    let snapshot = crate::history::snapshot(&tx, RUN, None, None)?;
+    let rendered = serde_json::to_string(&snapshot)?;
+    assert!(!rendered.contains("\"quiet\""), "quiet outcome leaked into history: {rendered}");
+    Ok(())
+}
+
+/// SYN-6706: a side reply after the turn's own steer is an `acted` recap, not chat; a side
+/// reply in a turn without a steer stays a chat message.
+#[test]
+fn side_turn_recap_after_steer_records_acted_outcome_and_no_message() -> Result<()> {
+    use crate::adapter_frames::{Message, MessagePhase};
+    use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    start(&mut db)?;
+    let tx = db.transaction()?;
+    let reply = |id: &str, text: &str| Message {
+        message_id: id.into(),
+        index: 0,
+        phase: MessagePhase::Final,
+        text: text.into(),
+        stream_final: true,
+    };
+    let facts = |turn| crate::turn_facts::TurnFacts {
+        tx: &tx,
+        run: RUN,
+        turn,
+        reservation: 1,
+        provider: "inkling-2-mini",
+        role: "manager",
+    };
+    let recap = "Steered Core to check the baseline runner (seq 46, 59, 70).";
+    let content = "Core's eval is stale; rerun it before the next edit.";
+    facts("unsteered").message(&reply("content", content))?;
+    facts(TURN).message(&reply("before-steer", content))?;
+    crate::journal::append_explicit(
+        &tx,
+        RUN,
+        "agent.message",
+        1,
+        json!({"from": "manager", "to": "core", "mode": "queue", "summary": "check the runner"}),
+        FactMetadata {
+            actor: ActorRef::Agent("manager"),
+            cause: CauseRef::Turn(TURN),
+            subject: SubjectId::Node("core"),
+            turn: Some(TURN),
+            kind_version: 1,
+        },
+    )?;
+    facts(TURN).message(&reply("recap", recap))?;
+    facts(TURN).message(&reply("recap", recap))?;
+    facts(TURN).message(&reply("before-steer", content))?;
+    let ids = |kind: &str| -> Result<Vec<String>> {
+        let mut statement = tx.prepare(
+            "SELECT json_extract(payload,'$.message_id') FROM events WHERE run=? AND kind=? ORDER BY seq",
+        )?;
+        let ids = statement
+            .query_map([RUN, kind], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    };
+    assert_eq!(ids("side.outcome")?, ["recap"]);
+    assert_eq!(ids("message.completed")?, ["content", "before-steer"], "a replay stays chat");
+    let outcome: (String, String) = tx.query_row(
+        "SELECT json_extract(payload,'$.outcome'),json_extract(payload,'$.recap.text')
+         FROM events WHERE run=? AND kind='side.outcome'",
+        [RUN],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(outcome, ("acted".into(), recap.into()));
+    let rendered = serde_json::to_string(&crate::history::snapshot(&tx, RUN, None, None)?)?;
+    assert!(!rendered.contains("Steered Core"), "acted recap leaked into history: {rendered}");
+    Ok(())
+}

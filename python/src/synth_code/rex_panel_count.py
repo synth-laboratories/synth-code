@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import closing
 from enum import StrEnum
@@ -17,7 +18,10 @@ import subprocess
 from .limits import LIMITS
 from .rex_lua import RexLuaRefused, _scope
 
-__all__ = ["RexPanelCount", "RexPanelStatus", "live_panels", "remember_panel"]
+__all__ = [
+    "RexPanelCount", "RexPanelStatus", "RexProbeFault", "live_panels", "probe_fault",
+    "remember_panel", "rex_environment",
+]
 
 _REFRESH_SECONDS = LIMITS.rex_panel_count_refresh_seconds
 _RECEIPTS_MAX = LIMITS.rex_panel_count_receipts_max
@@ -26,7 +30,41 @@ _SQLITE_TIMEOUT_SECONDS = LIMITS.rex_panel_count_sqlite_timeout_seconds
 
 
 class RexPanelStatus(StrEnum):
-    UNAVAILABLE = "unavailable"
+    # Rex could not be reached or read: the footer says "no Rex", the log says why.
+    NO_REX = "no_rex"
+
+
+class RexProbeFault(StrEnum):
+    """Why the read-only Rex inventory probe found no Rex."""
+
+    NOT_INSTALLED = "rex_not_installed"
+    UNREACHABLE = "rex_unreachable"
+    TIMEOUT = "rex_timeout"
+    INVALID = "rex_inventory_invalid"
+    STATE = "rex_panel_state_unreadable"
+
+
+# Pane-scoped Rex variables that must not steer a read-only inventory call.
+# REX_SERVER is kept: under a launcher with its own HOME it is the only way to
+# find the server the user's pane belongs to.
+_SCRUBBED_VARIABLES = frozenset({"REX_BLOCK"})
+
+
+def rex_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Environment for read-only Rex calls: inherited, minus pane-scoped selectors."""
+    return {key: value for key, value in environ.items() if key not in _SCRUBBED_VARIABLES}
+
+
+def probe_fault(error: BaseException) -> RexProbeFault:
+    if isinstance(error, FileNotFoundError):
+        return RexProbeFault.NOT_INSTALLED
+    if isinstance(error, subprocess.TimeoutExpired):
+        return RexProbeFault.TIMEOUT
+    if isinstance(error, subprocess.CalledProcessError):
+        return RexProbeFault.UNREACHABLE
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return RexProbeFault.INVALID
+    return RexProbeFault.STATE
 
 
 def _directory(client):
@@ -77,11 +115,9 @@ def _owned(client) -> dict[str, set[str]]:
     return panels
 
 
-def live_panels(client) -> list[dict[str, str]]:
+def live_panels(client, environ: Mapping[str, str] | None = None) -> list[dict[str, str]]:
     """Intersect durable companion ownership with verified local Rex blocks."""
-    environment = {
-        key: value for key, value in os.environ.items() if key not in {"REX_BLOCK", "REX_SERVER"}
-    }
+    environment = rex_environment(os.environ if environ is None else environ)
 
     def rex(*arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -114,11 +150,12 @@ def live_panels(client) -> list[dict[str, str]]:
 
 
 class RexPanelCount:
-    def __init__(self) -> None:
+    def __init__(self, environ: Mapping[str, str] | None = None) -> None:
+        self.environ = environ
         self.pending: Future[list[dict[str, str]]] | None = None
         self.refresh_at = 0.0
         self.value: int | RexPanelStatus | None = None
-        self.fault: str | None = None
+        self.fault: RexProbeFault | None = None
 
     def update(self, client, submit, now: float) -> int | RexPanelStatus | None:
         if self.pending is not None and self.pending.done():
@@ -129,16 +166,19 @@ class RexPanelCount:
                 OSError, ValueError, KeyError, TypeError, RexLuaRefused, sqlite3.Error,
                 subprocess.SubprocessError,
             ) as error:
-                fault = type(error).__name__
+                fault = probe_fault(error)
                 if fault != self.fault:
-                    logging.getLogger(__name__).warning(
-                        "rex_panel_count_unavailable run=%s error=%s", client.run, fault
+                    # No Rex installed is the normal case outside Rex: log it quietly.
+                    level = logging.INFO if fault is RexProbeFault.NOT_INSTALLED else logging.WARNING
+                    logging.getLogger(__name__).log(
+                        level, "rex_panel_count_no_rex run=%s code=%s stage=rex_inventory cause=%s",
+                        client.run, fault.value, type(error).__name__,
                     )
-                self.value, self.fault = RexPanelStatus.UNAVAILABLE, fault
+                self.value, self.fault = RexPanelStatus.NO_REX, fault
             self.pending = None
             self.refresh_at = now + _REFRESH_SECONDS
         if self.pending is None and now >= self.refresh_at:
-            self.pending = submit(live_panels, client)
+            self.pending = submit(live_panels, client, self.environ)
         return self.value
 
     def wait_ms(self, now: float) -> int | None:

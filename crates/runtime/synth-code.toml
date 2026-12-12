@@ -61,11 +61,12 @@ allow = [
 worker_slots = 8               # concurrent turns across all roles      (enforced: input_queue.rs)
 core_reserved_slots = 1        # always kept free for core              (enforced: input_queue.rs)
 monitor_reserved_slots = 1     # always kept free for monitor wakes     (enforced: roles.rs)
-turn_step_budget = 32          # model steps per turn                   (enforced: turn_steps.rs STEP_BUDGET)
 max_agent_depth = 4            # nesting depth of delegated agents      (enforced: topology.rs)
 messages_per_turn = 8          # inbox messages delivered per turn      (enforced: node_actor.rs)
 queued_messages_per_node = 32  #                                        (enforced: node_actor.rs)
 waiting_wakes_per_node = 8     #                                        (enforced: node_actor.rs)
+# A turn has no step limit (2026-12-11). A turn_step_budget line, or a subagent_step_budget line
+# under a role, in an older copy is ignored.
 
 # Per-role settings. context_doc is the role's ambient-runtime and responsibilities doc, which is
 # placed in its context on every turn. playbook is the living heuristics doc for side agents.
@@ -73,7 +74,6 @@ waiting_wakes_per_node = 8     #                                        (enforce
 context_doc = "agents/core.md"
 max_concurrent_subagents = 4   # open delegated subagents at once       (enforced: delegation.rs)
 max_subagents_per_run = 24     # subagents core delegates per run       (enforced: delegation.rs)
-subagent_step_budget = 32      # per subagent turn                      (planned)
 
 [temper.roles.subagent]
 context_doc = "agents/subagent.md"

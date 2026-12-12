@@ -332,7 +332,8 @@ fn script_launch_refuses_typed_before_any_card() -> Result<()> {
 
 /// Write the launcher's record and the worker's files for one launch, as `script_launch.py` does.
 fn job_files(state: &Path, operation: &OperationId, stream: &str, credentials: &Value) -> Result<PathBuf> {
-    job_files_for(state, operation, stream, credentials, "093b4eb4-5519-57e1-8443-5dd7b85b072b")
+    let fixture_run = "093b4eb4-5519-57e1-8443-5dd7b85b072b";
+    job_files_for(state, operation, stream, credentials, fixture_run)
 }
 
 fn job_files_for(state: &Path, operation: &OperationId, stream: &str, credentials: &Value, run: &str) -> Result<PathBuf> {
@@ -440,6 +441,109 @@ fn script_result_reads_lifecycle_measurements_tails_and_outputs_redacted() -> Re
         assert!(refused.contains("credential_file_refused") && refused.contains("credential_list"), "{path}: {refused}");
     }
     drop(db);
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// SYN-6713: `command_result` resolves a job through its registered stream, refuses an unknown
+/// job, and reads state, exit code, redacted tail and the files written under the card's writes.
+#[test]
+fn command_result_reads_exit_tail_and_written_files() -> Result<()> {
+    let dir = scratch("command-result")?;
+    let workspace = dir.join("workspace");
+    let mut db = configured(Connection::open(dir.join("journal.sqlite"))?, &workspace)?;
+    let reply = |db: &mut Connection, call: &str, job: &str| -> Result<Value> {
+        let settled = dispatch(db, call, "command_result", &json!({"job": job, "offset": null}))?
+            .settled_output().context("settled")?;
+        Ok(serde_json::from_str(&settled)?)
+    };
+    let unknown = reply(&mut db, "u1", &"c".repeat(64))?;
+    assert_eq!(unknown.pointer("/refusal/code").or(unknown.pointer("/output/refusal/code")),
+               Some(&json!("command_result_unknown_job")), "{unknown}");
+    let operation = OperationId("c".repeat(64));
+    let glyph = crate::research_actions::mounted_glyph_path(&dir, &operation)?;
+    std::fs::create_dir_all(glyph.join("producers"))?;
+    let tx = db.transaction()?;
+    crate::glyph_bridge::register_op::follow_launched(&tx, RUN, &crate::command_run::stream_id(&operation), &glyph,
+        engine_core::limits::SCRIPT_LAUNCH_WINDOW_MS)?;
+    tx.commit()?;
+    let root = glyph.parent().context("root")?.to_path_buf();
+    let out = workspace.join("out");
+    std::fs::create_dir_all(&out)?;
+    std::fs::write(root.join("job.json"), json!({"schema": "synth-code.command-job.v1", "operation": operation.0,
+        "cwd": workspace, "writes": [out]}).to_string())?;
+    std::fs::write(out.join("summary.json"), "{\"seeds\":2}")?;
+    let token = format!("ghp_{}", "Z".repeat(36));
+    let collision = "FileExistsError: [Errno 17] File exists: 'out'\n";
+    std::fs::write(root.join("output.log"), format!("built\nleaked {token}\n"))?;
+    std::fs::write(root.join("stderr.log"), collision)?;
+    let running = reply(&mut db, "r1", &operation.0)?;
+    assert_eq!(running["output"]["state"], "running", "{running}");
+    assert!(running["output"].get("recovery_hint").is_none());
+    let measured = br#"{"seeds":2}"#;
+    std::fs::write(root.join("exit.json"), json!({
+        "ending": "exited", "status": 3, "code": null, "duration_ms": 9,
+        "file_manifest": {"status": "complete", "reason": null, "omitted": 0, "files": [{
+            "path": out.join("summary.json"), "bytes": measured.len(),
+            "sha256": format!("{:x}", Sha256::digest(measured)),
+        }]},
+    }).to_string())?;
+    std::fs::write(out.join("summary.json"), b"replaced after completion")?;
+    let ended = reply(&mut db, "r2", &operation.0)?;
+    assert!(!ended.to_string().contains(&token), "{ended}");
+    let ended = &ended["output"];
+    assert_eq!((ended["state"].as_str(), ended["exit_status"].as_i64()), (Some("failed"), Some(3)), "{ended}");
+    assert_eq!(ended["output"]["text"], "built\nleaked [redacted]\n");
+    assert_eq!(ended["files"]["status"], "complete");
+    let file = &ended["files"]["files"][0];
+    assert_eq!(file["bytes"], measured.len());
+    assert!(file["path"].as_str().is_some_and(|p| p.ends_with("out/summary.json")), "{ended}");
+    assert_eq!(file["sha256"], format!("{:x}", Sha256::digest(b"{\"seeds\":2}")));
+    // The started receipt's `stream` names the same job (the Craftax rehearsal's Core passed it).
+    let by_stream = reply(&mut db, "s1", &crate::command_run::stream_id(&operation))?;
+    assert_eq!(by_stream["output"]["exit_status"].as_i64(), Some(3), "{by_stream}");
+    let never_ran = reply(&mut db, "s2", "command-dddddddddddd")?;
+    assert_eq!(never_ran.pointer("/refusal/code").or(never_ran.pointer("/output/refusal/code")),
+               Some(&json!("command_result_unknown_job")), "{never_ran}");
+    std::fs::write(root.join("stdout.log"), b"measurement\n")?;
+    std::fs::write(root.join("stderr.log"), format!("warning {token}\n"))?;
+    let split = reply(&mut db, "r3", &operation.0)?;
+    assert_eq!(split["output"]["output_stream"], "stdout");
+    assert_eq!(split["output"]["stdout"]["text"], "measurement\n");
+    assert_eq!(split["output"]["stderr"]["text"], "warning [redacted]\n");
+    let page = dispatch(&mut db, "r4", "command_result", &json!({
+        "job":operation.0, "offset":0, "stream":"stderr",
+    }))?.settled_output().context("settled log page")?;
+    let page: Value = serde_json::from_str(&page)?;
+    assert_eq!(page["output"]["output_stream"], "stderr");
+    assert_eq!(page["output"]["output"]["text"], "warning [redacted]\n");
+    let owner_page = request(&mut db, json!({
+        "op":"command_log","job":operation.0,"offset":0,"stream":"stderr",
+    }))?;
+    assert_eq!(owner_page["text"], "warning [redacted]\n");
+    assert!(split["output"].get("recovery_hint").is_none());
+    std::fs::write(root.join("stderr.log"), collision)?;
+    let failed = reply(&mut db, "r5", &operation.0)?;
+    let failed = &failed["output"];
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["exit_status"], 3);
+    assert_eq!(failed["stderr"]["text"], collision);
+    assert_eq!(failed["recovery_hint"]["code"], "writable_root_already_exists");
+    let message = failed["recovery_hint"]["message"].as_str().context("recovery message")?;
+    assert!(message.contains("fresh child path") && message.contains("leave the child out of writes"));
+    std::fs::write(root.join("stderr.log"), collision.replace("'out'", "'out/run-1'"))?;
+    let child = reply(&mut db, "r6", &operation.0)?;
+    assert!(child["output"].get("recovery_hint").is_none());
+    let viewer_request = serde_json::from_value(json!({
+        "version":crate::protocol::WIRE_VERSION,"run":RUN,"viewer":"test-viewer",
+        "command":{"op":"command_log","job":operation.0,"offset":0,"stream":"stderr"},
+    }))?;
+    let Err(denied) = crate::journal::read(&db, viewer_request) else {
+        anyhow::bail!("viewer could read owner logs");
+    };
+    let refusal = denied.downcast_ref::<crate::fault::Refusal>().context("typed viewer refusal")?;
+    assert_eq!(refusal.code, crate::fault::RefusalCode::Domain(crate::domain_refusal::DomainRefusalCode::ViewerAccessDenied));
+    assert_eq!(refusal.failed_check, "viewer_scoped_read");
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
