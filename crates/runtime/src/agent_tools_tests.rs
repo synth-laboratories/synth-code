@@ -127,6 +127,36 @@ fn public_pack_off_run_is_granted_no_agent_tool() -> Result<()> {
 }
 
 #[test]
+fn queue_to_delivers_each_owned_monitor_occurrence_once() -> Result<()> {
+    let policy = crate::agent_tools::policy_with_side_grant(r#""queue_to""#)?;
+    let mut journal = journal("queue-monitor", Some(&policy))?;
+    let tx = journal.db.transaction()?;
+    let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+    let agents = crate::profile_agents::defaults()?;
+    crate::profile_agents::store::seed(&tx, RUN, &agents, &catalog, &crate::profile_agents::store::ChangeActor::User)?;
+    let core = step("core", journal.cause);
+    let fire = |owner: &str| crate::journal::append_test_fact(
+        &tx, RUN, "monitor.fired", journal.cause, serde_json::json!({"owner":owner}),
+    );
+    let notify = |id: &str, seq: i64| {
+        let args = serde_json::json!({
+            "role":"visualizer", "message":"render latest", "monitor_fact_seq":seq
+        }).to_string();
+        registry().dispatch(&tx, &core, &call(id, "queue_to", &args))
+    };
+    let seq = fire("core")?;
+    let first = notify("observed", seq)?;
+    assert!(matches!(first, ToolDispatch::Completed { .. }));
+    assert_eq!(notify("wake", seq)?, first);
+    assert_eq!(count(&tx, "agent.message")?, 1);
+    assert_eq!(notify("other", fire("side")?)?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+    assert_eq!(notify("wrong-kind", journal.cause)?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+    assert!(matches!(notify("next", fire("core")?)?, ToolDispatch::Completed { .. }));
+    assert_eq!(count(&tx, "agent.message")?, 2);
+    Ok(())
+}
+
+#[test]
 fn queue_to_happy_path_refusal_and_replay() -> Result<()> {
     let mut policy: toml::Table = toml::from_str(&side_granted_policy()?)?;
     policy["temper"]["tools"]["core"]["allow"]

@@ -1,0 +1,97 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "swift_panel"
+      ]
+    },
+    "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.:-]{1,48}$"
+    },
+    "panel": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "maxLength": 96
+            },
+            "subtitle": {
+              "type": "string",
+              "maxLength": 160
+            },
+            "style": {
+              "type": "string",
+              "enum": [
+                "bars",
+                "metrics",
+                "table"
+              ]
+            },
+            "unit": {
+              "type": "string",
+              "maxLength": 16
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "maxLength": 80
+                  },
+                  "value": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 160
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "label",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 24
+            }
+          },
+          "required": [
+            "title",
+            "subtitle",
+            "style",
+            "unit",
+            "rows"
+          ],
+          "additionalProperties": false,
+          "description": "Use nonnegative numeric values for bars, with 0–100 for % units. Empty subtitle and unit are allowed."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "action",
+    "expected_revision",
+    "id",
+    "panel"
+  ],
+  "additionalProperties": false
+}

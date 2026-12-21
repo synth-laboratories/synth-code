@@ -11,10 +11,11 @@ from math import ceil
 from time import monotonic
 
 from .client import Rejected
+from .core_eligibility import runtime_core_refusal
 from .limits import LIMITS
 from .live_turns import submit_core_turn
 from .omission import clip_chars
-from .paste_blob import readable_draft
+from .paste_blob import pending_draft_status, readable_draft
 from .session import validate_message
 
 MAX_PENDING = LIMITS.composer_pending_max
@@ -218,19 +219,27 @@ class ComposerDelivery:
     def advance(self, client, draft):
         """Advance the oldest pending input without taking over the current draft.
 
-        Returns `(changed, restored, status)`. `restored` is always `None`: a failed
-        input returns to the draft only through `discard_failed`. It stays in the
-        tuple for the terminal loop's contract.
+        A model dispatch refusal returns the original input to an empty composer.
+        The failed outbox retains it when the owner is already editing another draft.
         """
-        del draft  # The queue never takes over the draft.
         changed = False
+        restored = None
+        refusal_status = None
         if self.active is not None and self.active.done():
             try:
                 self.active.result()
             except Rejected as error:
                 detail = error.refusal or error.fault or {}
                 retryable = detail.get("retryable") is True
-                self._record_failure(error, _Attempt.TRANSIENT if retryable else _Attempt.REFUSED)
+                refusal = runtime_core_refusal(error.refusal)
+                if refusal is not None and not draft:
+                    restored = self.waiting.popleft()
+                    refusal_status = pending_draft_status(refusal[1])
+                else:
+                    self._record_failure(
+                        ValueError(refusal[1]) if refusal is not None else error,
+                        _Attempt.TRANSIENT if retryable else _Attempt.REFUSED,
+                    )
             except OSError as error:
                 # A dropped or refused connection (including the typed
                 # `runtime_connect_refused`/`runtime_not_running` refusals) leaves the
@@ -250,7 +259,29 @@ class ComposerDelivery:
             self.active = self.submit(
                 submit_core_turn, client, entry.text, entry.identity, entry.expected_turn
             )
-        return changed, None, self.status()
+        return changed, restored, refusal_status or self.status()
+
+    def reconcile_admissions(self, timeline) -> bool:
+        """Retire only timed-out requests that later have a positive journal receipt."""
+        missing = {
+            entry.identity for entry in self.failed
+            if entry.failure_reason is FailureReason.RETRIES_EXHAUSTED
+        }
+        if not missing:
+            return False
+        delivered = set()
+        for event in reversed(timeline):
+            if event["kind"] not in ("input.admitted", "input.steered"):
+                continue
+            identity = event["payload"].get("id")
+            if identity in missing:
+                delivered.add(identity)
+                if delivered == missing:
+                    break
+        if not delivered:
+            return False
+        self.failed[:] = [entry for entry in self.failed if entry.identity not in delivered]
+        return True
 
     def status(self) -> str:
         if self.failed:

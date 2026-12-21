@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 from typing import Any
@@ -47,6 +48,55 @@ Renderer = Callable[[Content, RenderContext], Iterable[StyledLine] | RenderedFra
 MAX_LINE_CHARS = 512
 _MAX_CHARS_PER_COLUMN = 4
 _NO_DATA = StyledLine("No data", Style.MUTED)
+# A stale source keeps its last rows; the badge says so in words (qfr27 showed a bare `[stale]`).
+STALE_BADGE = "View out of date"
+BADGE_JOIN = " · "
+
+
+def health_badge(health: Health) -> str:
+    """The badge row a degraded source's view leads with."""
+    return STALE_BADGE if health is Health.STALE else f"[{health.value}]"
+
+
+def badged(badge: str, text: str) -> str:
+    """BADGE and a view's first row on one line."""
+    return f"{badge}{BADGE_JOIN if badge == STALE_BADGE else ' '}{text}"
+
+
+_SOURCE_TIME = "Source time "
+# Measurement segments that give way, in order, so the source time always shows (qib19: `Source time 3:4`).
+_YIELDING_SEGMENTS = (re.compile(r"Source cursor \S+"), re.compile(r"(?:Last value|Fresh) .+"))
+
+
+def fit_measurement_line(text: str, columns: int) -> tuple[str, ...]:
+    """A one-line measurement card in COLUMNS: whole segments drop (`Source cursor N`, then the
+    value), never the source time and never mid-token; past that the time wraps to a second
+    indented line. Other lines are unchanged."""
+    if cell_width(text) <= columns or _SOURCE_TIME not in text:
+        return (text,)
+    parts = text.split(BADGE_JOIN)
+    for pattern in _YIELDING_SEGMENTS:
+        index = next((i for i, part in enumerate(parts) if pattern.fullmatch(part)), None)
+        if index is None:
+            continue
+        del parts[index]
+        if parts[index - 1:index] == ["Value"]:
+            del parts[index - 1]  # `Value · Fresh 5` goes as one segment
+        if cell_width(BADGE_JOIN.join(parts)) <= columns:
+            return (BADGE_JOIN.join(parts),)
+    time = next(part for part in parts if part.startswith(_SOURCE_TIME))
+    head = BADGE_JOIN.join(part for part in parts if part is not time)
+    second = "  " + time
+    if cell_width(head) <= columns and cell_width(second) <= columns:
+        return (head, second)
+    # One row: the lead (the badge or the project) and the time, then the time alone.
+    for kept in ((parts[0], time), (time,)):
+        line = BADGE_JOIN.join(dict.fromkeys(kept))
+        if cell_width(line) <= columns:
+            return (line,)
+    return (fit_cells(time, max(columns - 1, 0)) + "…",)
+
+
 _HEALTH_STYLE = {
     Health.CONNECTED: Style.NORMAL,
     Health.STALE: Style.WARNING,
@@ -61,6 +111,8 @@ _RETAINED_HARBOR_STATUSES = frozenset(
     {"completed", "succeeded", "failed", "interrupted", "stopped", "cancelled", "in_doubt"}
 )
 
+_RETAINED_JOB_STATUSES = _RETAINED_HARBOR_STATUSES | {"timed_out", "launch_failed"}
+
 
 def _retained_result(mount: ViewMount, content: Content | None) -> bool:
     # Every view of a finished campaign or Harbor job shows the same durable fact: a terminal
@@ -72,6 +124,9 @@ def _retained_result(mount: ViewMount, content: Content | None) -> bool:
             bool(content.fact.get("job"))
             and content.fact.get("status") in _RETAINED_HARBOR_STATUSES
         )
+    if content.plugin == "jobs":
+        # A finished job's row is its final state, not an out-of-date view (qfr7).
+        return content.fact.get("status") in _RETAINED_JOB_STATUSES
     if content.plugin != "glyph" or not content.fact.get("run"):
         return False
     if mount.view_id == "glyph-local-review" and content.fact.get("status") == "completed":
@@ -130,8 +185,24 @@ def _fit(line: StyledLine, columns: int) -> StyledLine:
             if clipped or not columns or not chars:
                 break
         return CellLine.compose(*spans, style=line.style, key=line.key)
-    text = fit_cells(line.text[:TEXT_SCAN_LIMIT], columns)[:chars]
+    raw = line.text[:TEXT_SCAN_LIMIT]
+    text = fit_cells(raw, columns)[:chars]
+    if text != raw and columns > 1:
+        text = cut_at_word(raw, columns)[:chars]
     return StyledLine(text, line.style, line.key)
+
+
+def cut_at_word(text: str, columns: int) -> str:
+    """TEXT in COLUMNS cells, ending `…` at a word boundary (qjb7: `missing region colu`).
+
+    A word longer than the room is cut inside it, still with `…`.
+    """
+    head = fit_cells(text, columns - 1)
+    if cell_width(head) < cell_width(text) and text[len(head):len(head) + 1] not in (" ", ""):
+        space = head.rfind(" ")
+        if space > len(head) // 2:
+            head = head[:space]
+    return head.rstrip(" ·:,;") + "…"
 
 
 class ViewEngine:
@@ -158,13 +229,15 @@ class ViewEngine:
         *,
         columns: int,
         regions: Mapping[Slot, Extent],
+        overflow_priority: tuple[int, ...] = (),
     ) -> ViewFrame:
         """Render to exact independent slot extents supplied by a surface adapter."""
         router = Router(layout.tiling, columns, regions)
         cursors = {cursor.channel: cursor.key for cursor in layout.cursors}
         slots: list[RenderedSlot] = []
         hidden: list[ViewMount] = []
-        for mount, placement in zip(layout.mounts, router.plan(layout.mounts), strict=True):
+        placements = router.plan(layout.mounts, overflow_priority=overflow_priority)
+        for mount, placement in zip(layout.mounts, placements, strict=True):
             if placement is None:
                 hidden.append(mount)
                 continue
@@ -227,7 +300,7 @@ class ViewEngine:
     def _render_source(
         self, mount: ViewMount, placement: Placement, source: SourceSnapshot, selected: str | None
     ) -> tuple[tuple[StyledLine, ...], Mapping[str, Any] | None]:
-        badge = f"[{source.health.value}]"
+        badge = health_badge(source.health)
         style = _HEALTH_STYLE[source.health]
         retained = _retained_result(mount, source.content)
         if source.health is Health.ERROR and retained:
@@ -268,6 +341,8 @@ class ViewEngine:
             )
         renderer = self._renderers.get(mount.view_id, render_content)
         frame_ir: Mapping[str, Any] | None = None
+        # The uncut text of a one-line body, for a measurement card that must keep its source time.
+        first_text: str | None = None
         if mount.comparison is not None:
             from .comparison import comparison_lines
 
@@ -296,10 +371,10 @@ class ViewEngine:
                 raw_lines: Iterable[StyledLine] = raw.lines
             else:
                 raw_lines = raw
-            body = tuple(
-                _fit(line, placement.columns)
-                for line in islice(raw_lines, rows)
-            )
+            shown = tuple(islice(raw_lines, rows))
+            body = tuple(_fit(line, placement.columns) for line in shown)
+            if len(shown) == 1 and isinstance(shown[0], StyledLine) and not isinstance(shown[0], CellLine):
+                first_text = sanitize_text(shown[0].text[:MAX_LINE_CHARS])
             if not body:
                 body = (_fit(_NO_DATA, placement.columns),)
         body = (*criterion, *body)
@@ -307,5 +382,11 @@ class ViewEngine:
             return (_fit(StyledLine(badge, style), placement.columns), *body), frame_ir
         if degraded:
             line = body[0]
-            return (_fit(StyledLine(f"{badge} {line.text}", style, line.key), placement.columns),), frame_ir
+            text = line.text if first_text is None or criterion else first_text
+            fitted = fit_measurement_line(badged(badge, text), placement.columns)
+            return tuple(_fit(StyledLine(part, style, line.key), placement.columns) for part in fitted), frame_ir
+        if first_text is not None and not criterion and _SOURCE_TIME in first_text:
+            line = body[0]
+            fitted = fit_measurement_line(first_text, placement.columns)
+            return tuple(_fit(StyledLine(part, line.style, line.key), placement.columns) for part in fitted), frame_ir
         return body, frame_ir

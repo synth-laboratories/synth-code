@@ -65,6 +65,7 @@ pub(crate) fn user_input(context: &str) -> Result<Box<RawValue>> {
 }
 
 /// The owned step turn of a dispatch started under `reservation`.
+#[cfg(test)]
 pub(crate) fn step_turn(
     run: &str,
     turn: &str,
@@ -176,7 +177,8 @@ pub(crate) fn adapter_transport<S: StepSink>(
     let program = std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON")
         .ok_or_else(|| turn.fault(FaultCode::AdapterStart, "provider_interpreter_required"))?;
     let transport = AdapterStepTransport::new(program, custody.to_path_buf(), format!("{}-{}", turn.run, turn.id), sink)
-        .with_provider(turn.provider);
+        .with_provider(turn.provider)
+        .with_dispatch_journal(turn.journal.clone(), turn.run.to_owned());
     let cancel = transport.cancel_handle();
     Ok((transport, cancel))
 }

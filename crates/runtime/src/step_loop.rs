@@ -91,6 +91,8 @@ pub(crate) struct StepTurn<'a> {
 #[derive(Serialize)]
 struct StepRequest<'a> {
     version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advisor_ceiling_micros: Option<u64>,
     kind: &'static str,
     provider: DispatchProvider,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +108,9 @@ struct StepRequest<'a> {
     tool_choice: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_request: Option<bool>,
+    /// Core delegated this turn and its subagents have not reported: an empty step is a clean end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    awaiting_wake: Option<bool>,
     parallel_tool_calls: bool,
     max_output_tokens: u32,
 }
@@ -140,6 +145,8 @@ fn side_credential_refusal(turn: &StepTurn<'_>, error: anyhow::Error) -> anyhow:
 /// frame is an `Err`. Cancellation kills the adapter and returns `Err`.
 pub(crate) trait StepTransport {
     fn set_role(&mut self, _role: StepRole) {}
+
+    fn set_core_model(&mut self, _model: Option<&str>) {}
 
     async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt>;
 }
@@ -370,6 +377,9 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
             .transact(move |db| {
                 let turn = shared.turn.view();
                 let tx = db.transaction()?;
+                if crate::plugin_revocation::turn_revoked(&tx, turn.run, turn.turn)? {
+                    return Ok(None);
+                }
                 let action = next_action(&tx, turn.run, turn.turn)?;
                 let action = if allow_repair && matches!(action, NextAction::Finished)
                     && let Some(step) = review_retry(&tx, &turn)?
@@ -379,9 +389,13 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                     action
                 };
                 tx.commit()?;
-                Ok(action)
+                Ok(Some(action))
             })
             .await?;
+        let Some(action) = action else {
+            let shared = phase.clone();
+            return journal.transact(move |db| cancel_turn(db, &shared.turn.view())).await;
+        };
         match action {
             NextAction::BuildNextStep { .. }
             | NextAction::SendStep { .. }
@@ -570,11 +584,18 @@ async fn run_step<J: StepJournal, T: StepTransport>(
     // lane:mcpinteg: decide the turn's MCP server line outside any journal phase, once per turn.
     mcp_server_line(journal, phase, step).await?;
     let shared = phase.clone();
-    let (request, requested, checkpoint_request) = journal.transact(move |db| {
+    let (request, requested, checkpoint_request, awaiting) = journal.transact(move |db| {
         let turn = shared.turn.view();
         let registry = &shared.registry;
         let key = StepKey { run: turn.run, turn: turn.turn, step };
         let tx = db.transaction()?;
+        if turn.actor == "core"
+            && let Some(refusal) = crate::model_catalog::core_refusal(
+                &tx, turn.run, turn.provider.id(), turn.model,
+            )?
+        {
+            return Err(refusal.into());
+        }
         let identity = key.identity(&tx)?;
         let mut continuing_empty = false;
         if let Some(previous) = step.checked_sub(1)
@@ -592,6 +613,12 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         } else {
             crate::step_inbox::Drained::none()
         };
+        let awaiting = if turn.role == StepRole::Core && turn.actor == "core" {
+            crate::awaiting_wake::pending(&tx, &key, &drained)?
+        } else {
+            Vec::new()
+        };
+        crate::step_steering::prepare(&tx, &key, turn.cause, turn.provider.id())?;
         let correction = match turn.actor {
             "advisor" if is_review_retry(&tx, &key, ADVISOR_REVIEW_RETRY)? => Some(ADVISOR_REVIEW_RETRY_INSTRUCTION),
             "core" if is_review_retry(&tx, &key, CORE_HANDOFF_RETRY)? => Some(CORE_HANDOFF_RETRY_INSTRUCTION),
@@ -606,8 +633,12 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             registry.side_definitions(&tx, turn.run, turn.actor)?
         };
         // lane:mcpinteg: the turn's journaled MCP server line (host empty-query search; replays read the copy).
+        if crate::side_angel::manager::owns_turn(&tx, turn.run, turn.turn)? {
+            ensure!(tools.is_empty(), "manager_tools_disabled");
+        }
         let servers = if tools.iter().any(|tool| crate::mcp_bridge::is_bridge_tool(tool.name)) { crate::mcp_bridge::servers_line::journaled(&tx, turn.run, turn.turn)? } else { None }; // lane:mcpinteg
-        let tools = crate::mcp_bridge::servers_line::offered(tools, servers.as_deref()); // lane:fixgate
+        let mut tools = crate::mcp_bridge::servers_line::offered(tools, servers.as_deref()); // lane:fixgate
+        crate::side_angel::offer(&tx, turn.run, turn.turn, turn.actor, &mut tools)?;
         let mut instructions = servers.map_or_else(|| turn.instructions.to_owned(), |line| format!("{}\n\n{line}", turn.instructions));
         if let Some(correction) = correction {
             instructions.push_str("\n\n");
@@ -627,15 +658,37 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         let plan = crate::step_context::plan(
             &tx, &key, turn.cause, window, checkpoints, ember_request.as_ref(),
         )?;
-        let input = rebuild_input(&tx, turn.run, turn.turn, turn.user_input.to_owned(), &plan)?;
+        let mut input = rebuild_input(&tx, &key, turn.user_input.to_owned(), &plan)?;
         // A checkpoint step keeps the turn's tools but turns them off: it answers with text only.
         let tool_choice = if tools.is_empty() || plan.checkpoint_request { "none" } else { "auto" };
         let wire_model = match turn.provider {
             DispatchProvider::Inkling if turn.model == crate::step_receipt::STEP_MODEL => None,
             _ => Some(turn.model),
         };
+        let admission = crate::side_angel::reserve(&tx, &key, turn.actor, turn.model, turn.provider.id())
+            .and_then(|ceiling| {
+                let context = if turn.actor == "advisor" {
+                    crate::side_angel::admit_context(&tx, &key)?
+                } else {
+                    None
+                };
+                Ok((ceiling, context))
+            });
+        let (advisor_ceiling_micros, context) = match admission {
+            Ok(value) => value,
+            Err(error) => {
+                // Roll back incidental inbox work, then persist just the denial.
+                tx.rollback()?;
+                crate::side_angel::record_refusal(db, &key, &error)?;
+                return Err(error);
+            }
+        };
+        if let Some(content) = context {
+            input.insert(1, InputItem::Message { kind: "message", role: "user", content });
+        }
         let request = to_raw_value(&StepRequest {
-            version: STEP_REQUEST_VERSION,
+            version: if advisor_ceiling_micros.is_some() { 4 } else { STEP_REQUEST_VERSION },
+            advisor_ceiling_micros,
             kind: "step",
             provider: turn.provider,
             model: wire_model,
@@ -648,36 +701,54 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             tools,
             tool_choice,
             checkpoint_request: plan.checkpoint_request.then_some(true),
+            awaiting_wake: (!awaiting.is_empty()).then_some(true),
             parallel_tool_calls: false,
             max_output_tokens: turn.role.max_output_tokens(),
         })?;
         // A replay re-derives the same bytes; a digest mismatch is `step_request_drift`.
         let requested = record_requested(&tx, &key, turn.cause, &request)?;
+        crate::step_steering::record_included(&tx, &key, &requested)?;
         crate::step_inbox::consume(&tx, &key, turn.actor, &drained, requested.seq)?; // lane:steerstep
         crate::delegation::retire_delivered_wake(&tx, &key, turn.actor, &drained, requested.seq)?; // lane:wakefix
+        crate::wakes::core_job_failure::retire_seen(&tx, key.run, turn.actor, requested.seq)?;
+        crate::wakes::core_manager::retire_seen(&tx, key.run, turn.actor, requested.seq)?;
         crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Request, request.get().as_bytes())?; // lane:traces
         tx.commit()?;
-        Ok((request, requested, plan.checkpoint_request))
+        Ok((request, requested, plan.checkpoint_request, awaiting))
     })
     .await?;
     let turn = phase.turn.view();
     transport.set_role(turn.role);
-    let receipt = transport
-        .send(&request, &requested.idempotency_key)
-        .await
-        .map_err(|error| side_credential_refusal(&turn, error))?;
-    let admitted = admit_step(
+    transport.set_core_model((turn.actor == "core").then_some(turn.model));
+    let result = transport.send(&request, &requested.idempotency_key).await;
+    let admission = result.and_then(|receipt| admit_step(
         receipt,
         &ExpectedStep {
             provider: turn.provider,
             model: turn.model.to_owned(),
             step,
-            request_idempotency_key: requested.idempotency_key,
+            request_idempotency_key: requested.idempotency_key.clone(),
             byte_limit: turn.byte_limit,
             checkpoint_request,
             allow_completed_empty: turn.role == StepRole::Core && turn.actor == "core",
+            awaiting_own_work: !awaiting.is_empty(),
         },
-    )?;
+    ).map_err(anyhow::Error::from));
+    let admitted = match admission {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            if matches!(turn.actor, "advisor" | "manager" | "visualizer") {
+                let outcome = crate::side_angel::failure(&error);
+                let shared = phase.clone();
+                journal.transact(move |db| {
+                    let turn = shared.turn.view();
+                    let key = StepKey { run: turn.run, turn: turn.turn, step };
+                    crate::side_angel::failed(db, &key, outcome)
+                }).await?;
+            }
+            return Err(side_credential_refusal(&turn, error));
+        }
+    };
     let messages: Vec<String> =
         admitted.receipt.messages.iter().map(|message| message.text.clone()).collect();
     let calls: Vec<StepCall> = admitted
@@ -697,11 +768,15 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             let key = StepKey { run: turn.run, turn: turn.turn, step };
             let tx = db.transaction()?;
             let answered = record_answered(&tx, &key, &admitted.canonical, &messages, &calls)?;
+            crate::step_steering::acknowledge(&tx, &key, &requested, &answered, &admitted.receipt)?;
             crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Response, admitted.canonical.get().as_bytes())?; // lane:traces
             if !answered.replayed {
+                crate::side_angel::settle(&tx, &key, &admitted.receipt)?;
                 if admitted.receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty) {
                     crate::completed_empty_step::record(&tx, &key, answered.cause)?;
                     close_step(&tx, &key)?;
+                } else if messages.is_empty() && calls.is_empty() && !awaiting.is_empty() {
+                    crate::awaiting_wake::record(&tx, &key, answered.cause, &awaiting)?;
                 }
                 record_workspace_tools_started(&tx, &key, turn.actor, turn.cause, &calls)?;
             }
@@ -757,13 +832,15 @@ fn dispatch_calls(
         } else {
             None
         };
-        let dispatch = match side_refusal {
-            None => registry.dispatch(
+        let scoped = crate::side_angel::dispatch_read(&tx, &context, &call.name, &call.arguments)?;
+        let dispatch = match (scoped, side_refusal) {
+            (Some(result), _) => result,
+            (None, None) => registry.dispatch(
                 &tx,
                 &context,
                 &ToolCall { call_id: &call.call_id, name: &call.name, arguments: &call.arguments },
             )?,
-            Some(code) => ToolDispatch::Refused { code },
+            (None, Some(code)) => ToolDispatch::Refused { code },
         };
         match &dispatch {
             ToolDispatch::AwaitingApproval { effect_id, .. } => {

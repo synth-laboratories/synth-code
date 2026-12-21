@@ -51,6 +51,12 @@ pub(crate) enum ApprovalSummary {
         tool: String,
         arguments: String,
     },
+    PluginRead {
+        package: String,
+        tool: String,
+        read_scope: Vec<String>,
+        arguments: String,
+    },
     /// A bundled pack enablement card: "Enable <pack> pack".
     EnablePack {
         pack: String,

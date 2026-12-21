@@ -32,6 +32,21 @@ def profile_side_agents(config) -> dict[str, str]:
     return rows
 
 
+def handoff_lines(data):
+    """Return only the delivered summary, as seen by the two endpoints."""
+    if not isinstance(data, dict):
+        return ()
+    sender, recipient, text = data.get("from"), data.get("to"), data.get("summary")
+    if not all(isinstance(value, str) and value.strip() for value in (sender, recipient, text)):
+        return ()
+    if sender == recipient:
+        return ()
+    labels = {"core": "Core", "agent": "Core", "owner": "You", "manager": "Manager",
+              "advisor": "Advisor", "side": "Advisor", "visualizer": "Visualizer"}
+    return ((sender, f"To {labels.get(recipient, recipient)} · {text}"),
+            (recipient, f"From {labels.get(sender, sender)} · {text}"))
+
+
 def _event_kind(event) -> EventKind:
     return event.kind if isinstance(event, RenderEvent) else EventKind(event.get("kind", "?"))
 

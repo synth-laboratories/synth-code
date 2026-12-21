@@ -25,6 +25,7 @@ pub(crate) struct StateView<'run, Views, Source, Pin> {
     turns: Vec<Job>,
     paused_providers: Vec<String>,
     side_activity: Vec<SideActivity>,
+    automation: Option<Automation>,
     open_tool_clocks: BTreeMap<u64, String>,
     pending_advisor: crate::node_actor::PendingAdvisorSummary,
 }
@@ -47,6 +48,136 @@ struct Job {
     phase: JobPhase,
 }
 
+/// Owner-visible facts only. Do not serialize the wake condition, machine
+/// definition or action arguments. Those may contain private tool inputs.
+#[derive(Default, Serialize)]
+pub(crate) struct Automation {
+    wakes: Vec<Wake>,
+    machines: Vec<Machine>,
+    policies: Vec<SidePolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<RecentActivity>,
+    truncated: bool,
+}
+
+/// Display a bounded subset of the active profile, never inline prompts or action bodies.
+#[derive(Serialize)]
+struct SidePolicy {
+    role: String,
+    version: i64,
+    context: Vec<String>,
+    recipients: Vec<String>,
+    monitors: crate::profile_agents::MonitorAuthority,
+    workspace_write: bool,
+    cadence_seconds: Option<u64>,
+    skip_when_unchanged: bool,
+    monitor_count: u32,
+    monitor_fires: u64,
+    can_revise: bool,
+    can_revise_others: bool,
+}
+
+fn active_policies(db: &Connection, run: &str) -> Result<Vec<SidePolicy>> {
+    use crate::profile_agents::{RoleClass, store};
+
+    let Some(set) = store::active(db, run)? else { return Ok(Vec::new()) };
+    // Expired monitors have been removed. Summarize only those still registered,
+    // in one read, without extracting their sources, rules, or previous values.
+    let counts = db
+        .prepare(
+            "SELECT owner_role, COUNT(*), COALESCE(SUM(json_extract(state,'$.fire_count')),0)
+             FROM monitors_v1 WHERE run=? AND owner_role<>'core' GROUP BY owner_role",
+        )?
+        .query_map([run], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, u32>(1)?, row.get::<_, u64>(2)?))))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut policies = Vec::new();
+    for entry in set.agents.into_iter().filter(|a| a.enabled && a.role == RoleClass::Side).take(64) {
+        let monitors = entry.monitor_authority();
+        let (monitor_count, monitor_fires) = counts.get(&entry.name).copied().unwrap_or_default();
+        let cadence_seconds = match entry.wake.cadence {
+            crate::profile_agents::Cadence::None => None,
+            crate::profile_agents::Cadence::Every { seconds } => Some(seconds),
+        };
+        let can_revise = entry.tools.iter().any(|tool| tool == "agent_revise");
+        let queue = entry.tools.iter().any(|tool| tool == "queue_to");
+        let allowed = |name: &String| crate::journal::identifier(name);
+        let recipients = if queue {
+            entry.grants.queue_to.into_iter().filter(allowed).take(16).collect()
+        } else {
+            Vec::new()
+        };
+        policies.push(SidePolicy {
+            role: entry.name,
+            version: set.version,
+            context: entry.context.items.into_iter().filter(allowed).take(16).collect(),
+            recipients,
+            monitors,
+            workspace_write: entry.grants.workspace_write,
+            cadence_seconds,
+            skip_when_unchanged: entry.wake.skip_when_unchanged,
+            monitor_count,
+            monitor_fires,
+            can_revise,
+            can_revise_others: can_revise && entry.grants.revise_others,
+        });
+    }
+    Ok(policies)
+}
+
+#[derive(Serialize)]
+struct Wake {
+    role: String,
+    key: String,
+    state: String,
+    due_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Machine {
+    name: String,
+    state: String,
+    count: u32,
+    limit: u32,
+}
+
+pub(crate) fn automation(db: &Connection, run: &str) -> Result<Automation> {
+    const WAKES_MAX: usize = 128;
+    // A profile has at most twelve machines. Read current state, including
+    // initial states that have never emitted a transition.
+    let machines = db
+        .prepare(
+            "SELECT name,state,count,json_extract(definition,'$.limit')
+             FROM machines WHERE run=? ORDER BY name LIMIT 12",
+        )?
+        .query_map([run], |row| {
+            Ok(Machine {
+                name: row.get(0)?,
+                state: row.get(1)?,
+                count: row.get(2)?,
+                limit: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut wakes = db
+        .prepare(
+            "SELECT role,key,state,due_ms FROM wakes
+             WHERE run=? AND state IN ('live','armed') AND role<>'core'
+             ORDER BY role,key LIMIT ?",
+        )?
+        .query_map(params![run, WAKES_MAX + 1], |row| {
+            Ok(Wake {
+                role: row.get(0)?,
+                key: row.get(1)?,
+                state: row.get(2)?,
+                due_ms: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let truncated = wakes.len() > WAKES_MAX;
+    wakes.truncate(WAKES_MAX);
+    Ok(Automation { wakes, machines, policies: active_policies(db, run)?, recent: Vec::new(), truncated })
+}
+
 #[derive(Serialize)]
 pub(crate) struct SideActivity {
     role: String,
@@ -56,9 +187,120 @@ pub(crate) struct SideActivity {
     inference_summary: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
 }
 
-pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<Vec<SideActivity>> {
+/// Recover quiet roles even when other agents have filled the transcript page.
+/// Only fact metadata and enumerated lifecycle values cross this boundary.
+#[derive(Serialize)]
+struct RecentActivity {
+    role: String,
+    seq: u64,
+    at: Option<String>,
+    kind: String,
+    value: Option<String>,
+}
+
+pub(crate) fn agent_snapshot(
+    db: &Connection,
+    run: &str,
+    cursor: u64,
+) -> Result<(Vec<SideActivity>, Automation)> {
+    let mut state = automation(db, run)?;
+    let mut roles: Vec<&str> = state.policies.iter().map(|p| p.role.as_str()).collect();
+    roles.extend(["side", "advisor"]);
+    roles.extend(state.wakes.iter().map(|w| w.role.as_str()));
+    let activity = side_activity(db, run, cursor, &roles)?;
+    let mut recent = Vec::new();
+    for row in &activity {
+        if roles.contains(&row.role.as_str()) {
+            recent.extend(recent_activity(db, run, cursor, &row.role, &row.turn)?);
+        }
+    }
+    // Handoffs belong to the engine and Core, not to the original side turn.
+    recent.extend(advisor_history(db, run, cursor)?);
+    state.recent = recent;
+    Ok((activity, state))
+}
+
+pub(crate) const ADVISOR_HISTORY_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS advisor_history ON events(run,seq DESC)
+    WHERE kind IN ('advisor.review.finished','advisor.handoff_included','advisor.handoff_resolved');";
+
+/// The review, delivery and resolution can be separated by arbitrarily many wakes.
+/// Only public status codes cross the owner-view boundary, never an action or reason.
+fn advisor_history(db: &Connection, run: &str, cursor: u64) -> Result<Vec<RecentActivity>> {
+    let mut statement = db.prepare_cached(
+        "SELECT e.seq,clock.at,e.kind,
+                CASE e.kind
+                    WHEN 'advisor.review.finished' THEN json_extract(e.payload,'$.outcome')
+                    WHEN 'advisor.handoff_included' THEN json_extract(e.payload,'$.recipient')
+                    WHEN 'advisor.handoff_resolved' THEN json_extract(e.payload,'$.disposition')
+                END
+         FROM events e LEFT JOIN event_time clock ON clock.run=e.run AND clock.seq=e.seq
+         WHERE e.run=?1 AND e.seq<=?2
+           AND e.kind IN ('advisor.review.finished','advisor.handoff_included','advisor.handoff_resolved')
+         ORDER BY e.seq DESC LIMIT 12",
+    )?;
+    let rows = statement.query_map(params![run, cursor], |row| {
+        let value = row.get_ref(3)?.as_str().ok().filter(|s| matches!(*s,
+            "recommend" | "abstain" | "no_change" | "core" | "accepted" |
+            "already_in_progress" | "declined" | "needs_evidence"
+        ));
+        Ok(RecentActivity {
+            role: "advisor".to_owned(),
+            seq: row.get(0)?,
+            at: row.get(1)?,
+            kind: row.get(2)?,
+            value: value.map(str::to_owned),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn recent_activity(
+    db: &Connection,
+    run: &str,
+    cursor: u64,
+    role: &str,
+    turn: &str,
+) -> Result<Vec<RecentActivity>> {
+    // The (run, turn, seq) index avoids scanning unrelated wakes or hydrating messages.
+    let mut statement = db.prepare_cached(
+        "SELECT f.seq,clock.at,e.kind,
+                CASE e.kind
+                    WHEN 'turn.reserved' THEN json_extract(e.payload,'$.trigger.cause.kind')
+                    WHEN 'turn.finished' THEN json_extract(e.payload,'$.outcome.kind')
+                    WHEN 'message.completed' THEN json_extract(e.payload,'$.phase')
+                    WHEN 'side.outcome' THEN json_extract(e.payload,'$.outcome')
+                END
+         FROM fact_metadata f
+         JOIN events e ON e.run=f.run AND e.seq=f.seq
+         LEFT JOIN event_time clock ON clock.run=f.run AND clock.seq=f.seq
+         WHERE f.run=?1 AND f.turn=?2 AND f.seq<=?3
+           AND e.kind IN ('turn.reserved','turn.finished','turn.cancel_requested',
+                          'side_digest.skipped_unchanged','message.completed',
+                          'side.outcome')
+         ORDER BY f.seq DESC LIMIT 12",
+    )?;
+    let rows = statement.query_map(params![run, turn, cursor], |row| {
+        let value = row.get_ref(3)?.as_str().ok().filter(|s| matches!(*s,
+            "input" | "system" | "final" | "quiet" | "abstain" | "queued" | "delivered" |
+            "suggest" | "completed" | "cancelled" | "failed" | "refused" | "timed_out" |
+            "budget_exceeded"
+        ));
+        Ok(RecentActivity {
+            role: role.to_owned(),
+            seq: row.get(0)?,
+            at: row.get(1)?,
+            kind: row.get(2)?,
+            value: value.map(str::to_owned),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn side_activity(db: &Connection, run: &str, cursor: u64, sides: &[&str]) -> Result<Vec<SideActivity>> {
     const SIDE_ACTIVITY_ROWS_MAX: u32 = 64;
     let mut statement = db.prepare(
         "WITH jobs_at_cursor AS (
@@ -76,16 +318,18 @@ pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<V
                 substr(json_extract(e.payload,'$.function_calls[0].name'),1,256),
                 substr(json_extract(e.payload,'$.receipt.messages[#-1].text'),1,256),
                 json_extract(reservation.payload,'$.model'),
-                json_extract(reservation.payload,'$.effort')
+                json_extract(reservation.payload,'$.effort'),
+                json_extract(reservation.payload,'$.service_tier')
          FROM jobs_at_cursor j
          LEFT JOIN events reservation ON reservation.run=?1 AND reservation.seq=j.seq
          LEFT JOIN answers a ON a.role=j.role
          LEFT JOIN events e ON e.run=?1 AND e.seq=a.seq
          LEFT JOIN event_time clock ON clock.run=e.run AND clock.seq=e.seq
-         WHERE j.rank=1 ORDER BY j.seq DESC LIMIT ?3",
+         WHERE j.rank=1
+         ORDER BY j.role IN (SELECT value FROM json_each(?4)) DESC,j.seq DESC LIMIT ?3",
     )?;
     let activity = statement
-        .query_map(params![run, cursor, SIDE_ACTIVITY_ROWS_MAX], |row| {
+        .query_map(params![run, cursor, SIDE_ACTIVITY_ROWS_MAX, serde_json::to_string(sides)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -95,10 +339,11 @@ pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<V
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?
         .map(|row| {
-            let (role, turn, phase, inference_at, call, reply, model, effort) = row?;
+            let (role, turn, phase, inference_at, call, reply, model, effort, service_tier) = row?;
             let reply = match reply {
                 Some(text) if crate::side_outcome::is_quiet_side_reply(db, run, &role, &text)? => {
                     Some(crate::side_outcome::QUIET_CHECK_SUMMARY.to_owned())
@@ -113,6 +358,7 @@ pub(crate) fn side_activity(db: &Connection, run: &str, cursor: u64) -> Result<V
                 inference_summary: call.or(reply),
                 model,
                 effort,
+                service_tier,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -218,6 +464,12 @@ pub(crate) fn snapshot<'run>(
         .into_iter()
         .map(|pause| pause.provider)
         .collect();
+    let (side_activity, automation) = if historical {
+        (Vec::new(), None)
+    } else {
+        let (activity, state) = agent_snapshot(db, run, cursor)?;
+        (activity, Some(state))
+    };
     Ok(StateView {
         run,
         view_state: crate::surface::snapshot(db, run)?,
@@ -237,11 +489,8 @@ pub(crate) fn snapshot<'run>(
         } else {
             open_tool_clocks(db, run)?
         },
-        side_activity: if historical {
-            Vec::new()
-        } else {
-            side_activity(db, run, cursor)?
-        },
+        automation,
+        side_activity,
         pending_advisor: if historical {
             crate::node_actor::PendingAdvisorSummary::default()
         } else {
@@ -253,6 +502,107 @@ pub(crate) fn snapshot<'run>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_shows_only_current_run_and_live_triggers() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE runs(run TEXT PRIMARY KEY);
+             INSERT INTO runs VALUES ('r');
+             CREATE TABLE wakes(run TEXT,role TEXT,key TEXT,state TEXT,due_ms INTEGER);
+             CREATE TABLE machines(run TEXT,name TEXT,state TEXT,count INTEGER,definition TEXT);
+             INSERT INTO wakes VALUES ('r','manager','cadence','live',3000),
+               ('r','manager','discard','cleared',0),('r','side','old','fired',0),
+               ('a','manager','foreign','armed',0),('r','core','check','armed',1);
+             INSERT INTO machines VALUES ('r','study','audit',2,'{"limit":4,"goal":"private"}'),
+               ('a','foreign','stop',1,'{"limit":1}');"#,
+        )?;
+        db.execute_batch(crate::profile_agents::store::SCHEMA)?;
+        db.execute_batch(
+            r#"CREATE TABLE monitors_v1(run TEXT, owner_role TEXT, state TEXT);
+               INSERT INTO monitors_v1 VALUES ('r','manager','{"fire_count":3,"last":"private"}'),
+                 ('r','core','{"fire_count":15}'), ('a','manager','{"fire_count":1}');"#,
+        )?;
+        db.execute(
+            "INSERT INTO agent_profile_versions VALUES('r',1,?,'user','fixture','configure')",
+            [serde_json::to_string(&crate::profile_agents::defaults()?)?],
+        )?;
+        let view = automation(&db, "r")?;
+        let manager = view
+            .policies
+            .iter()
+            .find(|row| row.role == "manager")
+            .ok_or_else(|| anyhow::anyhow!("default manager"))?;
+        assert!(manager.recipients.iter().any(|target| target == "core"));
+        assert!(!manager.workspace_write);
+        assert_eq!((manager.monitor_count, manager.monitor_fires), (1, 3));
+        assert!(manager.cadence_seconds.is_some());
+        assert!(!manager.can_revise);
+        assert!(!manager.can_revise_others);
+        assert!(manager.context.iter().any(|name| name == "goal"));
+        assert!(!serde_json::to_string(&view)?.contains("agent.playbook"));
+        assert!(!view.truncated);
+        assert_eq!(view.wakes.len(), 1);
+        assert_eq!(view.wakes[0].due_ms, Some(3000));
+        assert_eq!(view.machines.len(), 1);
+        assert_eq!(view.machines[0].count, 2);
+        assert_eq!(view.machines[0].limit, 4);
+        assert!(!serde_json::to_string(&view)?.contains("private"));
+        Ok(())
+    }
+
+    #[test]
+    fn advisor_history_keeps_core_receipts_across_turns_without_disclosing_content() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,payload TEXT);
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT);
+             INSERT INTO events VALUES
+                ('r',1,'advisor.review.finished','{"outcome":"recommend","action":"private"}'),
+                ('s',2,'advisor.handoff_resolved','{"disposition":"declined"}'),
+                ('r',3,'advisor.handoff_included','{"recipient":"core"}'),
+                ('r',4,'advisor.handoff_resolved','{"disposition":"accepted","reason":"private"}'),
+                ('r',5,'advisor.review.finished','{"outcome":"private"}'),
+                ('r',6,'advisor.review.finished','{"outcome":"no_change"}');
+             INSERT INTO event_time VALUES ('r',4,'2026-12-18T03:00:00Z');"#,
+        )?;
+        db.execute_batch(ADVISOR_HISTORY_INDEX)?;
+        let rows = advisor_history(&db, "r", 5)?;
+        assert_eq!(rows.iter().map(|row| row.seq).collect::<Vec<_>>(), vec![5, 4, 3, 1]);
+        assert_eq!(rows[1].at.as_deref(), Some("2026-12-18T03:00:00Z"));
+        assert_eq!(rows[1].value.as_deref(), Some("accepted"));
+        assert_eq!(rows[2].value.as_deref(), Some("core"));
+        assert_eq!(rows[3].value.as_deref(), Some("recommend"));
+        assert!(!serde_json::to_string(&rows)?.contains("private"));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_activity_filters_run_turn_cursor_and_private_fields() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,payload TEXT);
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT);
+             CREATE TABLE fact_metadata(run TEXT,seq INTEGER,turn TEXT);
+             INSERT INTO fact_metadata VALUES ('r',1,'t'),('r',2,'t'),('r',3,'other'),
+                ('s',4,'t'),('r',5,'t'),('r',6,'t'),('r',7,'t');
+             INSERT INTO events VALUES
+                ('r',1,'turn.reserved','{"trigger":{"cause":{"kind":"input"}}}'),
+                ('r',2,'message.completed','{"phase":"final","text":"private"}'),
+                ('r',3,'turn.finished','{"outcome":{"kind":"completed"}}'),
+                ('s',4,'turn.finished','{"outcome":{"kind":"completed"}}'),
+                ('r',5,'side.outcome','{"outcome":"private"}'),
+                ('r',6,'tool.finished','{"text":"private"}'),
+                ('r',7,'turn.finished','{"outcome":{"kind":"completed"}}');
+             INSERT INTO event_time VALUES ('r',2,'2026-12-18T03:00:00Z');"#,
+        )?;
+        let rows = recent_activity(&db, "r", 6, "advisor", "t")?;
+        assert_eq!(rows.iter().map(|row| row.seq).collect::<Vec<_>>(), vec![5, 2, 1]);
+        assert_eq!(rows[1].at.as_deref(), Some("2026-12-18T03:00:00Z"));
+        assert_eq!(rows[2].value.as_deref(), Some("input"));
+        assert!(!serde_json::to_string(&rows)?.contains("private"));
+        Ok(())
+    }
 
     #[test]
     fn side_activity_restores_last_answer_across_turns_at_cursor() -> Result<()> {
@@ -274,7 +624,7 @@ mod tests {
                ('r',12,'{"receipt":{"messages":[]},"function_calls":[{"name":"hillclimb_status"}]}');
              INSERT INTO event_time VALUES ('r',4,'2026-01-01T12:00:00Z'),('r',12,'2026-01-01T12:01:00Z');"#,
         )?;
-        let rows = side_activity(&db, "r", 9)?;
+        let rows = side_activity(&db, "r", 9, &["manager"])?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, "manager");
         assert_eq!(rows[0].turn, "active");
@@ -289,7 +639,7 @@ mod tests {
             rows[0].inference_summary.as_deref(),
             Some("Earlier findings")
         );
-        let rows = side_activity(&db, "r", 12)?;
+        let rows = side_activity(&db, "r", 12, &["manager"])?;
         assert_eq!(
             rows[0].inference_summary.as_deref(),
             Some("hillclimb_status")
@@ -313,7 +663,7 @@ mod tests {
              INSERT INTO events VALUES
                ('r',3,'{"receipt":{"messages":[{"text":" OK "}]},"function_calls":[]}');"#,
         )?;
-        let rows = side_activity(&db, "r", 9)?;
+        let rows = side_activity(&db, "r", 9, &["manager"])?;
         assert_eq!(rows[0].inference_summary.as_deref(), Some(crate::side_outcome::QUIET_CHECK_SUMMARY));
         Ok(())
     }

@@ -401,6 +401,10 @@ mod agent_tools;
 #[cfg(not(feature = "public-edition"))]
 #[path = "routing_tests/delegation.rs"]
 mod delegation;
+#[path = "routing_tests/core_job_failure.rs"]
+mod core_job_failure;
+#[path = "routing_tests/core_manager_wake.rs"]
+mod core_manager_wake;
 #[path = "routing_tests/rex_supersede.rs"]
 mod rex_supersede;
 #[path = "routing_tests/step_park.rs"]
@@ -438,6 +442,10 @@ mod manager_planted; // lane:manager2
 mod manager_revise; // lane:revise
 #[path = "routing_tests/side_models.rs"]
 mod side_models;
+#[path = "routing_tests/owner_controls.rs"]
+mod owner_controls; // 09B owner controls reach Manager in words
+#[path = "routing_tests/job_panel_stale.rs"]
+mod job_panel_stale; // 06B D2 a settled job's panel never goes stale
 
 #[path = "receipt_goldens.rs"]
 mod receipt_goldens;

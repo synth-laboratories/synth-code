@@ -114,7 +114,15 @@ def read_reply(client, payload: dict) -> str | ReplyUnreadable:
 
 
 def pbcopy(data: bytes) -> None:
-    subprocess.run(["/usr/bin/pbcopy"], input=data, timeout=PBCOPY_TIMEOUT_SECONDS, check=True)
+    from .rex_protocol import scrub_osc7577_env
+
+    subprocess.run(
+        ["/usr/bin/pbcopy"],
+        input=data,
+        env=scrub_osc7577_env(),
+        timeout=PBCOPY_TIMEOUT_SECONDS,
+        check=True,
+    )
 
 
 class CopyStage(Enum):

@@ -13,7 +13,7 @@ import stat
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum
 from functools import cache
 from time import monotonic, time
@@ -160,7 +160,7 @@ def _require_custody(has_custody: Callable[[], bool]) -> None:
 
 def _utc_timestamp(epoch_seconds: float) -> str:
     return (
-        datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        datetime.fromtimestamp(epoch_seconds, tz=UTC)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
@@ -241,6 +241,8 @@ def _endpoint(*, side=False):
 
 
 SESSION_EXPIRED = "shoal_session_expired"
+CREDENTIAL_EXPIRED = "shoal_credential_expired"
+EXPIRED_SESSION_CODES: frozenset[str] = frozenset({SESSION_EXPIRED, CREDENTIAL_EXPIRED})
 
 
 def _renew_refused_session() -> object:
@@ -273,7 +275,7 @@ def _refused_before_acceptance(refusal: ShoalError) -> bool:
     Anything that started a response or named a response id is never resent.
     """
     return (
-        refusal.code == SESSION_EXPIRED
+        refusal.code in EXPIRED_SESSION_CODES
         and refusal.status == 401
         and not refusal.response_started
         and refusal.shoal_response_id is None
@@ -347,7 +349,7 @@ def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None, route: L
 
 
 def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | None = None):
-    """Send one version-3 `step` frame to Shoal and return its step receipt."""
+    """Send an ordinary or capped step to Shoal and return its step receipt."""
     from .account_http import AdapterError
     from .edition import beta_env
     from .provider_fault import Code, ProviderFault, exception_fault, side_route_fault
@@ -390,6 +392,17 @@ def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | Non
                 if scoped is not fault:
                     raise ProviderFault(scoped) from error
             raise
+
+    # A managed side run has a scoped identity assigned by the local journal.
+    # Resolve it before any generic endpoint, injected grant or renewal fallback.
+    parts = step.get("identity", "").split("/")
+    if len(parts) >= 2 and parts[-2].startswith("mgr-task-"):
+        from .side_enrollment import worker_endpoint
+
+        worker = re.fullmatch(r"mgr-task-([0-9a-f]{32})-[0-9a-f]{24}", parts[-2])
+        if not worker or not side or not parts[-1].startswith("pill-") or _selected_model(step) != STEP_MODEL:
+            raise _refuse_request("invalid managed session")
+        return send(admitted(lambda: worker_endpoint(worker[1])))
 
     # Credential reads and renewal map to admission faults exactly as the first read does.
     guarded = LeaseRoute(
@@ -880,7 +893,7 @@ def _served(result, *, organization, checkpoint, expected_model=STEP_MODEL):
         raise ShoalError("incomplete_response")
     return {
         "shoal_receipt_id": shoal_meta.get("receipt_id"),
-        # Production Shoal sends neither field; record a typed marker, not `null`.
+        # Funding proof may arrive at settlement. Preserve an explicit absence.
         "accounting": receipt_accounting(result),
         "pricing": customer_pricing or None,
         "model": result["model"],
@@ -1059,6 +1072,27 @@ def _tool(index: int, tool: object) -> Mapping[str, object]:
     return tool
 
 
+def _direct_manager_request(role: StepRole, opening: Mapping[str, object]) -> bool:
+    """Match only the runtime's leading queued-input header, never quoted history."""
+    content = opening.get("content")
+    return (
+        role is StepRole.SIDE
+        and opening.get("type") == "message"
+        and opening.get("role") == "user"
+        and isinstance(content, str)
+        and content.startswith("Role manager. Current request:\n")
+    )
+
+
+DIRECT_MANAGER_INSTRUCTION = (
+    "This turn is a direct user conversation with Manager. Answer the Current request "
+    "in a visible final message, even when the run is idle. The heartbeat checklist and "
+    "quiet ok convention apply only to automatic wakes. Give the requested answer, "
+    "ask a specific clarifying question, or explain the concrete blocker. "
+    "Keep existing tool permissions and approval limits. Never claim an action without a receipt."
+)
+
+
 def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = None) -> dict[str, object]:
     """The `/v1/responses` body for one step frame. Byte-identical across replays.
 
@@ -1067,8 +1101,15 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
     """
     if effort is not None and effort not in GATEWAY_EFFORTS:
         raise _refuse_request(f"effort {effort!r} is not a Gateway effort")
-    if step.get("version") != STEP_FRAME_VERSION or step.get("kind") != "step":
-        raise _refuse_request("frame is not version 3 kind step")
+    ceiling = step.get("advisor_ceiling_micros")
+    if step.get("version") == 4:
+        if (step.get("role") != "side" or type(ceiling) is not int
+                or not 0 < ceiling <= 2**63 - 1 or effort is not None):
+            raise _refuse_request("invalid metered Advisor frame")
+    elif step.get("version") != STEP_FRAME_VERSION or "advisor_ceiling_micros" in step:
+        raise _refuse_request("unrecognized step frame version or cap")
+    if step.get("kind") != "step":
+        raise _refuse_request("invalid step kind")
     if step.get("provider") != SHOAL_PROVIDER:
         raise _refuse_request(f"provider is not {SHOAL_PROVIDER}")
     try:
@@ -1093,6 +1134,8 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
         step["checkpoint_request"] is not True or not role.uses_tools or tool_choice != "none"
     ):
         raise _refuse_request("checkpoint_request requires a Core or delegate step with tools off")
+    if "awaiting_wake" in step and (step["awaiting_wake"] is not True or role is not StepRole.CORE):
+        raise _refuse_request("awaiting_wake is true on a Core step only")
     if role.uses_tools:
         # A checkpoint step (Temper `step_context`, owner 2026-12-11) keeps the turn's tools but
         # turns them off with tool_choice none, so it answers with text only.
@@ -1121,6 +1164,12 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
         "prompt_cache_key": step_conversation_key(step["identity"], role),
         "stream": stream,
     }
+    if _direct_manager_request(role, items[0]):
+        body["instructions"] = f"{step['instructions']}\n\n{DIRECT_MANAGER_INSTRUCTION}"
+    if ceiling is not None:
+        # Preserve exact micros on every retry. Shoal checks the whole envelope.
+        dollars, micros = divmod(ceiling, 1_000_000)
+        body["shoal"] = {"max_charge_usd": f"{dollars}.{micros:06d}"}
     if offers_tools(role, step):
         body["max_tool_calls"] = SERIAL_TOOL_CALLS
     if effort is not None:
@@ -1221,6 +1270,11 @@ def _confirmed_empty_core_output(result: Mapping[str, object]) -> bool:
     return True
 
 
+def empty_output_allowed(step):
+    """A checkpoint step, or a Core step whose delegated subagents will wake it, may answer nothing."""
+    return step.get("checkpoint_request") is True or step.get("awaiting_wake") is True
+
+
 def request_step(
     step,
     *,
@@ -1244,7 +1298,7 @@ def request_step(
     if enabled:
         # The supplier sees the serial rule even when it ignores the wire flag.
         # Leave tool-less checkpoints, Codex and the journaled input untouched.
-        body["instructions"] = f"{step['instructions']}\n\n{SERIAL_TOOL_INSTRUCTION}"
+        body["instructions"] = f"{body['instructions']}\n\n{SERIAL_TOOL_INSTRUCTION}"
     key = step_idempotency_key(step["identity"], step["step"])
     raw_fail_fast = step.get("fail_fast_single_flight", False)
     if type(raw_fail_fast) is not bool:
@@ -1268,7 +1322,7 @@ def request_step(
     messages = step_messages(result)
     calls = function_calls(result, tools_enabled=enabled, maximum=SERIAL_TOOL_CALLS)
     disposition = {}
-    if not messages and not calls and step.get("checkpoint_request") is not True:
+    if not messages and not calls and not empty_output_allowed(step):
         if role is not StepRole.CORE or body["model"] != STEP_MODEL or not _confirmed_empty_core_output(result):
             raise StepInvalid(StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
         disposition["disposition"] = StepDisposition.COMPLETED_EMPTY

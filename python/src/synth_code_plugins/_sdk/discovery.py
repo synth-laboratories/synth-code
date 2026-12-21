@@ -63,3 +63,43 @@ def installed_entries(group: str) -> Iterator[EntryPoint]:
         located = getattr(dist, "_path", None)
         raise BundledEntriesMissing(group, str(located) if located is not None else repr(dist))
     yield from found
+    if (
+        group == "synth_code.bundled_packs"
+        and len(found) < _PACK_LIMIT
+        and all(e.name != "econ" for e in found)
+        and optional_econ_files()
+    ):
+        yield EntryPoint("econ", "synth_code_plugins.econ:PACK", group)
+
+
+def optional_econ_files():
+    """Only paired host builds opt into discovery of an additional Python distribution."""
+    import hashlib
+
+    if not Path(__file__).with_name("_econ_pin.py").is_file():
+        return ()
+    from ._econ_pin import FILES
+
+    try:
+        dist = distribution("synth-code-econ")
+    except PackageNotFoundError:
+        return ()
+    root = Path(__file__).resolve().parents[2]
+    files = []
+    for item in dist.files or ():
+        if item.parts[:2] != ("synth_code_plugins", "econ") or item.suffix == ".pyc":
+            continue
+        path = Path(item.locate())
+        if (
+            str(item) not in FILES
+            or path.is_symlink()
+            or not path.is_file()
+            or path.resolve() != root / str(item)
+        ):
+            return ()
+        if hashlib.sha256(path.read_bytes()).hexdigest() != FILES[str(item)]:
+            return ()
+        files.append(item)
+    if {str(item) for item in files} != set(FILES):
+        return ()
+    return tuple(files)

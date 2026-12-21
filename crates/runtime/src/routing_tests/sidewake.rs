@@ -157,6 +157,13 @@ async fn run_claimed(journal: &crate::Journal, claim: Option<Claim>, role: &str)
 /// Shared assertions on a settled woken side turn.
 fn assert_settled_side_turn(reader: &Connection, id: &str, role: &str, sent: &[String]) -> Result<()> {
     assert_eq!(sent.len(), 1, "a side turn with no calls is one step");
+    let started_role: String = reader.query_row(
+        "SELECT json_extract(payload,'$.role') FROM events
+         WHERE run=? AND kind='turn.started' AND json_extract(payload,'$.id')=?",
+        [RUN, id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(started_role, role, "a side turn must identify its role at start");
     let offered: Offered = serde_json::from_str(&sent[0])?;
     let mut names: Vec<String> = offered.tools.into_iter().map(|tool| tool.name).collect();
     names.sort();

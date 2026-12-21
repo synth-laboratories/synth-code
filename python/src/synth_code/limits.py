@@ -221,8 +221,14 @@ class Limits:
     agent_rows_max: int = 12
     # rows, display, at limit: omit_decoration. terminal_surfaces.py
     compact_panel_rows_max: int = 3
+    # rows, display, at limit: omit_decoration. terminal_surfaces.py
+    compact_panel_capacity_rows_per_row: int = 6
+    # rows, display, at limit: omit_decoration. terminal_surfaces.py
+    compact_panel_rows_tall_max: int = 8
     # rows, display, at limit: expand_row. tool_render.py
     tool_preview_rows: int = 4
+    # rows, display, at limit: expand_row. synth_code_plugins/subagents/agents.py
+    subagent_preview_table_rows: int = 4
     # seconds, resource, at limit: typed_refusal. view.py
     paste_idle_seconds: float = 5.0
     # seconds, resource, at limit: typed_refusal. grading.py, harbor.py
@@ -447,6 +453,10 @@ class Limits:
     workspace_evaluator_timeout_seconds: int = 30
     # chars, display, at limit: expand_row. approvals.py
     approval_hash_chars_shown: int = 12
+    # count, resource, at limit: drop_flagged. tool_call_paths.py
+    tool_call_records_max: int = 512
+    # chars, display, at limit: expand_row. tool_call_paths.py
+    tool_command_subject_chars_max: int = 48
     # chars, display, at limit: drop_flagged. approvals.py
     approval_probe_command_chars_max: int = 2048
     # chars, product, at limit: typed_refusal. command_launch.py
@@ -801,6 +811,240 @@ class Limits:
     studio_counter_scope_digest_chars: int = 24
     # chars, product, at limit: typed_refusal. studio_counter_fork.py
     studio_counter_checkpoint_digest_chars: int = 32
+    # bytes, resource, at limit: typed_refusal. mcp_host/events.py
+    mcp_event_id_bytes_max: int = 128
+    # bytes, resource, at limit: typed_refusal. mcp_host/events.py
+    mcp_event_method_bytes_max: int = 128
+    # bytes, resource, at limit: drop_flagged. mcp_host/events.py
+    mcp_event_payload_bytes_max: int = 4096
+    # chars, display, at limit: omit_decoration. mcp_host/events.py
+    mcp_event_summary_chars_max: int = 160
+    # count, resource, at limit: drop_flagged. mcp_host/events.py
+    mcp_event_queue_max: int = 64
+    # seconds, resource, at limit: poll_interval. mcp_host/ops.py
+    mcp_events_wait_seconds_default: float = 0.25
+    # seconds, resource, at limit: poll_interval. mcp_host/ops.py
+    mcp_events_wait_seconds_max: float = 30.0
+    # count, resource, at limit: drop_flagged. mcp_host/ops.py
+    mcp_events_batch_default: int = 32
+    # count, resource, at limit: drop_flagged. mcp_host/ops.py
+    mcp_events_batch_max: int = 64
+    # rows, display, at limit: paginate. advisor_outbox.py
+    advisor_outbox_rows: int = 500
+    # chars, display, at limit: expand_row. advisor_outbox.py
+    advisor_outbox_summary_chars: int = 240
+    # rows, display, at limit: paginate. agent_state.py
+    agent_timeline_preview_rows: int = 4
+    # rows, display, at limit: paginate. agent_state.py
+    agent_history_rows: int = 12
+    # count, display, at limit: omit_decoration. agent_state.py
+    agent_signal_names: int = 16
+    # count, display, at limit: omit_decoration. agent_state.py
+    agent_turn_cache: int = 64
+    # bytes, resource, at limit: typed_refusal. budgeted_recall.py
+    recall_store_bytes: int = 33554432
+    # chars, display, at limit: omit_decoration. context_transparency.py
+    context_digest_chars: int = 12
+    # bytes, resource, at limit: typed_refusal. context_transparency.py
+    context_skill_bytes: int = 524288
+    # bytes, resource, at limit: typed_refusal. context_transparency.py
+    context_config_bytes: int = 524288
+    # bytes, resource, at limit: typed_refusal. interaction_preferences.py
+    preference_store_bytes: int = 16777216
+    # chars, resource, at limit: typed_refusal. interaction_preferences.py
+    preference_reference_chars: int = 256
+    # chars, resource, at limit: typed_refusal. interaction_preferences.py
+    preference_reason_chars: int = 512
+    # chars, resource, at limit: typed_refusal. memory_command.py
+    memory_remember_chars: int = 512
+    # bytes, display, at limit: expand_row. local_index_readonly.py
+    local_index_excerpt_bytes: int = 2048
+    # count, display, at limit: paginate. local_index_readonly.py
+    local_index_results: int = 20
+    # bytes, resource, at limit: typed_refusal. local_index_readonly.py
+    local_index_file_bytes: int = 16777216
+    # chars, resource, at limit: typed_refusal. local_index_readonly.py
+    local_index_query_chars: int = 512
+    # seconds, resource, at limit: poll_interval. mcp_events_rex.py
+    mcp_event_coalesce_seconds: float = 2.0
+    # count, display, at limit: paginate. mcp_events_rex.py
+    mcp_event_dedup_keys: int = 4096
+    # count, display, at limit: paginate. mcp_events_rex.py
+    mcp_event_sequences: int = 4096
+    # rows, display, at limit: paginate. mcp_events_rex.py
+    mcp_event_recent_rows: int = 10
+    # bytes, resource, at limit: typed_refusal. mcp_events_rex.py
+    mcp_event_state_bytes: int = 8388608
+    # seconds, resource, at limit: poll_interval. mcp_events_rex.py
+    mcp_dispatch_seconds: float = 30.0
+    # count, display, at limit: paginate. mcp_events_rex.py
+    mcp_dispatch_events: int = 200
+    # seconds, resource, at limit: typed_refusal. panel_screenshot.py
+    panel_host_age_seconds: float = 30.0
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_card_width_px: int = 640
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_card_height_px: int = 360
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_overview_width_px: int = 960
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_overview_height_px: int = 540
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_render_width_min_px: int = 240
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_render_height_min_px: int = 160
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_render_width_max_px: int = 1280
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_render_height_max_px: int = 960
+    # bytes, resource, at limit: typed_refusal. panel_screenshot.py
+    panel_image_bytes: int = 524288
+    # bytes, resource, at limit: typed_refusal. panel_screenshot.py
+    panel_index_bytes: int = 1048576
+    # bytes, display, at limit: omit_decoration. panel_screenshot.py
+    panel_metadata_bytes: int = 1024
+    # bytes, resource, at limit: typed_refusal. rex_client_ops.py
+    rex_operation_key_bytes: int = 128
+    # seconds, product, at limit: typed_refusal. rex_client_ops.py
+    rex_close_grace_max_seconds: int = 600
+    # seconds, resource, at limit: poll_interval. rex_client_ops.py
+    rex_close_grace_seconds: int = 60
+    # seconds, resource, at limit: typed_refusal. rex_doctor.py
+    rex_doctor_uv_seconds: int = 3
+    # seconds, resource, at limit: typed_refusal. rex_doctor.py
+    rex_doctor_version_seconds: int = 5
+    # count, resource, at limit: typed_refusal. rex_event_hooks.py
+    rex_hook_window_runs: int = 10
+    # seconds, resource, at limit: poll_interval. rex_event_hooks.py
+    rex_hook_window_seconds: float = 60.0
+    # count, resource, at limit: typed_refusal. rex_event_hooks.py
+    rex_hook_total_runs: int = 100
+    # count, resource, at limit: typed_refusal. rex_event_hooks.py
+    rex_hook_depth: int = 2
+    # count, display, at limit: paginate. rex_event_hooks.py
+    rex_hook_processed_ids: int = 4096
+    # count, display, at limit: paginate. rex_event_hooks.py
+    rex_hook_traces: int = 256
+    # bytes, resource, at limit: typed_refusal. rex_event_hooks.py
+    rex_hook_state_bytes: int = 8388608
+    # count, resource, at limit: typed_refusal. rex_view.py
+    rex_split_attempts: int = 2
+    # count, resource, at limit: typed_refusal. rex_view.py
+    rex_split_attempts_max: int = 3
+    # bytes, resource, at limit: typed_refusal. rex_workspace_recipes.py
+    rex_recipe_store_bytes: int = 8388608
+    # chars, resource, at limit: typed_refusal. rex_workspace_recipes.py
+    rex_recipe_shortcut_chars: int = 64
+    # count, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_instructions: int = 100000
+    # seconds, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_seconds: float = 3.0
+    # count, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_operations: int = 32
+    # count, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_depth: int = 4
+    # bytes, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_script_bytes: int = 262144
+    # bytes, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_output_bytes: int = 2097152
+    # count, display, at limit: paginate. surface_lua.py
+    surface_lua_traces: int = 256
+    # bytes, resource, at limit: typed_refusal. surface_runtime.py
+    surface_actions_bytes: int = 16777216
+    # milliseconds, resource, at limit: poll_interval. surface_lua.py
+    surface_lua_window_ms: int = 250
+    # milliseconds, resource, at limit: typed_refusal. panel_screenshot.py
+    panel_clock_skew_ms: int = 60000
+    # fraction, display, at limit: downscale. rex_workspace_recipes.py
+    rex_min_panel_fraction: float = 0.05
+    # chars, display, at limit: expand_row. agent_state.py
+    agent_wake_name_chars: int = 52
+    # count, display, at limit: paginate. agent_state.py
+    agent_armed_wakes: int = 128
+    # chars, display, at limit: omit_decoration. mcp_events_rex.py
+    mcp_event_key_chars: int = 110
+    # rows, display, at limit: paginate. mcp_events_rex.py
+    mcp_event_choice_rows: int = 4
+    # seconds, resource, at limit: poll_interval. panel_mux_runner.py
+    panel_mux_first_frame_seconds: float = 1.0
+    # chars, display, at limit: omit_decoration. panel_screenshot.py
+    panel_slug_chars: int = 40
+    # count, display, at limit: downscale. panel_screenshot.py
+    panel_history_points: int = 48
+    # rows, display, at limit: omit_decoration. panel_screenshot.py
+    panel_target_files: int = 3
+    # count, display, at limit: paginate. panel_screenshot.py
+    panel_overview_cards: int = 9
+    # seconds, resource, at limit: typed_refusal. rex_client_ops.py
+    rex_operation_seconds: int = 5
+    # seconds, resource, at limit: poll_interval. side_agents_mcp.py
+    panel_read_seconds: float = 0.5
+    # seconds, resource, at limit: poll_interval. surface_runtime.py
+    surface_sqlite_seconds: float = 0.25
+    # count, resource, at limit: typed_refusal. surface_lua.py
+    surface_lua_buffer_floor: int = 128
+    # rows, resource, at limit: typed_refusal. swift_panels.py
+    swift_panel_rows: int = 24
+    # rows, display, at limit: paginate. terminal_events.py
+    event_summary_rows: int = 5
+    # rows, display, at limit: paginate. terminal_events.py
+    event_decision_rows: int = 12
+    # rows, display, at limit: paginate. terminal_events.py
+    event_detail_rows: int = 20
+    # bytes, display, at limit: paginate. terminal_surfaces.py
+    surface_read_chunk_bytes: int = 65536
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_radius_px: int = 6
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_title_min_px: int = 80
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_fill_min_px: int = 4
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_key_width_px: int = 190
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_bar_min_px: int = 2
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_overview_min_width_px: int = 480
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_overview_min_height_px: int = 240
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_content_min_px: int = 120
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_inset_px: int = 12
+    # pixels, display, at limit: downscale. panel_screenshot.py
+    panel_accent_min_px: int = 4
+    # bytes, resource, at limit: typed_refusal. core_eligibility_probe.py
+    core_eligibility_request_bytes_max: int = 4096
+    # chars, resource, at limit: typed_refusal. core_eligibility_probe.py
+    core_eligibility_model_chars_max: int = 256
+    # bytes, resource, at limit: typed_refusal. desktop.py
+    desktop_attach_manifest_bytes_max: int = 16384
+    # count, resource, at limit: paginate. history_wire.py
+    owner_steer_snapshot_records: int = 180
+    # chars, resource, at limit: omit_decoration. job_tray.py
+    job_failure_reason_scan_chars: int = 512
+    # bytes, resource, at limit: typed_refusal. paused_measurement.py
+    paused_measurement_store_bytes_max: int = 8388608
+    # milliseconds, resource, at limit: poll_interval. paused_measurement.py
+    paused_measurement_panel_poll_ms: int = 500
+    # count, resource, at limit: paginate. plugin_read_status.py
+    plugin_read_tracked_entries: int = 256
+    # chars, resource, at limit: typed_refusal. plugin_read_status.py
+    plugin_read_source_path_chars_max: int = 4096
+    # count, resource, at limit: paginate. provider.py
+    provider_trace_recall_ids_max: int = 32
+    # seconds, product, at limit: drop_flagged. codex_sub.py
+    codex_usage_window_seconds_min: int = 60
+    # seconds, product, at limit: drop_flagged. codex_sub.py
+    codex_usage_window_seconds_max: int = 31622400
+    # cells, display, at limit: omit_decoration. terminal_footer.py
+    footer_segment_min_cells: int = 4
+    # chars, product, at limit: typed_refusal. live_turns.py
+    steer_turn_prefix_chars_min: int = 4
+    # chars, display, at limit: omit_decoration. conversation.py
+    waiting_on_names_chars_max: int = 48
+    # cells, display, at limit: omit_decoration. tool_render.py
+    tool_row_subject_cells_min: int = 8
 
 
 LIMITS: Final = Limits()

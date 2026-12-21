@@ -67,6 +67,8 @@ pub(crate) enum StepVerdict<'a> {
     Delivered(&'a DeliveryReceipt),
     Refused(ToolRefusalCode, Option<&'a crate::effect_refusal::EffectRefusal>),
     Denied,
+    /// A newer proposal for the same file replaced it; never the owner's denial.
+    Superseded { replaced_by: &'a str },
 }
 
 /// Settle the step call that proposed `effect_id`, inside the caller's transaction.
@@ -78,9 +80,9 @@ pub(crate) fn settle_step_effect(
     effect_id: &str,
     verdict: StepVerdict<'_>,
 ) -> Result<Option<WakeTurn>> {
-    let Some((turn, step, call_id, state)) = tx
+    let Some((turn, step, call_id, state, name)) = tx
         .query_row(
-            "SELECT turn,step,call_id,state FROM turn_step_calls WHERE run=? AND effect_id=?",
+            "SELECT turn,step,call_id,state,name FROM turn_step_calls WHERE run=? AND effect_id=?",
             params![run, effect_id],
             |row| {
                 Ok((
@@ -88,6 +90,7 @@ pub(crate) fn settle_step_effect(
                     row.get::<_, u32>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             },
         )
@@ -100,6 +103,18 @@ pub(crate) fn settle_step_effect(
     }
     let output = match verdict {
         StepVerdict::Denied => Some(DENIED_OUTPUT.to_owned()),
+        StepVerdict::Superseded { replaced_by } => {
+            Some(serde_json::json!({"status": "superseded", "replaced_by": replaced_by}).to_string())
+        }
+        StepVerdict::Delivered(DeliveryReceipt::Complete { output: Some(started), .. })
+            if name == crate::command_run::TOOL =>
+        {
+            let cause = tx.query_row(
+                "SELECT answered_seq FROM turn_steps WHERE run=? AND turn=? AND step=?",
+                params![run, turn, step], |row| row.get(0),
+            )?;
+            Some(crate::command_result::inline(tx, run, cause, started)?)
+        }
         StepVerdict::Delivered(receipt) => effect_output(receipt)?,
         StepVerdict::Refused(code, refusal) => Some(ToolOutput::Refused { code, refusal: refusal.cloned() }.encode()),
     };

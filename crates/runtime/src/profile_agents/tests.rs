@@ -288,12 +288,93 @@ fn wake_signals_parse_into_the_closed_source_set() -> Result<()> {
             "approval.pending>0min",
             SignalSource::ApprovalPending { minutes: 0 },
         ),
+        (
+            "mcp:linear",
+            SignalSource::McpEvent {
+                server: "linear".into(),
+                kind: None,
+                event_name: None,
+            },
+        ),
+        (
+            "mcp:linear/resources.updated",
+            SignalSource::McpEvent {
+                server: "linear".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::ResourcesUpdated),
+                event_name: None,
+            },
+        ),
+        (
+            "mcp:github/tools.list_changed",
+            SignalSource::McpEvent {
+                server: "github".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::ToolsListChanged),
+                event_name: None,
+            },
+        ),
+        (
+            "mcp:playground/events.event",
+            SignalSource::McpEvent {
+                server: "playground".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                event_name: None,
+            },
+        ),
+        (
+            "mcp:playground/event:job.status_changed",
+            SignalSource::McpEvent {
+                server: "playground".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                event_name: Some("job.status_changed".into()),
+            },
+        ),
+        (
+            "mcp:playground/job.status_changed",
+            SignalSource::McpEvent {
+                server: "playground".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                event_name: Some("job.status_changed".into()),
+            },
+        ),
+        (
+            "mcp:playground/progress",
+            SignalSource::McpEvent {
+                server: "playground".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::Progress),
+                event_name: None,
+            },
+        ),
+        (
+            "mcp:playground/event:progress",
+            SignalSource::McpEvent {
+                server: "playground".into(),
+                kind: Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                event_name: Some("progress".into()),
+            },
+        ),
     ];
     for (raw, want) in cases {
         let got = WakeSignal(raw.into()).parse("a").map_err(anyhow::Error::new)?;
         ensure!(got == want, "{raw}: {got:?}");
     }
-    for raw in ["eval.finished", "job.finished:experiment", "user.asked:", "approval.pending>-1min", "approval.pending>soon", "approval.pending>min"] {
+    for raw in [
+        "eval.finished",
+        "job.finished:experiment",
+        "user.asked:",
+        "approval.pending>-1min",
+        "approval.pending>soon",
+        "approval.pending>min",
+        "mcp:",
+        "mcp:/tools.list_changed",
+        "mcp:linear/",
+        "mcp:linear/has space",
+        "mcp:linear/bad!name",
+        "mcp:linear/evnt:foo",
+        "mcp:playground/bad/name",
+        "mcp:playground/event:",
+        "mcp:playground/event:bad/name",
+        "mcp:playground/event:bad name",
+    ] {
         ensure!(
             WakeSignal(raw.into()).parse("a")
                 == Err(AgentRefusal::UnknownSignal {

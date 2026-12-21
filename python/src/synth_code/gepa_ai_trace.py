@@ -17,7 +17,7 @@ script pass ``glyph_dir=None``: the trace adopts the launch's Glyph directory an
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
 from threading import Lock
@@ -32,9 +32,17 @@ from .gepa_ai_glyph import (
     SplitName,
     Verdict,
 )
-from .gepa_ai_receipts import Receipt, ReceiptRecorder, UpstreamIdentity
-from .gepa_ai_state import project_state
+from .gepa_ai_receipts import (
+    Receipt,
+    ReceiptRecorder,
+    RedactedReceiptBundle,
+    UpstreamIdentity,
+    build_redacted_receipt_bundle,
+)
+from .gepa_ai_state import evaluate_held_out_comparison, project_state
 from .glyph_progress import Lifecycle, OptimizerRun
+from .local_index_readonly import IndexExcerpt
+from .paired_comparison import ComparisonDecision, EvidenceCitation, SpendReceipt
 
 __all__ = ("WORKLOAD", "GepaNotInstalled", "OptimizationTrace", "ReceiptFailures", "installed_upstream")
 
@@ -103,11 +111,78 @@ class OptimizationTrace:
         self._lock = Lock()
         self._measured: dict[str, float] = {}
         self._previous: dict[str, Any] | None = None
+        self._receipts: list[Receipt] = []
+        self._paired_decision: ComparisonDecision | None = None
+        self._closed = False
 
     def state(self, lifecycle: str | None = None) -> dict[str, Any]:
         return project_state(
-            self.fold, run=str(self.glyph.run_id), target=self.target, lever=self.lever, lifecycle=lifecycle
+            self.fold,
+            run=str(self.glyph.run_id),
+            target=self.target,
+            lever=self.lever,
+            lifecycle=lifecycle,
+            paired_decision=self._paired_decision,
         )
+
+    def evaluate_held_out(
+        self,
+        *,
+        baseline_run_id: str,
+        candidate_run_id: str,
+        evaluator_digest: str,
+        input_digest: str,
+        baseline_version_digest: str,
+        candidate_version_digest: str,
+        seeds: Mapping[str, int] | None = None,
+        baseline_spend: SpendReceipt | None = None,
+        candidate_spend: SpendReceipt | None = None,
+        min_improvement: float = 0.0,
+        max_case_regression: float = 0.0,
+        approved_root: Path | str | None = None,
+        ledger_path: Path | str | None = None,
+        extra_citations: Sequence[EvidenceCitation] = (),
+    ) -> ComparisonDecision:
+        """Evaluate the recorded held-out pass through strict paired comparison and optional ledger verification."""
+        with self._lock:
+            decision = evaluate_held_out_comparison(
+                self.fold,
+                baseline_run_id=baseline_run_id,
+                candidate_run_id=candidate_run_id,
+                evaluator_digest=evaluator_digest,
+                input_digest=input_digest,
+                baseline_version_digest=baseline_version_digest,
+                candidate_version_digest=candidate_version_digest,
+                seeds=seeds,
+                baseline_spend=baseline_spend,
+                candidate_spend=candidate_spend,
+                min_improvement=min_improvement,
+                max_case_regression=max_case_regression,
+                approved_root=approved_root,
+                ledger_path=ledger_path,
+                extra_citations=extra_citations,
+            )
+            self._paired_decision = decision
+            if not self._closed:
+                self._publish()
+            return decision
+
+    def redacted_receipt_bundle(
+        self,
+        *,
+        ledger_excerpts: Sequence[IndexExcerpt] = (),
+        extra_citations: Sequence[EvidenceCitation] = (),
+    ) -> RedactedReceiptBundle:
+        """Emit a redacted, SHA-256 signed receipt bundle with verified ledger & comparison citations."""
+        with self._lock:
+            return build_redacted_receipt_bundle(
+                str(self.glyph.run_id),
+                self._receipts,
+                upstream=self.upstream,
+                decision=self._paired_decision,
+                ledger_excerpts=ledger_excerpts,
+                extra_citations=extra_citations,
+            )
 
     def held_out(
         self, best_idx: int, seed_scores: Mapping[str, float], best_scores: Mapping[str, float]
@@ -125,6 +200,7 @@ class OptimizationTrace:
         """Fold and journal one receipt: the live recorder's sink, or a recorded run's replay."""
         with self._lock:
             self.fold.apply(receipt)
+            self._receipts.append(receipt)
             self.glyph.record(_CALLBACK_RECORD, receipt.as_json())
             self._publish()
 
@@ -171,6 +247,7 @@ class OptimizationTrace:
                 else:
                     self.glyph.complete(_fields(self.state(Lifecycle.COMPLETED.value)))
             finally:
+                self._closed = True
                 self.glyph.close()
         if exc_type is None and failures:
             raise ReceiptFailures(failures)

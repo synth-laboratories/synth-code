@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-RELEASES_URL = "https://usesynth.ai/synth-code"
+RELEASES_URL = "https://www.usesynth.ai/synth-code"
 # The release host's CDN refuses urllib's default "Python-urllib" agent with 403.
 USER_AGENT = "synth-code-installer"
 PACKAGE = "synth-code"
@@ -230,7 +230,7 @@ class Release:
             if version is None:
                 raise InstallRefused("release_unavailable", "resolve", "No nightly release is available")
         if not VERSION.fullmatch(version):
-            raise InstallRefused("release_version_invalid", "resolve", "Specify a release version such as 0.0.2")
+            raise InstallRefused("release_version_invalid", "resolve", "Specify a release version (for example X.Y.Z)")
         try:
             entry = index["versions"][version]
             artifact = entry["platforms"][target]
@@ -342,13 +342,36 @@ def _activate(link: Path, destination: Path) -> None:
 
 @contextmanager
 def _lock(root: Path, *, exclusive: bool):
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / "install.lock").open("a") as descriptor:
+    lock_path = root / "install.lock"
+    try:
+        if exclusive or not lock_path.exists():
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            open_mode = "a"
+        else:
+            open_mode = "r"
+        descriptor = lock_path.open(open_mode)
+    except OSError as cause:
+        if isinstance(cause, PermissionError) or cause.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
+            raise InstallRefused(
+                "install_lock_unavailable",
+                "lock",
+                f"Cannot access install lock {lock_path}: {cause.strerror or cause}",
+            ) from cause
+        raise
+    with descriptor:
         try:
             mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
             fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         except BlockingIOError as cause:
             raise InstallRefused("install_in_use", "lock", "A Synth Code command is active") from cause
+        except OSError as cause:
+            if isinstance(cause, PermissionError) or cause.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
+                raise InstallRefused(
+                    "install_lock_unavailable",
+                    "lock",
+                    f"Cannot lock {lock_path}: {cause.strerror or cause}",
+                ) from cause
+            raise
         yield
 
 
@@ -856,9 +879,15 @@ def startup(
     if latest is None:
         return None
     managed = None
-    if offer_managed and state is not None and workspace is not None and entrypoint is not None:
-        if sys.stdin.isatty() and ".dev" not in latest:
-            managed = _managed_launcher(entrypoint)
+    if (
+        offer_managed
+        and state is not None
+        and workspace is not None
+        and entrypoint is not None
+        and sys.stdin.isatty()
+        and ".dev" not in latest
+    ):
+        managed = _managed_launcher(entrypoint)
     if managed is None:
         screen.line(f"Synth Code {latest} available · synth-code update")
         return None

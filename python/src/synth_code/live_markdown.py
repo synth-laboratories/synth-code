@@ -100,6 +100,80 @@ def _line_end(text: str, line: int) -> int:
     return offset
 
 
+_INLINE_PAIRS = (re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*"), re.compile(r"`([^`\n]+)`"))
+_INLINE_MARKERS = re.compile(r"\*\*|`")
+
+
+_LINK = re.compile(r"\[([^\[\]\n]*)\]\(([^()\s]*)\)")
+# A link still arriving: `[label`, `[label]` or `[label](target` at the end of the tail.
+_OPEN_LINK = re.compile(r"\[[^\[\]\n]*(?:\](?:\([^()\s]*)?)?$")
+
+
+_LINES = re.compile(r"L(\d+)(?:-L?(\d+))?")
+
+
+def short_target(target: str) -> str | None:
+    """A workspace-file link's target as the owner reads it: `segments.csv#L2-L5` → `segments.csv:2-5`.
+
+    None for anything that is not a workspace file (a URL, a mail address, a bare anchor).
+    """
+    if not target or "://" in target or target.startswith(("#", "mailto:")):
+        return None
+    path, _, fragment = target.partition("#")
+    if not path:
+        return None
+    lines = _LINES.fullmatch(fragment) if fragment else None
+    if lines is None:
+        return target  # a heading anchor or other fragment is part of where it goes
+    start, stop = lines.group(1), lines.group(2)
+    return f"{path}:{start}" + (f"-{stop}" if stop and stop != start else "")
+
+
+def cited_files(text: str) -> set[str]:
+    """The workspace files TEXT links to, by path: `[rows 2-5](segments.csv#L2-L5)` → `segments.csv`."""
+    return {
+        target.partition("#")[0].removeprefix("./")
+        for _, target in _LINK.findall(text)
+        if short_target(target) is not None
+    }
+
+
+def names_the_file(label: str, target: str) -> bool:
+    """True when LABEL already names TARGET's file by its path (`segments.csv, rows 2-5` →
+    `segments.csv#L2-L5`); `rollout.md` does not name `docs/rollout.md`."""
+    path, _, fragment = target.partition("#")
+    if short_target(target) is None or (fragment and not _LINES.fullmatch(fragment)):
+        return False
+    path = path.removeprefix("./")
+    return bool(path) and path in label
+
+
+def link_text(label: str, target: str) -> str:
+    """One rule for a link everywhere: the label alone when it is the target or already names the
+    workspace file it points at (03B: `segments.csv, rows 2–5 (segments.csv)`); else the label and
+    the short target once, `label (segments.csv:2-5)`."""
+    if not target or target == label or names_the_file(label, target):
+        return label
+    return f"{label} ({short_target(target) or target})"
+
+
+def plain_inline(text: str) -> str:
+    """A streaming tail's prose without inline markdown markers.
+
+    Closed ``**bold**`` and code-span pairs show their text and a closed link reads as the final
+    render does (`link_text`); an unclosed marker or link is held back until it closes and the
+    paragraph settles into the final markdown render (qhb23: `[invoices.csv](invoices.csv)` raw).
+    """
+    if "[" in text:
+        text = _LINK.sub(lambda match: link_text(match.group(1), match.group(2)), text)
+        text = _OPEN_LINK.sub("", text)
+    if "*" not in text and "`" not in text:
+        return text
+    for pattern in _INLINE_PAIRS:
+        text = pattern.sub(r"\1", text)
+    return _INLINE_MARKERS.sub("", text)
+
+
 def _has_fence_marker(text: str, start: int = 0) -> bool:
     return any(marker in text[start:] for marker in _FENCE_MARKERS)
 
@@ -162,7 +236,9 @@ class LiveMarkdown:
         if _UNSANITIZED.search(raw, len(previous)):
             return self._reset(raw)
         scan = raw.rfind("\n", 0, len(previous)) + 1
-        marker = _has_fence_marker(raw, max(0, len(previous) - _MARKER_OVERLAP))
+        # From the start of the line that grew: a fence opener seen before its newline arrived
+        # becomes an open fence only once that line ends (```` ``` ```` then `python\n`).
+        marker = _has_fence_marker(raw, min(scan, max(0, len(previous) - _MARKER_OVERLAP)))
         self.has_fence = self.has_fence or marker
         self.raw = raw
         if self.open_fence and not marker:

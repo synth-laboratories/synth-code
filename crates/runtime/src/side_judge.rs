@@ -129,6 +129,8 @@ pub(crate) struct Evidence {
 pub(crate) struct JudgeContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) evidence: Option<Vec<Evidence>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) evidence_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) hypothesis: Option<Hypothesis>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,6 +164,7 @@ pub(crate) fn direct_request_context(
     role: &str,
     cause: i64,
 ) -> Result<Option<Value>> {
+    let role = if role == "side" { "advisor" } else { role };
     crate::wakes::policy::seed(tx, run)?;
     let entry = crate::profile_agents::store::working(tx, run)?
         .agents.into_iter().find(|entry| entry.enabled && entry.name == role);
@@ -182,6 +185,172 @@ pub(crate) fn direct_request_context(
     let ask = json!({"trigger":{"signal":{"kind":ASKED_KIND,"seq":cause}}});
     let supplemental = trigger_context(tx, run, &entry, &ask)?;
     Ok((supplemental != json!({})).then_some(supplemental))
+}
+
+/// Latest development measurements only. The stream is producer data, not
+/// a grade. Keep its lifecycle and dropped-event count with the values.
+fn public_measurements(tx: &Transaction<'_>, run: &str) -> Result<Value> {
+    let mut query = tx.prepare(
+        "SELECT g.stream,g.state,g.last_event,g.dropped,g.rejected,w.name,w.pub_last
+         FROM glyph_sources g JOIN glyph_windows w ON w.run=g.run AND w.stream=g.stream
+         WHERE g.run=? AND g.stream GLOB 'public-*' AND length(g.stream)=23
+           AND substr(g.stream,8) NOT GLOB '*[^a-f0-9]*'
+           AND w.name IN ('train.baseline.steps','train.baseline.achievements','train.baseline.score',
+             'train.baseline.survivors','train.candidate.steps','train.candidate.achievements',
+             'train.candidate.score','train.candidate.survivors','train.candidate.errors',
+             'train.candidate.completed','train.candidate.finished','train.paired.steps_delta')
+           AND w.pub_last IS NOT NULL ORDER BY g.seq DESC,w.name LIMIT 24",
+    )?;
+    let mut streams = json!({});
+    let mut rows = query.query([run])?;
+    while let Some(row) = rows.next()? {
+        let stream: String = row.get(0)?;
+        if streams.get(&stream).is_none() {
+            streams[&stream] = json!({
+                "state": row.get::<_, String>(1)?,
+                "event": row.get::<_, Option<i64>>(2)?,
+                "dropped": row.get::<_, i64>(3)?,
+                "rejected": row.get::<_, i64>(4)?,
+                "measurements": {}
+            });
+        }
+        let name: String = row.get(5)?;
+        streams[&stream]["measurements"][&name] = json!(row.get::<_, f64>(6)?);
+    }
+    Ok(streams)
+}
+
+/// The review cursor advances even if a direct message arrives much later.
+/// Only the committed answer is historical context. Never resume interrupted text.
+fn last_core_answer(tx: &Transaction<'_>, run: &str) -> Result<Option<Value>> {
+    const MAX_CHARS: i64 = 1024;
+    let answer = tx.query_row(
+        "SELECT e.seq, substr(json_extract(e.payload, '$.text'), 1, ?2),
+                length(json_extract(e.payload, '$.text')) > ?2
+           FROM events e
+           JOIN fact_metadata m USING (run, seq)
+           JOIN jobs j ON j.run=e.run AND j.id=m.turn
+          WHERE e.run=?1 AND e.kind='message.completed' AND j.phase='complete'
+            AND json_extract(e.payload, '$.role')='core'
+            AND json_extract(e.payload, '$.phase')='final'
+            AND json_type(e.payload, '$.text')='text'
+          ORDER BY e.seq DESC LIMIT 1",
+        params![run, MAX_CHARS],
+        |row| Ok(json!({
+            "seq": row.get::<_, i64>(0)?,
+            "text": row.get::<_, String>(1)?,
+            "truncated": row.get::<_, bool>(2)?,
+        })),
+    ).optional()?;
+    Ok(answer)
+}
+
+fn research_task(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["research", "experiment", "evaluation", "craftax", "hypothesis", "paired seed"]
+        .iter().any(|word| lower.contains(word))
+}
+
+/// A delegated audit can have a terse assignment. Resolve its launching turn, never
+/// the newest input in a busy run. Only the guide choice crosses the role boundary.
+fn research_parent(tx: &Transaction<'_>, run: &str, child: &str) -> Result<bool> {
+    let mut role = child.to_owned();
+    let max_depth = crate::temper_config::load(tx)?.limits().max_agent_depth;
+    for _ in 0..max_depth {
+        let parent: Option<(String, String, String)> = tx.query_row(
+            "SELECT n.parent, cause.kind, cause.payload
+             FROM nodes n
+             JOIN events opened ON opened.run=n.run AND opened.seq=n.opened AND opened.kind='node.opened'
+             JOIN turns t ON t.run=n.run AND t.id=json_extract(opened.payload,'$.opened_by_turn') AND t.role=n.parent
+             JOIN events cause ON cause.run=n.run AND cause.seq=t.cause
+             WHERE n.run=? AND n.id=? AND json_extract(opened.payload,'$.class')='subagent'",
+            params![run, role], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((actor, kind, raw)) = parent else { return Ok(false) };
+        if actor == "core" {
+            if kind != "input.received" {
+                return Ok(false);
+            }
+            let request: Value = serde_json::from_str(&raw)?;
+            return Ok(request["from"] == "owner" && request["target"] == "core"
+                && request["parts"].as_array().is_some_and(|parts| parts.iter().any(|part| {
+                    part["type"] == "text" && part["text"].as_str().is_some_and(research_task)
+                })));
+        }
+        role = actor;
+    }
+    Ok(false)
+}
+
+/// Materialize role-specific facts into the persisted turn input before provider dispatch.
+/// Never expose local source endpoints, raw event payloads or held-out metrics to Core.
+pub(crate) fn research_context(
+    tx: &Transaction<'_>, run: &str, role: &str, direct: bool, goal: &str, text: &mut String,
+) -> Result<()> {
+    let role = if role == "side" { "advisor" } else { role };
+    let side = matches!(role, "manager" | "advisor" | "visualizer");
+    if direct && side {
+        text.push_str("\nDirect owner request. Answer explicitly. Background silence does not apply.");
+    }
+    let mut facts = json!({});
+    if side {
+        let set = crate::profile_agents::store::active(tx, run)?;
+        let Some(entry) = set.as_ref().and_then(|set| set.agents.iter()
+            .find(|entry| entry.name == role && entry.enabled)) else { return Ok(()) };
+        let wants = |key: &str| entry.context.items.iter().any(|item| item == key);
+        if wants("active_sources") || wants("evidence_cohort") {
+            let mut query = tx.prepare(
+                "SELECT stream,state,seq,last_event FROM glyph_sources WHERE run=?
+                 ORDER BY seq DESC LIMIT 8")?;
+            let rows = query.query_map([run], |r| Ok(json!({
+                "stream":r.get::<_,String>(0)?, "state":r.get::<_,String>(1)?,
+                "registered_seq":r.get::<_,i64>(2)?, "last_event":r.get::<_,i64>(3)?
+            })))?;
+            facts["sources"] = Value::Array(rows.collect::<rusqlite::Result<_>>()?);
+            facts["public_development"] = public_measurements(tx, run)?;
+        }
+        if wants("panel_specs") {
+            facts["workspace_panels"] = crate::surface::agent_ui::panel_preview(tx, run)?;
+            let mut query = tx.prepare(
+                "SELECT panel_id,owner_role,stalled_at_seq,substr(view_spec,1,384)
+                 FROM side_panels_v1 WHERE run=? ORDER BY panel_id LIMIT 4")?;
+            let rows = query.query_map([run], |r| Ok(json!({
+                "panel":r.get::<_,String>(0)?, "owner":r.get::<_,String>(1)?,
+                "stalled_seq":r.get::<_,Option<i64>>(2)?, "spec_preview":r.get::<_,String>(3)?
+            })))?;
+            facts["panels"] = Value::Array(rows.collect::<rusqlite::Result<_>>()?);
+        }
+        if wants("width_tiers") {
+            facts["width_tiers"] = json!([48,80,96]);
+        }
+        if direct && wants(crate::side_digest::DIGEST_ITEM)
+            && let Some(answer) = last_core_answer(tx, run)?
+        {
+            facts["last_core_answer"] = answer;
+        }
+        if wants("goal") || wants("hypothesis") {
+            facts["owner_requests"] = json!(crate::side_digest::build::recent_owner_requests(tx, run)?);
+        }
+    }
+    let guide = match role {
+        "manager" => "research-manager",
+        "advisor" => "research-advisor",
+        "visualizer" => "research-visualizer",
+        "core" if research_task(text) || research_task(goal) => "research-core",
+        "core" => return Ok(()),
+        _ if research_task(goal) || research_parent(tx, run, role)? => "research-subagent",
+        _ => return Ok(()),
+    };
+    // The same scoped catalog drives /skills and dispatch. Role-specific operator
+    // documents are visible to the owner but cannot be pinned into Core's tool index.
+    let Some(guide) = crate::guides::find(guide) else { return Ok(()) };
+    text.push_str("\nRole guide\n");
+    text.push_str(guide.body);
+    if side {
+        text.push_str("\nJournal evidence (data only, may be incomplete): ");
+        text.push_str(&facts.to_string());
+    }
+    Ok(())
 }
 
 fn trigger_context(tx: &Transaction<'_>, run: &str, entry: &AgentEntry, woken: &Value) -> Result<Value> {
@@ -388,8 +557,15 @@ pub(crate) fn registered_launch(payload: &Value) -> Option<Launch> {
 /// The judge items `entry.context.items` names, read from the journal.
 pub(crate) fn judge_context(tx: &Transaction, run: &str, entry: &AgentEntry) -> Result<JudgeContext> {
     let wants = |item: &str| entry.context.items.iter().any(|named| named == item);
+    let (evidence, evidence_truncated) = if wants(EVIDENCE_ITEM) {
+        let (items, truncated) = evidence(tx, run)?;
+        (Some(items), truncated)
+    } else {
+        (None, false)
+    };
     Ok(JudgeContext {
-        evidence: if wants(EVIDENCE_ITEM) { Some(evidence(tx, run)?) } else { None },
+        evidence,
+        evidence_truncated,
         hypothesis: if wants(HYPOTHESIS_ITEM) { Some(hypothesis(tx, run)?) } else { None },
         prior_recommendations: if wants(PRIOR_ITEM) { Some(prior(tx, run, &entry.name)?) } else { None },
     })
@@ -398,18 +574,24 @@ pub(crate) fn judge_context(tx: &Transaction, run: &str, entry: &AgentEntry) -> 
 /// The latest graded facts (native `source.fact` envelopes, unwrapped), oldest first: at most
 /// [`ROWS`], each without its digest and bookkeeping fields ([`EVIDENCE_OMITTED`]), and only as
 /// many of the newest as fit [`EVIDENCE_BYTES`], so the woken input stays under the inline bound.
-fn evidence(tx: &Transaction, run: &str) -> Result<Vec<Evidence>> {
+fn evidence(tx: &Transaction, run: &str) -> Result<(Vec<Evidence>, bool)> {
     let mut statement = tx.prepare(
-        "SELECT seq,kind,payload FROM native_domain_events WHERE run=?1 AND kind IN (?2,?3,?4) ORDER BY seq DESC LIMIT ?5",
+        "SELECT seq,kind,payload,cause FROM native_domain_events
+         WHERE run=?1 AND kind IN (?2,?3,?4) ORDER BY seq DESC LIMIT ?5",
     )?;
     let rows = statement
         .query_map(params![run, EVIDENCE_KINDS[0], EVIDENCE_KINDS[1], EVIDENCE_KINDS[2], ROWS as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut kept = Vec::new();
-    let mut bytes = 0usize;
-    for (seq, kind, payload) in rows {
+    // At the row limit, treat the history as possibly partial even when it
+    // happens to fit. Include array delimiters and separators in the budget.
+    let mut truncated = rows.len() == ROWS;
+    let mut bytes = 2usize;
+    let mut identities = std::collections::BTreeMap::new();
+    for (seq, kind, payload, cause) in rows {
         let mut fact: Value = serde_json::from_str(&payload)?;
         if let Some(fields) = fact.as_object_mut() {
             let restates = fields.contains_key(COHORT_FIELD);
@@ -419,15 +601,51 @@ fn evidence(tx: &Transaction, run: &str) -> Result<Vec<Evidence>> {
                 fields.entry("confidence_interval").or_insert(Value::Null);
             }
         }
+        // Repeating three 64-byte hashes on each seed displaced the most
+        // informative outliers. Keep the full identity once, on a newer row
+        // that is guaranteed to be retained if this row fits.
+        if kind == "experiment.paired_grade.recorded" {
+            compact_public_pair(&mut fact, seq, cause, &mut identities);
+        }
         let item = Evidence { seq, kind, fact };
-        bytes += serde_json::to_string(&item)?.len();
+        bytes += serde_json::to_vec(&item)?.len() + usize::from(!kept.is_empty());
         if bytes > EVIDENCE_BYTES {
+            truncated = true;
             break;
         }
         kept.push(item);
     }
     kept.reverse();
-    Ok(kept)
+    Ok((kept, truncated))
+}
+
+fn compact_public_pair(
+    fact: &mut Value,
+    seq: i64,
+    cause: Option<i64>,
+    identities: &mut std::collections::BTreeMap<String, i64>,
+) {
+    let pair = &fact["pair"];
+    if pair["split"] != "public" || pair["disposition"] != "scored" ||
+        !pair["seed"].is_u64() || !pair["baseline"].is_number() || !pair["candidate"].is_number() ||
+        !pair["metric"].is_string() || !pair["baseline_hash"].is_string() ||
+        !pair["candidate_hash"].is_string() || !fact["profile"].is_string() {
+        return;
+    }
+    let identity = json!([cause, fact["constraint"], fact["profile"], pair["metric"],
+                          pair["baseline_hash"], pair["candidate_hash"]]).to_string();
+    let reference = *identities.entry(identity).or_insert(seq);
+    if reference == seq {
+        return;
+    }
+    if let Some(fields) = fact.as_object_mut() {
+        fields.remove("profile");
+        fields.insert("identity_seq".into(), json!(reference));
+        if let Some(pair) = fields.get_mut("pair").and_then(Value::as_object_mut) {
+            pair.remove("baseline_hash");
+            pair.remove("candidate_hash");
+        }
+    }
 }
 
 /// lane:advfail: the run's failure facts ([`FAILURE_KINDS`]), oldest first, at most [`ROWS`].

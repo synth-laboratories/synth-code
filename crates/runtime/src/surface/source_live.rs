@@ -403,11 +403,27 @@ type SourceStates = BTreeMap<(String, SourceId), LiveSource>;
 type Scope = (String, Option<SourceId>);
 type Notifications = BTreeMap<Scope, Weak<Sender<Notice>>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Feed {
     pub(crate) terminals: crate::surface::agent_ui::Terminals,
     live: Arc<Mutex<SourceStates>>,
     notifications: Arc<Mutex<Notifications>>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        let live = Arc::new(Mutex::new(SourceStates::new()));
+        let retained = Arc::downgrade(&live);
+        let terminals = crate::surface::agent_ui::Terminals::with_source_connection(
+            move |run, source| {
+                let Some(live) = retained.upgrade() else { return Ok(false); };
+                let states = live.lock().map_err(|_| anyhow!("surface_live_state_poisoned"))?;
+                Ok(states.get(&(run.to_owned(), source.clone()))
+                    .is_some_and(|state| state.health == Health::Connected))
+            },
+        );
+        Self { terminals, live, notifications: Arc::new(Mutex::new(Notifications::new())) }
+    }
 }
 
 pub(crate) struct SourceReceiver {
@@ -526,6 +542,10 @@ pub(crate) struct LiveSource {
     latest_receipts: BTreeMap<String, VecDeque<LatestReceipt>>,
     #[serde(skip)]
     append_receipts: BTreeMap<String, VecDeque<AppendReceipt>>,
+    /// The retained measurement's own `valid_until_ms` (09B): a quiet producer does not make
+    /// it out of date before then; past it, the silence lapse applies as before.
+    #[serde(skip)]
+    valid_until_ms: Option<i64>,
 }
 
 impl Default for LiveSource {
@@ -540,6 +560,7 @@ impl Default for LiveSource {
             owner_connection: None,
             latest_receipts: BTreeMap::new(),
             append_receipts: BTreeMap::new(),
+            valid_until_ms: None,
         }
     }
 }
@@ -733,11 +754,18 @@ impl Feed {
     /// STALE, and tell its panels. ERROR, IN_DOUBT and a producer-reported STALE keep their
     /// own state and refusal. Returns how many sources lapsed.
     pub(crate) fn lapse(&self, now: Instant, silent: Duration) -> Result<usize> {
+        let wall_ms = i64::try_from(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
+        )?;
         let mut sources = self.lock()?;
         let mut lapsed = 0;
         for ((run, source), live) in sources.iter_mut() {
             let Some(producer) = live.producer.as_mut() else { continue };
             if live.health != Health::Connected || now.saturating_duration_since(producer.heard) < silent {
+                continue;
+            }
+            // A measurement still inside its own validity is not out of date for silence alone.
+            if live.valid_until_ms.is_some_and(|until| wall_ms < until) {
                 continue;
             }
             producer.liveness = Liveness::Lapsed;
@@ -761,6 +789,14 @@ impl Feed {
             })?;
         }
         Ok(lapsed)
+    }
+
+    /// Record the validity of the measurement a push source just committed (09B).
+    pub(super) fn note_valid_until(&self, run: &str, source: &SourceId, valid_until_ms: i64) -> Result<()> {
+        if let Some(live) = self.lock()?.get_mut(&(run.to_owned(), source.clone())) {
+            live.valid_until_ms = Some(valid_until_ms);
+        }
+        Ok(())
     }
 
     pub(super) fn degrade(
@@ -834,6 +870,7 @@ impl Feed {
                 owner_connection: connection_id,
                 latest_receipts: BTreeMap::new(),
                 append_receipts: BTreeMap::new(),
+                valid_until_ms: None,
             },
         );
         self.send(Notice::Source {

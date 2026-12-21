@@ -14,16 +14,18 @@ import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
-from importlib.metadata import distribution
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+
+from synth_code.plugin_envs import plugin_envs_root as plugin_envs_root  # re-exported; core owns the path
 
 from .backend_process import BackendRefused
 from .contracts import Activation
 from .manifest import load_manifest
 from .release_gate import gate_manifest
 
-PUBLIC_PACKS = ("glyph", "harbor", "hillclimb", "containers", "pressure", "tanha")
-INLINE_APPROVAL_PACKS = ("dspy", "tracepress")
+PUBLIC_PACKS = ("glyph", "econ", "harbor", "hillclimb", "containers", "pressure", "tanha")
+INLINE_APPROVAL_PACKS = ("dspy", "gepa-ai", "tracepress")
 DEFAULT_ON_PACKS = ("glyph", "pressure", "tanha")
 
 
@@ -36,29 +38,62 @@ class Backend:
     files: dict[str, Path]
 
 
+def _identity(path: Path) -> tuple[int, ...]:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise BackendRefused("plugin_integrity_failed", "discover", "non_regular_input")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@dataclass(frozen=True)
+class InlinePack:
+    digest: str
+    manifest: Path
+    inputs: tuple[tuple[Path, tuple[int, ...]], ...]
+
+    def require_current(self) -> None:
+        for path, recorded in self.inputs:
+            if _identity(path) != recorded:
+                raise BackendRefused("plugin_integrity_failed", "dispatch", "installed_input_changed")
+
+
 def inline_pack_digest(pack: str) -> str:
-    """Verify a shipped in-process pack against the installed wheel RECORD."""
+    return inline_pack(pack).digest
+
+
+def inline_pack(pack: str) -> InlinePack:
+    """Bind the approved code and permissions to the wheel that provides this SDK."""
     if pack not in INLINE_APPROVAL_PACKS:
         raise BackendRefused("plugin_not_bundled", "discover", "inline_pack_id")
-    package = ("synth_code_plugins", pack)
-    entries = distribution("synth-code").files or ()
+    package = ("synth_code_plugins", pack.replace("-", "_"))
+    try:
+        entries = distribution("synth-code").files or ()
+    except PackageNotFoundError as error:
+        raise BackendRefused("plugin_not_bundled", "discover", "missing_wheel") from error
     digest = hashlib.sha256()
-    manifest = False
+    root = Path(__file__).resolve().parents[1] / package[1]
+    inputs = {}
     for item in sorted(entries, key=str):
         if tuple(item.parts[:2]) != package or item.suffix == ".pyc":
             continue
         path = Path(item.locate())
         if ".." in item.parts or path.is_symlink() or not path.is_file() or not item.hash or item.hash.mode != "sha256":
             raise BackendRefused("plugin_integrity_failed", "discover", "unverified_inline_input")
-        with path.open("rb") as stream:
+        expected = root.joinpath(*item.parts[2:])
+        if path.resolve() != expected or expected in inputs:
+            raise BackendRefused("plugin_integrity_failed", "discover", "unexpected_inline_location")
+        inputs[expected] = _identity(expected)
+        with expected.open("rb") as stream:
             checksum = base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest()).rstrip(b"=").decode()
         if checksum != item.hash.value:
             raise BackendRefused("plugin_integrity_failed", "discover", "record_hash")
         digest.update(str(item).encode() + b"\0" + checksum.encode() + b"\0")
-        manifest |= item.name == "plugin.toml"
-    if not manifest:
+    manifest = root / "plugin.toml"
+    if manifest not in inputs or root / "__init__.py" not in inputs:
         raise BackendRefused("plugin_not_bundled", "discover", "inline_manifest")
-    return digest.hexdigest()
+    installed = InlinePack(digest.hexdigest(), manifest, tuple(inputs.items()))
+    installed.require_current()
+    return installed
 
 
 def bundled_backend(pack: str) -> Backend:
@@ -68,7 +103,12 @@ def bundled_backend(pack: str) -> Backend:
     prefix = f"synth_code_plugins/{pack}/"
     files = {}
     digest = hashlib.sha256()
-    for item in sorted(dist.files or (), key=str):
+    entries = list(dist.files or ())
+    if pack == "econ":
+        from .discovery import optional_econ_files
+
+        entries.extend(optional_econ_files())
+    for item in sorted(entries, key=str):
         name = str(item).removeprefix(prefix)
         # Packs share projection code. Bind every bundled adapter to approval,
         # including the helpers imported by a sibling pack, as well as this lock.
@@ -76,9 +116,11 @@ def bundled_backend(pack: str) -> Backend:
             len(item.parts) >= 3
             and item.parts[0] == "synth_code_plugins"
             and item.parts[1] in PUBLIC_PACKS
+            and (item.parts[1] != "econ" or pack == "econ")
             and item.parts[2:4] != ("backend", "wheelhouse")
             and (
                 str(item).endswith(".py")
+                or (pack == item.parts[1] == "econ" and item.parts[2] == "reader")
                 or item.parts[-1] in {"views.toml", "SKILL.md"}
             )
         )

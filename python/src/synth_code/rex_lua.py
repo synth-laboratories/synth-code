@@ -15,7 +15,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -71,6 +70,26 @@ _CUSTOM_ACTIONS_MAX = LIMITS.rex_pick_choices_max
 _CUSTOM_PARAMS_MAX = LIMITS.rex_pick_choices_max
 _CUSTOM_TITLE_CHARS_MAX = LIMITS.rex_pick_choice_chars_max
 
+MCP_EVENTS_BRIDGE_SCHEMA = "synth-code.mcp-events-rex-action.v1"
+MCP_EVENTS_BRIDGE_ACTIONS: frozenset[str] = frozenset(
+    {"mcp_events_hooks", "mcp_events_dispatch"}
+)
+_MCP_EVENTS_HOOKS_KEYS = frozenset({"schema", "action", "token"})
+_MCP_EVENTS_DISPATCH_KEYS = frozenset(
+    {
+        "schema",
+        "action",
+        "dry_run",
+        "duration_seconds",
+        "max_events",
+        "server",
+        "subscription_id",
+        "token",
+    }
+)
+_MCP_EVENTS_MAX_DURATION_SECONDS = LIMITS.mcp_dispatch_seconds
+_MCP_EVENTS_MAX_EVENTS = LIMITS.mcp_dispatch_events
+
 
 class RexLuaRefused(ValueError):
     def __init__(self, code: str, stage: str, detail: str):
@@ -109,13 +128,27 @@ def _lookup_refusal(returncode: int, stderr: bytes | str | None) -> RexLuaRefuse
 
 
 def _mode(value: str) -> int | str:
-    if value in {"setup", "listen", "bridge", "agent-tools", "lab-lua", "lab-install"}:
+    if value in {
+        "setup",
+        "status",
+        "doctor",
+        "privacy",
+        "back",
+        "actions",
+        "recipes",
+        "hooks",
+        "listen",
+        "bridge",
+        "agent-tools",
+        "lab-lua",
+        "lab-install",
+    }:
         return value
     try:
         sequence = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError(
-            "Expected an event sequence, setup, lab-install or listen"
+            "Expected an event sequence, setup, status, doctor, privacy, back, actions, recipes, hooks, lab-install or listen"
         ) from error
     if sequence < 1:
         raise argparse.ArgumentTypeError("Expected a positive event sequence")
@@ -124,24 +157,54 @@ def _mode(value: str) -> int | str:
 
 def register_parser(parser: argparse.ArgumentParser) -> None:
     help_text = (
-        "Event sequence, setup, lab-install or listen"
+        "Event sequence, setup, status, doctor, privacy, back, actions, recipes, hooks, lab-install or listen"
         if sys.platform == "darwin"
-        else "Event sequence"
+        else "Event sequence, status, doctor, privacy, back, actions, recipes or hooks"
     )
     parser.add_argument("seq", type=_mode, help=help_text)
     parser.add_argument("--session")
     parser.add_argument("--block")
     parser.add_argument(
+        "--window",
+        default=None,
+        help="Optional Rex window:<id> filter (back)",
+    )
+    parser.add_argument(
         "--dir",
         dest="config_dir",
         type=Path,
         default=None,
-        help="Target Rex config directory (setup and lab-install)",
+        help="Target Rex config directory (setup, status, doctor, and lab-install)",
     )
     parser.add_argument(
         "--force",
         action="store_true",
         help="Back up and overwrite an existing Rex Lua module (setup and lab-install)",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON (doctor, status, privacy, back, actions, recipes, hooks)",
+    )
+    parser.add_argument(
+        "--mcp-tools",
+        dest="mcp_tools",
+        action="store_true",
+        help="Export MCP tool schemas for the Rex action catalog (actions)",
+    )
+    parser.add_argument(
+        "--describe",
+        metavar="ACTION",
+        default=None,
+        help="Describe a single Rex catalog action schema (actions)",
+    )
+    parser.add_argument(
+        "--store",
+        dest="store_path",
+        type=Path,
+        default=None,
+        help="Override local JSON store path (recipes, hooks)",
     )
     if sys.platform == "darwin":
         parser.add_argument(
@@ -149,6 +212,430 @@ def register_parser(parser: argparse.ArgumentParser) -> None:
             action="store_true",
             help="Stage copied selections in a private, short-lived buffer (listen only)",
         )
+
+
+def format_privacy_status(status: Mapping[str, Any]) -> str:
+    """Format a ``get_apple_privacy_status`` result for human-readable terminal output."""
+    if not status.get("supported"):
+        reason = status.get("reason") or "unsupported"
+        return f"macOS privacy status unavailable ({reason})."
+    services = status.get("services") or {}
+    lines = ["macOS privacy permissions:"]
+    for name in sorted(services):
+        lines.append(f"  {name}: {services[name]}")
+    responsible = status.get("responsible_path")
+    if isinstance(responsible, str) and responsible:
+        lines.append(f"  responsible_path: {responsible}")
+    return "\n".join(lines)
+
+
+def format_focus_back(result: Mapping[str, Any]) -> str:
+    """Format a ``focus_history.reverse`` result for human-readable terminal output."""
+    if not result.get("reversed"):
+        return "No previous block in Rex focus history."
+    block_id = result.get("block_id")
+    session_id = result.get("session_id")
+    window_id = result.get("window_id")
+    parts = [f"Returned focus to {block_id or 'previous block'}"]
+    context = [item for item in (session_id, window_id) if isinstance(item, str) and item]
+    if context:
+        parts.append(f"({', '.join(context)})")
+    return " ".join(parts) + "."
+
+
+def _synth_code_home() -> Path:
+    explicit = os.environ.get("SYNTH_CODE_HOME")
+    if explicit and explicit.strip():
+        return Path(explicit).expanduser()
+    return Path.home() / ".synth-code"
+
+
+def default_recipes_store_path() -> Path:
+    """Default local atomic 0o600 store path for named Rex workspace recipes."""
+    return _synth_code_home() / "rex" / "workspace-recipes.json"
+
+
+def default_hooks_store_path() -> Path:
+    """Default local atomic 0o600 state store path for bounded Rex event hooks."""
+    return _synth_code_home() / "rex" / "event-hooks.json"
+
+
+def list_workspace_recipes(store_path: Path | None = None) -> dict[str, Any]:
+    """List saved local Rex workspace recipes with secret-scrubbed output."""
+    from .readiness_snapshot import scrub_mapping
+    from .rex_workspace_recipes import (
+        WORKSPACE_RECIPE_STORE_SCHEMA,
+        WorkspaceRecipeStore,
+    )
+
+    resolved_path = Path(store_path) if store_path is not None else default_recipes_store_path()
+    recipes = WorkspaceRecipeStore(resolved_path).list_recipes()
+    entries = [scrub_mapping(recipe.to_dict()) for recipe in recipes]
+    return {
+        "schema": WORKSPACE_RECIPE_STORE_SCHEMA,
+        "store_path": str(resolved_path),
+        "count": len(entries),
+        "recipes": entries,
+    }
+
+
+def format_recipes_listing(payload: Mapping[str, Any]) -> str:
+    """Format a ``list_workspace_recipes`` payload for human-readable terminal output."""
+    recipes = payload.get("recipes") or ()
+    store_path = payload.get("store_path") or ""
+    if not recipes:
+        return f"No saved Rex workspace recipes found ({store_path})."
+    lines = [f"Rex workspace recipes ({len(recipes)}):"]
+    for item in recipes:
+        if not isinstance(item, Mapping):
+            continue
+        status = "disabled" if item.get("disabled") else "enabled"
+        panels = item.get("panels")
+        panel_count = len(panels) if isinstance(panels, list) else 0
+        lines.append(
+            f"  {item.get('name', '?')} [{status}] "
+            f"id={item.get('recipe_id', '?')} "
+            f"project={item.get('project_id', '?')} "
+            f"rev={item.get('revision', 1)} "
+            f"panels={panel_count}"
+        )
+    return "\n".join(lines)
+
+
+def inspect_event_hooks(store_path: Path | None = None) -> dict[str, Any]:
+    """Inspect durable local Rex event hook states and strictly redacted diagnostics."""
+    from .rex_event_hooks import (
+        DIAGNOSTIC_SCHEMA_VERSION,
+        STATE_SCHEMA_VERSION,
+        HookStateStore,
+        redact_mapping,
+        redact_text,
+    )
+
+    resolved_path = Path(store_path) if store_path is not None else default_hooks_store_path()
+    state = HookStateStore(resolved_path).load()
+
+    hooks_list: list[dict[str, Any]] = []
+    active_count = 0
+    paused_count = 0
+    revoked_count = 0
+    for hook_id in sorted(state.hooks):
+        hs = state.hooks[hook_id]
+        if hs.revoked:
+            status = "revoked"
+            revoked_count += 1
+        elif hs.paused:
+            status = "paused"
+            paused_count += 1
+        else:
+            status = "active"
+            active_count += 1
+        safe_reason = redact_text(hs.revoked_reason)[0] if hs.revoked_reason else None
+        hooks_list.append(
+            {
+                "hook_id": hs.hook_id,
+                "profile_id": hs.profile_id,
+                "status": status,
+                "paused": hs.paused,
+                "revoked": hs.revoked,
+                "revoked_reason": safe_reason,
+                "committed_seq": hs.committed_seq,
+                "committed_seq_by_project": dict(hs.committed_seq_by_project),
+                "total_runs": hs.total_runs,
+                "processed_event_count": len(hs.processed_event_ids),
+            }
+        )
+
+    redacted_traces = [redact_mapping(trace)[0] for trace in state.traces]
+    redacted_refusals = [redact_mapping(refusal)[0] for refusal in state.policy_refusals]
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "diagnostic_schema_version": DIAGNOSTIC_SCHEMA_VERSION,
+        "store_path": str(resolved_path),
+        "redacted": True,
+        "disabled": state.disabled,
+        "uninstalled": state.uninstalled,
+        "active_project_id": state.active_project_id,
+        "active_generations": dict(state.active_generations),
+        "revoked_profiles": list(state.revoked_profiles),
+        "summary": {
+            "total": len(hooks_list),
+            "active": active_count,
+            "paused": paused_count,
+            "revoked": revoked_count,
+            "traces": len(redacted_traces),
+            "policy_refusals": len(redacted_refusals),
+        },
+        "hooks": hooks_list,
+        "diagnostics": {
+            "traces": redacted_traces,
+            "policy_refusals": redacted_refusals,
+        },
+    }
+
+
+def format_hooks_listing(payload: Mapping[str, Any]) -> str:
+    """Format an ``inspect_event_hooks`` payload for human-readable terminal output."""
+    summary = payload.get("summary") or {}
+    hooks = payload.get("hooks") or ()
+    store_path = payload.get("store_path") or ""
+    disabled_flag = "disabled" if payload.get("disabled") else "enabled"
+    lines = [
+        (
+            f"Rex event hooks ({disabled_flag}, "
+            f"active={summary.get('active', 0)}, "
+            f"paused={summary.get('paused', 0)}, "
+            f"revoked={summary.get('revoked', 0)}, "
+            f"traces={summary.get('traces', 0)}, "
+            f"refusals={summary.get('policy_refusals', 0)}):"
+        )
+    ]
+    if not hooks:
+        lines.append(f"  No registered hooks in store ({store_path}).")
+        return "\n".join(lines)
+    for hook in hooks:
+        if not isinstance(hook, Mapping):
+            continue
+        reason = hook.get("revoked_reason")
+        suffix = f" reason={reason}" if reason else ""
+        lines.append(
+            f"  {hook.get('hook_id', '?')} [{hook.get('status', '?')}] "
+            f"profile={hook.get('profile_id', 'default')} "
+            f"seq={hook.get('committed_seq', -1)} "
+            f"runs={hook.get('total_runs', 0)}{suffix}"
+        )
+    return "\n".join(lines)
+
+
+def inspect_mcp_events_hooks(
+    *,
+    home: Any | None = None,
+    hooks_store_path: Path | None = None,
+    dispatcher_state_dir: Path | None = None,
+    dispatcher: Any | None = None,
+) -> dict[str, Any]:
+    """Inspect strictly redacted Rex event hooks and `McpEventsRexDispatcher` status/metrics."""
+    from .mcp_events_rex import default_dispatcher_state_dir, inspect_dispatcher_state
+    from .mcp_host.registry import Home
+
+    resolved_home = (
+        home
+        if home is not None
+        else (dispatcher.home if dispatcher is not None and dispatcher.home is not None else Home())
+    )
+    resolved_hooks_path = (
+        Path(hooks_store_path)
+        if hooks_store_path is not None
+        else (
+            Path(dispatcher.hook_engine.state_path)
+            if dispatcher is not None and dispatcher.hook_engine.state_path is not None
+            else default_hooks_store_path()
+        )
+    )
+    resolved_state_dir = (
+        Path(dispatcher_state_dir)
+        if dispatcher_state_dir is not None
+        else (
+            Path(dispatcher.state_dir)
+            if dispatcher is not None and dispatcher.state_dir is not None
+            else default_dispatcher_state_dir(resolved_home)
+        )
+    )
+    hooks_payload = inspect_event_hooks(resolved_hooks_path)
+    dispatcher_payload = inspect_dispatcher_state(
+        state_dir=resolved_state_dir,
+        home=resolved_home,
+        dispatcher=dispatcher,
+    )
+    return {
+        "schema": MCP_EVENTS_BRIDGE_SCHEMA,
+        "action": "mcp_events_hooks",
+        "redacted": True,
+        "hooks": hooks_payload,
+        "dispatcher": dispatcher_payload,
+    }
+
+
+def dispatch_mcp_events_once(
+    *,
+    home: Any | None = None,
+    hooks_store_path: Path | None = None,
+    dispatcher_state_dir: Path | None = None,
+    dispatcher: Any | None = None,
+    dry_run: bool = False,
+    duration_seconds: float = 2.0,
+    max_events: int | None = 25,
+    server_id: str | None = None,
+    subscription_id: str | None = None,
+    rex_session_id: str | None = None,
+    panel_controller: Any | None = None,
+) -> dict[str, Any]:
+    """Run one safe bounded `McpEventsRexDispatcher` pass (or dry-run preview) with redacted output."""
+    from .mcp_events_rex import (
+        McpRexDispatchError,
+        default_dispatcher_state_dir,
+        run_bounded_dispatch,
+    )
+    from .mcp_host.registry import Home
+
+    resolved_home = (
+        home
+        if home is not None
+        else (dispatcher.home if dispatcher is not None and dispatcher.home is not None else Home())
+    )
+    resolved_hooks_path = (
+        Path(hooks_store_path)
+        if hooks_store_path is not None
+        else (
+            Path(dispatcher.hook_engine.state_path)
+            if dispatcher is not None and dispatcher.hook_engine.state_path is not None
+            else default_hooks_store_path()
+        )
+    )
+    resolved_state_dir = (
+        Path(dispatcher_state_dir)
+        if dispatcher_state_dir is not None
+        else (
+            Path(dispatcher.state_dir)
+            if dispatcher is not None and dispatcher.state_dir is not None
+            else default_dispatcher_state_dir(resolved_home)
+        )
+    )
+    try:
+        result = run_bounded_dispatch(
+            home=resolved_home,
+            dispatcher=dispatcher,
+            hooks_store_path=resolved_hooks_path,
+            state_dir=resolved_state_dir,
+            dry_run=dry_run,
+            duration_seconds=duration_seconds,
+            max_events_per_subscription=max_events,
+            server_id=server_id,
+            subscription_id=subscription_id,
+            rex_session_id=rex_session_id,
+            panel_controller=panel_controller,
+            raise_on_failure=False,
+        )
+    except (McpRexDispatchError, ValueError) as error:
+        raise RexLuaRefused("mcp_events_dispatch_failed", "mcp_events", str(error)) from error
+    return {
+        "schema": MCP_EVENTS_BRIDGE_SCHEMA,
+        "action": "mcp_events_dispatch",
+        **result,
+    }
+
+
+def _validate_optional_mcp_identifier(value: object, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str or not value.strip() or len(value) > 128:
+        raise RexLuaRefused(
+            "invalid_request",
+            "mcp_events",
+            f"Field {field_name!r} must be a non-empty string (<= 128 chars)",
+        )
+    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
+        raise RexLuaRefused(
+            "invalid_request",
+            "mcp_events",
+            f"Field {field_name!r} contains disallowed control characters",
+        )
+    return value.strip()
+
+
+def dispatch_mcp_events_bridge_action(
+    request: Mapping[str, Any],
+    *,
+    session: str,
+    block: str,
+    expected_token: str | None = None,
+    home: Any | None = None,
+    hooks_store_path: Path | None = None,
+    dispatcher_state_dir: Path | None = None,
+    dispatcher: Any | None = None,
+) -> dict[str, Any]:
+    """Validate and execute a typed MCP events Rex Lua bridge action."""
+    if not isinstance(request, Mapping):
+        raise RexLuaRefused(
+            "invalid_request", "mcp_events", "MCP events Rex request must be an object"
+        )
+    schema = request.get("schema")
+    if schema is not None and schema != MCP_EVENTS_BRIDGE_SCHEMA:
+        raise RexLuaRefused(
+            "invalid_request", "mcp_events", f"Unsupported MCP events schema {schema!r}"
+        )
+    if expected_token is not None and request.get("token") != expected_token:
+        raise RexLuaRefused("stale_listener", "scope", "Stale Rex listener binding")
+
+    action = request.get("action")
+    keys = set(request.keys())
+    if action == "mcp_events_hooks":
+        if not ({"action"} <= keys <= _MCP_EVENTS_HOOKS_KEYS):
+            raise RexLuaRefused(
+                "invalid_request", "mcp_events", "Unsupported fields for mcp_events_hooks"
+            )
+        receipt = inspect_mcp_events_hooks(
+            home=home,
+            hooks_store_path=hooks_store_path,
+            dispatcher_state_dir=dispatcher_state_dir,
+            dispatcher=dispatcher,
+        )
+        return {**receipt, "session": session, "block": block}
+
+    if action == "mcp_events_dispatch":
+        if not ({"action"} <= keys <= _MCP_EVENTS_DISPATCH_KEYS):
+            raise RexLuaRefused(
+                "invalid_request", "mcp_events", "Unsupported fields for mcp_events_dispatch"
+            )
+        raw_dry_run = request.get("dry_run", False)
+        if type(raw_dry_run) is not bool:
+            raise RexLuaRefused(
+                "invalid_request", "mcp_events", "Field 'dry_run' must be a boolean"
+            )
+        raw_duration = request.get("duration_seconds", 2.0)
+        if (
+            type(raw_duration) not in (int, float)
+            or not math.isfinite(float(raw_duration))
+            or float(raw_duration) < 0.0
+            or float(raw_duration) > _MCP_EVENTS_MAX_DURATION_SECONDS
+        ):
+            raise RexLuaRefused(
+                "invalid_request",
+                "mcp_events",
+                f"Field 'duration_seconds' must be between 0 and {_MCP_EVENTS_MAX_DURATION_SECONDS:g}",
+            )
+        raw_max_events = request.get("max_events", 25)
+        if raw_max_events is not None and (
+            type(raw_max_events) is not int
+            or raw_max_events < 1
+            or raw_max_events > _MCP_EVENTS_MAX_EVENTS
+        ):
+            raise RexLuaRefused(
+                "invalid_request",
+                "mcp_events",
+                f"Field 'max_events' must be an integer between 1 and {_MCP_EVENTS_MAX_EVENTS}",
+            )
+        server_id = _validate_optional_mcp_identifier(request.get("server"), "server")
+        subscription_id = _validate_optional_mcp_identifier(
+            request.get("subscription_id"), "subscription_id"
+        )
+        receipt = dispatch_mcp_events_once(
+            home=home,
+            hooks_store_path=hooks_store_path,
+            dispatcher_state_dir=dispatcher_state_dir,
+            dispatcher=dispatcher,
+            dry_run=raw_dry_run,
+            duration_seconds=float(raw_duration),
+            max_events=raw_max_events,
+            server_id=server_id,
+            subscription_id=subscription_id,
+            rex_session_id=session,
+        )
+        return {**receipt, "session": session, "block": block}
+
+    raise RexLuaRefused(
+        "invalid_request", "mcp_events", f"Unsupported MCP events action {action!r}"
+    )
 
 
 def _config_dir() -> Path:
@@ -420,7 +907,9 @@ def listen(
             "Install the Synth Code Rex module with synth-code rex setup",
         )
     # Check both IDs using the scoped Rex terminal API before creating a binding.
-    environment = os.environ.copy()
+    from .rex_protocol import scrub_osc7577_env
+
+    environment = scrub_osc7577_env()
     environment.pop("REX_SERVER", None)
     environment.pop("REX_BLOCK", None)
     try:
@@ -633,7 +1122,13 @@ def _float_evidence(client, session, effect, block):
         raise RexLuaRefused(
             "foreign_block", "float_evidence", "Evidence pane ownership changed"
         )
-    env = {k: v for k, v in os.environ.items() if k not in {"REX_SERVER", "REX_BLOCK"}}
+    from .rex_protocol import OSC7577_TOKEN_ENV
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
+    }
     command = ["rex", "--autostart=false", "api", "call", "-s", session]
 
     def call(method, args):
@@ -919,6 +1414,10 @@ def bridge(
     *,
     custom_registry: CustomActionRegistry | None = None,
     binding_path: Path | None = None,
+    mcp_home: Any | None = None,
+    hooks_store_path: Path | None = None,
+    dispatcher_state_dir: Path | None = None,
+    dispatcher: Any | None = None,
 ) -> dict:
     raw_action = request.get("action")
     if isinstance(raw_action, str) and raw_action.strip().lower() in CUSTOM_ACTION_FORBIDDEN:
@@ -940,6 +1439,20 @@ def bridge(
             session=session,
             block=block,
             expected_token=binding["token"] if "token" in request else None,
+        )
+    if (
+        request.get("schema") == MCP_EVENTS_BRIDGE_SCHEMA
+        or raw_action in MCP_EVENTS_BRIDGE_ACTIONS
+    ):
+        return dispatch_mcp_events_bridge_action(
+            request,
+            session=session,
+            block=block,
+            expected_token=binding["token"] if "token" in request else None,
+            home=mcp_home,
+            hooks_store_path=hooks_store_path,
+            dispatcher_state_dir=dispatcher_state_dir,
+            dispatcher=dispatcher,
         )
     from .rex_lab import (
         LAB_BRIDGE_ACTIONS,
@@ -1060,16 +1573,50 @@ def run(
     capture_selection: bool = False,
     config_dir: Path | None = None,
     force: bool = False,
+    as_json: bool = False,
+    window: str | None = None,
+    server: str | None = None,
+    mcp_tools: bool = False,
+    describe: str | None = None,
+    store_path: Path | None = None,
 ):
     if capture_selection and seq != "listen":
         raise RexLuaRefused(
             "invalid_request", "scope", "Selection capture requires rex listen"
         )
-    if (config_dir is not None or force) and seq not in {"setup", "lab-install"}:
+    if as_json and seq not in {"doctor", "status", "privacy", "back", "actions", "recipes", "hooks"}:
         raise RexLuaRefused(
             "invalid_request",
             "scope",
-            "--dir and --force require rex setup or rex lab-install",
+            "--json requires rex doctor, status, privacy, back, actions, recipes, or hooks",
+        )
+    if (mcp_tools or describe is not None) and seq != "actions":
+        raise RexLuaRefused(
+            "invalid_request",
+            "scope",
+            "--mcp-tools and --describe require rex actions",
+        )
+    if store_path is not None and seq not in {"recipes", "hooks"}:
+        raise RexLuaRefused(
+            "invalid_request",
+            "scope",
+            "--store requires rex recipes or rex hooks",
+        )
+    if window is not None and seq != "back":
+        raise RexLuaRefused(
+            "invalid_request", "scope", "--window requires rex back"
+        )
+    if force and seq not in {"setup", "lab-install"}:
+        raise RexLuaRefused(
+            "invalid_request",
+            "scope",
+            "--force requires rex setup or rex lab-install",
+        )
+    if config_dir is not None and seq not in {"setup", "status", "doctor", "lab-install"}:
+        raise RexLuaRefused(
+            "invalid_request",
+            "scope",
+            "--dir requires rex setup, rex status, rex doctor, or rex lab-install",
         )
     if isinstance(seq, int):
         if not session or not block:
@@ -1081,6 +1628,34 @@ def run(
         from .rex_view import show
 
         return show(client, seq, session, block)
+    if seq == "actions":
+        from .rex_action_catalog import default_action_catalog
+
+        catalog = default_action_catalog()
+        if mcp_tools:
+            return catalog.export_mcp_tools()
+        if describe is not None:
+            spec = catalog.describe_action(describe)
+            return {"schema_version": catalog.schema_version, "action": spec.to_dict()}
+        return catalog.export_cli_json()
+    if seq == "recipes":
+        return list_workspace_recipes(store_path)
+    if seq == "hooks":
+        return inspect_event_hooks(store_path)
+    if seq in {"doctor", "status"}:
+        from .rex_doctor import run_doctor
+
+        return run_doctor(config_dir=config_dir, server=server).to_dict()
+    if seq == "privacy":
+        from .rex_client_ops import get_apple_privacy_status
+
+        return get_apple_privacy_status(server=server)
+    if seq == "back":
+        from .rex_view import return_to_previous_block
+
+        return return_to_previous_block(
+            session_id=session, window_id=window, server=server
+        )
     if sys.platform != "darwin":
         raise RexLuaRefused(
             "unsupported_platform", "platform", "Rex integration is available on macOS"

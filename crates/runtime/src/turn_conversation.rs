@@ -50,6 +50,7 @@ struct Exchange {
 
 /// The role's most recent exchanges before the current cause, oldest first, and the
 /// latest owner request before them when none of them is one.
+#[derive(Default)]
 pub(crate) struct Conversation {
     anchor: Option<String>,
     exchanges: Vec<Exchange>,

@@ -357,6 +357,7 @@ impl Hillclimb {
         evaluate(self, Some(checks))
     }
 
+    #[cfg(test)]
     pub(super) fn owner_check_unresolved(&self, checks: &PairedReviewChecks) -> bool {
         self.owner_check_disposition(checks) != ReviewDisposition::Satisfied
     }

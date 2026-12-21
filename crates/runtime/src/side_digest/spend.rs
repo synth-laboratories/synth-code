@@ -1,6 +1,6 @@
 //! Run spend from journaled step receipts, and where it stands against the profile's
-//! budget. `budget.threshold` is journaled once per run when spend crosses the
-//! profile-set percent (SYN-6426).
+//! budget. `budget.threshold` is journaled once per role and milestone. Manager's 80% warning
+//! and 95% wrap-up are separate decisions (M-H5).
 
 use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
@@ -11,9 +11,15 @@ use crate::journal::append_explicit;
 use crate::profile_agents::SpendBudget;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 
-/// The fact journaled once per run when spend crosses the budget threshold.
+/// One fact per run, role and spend milestone.
 pub(crate) const BUDGET_THRESHOLD: &str = "budget.threshold";
 const PERCENT: u64 = 100;
+const MANAGER_NOTICE: u8 = 80;
+const MANAGER_WRAP_UP: u8 = 95;
+
+fn wrap_up(role: &str, threshold_percent: u8, used_percent: u64) -> bool {
+    role == "manager" && threshold_percent == MANAGER_NOTICE && used_percent >= u64::from(MANAGER_WRAP_UP)
+}
 
 /// Sum the usage of every journaled step receipt of `run`.
 pub(crate) fn read(db: &Connection, run: &str, budget: Option<SpendBudget>) -> Result<Spend> {
@@ -38,10 +44,12 @@ pub(crate) fn read(db: &Connection, run: &str, budget: Option<SpendBudget>) -> R
 }
 
 /// The hashed budget state of `spend`.
-pub(crate) fn state(spend: Spend) -> BudgetState {
+pub(crate) fn state(role: &str, spend: Spend) -> BudgetState {
     match spend {
         Spend::Reported { budget: Budget::Tokens { threshold_percent, used_percent, .. }, .. } => {
-            if used_percent >= u64::from(threshold_percent) {
+            if wrap_up(role, threshold_percent, used_percent) {
+                BudgetState::Crossed { threshold_percent: MANAGER_WRAP_UP }
+            } else if used_percent >= u64::from(threshold_percent) {
                 BudgetState::Crossed { threshold_percent }
             } else {
                 BudgetState::Under
@@ -57,31 +65,67 @@ pub(crate) fn record_threshold(tx: &Transaction<'_>, run: &str, role: &str, caus
     let Spend::Reported { total_tokens, budget: Budget::Tokens { total_tokens: limit, threshold_percent, used_percent }, .. } = spend else {
         return Ok(());
     };
-    if !matches!(state(spend), BudgetState::Crossed { .. }) {
+    if used_percent < u64::from(threshold_percent) {
         return Ok(());
     }
-    let recorded: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND kind=?)",
-        params![run, BUDGET_THRESHOLD],
-        |r| r.get(0),
-    )?;
-    if recorded {
-        return Ok(());
+    let record = |threshold_percent: u8| -> Result<()> {
+        let recorded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND kind=?
+                   AND json_extract(payload,'$.role')=? AND json_extract(payload,'$.threshold_percent')=?)",
+            params![run, BUDGET_THRESHOLD, role, threshold_percent],
+            |r| r.get(0),
+        )?;
+        if recorded {
+            return Ok(());
+        }
+        append_explicit(
+            tx,
+            run,
+            BUDGET_THRESHOLD,
+            cause,
+            json!({"role":role,"total_tokens":total_tokens,"budget_tokens":limit,
+                   "threshold_percent":threshold_percent,"used_percent":used_percent}),
+            FactMetadata {
+                actor: ActorRef::Engine,
+                cause: CauseRef::System("side_digest"),
+                subject: SubjectId::Run(run),
+                turn: None,
+                kind_version: 1,
+            },
+        )?;
+        Ok(())
+    };
+    record(threshold_percent)?;
+    if wrap_up(role, threshold_percent, used_percent) {
+        record(MANAGER_WRAP_UP)?;
     }
-    append_explicit(
-        tx,
-        run,
-        BUDGET_THRESHOLD,
-        cause,
-        json!({"role":role,"total_tokens":total_tokens,"budget_tokens":limit,
-               "threshold_percent":threshold_percent,"used_percent":used_percent}),
-        FactMetadata {
-            actor: ActorRef::Engine,
-            cause: CauseRef::System("side_digest"),
-            subject: SubjectId::Run(run),
-            turn: None,
-            kind_version: 1,
-        },
-    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(role: &str, threshold_percent: u8, used_percent: u64) -> BudgetState {
+        state(role, Spend::Reported {
+            steps: 1,
+            input_tokens: used_percent,
+            output_tokens: 0,
+            total_tokens: used_percent,
+            budget: Budget::Tokens { total_tokens: PERCENT, threshold_percent, used_percent },
+        })
+    }
+
+    #[test]
+    fn manager_wrap_up_changes_the_digest_once_and_respects_custom_thresholds() {
+        assert_eq!(status("manager", 80, 79), BudgetState::Under);
+        let warning = BudgetState::Crossed { threshold_percent: 80 };
+        let wrap_up = BudgetState::Crossed { threshold_percent: 95 };
+        assert_eq!(status("manager", 80, 80), warning);
+        assert_eq!(status("manager", 80, 94), warning);
+        assert_eq!(status("manager", 80, 95), wrap_up);
+        assert_eq!(status("manager", 80, 125), wrap_up);
+        assert_eq!(status("advisor", 80, 95), warning);
+        assert_eq!(status("manager", 99, 95), BudgetState::Under);
+    }
 }

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Final
 
 from ..limits import LIMITS
+from ..rex_protocol import OSC7577_TOKEN_ENV
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home
 
@@ -77,7 +78,7 @@ def build_env(env_map: tuple[str, ...], source: Mapping[str, str] | None = None)
     validated = validate_env_map(env_map)
     parent = os.environ if source is None else source
     allowed = (*BASE_ENV_KEYS, *validated)
-    return {key: parent[key] for key in allowed if key in parent}
+    return {key: parent[key] for key in allowed if key in parent and key != OSC7577_TOKEN_ENV}
 
 
 def _resolve_real(path: Path) -> str:

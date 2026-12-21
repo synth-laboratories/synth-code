@@ -338,10 +338,80 @@ fn command_measurements_reserve_one_advisor_review_of_matched_candidates() -> Re
     let (prompt, _) = super::wake_delivery(
         &tx, RUN, &format!("wake-{candidate_b}"), "advisor", wake_seq, &rev(&tx)?, &payload, "",
     )?;
+    ensure!(prompt.contains(&json!({
+        "source":"native-experiment", "seq":candidate_b, "record":measurement_job("candidate-b","1").0
+    }).to_string()));
+    ensure!(prompt.contains("aggregate-only") && prompt.contains("rejection criterion"));
     ensure!(prompt.contains("promotion") && prompt.contains("held-out evidence"));
     ensure!(prompt.contains(&measurement_job("candidate-a", "1").0));
     ensure!(prompt.contains(&measurement_job("candidate-b", "1").0));
     drop(tx);
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Replay the exact grade trigger at delivery, after the ticker has queued the
+/// advice input and before claiming it. A result reread does not exercise this path.
+#[test]
+fn duplicate_measurement_wake_delivers_once_after_three_candidates() -> Result<()> {
+    if in_child("advice::delivery_tests::duplicate_measurement_wake_delivers_once_after_three_candidates")? {
+        return Ok(());
+    }
+    let dir = dir("duplicate-measurement-wake")?;
+    let mut db = started(&dir)?;
+    record_measurement(&mut db, &dir, "baseline", "1")?;
+    record_measurement(&mut db, &dir, "candidate-a", "1")?;
+    let trigger = record_measurement(&mut db, &dir, "candidate-b", "1")?;
+    let third = record_measurement(&mut db, &dir, "candidate-c", "1")?;
+    ensure!(trigger < third);
+    ensure!(tick(&mut db)? == 1, "one comparison is ready after three candidates");
+
+    let id = format!("wake-{trigger}");
+    let (wake, key, condition): (i64, String, String) = db.query_row(
+        "SELECT a.wake, d.wake_key, d.condition
+         FROM advice a JOIN wake_deliveries d ON a.run=d.run AND a.grade=d.trigger_seq
+         WHERE a.run=?1 AND a.grade=?2 AND d.role=?3 AND d.disposition='queued'",
+        params![RUN, trigger, ADVICE_ROLE],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    ensure!(queued_inputs(&db)? == vec![id.clone()]);
+    {
+        let tx = db.transaction()?;
+        let before = latest(&tx)?;
+        ensure!(delivery::fire(&tx, RUN, &key, trigger)? == wake);
+        ensure!(latest(&tx)? == before, "a duplicate delivery must append no event");
+        tx.commit()?;
+    }
+    ensure!(queued_inputs(&db)? == vec![id.clone()], "replay added a second input");
+
+    std::thread::sleep(WINDOW);
+    ensure!(claim(&mut db)? == Some(id));
+    ensure!(claim(&mut db)?.is_none());
+    ensure!(advice_turns(&db)? == 1);
+    ensure!(tick(&mut db)? == 0, "the claimed wake must stay consumed");
+    ensure!(queued_inputs(&db)?.is_empty());
+    let ledger: i64 = db.query_row(
+        "SELECT count(*) FROM wake_deliveries
+         WHERE run=?1 AND role=?2 AND condition=?3 AND trigger_seq=?4
+           AND wake_key=?5 AND wake_seq=?6",
+        params![RUN, ADVICE_ROLE, condition, trigger, key, wake],
+        |row| row.get(0),
+    )?;
+    ensure!(ledger == 1, "claimed delivery must retain its exact trigger identity");
+    for kind in ["wake.scheduled", "advice.claimed", "wake.fired"] {
+        let facts: i64 = db.query_row(
+            "SELECT count(*) FROM events WHERE run=?1 AND kind=?2",
+            params![RUN, kind],
+            |row| row.get(0),
+        )?;
+        ensure!(facts == 1, "expected one {kind}, found {facts}");
+    }
+    let grades: i64 = db.query_row(
+        "SELECT count(*) FROM native_domain_events WHERE run=?1 AND kind=?2",
+        params![RUN, native::MEASUREMENT_GRADE],
+        |row| row.get(0),
+    )?;
+    ensure!(grades == 4, "the baseline and three candidate grades must stay unchanged");
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
@@ -814,5 +884,22 @@ fn agent_advice_prose_reply_with_finish_review_is_incomplete() -> Result<()> {
         "expected advisor_review_incomplete, got state={state} reason={reason:?}"
     );
     drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn recurring_plateaus_require_new_candidates_and_stop_at_four_reviews() -> Result<()> {
+    let dir = dir("plateaus")?;
+    let mut db = started(&dir)?;
+    record_measurement(&mut db,&dir,"baseline","1")?;
+    for i in 1..=51 {
+        record_measurement(&mut db,&dir,&format!("candidate-{i}"),"1")?;
+        let count: usize = db.query_row("SELECT count(*) FROM advice WHERE run=?",[RUN],|r|r.get(0))?;
+        let expected = if i < 2 { 0 } else { (1+(i-2)/12).min(4) };
+        assert_eq!(count,expected,"candidate {i}");
+        db.execute("UPDATE advice SET state='done' WHERE run=?",[RUN])?;
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

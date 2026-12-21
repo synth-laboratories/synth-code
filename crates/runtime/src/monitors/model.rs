@@ -1,6 +1,8 @@
 //! The typed monitor. Every enum is closed; conditions are a small typed language
 //! with no arbitrary code (spec §2.1).
-use engine_core::limits::{MONITOR_NAME_CHARS_MAX, MONITOR_OBSERVATION_FIELDS_MAX};
+use engine_core::limits::{
+    MONITOR_NAME_CHARS_MAX, MONITOR_OBSERVATION_FIELDS_MAX, TOOL_REFUSAL_CAUSE_CHARS_MAX,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -279,6 +281,8 @@ pub(crate) enum SpecInvalid {
     NumberNotFinite,
     RateRangeInverted,
     SnapshotHasNoHeartbeat,
+    /// Workspace file glob is absolute, traverses `..`, or contains invalid characters.
+    FileGlobInvalid { cause: String },
 }
 
 impl MonitorSpec {
@@ -311,6 +315,11 @@ impl MonitorSpec {
         }
         if self.expects_heartbeat_from_snapshot() {
             return Err(SpecInvalid::SnapshotHasNoHeartbeat);
+        }
+        if let Source::File { glob } = &self.source
+            && let Err(cause) = super::file_observer::validate_file_glob(glob)
+        {
+            return Err(SpecInvalid::FileGlobInvalid { cause: cause.to_owned() });
         }
         if let Condition::Rate { low, high, .. } = self.condition
             && low > high
@@ -463,6 +472,76 @@ impl ProbeObservationError {
     pub(crate) const fn is_pass_deferred(&self) -> bool {
         matches!(self, Self::ProbePassBudgetExceeded { .. })
     }
+
+    /// Actionable, backward-compatible refusal cause surfaced on `monitor_create`/`monitor_update`
+    /// (`MonitorRefusal::ProbeInvalid { cause }`). Preserves the top-level error code (e.g.
+    /// `probe_command_invalid`) alongside the specific validation cause and a concise fix hint.
+    pub(crate) fn validation_refusal_cause(&self) -> String {
+        let code = self.code();
+        let formatted = match self {
+            Self::ProbeCommandInvalid { cause } => {
+                let hint = probe_command_hint(cause);
+                format!("{code}: {cause} ({hint})")
+            }
+            Self::ProbePathEscape { path } => format!(
+                "{code}: {} (use a workspace-relative path with no '..' or escaping symlinks)",
+                sanitize_refusal_detail(path),
+            ),
+            Self::ProbeScriptInvalid { path, cause } => format!(
+                "{code}: {}: {}",
+                sanitize_refusal_detail(path),
+                sanitize_refusal_detail(cause),
+            ),
+            Self::ProbeWorkspaceInvalid { cause } => {
+                format!("{code}: {}", sanitize_refusal_detail(cause))
+            }
+            Self::ProbeWorkspaceUnbound => {
+                format!("{code}: no workspace bound to this run")
+            }
+            _ => code.to_owned(),
+        };
+        bound_refusal_cause(formatted)
+    }
+}
+
+fn probe_command_hint(cause: &str) -> &'static str {
+    match cause {
+        "shell_metacharacter_refused" => {
+            "probes run direct argv with no shell; avoid | ; & < > ` or use single-line python3 -c '...' / a workspace script"
+        }
+        "shell_expansion_refused" => {
+            "probes run direct argv with no shell; avoid $(...) / ${...} or use single-line python3 -c '...' / a workspace script"
+        }
+        "control_char_in_command" => {
+            "command must be a single line with no newlines or control chars; use single-line python3 -c '...' or a workspace script"
+        }
+        "env_wrapper_not_allowed" => {
+            "invoke the executable directly (e.g. python3 ...) without env"
+        }
+        "stdin_script_not_allowed" => {
+            "pass a workspace script path or inline -c argument instead of stdin"
+        }
+        "unclosed_quote" | "dangling_backslash" => {
+            "fix quoting/escaping; probes parse direct argv with no shell"
+        }
+        _ => "use direct argv (e.g. python3 -c '...' or python3 script.py) without shell syntax",
+    }
+}
+
+fn sanitize_refusal_detail(raw: &str) -> String {
+    raw.chars()
+        .take(64)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn bound_refusal_cause(cause: String) -> String {
+    if cause.chars().count() <= TOOL_REFUSAL_CAUSE_CHARS_MAX {
+        return cause;
+    }
+    cause.chars().take(TOOL_REFUSAL_CAUSE_CHARS_MAX).collect()
 }
 
 /// Hint on a probe that timed out or tried to write: probes only observe (SYN-6711).
@@ -480,8 +559,8 @@ fn is_write_denial(line: &str) -> bool {
 #[serde(tag = "code", rename_all = "snake_case")]
 pub(crate) enum ObservationRefused {
     TooManyEntries { max: usize },
-    /// The ticker has no reader for this source kind yet (file).
-    SourceNotObservable { source: &'static str },
+    /// Workspace file source refused fail-closed (unbound workspace, traversal/symlink escape, or bound exceeded).
+    FileFailed { cause: String },
     FieldNotFinite { field: String },
     /// Approved probe refused fail-closed before, during, or after execution.
     ProbeFailed { error: ProbeObservationError },

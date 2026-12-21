@@ -1,6 +1,9 @@
 //! Engine authority for workspace views and manifest-declared source data.
 
 pub(crate) mod agent_ui;
+pub(crate) mod portal;
+#[path = "agent_tools/temper_automation.rs"]
+pub(crate) mod temper_automation;
 mod activity;
 mod delegation;
 mod grants;
@@ -11,6 +14,10 @@ mod source;
 pub(crate) mod view;
 
 pub(crate) use delegation::{committed_tool_pins, delegation_node_changed};
+pub(crate) use temper_automation::{
+    TOOL_NAME as TEMPER_AUTOMATION_TOOL, definition as temper_automation_definition,
+    dispatch as temper_automation_dispatch,
+};
 pub(crate) use grants::{ViewGrant, authorize_view, grant_view};
 pub(crate) use source::index as source_index;
 pub(crate) use grants::GrantReceipt;
@@ -33,6 +40,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(source::SCHEMA)?;
     db.execute_batch(view::SCHEMA)?;
     db.execute_batch(agent_ui::SCHEMA)?;
+    db.execute_batch(portal::SCHEMA)?;
     db.execute_batch(grants::SCHEMA)?;
     db.execute_batch(activity::SCHEMA)?;
     db.execute_batch(delegation::SCHEMA)?;
@@ -52,6 +60,7 @@ pub(crate) fn write(
         Command::SourceFrame(frame) => source::frame(db, run, frame, feed),
         Command::SourceHealth(health) => source::health(db, run, health, feed),
         Command::AgentUiOwner(action) => agent_ui::owner(db, run, action),
+        Command::Portal(req) => portal::write(db,run,req),
         Command::UiManage(operation) => {
             Ok(crate::journal_reply::CommandReply::from(view::manage(db, run, &operation)?))
         }
@@ -135,6 +144,7 @@ pub(crate) fn is_command(command: &Command) -> bool {
             | Command::SourceHealth(_)
             | Command::SourceSnapshot(_)
             | Command::UiManage(_)
+            | Command::Portal(_)
             | Command::AgentUiOwner(_)
     )
 }

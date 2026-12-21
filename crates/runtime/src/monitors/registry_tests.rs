@@ -794,3 +794,6 @@ fn failing_probe_quarantines_and_wakes_owner_once_with_exit_and_redacted_stderr(
     );
     Ok(())
 }
+
+#[path = "owner_control_tests.rs"]
+mod owner_control_tests;

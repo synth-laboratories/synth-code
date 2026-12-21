@@ -101,6 +101,18 @@ impl CommitWake {
             | Command::Assess { .. }
             | Command::HillclimbGrade(_)
             | Command::Close { cancel: false, .. } => Some(Self::RunAndAdmission(run.clone())),
+            // Assignments enqueue work on another run in this same journal.
+            // The global dispatcher must also wake when the parent stays idle.
+            Command::SideAngel { request }
+                if matches!(request.as_ref(), crate::side_angel::Request::Checkpoint { .. }
+                    | crate::side_angel::Request::ManagerMessage { .. }
+                    | crate::side_angel::Request::ManagerOrder { .. }
+                    | crate::side_angel::Request::Pause { paused: true, .. }
+                    | crate::side_angel::Request::Revoke { .. }) =>
+            {
+                Some(Self::Admission)
+            }
+            Command::JobLaunchSettle(receipt) if receipt.is_failure() => Some(Self::Admission),
             // `source.registered` and durable `source.fact` commits (which transactionally emit
             // derived signals such as `glyph.paired_evidence`) nudge the coalescing admission
             // dispatcher after commit; live telemetry frames and health updates stay off it.

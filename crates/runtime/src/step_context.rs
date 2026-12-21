@@ -111,7 +111,7 @@ pub(crate) struct EmberRequest<'a> {
 
 impl EmberRequest<'_> {
     fn measure(&self, tx: &Transaction, key: &StepKey<'_>, plan: &ContextPlan) -> Result<u64> {
-        let input = rebuild_input(tx, key.run, key.turn, self.user_input.to_owned(), plan)?;
+        let input = rebuild_input(tx, key, self.user_input.to_owned(), plan)?;
         ember_request_bytes(self.instructions, input, self.tools)
     }
 }
@@ -499,7 +499,10 @@ fn projected_input(
     let (outputs, bytes) = large_outputs(tx, key.run, key.turn, previously_hidden, hidden_through)?;
     let stub_bytes = outputs * u64::try_from(stub(0, 0).len())?;
     let per_token = limits::TURN_CONTEXT_OUTPUT_BYTES_PER_TOKEN;
-    let added = last.visible_output_tokens + last.output_bytes / per_token;
+    let owner_bytes = crate::step_steering::new_bytes(tx, key)?;
+    // Budget one token per raw owner byte plus message framing before provider tokenization.
+    let owner_tokens = if owner_bytes == 0 { 0 } else { owner_bytes + 64 };
+    let added = last.visible_output_tokens + last.output_bytes / per_token + owner_tokens;
     let removed = bytes.saturating_sub(stub_bytes) / per_token;
     Ok(Some((last.input_tokens + added).saturating_sub(removed)))
 }

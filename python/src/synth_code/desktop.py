@@ -1,0 +1,466 @@
+"""Build and manage the paired macOS application from bundled Swift sources."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import tomllib
+from importlib.metadata import PackageNotFoundError, distributions, version
+from pathlib import Path
+from typing import Any
+
+from .limits import LIMITS
+from .edition import BUILD_EDITION, Edition
+
+__all__ = [
+    "BUNDLE_ID",
+    "NAME",
+    "REQUIRED_ASSETS",
+    "RESOURCES",
+    "SIGN",
+    "SOURCE",
+    "SWIFT_SOURCES",
+    "parsers",
+    "run",
+]
+
+BUNDLE_ID = "ai.usesynth.code.SideAngel.local"
+NAME = "Synth Code"
+SOURCE = Path(__file__).with_name("desktop_src")
+SIGN = "/usr/bin/codesign"
+XCRUN = "/usr/bin/xcrun"
+OPEN = "/usr/bin/open"
+ATTACH_MANIFEST_BYTES_MAX = LIMITS.desktop_attach_manifest_bytes_max
+ATTACH_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+# Reviewed public v0.0.6 Swift source set compiled into Synth Code.app.
+SWIFT_SOURCES: tuple[str, ...] = (
+    "App.swift",
+    "AuthSession.swift",
+    "AutomationDrawer.swift",
+    "BridgePushCoordinator.swift",
+    "BridgeStream.swift",
+    "CliBootstrap.swift",
+    "CodePane.swift",
+    "CodeScreen.swift",
+    "Codex.swift",
+    "Desktop.swift",
+    "Input.swift",
+    "LocalModel.swift",
+    "Manager.swift",
+    "ModelPickerPopover.swift",
+    "PanelLayout.swift",
+    "Pill.swift",
+    "PluginsView.swift",
+    "PortalsView.swift",
+    "Presence.swift",
+    "ResearchLiteViews.swift",
+    "Runtime.swift",
+    "Settings.swift",
+    "Setup.swift",
+    "VisualPanel.swift",
+    "Windows.swift",
+)
+RESOURCES: tuple[str, ...] = ("SynthCode.icns", "Models.json", "ModelRunner.py")
+REQUIRED_ASSETS: tuple[str, ...] = ("Info.plist", "SideAngel.entitlements", *RESOURCES)
+
+
+def parsers(parser: Any) -> None:
+    """Register `synth-code desktop` subcommands."""
+    commands = parser.add_subparsers(dest="desktop_action", required=True)
+    for name in ("install", "update", "doctor", "open", "uninstall"):
+        command = commands.add_parser(name)
+        command.add_argument(
+            "--applications-dir",
+            type=Path,
+            default=Path.home() / "Applications",
+            help="Directory that holds Synth Code.app (default: ~/Applications)",
+        )
+        if name == "open":
+            command.add_argument(
+                "--attach",
+                action="store_true",
+                help="Attach the selected CLI run on launch",
+            )
+            command.add_argument(
+                "--also-attach",
+                type=Path,
+                metavar="PATH",
+                help="Attach a second ready local run from a JSON manifest",
+            )
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _distribution_version() -> str:
+    # Prefer the package's own pyproject.toml or co-located dist-info over
+    # an unrelated synth-code distribution elsewhere on sys.path.
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if pyproject.is_file():
+        parsed = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        project = parsed.get("project", {})
+        found = project.get("version")
+        if project.get("name") == "synth-code" and isinstance(found, str) and found:
+            return found
+    package_root = Path(__file__).resolve().parents[1]
+    for dist in distributions(path=[str(package_root)]):
+        name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
+        if name == "synth-code" and dist.version:
+            return dist.version
+    try:
+        return version("synth-code")
+    except PackageNotFoundError:
+        return "0.0.0"
+
+
+def _source_dir() -> Path:
+    if (SOURCE / "App.swift").is_file():
+        root = SOURCE
+    elif BUILD_EDITION is Edition.BETA:
+        checkout = Path(__file__).resolve().parents[2] / "macos" / "SideAngel"
+        if not (checkout / "App.swift").is_file():
+            raise ValueError("Missing desktop sources. Install the desktop-enabled Synth Code wheel.")
+        root = checkout
+    else:
+        raise ValueError("Missing desktop sources. Install the desktop-enabled Synth Code wheel.")
+    missing = [name for name in (*SWIFT_SOURCES, *REQUIRED_ASSETS) if not (root / name).is_file()]
+    if missing:
+        raise ValueError(f"Incomplete desktop sources; missing: {', '.join(missing)}")
+    return root
+
+
+def _client_executable() -> Path:
+    candidates = [
+        Path(sysconfig.get_path("scripts")) / "synth-code",
+        Path(sys.executable).with_name("synth-code"),
+    ]
+    which = shutil.which("synth-code")
+    if which:
+        candidates.append(Path(which))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ValueError("Could not locate the synth-code CLI executable.")
+
+
+def _toolchain() -> tuple[str, str]:
+    compiler_probe = subprocess.run([XCRUN, "--find", "swiftc"], capture_output=True, text=True)
+    sdk_probe = subprocess.run(
+        [XCRUN, "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True
+    )
+    compiler = compiler_probe.stdout.strip()
+    sdk = sdk_probe.stdout.strip()
+    if compiler_probe.returncode or not compiler or sdk_probe.returncode or not sdk or not Path(sdk).is_dir():
+        raise ValueError("Install Apple Command Line Tools with xcode-select --install.")
+    return compiler, sdk
+
+
+def _owned(app: Path) -> dict[str, Any] | None:
+    if app.is_symlink():
+        raise ValueError(f"Refusing a symlink at {app}")
+    if not app.exists():
+        return None
+    if not app.is_dir():
+        raise ValueError(f"Unmanaged application at {app}. Choose another --applications-dir.")
+    contents = app / "Contents"
+    plist_path = contents / "Info.plist"
+    if contents.is_symlink() or plist_path.is_symlink():
+        raise ValueError(f"Refusing a symlink inside {app}")
+    if not plist_path.is_file():
+        raise ValueError(f"Unmanaged application at {app}. Choose another --applications-dir.")
+    try:
+        info = plistlib.loads(plist_path.read_bytes())
+    except plistlib.InvalidFileException as exc:
+        raise ValueError(f"Unmanaged application at {app}. Choose another --applications-dir.") from exc
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("SynthCodeLocalBuild") is not True:
+        raise ValueError(f"Unmanaged application at {app}. Choose another --applications-dir.")
+    return info
+
+
+def _verify(app: Path) -> None:
+    subprocess.run([SIGN, "--verify", "--deep", "--strict", str(app)], check=True)
+
+
+def _publish(staged: Path, app: Path, replacing: bool) -> None:
+    # Darwin's exclusive rename prevents overwrites. Swap retains the old
+    # bundle in the temporary directory until the new one is in place.
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    swap, exclusive = 2, 4
+    if rename(os.fsencode(staged), os.fsencode(app), swap if replacing else exclusive):
+        raise OSError(ctypes.get_errno(), "Could not install desktop", str(app))
+
+
+def _metadata(client: Path, source_dir: Path) -> dict[str, Any]:
+    sources = {name: _digest(source_dir / name) for name in sorted((*SWIFT_SOURCES, *REQUIRED_ASSETS))}
+    manifest_digest = hashlib.sha256(
+        json.dumps(sources, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "CFBundleExecutable": NAME,
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleShortVersionString": _distribution_version(),
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "15.0",
+        "SynthCodeLocalBuild": True,
+        "SynthCodeClientPath": str(client),
+        "SynthCodeClientSHA256": _digest(client),
+        "SynthCodeSourceSHA256": manifest_digest,
+        "SynthCodeSourceManifest": sources,
+    }
+
+
+def _build(
+    app: Path,
+    metadata: dict[str, Any],
+    previous: dict[str, Any] | None,
+    source_dir: Path,
+    compiler: str,
+    sdk: str,
+) -> None:
+    app.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".synth-build-") as scratch:
+        scratch_dir = Path(scratch)
+        module_cache = scratch_dir / "module-cache"
+        build_tmp = scratch_dir / "tmp"
+        module_cache.mkdir()
+        build_tmp.mkdir()
+        staged = scratch_dir / app.name
+        contents = staged / "Contents"
+        resources = contents / "Resources"
+        macos_dir = contents / "MacOS"
+        resources.mkdir(parents=True)
+        macos_dir.mkdir()
+
+        info = plistlib.loads((source_dir / "Info.plist").read_bytes())
+        info.update(metadata)
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+        for resource in RESOURCES:
+            shutil.copyfile(source_dir / resource, resources / resource)
+
+        print(f"Building {NAME} {info['CFBundleShortVersionString']} locally…", flush=True)
+        swift_files = [str(source_dir / name) for name in SWIFT_SOURCES]
+        build_env = {**os.environ, "CLANG_MODULE_CACHE_PATH": str(module_cache), "TMPDIR": str(build_tmp)}
+        subprocess.run(
+            [
+                compiler,
+                "-sdk",
+                sdk,
+                "-module-cache-path",
+                str(module_cache),
+                "-O",
+                "-warnings-as-errors",
+                "-j",
+                "2",
+                "-swift-version",
+                "5",
+                "-parse-as-library",
+                "-target",
+                "arm64-apple-macosx15.0",
+                *swift_files,
+                "-o",
+                str(macos_dir / NAME),
+            ],
+            check=True,
+            env=build_env,
+        )
+        subprocess.run(
+            [
+                SIGN,
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "--entitlements",
+                str(source_dir / "SideAngel.entitlements"),
+                str(staged),
+            ],
+            check=True,
+        )
+        _verify(staged)
+        if _owned(app) != previous:
+            raise ValueError("Application changed during build. Retry the install.")
+        _publish(staged, app, previous is not None)
+
+
+def _check_platform() -> None:
+    min_macos_major = 15
+    version_text = platform.mac_ver()[0]
+    major = int(version_text.split(".", 1)[0]) if version_text and version_text.split(".", 1)[0].isdigit() else 0
+    if platform.system() != "Darwin" or platform.machine() != "arm64" or major < min_macos_major:
+        raise ValueError("Desktop requires Apple silicon and macOS 15 or later.")
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate field in --also-attach manifest: {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _attach_directory(value: str, field: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError(
+            f"--also-attach {field} must be an existing absolute directory without symlinks."
+        )
+    return path
+
+
+def _secondary_connection(path: Path, primary: dict[str, Any]) -> dict[str, Any]:
+    from .session import state_for
+
+    path = path.absolute()
+    if path.resolve(strict=True) != path:
+        raise ValueError("--also-attach manifest path must not contain symlinks.")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("--also-attach manifest must be a regular file.")
+        data = stream.read(ATTACH_MANIFEST_BYTES_MAX + 1)
+    if len(data) > ATTACH_MANIFEST_BYTES_MAX:
+        raise ValueError("--also-attach manifest exceeds its byte limit.")
+    try:
+        fields = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_json_fields)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("--also-attach manifest must be a UTF-8 JSON object.") from error
+    if not isinstance(fields, dict) or set(fields) != {"workspace", "run", "state"}:
+        raise ValueError("--also-attach manifest requires exactly workspace, run, and state.")
+    if any(not isinstance(value, str) or not value or "\0" in value for value in fields.values()):
+        raise ValueError("--also-attach manifest fields must be nonempty strings without NULs.")
+    workspace = _attach_directory(fields["workspace"], "workspace")
+    state = _attach_directory(fields["state"], "state")
+    run = fields["run"]
+    if not ATTACH_RUN.fullmatch(run):
+        raise ValueError("--also-attach run must be a local run identifier.")
+    if workspace.is_relative_to(state) or state.is_relative_to(workspace):
+        raise ValueError("--also-attach workspace and state directories must be separate.")
+    primary_workspace = Path(primary["workspace"])
+    primary_state = (
+        Path(primary["state"]) if "state" in primary else state_for(primary_workspace).resolve()
+    )
+    if workspace == primary_workspace and run == primary["run"]:
+        raise ValueError("--also-attach duplicates the primary workspace and run.")
+    if state == primary_state and workspace != primary_workspace:
+        raise ValueError("--also-attach state cannot be shared across workspaces.")
+    return {
+        "workspace": str(workspace),
+        "run": run,
+        "state": str(state),
+        "executable": primary["executable"],
+        "digest": primary["digest"],
+    }
+
+
+def _verify_secondary_server(connection: dict[str, Any]) -> None:
+    from .client import Client
+    from .session import check_runtime_identity, expected_runtime_sha256
+
+    state = Path(connection["state"])
+    socket = state / "agent.sock"
+    if not stat.S_ISSOCK(socket.lstat().st_mode):
+        raise ValueError(f"--also-attach expected a local server socket at {socket}.")
+    with Client(state, connection["run"]) as client:
+        status = client.send("describe")
+        if Path(status["target"]).resolve(strict=True) != Path(connection["workspace"]):
+            raise ValueError("--also-attach server belongs to a different workspace.")
+        check_runtime_identity(state, status, expected_runtime_sha256(state))
+        if client.send("snapshot")["profile"] is None:
+            raise ValueError("--also-attach run has no ready session.")
+
+
+def _open_app(app: Path, args: dict[str, Any], client: Path, metadata: dict[str, Any]) -> None:
+    command = [OPEN, str(app), "--args", "-workspaceOnLaunch", "YES"]
+    also_attach = args.get("also_attach")
+    if also_attach is not None and not args.get("attach"):
+        raise ValueError("--also-attach requires --attach.")
+    if args.get("attach"):
+        workspace = Path(args["workspace"]).resolve()
+        connection: dict[str, Any] = {
+            "workspace": str(workspace),
+            "run": args["run"],
+            "executable": str(client),
+            "digest": metadata["SynthCodeClientSHA256"],
+        }
+        if args.get("state"):
+            connection["state"] = str(Path(args["state"]).resolve())
+        connections = [connection]
+        if also_attach is not None:
+            secondary = _secondary_connection(also_attach, connection)
+            _verify_secondary_server(secondary)
+            connections.append(secondary)
+        serve = [str(client), "--offline", "--workspace", connection["workspace"], "--run", connection["run"]]
+        if "state" in connection:
+            serve.extend(["--state", connection["state"]])
+        receipt = subprocess.run([*serve, "serve"], stdout=subprocess.PIPE, check=True)
+        if json.loads(receipt.stdout).get("ready") is not True:
+            raise ValueError("Workspace server unavailable.")
+        # Read usage for the attached CLI account. Desktop login and logout
+        # continue to operate on the app's own account.
+        home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+        command[1:1] = ["--env", f"SYNTH_ATTACHED_USAGE_HOME={Path(home).expanduser().resolve()}"]
+        data = json.dumps(connections).encode("utf-8").hex()
+        command.extend(["-noHistory", "YES", "-connections", f"<{data}>"])
+    subprocess.run(command, check=True)
+
+
+def _manage(args: dict[str, Any]) -> None:
+    _check_platform()
+    applications_dir = args["applications_dir"].expanduser().resolve()
+    app = applications_dir / f"{NAME}.app"
+    action = args["desktop_action"]
+    previous = _owned(app)
+    if action == "uninstall":
+        if previous is not None:
+            shutil.rmtree(app)
+            print(f"Removed {app}. Session data retained.")
+        return
+
+    source_dir = _source_dir()
+    client = _client_executable()
+    metadata = _metadata(client, source_dir)
+    current = previous is not None and all(previous.get(key) == value for key, value in metadata.items())
+
+    if action in ("install", "update", "doctor"):
+        compiler, sdk = _toolchain()
+        if action == "doctor":
+            print(f"Swift compiler  {compiler}\nmacOS SDK       {sdk}\nCLI             {client}\nApplication     {app}")
+        elif action == "update" or not current:
+            _build(app, metadata, previous, source_dir, compiler, sdk)
+            print(f"Installed {app}")
+            return
+
+    if not current:
+        raise ValueError("Desktop missing or out of date. Run synth-code desktop install.")
+    _verify(app)
+    if action == "open":
+        _open_app(app, args, client, metadata)
+    else:
+        print(f"Verified {NAME} {metadata['CFBundleShortVersionString']} · local signature and CLI match")
+
+
+def run(args: dict[str, Any], parser: Any) -> int:
+    """Execute the parsed `synth-code desktop` command."""
+    try:
+        _manage(args)
+    except subprocess.CalledProcessError as exc:
+        executable = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else str(exc.cmd)
+        parser.error(f"{executable} failed with exit code {exc.returncode}")
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        parser.error(str(exc))
+    return 0

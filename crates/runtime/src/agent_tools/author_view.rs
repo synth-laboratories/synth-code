@@ -118,8 +118,8 @@ struct StudioBeatV1 {
     milestone: Option<String>,
     #[serde(default)]
     ghost: Option<String>,
-    #[serde(default)]
-    saliency: Option<bool>,
+    #[serde(default, rename = "saliency")]
+    _saliency: Option<bool>,
     #[serde(default)]
     viewport_mode: Option<String>,
     #[serde(default)]

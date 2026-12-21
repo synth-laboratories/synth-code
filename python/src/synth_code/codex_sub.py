@@ -12,13 +12,15 @@ import os
 import shutil
 import stat
 import subprocess
+import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib import error, request
 
-from . import shoal
+from . import dev_wire, shoal
 from .limits import LIMITS
 from .provider_frames import AdapterBudgets
 
@@ -42,11 +44,13 @@ __all__ = [
     "classify_step_usage",
     "infer_step",
     "login",
+    "logout",
     "read_auth",
     "request_step",
     "resolve_output_token_cap",
     "status",
     "step_body",
+    "synth_profile_dir",
 ]
 
 PROVIDER_ID = "chatgpt-subscription"
@@ -92,6 +96,7 @@ class ModelSpec:
 
 MODEL_CATALOG: Mapping[str, ModelSpec] = {
     "gpt-6.2-sol": ModelSpec("gpt-6.2-sol", max_output_tokens=32_768),
+    "gpt-6.3-astra": ModelSpec("gpt-6.3-astra", max_output_tokens=32_768),
     "gpt-6.1-terra": ModelSpec("gpt-6.1-terra", max_output_tokens=32_768),
     "gpt-6-luna": ModelSpec("gpt-6-luna", max_output_tokens=32_768),
     "gpt-5.4": ModelSpec("gpt-5.4", max_output_tokens=32_768),
@@ -259,10 +264,19 @@ class CodexAuth:
     path: Path
 
 
+def synth_profile_dir() -> Path:
+    """Shared Synth Code-owned ChatGPT profile directory (`~/.config/synth-code/chatgpt`)."""
+    from .auth_session.profiles import synth_chatgpt_dir
+
+    return synth_chatgpt_dir()
+
+
 def auth_path() -> Path:
-    configured = os.environ.get("CODEX_HOME")
-    base = Path(configured).expanduser() if configured else Path.home() / ".codex"
-    return base / "auth.json"
+    """Resolve the active ChatGPT `auth.json` without ever copying external Codex credentials."""
+    from .auth_session.profiles import resolve_chatgpt_auth_path
+
+    target, _ = resolve_chatgpt_auth_path()
+    return target
 
 
 def _format_plan(raw: object) -> str | None:
@@ -424,7 +438,7 @@ def _format_window(window: object, default_label: str) -> str | None:
     return f"{pct} {label}"
 
 
-def _probe_usage(auth: CodexAuth, *, opener=None) -> tuple[str | None, str | None]:
+def _usage_payload(auth: CodexAuth, *, opener=None):
     headers = {
         "Authorization": f"Bearer {auth.access_token}",
         "Accept": "application/json",
@@ -447,12 +461,103 @@ def _probe_usage(auth: CodexAuth, *, opener=None) -> tuple[str | None, str | Non
     rate_limit = payload.get("rate_limit")
     if not isinstance(rate_limit, Mapping):
         return plan, None
+    return plan, rate_limit
+
+
+def _probe_usage(auth: CodexAuth, *, opener=None) -> tuple[str | None, str | None]:
+    plan, rate_limit = _usage_payload(auth, opener=opener)
+    if not rate_limit:
+        return plan, None
     parts = [
         part
         for key, label in (("primary_window", "5h"), ("secondary_window", "wk"))
         if (part := _format_window(rate_limit.get(key), label)) is not None
     ]
     return plan, " · ".join(parts) if parts else None
+
+
+def _parse_usage_request_epoch(raw: str | int | None) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    text = raw.strip()
+    if not text or not text.isdigit():
+        return None
+    return int(text)
+
+
+def _usage_error_reason(limits: object) -> str:
+    if isinstance(limits, Mapping):
+        for key in ("reason", "code", "error"):
+            value = limits.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return "usage_unavailable"
+
+
+def desktop_usage(*, account_epoch: int | None = None) -> dict:
+    """Only expose window metrics from the TUI account probe to the desktop."""
+    resolved_epoch = (
+        _parse_usage_request_epoch(account_epoch)
+        if account_epoch is not None
+        else _parse_usage_request_epoch(os.environ.get("SYNTH_USAGE_REQUEST_EPOCH"))
+    )
+    try:
+        auth = read_auth()
+    except shoal.ShoalError:
+        result: dict = {"connected": False, "windows": []}
+        if resolved_epoch is not None:
+            result["account_epoch"] = resolved_epoch
+        return result
+    _, limits = _usage_payload(auth)
+    windows = _usage_windows(limits or {})
+    result = {"connected": True, "windows": windows}
+    if resolved_epoch is not None:
+        result["account_epoch"] = resolved_epoch
+        if auth.account_id:
+            result["account_id"] = auth.account_id
+        if not windows:
+            result["partial"] = True
+            result["reason"] = _usage_error_reason(limits)
+            result["usage_label"] = "Usage unavailable"
+        else:
+            result["partial"] = False
+    return result
+
+
+_MIN_WINDOW_SECONDS = LIMITS.codex_usage_window_seconds_min
+_MAX_WINDOW_SECONDS = LIMITS.codex_usage_window_seconds_max
+
+
+def _usage_windows(limits: Mapping) -> list[dict]:
+    windows = []
+    seen_seconds: set[int] = set()
+    for key, default in (("primary_window", 18000), ("secondary_window", 604800)):
+        window = limits.get(key)
+        if not isinstance(window, Mapping):
+            continue
+        seconds = window.get("limit_window_seconds", default)
+        # Every reported window is kept and named by its length ("5-hour", "Weekly", "3-day").
+        if type(seconds) is not int or not _MIN_WINDOW_SECONDS <= seconds <= _MAX_WINDOW_SECONDS \
+                or seconds in seen_seconds:
+            continue
+        remaining = window.get("remaining_percent")
+        used = window.get("used_percent")
+        if remaining is None and type(used) in (int, float) and 0 <= used <= 100:
+            remaining = 100 - used
+        if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+            continue
+        seen_seconds.add(seconds)
+        row = {"seconds": seconds, "remaining": remaining}
+        reset = window.get("reset_at")
+        after = window.get("reset_after_seconds")
+        if type(reset) not in (int, float) and type(after) in (int, float) and 0 <= after <= seconds:
+            reset = int(time.time() + after)
+        if type(reset) in (int, float) and 0 < reset < 253402300800:
+            row["reset"] = reset
+        windows.append(row)
+    return windows
 
 
 def status(*, path: Path | None = None, probe_usage: bool = False):
@@ -477,11 +582,27 @@ def status(*, path: Path | None = None, probe_usage: bool = False):
     return AccountStatus("Connected", tuple(details))
 
 
-def login() -> str:
-    """Run ``codex login`` interactively, suspending curses if active."""
+def _ensure_private_codex_dir(directory: Path) -> Path:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise shoal.ShoalError("codex_auth_invalid")
+    return directory
+
+
+def login(*, codex_dir: Path | None = None) -> str:
+    """Run ``codex login`` against Synth Code's shared ChatGPT profile (or explicit target)."""
     binary = shutil.which("codex")
     if binary is None:
         return "Install the Codex CLI (`codex login`) to connect your ChatGPT subscription"
+    from .auth_session.profiles import resolve_chatgpt_auth_path
+
+    if codex_dir is None:
+        target_auth, _ = resolve_chatgpt_auth_path(for_login=True)
+        target_dir = target_auth.parent
+    else:
+        target_dir = Path(codex_dir).expanduser()
+    _ensure_private_codex_dir(target_dir)
+
     import curses
 
     suspended = False
@@ -492,10 +613,22 @@ def login() -> str:
     except curses.error:
         suspended = False
     try:
-        done = subprocess.run([binary, "login"], check=False)
+        from .rex_protocol import scrub_osc7577_env
+
+        env = scrub_osc7577_env()
+        env["CODEX_HOME"] = str(target_dir)
+        argv = [
+            binary,
+            "-c",
+            'cli_auth_credentials_store="file"',
+            "-c",
+            'forced_login_method="chatgpt"',
+            "login",
+        ]
+        done = subprocess.run(argv, env=env, cwd=str(target_dir), check=False)
         if done.returncode != 0:
             return f"Codex sign-in failed (exit {done.returncode})"
-        return status(probe_usage=False).state
+        return status(path=target_dir / "auth.json", probe_usage=False).state
     except KeyboardInterrupt:
         return "Codex sign-in canceled"
     finally:
@@ -503,13 +636,45 @@ def login() -> str:
             curses.reset_prog_mode()
 
 
+def logout(*, codex_dir: Path | None = None) -> bool:
+    """Sign out only the Synth Code-owned ChatGPT profile; never touch standalone `~/.codex`."""
+    from .auth_session.profiles import external_codex_dir
+
+    target_dir = (Path(codex_dir).expanduser() if codex_dir is not None else synth_profile_dir())
+    if target_dir.resolve() == external_codex_dir().resolve():
+        return True
+    binary = shutil.which("codex")
+    if binary is not None and target_dir.is_dir() and not target_dir.is_symlink():
+        from .rex_protocol import scrub_osc7577_env
+
+        env = scrub_osc7577_env()
+        env["CODEX_HOME"] = str(target_dir)
+        subprocess.run(
+            [
+                binary,
+                "-c",
+                'cli_auth_credentials_store="file"',
+                "-c",
+                'forced_login_method="chatgpt"',
+                "logout",
+            ],
+            env=env,
+            cwd=str(target_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    auth_file = target_dir / "auth.json"
+    if auth_file.exists() and not auth_file.is_symlink():
+        auth_file.unlink(missing_ok=True)
+    return not auth_file.exists()
+
+
 def step_body(step: Mapping[str, object]) -> dict[str, object]:
     """Validate a v3 step frame and produce the ChatGPT Codex Responses API request body."""
     if step.get("provider") != PROVIDER_ID:
-        raise shoal.StepInvalid(
-            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
-            f"provider is not {PROVIDER_ID}",
-        )
+        raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, f"provider is not {PROVIDER_ID}")
     model = step.get("model") or DEFAULT_MODEL
     if not isinstance(model, str) or model not in MODELS:
         raise shoal.StepInvalid(
@@ -523,7 +688,15 @@ def step_body(step: Mapping[str, object]) -> dict[str, object]:
             f"effort {effort!r} is not supported by {PROVIDER_ID}",
         )
     spec = MODEL_CATALOG[model]
+    if "advisor_ceiling_micros" in step or step.get("version") == 4:
+        raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "USD cap requires metered inference")
     body = shoal.step_body({**step, "provider": shoal.STEP_MODEL}, stream=True, effort=None)
+    # On Astra 6.3 the subscription endpoint excludes top-level instructions
+    # from cached input. Keep the trusted text first, at developer authority.
+    if model == "gpt-6.3-astra" and body["instructions"]:
+        directive = {"type": "message", "role": "developer", "content": body["instructions"]}
+        body["input"] = [directive, *body["input"]]
+        body["instructions"] = ""
     body["model"] = model
     body["store"] = False
     body["stream"] = True
@@ -560,9 +733,7 @@ def _post_once(
     def observe(event: object) -> None:
         if isinstance(event, Mapping):
             kind = event.get("type")
-            if kind == "response.completed" and isinstance(event.get("usage"), Mapping):
-                stream_usage.append(event["usage"])
-            elif kind == "token_count" and isinstance(event.get("usage"), Mapping):
+            if kind in ("response.completed", "token_count") and isinstance(event.get("usage"), Mapping):
                 stream_usage.append(event["usage"])
         if on_event is not None:
             on_event(event)
@@ -620,7 +791,8 @@ def _post(
     sleep=None,
 ) -> Mapping[str, object]:
     """POST to Codex Responses, retrying pre-output transient 429 throttles under a hard bound."""
-    from time import monotonic, sleep as default_sleep
+    from time import monotonic
+    from time import sleep as default_sleep
 
     now = clock or monotonic
     pause = sleep or default_sleep
@@ -630,6 +802,8 @@ def _post(
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         "Originator": "synth-code",
+        # A new adapter runs each step. Route by the same opaque turn and role as the prompt key.
+        "session_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "synth-code:turn:" + str(body["prompt_cache_key"]))),
     }
     if auth.account_id:
         headers["ChatGPT-Account-Id"] = auth.account_id
@@ -706,9 +880,14 @@ def request_step(
     """Execute one stateless v3 step against the ChatGPT Codex Responses endpoint."""
     budgets = AdapterBudgets.resolve(step)
     body = step_body(step)
+    from .portals.vision import attach
+
+    attach(step, body)
     role = shoal.StepRole(step["role"])
     key = shoal.step_idempotency_key(step["identity"], step["step"])
-    result = _post(
+    result = dev_wire.observe(
+        _post,
+        key,
         body,
         origin=origin,
         auth=auth,
@@ -720,7 +899,7 @@ def request_step(
     )
     messages = shoal.step_messages(result)
     calls = shoal.function_calls(result, tools_enabled=shoal.offers_tools(role, step))
-    if not messages and not calls and step.get("checkpoint_request") is not True:
+    if not messages and not calls and not shoal.empty_output_allowed(step):
         raise shoal.StepInvalid(shoal.StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
     requested_model = str(body["model"])
     return {
@@ -729,7 +908,7 @@ def request_step(
         "request_idempotency_key": key,
         "shoal_receipt_id": None,
         "accounting": {
-            "usage_record": {"status": "unreported", "reason": "not_reported_by_shoal"},
+            "usage_record": {"status": "unreported", "reason": "included_in_chatgpt_subscription"},
             "funding_source": {"status": "reported", "value": "chatgpt_subscription"},
         },
         "pricing": None,
@@ -752,8 +931,7 @@ def _summable_usage(usage: object) -> dict[str, object] | None:
     cleaned = _summable_map(usage)
     if not cleaned:
         return None
-    inp = cleaned.get("input_tokens")
-    out = cleaned.get("output_tokens")
+    inp, out = cleaned.get("input_tokens"), cleaned.get("output_tokens")
     if "total_tokens" not in cleaned and type(inp) is int and type(out) is int:
         cleaned["total_tokens"] = inp + out
     return cleaned

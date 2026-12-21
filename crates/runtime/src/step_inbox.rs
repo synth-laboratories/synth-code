@@ -67,6 +67,11 @@ impl Drained {
     pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
+
+    /// The inbox events this step delivers.
+    pub(crate) fn events(&self) -> &[i64] {
+        &self.events
+    }
 }
 
 /// Whether `key.step` already has a journaled request (a resend: never drain).

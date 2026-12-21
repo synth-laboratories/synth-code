@@ -1,6 +1,9 @@
 """Local protocol transport and read-only inspection for SYN-6245."""
 
+import hashlib
+import json
 from collections import deque
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Condition, Lock, Thread
 from threading import Event as StopSignal
@@ -14,11 +17,66 @@ from .protocol import Event
 from .transport import CommandCapacity, Connection
 
 
+def _subagent_rows(nodes):
+    """Extract child rows from the existing snapshot without replaying past tool calls."""
+    for node in nodes or ():
+        if not isinstance(node, dict):
+            continue
+        try:
+            assignment = json.loads(node.get("assignment", ""))
+        except (TypeError, ValueError):
+            continue
+        if (not isinstance(assignment, list) or len(assignment) != 3
+                or assignment[1] != "subagent" or not isinstance(assignment[2], str)
+                or not isinstance(node.get("id"), str) or not isinstance(node.get("parent"), str)
+                or not isinstance(node.get("state"), str) or not isinstance(node.get("result") or "", str)):
+            continue
+        yield {"id": node["id"], "parent": node["parent"], "assignment": assignment[2],
+               "state": node["state"], "result": node.get("result")}
+
+
 class Rejected(ValueError):
     def __init__(self, message, *, refusal=None, fault=None):
         super().__init__(message)
         self.refusal = refusal
         self.fault = fault
+
+
+def previous_display_page(history, state):
+    """Seek over quiet checks without changing the inspection cursor or live feed."""
+    before = history.get("before")
+    if before is None or "previous_display_anchor" not in state:
+        return before
+    anchor = state["previous_display_anchor"]
+    if anchor is None:
+        return None
+    if type(anchor) is not int or not 0 < anchor < before:
+        raise ConnectionError("Invalid earlier transcript anchor")
+    return anchor + 1
+
+
+def _backfill_core(client, history, state=None):
+    """Recover context when background checks occupied the whole first page.
+
+    The subscription thread reads at the original cursor. Older pages are
+    display-only and must never replay approvals, tools or notifications.
+    """
+    pages = []
+    page = history
+    for _ in range(6):
+        # A page may end between a question and its answer. Include the question.
+        if any(row["kind"] == "input" and row.get("target") == "core"
+               for row in page.get("transcript", ())):
+            break
+        before = previous_display_page(page, state or {})
+        if before is None:
+            break
+        page, state = client.history_page(at=history["cursor"], before=before)
+        next_before = page.get("before")
+        if page["cursor"] != history["cursor"] or (next_before is not None and next_before >= before):
+            raise ConnectionError("Earlier transcript changed during reconnect")
+        pages.append(page)
+    return pages
 
 
 class Client:
@@ -36,6 +94,116 @@ class Client:
         self.edition = Edition.BETA
         self.terminal_policy = None
         self.capabilities = frozenset()
+        self._model_ui_picker = None
+        self._model_ui_picker_cursor = None
+        self._rate_limit_tracker = None
+
+    @property
+    def model_ui_picker(self):
+        return self._model_ui_picker
+
+    @model_ui_picker.setter
+    def model_ui_picker(self, value) -> None:
+        self._model_ui_picker = value
+        self._model_ui_picker_cursor = None
+
+    @property
+    def rate_limit_tracker(self):
+        return self._rate_limit_tracker
+
+    @rate_limit_tracker.setter
+    def rate_limit_tracker(self, value) -> None:
+        self._rate_limit_tracker = value
+
+    def ensure_model_picker(self, *, snapshot: dict | None = None):
+        """Return the session picker, reconciling a supplied runtime snapshot in place."""
+        from .model_ui import TuiModelPicker, UnifiedModelPicker
+
+        with self._lock:
+            existing = self._model_ui_picker
+            if isinstance(existing, TuiModelPicker):
+                existing = existing.picker
+            if isinstance(existing, UnifiedModelPicker) and snapshot is None:
+                return existing
+
+        supplied_snapshot = snapshot is not None
+        if snapshot is None:
+            runtime_snapshot = self.send("snapshot")
+            snapshot = runtime_snapshot if isinstance(runtime_snapshot, dict) else {}
+        picker = build_session_model_picker(self, snapshot=snapshot)
+        cursor = snapshot.get("cursor")
+        with self._lock:
+            existing = self._model_ui_picker
+            if isinstance(existing, TuiModelPicker):
+                existing = existing.picker
+            if isinstance(existing, UnifiedModelPicker):
+                if not supplied_snapshot:
+                    return existing
+                if (
+                    type(cursor) is int
+                    and self._model_ui_picker_cursor is not None
+                    and cursor < self._model_ui_picker_cursor
+                ):
+                    return existing
+                existing.reconcile_runtime_snapshot(picker)
+                picker = existing
+            else:
+                self._model_ui_picker = picker
+            if type(cursor) is int:
+                self._model_ui_picker_cursor = cursor
+            return picker
+
+    def ensure_rate_limit_tracker(
+        self,
+        *,
+        provider: str | None = None,
+        account_id: str | None = None,
+        workspace: str | None = None,
+    ):
+        """Return or lazily initialize the session-bound Core `RateLimitTracker`."""
+        from .model_ui import RateLimitScope, RateLimitTracker, TuiModelPicker, UnifiedModelPicker
+
+        with self._lock:
+            if isinstance(self._rate_limit_tracker, RateLimitTracker):
+                return self._rate_limit_tracker
+            eff_provider = provider
+            eff_account = account_id
+            picker = self._model_ui_picker
+            if isinstance(picker, TuiModelPicker):
+                picker = picker.picker
+            if isinstance(picker, UnifiedModelPicker) and "core" in picker.roles:
+                core_binding = picker.binding("core")
+                eff_provider = eff_provider or core_binding.provider_id
+                eff_account = eff_account or core_binding.account_id
+            scope = RateLimitScope(
+                provider=eff_provider or "inkling-2-mini",
+                account_id=eff_account,
+                workspace=workspace,
+                session=self.run,
+            )
+            tracker = RateLimitTracker(scope)
+            self._rate_limit_tracker = tracker
+            return tracker
+
+    def apply_model_selection(self, receipt) -> dict | None:
+        """Push a committed `UnifiedModelPicker` selection receipt to the live runtime."""
+        if self.viewer is not None:
+            raise ValueError("Changing models requires the owner terminal")
+        hook = getattr(self, "on_model_select", None)
+        if callable(hook):
+            hook(receipt)
+        target_effort = (
+            receipt.pending_effort.value
+            if receipt.pending_effort is not None
+            else (receipt.effort.value if receipt.effort is not None else None)
+        )
+        return self.send(
+            "set_model",
+            role=receipt.role,
+            provider=receipt.provider_id,
+            model=receipt.model_id,
+            effort=target_effort,
+        )
 
     def __enter__(self):
         return self
@@ -82,6 +250,58 @@ class Client:
             raise ValueError("Playbook read requires an agent name")
         return read_playbook_history(self.send("playbook", agent=agent))
 
+    def companion(self, action: str, **fields: object) -> dict:
+        """Use the owner-only paired session protocol on a negotiated connection."""
+        self._connection()
+        if self.viewer is not None or "side_angel_v1" not in self.capabilities:
+            raise Rejected("side_angel_unavailable")
+        return self.send("side_angel", request={"action": action, **fields})
+
+    def record_mcp_event(
+        self,
+        *,
+        server: str,
+        event_id: str,
+        method: str,
+        kind: str | None = None,
+        event_name: str | None = None,
+        subscription_id: str | None = None,
+        cursor: str | None = None,
+        truncated: bool | None = None,
+        resource_uri: str | None = None,
+        level: str | None = None,
+        summary: str | None = None,
+        payload: dict | None = None,
+        observed_at: int | None = None,
+    ) -> dict:
+        """Record a typed MCP server event into the run journal via ``mcp.event.record``."""
+        body: dict[str, object] = {
+            "server": server,
+            "event_id": event_id,
+            "method": method,
+        }
+        if kind is not None:
+            body["kind"] = kind
+        if event_name is not None:
+            body["event_name"] = event_name
+        if subscription_id is not None:
+            body["subscription_id"] = subscription_id
+        if cursor is not None:
+            body["cursor"] = cursor
+        if truncated is not None:
+            body["truncated"] = truncated
+        if resource_uri is not None:
+            body["resource_uri"] = resource_uri
+        if level is not None:
+            body["level"] = level
+        if summary is not None:
+            body["summary"] = summary
+        if payload is not None:
+            body["payload"] = payload
+        if observed_at is not None:
+            body["observed_at"] = observed_at
+        return self.send("mcp.event.record", **body)
+
     def _connection(self):
         with self._lock:
             if self._closed:
@@ -124,7 +344,8 @@ class Client:
             return self._transport
 
     def send(self, op, **fields):
-        timeout = {"turn": 910, "execute": 55}.get(op, 12)
+        # A busy journal can delay a live publisher's health acknowledgement.
+        timeout = {"turn": 910, "execute": 55, "source.health": 55}.get(op, 12)
         connection = self._connection()
         if op == "source.register" and "agent_ui_views" not in self.capabilities:
             fields.pop("views", None)
@@ -182,6 +403,8 @@ class Client:
         state = {
             "profile": snapshot.get("profile"),
             "side_activity": snapshot.get("side_activity"),
+            "automation": snapshot.get("automation"),
+            "nodes": list(_subagent_rows(snapshot.get("nodes"))),
             "open_tool_clocks": snapshot.get("open_tool_clocks"),
             "model_targets": snapshot.get("model_targets", ()),
             "workflow_event": snapshot.get("workflow_event"),
@@ -190,6 +413,8 @@ class Client:
             "sources": snapshot.get("sources", ()),
             "tool_pins": snapshot.get("tool_pins", ()),
         }
+        if "previous_display_anchor" in snapshot:
+            state["previous_display_anchor"] = snapshot["previous_display_anchor"]
         return {**history, "rows": rows, "transcript": transcript}, state
 
     def _hydrate_event(self, event, resolved=None):
@@ -330,6 +555,8 @@ class Subscription:
                     history, state = self._client.history_page()
                     if history["cursor"] < self._cursor:
                         raise ConnectionError(f"Transcript snapshot precedes #{self._cursor}")
+                    if self._source is None and self._client.viewer is None and history.get("before"):
+                        state["earlier"] = _backfill_core(self._client, history, state)
                     if not self._publish({"type": "history", "history": history, "state": state}):
                         return
                     self._cursor = history["cursor"]
@@ -433,6 +660,357 @@ class Subscription:
         return event
 
 
+def _infer_transport(provider: str | None, explicit: str | None = None):
+    from .model_capabilities import TransportKind
+
+    if explicit:
+        try:
+            return TransportKind(str(explicit))
+        except ValueError:
+            pass
+    return {
+        "inkling-2-mini": TransportKind.SHOAL_STEP_V3,
+        "synth": TransportKind.SHOAL_STEP_V3,
+        "chatgpt-subscription": TransportKind.CHATGPT_CODEX_RESPONSES,
+        "codex": TransportKind.CHATGPT_CODEX_RESPONSES,
+        "openai": TransportKind.OPENAI_RESPONSES,
+        "openai-responses": TransportKind.OPENAI_RESPONSES,
+        "openai-chat": TransportKind.OPENAI_CHAT_COMPLETIONS,
+    }.get((provider or "").strip().lower(), TransportKind.CUSTOM)
+
+
+def _session_role_label(role: str) -> str:
+    return {
+        "core": "Core",
+        "side": "Side",
+        "advisor": "Advisor",
+        "manager": "Manager",
+        "visualizer": "Visualizer",
+    }.get(role, role)
+
+
+def _parse_catalog_efforts(raw) -> tuple | None:
+    from .model_catalog import ReasoningEffort as CatalogEffort
+
+    if not raw:
+        return None
+    parsed = []
+    for item in raw:
+        try:
+            parsed.append(item if isinstance(item, CatalogEffort) else CatalogEffort(str(item).strip().lower()))
+        except ValueError:
+            continue
+    return tuple(parsed) if parsed else None
+
+
+def _parse_service_tiers(raw) -> tuple | None:
+    from .model_catalog import ServiceTier
+
+    if not raw:
+        return None
+    parsed = []
+    for item in raw:
+        try:
+            parsed.append(item if isinstance(item, ServiceTier) else ServiceTier(str(item).strip().lower()))
+        except ValueError:
+            continue
+    return tuple(parsed) if parsed else None
+
+
+def _session_catalog_entry(
+    provider: str,
+    model_id: str,
+    *,
+    is_default: bool,
+    grant_scope: str,
+    fallback_efforts,
+    fallback_tiers,
+    dispatch_refusal: tuple[str, str] | None = None,
+):
+    from dataclasses import replace
+
+    from .model_capabilities import documented_capability, documented_catalog_entry
+    from .model_catalog import (
+        AvailabilityReason,
+        CatalogOrigin,
+        CommercialMetadata,
+        EffortSupport,
+        FeatureSupport,
+        FundingSource,
+        Modality,
+        ModalitySupport,
+        ModelCatalogEntry,
+        ModelIdentity,
+        ModelLifecycle,
+        ModelLimits,
+        PickerVisibility,
+        ServiceTier,
+        ServiceTierSupport,
+        SupportState,
+    )
+
+    if documented_capability(model_id) is not None:
+        entry = documented_catalog_entry(model_id)
+        if entry.identity.provider_id != provider:
+            entry = replace(
+                entry,
+                identity=ModelIdentity(
+                    provider_id=provider,
+                    model_id=model_id,
+                    snapshot_id=entry.identity.snapshot_id,
+                ),
+            )
+        if (
+            is_default
+            and not entry.visibility.default
+            and entry.visibility.lifecycle is not ModelLifecycle.SHUT_DOWN
+        ):
+            entry = replace(entry, visibility=replace(entry.visibility, default=True))
+        if entry.efforts.supported is None and fallback_efforts:
+            entry = replace(
+                entry,
+                efforts=EffortSupport(
+                    supported=fallback_efforts,
+                    default=entry.efforts.default or fallback_efforts[0],
+                    rejected=entry.efforts.rejected,
+                ),
+            )
+    else:
+        tiers = fallback_tiers or (ServiceTier.STANDARD,)
+        efforts = EffortSupport(
+            supported=fallback_efforts,
+            default=fallback_efforts[0] if fallback_efforts else None,
+        )
+        funding = (
+            FundingSource.CHATGPT_SUBSCRIPTION
+            if provider in ("chatgpt-subscription", "codex")
+            else FundingSource.SYNTH_ALLOWANCE
+        )
+        entry = ModelCatalogEntry(
+            identity=ModelIdentity(provider_id=provider, model_id=model_id),
+            display_name=model_id,
+            description=None,
+            visibility=PickerVisibility(hidden=False, default=is_default, lifecycle=ModelLifecycle.ACTIVE),
+            efforts=efforts,
+            service_tiers=ServiceTierSupport(supported=tiers, default=tiers[0]),
+            modalities=ModalitySupport(inputs=(Modality.TEXT,), outputs=(Modality.TEXT,)),
+            features=FeatureSupport(streaming=SupportState.SUPPORTED, tool_calling=SupportState.SUPPORTED),
+            limits=ModelLimits(),
+            commercial=CommercialMetadata(funding_source=funding),
+        )
+    if dispatch_refusal is not None:
+        code, reason = dispatch_refusal
+        availability = (
+            AvailabilityReason.SHUT_DOWN if code == "model_not_shut_down"
+            else AvailabilityReason.UNAVAILABLE
+        )
+        return entry.with_runtime_authorization(
+            authorized=False, availability=availability, origin=CatalogOrigin.LIVE,
+            reason_detail=reason,
+        )
+    return entry.with_runtime_authorization(
+        authorized=True, availability=AvailabilityReason.AVAILABLE, origin=CatalogOrigin.LIVE,
+        grant_scope=grant_scope,
+    )
+
+
+def build_session_model_picker(client, *, snapshot: dict | None = None):
+    """Build a session-scoped `UnifiedModelPicker` from live targets, provider, and transport."""
+    from .core_eligibility import projected_core_refusal
+    from .model_capabilities import (
+        AdapterSupport,
+        RoleModelPermissions,
+        documented_capability,
+    )
+    from .model_catalog import (
+        CatalogFreshness,
+        CatalogOrigin,
+        CatalogScope,
+        Modality,
+        ModelListResponse,
+        ReasoningEffort as CatalogEffort,
+        ServiceTier,
+        SupportState,
+    )
+    from .model_ui import PickerError, PickerRoleKind, RoleRouteConfig, UnifiedModelPicker
+    from .subscriptions import tier_label
+
+    if snapshot is None:
+        raw_snapshot = client.send("snapshot") if callable(getattr(client, "send", None)) else {}
+        snapshot = raw_snapshot if isinstance(raw_snapshot, dict) else {}
+    profile = snapshot.get("profile") if isinstance(snapshot.get("profile"), dict) else {}
+    raw_targets = [
+        row
+        for row in (snapshot.get("model_targets") or ())
+        if isinstance(row, dict) and row.get("role")
+    ]
+    if not raw_targets:
+        core_provider = profile.get("core") or "inkling-2-mini"
+        raw_targets = [{"role": "core", "provider": core_provider, "model": None}]
+
+    seen_roles: set[str] = set()
+    targets: list[dict] = []
+    for row in raw_targets:
+        role = str(row["role"])
+        if role not in seen_roles:
+            seen_roles.add(role)
+            targets.append(row)
+
+    history = snapshot.get("history") if isinstance(snapshot.get("history"), dict) else None
+    run_id = str(getattr(client, "run", "local") or "local")
+    workspace_id = str(snapshot.get("workspace") or getattr(client, "state", "local"))
+    default_codex_efforts = (CatalogEffort.LOW, CatalogEffort.MEDIUM, CatalogEffort.HIGH)
+
+    routes: list[RoleRouteConfig] = []
+    target_meta: list[tuple[dict, str, tuple | None, tuple]] = []
+    for row in targets:
+        role = str(row["role"])
+        provider = str(row.get("provider") or profile.get(role) or "inkling-2-mini")
+        model_id = str(row["model"]) if row.get("model") else None
+        transport = _infer_transport(provider, row.get("transport"))
+        doc = documented_capability(model_id) if model_id else None
+
+        efforts = _parse_catalog_efforts(row.get("supported_efforts"))
+        if efforts is None and doc is not None:
+            efforts = doc.harness_picker_efforts or doc.documented_efforts
+        if efforts is None and (row.get("effort") is not None or provider in ("chatgpt-subscription", "codex")):
+            efforts = default_codex_efforts
+
+        tiers = _parse_service_tiers(row.get("supported_tiers"))
+        if tiers is None and doc is not None and doc.harness_tiers:
+            tiers = doc.harness_tiers
+        if tiers is None:
+            tiers = (ServiceTier.STANDARD, ServiceTier.FAST)
+
+        raw_cache = row.get("cache_preserving_effort_change")
+        try:
+            cache_safe = (
+                raw_cache
+                if isinstance(raw_cache, SupportState)
+                else (SupportState(str(raw_cache)) if raw_cache is not None else SupportState.UNKNOWN)
+            )
+        except ValueError:
+            cache_safe = SupportState.UNKNOWN
+
+        if "has_history" in row:
+            has_history = bool(row["has_history"])
+        elif history is not None:
+            has_history = bool(history.get("cursor") or history.get("transcript"))
+        elif "cursor" in snapshot:
+            has_history = bool(snapshot["cursor"])
+        else:
+            has_history = bool(model_id)
+
+        adapter = AdapterSupport(
+            transport=transport,
+            supported_efforts=efforts,
+            supported_tiers=tiers,
+            supported_modalities=(Modality.TEXT,),
+            streaming=SupportState.SUPPORTED,
+            tool_calling=SupportState.SUPPORTED,
+            cache_preserving_effort_change=cache_safe,
+        )
+        routes.append(
+            RoleRouteConfig(
+                role=role,
+                role_kind=PickerRoleKind.CORE if role == "core" else PickerRoleKind.SIDE_AGENT,
+                target_label=_session_role_label(role),
+                harness="synth-core" if role == "core" else f"synth-side-{role}",
+                transport=transport,
+                adapter_support=adapter,
+                role_permissions=RoleModelPermissions(role=role),
+                has_history=has_history,
+            )
+        )
+        target_meta.append((row, provider, efforts, tiers))
+
+    picker = UnifiedModelPicker(routes)
+    observed_at = datetime.now(UTC).isoformat()
+    for row, provider, efforts, tiers in target_meta:
+        role = str(row["role"])
+        model_id = str(row["model"]) if row.get("model") else None
+        candidates: list[str] = []
+        if model_id:
+            candidates.append(model_id)
+        for extra in row.get("supported_model_ids") or ():
+            extra_id = str(extra)
+            if extra_id and extra_id not in candidates:
+                candidates.append(extra_id)
+        if not candidates:
+            continue
+        grant_scope = f"session:{run_id}"
+        refusal = projected_core_refusal(row)
+        check = row.get("dispatch_refusal")
+        if refusal is None and role == "core" and isinstance(check, str):
+            refusal = (check, "Model unavailable")
+        entries = tuple(
+            _session_catalog_entry(
+                provider,
+                mid,
+                is_default=(mid == model_id),
+                grant_scope=grant_scope,
+                fallback_efforts=efforts,
+                fallback_tiers=tiers,
+                dispatch_refusal=refusal if mid == model_id else None,
+            )
+            for mid in candidates
+        )
+        target_revision = hashlib.sha256(
+            json.dumps(row, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        catalog = ModelListResponse(
+            scope=CatalogScope(
+                provider=provider,
+                account=str(row.get("account_id") or run_id),
+                workspace=workspace_id,
+                session=run_id,
+                role=role,
+            ),
+            revision=f"session-{run_id}-{role}-{target_revision}",
+            freshness=CatalogFreshness.FRESH,
+            origin=CatalogOrigin.LIVE,
+            models=entries,
+            total_count=len(entries),
+            observed_at=observed_at,
+        )
+        picker.apply_catalog(role, catalog)
+        if model_id and refusal is not None:
+            picker.observe_unavailable_target(
+                role,
+                model_id=model_id,
+                effort=row.get("effort"),
+                service_tier=tier_label(row.get("service_tier"), {}),
+            )
+        elif model_id:
+            try:
+                picker.select(
+                    role,
+                    provider_id=provider,
+                    model_id=model_id,
+                    effort=row.get("effort"),
+                    service_tier=tier_label(row.get("service_tier"), {}),
+                )
+            except PickerError:
+                try:
+                    picker.select(role, provider_id=provider, model_id=model_id)
+                except PickerError:
+                    pass
+    return picker
+
+
 def bound_workspace(client: Client) -> Path:
     """Resolve the journal's workspace through the owning daemon."""
     return Path(client.send("describe")["target"])
+
+
+class DesktopPanelClient(Client):
+    """Keep the Mac panel grant scoped to this owner pipe, including reconnects."""
+
+    def send(self, op, **fields):
+        if op == "submit_input" and fields.get("target") == "core" and self.viewer is None:
+            from .view import desktop_panels_enabled
+
+            self._connection()
+            if "mac_panel_host" in self.capabilities and self.run.startswith("code-"):
+                super().send("mac_panel_host", enabled=desktop_panels_enabled(self.state, self.run))
+        return super().send(op, **fields)

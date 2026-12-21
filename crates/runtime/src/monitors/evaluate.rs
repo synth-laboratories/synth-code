@@ -97,6 +97,9 @@ pub(crate) struct MonitorState {
     /// pair count, failure reason) revise the existing occurrence instead of re-firing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_fired_comparison_key: Option<String>,
+    /// Whether the currently observed stale episode has already notified its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_episode_notified: Option<bool>,
     /// Monotonic count of source or condition baseline resets applied via `monitor_update`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub(crate) spec_revision: u64,
@@ -110,6 +113,9 @@ pub(crate) struct MonitorState {
     /// Bounded retry/backoff state after probe observation errors; cleared on success or re-approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) probe_retry: Option<ProbeRetryState>,
+    /// Latest file observation refusal, exposed by monitor_list until a successful read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_refusal: Option<String>,
 }
 
 const fn is_zero_u64(value: &u64) -> bool {
@@ -266,13 +272,18 @@ pub(crate) fn evaluate(monitor: &Monitor, state: &MonitorState, observation: &Ob
     if panel_stall && matches!(observation.status, SourceStatus::Finished | SourceStatus::Failed) {
         return MonitorVerdict::Hold;
     }
+    // Stale uses a separately persisted episode latch. A fresh observation can rearm
+    // it even if the producer later returns to the same digest.
+    if matches!(spec.condition, Condition::Stale { .. }) {
+        return MonitorVerdict::Fire { snapshot: observation.clone() };
+    }
     // A level (`!is_edge`) stays true on an unchanged source, and every fire is itself a journal
     // commit, so an on-commit level that does not expire on fire refires on every pass. Each level
     // fires once per digest. This closes the class: threshold stormed 131 times on a settled Craftax
     // digest, and dspy-live-1209d's Advisor `failed` monitor (`run_end`) fired 128 times at one
     // digest, filled the run's input queue and wedged its ticker.
     let dedup_on_commit = matches!(spec.every, super::model::Every::OnCommit) && !spec.condition.is_edge();
-    let dedup_probe = matches!(spec.source, Source::Probe { .. })
+    let dedup_polled = matches!(spec.source, Source::Probe { .. } | Source::File { .. })
         && matches!(
             spec.condition,
             Condition::Threshold { .. }
@@ -287,7 +298,7 @@ pub(crate) fn evaluate(monitor: &Monitor, state: &MonitorState, observation: &Ob
         // Legacy rows serialized before `last_fired_comparison_key` keep digest deduplication on reopen.
         None => state.last_fired_digest.as_deref() == Some(observation.digest.as_str()),
     };
-    if (dedup_on_commit || dedup_probe) && same_decision {
+    if (dedup_on_commit || dedup_polled) && same_decision {
         return MonitorVerdict::Hold;
     }
     MonitorVerdict::Fire { snapshot: observation.clone() }
@@ -315,6 +326,13 @@ pub(crate) fn advance(
     } else {
         state.last_fired_comparison_key.clone()
     };
+    let stale_episode_notified = match &monitor.spec.condition {
+        Condition::Stale { after_ms } => Some(
+            holds(&monitor.spec.condition, state, observation, observed_at)
+                && (fired || stale_episode_notified(state, *after_ms)),
+        ),
+        _ => None,
+    };
     MonitorState {
         last: Some(Seen {
             at_ms: observed_at,
@@ -332,11 +350,13 @@ pub(crate) fn advance(
             state.last_fired_digest.clone()
         },
         last_fired_comparison_key: next_comparison_key,
+        stale_episode_notified,
         spec_revision: state.spec_revision,
         edit_cause_seq: if !fired && pending_since_ms.is_some() { state.edit_cause_seq } else { None },
         fire_count: state.fire_count + u64::from(fired),
         latest_occurrence: state.latest_occurrence.clone(),
         probe_retry: None,
+        file_refusal: None,
     }
 }
 
@@ -395,11 +415,32 @@ pub(crate) fn expired(monitor: &Monitor, state: &MonitorState, observed_at: u64)
 /// When the current pending episode started, or `None` if nothing is pending.
 fn pending_since(monitor: &Monitor, state: &MonitorState, observation: &Observation, observed_at: u64) -> Option<u64> {
     let condition = &monitor.spec.condition;
+    if let Condition::Stale { after_ms } = condition
+        && stale_episode_notified(state, *after_ms)
+    {
+        return None;
+    }
     if holds(condition, state, observation, observed_at) {
         return Some(state.pending_since_ms.unwrap_or(observed_at));
     }
     // An edge stays pending through debounce/cooldown; a level must keep holding.
     if condition.is_edge() { state.pending_since_ms } else { None }
+}
+
+/// Recover the latch for legacy rows from the most recent successful observation
+/// and recorded fire. Diagnostic timestamps remain intact when the latch rearms.
+fn stale_episode_notified(state: &MonitorState, after_ms: u64) -> bool {
+    if let Some(notified) = state.stale_episode_notified {
+        return notified;
+    }
+    let (Some(fired_at), Some(last)) = (state.last_fired_ms, state.last.as_ref()) else {
+        return false;
+    };
+    if let Some(changed_at) = last.changed_at_ms {
+        return last.at_ms >= fired_at
+            && fired_at.checked_sub(changed_at).is_some_and(|age| age >= after_ms);
+    }
+    state.last_fired_digest.as_deref() == Some(last.digest.as_str())
 }
 
 /// Whether the raw condition holds for this observation. Bounded: one map lookup.

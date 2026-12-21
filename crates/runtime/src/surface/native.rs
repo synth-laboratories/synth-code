@@ -29,6 +29,7 @@ pub(crate) const WORKSPACE_EVALUATION_FAILED: &str = "workspace.evaluation.faile
 /// lane:bridge: the built-in dialect (and plugin) of [`WORKSPACE_EVALUATION`]; its first fact
 /// registers `native-workspace`, the source the evaluation's Glyph stream is also named.
 pub(crate) const WORKSPACE_DIALECT: &str = "workspace";
+pub(crate) const RESEARCH_SCORES: &str = "native-research-scores";
 pub(crate) const WORKSPACE_SCORE_SOURCE: &str = "native-workspace-scores";
 /// Dialect registered in `surface_sources` for accepted `script_launch` Glyph streams.
 pub(crate) const SCRIPT_LAUNCH_DIALECT: &str = "glyph-script-launch";
@@ -54,9 +55,32 @@ pub(crate) fn registration_wakes(payload: &str) -> Result<bool> {
     }
     let registered: Registered<'_> =
         serde_json::from_str(payload).context("wake_signal_source_registered_payload_invalid")?;
-    Ok(registered.source == WORKSPACE_SCORE_SOURCE
+    Ok(registered.source == RESEARCH_SCORES || registered.source == WORKSPACE_SCORE_SOURCE
         || !is_native_source(&registered.source)
         || LAUNCH_DIALECTS.iter().any(|dialect| registered.source.strip_prefix("native-") == Some(*dialect)))
+}
+
+/// One live view per run. Its current point and best value always share a metric and seed set.
+pub(crate) fn research_score(
+    tx: &Transaction<'_>, run: &str, seq: i64, grade: &crate::grade_record::Measurement,
+    count: i64, best: f64,
+) -> Result<()> {
+    let id = format!("measurement-{seq}");
+    let name = grade.metric.chars().filter(|c| !c.is_control()).take(32).collect::<String>();
+    let state = serde_json::json!({
+        "run":run, "status":"running", "planned":count, "ended":count, "judged":count,
+        "queued":0, "running":0, "metrics":[
+            {"name":format!("Latest {name}"),"value":grade.value},
+            {"name":format!("Best {name}"),"value":best},
+            {"name":"Seeds","value":grade.seeds.len()},
+            {"name":"Measurement seq","value":seq}
+        ]
+    });
+    record_native(tx, run, &Registration::research_scores()?, NativeFact {
+        cause: seq, id: &id, kind: "state", payload: state, actor: ActorRef::Engine,
+        cause_ref: CauseRef::System("native_domain_fact"), turn: None,
+    })?;
+    Ok(())
 }
 
 pub(crate) fn record_workspace_score(

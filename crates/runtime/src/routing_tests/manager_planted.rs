@@ -59,7 +59,7 @@ async fn failing_call(h: &Harness, turn: &'static str, reservation: i64, tool_id
                 tool_id: tool_id.clone(), tool_kind: "command".into(), target: "cargo test -p net".into(),
                 actions: Vec::new(), parent_tool_id: None, outcome, exit_code,
                 duration_ms: exit_code.map(|_| 5), preview: Vec::new(), omitted_lines: 0,
-                touched: Vec::new(), inferred: false,
+                touched: Vec::new(), inferred: false, replaced_by: None, path: None,
             };
             facts.adapter_update(crate::turn_facts::AdapterFact::ToolStarted(call(None, None)))?;
             facts.adapter_update(crate::turn_facts::AdapterFact::ToolFinished(call(Some(ToolOutcome::Failed), Some(LOOP_EXIT))))?;
@@ -246,6 +246,14 @@ fn planted_budget_near_limit_one_steer_and_one_threshold_fact() -> Result<()> {
         assert_eq!(steers(&h.reader)?, 1);
         let facts = count(&h.reader, &format!("SELECT count(*) FROM events WHERE run=? AND kind='{BUDGET_THRESHOLD}'"))?;
         assert_eq!(facts, 1, "budget.threshold not journaled once");
+        // The steer queued one Core wake (`wakes::core_manager`); Core's turn is outside this
+        // budget check, so withdraw it before the unchanged-state heartbeat.
+        h.journal.transact(|db| {
+            let tx = db.transaction()?;
+            crate::input_queue::supersede_queued_wakes(&tx, RUN, "core", wakes::core_manager::KEY)?;
+            tx.commit()?;
+            Ok(())
+        }).await?;
         // Still over: the state is unchanged, so the next heartbeat neither steers nor re-journals.
         wakes::ticker::pass(&h.journal, 260_000).await?;
         let fired = wakes::ticker::pass(&h.journal, 380_000).await?;

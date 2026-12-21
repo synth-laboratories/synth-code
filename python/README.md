@@ -1,11 +1,14 @@
 # Synth Code
 
+**Build** `0.0.6`
+
 Synth Code is a terminal coding agent for researchers backed by a Rust/Temper runtime that owns turns, tool calls, approvals, monitors, and the durable journal. Core and side agents (**Manager**, **Advisor**, and **Visualizer**) wait for your approval before making writes or paid launches.
 
 - **Providers and default-on side agents:** Inkling runs via Synth (`/login synth`) and GPT runs via your ChatGPT sign-in (`/login codex`). Side agents are **on by default** and use Inkling through your Synth plan. Use `/providers set codex side` to route side agents through ChatGPT, `/model` to select a model, or `synth-code side-agents off` to disable side agents.
-- **Glyph visual views:** Responsive terminal views (targeting `synth-glyph` 0.0.5) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
-- **Rex Lua pane controls:** Opt-in pane navigation and layouts via `synth-code rex setup` (macOS desktop status and resume), constrained to read-only bridge actions.
-- **Bundled plugin packs:** `harbor`, `hillclimb`, `containers`, `jobs`, `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai` (alongside `core`, `glyph`, and `subagents`).
+- **Glyph visual views:** Responsive terminal views (via `synth-glyph`) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
+- **Rex Lua pane controls:** Opt-in pane navigation and layouts via `synth-code rex setup` and `synth-code rex doctor` (macOS desktop status and resume), constrained to read-only bridge actions.
+- **macOS Desktop companion** connects a separately installed Mac app and floating Pill to the same local runtime as the terminal. Manager can delegate work to Advisor and Visualizer. The terminal works independently.
+- **Bundled plugin packs** include `harbor`, `hillclimb`, `containers`, `jobs`, `econ`, `pressure`, `tanha`, `tracepress`, `dspy`, `gepa-ai`, `core`, `glyph`, and `subagents`.
 - **Approved Python jobs:** Core can propose DSPy and gepa-ai jobs as confined scripts. Approval binds the exact script and inputs by SHA-256.
 - **Research records, memory, and walkthroughs:** Cross-session research records, structured finished-result walkthroughs, local memory (`synth-code memory`, `pressure`, `tanha`), saved review workflows (`synth-code review-workflow`), local resource review (pause and dispute), and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`).
 - **MCP server and host:** Connect external MCP servers such as Linear (with sandboxed read-only `mcp_run` chaining), drive a workspace session over stdio with `synth-code mcp serve`, inspect Glyph Studio panels as the workspace owner, or run a standalone side-agent MCP session with `synth-code --run review-draft serve-mcp`.
@@ -13,11 +16,19 @@ Synth Code is a terminal coding agent for researchers backed by a Rust/Temper ru
 
 ## Install
 
-Synth Code needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Wheels are published for macOS 15 or later on Apple Silicon and for Linux x86_64 with glibc 2.39 or later.
+Synth Code needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Wheels are published for Apple Silicon (arm64) on macOS 15 or later and for Linux x86_64 with glibc 2.39 or later (Ubuntu 24.04 or later).
 
 ```sh
 uv tool install synth-code
 ```
+
+This installs the `synth-code` CLI and the `synth-code-daemon` background runtime launcher. Or use the hosted bootstrap installer:
+
+```sh
+curl -fsSL https://www.usesynth.ai/synth-code/install.sh | sh
+```
+
+Ensure `$(uv tool dir --bin)` is on your `PATH` (run `uv tool update-shell` if needed) so external hosts such as Rex and MCP clients can launch `synth-code`.
 
 ## Sign in
 
@@ -47,8 +58,8 @@ Shoal may retain usage metadata. Synth Code saves run history locally.
 
 ## More
 
-- [Documentation](https://usesynth.ai/docs/synth-code/install)
-
+- [Website](https://www.usesynth.ai/synth-code)
+- [Documentation](https://www.usesynth.ai/docs/synth-code/install)
 - [Rex setup](https://github.com/synth-laboratories/synth-code/blob/main/docs/CUSTOMIZE.md#rex-lua-setup)
 - [Customize](https://github.com/synth-laboratories/synth-code/blob/main/docs/CUSTOMIZE.md)
 - [Install](https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md)

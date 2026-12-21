@@ -171,6 +171,59 @@ fn history_snapshot_uses_a_bounded_display_window_and_preserves_old_open_tool() 
 }
 
 #[test]
+fn conversation_seek_reaches_a_side_message_across_idle_wakes() -> Result<()> {
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    start(&mut db)?;
+    let tx = db.transaction()?;
+    let payload = json!({"from":"Trial","to":"manager","mode":"queue","summary":"Hold."});
+    let delivered = fact(&tx, "agent.message", &payload)?;
+    for _ in 0..250 {
+        fact(&tx, "wake.fired", json!({"role":"manager"}))?;
+    }
+    let newer = fact(&tx, "agent.message", &payload)?;
+    tx.commit()?;
+    let at = Some(newer - 1);
+    let page = crate::history::reply(&db, RUN, at, None)?.into_wire()?;
+    assert_eq!(page["previous_display_anchor"], delivered);
+    let past = crate::history::reply(&db, RUN, at, Some(delivered + 1))?.into_wire()?;
+    assert!(past["previous_display_anchor"].is_null());
+    assert_eq!(past["history"]["transcript"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn conversation_seek_preserves_event_pages_and_pinned_cursor() -> Result<()> {
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    start(&mut db)?;
+    let tx = db.transaction()?;
+    let question = fact(
+        &tx,
+        "input.received",
+        json!({"id":"first","target":"core","parts":[{"type":"text","text":"Why?"}]}),
+    )?;
+    for _ in 0..250 {
+        fact(&tx, "wake.fired", json!({"role":"manager"}))?;
+    }
+    let latest = fact(
+        &tx,
+        "input.received",
+        json!({"id":"next","target":"core","parts":[{"type":"text","text":"More?"}]}),
+    )?;
+    tx.commit()?;
+    let at = Some(latest - 1);
+    let page = crate::history::reply(&db, RUN, at, None)?.into_wire()?;
+    assert_eq!(page["previous_display_anchor"], question);
+    assert_eq!(page["history"]["transcript"], json!([]));
+    assert_eq!(page["history"]["before"], latest - 100);
+    let raw = crate::history::snapshot(&db, RUN, at, Some(latest - 100))?;
+    assert_eq!(raw.rows.len(), 100);
+    let earlier = crate::history::reply(&db, RUN, at, Some(question + 1))?.into_wire()?;
+    assert!(earlier["previous_display_anchor"].is_null());
+    assert_eq!(earlier["history"]["transcript"][0]["seq"], question);
+    Ok(())
+}
+
+#[test]
 fn history_displays_queued_and_applied_settings() -> Result<()> {
     use crate::settings_boundary::{SETTINGS_APPLIED, SETTINGS_QUEUED};
     let mut db = initialize(Connection::open_in_memory()?)?;

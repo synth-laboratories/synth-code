@@ -92,9 +92,16 @@ def attach_source(
 ) -> None:
     if (turn is None) != (tool_id is None):
         raise ValueError("Source launch pins require both --turn and --tool-id")
+    from synth_code.edition import BUILD_EDITION, Edition
+    from synth_code_plugins._sdk.backend_environment import INLINE_APPROVAL_PACKS
+
     from . import downloaded_packs
     from .extension_downloads import DownloadRefused
+    from .plugin_commands import InlineApproval
 
+    approval = None
+    if plugin in INLINE_APPROVAL_PACKS and (BUILD_EDITION is Edition.PUBLIC or plugin == "gepa-ai"):
+        approval = InlineApproval(client, plugin)
     if plugin in downloaded_packs.CATALOG:
         if client.viewer is not None:
             raise DownloadRefused("pack_owner_required", "Downloaded pack sources require the owner")
@@ -106,24 +113,13 @@ def attach_source(
     else:
         available = packs(include={plugin})
     if plugin not in available:
-        from synth_code.edition import BUILD_EDITION, Edition
-
-        if BUILD_EDITION is Edition.PUBLIC:
+        if BUILD_EDITION is Edition.PUBLIC or plugin == "econ":
             from synth_code_plugins._sdk.backend_environment import PUBLIC_PACKS
             from synth_code_plugins._sdk.backend_process import BackendRefused
 
             if plugin in PUBLIC_PACKS:
                 raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
         raise ValueError(f"Unknown bundled pack {plugin}")
-    from synth_code.edition import BUILD_EDITION, Edition
-    from synth_code_plugins._sdk.backend_environment import INLINE_APPROVAL_PACKS
-
-    if BUILD_EDITION is Edition.PUBLIC and plugin in INLINE_APPROVAL_PACKS:
-        from .plugin_commands import inline_pack_status
-        from synth_code_plugins._sdk.backend_process import BackendRefused
-
-        if not inline_pack_status(client, plugin)["enabled"]:
-            raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
     pack = available[plugin]
     if source_spec is not None:
         manifest = pack.manifest
@@ -172,6 +168,8 @@ def attach_source(
         else None
     )
     with _stop_signals(), _feed_claim(client, source):
+        if approval is not None:
+            approval.require_current()
         glyph_path = _glyph_producer_path(pack.manifest, endpoint, journal_projection)
         if glyph_path is not None:
             register_glyph_source(client, source, glyph_path)
@@ -184,7 +182,10 @@ def attach_source(
             if endpoint.startswith(JOB_REFERENCE):
                 adapter = live_feed(client, endpoint)
                 endpoint = None
-        publish(client, pack, source, endpoint, adapter, anchor=anchor)
+        if approval is None:
+            publish(client, pack, source, endpoint, adapter, anchor=anchor)
+        else:
+            publish(client, pack, source, endpoint, adapter, anchor=anchor, require_enabled=approval.require_current)
 
 
 def _glyph_producer_path(manifest, endpoint, journal_projection):

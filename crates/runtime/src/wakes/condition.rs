@@ -53,6 +53,13 @@ pub(crate) enum SignalSource {
     GlyphSourceRegistered,
     /// `glyph:<stream>[/kind]` // lane:glyph
     Glyph { stream: String, kind: Option<crate::glyph_bridge::Kind> }, // lane:glyph
+    /// `mcp:<server>[/<kind>|/event:<event_name>|/<event_name>]`
+    McpEvent {
+        server: String,
+        kind: Option<crate::mcp_bridge::events::McpEventKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_name: Option<String>,
+    },
 }
 
 impl SignalSource {
@@ -70,6 +77,7 @@ impl SignalSource {
             Self::ApprovalPending { .. } => "approval.requested",
             Self::GlyphSourceRegistered => crate::glyph_bridge::REGISTERED_KIND,
             Self::Glyph { .. } => crate::glyph_bridge::EVENT_KIND, // lane:glyph
+            Self::McpEvent { .. } => crate::mcp_bridge::events::EVENT_KIND,
         }
     }
 
@@ -78,8 +86,10 @@ impl SignalSource {
         match self {
             Self::GradeRecorded => GRADE_KINDS,
             Self::TurnSettled { .. } => &["turn.finished"],
-            Self::JobFinished => &["job.finished"],
-            Self::JobFailed => &["job.failed"],
+            // Approved evaluations settle as native facts. Match their original
+            // sequence rather than creating a second completion or failure event.
+            Self::JobFinished => &["job.finished", crate::surface::native::WORKSPACE_EVALUATION],
+            Self::JobFailed => &["job.failed", crate::surface::native::WORKSPACE_EVALUATION_FAILED],
             Self::SourceRegistered | Self::MonitorableSource => &["source.registered"],
             Self::PairedEvidence | Self::PairedException => &["glyph.paired_evidence"],
             Self::PanelStale => &["panel.stale"],
@@ -87,6 +97,7 @@ impl SignalSource {
             Self::ApprovalPending { .. } => &["approval.requested", crate::turn_steps::TOOL_APPROVAL_PENDING], // lane:evals4
             Self::GlyphSourceRegistered => &[crate::glyph_bridge::REGISTERED_KIND],
             Self::Glyph { .. } => &[crate::glyph_bridge::EVENT_KIND], // lane:glyph
+            Self::McpEvent { .. } => &[crate::mcp_bridge::events::EVENT_KIND],
         }
     }
 
@@ -109,6 +120,9 @@ impl SignalSource {
                 asked.role.as_deref().or(asked.target.as_deref()).or(turn_role) == Some(role.as_str())
             }
             Self::Glyph { stream, kind } => crate::glyph_bridge::signal_matches(payload, stream, *kind)?, // lane:glyph
+            Self::McpEvent { server, kind, event_name } => {
+                crate::mcp_bridge::events::signal_matches(payload, server, *kind, event_name.as_deref())?
+            }
             Self::SourceRegistered | Self::MonitorableSource => crate::surface::native::registration_wakes(payload)?, // lane:pbdigest
             Self::PairedException => {
                 #[derive(Deserialize)]

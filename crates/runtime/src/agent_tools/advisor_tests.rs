@@ -304,3 +304,52 @@ fn glyph_summarize_lists_active_mounted_panels_sorted_bounded_and_run_scoped() -
     assert_eq!(capped["mounted_panels"].as_array().map(Vec::len), Some(SIDE_PANELS_LIVE_MAX));
     Ok(())
 }
+
+#[test]
+fn bridge_discovery_is_run_scoped_and_hides_endpoints() -> Result<()> {
+    let mut journal = journal("streams", GRANTED)?;
+    let tx = journal.db.transaction()?;
+    for (run, name) in [(RUN,"command-0123456789ab"),("other","elsewhere")] {
+        tx.execute("INSERT INTO glyph_sources(run,stream,endpoint,window_ms,stall_ms,seq,state)
+                    VALUES(?,?,'private-path',5000,300000,?,'following')", params![run,name,journal.cause])?;
+    }
+    let list = output(&dispatch(&tx,journal.cause,"list","glyph_summarize","{}")?)?.to_string();
+    assert!(list.contains("command-0123456789ab") && !list.contains("elsewhere") && !list.contains("private-path"));
+    let res = output(&dispatch(&tx,journal.cause,"lookup","glyph_summarize",r#"{"source":"command-0123456789ab"}"#)?)?;
+    assert_eq!(res["status"], "stream");
+    assert!(!res.to_string().contains("private-path"));
+    Ok(())
+}
+
+#[test]
+fn glyph_summarize_exposes_only_matching_owner_views_before_mount() -> Result<()> {
+    use engine_core::view_state::{Change, Manage};
+
+    let mut journal = journal("owner-view-discovery", GRANTED)?;
+    let mut changes = Vec::<Change>::new();
+    for source in ["supply", "demand"] {
+        let registration = json!({"source":source,"plugin":"rex","views":["chart"]});
+        journal.db.execute(
+            "INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,?,?,?)",
+            params![RUN, source, registration.to_string(), journal.cause],
+        )?;
+        changes.push(serde_json::from_value(json!({
+            "change":"mount",
+            "mount":{"id":format!("owner-{source}"),"source_id":source,"view_id":"chart",
+                     "slot":"right.bottom","density":"full","emits":null,"consumes":null}
+        }))?);
+    }
+    crate::surface::view::manage(&mut journal.db, RUN, &Manage::Apply { expected_revision: 0, changes })?;
+    let tx = journal.db.transaction()?;
+    let fact = crate::journal::append_test_fact(
+        &tx, RUN, "source.fact", journal.cause, json!({"source":"supply","kind":"measurement","payload":{}}),
+    )?;
+    let expected = json!([{"panel_id":"owner-supply","view":"chart"}]);
+    for (call, args) in [("by-source", json!({"source":"supply"})), ("by-fact", json!({"fact_seq":fact}))] {
+        let result = output(&dispatch(&tx, journal.cause, call, "glyph_summarize", &args.to_string())?)?;
+        assert_eq!(result["owner_mounts"], expected);
+        assert!(result.get("mounted_panels").is_none());
+    }
+    assert_eq!(crate::surface::view::load(&tx, RUN)?.revision, 1);
+    Ok(())
+}

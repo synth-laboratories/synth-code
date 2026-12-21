@@ -67,8 +67,8 @@ pub(crate) fn build(
     let mut failures: Vec<Failure> = jobs
         .iter()
         .filter(|job| job.kind == JOB_FAILED)
-        .map(|job| Failure::Job { seq: job.seq })
-        .collect();
+        .map(failed_job)
+        .collect::<Result<_>>()?;
     failures.extend(
         turns
             .iter()
@@ -77,27 +77,64 @@ pub(crate) fn build(
     );
     failures.extend(refused_calls_and_effects(db, run, since_seq)?);
     failures.extend(probe_failures(db, run, since_seq)?);
+    let research_progress = if role == "manager" {
+        command_health(db, run, since_seq, &mut failures)?
+    } else { None };
     let failures = bound(failures, &mut truncated);
     let pending_approvals = bound(pending_approvals(db, run)?, &mut truncated);
     let monitors = bound(monitors(db, run)?, &mut truncated);
     let monitor_fires = bound(monitor_fires(db, run, since_seq)?, &mut truncated);
+    let owner_controls = bound(super::owner_controls::read(db, run, since_seq, limit())?, &mut truncated);
     let source_facts = source_facts(db, run, since_seq, &mut truncated)?;
     let spend = super::spend::read(db, run, budget)?;
     let content = Content {
         goal: goal(db, run)?,
+        recent_owner_requests: recent_owner_requests(db, run)?,
         turns,
         tool_calls,
         jobs,
         failures,
+        research_progress,
         pending_approvals,
-        budget: super::spend::state(spend),
+        budget: super::spend::state(role, spend),
         monitors,
         monitor_fires,
+        owner_controls,
         source_facts,
         truncated,
     };
     let notes = notes(db, run, role, own_turn)?;
     Ok(Digest { role: role.to_owned(), since_seq, through_seq, content, spend, notes })
+}
+
+/// A plain job has no node: it is named as such rather than by its id or hash.
+const UNNAMED_JOB: &str = "unnamed job";
+
+/// `job.failed` as the Manager names it: node name, attempt, exit code, state, then the seq.
+fn failed_job(job: &JobRow) -> Result<Failure> {
+    let payload: serde_json::Value = serde_json::from_str(job.payload.get())?;
+    let node = &payload["node"];
+    // The name the jobs panel shows: the graph node, else the job's operation (02B qra7).
+    let name = node["node_id"].as_str()
+        .or_else(|| payload["operation"].as_str().filter(|operation| !operation.is_empty()))
+        .unwrap_or(UNNAMED_JOB)
+        .to_owned();
+    let (attempt, exit_code) = (node["attempt"].as_u64(), payload["exit_code"].as_i64());
+    let mut about = format!("{name} failed");
+    if let Some(code) = exit_code {
+        about.push_str(&format!(" with exit code {code}"));
+    }
+    if let Some(attempt) = attempt {
+        about.push_str(&format!(" on attempt {attempt}"));
+    }
+    Ok(Failure::Job {
+        about,
+        name,
+        attempt,
+        exit_code,
+        state: payload["state"].as_str().map(str::to_owned),
+        seq: job.seq,
+    })
 }
 
 /// Keep at most [`DIGEST_ROWS_MAX`] rows, noting when more matched.
@@ -138,6 +175,29 @@ fn turn_text(result: Option<String>) -> Result<TurnText> {
 #[derive(Deserialize)]
 struct Received {
     parts: Vec<Part>,
+}
+
+// Keep the original objective and recent amendments separate. Never infer
+// owner authorization from agent messages, summaries, or tool output.
+pub(crate) fn recent_owner_requests(db: &Connection, run: &str) -> Result<Vec<(i64, Bounded)>> {
+    let mut query = db.prepare(
+        "SELECT seq,payload FROM events WHERE run=? AND kind=? AND json_extract(payload,'$.from')=?
+         AND json_extract(payload,'$.target')=? ORDER BY seq DESC LIMIT 4")?;
+    let rows = query.query_map(params![run, INPUT_RECEIVED, OWNER, CORE_ROLE], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut requests = Vec::new();
+    for row in rows {
+        let (seq, raw) = row?;
+        let received: Received = serde_json::from_str(&raw)?;
+        let parts = received.parts.iter().filter_map(|p| match p {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        requests.push((seq, Bounded::new(&parts.join("\n"), GOAL_BYTES_MAX / 2)));
+    }
+    requests.reverse();
+    Ok(requests)
 }
 
 /// The first owner input to the core role: its text parts, joined and bounded.
@@ -248,6 +308,64 @@ impl ToolCall {
     }
 }
 
+// An approved launch is distinct from the eventual command exit. Denials remain binding.
+fn command_health(db: &Connection, run: &str, since: i64, failures: &mut Vec<Failure>)
+    -> Result<Option<super::ResearchProgress>> {
+    let mut stmt = db.prepare(
+        "SELECT seq,kind,json_extract(payload,'$.source'),json_extract(payload,'$.values.last'),
+                json_extract(payload,'$.effect')
+         FROM events WHERE run=?1 AND seq>?2 AND (kind='effect.denied' OR
+           (kind='glyph.event' AND json_extract(payload,'$.source') GLOB 'command-*'
+            AND json_extract(payload,'$.ids.name')='exit_status'
+            AND json_type(payload,'$.values.last') IN ('integer','real')
+            AND json_extract(payload,'$.values.last')!=0))
+         ORDER BY seq DESC LIMIT ?3")?;
+    let mut rows = stmt.query(params![run,since,limit()])?;
+    while let Some(row) = rows.next()? {
+        let seq = row.get(0)?;
+        failures.push(if row.get::<_,String>(1)? == "effect.denied" {
+            let advisor_message_seq = match row.get::<_, Option<String>>(4)? {
+                None => None,
+                Some(effect) => db.query_row(
+                    "SELECT json_extract(h.payload,'$.message_seq') FROM turn_step_calls c
+                     JOIN turn_steps s USING(run,turn,step) JOIN events h ON c.run=h.run
+                     WHERE c.run=? AND c.effect_id=? AND c.name='command_run'
+                       AND h.kind='advisor.handoff_resolved' AND h.seq<s.requested_seq
+                       AND json_extract(h.payload,'$.disposition')='accepted'
+                       AND json_extract(h.payload,'$.message_seq')=json_extract(c.arguments,'$.advisor_message_seq')",
+                    params![run,effect], |r| r.get::<_, i64>(0),
+                ).optional()?,
+            };
+            // Look across cadence boundaries without rescanning the full run.
+            let recent_command_denials = db.query_row(
+                "SELECT count(*) FROM events WHERE run=?1 AND seq BETWEEN ?2-512 AND ?2
+                 AND kind='effect.denied' AND json_extract(payload,'$.effect') GLOB 'command-run-*'",
+                params![run,seq], |r| r.get(0),
+            )?;
+            Failure::Denied { seq, advisor_message_seq, recent_command_denials }
+        } else {
+            Failure::CommandExit { seq, source: row.get(2)?, code: row.get::<_,f64>(3)? as i64 }
+        });
+    }
+    let (last, fresh): (i64, i64) = db.query_row(
+        "SELECT coalesce(max(seq),0),count(*) FILTER(WHERE seq>?2)
+         FROM native_domain_events WHERE run=?1 AND kind=?3",
+        params![run, since, crate::surface::native::MEASUREMENT_GRADE],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (commands, after_grade): (i64, i64) = db.query_row(
+        "SELECT count(*),count(*) FILTER(WHERE seq>?3)
+         FROM events WHERE run=?1 AND seq>?2 AND kind='tool.finished'
+         AND json_extract(payload,'$.role')='core' AND json_extract(payload,'$.target')='command_run'",
+        params![run, since, last],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((last > 0 && (commands > 0 || fresh > 0)).then_some(super::ResearchProgress {
+        last_measurement_seq: last, new_measurements: fresh, core_commands: commands,
+        inspect_stall: after_grade >= 8,
+    }))
+}
+
 fn jobs(db: &Connection, run: &str, since: i64) -> Result<Vec<JobRow>> {
     let mut statement = db.prepare(
         "SELECT seq,kind,payload FROM events WHERE run=?1 AND kind IN (?2,?3) AND seq>?4
@@ -271,8 +389,10 @@ fn bounded_field(raw: Option<&str>) -> Option<String> {
 /// Use settlement order to distinguish consecutive typed refusals from retries interrupted
 /// by a different call. Count across review checkpoints, then select streaks ending in the window.
 fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
+    // Reuse both event sets across streaks and fallback lookups. Inlining them
+    // can rescan the full run for each settled call while the journal is locked.
     let mut statement = db.prepare(
-        "WITH refused_effects AS (
+        "WITH refused_effects AS MATERIALIZED (
              SELECT seq, json_extract(payload,'$.effect') AS effect,
                     json_extract(payload,'$.refusal.code') AS code,
                     json_extract(payload,'$.fault') AS fault,
@@ -287,7 +407,7 @@ fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<V
                   AND c.step=json_extract(e.payload,'$.step')
                   AND c.call_id=json_extract(e.payload,'$.call_id')
              WHERE e.run=?1 AND e.kind=?3
-         ), outcomes AS (
+         ), outcomes AS MATERIALIZED (
              SELECT s.seq,s.effect,s.tool,
                     CASE WHEN json_extract(s.output,'$.status')='refused' THEN
                         coalesce(
@@ -717,4 +837,55 @@ fn notes(db: &Connection, run: &str, role: &str, own_turn: &str) -> Result<Notes
         }
     }
     Ok(Notes::None)
+}
+
+#[test]
+fn command_health_distinguishes_stalls_recovery_and_idle() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(r#"
+        CREATE TABLE events(run,seq,kind,payload);
+        CREATE VIEW native_domain_events AS SELECT * FROM events;
+        INSERT INTO events VALUES
+            ('r',1,'experiment.measurement.recorded','{}'),
+            ('r',2,'effect.denied','{}'),
+            ('r',3,'glyph.event','{"source":"command-1","ids":{"name":"exit_status"},"values":{"last":2}}'),
+            ('r',4,'glyph.event','{"source":"command-2","ids":{"name":"exit_status"},"values":{"last":0}}');
+    "#)?;
+    for seq in 5..13 {
+        db.execute(r#"INSERT INTO events VALUES('r',?,'tool.finished','{"role":"core","target":"command_run"}')"#,[seq])?;
+    }
+    let mut failures = Vec::new();
+    let stalled = command_health(&db,"r",1,&mut failures)?.context("missing stall")?;
+    assert!(stalled.inspect_stall);
+    assert!(command_health(&db,"r",0,&mut Vec::new())?.context("early grade")?.inspect_stall);
+    assert!(matches!(failures.as_slice(),[Failure::CommandExit{code:2,..},Failure::Denied{..}]));
+    db.execute("INSERT INTO events VALUES('r',13,'experiment.measurement.recorded','{}')",[])?;
+    assert!(!command_health(&db,"r",12,&mut failures)?.context("recovery")?.inspect_stall);
+    assert!(command_health(&db,"r",13,&mut failures)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn denial_cites_only_an_accepted_test_from_the_same_run() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(r#"
+        CREATE TABLE events(run,seq,kind,payload);
+        CREATE VIEW native_domain_events AS SELECT * FROM events;
+        CREATE TABLE turn_step_calls(run,turn,step,effect_id,name,arguments);
+        CREATE TABLE turn_steps(run,turn,step,requested_seq);
+        INSERT INTO turn_steps VALUES('r','core',1,4);
+        INSERT INTO turn_step_calls VALUES('r','core',1,'command-run-e','command_run','{"advisor_message_seq":1}');
+        INSERT INTO events VALUES
+            ('r',3,'advisor.handoff_resolved','{"message_seq":1,"disposition":"accepted"}'),
+            ('r',4,'effect.denied','{"effect":"command-run-previous"}'),
+            ('r',5,'effect.denied','{"effect":"command-run-e"}');
+    "#)?;
+    let mut failures = Vec::new();
+    command_health(&db,"r",4,&mut failures)?;
+    assert!(matches!(failures.as_slice(),[Failure::Denied{advisor_message_seq:Some(1),recent_command_denials:2,..}]));
+    db.execute("UPDATE events SET run='other' WHERE seq=3",[])?;
+    failures.clear();
+    command_health(&db,"r",4,&mut failures)?;
+    assert!(matches!(failures.as_slice(),[Failure::Denied{advisor_message_seq:None,..}]));
+    Ok(())
 }

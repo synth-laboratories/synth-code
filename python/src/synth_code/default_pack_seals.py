@@ -17,6 +17,7 @@ from synth_code_plugins._sdk.backend_environment import (
     DEFAULT_ON_PACKS,
     bundled_backend,
     ensure_environment,
+    plugin_envs_root,
 )
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
@@ -242,7 +243,7 @@ def bootstrap_default_on_packs(
     if not allowed:
         remove_default_on_seals(root)
         return {}
-    target_envs = (Path.home() / ".synth-code" / "plugins" / "envs") if envs_root is None else Path(envs_root)
+    target_envs = plugin_envs_root(envs_root)
     results: dict[str, dict[str, str]] = {}
     for pack in allowed:
         try:

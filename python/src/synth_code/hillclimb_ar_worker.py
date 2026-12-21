@@ -121,6 +121,7 @@ def launch(
     *,
     scoped_grant: str,
     docker: DockerAccess,
+    envs_root: Path | None = None,
 ) -> dict:
     """Launch only after Core approval and keep the scoped grant in the private pipe."""
     run = admission["run_id"]
@@ -141,12 +142,15 @@ def launch(
         "docker": {key: str(value) for key, value in asdict(docker).items()},
     }
     _write(supervision, "intent.json", intent)
+    command = [
+        sys.executable, "-I", "-m", "synth_code.hillclimb_ar_worker",
+        str(root), scope, run,
+    ]
+    if envs_root is not None and envs_root != root / "envs":
+        command.append(str(envs_root))
     try:
         child = subprocess.Popen(
-            [
-                sys.executable, "-I", "-m", "synth_code.hillclimb_ar_worker",
-                str(root), scope, run,
-            ],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -217,7 +221,9 @@ def _cleanup(run_directory: Path, result: dict) -> bool | None:
     return None
 
 
-def _run(root: Path, scope: str, run: str, grant: str) -> None:
+def _run(
+    root: Path, scope: str, run: str, grant: str, *, envs_root: Path | None = None,
+) -> None:
     supervision = worker_directory(root, scope, run)
     with lock(supervision / "worker.lock"):
         if (supervision / "claim").exists():
@@ -239,7 +245,7 @@ def _run(root: Path, scope: str, run: str, grant: str) -> None:
         state = Path(context["state_dir"])
         try:
             backend = bundled_backend("hillclimb")
-            envs = root / "envs"
+            envs = root / "envs" if envs_root is None else envs_root
             if backend.digest != intent["backend_digest"] or not verified_environment(backend, envs):
                 raise BackendRefused("plugin_backend_invalid", "launch", "ar_worker_environment")
             python = envs / backend.digest / "bin/python"
@@ -272,11 +278,14 @@ def _run(root: Path, scope: str, run: str, grant: str) -> None:
 
 
 def main() -> None:
-    root, scope, run = sys.argv[1:]
+    root, scope, run, *cache = sys.argv[1:]
+    if len(cache) > 1:
+        raise ValueError("Hillclimb AR worker accepts one environment cache root")
     grant = sys.stdin.buffer.read(LIMITS.launch_grant_token_chars_max + 1)
     if not 0 < len(grant) <= LIMITS.launch_grant_token_chars_max:
         raise ValueError("Hillclimb AR worker requires a bounded scoped grant")
-    _run(Path(root), scope, run, grant.decode("ascii"))
+    envs_root = Path(cache[0]) if cache else None
+    _run(Path(root), scope, run, grant.decode("ascii"), envs_root=envs_root)
 
 
 if __name__ == "__main__":

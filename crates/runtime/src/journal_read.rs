@@ -22,6 +22,8 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::SourceEvents(_)
                 | Command::Snapshot { .. }
                 | Command::OwnerView { .. }
+                | Command::MonitorControlStatus { .. }
+                | Command::MonitorControlIdentity { .. }
                 | Command::ApprovalsList { .. }
                 | Command::BuildWakeAuthority { .. }
                 | Command::ActiveNodes
@@ -32,6 +34,8 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::Trace { .. }
                 | Command::Preview { .. }
                 | Command::CommandLog { .. }
+                | Command::ModelList(_)
+                | Command::ModelInspect(_)
         )
 }
 
@@ -98,6 +102,12 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
             )?));
         }
         Command::Snapshot { at, before } => return crate::history::reply(db, run, at, before),
+        Command::MonitorControlStatus { subscription_id } => {
+            return crate::monitor_control::status(db, run, &subscription_id);
+        }
+        Command::MonitorControlIdentity { monitor_id } => {
+            return crate::monitor_control::identity(db, run, &monitor_id);
+        }
         Command::BuildWakeAuthority { turn, revision } => {
             return crate::history_authority::build_wake(db, run, &turn, &revision);
         }
@@ -178,6 +188,12 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
         }
         Command::CommandLog { job, stream, offset } => {
             return CommandReply::encoded(&crate::command_result::owner_log(db, run, &job, stream, offset)?);
+        }
+        Command::ModelList(query) => {
+            return CommandReply::encoded(&crate::models::catalog_list(db, run, &query)?);
+        }
+        Command::ModelInspect(query) => {
+            return CommandReply::encoded(&crate::models::catalog_inspect(db, run, &query)?);
         }
         Command::Preview { effect } => {
             let (name, content, digest, phase, cursor): (String, String, String, String, u64) = db

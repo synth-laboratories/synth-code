@@ -107,6 +107,7 @@ class _ViewRenderer:
 
 class _Renderer:
     def __init__(self, name, views, authorize):
+        self.authorize = authorize
         self.views = {view.id: _ViewRenderer(name, authorize) for view in views}
 
     def __call__(self, view, fact, live, context):
@@ -131,7 +132,7 @@ def load_public(name):
         resolve_pack_activation,
     )
 
-    from .backend_environment import bundled_backend, verified_environment
+    from .backend_environment import bundled_backend, plugin_envs_root, verified_environment
 
     scope = owner.get()
     if scope is None:
@@ -140,7 +141,7 @@ def load_public(name):
     if client.viewer is not None:
         return None
     previous = _latest(client, name)
-    envs_root = Path.home() / ".synth-code" / "plugins" / "envs"
+    envs_root = plugin_envs_root()
     if previous:
         grant = json.loads(previous["content"])
         if not grant.get("enabled"):
@@ -208,7 +209,7 @@ def load_public(name):
         backend.manifest,
         description["schemas"],
         _unsupported,
-        "",
+        description["skill"] if name == "econ" else "",
         description["tiling"],
         adapter,
         description["receipts"],
@@ -242,7 +243,12 @@ def _allowed_scoped_views(manifest, registration_views, view_id: str) -> frozens
 
 def scoped_render_pack(client, source, view, snapshot):
     """Load only the isolated renderer authorized by this native source-view grant."""
-    from .backend_environment import PUBLIC_PACKS, bundled_backend, verified_environment
+    from .backend_environment import (
+        PUBLIC_PACKS,
+        bundled_backend,
+        plugin_envs_root,
+        verified_environment,
+    )
 
     registration = snapshot["registration"]
     name = registration["plugin"]
@@ -255,7 +261,7 @@ def scoped_render_pack(client, source, view, snapshot):
     allowed_views = _allowed_scoped_views(backend.manifest, registered_views, view)
     if view not in allowed_views:
         return None
-    if not verified_environment(backend, Path.home() / ".synth-code/plugins/envs"):
+    if not verified_environment(backend, plugin_envs_root()):
         return None
 
     def authorize():

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from enum import StrEnum
 from json import JSONDecodeError
+import os
 from typing import TYPE_CHECKING, Any
 
 from . import edition
@@ -436,6 +437,32 @@ def _account_usage_records(
     return result
 
 
+def _parse_usage_request_epoch(raw: str | int | None) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    text = raw.strip()
+    if not text or not text.isdigit():
+        return None
+    return int(text)
+
+
+def _usage_reason(code: object, *, fallback: str) -> str:
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+    return fallback
+
+
+def _has_included_allowance(usage: object) -> bool:
+    if not isinstance(usage, Mapping):
+        return False
+    funding = usage.get("funding")
+    if not isinstance(funding, Mapping):
+        return False
+    return isinstance(funding.get("included_allowance"), Mapping)
+
+
 def account_usage(
     sdk: SynthClient,
     *,
@@ -460,20 +487,36 @@ def account_usage(
     except UnauthenticatedError:
         return signed_out_usage()
     except ForbiddenError as error:
+        reason = _usage_reason(error.code, fallback="insufficient_scope")
         return {
             **result,
             "usage_state": "denied_scope",
             "usage_message": "Synth usage requires account:usage:read.",
-            "usage_error": error.code,
+            "usage_error": reason,
+            "partial": True,
+            "reason": reason,
+            "usage_label": "Usage unavailable",
         }
     except (AccountPayloadError, SynthError) as error:
+        reason = _usage_reason(error.code, fallback="usage_unavailable")
         return {
             **result,
             "usage_state": "partial",
             "usage_message": "Synth usage could not be fully read.",
-            "usage_error": error.code,
+            "usage_error": reason,
+            "partial": True,
+            "reason": reason,
+            "usage_label": "Usage unavailable",
         }
-    return {**result, "usage_state": "ok"}
+    if not _has_included_allowance(result.get("usage")):
+        return {
+            **result,
+            "usage_state": "ok",
+            "partial": True,
+            "reason": "allowance_unavailable",
+            "usage_label": "Usage unavailable",
+        }
+    return {**result, "usage_state": "ok", "partial": False}
 
 
 def signed_out_usage() -> dict[str, str]:
@@ -486,38 +529,61 @@ def account_status(
     include_records: bool = False,
     cursor: str | None = None,
     bounds: tuple[str, str] | None = None,
+    account_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Local credentials, Core's account receipt, and Console's usage summary."""
     from synth_ai import SynthClient
 
     from .limits import LIMITS
 
+    resolved_epoch = (
+        _parse_usage_request_epoch(account_epoch)
+        if account_epoch is not None
+        else _parse_usage_request_epoch(os.environ.get("SYNTH_USAGE_REQUEST_EPOCH"))
+    )
+
+    def _with_epoch(payload: dict[str, Any]) -> dict[str, Any]:
+        if resolved_epoch is not None:
+            payload["account_epoch"] = resolved_epoch
+        return payload
+
     result = local_status()
     if not result["authenticated"] and not beta_env("SYNTH_CODE_CUSTOMER_KEY"):
-        return {**result, **signed_out_usage()}
+        return _with_epoch({**result, **signed_out_usage()})
     try:
         base, token = customer()
         receipt = account_receipt(base, token)
     except AdapterError as error:
         if error.kind.status == 401:
-            return {**result, **signed_out_usage(), "authenticated": False}
-        return {
-            **result,
-            "usage_state": "denied_scope" if error.kind.status == 403 else "partial",
-            "usage_message": (
-                "Synth account access was denied."
-                if error.kind.status == 403
-                else "Synth account could not be verified."
-            ),
-            "usage_error": error.code,
-        }
+            return _with_epoch({**result, **signed_out_usage(), "authenticated": False})
+        reason = _usage_reason(error.code, fallback="account_unavailable")
+        return _with_epoch(
+            {
+                **result,
+                "usage_state": "denied_scope" if error.kind.status == 403 else "partial",
+                "usage_message": (
+                    "Synth account access was denied."
+                    if error.kind.status == 403
+                    else "Synth account could not be verified."
+                ),
+                "usage_error": reason,
+                "partial": True,
+                "reason": reason,
+                "usage_label": "Usage unavailable",
+            }
+        )
     except JSONDecodeError:
-        return {
-            **result,
-            "usage_state": "partial",
-            "usage_message": "Synth account returned invalid JSON.",
-            "usage_error": "account_payload_invalid",
-        }
+        return _with_epoch(
+            {
+                **result,
+                "usage_state": "partial",
+                "usage_message": "Synth account returned invalid JSON.",
+                "usage_error": "account_payload_invalid",
+                "partial": True,
+                "reason": "account_payload_invalid",
+                "usage_label": "Usage unavailable",
+            }
+        )
     with SynthClient(
         api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0
     ) as sdk:
@@ -534,13 +600,14 @@ def account_status(
             except SynthError as error:
                 result["auto_reload_error"] = error.code
     result.update(authenticated=result["usage_state"] != "signed_out", account=receipt)
-    return result
+    return _with_epoch(result)
 
 def reauthenticate(device: bool | None = None) -> str:
     """Renew the SDK session without changing inference enrollment.
 
     ``device=None`` signs in through the browser when one can open and falls back
     to the RFC 8628 device flow (the CLI's ``login --device``) when none can.
+    Browser/device interaction runs strictly outside the credential write lock.
     """
     from . import oauth
     from .enrollment import changing_credentials
@@ -553,11 +620,12 @@ def reauthenticate(device: bool | None = None) -> str:
             "Synth uses SYNTH_CODE_CUSTOMER_KEY · update or unset it to change accounts"
         )
     try:
+        sdk = authority()
+        if device is None:
+            device = not oauth.browser_available()
+        # Keep interactive browser/device wait outside the credential write lock.
+        _oauth_sign_in(sdk, device, {})
         with changing_credentials():
-            sdk = authority()
-            if device is None:
-                device = not oauth.browser_available()
-            _oauth_sign_in(sdk, device, {})
             account_receipt(*customer())
     except oauth.SignInTimedOut as error:
         raise RuntimeError("Synth account sign-in failed: login_timed_out") from error
@@ -788,10 +856,34 @@ def lifecycle(
 
     ports = ports or _default_ports()
     try:
+        if action == "login":
+            if (account_only and allow_paid) or (
+                ceiling_micros is not None
+                and (type(ceiling_micros) is not int or not 1 <= ceiling_micros <= 1000000)
+            ):
+                raise InvalidInferenceConsent("invalid_inference_consent")
+            if allow_paid and ceiling_micros is None:
+                ceiling_micros = DEFAULT_INFERENCE_CEILING_MICROS
+            if with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+                raise ValueError("index_consent_requires_interactive_signin")
+            sdk = ports.authority()
+            if renew or with_index or sdk.status().source != "oauth":
+                # Keep browser/device user interaction strictly outside the credential write lock
+                # so concurrent clients never hit credential_store_busy while waiting on a browser.
+                use_device = device or not allow_browser_login or not ports.browser_available()
+                from . import oauth
+
+                # Index permissions are requested only on explicit opt-in, never by default.
+                options = (
+                    {"scopes": oauth.SYNTH_CODE_OAUTH_SCOPES + oauth.INDEX_OAUTH_SCOPES}
+                    if with_index
+                    else {}
+                )
+                ports.oauth_sign_in(sdk, use_device, options)
         with ports.credential_lock(action == "login"):
             return _lifecycle(
                 action, device, account_only, ceiling_micros, allow_paid, renew, with_index,
-                allow_browser_login=allow_browser_login, ports=ports,
+                allow_browser_login=allow_browser_login, ports=ports, oauth_completed=True,
             )
     except (SynthError, AuthorityRefused) as error:
         raise RuntimeError(f"Synth account request failed: {_refusal_code(error)}") from error
@@ -808,6 +900,7 @@ def _lifecycle(
     *,
     allow_browser_login: bool,
     ports: LoginPorts,
+    oauth_completed: bool = False,
 ) -> dict[str, Any]:
     if action == "login":
         if (account_only and allow_paid) or (
@@ -821,7 +914,7 @@ def _lifecycle(
     sdk = ports.authority()
     if action == "login" and with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         raise ValueError("index_consent_requires_interactive_signin")
-    if action == "login" and (renew or with_index or sdk.status().source != "oauth"):
+    if not oauth_completed and action == "login" and (renew or with_index or sdk.status().source != "oauth"):
         # SYN-6700: no terminal or no browser means a device code, never a refusal.
         device = device or not allow_browser_login or not ports.browser_available()
         from . import oauth

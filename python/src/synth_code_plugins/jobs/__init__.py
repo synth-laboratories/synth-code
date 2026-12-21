@@ -14,7 +14,7 @@ from synth_code_plugins._sdk.records import COUNT, NUMBER, record, sequence, tex
 def present(view, fact, frame, selected):
     row = JobRow.project(fact, frame)
     if view == "jobs-pill":
-        return Pill(row.label, f"{row.state} · {row.progress}")
+        return Pill(row.label, " · ".join(part for part in (row.state, row.progress) if part))
     return Card(row.label, (row.state, row.progress, *row.tail.splitlines()[-8:]))
 
 
@@ -26,6 +26,9 @@ def follow(source, endpoint):
     job = Job(gateway.state, gateway.run, workspace, endpoint)
     request = job.read_request()
     identity = {"job": job.identity, "operation": endpoint}
+    node = (job.read("dispatch") or {}).get("node")
+    if source.spec.dialect_version == 2 and isinstance(node, dict):
+        identity.update(node_id=node["node_id"], attempt=node["attempt"])
     if source.spec.dialect_version == 2 and (rex := job.read("rex-block")) is not None:
         identity.update(rex_session_id=rex["session_id"], rex_block_id=rex["block_id"])
     source.bind_job(job.identity, identity)
@@ -86,6 +89,11 @@ def tray_details(request, page):
     if started is not None:
         if page["state"] in TERMINAL:
             end = (page["result"] or {}).get("settled_at_ns")
+            # The job's own fact keeps its exit code: a reopened view whose history starts after
+            # `job.failed` still reads `failed · exit code 2` (qjb7 02B).
+            code = (page["result"] or {}).get("exit_code")
+            if type(code) is int and code >= 0:
+                details["exit_code"] = code
             if end is not None and end >= started:
                 details["elapsed_seconds"] = (end - started) // 1_000_000_000
         else:
@@ -110,9 +118,12 @@ _V2_FIELDS = {
     "rex_block_id": text(102),
     "errored": COUNT,
     "harbor_job_id": text(128),
+    "node_id": text(64),
+    "attempt": COUNT,
     "task": text(128),
     "started_at_ns": COUNT,
     "elapsed_seconds": COUNT,
+    "exit_code": COUNT,
     "cost_usd": NUMBER,
     "budget_usd": NUMBER,
     "result": NUMBER,

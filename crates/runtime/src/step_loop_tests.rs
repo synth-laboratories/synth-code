@@ -1428,6 +1428,49 @@ async fn a_long_turn_checkpoints_and_continues_to_its_own_answer() -> Result<()>
 }
 
 #[tokio::test]
+async fn core_withdrawal_refuses_the_step_after_a_context_checkpoint() -> Result<()> {
+    struct WithdrawAfterCheckpoint<'a> {
+        inner: LongTurnAdapter,
+        journal: &'a Journal,
+    }
+
+    impl StepTransport for WithdrawAfterCheckpoint<'_> {
+        async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
+            let receipt = self.inner.send(request, idempotency_key).await?;
+            if self.inner.requests.len() == 11 {
+                assert_eq!(self.inner.requests[10]["checkpoint_request"], true);
+                locked(&self.journal.db, |db| crate::model_catalog::withdraw_core_for_test(
+                    db, RUN, "inkling-2-mini", crate::step_receipt::STEP_MODEL,
+                ))?;
+            }
+            Ok(receipt)
+        }
+    }
+
+    let journal = journal("withdraw-after-checkpoint")?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = WithdrawAfterCheckpoint { inner: LongTurnAdapter::default(), journal: &journal };
+    let spec = turn(&journal, &user);
+    let error = drive(&journal.db, &registry, &spec, &mut adapter).await.err()
+        .ok_or_else(|| anyhow::anyhow!("withdrawn Core model continued past the checkpoint"))?;
+    assert_eq!(
+        error.downcast_ref::<crate::fault::Refusal>().map(|refusal| refusal.failed_check),
+        Some("model_dispatch_authorized"),
+    );
+    assert_eq!(adapter.inner.requests.len(), 11);
+    locked(&journal.db, |db| {
+        let next_step_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_steps WHERE run=?1 AND turn=?2 AND step=11)",
+            [RUN, TURN],
+            |row| row.get(0),
+        )?;
+        assert!(!next_step_exists);
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn an_empty_checkpoint_receipt_continues_without_erasing_context() -> Result<()> {
     let journal = journal("empty-checkpoint-transport")?;
     let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
@@ -1510,3 +1553,193 @@ async fn hosted_ember_checkpoints_on_bytes_before_the_reported_token_trigger() -
 
 #[path = "completed_empty_step_tests.rs"]
 mod completed_empty_step_tests;
+
+
+#[cfg(feature = "public-edition")]
+#[path = "step_owner_steering_tests.rs"]
+mod owner_steering;
+
+// These dispatch from exactly the same durable pending-call action the loop resumes.
+fn assert_capacity_receipt(
+    journal: &Journal,
+    actor: &str,
+    expected: serde_json::Value,
+    failed_settle: bool,
+) -> Result<()> {
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"review"}"#.into())?;
+    let role = if actor == "core" { StepRole::Core } else { StepRole::Delegate };
+    let spec = StepTurn { actor, role, ..turn(journal, &user) };
+    let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+    locked(&journal.db, |db| {
+        let key = StepKey { run: RUN, turn: TURN, step: 0 };
+        let body = RawValue::from_string("{}".into())?;
+        let call = StepCall {
+            call_id: "capacity-call".into(),
+            name: "delegate_subagents".into(),
+            arguments: r#"{"assignments":[{"id":"new-review","goal":"unpublished goal"}]}"#.into(),
+        };
+        let tx = db.transaction()?;
+        record_requested(&tx, &key, journal.cause, &body)?;
+        let answer = record_answered(&tx, &key, &body, &[], &[call])?;
+        let NextAction::DispatchCalls { step, cause, calls } = next_action(&tx, RUN, TURN)? else {
+            anyhow::bail!("expected the pending delegation");
+        };
+        assert_eq!(cause, answer.cause);
+        tx.commit()?;
+
+        if failed_settle {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER test_refusal_settle BEFORE INSERT ON events
+                 WHEN NEW.kind='tool.settled'
+                 BEGIN SELECT RAISE(ABORT, 'test settlement failure'); END;",
+            )?;
+            assert!(dispatch_calls(db, &registry, &spec, step, cause, &calls).is_err());
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM events WHERE run=? AND kind=?",
+                params![RUN, crate::delegation::REFUSED],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0, "rolled-back settlement leaked a refusal");
+            db.execute_batch("DROP TRIGGER test_refusal_settle;")?;
+        }
+
+        dispatch_calls(db, &registry, &spec, step, cause, &calls)?;
+
+        let output: String = db.query_row(
+            "SELECT output FROM turn_step_calls WHERE run=? AND turn=? AND call_id='capacity-call'",
+            params![RUN, TURN], |row| row.get(0),
+        )?;
+        assert_eq!(output, r#"{"status":"refused","code":"agent_assignment_limit"}"#);
+        let (seq, parent_cause, payload, actor_ref, subject, cause_ref, turn):
+            (i64, i64, String, String, String, String, String) = db.query_row(
+            "SELECT e.seq,e.cause,e.payload,m.actor,m.subject,m.cause,m.turn
+             FROM events e JOIN fact_metadata m USING(run,seq)
+             WHERE e.run=? AND e.kind=?",
+            params![RUN, crate::delegation::REFUSED],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                      row.get(5)?, row.get(6)?)),
+        )?;
+        assert_eq!(parent_cause, cause);
+        assert_eq!(turn, TURN);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&payload)?, expected);
+        assert_eq!(actor_ref, r#"{"kind":"engine"}"#);
+        assert_eq!(subject, r#"{"kind":"tool","id":"capacity-call"}"#);
+        assert_eq!(cause_ref, subject);
+        let settled: i64 = db.query_row(
+            "SELECT seq FROM events WHERE run=? AND kind='tool.settled'", [RUN], |row| row.get(0),
+        )?;
+        assert!(seq < settled);
+        let display: bool = db.query_row(
+            "SELECT json_extract(change,'$.display') FROM history_events WHERE run=? AND seq=?",
+            params![RUN, seq], |row| row.get(0),
+        )?;
+        assert!(display);
+
+        let tx = db.transaction()?;
+        assert!(matches!(next_action(&tx, RUN, TURN)?, NextAction::BuildNextStep { step: 1 }));
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE run=? AND kind=?",
+            params![RUN, crate::delegation::REFUSED], |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        let opened: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE run=? AND id='new-review')",
+            [RUN], |row| row.get(0),
+        )?;
+        assert!(!opened);
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+fn write_capacity_policy(journal: &Journal, overrides: &[(&str, &str)]) -> Result<()> {
+    let mut policy = include_str!("../synth-code.toml").to_owned();
+    for (before, after) in overrides {
+        anyhow::ensure!(policy.matches(before).count() == 1, "capacity policy anchor {before:?}");
+        policy = policy.replacen(before, after, 1);
+    }
+    std::fs::write(journal.dir.join("synth-code.toml"), policy)?;
+    Ok(())
+}
+
+fn seed_capacity_assignment(journal: &Journal, completed: bool) -> Result<()> {
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        crate::topology::delegate(
+            &tx,
+            RUN,
+            "core",
+            "prior-review",
+            "Prior review",
+            crate::topology::DelegatedBy {
+                turn: "prior-turn",
+                tool_id: "prior-call",
+                parent_tool_id: None,
+                cause: journal.cause,
+                profile: "test-profile",
+                index: 0,
+            },
+        )?;
+        if completed {
+            tx.execute(
+                "UPDATE nodes SET state='complete' WHERE run=? AND id='prior-review'", [RUN],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn delegation_capacity_per_run_refusal_is_atomic_and_replay_safe() -> Result<()> {
+    let journal = journal("capacity-per-run")?;
+    write_capacity_policy(&journal, &[("max_subagents_per_run = 24", "max_subagents_per_run = 1")])?;
+    seed_capacity_assignment(&journal, true)?;
+    assert_capacity_receipt(&journal, "core", serde_json::json!({
+        "code": "agent_assignment_limit", "parent": "core", "scope": "per_run",
+        "limit": 1, "current": 1, "requested": 1,
+    }), true)
+}
+
+#[test]
+fn delegation_capacity_concurrent_refusal_reports_open_assignments() -> Result<()> {
+    let journal = journal("capacity-concurrent")?;
+    write_capacity_policy(&journal, &[("max_concurrent_subagents = 4", "max_concurrent_subagents = 1")])?;
+    seed_capacity_assignment(&journal, false)?;
+    assert_capacity_receipt(&journal, "core", serde_json::json!({
+        "code": "agent_assignment_limit", "parent": "core", "scope": "concurrent",
+        "limit": 1, "current": 1, "requested": 1,
+    }), false)
+}
+
+#[test]
+fn delegation_capacity_turns_refusal_names_the_delegated_parent() -> Result<()> {
+    let journal = journal("capacity-turns")?;
+    write_capacity_policy(&journal, &[("max_turns = 12", "max_turns = 1")])?;
+    locked(&journal.db, |db| {
+        crate::topology::spawn(db, RUN, "worker", "core", crate::topology::NodeKind::Subagent, "Review")?;
+        for id in ["worker-before", "worker-current"] {
+            db.execute(
+                "INSERT INTO module_jobs VALUES(?,?,'worker',?,'test-profile','ready')",
+                params![RUN, id, journal.cause],
+            )?;
+        }
+        Ok(())
+    })?;
+    assert_capacity_receipt(&journal, "worker", serde_json::json!({
+        "code": "agent_assignment_limit", "parent": "worker", "scope": "turns",
+        "limit": 1, "current": 2, "requested": 1,
+    }), false)
+}
+
+#[path = "step_loop_supersede_tests.rs"]
+mod supersede;
+
+#[path = "step_loop_revoke_tests.rs"]
+mod revoke;
+
+#[path = "step_loop_awaiting_tests.rs"]
+mod awaiting;
+
+#[path = "step_loop_tool_rows_tests.rs"]
+mod tool_rows;

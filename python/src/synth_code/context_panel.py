@@ -24,13 +24,34 @@ estimates (bytes / 4) and are marked `~`; provider counts are exact.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from . import skills
+from . import downloaded_packs, skills
 from .cells import cell_width, fit_cells, wrap_cells
+from .context_transparency import (
+    CONTEXT_TRANSPARENCY_SCHEMA,
+    McpServerView,
+    MemoryTransparencyView,
+    RolesSummaryView,
+    SkillSourceView,
+    discover_skill_sources,
+    gather_mcp_servers,
+    gather_memory_transparency,
+    gather_roles_summary,
+    is_plugin_enabled,
+    plugin_tier,
+    read_workspace_toml,
+    redact_text,
+    short_digest,
+    workspace_relative_path,
+)
 from .edition import Feature, feature_available
+from .extension_downloads import DownloadRefused
 
 INSTRUCTIONS_FILE = "AGENTS.md"
 # AGENTS.md files listed, nearest the workspace first.
@@ -87,6 +108,14 @@ class InstructionFile:
     loaded: bool = False
     # Why the file was not read: the runtime's recorded code, or this terminal's own read failure.
     error: str | None = None
+    # Content SHA-256 hex digest read freshly from disk so edits are unambiguously observable.
+    sha256: str | None = None
+    # Workspace-relative path when inside the bound workspace, else home-relative.
+    workspace_path: str | None = None
+    # `workspace` when inside the active workspace, `ancestor` when inherited from a parent folder.
+    scope: str = "workspace"
+    # Machine-readable effective status (`loaded`, `truncated`, `pending_first_turn`, `not_loaded`, ...).
+    status: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +123,8 @@ class MemoryView:
     index: str
     index_bytes: int | None
     stores: tuple[str, ...]
+    # `/memory` rows for this project: `Units · …` and `Recall · …`, same wording as `/memory`.
+    project_rows: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +150,13 @@ class ContextModel:
     instruction_files_total: int | None = None
     # True when `view["context_docs"]` already contains at least one recorded core turn document.
     core_turn_recorded: bool = False
+    # Effective-source transparency fields (SUB-248).
+    workspace: str | None = None
+    reserved_context_bytes: int | None = None
+    skill_sources: tuple[SkillSourceView, ...] = ()
+    memory_status: MemoryTransparencyView | None = None
+    mcp_servers: tuple[McpServerView, ...] = ()
+    roles: RolesSummaryView | None = None
 
 
 # Category colours: styles every terminal theme defines (`terminal_layout.styles`).
@@ -243,7 +281,21 @@ def _memory(workspace: Path | None) -> MemoryView | None:
     home = memory_home(workspace)
     index = home.root / INDEX_FILE
     size = index.stat().st_size if index.is_file() else None
-    return MemoryView(_home_relative(index), size, tuple(str(name) for name in store_names(home)))
+    return MemoryView(
+        _home_relative(index), size, tuple(str(name) for name in store_names(home)), _project_memory_rows(workspace)
+    )
+
+
+def _project_memory_rows(workspace: Path | None) -> tuple[str, ...]:
+    if workspace is None:
+        return ()
+    from .memory_command import MemoryCommandError, run_memory_command
+    from .session import project_id_for
+
+    try:
+        return run_memory_command("", project_id=project_id_for(workspace), client=None).rows
+    except MemoryCommandError as error:
+        return (str(error),)
 
 
 def discover_instruction_files(workspace: Path | None) -> list[Path]:
@@ -267,13 +319,65 @@ def instruction_files(workspace: Path | None) -> list[Path]:
     return discover_instruction_files(workspace)[:_INSTRUCTION_FILES_MAX]
 
 
-def _instruction_file(path: Path, *, loaded: bool = False, error: str | None = None) -> InstructionFile:
+def _instruction_file(
+    path: Path,
+    *,
+    workspace: Path | None = None,
+    loaded: bool = False,
+    error: str | None = None,
+    doc_state: str | None = None,
+    loads_agents_md: bool = False,
+    core_turn_recorded: bool = False,
+) -> InstructionFile:
+    home_path = _home_relative(path)
+    ws_path = workspace_relative_path(path, workspace)
+    scope = "ancestor"
+    if workspace is not None:
+        try:
+            path.resolve().relative_to(workspace.resolve())
+            scope = "workspace"
+        except (ValueError, OSError):
+            scope = "ancestor"
     try:
         body = path.read_bytes()
     except OSError:
-        return InstructionFile(_home_relative(path), 0, 0, loaded, error or "agents_md_unreadable")
+        err = error or "agents_md_unreadable"
+        return InstructionFile(
+            home_path,
+            0,
+            0,
+            loaded,
+            err,
+            sha256=None,
+            workspace_path=ws_path,
+            scope=scope,
+            status=err,
+        )
     lines = body.count(b"\n") + (bool(body) and not body.endswith(b"\n"))
-    return InstructionFile(_home_relative(path), lines, len(body), loaded, error)
+    digest = hashlib.sha256(body).hexdigest()
+    if error is not None:
+        status = error
+    elif doc_state == "truncated":
+        status = "truncated"
+    elif loaded:
+        status = "loaded"
+    elif core_turn_recorded:
+        status = "not_loaded"
+    elif loads_agents_md:
+        status = "pending_first_turn"
+    else:
+        status = "not_loaded_by_runtime"
+    return InstructionFile(
+        home_path,
+        lines,
+        len(body),
+        loaded,
+        error,
+        sha256=digest,
+        workspace_path=ws_path,
+        scope=scope,
+        status=status,
+    )
 
 
 def _core_agents_md(view: Mapping) -> dict[str, str]:
@@ -303,8 +407,10 @@ def _recorded_state(recorded: Mapping[str, str], path: Path) -> str | None:
 
 
 def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> ContextModel:
-    """Everything `/context` shows, read once when the command runs."""
-    memory = _memory(workspace)
+    """Everything `/context` shows, read freshly from disk and the owner view when invoked."""
+    workspace_toml, toml_path, toml_sha256 = read_workspace_toml(workspace)
+    memory_status = gather_memory_transparency(workspace, view, workspace_toml=workspace_toml)
+    memory = _memory(workspace) if memory_status.enabled else None
     docs_by_role: dict[str, list[Mapping]] = {}
     for doc in view.get("context_docs") or ():
         docs_by_role.setdefault(str(doc.get("role")), []).append(doc)
@@ -320,6 +426,8 @@ def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> 
     usage = view.get("context_usage") or {}
     context_docs_reported = "context_docs" in view
     recorded = _core_agents_md(view)
+    loads_agents = bool(recorded) or context_docs_reported
+    core_turn_recorded = bool(docs_by_role.get("core"))
     discovered = discover_instruction_files(workspace)
     visible = discovered[:_INSTRUCTION_FILES_MAX]
     rows = []
@@ -328,31 +436,66 @@ def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> 
         rows.append(
             _instruction_file(
                 path,
+                workspace=workspace,
                 loaded=doc_state in _READ_STATES,
                 error=None if doc_state is None or doc_state in _READ_STATES else doc_state,
+                doc_state=doc_state,
+                loads_agents_md=loads_agents,
+                core_turn_recorded=core_turn_recorded,
             )
         )
-    core_turn_recorded = bool(docs_by_role.get("core"))
+    available_bundled = skills.available_skills()
+    operator_bundled = skills.operator_guides()
+    skill_sources = discover_skill_sources(
+        workspace,
+        pinned=pinned,
+        guides_view=view.get("guides"),
+        available_bundled=available_bundled,
+        operator_bundled=operator_bundled,
+    )
+    mcp_servers = gather_mcp_servers(workspace, workspace_toml=workspace_toml)
+    safe_core_model = redact_text(str(core_model))
+    roles = gather_roles_summary(
+        workspace,
+        view,
+        safe_core_model,
+        workspace_toml=workspace_toml,
+        workspace_toml_path=toml_path,
+        workspace_toml_sha256=toml_sha256,
+    )
+    if safe_core_model == "unconfigured" and roles.roles and roles.roles[0].binding != "unconfigured":
+        safe_core_model = roles.roles[0].binding
+    effective_available = tuple(dict.fromkeys((*(s.name for s in skill_sources), *available_bundled)))
+    effective_operator = tuple(
+        dict.fromkeys((*(s.name for s in skill_sources if s.operator_only), *operator_bundled))
+    )
+    reserved = usage.get("reserved_context_bytes")
     return ContextModel(
         run=run,
         cursor=view["cursor"],
-        core_model=core_model,
+        core_model=safe_core_model,
         report=usage.get("last_report"),
         categories=_categories(view, memory),
         side_reported=settings is not None or context_docs_reported,
         side_agents=tuple(
             SideAgentView(name, by_name.get(name), tuple(docs_by_role.get(name, ()))) for name in names
         ),
-        skills_available=skills.available_skills(),
+        skills_available=effective_available,
         skills_pinned=pinned,
         memory=memory,
         instruction_files=tuple(rows),
         subagents=_subagents(view, docs_by_role.get("subagent", ())),
         plugins=_plugins(view, pinned),
-        loads_agents_md=bool(recorded) or context_docs_reported,
-        skills_operator=skills.operator_guides(),
+        loads_agents_md=loads_agents,
+        skills_operator=effective_operator,
         instruction_files_total=len(discovered),
         core_turn_recorded=core_turn_recorded,
+        workspace=_home_relative(workspace) if workspace is not None else None,
+        reserved_context_bytes=reserved if type(reserved) is int and reserved >= 0 else None,
+        skill_sources=skill_sources,
+        memory_status=memory_status,
+        mcp_servers=mcp_servers,
+        roles=roles,
     )
 
 
@@ -381,12 +524,14 @@ class PluginView:
     read: bool = False
     # The pack's own guide is written for the owner: never in core's index, never read by core.
     operator_only: bool = False
+    # `standard`, `experimental`, `downloaded`, or `integration`.
+    tier: str = "standard"
 
 
 # Integrations that are not bundled plugins, and what an agent can learn about each.
 _INTEGRATIONS = (
     ("temper", "runtime", "agent runtime · roles, limits, permissions, tool grants from [temper] in synth-code.toml"),
-    ("gepa-ai", "none", "built-in beta plugin · runs show in Glyph optimizer panels"),
+    ("gepa-ai", "none", "Glyph optimizer panels · approval unreported"),
 )
 
 
@@ -410,13 +555,22 @@ def _in_guide_index(guide: Mapping) -> bool:
 
 def _plugins(view: Mapping, pinned: Sequence[str]) -> tuple[PluginView, ...]:
     """Bundled packs from the owner view's `plugins` and `guides`: the runtime's own state and catalog."""
+    try:
+        downloaded = frozenset(downloaded_packs.installed())
+    except (DownloadRefused, OSError):
+        downloaded = frozenset()
     if "plugins" not in view:
-        integrations = tuple(PluginView(name, state, summary) for name, state, summary in _INTEGRATIONS)
-        return (PluginView("plugins", "none", _UNREPORTED), *integrations)
-    # A bundled pack the runtime reports (gepa-ai on beta) replaces its integration row.
+        integrations = tuple(
+            PluginView(name, state, summary, tier=plugin_tier(name, None, downloaded=downloaded))
+            for name, state, summary in _INTEGRATIONS
+        )
+        return (PluginView("plugins", "none", _UNREPORTED, tier="integration"), *integrations)
+    # A runtime-reported pack replaces its fallback row.
     reported = {str(plugin.get("name")) for plugin in view.get("plugins") or ()}
     integrations = tuple(
-        PluginView(name, state, summary) for name, state, summary in _INTEGRATIONS if name not in reported
+        PluginView(name, state, summary, tier=plugin_tier(name, None, downloaded=downloaded))
+        for name, state, summary in _INTEGRATIONS
+        if name not in reported
     )
     guides = {str(guide.get("name")): guide for guide in view.get("guides") or ()}
     rows = []
@@ -433,6 +587,7 @@ def _plugins(view: Mapping, pinned: Sequence[str]) -> tuple[PluginView, ...]:
             name in pinned,
             any(guide.get("read") is True for guide in shipped if _in_guide_index(guide)),
             own is not None and not _in_guide_index(own),
+            plugin_tier(name, plugin, downloaded=downloaded),
         ))
     return (*rows, *integrations)
 
@@ -703,6 +858,97 @@ _PLUGIN_STATES = {
 }
 
 
+def _role_lines(model: ContextModel, width: int) -> list[Line]:
+    summary = model.roles
+    if summary is None or not summary.roles:
+        return []
+    meta_parts = [f"source {summary.profile_source}"]
+    if summary.profile_path:
+        digest = f" sha256:{summary.profile_sha256_short}" if summary.profile_sha256_short else ""
+        meta_parts.append(f"{summary.profile_path}{digest}")
+    if summary.temper_config_path:
+        digest = f" sha256:{summary.temper_config_sha256_short}" if summary.temper_config_sha256_short else ""
+        meta_parts.append(f"{summary.temper_config_path}{digest}")
+    items = []
+    for role in summary.roles:
+        mark = Segment("● ", "task-running") if role.enabled else Segment("○ ", "muted")
+        lead = (mark, Segment(role.label.ljust(_NAME_CELLS), bold=role.enabled))
+        parts = [role.binding]
+        if role.effort:
+            parts.append(f"{role.effort} effort")
+        if role.context_doc:
+            parts.append(role.context_doc)
+        if not role.enabled:
+            parts.append("off")
+        source_tag = role.source
+        if role.override_sha256_short:
+            source_tag = f"{source_tag} sha256:{role.override_sha256_short}"
+        parts.append(source_tag)
+        items.append((lead, " · ".join(parts), "muted" if not role.enabled else ""))
+    return [_heading("Role profiles", " · ".join(meta_parts)), *_tree(items, width)]
+
+
+def _mcp_lines(model: ContextModel, width: int) -> list[Line]:
+    if not model.mcp_servers:
+        return []
+    enabled_count = sum(1 for server in model.mcp_servers if server.enabled)
+    items = []
+    for server in model.mcp_servers:
+        mark = Segment("● ", "task-running") if server.enabled else Segment("○ ", "muted")
+        lead = (mark, Segment(server.name.ljust(_NAME_CELLS), bold=server.enabled))
+        if server.enabled:
+            state = "enabled" if server.trusted is not False else "enabled in repo · not trusted"
+        else:
+            state = "off"
+        parts = [state]
+        if server.roles:
+            parts.append("roles " + ", ".join(server.roles))
+        if server.transport:
+            parts.append(server.transport)
+        parts.append(server.source)
+        items.append((lead, " · ".join(parts), "muted"))
+    subtitle = f"{enabled_count} enabled · {len(model.mcp_servers)} configured"
+    return [_heading("MCP servers", subtitle), *_tree(items, width)]
+
+
+def _memory_lines(model: ContextModel, width: int) -> list[Line]:
+    mem = model.memory_status
+    if mem is None:
+        return []
+    items = []
+    if not mem.enabled:
+        detail = f"off ({mem.opt_in_status}) · scope {mem.workspace_scope}"
+        items.append(((Segment("○ ", "muted"), Segment("Status  ", bold=True)), detail, "muted"))
+        return [_heading("Memory & research record", "disabled"), *_tree(items, width)]
+    status_parts = [mem.opt_in_status, f"scope {mem.workspace_scope}"]
+    if mem.index_exists and mem.index_bytes is not None:
+        idx_digest = f" sha256:{mem.index_sha256_short}" if mem.index_sha256_short else ""
+        status_parts.append(
+            f"index {_kib(mem.index_bytes)} / {_kib(mem.index_budget_bytes)} "
+            f"({_tokens(mem.index_estimated_tokens)}){idx_digest}"
+        )
+    else:
+        status_parts.append("index not set up")
+    items.append(((Segment("✓ ", "task-running"), Segment("Memory  ", bold=True)), " · ".join(status_parts), "muted"))
+    rec = mem.research_record
+    if rec is not None:
+        if rec.error:
+            items.append(
+                ((Segment("✗ ", "error"), Segment("Research record  ", bold=True)), rec.error, "muted")
+            )
+        else:
+            rec_parts = [
+                f"{rec.selected_entries} selected / {rec.active_entries} active",
+                f"{rec.omitted_entries} omitted",
+                f"{_kib(rec.used_bytes)} / {_kib(rec.budget_bytes)} ({_tokens(rec.estimated_tokens)})",
+            ]
+            if rec.log_sha256_short:
+                rec_parts.append(f"sha256:{rec.log_sha256_short}")
+            rec_mark = Segment("✓ ", "task-running") if rec.active_entries else Segment("○ ", "muted")
+            items.append(((rec_mark, Segment("Research record  ", bold=True)), " · ".join(rec_parts), "muted"))
+    return [_heading("Memory & research record", f"scope {mem.workspace_scope}"), *_tree(items, width)]
+
+
 def _plugin_lines(model: ContextModel, width: int) -> list[Line]:
     if not model.plugins:
         return []
@@ -727,27 +973,79 @@ def _plugin_lines(model: ContextModel, width: int) -> list[Line]:
             else "in the guide index"
         )
         state = _PLUGIN_STATES.get(plugin.state, plugin.state)
-        items.append((lead, f"{state} · {where} · {plugin.summary}", "muted"))
+        tier_suffix = " · experimental" if plugin.tier == "experimental" else ""
+        items.append((lead, f"{state} · {where} · {plugin.summary}{tier_suffix}", "muted"))
     return [_heading("Plugins", "core reads a guide in full with read_guide NAME"), *_tree(items, width)]
+
+
+def _format_skill_tag(skill: SkillSourceView) -> str:
+    parts = [skill.scope]
+    if skill.sha256_short:
+        parts.append(f"sha256:{skill.sha256_short}")
+    if skill.status not in ("available", "pinned"):
+        parts.append(skill.status)
+    return f"{skill.name} ({' · '.join(parts)})"
 
 
 def _skill_lines(model: ContextModel, width: int) -> list[Line]:
     lines = [_heading("Skills", "/skills pin NAME")]
-    # Plugin guides are listed with their plugin, not again here.
+    # Plugin guides are listed with their plugin, not again here (unless overridden locally).
     guides = {plugin.name for plugin in model.plugins if plugin.guide_bytes is not None}
-    names = [name for name in model.skills_available if name not in guides]
-    pinned = [name for name in names if name in model.skills_pinned]
-    available = [name for name in names if name not in model.skills_pinned and name not in model.skills_operator]
-    operator = [name for name in names if name in model.skills_operator and name not in model.skills_pinned]
-    if pinned:
+    if not model.skill_sources:
+        names = [name for name in model.skills_available if name not in guides]
+        pinned = [name for name in names if name in model.skills_pinned]
+        available = [name for name in names if name not in model.skills_pinned and name not in model.skills_operator]
+        operator = [name for name in names if name in model.skills_operator and name not in model.skills_pinned]
+        if pinned:
+            lines.append((Segment("  Pinned", "muted"),))
+            lines.extend(_tree([((Segment(name, "approval", bold=True),), "", "") for name in pinned], width))
+        if available:
+            lines.append((Segment("  Available", "muted"),))
+            lines.extend(_tree([((), ", ".join(available), "")], width))
+        if operator:
+            lines.append((Segment("  Operator-only, not given to core · /skills read NAME", "muted"),))
+            lines.extend(_tree([((), ", ".join(operator), "")], width))
+        return lines
+
+    visible = [
+        skill
+        for skill in model.skill_sources
+        if skill.scope != "bundled" or skill.name not in guides
+    ]
+    pinned_skills = [skill for skill in visible if skill.pinned]
+    local_skills = [skill for skill in visible if not skill.pinned and not skill.operator_only and skill.scope != "bundled"]
+    bundled_avail = [skill for skill in visible if not skill.pinned and not skill.operator_only and skill.scope == "bundled"]
+    operator_skills = [skill for skill in visible if not skill.pinned and skill.operator_only]
+
+    if pinned_skills:
         lines.append((Segment("  Pinned", "muted"),))
-        lines.extend(_tree([((Segment(name, "approval", bold=True),), "", "") for name in pinned], width))
-    if available:
+        pinned_items = []
+        for skill in pinned_skills:
+            meta_parts = [skill.scope]
+            if skill.sha256_short:
+                meta_parts.append(f"sha256:{skill.sha256_short}")
+            detail = f"  ({' · '.join(meta_parts)})"
+            pinned_items.append(((Segment(skill.name, "approval", bold=True),), detail, "muted"))
+        lines.extend(_tree(pinned_items, width))
+    if local_skills:
+        lines.append((Segment("  Workspace & user", "muted"),))
+        local_items = []
+        for skill in local_skills:
+            parts = [skill.scope]
+            if skill.sha256_short:
+                parts.append(f"sha256:{skill.sha256_short}")
+            if skill.path:
+                parts.append(skill.path)
+            if skill.status != "available":
+                parts.append(skill.status)
+            local_items.append(((Segment(skill.name + "  ", bold=True),), " · ".join(parts), "muted"))
+        lines.extend(_tree(local_items, width))
+    if bundled_avail:
         lines.append((Segment("  Available", "muted"),))
-        lines.extend(_tree([((), ", ".join(available), "")], width))
-    if operator:
+        lines.extend(_tree([((), ", ".join(_format_skill_tag(skill) for skill in bundled_avail), "")], width))
+    if operator_skills:
         lines.append((Segment("  Operator-only, not given to core · /skills read NAME", "muted"),))
-        lines.extend(_tree([((), ", ".join(operator), "")], width))
+        lines.extend(_tree([((), ", ".join(_format_skill_tag(skill) for skill in operator_skills), "")], width))
     return lines
 
 
@@ -763,10 +1061,14 @@ def _file_lines(model: ContextModel, width: int) -> list[Line]:
             ((Segment("○ ", "muted"), Segment("Memory stores  ", bold=True)),
              f"{stores} · read on demand by the memory tool, not preloaded", "muted")
         )
+        for row in memory.project_rows:
+            label, _, detail = row.partition(" · ")
+            items.append(((Segment("○ ", "muted"), Segment(f"{label}  ", bold=True)), detail, "muted"))
     for file in model.instruction_files:
+        display_path = file.workspace_path or file.path
         if file.error is not None:
             lead = (Segment("✗ ", "error"), Segment(f"{INSTRUCTIONS_FILE}  ", bold=True), Segment("not read  ", "error"))
-            items.append((lead, f"{file.path} · {file.error}", "muted"))
+            items.append((lead, f"{display_path} · {file.error}", "muted"))
             continue
         if file.loaded:
             state = Segment("loaded into core turns  ", "task-running")
@@ -778,7 +1080,8 @@ def _file_lines(model: ContextModel, width: int) -> list[Line]:
         else:
             state, mark = Segment("not loaded by this runtime  ", "error"), Segment("✗ ", "error")
         lead = (mark, Segment(f"{INSTRUCTIONS_FILE}  ", bold=True), state)
-        items.append((lead, f"{file.path} · {file.lines:,} lines · {_kib(file.size)}", "muted"))
+        digest_part = f" · sha256:{short_digest(file.sha256)}" if file.sha256 else ""
+        items.append((lead, f"{display_path}{digest_part} · {file.lines:,} lines · {_kib(file.size)}", "muted"))
     total = len(model.instruction_files) if model.instruction_files_total is None else model.instruction_files_total
     hidden = max(0, total - len(model.instruction_files))
     if hidden:
@@ -796,10 +1099,112 @@ def render(model: ContextModel, width: int) -> list[Line]:
         (Segment("Context usage", bold=True), Segment(" · share of the last core request", "muted")),
         *_overview(model, width),
     ]
-    for section in (_core_lines, _side_lines, _subagent_lines, _plugin_lines, _skill_lines, _file_lines):
+    for section in (
+        _core_lines,
+        _role_lines,
+        _side_lines,
+        _subagent_lines,
+        _plugin_lines,
+        _mcp_lines,
+        _memory_lines,
+        _skill_lines,
+        _file_lines,
+    ):
         if body := section(model, width):
             lines.extend(((), *body))
     return [_clip(line, width) for line in lines]
+
+
+def to_payload(model: ContextModel) -> dict[str, Any]:
+    """Deterministic, strictly redacted JSON-serializable snapshot of effective `/context` sources."""
+    total_instructions = (
+        len(model.instruction_files)
+        if model.instruction_files_total is None
+        else model.instruction_files_total
+    )
+    instruction_rows = [
+        {
+            "path": file.workspace_path or file.path,
+            "home_path": file.path,
+            "scope": file.scope,
+            "status": file.status or ("loaded" if file.loaded else (file.error or "not_loaded")),
+            "loaded": file.loaded,
+            "lines": file.lines,
+            "bytes": file.size,
+            "sha256": file.sha256,
+            "sha256_short": short_digest(file.sha256),
+            "error": file.error,
+        }
+        for file in model.instruction_files
+    ]
+    skill_items = [skill.to_payload() for skill in model.skill_sources]
+    skill_counts = {
+        "total": len(model.skill_sources),
+        "workspace": sum(1 for s in model.skill_sources if s.scope == "workspace"),
+        "user": sum(1 for s in model.skill_sources if s.scope == "user"),
+        "bundled": sum(1 for s in model.skill_sources if s.scope == "bundled"),
+        "pinned": len(model.skills_pinned),
+    }
+    plugin_items = [
+        {
+            "name": plugin.name,
+            "tier": plugin.tier,
+            "enabled": is_plugin_enabled(plugin.state),
+            "state": plugin.state,
+            "summary": redact_text(plugin.summary),
+            "guide_bytes": plugin.guide_bytes,
+            "pinned": plugin.pinned,
+            "read": plugin.read,
+            "operator_only": plugin.operator_only,
+        }
+        for plugin in model.plugins
+    ]
+    report = model.report or {}
+    return {
+        "schema": CONTEXT_TRANSPARENCY_SCHEMA,
+        "run": model.run,
+        "cursor": model.cursor,
+        "workspace": model.workspace,
+        "core_model": redact_text(model.core_model),
+        "usage": {
+            "input_tokens": report.get("input_tokens"),
+            "cached_tokens": report.get("cached_tokens"),
+            "output_tokens": report.get("output_tokens"),
+            "reserved_context_bytes": model.reserved_context_bytes,
+        },
+        "instructions": {
+            "loads_agents_md": model.loads_agents_md,
+            "core_turn_recorded": model.core_turn_recorded,
+            "total_discovered": total_instructions,
+            "truncated_count": max(0, total_instructions - len(model.instruction_files)),
+            "files": instruction_rows,
+        },
+        "skills": {
+            "pinned": list(model.skills_pinned),
+            "counts": skill_counts,
+            "items": skill_items,
+        },
+        "memory": None if model.memory_status is None else model.memory_status.to_payload(),
+        "plugins": {
+            "enabled_count": sum(1 for item in plugin_items if item["enabled"]),
+            "available_count": len(plugin_items),
+            "experimental_enabled_count": sum(
+                1 for item in plugin_items if item["tier"] == "experimental" and item["enabled"]
+            ),
+            "items": plugin_items,
+        },
+        "mcp_servers": {
+            "enabled_count": sum(1 for server in model.mcp_servers if server.enabled),
+            "configured_count": len(model.mcp_servers),
+            "items": [server.to_payload() for server in model.mcp_servers],
+        },
+        "roles": None if model.roles is None else model.roles.to_payload(),
+    }
+
+
+def to_json(model: ContextModel) -> str:
+    """Format `to_payload(model)` as deterministic pretty-printed UTF-8 JSON."""
+    return json.dumps(to_payload(model), indent=2, sort_keys=True, ensure_ascii=False)
 
 
 def _clip(line: Line, width: int) -> Line:
@@ -826,6 +1231,13 @@ def fit(lines: Sequence[Line], room: int) -> list[Line]:
         return [shown[0]]
     hidden = len(shown) - (room - 1)
     return [*shown[: room - 1], (Segment(f"+{hidden} more rows · {CLOSE_HINT}", "muted"),)]
+
+
+def fit_below_transcript(lines: Sequence[Line], room: int) -> list[Line]:
+    """`fit`, led by one blank row taken from the dock's own rows, so the dock never sits flush
+    against the last transcript row (qya51 12B)."""
+    docked = fit(lines, room - 1)
+    return [(), *docked] if docked else fit(lines, room)
 
 
 def plain(lines: Sequence[Line]) -> str:

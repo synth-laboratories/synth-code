@@ -26,7 +26,14 @@ from .history import events
 from .limits import LIMITS
 from .paste_blob import PASTE_BLOB_BYTES_MAX, PasteRefusal, upload_blob
 from .session import _await_input_result
-from .side_agents_mcp import Provider, ReviewBrief, bind_review_run, review_result_for
+from .side_agents_mcp import (
+    Provider,
+    ReviewBrief,
+    bind_review_run,
+    enqueue_verifier_result,
+    require_active_binding,
+    review_result_for,
+)
 
 __all__ = ["VerificationRefused", "read_request", "verify_bound_draft", "verify_draft"]
 
@@ -467,6 +474,7 @@ def verify_draft(
 
 def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
     """Admit a revision-bound review on the active standalone Advisor run."""
+    require_active_binding(client)
     try:
         request = Request.model_validate(data)
         payload = request.model_dump_json(exclude_none=True)
@@ -489,6 +497,7 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
         ) from error
 
     identity = f"verify-{request.request_id.hex}"
+    require_active_binding(client)
     _enroll_delivery(client, identity)
     try:
         admitted = _submit_verification(client, identity, content)
@@ -499,7 +508,8 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
         legacy_content = f"{_LEGACY_TASK}\nVerification request (JSON evidence):\n{payload}"
         admitted = _submit_verification(client, identity, legacy_content)
     _await_input_result(client, identity, admitted["seq"])
-    receipt = review_result_for(client, identity, "advisor")
+    require_active_binding(client)
+    receipt = review_result_for(client, identity, "advisor", enqueue_outbox=False)
     inline_refusal = _inline_verifier_refusal(client, identity) if not receipt["deliveries"] else None
     assessment = _assessment(receipt, inline_refusal=inline_refusal)
     if typed_verdict is not None and assessment.verdict != typed_verdict:
@@ -518,7 +528,8 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
                 "Advisor cited a revision outside this review",
             )
 
-    return {
+    require_active_binding(client)
+    verification = {
         "schema": "synth.code.draft-verification.v1",
         "request_id": str(request.request_id),
         "request_sha256": hashlib.sha256(payload.encode()).hexdigest(),
@@ -543,6 +554,10 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
         "memory_check_seq": memory_check,
         **_delivery_status(client, workspace, identity, assessment, sources),
     }
+    require_active_binding(client)
+    enqueue_verifier_result(client, verification)
+    require_active_binding(client)
+    return verification
 
 
 def _submit_verification(client: Client, identity: str, content: str) -> dict:

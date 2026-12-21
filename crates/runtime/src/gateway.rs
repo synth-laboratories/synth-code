@@ -31,6 +31,7 @@ use crate::{
     journal_actor::CommitHints,
     protocol::{Command, GatewayCommand, Request},
     run_supervisor::{CommitWake, RunSupervisors},
+    step_loop::StepJournal,
     turn_live::LiveRetries,
 };
 
@@ -196,6 +197,8 @@ impl Gateway {
     ) -> Result<()> {
         let mut active = HashSet::with_capacity(CONNECTION_COMMANDS_MAX);
         let mut subscription = None;
+        // Native chat has no event subscription. Drop its presentation grant at EOF.
+        let mut panel_host = None;
         let mut buffered = Some(first);
         let mut reading = true;
         // The connection lives until EOF, a transport failure or a server shutdown.
@@ -204,10 +207,11 @@ impl Gateway {
                 incoming = next_frame(&mut buffered, &mut reader), if reading => {
                     match incoming {
                         Some(frame) => {
-                            self.receive(frame, writer, commands, &mut active, &mut subscription).await?;
+                            self.receive(frame, writer, commands, &mut active, &mut subscription, &mut panel_host).await?;
                         }
                         None => {
                             reading = false;
+                            panel_host = None;
                             subscription = None;
                         }
                     }
@@ -249,6 +253,7 @@ impl Gateway {
         commands: &mut JoinSet<(u64, Result<CommandReply>)>,
         active: &mut HashSet<u64>,
         subscription: &mut Option<Subscription>,
+        panel_host: &mut Option<Arc<crate::surface::agent_ui::Policy>>,
     ) -> Result<()> {
         if frame.fatal {
             write(
@@ -288,7 +293,21 @@ impl Gateway {
                     GatewayCommand::Initialize {
                         client_version,
                         capabilities,
-                    } => initialize(&client_version, &capabilities, self.scoped),
+                    } => initialize(&client_version, &capabilities, self.scoped || viewer.is_some()),
+                    GatewayCommand::MacPanelHost { enabled } => {
+                        if self.scoped || viewer.is_some() || !run.starts_with("code-") {
+                            Err(invalid_request("panel_host_requires_owner", run_ids(&run)).into())
+                        } else {
+                            *panel_host = if enabled {
+                                Some(self.actor.surfaces().terminals.attach(
+                                    &run, crate::surface::agent_ui::Policy::MacPanels,
+                                )?)
+                            } else {
+                                None
+                            };
+                            Ok(CommandReply::Empty(()))
+                        }
+                    }
                     GatewayCommand::Subscribe { after, agent_ui } => {
                         if agent_ui.is_some() && (self.scoped || viewer.is_some()) {
                             Err(invalid_request("terminal_requires_owner", run_ids(&run)).into())
@@ -351,6 +370,41 @@ impl Gateway {
         opened.terminal = terminal;
         *active = Some(opened);
         Ok(Subscribed { after }.into())
+    }
+
+    async fn checked_core_denial(
+        &self,
+        request: &Request,
+    ) -> Result<Option<crate::core_eligibility::CheckedDenial>> {
+        let Command::SubmitInput(submission) = &request.command else {
+            return Ok(None);
+        };
+        if submission.target.0 != "core" || !crate::core_eligibility::has_denial() {
+            return Ok(None);
+        }
+        let run = request.run.clone();
+        let route = self.actor.transact(move |db| {
+            let profile_exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles WHERE run=?1)",
+                [&run],
+                |row| row.get(0),
+            )?;
+            if !profile_exists {
+                return Ok(None);
+            }
+            let (_, profile) = crate::profiles::load_active(db, &run)?;
+            let (provider, _) = profile.assignment(db, &run, "core")?;
+            let model = if crate::core_eligibility::applies_provider(provider) {
+                crate::models::selected(db, &run, "core", provider)?
+            } else {
+                None
+            };
+            Ok(model.map(|model| (provider, model)))
+        }).await?;
+        let Some((provider, model)) = route else {
+            return Ok(None);
+        };
+        Ok(crate::core_eligibility::recheck(provider, &model).await)
     }
 
     async fn dispatch(&self, mut request: Request) -> Result<CommandReply> {
@@ -442,7 +496,21 @@ impl Gateway {
         let retain_custody = turn.is_some()
             || wake.is_some()
             || (!crate::journal::is_read(&request) && crate::surface::is_command(&request.command));
-        let reply = call(&self.actor, Dispatch::Request(request), retain_custody).await?;
+        let observed = self.checked_core_denial(&request).await?;
+        let reply = match observed {
+            Some(denial) => {
+                let surfaces = self.actor.surfaces().clone();
+                self.actor.transact(move |db| {
+                    crate::journal::apply_writer_with_checked_denial(db, request, &surfaces, Some(&denial))
+                }).await?
+            }
+            None => call(&self.actor, Dispatch::Request(request), retain_custody).await?,
+        };
+        if let CommandReply::SideControls(controls) = &reply {
+            for (worker, turn) in &controls.stopped {
+                self.runs.wake_turn(worker, turn);
+            }
+        }
         if let Some(wake) = wake {
             self.runs.wake(wake);
         }
@@ -601,6 +669,11 @@ fn initialize(client_version: &str, capabilities: &[String], scoped: bool) -> Re
             "surface_state",
             "agent_ui",
             "agent_ui_views",
+            "mac_panel_host",
+            "side_angel_v1",
+            "side_angel_manager_v1",
+            "side_angel_team_v1",
+            "job_launch_custody",
         ]
     };
     Ok(Initialized {
@@ -625,7 +698,7 @@ fn describe(lifecycle: Option<crate::runtime_idle::Lifecycle>) -> Result<Command
         versions: [1, 2],
         retention: "local_until_removed",
         target: std::env::current_dir()?,
-        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority"],
+        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority","monitor.control","monitor.control_status","monitor.control_identity","job.launch.bind","job.launch.settle","job.stop.refused","memory.record","plugin.access.revoked"],
         plugins: &["research","memory","skills","swarms","hillclimb"],
         manifests: [hillclimb::manifest()],
         capabilities: composition::installed_capabilities(),
@@ -752,6 +825,17 @@ mod tests {
         let wire = serde_json::to_value(&reply)?;
         let expected = if cfg!(feature = "public-edition") { "public" } else { "beta" };
         assert_eq!(wire["edition"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn initialize_job_launch_custody_is_owner_only() -> Result<()> {
+        for (scoped, expected) in [(false, true), (true, false)] {
+            let CommandReply::Initialized(reply) = initialize("test", &[], scoped)? else {
+                anyhow::bail!("initialize returned another reply");
+            };
+            assert_eq!(reply.capabilities.contains(&"job_launch_custody"), expected);
+        }
         Ok(())
     }
 

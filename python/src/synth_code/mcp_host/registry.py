@@ -84,6 +84,7 @@ class CatalogEntry:
 
 
 SUPPORTED_TRANSPORTS: Final = frozenset({"streamable_http", "stdio"})
+SUPPORTED_AUTH_MODES: Final = frozenset({"oauth", "none"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +100,7 @@ class ServerDef:
     env_map: tuple[str, ...] = ()
     account: str | None = None
     sandbox: bool = True
+    auth: str = "oauth"
 
     @property
     def identity(self) -> str:
@@ -148,9 +150,17 @@ class Workspace:
             raise McpRefusal(Code.TOOL_NOT_GRANTED, Stage.GRANT, f"tool {tool!r} on {server_id!r} is not granted")
 
 
+def default_mcp_home() -> Path:
+    """Resolve the default MCP host root, honoring `SYNTH_CODE_HOME` when set."""
+    explicit = os.environ.get("SYNTH_CODE_HOME")
+    if explicit and explicit.strip():
+        return Path(explicit).expanduser() / "mcp"
+    return Path.home() / ".synth-code" / "mcp"
+
+
 @dataclass(frozen=True, slots=True)
 class Home:
-    root: Path = field(default_factory=lambda: Path.home() / ".synth-code" / "mcp")
+    root: Path = field(default_factory=default_mcp_home)
 
     @property
     def servers(self) -> Path:
@@ -231,6 +241,9 @@ def load(home: Home, server_id: str) -> ServerDef:
     account = raw.get("account")
     if account is not None and (not isinstance(account, str) or not account.strip()):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'account' must be a non-empty string")
+    auth = raw.get("auth", "oauth")
+    if not isinstance(auth, str) or auth not in SUPPORTED_AUTH_MODES:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'auth' must be 'oauth' or 'none'")
     if transport == "stdio":
         raw_argv = raw.get("argv")
         if not isinstance(raw_argv, list):
@@ -259,6 +272,7 @@ def load(home: Home, server_id: str) -> ServerDef:
         env_map=env_map,
         account=account,
         sandbox=sandbox,
+        auth=auth,
     )
 
 
@@ -285,6 +299,8 @@ def save(home: Home, server: ServerDef) -> Path:
     _check_id(server.id)
     if server.transport not in SUPPORTED_TRANSPORTS:
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"unsupported transport {server.transport!r}")
+    if server.auth not in SUPPORTED_AUTH_MODES:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"unsupported auth mode {server.auth!r}")
     if server.transport == "stdio":
         argv = validate_argv(server.argv)
         env_map = validate_env_map(server.env_map)
@@ -306,6 +322,7 @@ def save(home: Home, server: ServerDef) -> Path:
             "client_id": server.client_id,
             "callback_port": server.callback_port,
             "account": server.account,
+            "auth": server.auth if server.auth != "oauth" else None,
         }
     home.private_dir(home.servers)
     body = "".join(f"{k} = {_toml_value(v)}\n" for k, v in fields.items() if v is not None)

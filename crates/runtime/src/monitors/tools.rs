@@ -185,8 +185,8 @@ pub(crate) const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{
   {"type":"object","properties":{"type":{"const":"glyph"},"stream":{"type":"string"}},"required":["type","stream"],"additionalProperties":false},
   {"type":"object","properties":{"type":{"const":"hillclimb"},"run":{"type":"string"}},"required":["type","run"],"additionalProperties":false},
   {"type":"object","properties":{"type":{"const":"journal"},"kind":{"type":"string"}},"required":["type","kind"],"additionalProperties":false},
-  {"type":"object","properties":{"type":{"const":"file"},"glob":{"type":"string"}},"required":["type","glob"],"additionalProperties":false},
-  {"type":"object","properties":{"type":{"const":"probe"},"command":{"type":"string"}},"required":["type","command"],"additionalProperties":false}
+  {"type":"object","properties":{"type":{"const":"file"},"glob":{"type":"string","description":"Workspace-relative file path or glob (e.g. Queue.jsonl, logs/*.jsonl). Exposes fields and counts: files, bytes, lines, non_empty_lines, unique_lines, records."}},"required":["type","glob"],"additionalProperties":false},
+  {"type":"object","properties":{"type":{"const":"probe"},"command":{"type":"string","description":"Print one JSON object to stdout. Put numeric threshold metrics under fields, for example {\"fields\":{\"queue_depth\":5}}. Use queue_depth as the condition field. Top-level metric keys are rejected."}},"required":["type","command"],"additionalProperties":false}
  ]},
  "condition":{"anyOf":[
   {"type":"object","properties":{"type":{"enum":["changed","shape_changed","finished","failed"]}},"required":["type"],"additionalProperties":false},

@@ -75,9 +75,12 @@ def _capped(paths, cap: int) -> tuple[tuple[str, ...], bool]:
 
 
 def _git_paths(root: Path) -> PathListing:
+    from .rex_protocol import scrub_osc7577_env
+
     try:
         done = subprocess.run(
             ("git", "-C", str(root), *_GIT_LS_FILES),
+            env=scrub_osc7577_env(),
             capture_output=True, timeout=MENTION_LISTING_TIMEOUT_S, check=True,
         )
     except (OSError, subprocess.SubprocessError) as error:

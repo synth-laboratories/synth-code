@@ -3,7 +3,7 @@ use super::SteeringPhase;
 use crate::input_queue::TurnEnd;
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use engine_core::EntityId;
 use engine_core::lifecycle::{Input, InputChange, NonDelivery, UpstreamRefusal};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -26,28 +26,45 @@ pub(crate) enum Author {
 
 impl Steering<'_> {
     pub(crate) fn queue(
+        &self, tx: &Transaction<'_>, source: i64, target: &str, text: &str, author: Author,
+    ) -> Result<i64> {
+        self.queue_with_phase(tx, source, target, text, author, SteeringPhase::Pending)
+    }
+
+    pub(super) fn queue_for_step(
+        &self, tx: &Transaction<'_>, source: i64, target: &str, text: &str, author: Author,
+    ) -> Result<i64> {
+        self.queue_with_phase(tx, source, target, text, author, SteeringPhase::StepPending)
+    }
+
+    fn queue_with_phase(
         &self,
         tx: &Transaction<'_>,
         source: i64,
         target: &str,
         text: &str,
         author: Author,
+        phase: SteeringPhase,
     ) -> Result<i64> {
         let input = self.input_id();
         let (from, actor) = match author {
             Author::Owner => ("owner", ActorRef::Owner),
         };
         let queued = Input::Received.advance(&InputChange::Queue)?;
+        let mut payload = json!({
+            "id":input,"from":from,"target":target,"parts":[{"type":"text","text":text}],
+            "expected_turn_id":self.turn,"operation":self.operation,"delivery":"turn_only",
+        });
+        if phase == SteeringPhase::StepPending {
+            payload["owner_steering"] = json!(crate::step_steering::CAPABILITY);
+        }
         let received = self.append(
             tx,
             source,
             &input,
             "input.received",
             actor,
-            json!({
-                "id":input,"from":from,"target":target,"parts":[{"type":"text","text":text}],
-                "expected_turn_id":self.turn,"operation":self.operation,"delivery":"turn_only",
-            }),
+            payload,
         )?;
         self.append(tx, received, &input, "input.queued", ActorRef::Engine,
             json!({"id":input,"status":queued.phase(),"target":target,"operation":self.operation,"delivery":"turn_only"}))?;
@@ -59,7 +76,7 @@ impl Steering<'_> {
                 self.operation,
                 text,
                 received,
-                SteeringPhase::Pending.as_str()
+                phase.as_str()
             ],
         )?;
         Ok(received)
@@ -143,9 +160,35 @@ pub(crate) fn claim(
     run: &str,
     turn: &str,
 ) -> Result<Option<SteeringControl>> {
+    claim_with_phase(tx, run, turn, SteeringPhase::Pending, SteeringPhase::Claimed, None)
+}
+
+pub(crate) fn claim_for_step(
+    tx: &Transaction<'_>, run: &str, turn: &str, reservation: i64,
+) -> Result<Option<SteeringControl>> {
+    claim_with_phase(
+        tx, run, turn, SteeringPhase::StepPending, SteeringPhase::StepClaimed, Some(reservation),
+    )
+}
+
+fn claim_with_phase(
+    tx: &Transaction<'_>, run: &str, turn: &str,
+    pending: SteeringPhase, claimed: SteeringPhase, reservation: Option<i64>,
+) -> Result<Option<SteeringControl>> {
     let row = tx.query_row(
-        "SELECT operation,message,seq FROM steering WHERE run=? AND id=? AND phase=? ORDER BY seq LIMIT 1",
-        params![run, turn, SteeringPhase::Pending.as_str()],
+        "SELECT s.operation,s.message,s.seq FROM steering s
+         JOIN events e ON e.run=s.run AND e.seq=s.seq
+         WHERE s.run=?1 AND s.id=?2 AND s.phase=?3
+           AND (?4 IS NULL OR (e.cause=?4 AND e.kind='input.received'
+               AND json_extract(e.payload,'$.from')='owner'
+               AND json_extract(e.payload,'$.expected_turn_id')=s.id
+               AND json_extract(e.payload,'$.operation')=s.operation
+               AND json_extract(e.payload,'$.target')='core'
+               AND json_extract(e.payload,'$.parts[0].text')=s.message
+               AND EXISTS(SELECT 1 FROM fact_metadata m WHERE m.run=e.run AND m.seq=e.seq
+                 AND json_extract(m.actor,'$.kind')='owner')))
+         ORDER BY s.seq LIMIT 1",
+        params![run, turn, pending.as_str(), reservation],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
     ).optional()?;
     let Some((operation, message, received)) = row else {
@@ -154,11 +197,11 @@ pub(crate) fn claim(
     tx.execute(
         "UPDATE steering SET phase=? WHERE run=? AND id=? AND operation=? AND phase=?",
         params![
-            SteeringPhase::Claimed.as_str(),
+            claimed.as_str(),
             run,
             turn,
             operation,
-            SteeringPhase::Pending.as_str()
+            pending.as_str()
         ],
     )?;
     let steering = Steering {
@@ -235,6 +278,29 @@ pub(crate) fn acknowledge(
     )
 }
 
+/// Settle only a step-owned claim, using the admitted provider answer as its cause.
+pub(crate) fn acknowledge_step(
+    tx: &Transaction<'_>, run: &str, turn: &str, operation: &str, answered_seq: i64,
+) -> Result<()> {
+    let provider: String = tx.query_row(
+        "SELECT provider FROM jobs WHERE run=? AND id=?",
+        params![run, turn],
+        |row| row.get(0),
+    )?;
+    let changed = tx.execute(
+        "UPDATE steering SET phase=? WHERE run=? AND id=? AND operation=? AND phase=?",
+        params![
+            SteeringPhase::Delivered.as_str(), run, turn, operation,
+            SteeringPhase::StepClaimed.as_str(),
+        ],
+    )?;
+    ensure!(changed == 1, "owner_step_steering_claim_changed_before_ack");
+    Steering { run, turn, operation }.disposition(
+        tx, answered_seq, SteeringPhase::Delivered,
+        InputChange::Steer { turn: EntityId(turn.into()) }, ActorRef::Provider(&provider),
+    )
+}
+
 /// Settle every steer still bound to `turn`. An unclaimed steer is dropped as
 /// `not_delivered` when the turn settles, and withdrawn (owner actor) when the
 /// owner stopped the turn; a claimed one is always quarantined.
@@ -246,12 +312,16 @@ pub(crate) fn finish(
     end: TurnEnd,
 ) -> Result<()> {
     let pending = tx.prepare(
-        "SELECT operation,phase FROM steering WHERE run=? AND id=? AND phase IN (?,?) ORDER BY seq",
-    )?.query_map(params![run, turn, SteeringPhase::Pending.as_str(), SteeringPhase::Claimed.as_str()], |row| {
+        "SELECT operation,phase FROM steering WHERE run=? AND id=? AND phase IN (?,?,?,?) ORDER BY seq",
+    )?.query_map(params![
+        run, turn, SteeringPhase::Pending.as_str(), SteeringPhase::Claimed.as_str(),
+        SteeringPhase::StepPending.as_str(), SteeringPhase::StepClaimed.as_str(),
+    ], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?.collect::<Result<Vec<_>, _>>()?;
     for (operation, prior) in pending {
-        let unclaimed = prior == SteeringPhase::Pending.as_str();
+        let unclaimed = prior == SteeringPhase::Pending.as_str()
+            || prior == SteeringPhase::StepPending.as_str();
         let (phase, change, actor) = match end {
             TurnEnd::Settled if unclaimed => (
                 SteeringPhase::NotDelivered,

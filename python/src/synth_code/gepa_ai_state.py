@@ -11,12 +11,28 @@ failed attempts, then curve points) are shed until the encoded snapshot fits
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .gepa_ai_glyph import GepaAiFold, candidate_key
+from .hillclimb_evidence import evaluate_paired_runs
 from .limits import LIMITS
+from .paired_comparison import (
+    CaseOutcome,
+    ComparisonDecision,
+    EvaluationRun,
+    EvidenceCitation,
+    SpendReceipt,
+)
 
-__all__ = ("PHASES", "StateTooLarge", "encoded_size", "project_state")
+__all__ = (
+    "PHASES",
+    "StateTooLarge",
+    "encoded_size",
+    "evaluate_held_out_comparison",
+    "project_state",
+)
 
 # The panel's phase word for each fold phase or terminal run lifecycle.
 PHASES = {
@@ -62,8 +78,116 @@ def _lineage_row(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def evaluate_held_out_comparison(
+    fold: GepaAiFold,
+    *,
+    baseline_run_id: str,
+    candidate_run_id: str,
+    evaluator_digest: str,
+    input_digest: str,
+    baseline_version_digest: str,
+    candidate_version_digest: str,
+    seeds: Mapping[str, int] | None = None,
+    baseline_spend: SpendReceipt | None = None,
+    candidate_spend: SpendReceipt | None = None,
+    min_improvement: float = 0.0,
+    max_case_regression: float = 0.0,
+    approved_root: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    extra_citations: Sequence[EvidenceCitation] = (),
+) -> ComparisonDecision:
+    """Evaluate ``fold.held_out`` through strict paired comparison and optional read-only ledger verification."""
+    held = fold.held_out
+    if held is None:
+        raise ValueError("gepa_ai_state_held_out_missing")
+
+    case_ids = sorted(held.seed_scores)
+    if seeds is None:
+        case_seeds = {case_id: idx for idx, case_id in enumerate(case_ids)}
+    else:
+        missing_seeds = [case_id for case_id in case_ids if case_id not in seeds]
+        if missing_seeds:
+            raise ValueError(f"gepa_ai_state_missing_case_seeds:{','.join(missing_seeds)}")
+        case_seeds = {case_id: seeds[case_id] for case_id in case_ids}
+
+    ordered_seeds = tuple(dict.fromkeys(case_seeds[case_id] for case_id in case_ids))
+    base_spend = baseline_spend or SpendReceipt(cost_usd=0.0, evaluations=len(case_ids))
+    cand_spend = candidate_spend or SpendReceipt(cost_usd=0.0, evaluations=len(case_ids))
+
+    baseline_run = EvaluationRun(
+        run_id=baseline_run_id,
+        label=candidate_key(0),
+        evaluator_digest=evaluator_digest,
+        input_digest=input_digest,
+        version_digest=baseline_version_digest,
+        split=held.split,
+        seeds=ordered_seeds,
+        cases=tuple(
+            CaseOutcome(case_id=case_id, seed=case_seeds[case_id], score=held.seed_scores[case_id])
+            for case_id in case_ids
+        ),
+        spend=base_spend,
+    )
+    candidate_run = EvaluationRun(
+        run_id=candidate_run_id,
+        label=candidate_key(held.best_candidate_idx),
+        evaluator_digest=evaluator_digest,
+        input_digest=input_digest,
+        version_digest=candidate_version_digest,
+        split=held.split,
+        seeds=ordered_seeds,
+        cases=tuple(
+            CaseOutcome(case_id=case_id, seed=case_seeds[case_id], score=held.best_scores[case_id])
+            for case_id in case_ids
+        ),
+        spend=cand_spend,
+    )
+    return evaluate_paired_runs(
+        baseline_run,
+        candidate_run,
+        approved_root=approved_root,
+        ledger_path=ledger_path,
+        min_improvement=min_improvement,
+        max_case_regression=max_case_regression,
+        extra_citations=extra_citations,
+    )
+
+
+def _comparison_summary(decision: ComparisonDecision) -> dict[str, Any]:
+    first = decision.first_failing_case
+    return {
+        "decision": decision.decision.value,
+        "rationale": decision.rationale[:_TEXT],
+        "mean_delta": decision.mean_delta,
+        "scored_pairs": decision.scored_pairs,
+        "improved_count": decision.improved_count,
+        "regressed_count": decision.regressed_count,
+        "tied_count": decision.tied_count,
+        "first_failing_case": (
+            None
+            if first is None
+            else {
+                "case_id": first.case_id[:_TEXT],
+                "seed": first.seed,
+                "baseline_score": first.baseline_score,
+                "candidate_score": first.candidate_score,
+                "delta": first.delta,
+                "failure_reason": (first.failure_reason or "")[:_TEXT],
+            }
+        ),
+        "decision_sha256": decision.decision_sha256,
+        "citations": [citation.to_dict() for citation in decision.citations],
+    }
+
+
 def project_state(
-    fold: GepaAiFold, *, run: str, target: str, lever: str, lifecycle: str | None = None
+    fold: GepaAiFold,
+    *,
+    run: str,
+    target: str,
+    lever: str,
+    lifecycle: str | None = None,
+    paired_decision: ComparisonDecision | None = None,
 ) -> dict[str, Any]:
     """The bounded ``gepa-ai-state`` snapshot. ``lifecycle`` overrides the fold's phase once the
     producer has closed the run (``completed`` or ``failed``)."""
@@ -111,7 +235,7 @@ def project_state(
     if fold.held_out is not None:
         held = fold.held_out
         pairs = sorted(held.seed_scores)
-        state["held_out"] = {
+        held_payload: dict[str, Any] = {
             "split": held.split,
             "selected": candidate_key(held.best_candidate_idx),
             "seed": candidate_key(0),
@@ -130,6 +254,9 @@ def project_state(
                 for key in pairs[: LIMITS.gepa_ai_glyph_example_deltas_max]
             ],
         }
+        if paired_decision is not None:
+            held_payload["comparison"] = _comparison_summary(paired_decision)
+        state["held_out"] = held_payload
     return _shed(state)
 
 

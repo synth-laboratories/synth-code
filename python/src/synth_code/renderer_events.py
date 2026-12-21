@@ -12,8 +12,10 @@ from .transcript_frames import MessageCompleted, ToolKind, ToolOutcome
 
 __all__ = [
     "IGNORED_KINDS",
+    "DelegationRefusal",
     "EventKind",
     "FileChanged",
+    "McpEventItem",
     "ReasoningSummary",
     "RenderEvent",
     "RenderNode",
@@ -59,8 +61,12 @@ class EventKind(StrEnum):
     CORE_STEER_REQUESTED = "core.steer.requested"
     CORE_TURN_SERVICE_TIER = "core.turn.service_tier"
     CORE_USER_NOTIFIED = "core.user.notified"
+    DELEGATION_REFUSED = "delegation.refused"
     EFFECT_APPROVED = "effect.approved"
     EFFECT_DENIED = "effect.denied"
+    # A proposal a newer one for the same target replaced (runtime actor): Replaced, never Denied.
+    EFFECT_SUPERSEDED = "effect.superseded"
+    EFFECT_APPROVAL_REFUSED = "effect.approval.refused"
     EFFECT_IN_DOUBT = "effect.in_doubt"
     EFFECT_PROPOSED = "effect.proposed"
     EFFECT_RECONCILED = "effect.reconciled"
@@ -68,7 +74,18 @@ class EventKind(StrEnum):
     EFFECT_SUCCEEDED = "effect.succeeded"
     FILE_CHANGED = "file.changed"
     INPUT_RECEIVED = "input.received"
+    MCP_EVENT = "mcp.event"
     MESSAGE_COMPLETED = "message.completed"
+    # Owner `/memory` changes: each paints one lasting `Memory · …` row (owner_activity.py).
+    MEMORY_PREFERENCE_REVISED = "memory.preference_revised"
+    MEMORY_PREFERENCE_UNDONE = "memory.preference_undone"
+    MEMORY_RECALL_CHANGED = "memory.recall_changed"
+    MEMORY_RECALL_ENTRY_ADDED = "memory.recall_entry_added"
+    JOB_FAILED = "job.failed"
+    JOB_LAUNCH_SETTLED = "job.launch.settled"
+    JOB_STOP_REFUSED = "job.stop.refused"
+    MONITOR_CONTROL = "monitor.control"
+    MONITOR_REMOVED = "monitor.removed"
     MONITOR_FIRED = "monitor.fired"
     NODE_CLOSED = "node.closed"
     NODE_OPENED = "node.opened"
@@ -87,6 +104,7 @@ class EventKind(StrEnum):
     TOOL_STARTED = "tool.started"
     TURN_FINISHED = "turn.finished"
     TURN_RESERVED = "turn.reserved"
+    TURN_AWAITING_WAKE = "turn.awaiting_wake"
     TURN_STEER_REFUSED = "turn.steer_refused"
     USER_MESSAGE = "user.message"
     USER_STEER = "user.steer"
@@ -105,6 +123,7 @@ class EventKind(StrEnum):
     TURN_CANCEL_REQUESTED = "turn.cancel_requested"
     INPUT_QUEUED = "input.queued"
     INPUT_ADMITTED = "input.admitted"
+    INPUT_STEER_STEP_INCLUDED = "input.steer_step_included"
     INPUT_STEERED = "input.steered"
     INPUT_WITHDRAWN = "input.withdrawn"
     INPUT_NOT_DELIVERED = "input.not_delivered"
@@ -130,6 +149,32 @@ def _ignored(reason: str, *kinds: str) -> dict[str, str]:
 # `EventKind.UNKNOWN` and renders as a visible "Unknown event · <kind>" row.
 # `tests/test_event_kinds_rust.py` cross-checks this list against the Rust kind literals.
 IGNORED_KINDS: Mapping[str, str] = {
+    "portal.changed": "Mounted readers project these revisions directly.",
+    "manager.opened": "The private Manager session appears in the owner session list.",
+    "manager.assigned": "The owner sees the assigned agent in Manager sessions.",
+    "manager.order": "The owner sees the command receipt in Manager sessions.",
+    "manager.message": "The owner reads this receipt in the private conversation.",
+    "manager.availability": "Visible in Manager session controls.",
+    "manager.revoked": "Visible in Manager session controls.",
+    "manager.reserved": "Included in the Manager allowance.",
+    "manager.usage": "The step receipt carries usage.",
+    "manager.settled": "Reconciled in the session balance.",
+    "manager.refused": "Visible in the private conversation.",
+    "manager.interrupted": "Visible in the private conversation and balance.",
+    "advisor.bound": "Pairing appears in the owner's companion status.",
+    "advisor.availability": "Visible in the connection controls.",
+    "advisor.revoked": "Pairing appears in the owner's companion status.",
+    "advisor.checkpoint": "The queued input has its own lifecycle.",
+    "advisor.reserved": "Included in the Advisor allowance.",
+    "advisor.refused": "Included in the Advisor allowance.",
+    "advisor.usage": "The step receipt already carries usage.",
+    "advisor.evidence": "Bound evidence is private to its review.",
+    "advisor.question": "A verified request is projected into the decision inbox.",
+    "advisor.acknowledged": "Host receipt for a notice.",
+    "advisor.claimed": "Host disposition for a notice.",
+    "advisor.interrupted": "Review admission or delivery stopped. See usage for outstanding exposure.",
+    "advisor.settled": "Verified review settlement is available under usage.",
+    "companion.changed": "Local state has its own revision cursor.",
     "advisor.review.retry_requested": "internal recovery before an Advisor outcome or an incomplete review",
     "advisor.handoff.retry_requested": "internal recovery of a forwarded recommendation awaiting disposition",
     "workflow.reviewed": "saved review replay receipt used to mount the workflow panel",
@@ -182,6 +227,8 @@ IGNORED_KINDS: Mapping[str, str] = {
                "keeps every output and the checkpoint step's own text renders as its message",
                "step.outputs_hidden", "step.checkpoint_requested", "step.checkpoint_applied",
                "step.completed_empty"),
+    **_ignored("the owner's refused monitor control; the footer already shows it, the journal keeps the code",
+               "monitor.control.refused"),
     **_ignored("viewer access grants; not part of the conversation",
                "viewer.granted", "viewer.revoked"),
     **_ignored("agent panel revision; agent.panel_requested drives the visible panel",
@@ -216,6 +263,14 @@ IGNORED_KINDS: Mapping[str, str] = {
                "source.registered"),
     **_ignored("memory provenance (SYN-6247): which MEMORY.md revision a session read; not conversation content",
                "memory.read.recorded"),
+    **_ignored("per-monitor mutations are part of the same owner transaction as the monitor.control row",
+               "monitor.paused", "monitor.resumed"),
+    **_ignored("launcher custody binding; the settlement or Jobs source supplies the visible state",
+               "job.launch.bound"),
+    **_ignored("plugin access revoked before delivery (qfv43); approvals.py reads it to change the card",
+               "effect.invalidated"),
+    **_ignored("per-step context selection (case 12); /context and the step receipt show it",
+               "context.selected"),
     **_ignored("monitor backlog bound (lane:glyphdur2); the rows it skipped stay glyph.event facts",
                "monitor.backlog.truncated"),
     **_ignored("approved monitor probe refused fail-closed (SYN-6465); recorded in journal telemetry and monitor state",
@@ -239,6 +294,47 @@ IGNORED_KINDS: Mapping[str, str] = {
     **_ignored("Core bounded comparison artifact receipt (SYN-6506); tracked in bounded_comparisons_v1 rather than chat transcript",
                "research.comparison.recorded"),
 }
+
+
+@dataclass(frozen=True)
+class DelegationRefusal:
+    scope: str
+    limit: int
+    current: int | None
+
+    @classmethod
+    def from_event(cls, data: Mapping[str, Any]) -> DelegationRefusal | None:
+        if data.get("parent") != "core" or data.get("code") != "agent_assignment_limit":
+            return None
+        scope, limit = data.get("scope"), data.get("limit")
+        current, requested = data.get("current"), data.get("requested")
+        if scope not in ("per_run", "concurrent", "turns", "batch"):
+            return None
+        if any(type(n) is not int or n < 0 for n in (limit, requested)):
+            return None
+        if scope == "batch":
+            return cls(scope, limit, None) if not 1 <= requested <= limit else None
+        if type(current) is not int or current < 0:
+            return None
+        exceeded = current > limit if scope == "turns" else current + requested > limit
+        return cls(scope, limit, current) if exceeded else None
+
+    @property
+    def exhausted(self) -> bool:
+        return self.scope in ("per_run", "concurrent") and self.current >= self.limit
+
+    def labels(self) -> tuple[str, str]:
+        if self.scope == "batch":
+            return "Batch size out of range", f"1–{self.limit} assignments"
+        if self.scope == "turns":
+            return "Turn limit reached", "New run required"
+        if self.limit == 0:
+            return "Delegation disabled", "No assignments allowed"
+        if not self.exhausted:
+            free = self.limit - self.current
+            return "Batch exceeds capacity", f"{free} slot{'s' if free != 1 else ''} available"
+        recovery = "New run required" if self.scope == "per_run" else "No free slots"
+        return f"Capacity full ({self.current}/{self.limit})", recovery
 
 
 class TurnOutcome(StrEnum):
@@ -309,6 +405,8 @@ class ToolStarted:
     parent_tool_id: str | None
     pinned: bool
     finish: ToolFinished | None
+    # The file a read/write names: the first action path, else the first touched path.
+    subject: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +463,22 @@ class InputWithdrawn:
 
 
 @dataclass(frozen=True, slots=True)
+class McpEventItem:
+    server: str
+    event_id: str
+    kind: str
+    method: str
+    event_name: str | None = None
+    subscription_id: str | None = None
+    cursor: str | None = None
+    truncated: bool | None = None
+    resource_uri: str | None = None
+    level: str | None = None
+    summary: str | None = None
+    observed_at: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TurnFinished:
     outcome: TurnOutcome
     cancelled_label: str
@@ -376,6 +490,7 @@ TranscriptPayload = (
     | ToolStarted
     | ToolFinished
     | FileChanged
+    | McpEventItem
     | TurnFinished
 )
 
@@ -431,6 +546,17 @@ def render_event(event: Mapping[str, Any]) -> RenderEvent:
     )
 
 
+def _tool_subject(display: Mapping[str, Any]) -> str | None:
+    """The path a tool names (`read` action path, else its first touched file), if any."""
+    for action in display.get("actions") or ():
+        if isinstance(action, Mapping) and isinstance(path := action.get("path"), str) and path.strip():
+            return path.strip()
+    touched = display.get("touched") or ()
+    if touched and isinstance(touched[0], str) and touched[0].strip():
+        return touched[0].strip()
+    return None
+
+
 def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload | None:
     data = event["payload"]
     change = event.get("history_change")
@@ -453,6 +579,7 @@ def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload 
                 ToolFinished.decode(tool_id, finish, projected=True)
                 if finish is not None
                 else None,
+                _tool_subject(display),
             )
         case EventKind.TOOL_FINISHED:
             return ToolFinished.decode(
@@ -462,6 +589,21 @@ def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload 
             )
         case EventKind.FILE_CHANGED:
             return FileChanged(data.get("tool_id"), data["path"], data.get("rename_to"))
+        case EventKind.MCP_EVENT:
+            return McpEventItem(
+                server=str(data["server"]),
+                event_id=str(data["event_id"]),
+                kind=str(data["kind"]),
+                method=str(data["method"]),
+                event_name=data.get("event_name"),
+                subscription_id=data.get("subscription_id"),
+                cursor=data.get("cursor"),
+                truncated=data.get("truncated"),
+                resource_uri=data.get("resource_uri"),
+                level=data.get("level"),
+                summary=data.get("summary"),
+                observed_at=data.get("observed_at"),
+            )
         case EventKind.TURN_FINISHED:
             outcome = data["outcome"]
             label = (data.get("fault") or {}).get("label", "Turn stopped")

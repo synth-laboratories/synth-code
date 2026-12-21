@@ -3,8 +3,8 @@
 //! A stepped turn advertises `steerable: false`: queued owner inputs carrying
 //! `expected_turn_id` stay ordinary queued inputs for the next turn (never bound
 //! as steers or refused with `active_turn_not_steerable`). Explicit `steer`
-//! controls (and any pre-existing queue steer that reaches `step_steering::refuse`)
-//! are refused with `active_turn_not_steerable` and kept as input, never lost.
+//! controls on legacy reservations (and pre-existing queue steers) are refused
+//! with `active_turn_not_steerable` and kept as input, never lost.
 
 use super::step_park::{RUN, TURN, fixture, locked};
 use crate::{
@@ -61,6 +61,17 @@ fn bound_queue_steer(db: &mut Connection, id: &str, text: &str) -> Result<()> {
     )?;
     let steered = submit_with_expected_turn(db, id, text)?;
     assert_eq!(steered.as_deref(), Some(TURN), "input {id} must steer the turn");
+    Ok(())
+}
+
+/// Reproduce a stored reservation created before next-provider-step steering existed.
+fn use_legacy_step_reservation(db: &Connection) -> Result<()> {
+    let updated = db.execute(
+        "UPDATE events SET payload=json_remove(payload,'$.capabilities.owner_steering')
+         WHERE run=?1 AND seq=(SELECT seq FROM jobs WHERE run=?1 AND id=?2)",
+        params![RUN, TURN],
+    )?;
+    anyhow::ensure!(updated == 1, "expected exactly one legacy step reservation");
     Ok(())
 }
 
@@ -175,6 +186,7 @@ fn table_steer_to_step_turn_is_refused_and_submitted_as_input() -> Result<()> {
     }
     let fixture = fixture("steer-table")?;
     locked(&fixture.db, |db| {
+        use_legacy_step_reservation(db)?;
         crate::turn_settlement::steer(db, RUN, TURN, "op-1", "prefer small edits")?;
         let steering = claim_steer(db)?.context("table steer claimed")?;
         assert_eq!(steering.operation, "op-1");
@@ -206,6 +218,7 @@ fn several_pending_steers_to_step_turn_are_all_kept() -> Result<()> {
     }
     let fixture = fixture("steer-many")?;
     locked(&fixture.db, |db| {
+        use_legacy_step_reservation(db)?;
         bound_queue_steer(db, "steer-1", "first")?;
         bound_queue_steer(db, "steer-2", "second")?;
         crate::turn_settlement::steer(db, RUN, TURN, "op-a", "third")?;

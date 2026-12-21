@@ -1,0 +1,15 @@
+[project]
+name = "synth-code-econ-backend"
+version = "0.1.0"
+description = "Portable zero-CDN backend for the optional first-party Synth Code Econ pack."
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.synth-code.backend]
+module = "synth_econ_backend"
+version = 1
+revision = 1
+requires-python = "==3.12.*"

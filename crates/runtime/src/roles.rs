@@ -1,5 +1,5 @@
 //! Role turn reservation, provider selection, and context assembly.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::Job as JobLifecycle;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,12 @@ pub(crate) fn reserve(
     {
         ensure!(queued_text.is_some(), "input_turn_managed_by_queue");
     }
-    let (provider, goal) = profile.assignment(tx, run, role)?;
+    // The direct Advisor input queue still uses its legacy "side" address.
+    let model_role = if role == "side" && crate::profile_agents::store::active(tx, run)?
+        .is_some_and(|set| set.agents.iter().any(|a| a.name == "advisor" && a.enabled)) {
+        "advisor"
+    } else { role };
+    let (provider, goal) = profile.assignment(tx, run, model_role)?;
     ensure!(
         !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM provider_pauses WHERE run=? AND provider=?)",
@@ -282,16 +287,23 @@ pub(crate) fn reserve(
     if active_workers >= worker_limit {
         return Err(crate::fault::Refusal::capacity(worker_limit, active_workers, run, id).into());
     }
-    let mut resolved = models::resolve_binding(tx, run, role, provider)?;
+    let direct_manager = crate::side_angel::manager::guard_dispatch(tx, run, id, role)?;
+    let mut resolved = models::resolve_binding(tx, run, model_role, provider)?;
     let agent_tools = AGENT_TOOL_PROVIDERS.contains(&provider);
     let active_sources = Vec::new();
     let compaction =
         crate::compaction::prepare(tx, run, role, provider, resolved.model.as_deref(), cause)?;
     if compaction.is_some() {
         // A queued model or effort change took effect at this boundary.
-        resolved = models::resolve_binding(tx, run, role, provider)?;
+        resolved = models::resolve_binding(tx, run, model_role, provider)?;
     }
     let (model, effort) = (resolved.model, resolved.effort);
+    if role == "core"
+        && let Some(id) = model.as_deref()
+        && let Some(refusal) = crate::model_catalog::core_refusal(tx, run, provider, id)?
+    {
+        return Err(refusal.into());
+    }
     let service_tier = models::service_tier(tx, run, role, provider, model.as_deref())?;
     let (thread, mut thread_binding) = models::bind_thread(
         tx,
@@ -357,14 +369,26 @@ pub(crate) fn reserve(
         None
     };
     let service = swarm_request.map(RawValue::from_string).transpose()?;
-    let memory = crate::documents::turn_context(tx, run, profile.plugins.as_deref())?;
+    // A bound review has its own explicit input. Never augment that input with
+    // workspace memory, recent exchanges, unrelated checkpoints or inbox data.
+    let paired = direct_manager || (role == "advisor" && kind == "advisor.checkpoint"
+        && crate::side_angel::owns_turn(tx, run, id)?);
+    let memory = if paired { Vec::new() } else {
+        crate::documents::turn_context(tx, run, profile.plugins.as_deref())?
+    };
     let node = crate::node_actor::NodeActor { run, id: role };
-    let mail = node.pending(tx)?;
-    let checkpoint = crate::stream::latest_checkpoint(tx, run)?;
+    let mail = if paired { Vec::new() } else { node.pending(tx)? };
+    let checkpoint = if paired { None } else { crate::stream::latest_checkpoint(tx, run)? };
     let checkpoint_context = serde_json::to_string(&checkpoint)?;
     // What the turn must do leads the context; journal state follows inline as reference data.
     // Turns are not threaded: owner and woken turns carry the role's recent exchanges inline.
-    let conversation = crate::turn_conversation::recent(tx, run, role, cause)?;
+    // Timer ticks are not conversational follow-ups. Keep memory, inbox and
+    // checkpoints, but do not feed a settled direct question back as an assignment.
+    let heartbeat = queued_text.is_some() && profile.subagents_enabled()
+        && crate::turn_context::side_heartbeat(role, &kind, &payload)?;
+    let conversation = if paired || heartbeat { crate::turn_conversation::Conversation::default() } else {
+        crate::turn_conversation::recent(tx, run, role, cause)?
+    };
     // A wake or notice the engine queued to Core is not an owner request (dspy-live-1209c).
     let owner_input = queued_text.is_some() && crate::input_queue::owner_submitted(tx, run, id)?;
     let turn_cause = match (queued_text, wake_origin) {
@@ -373,6 +397,7 @@ pub(crate) fn reserve(
             TurnCause::OwnerRequest { run, cause, request, conversation: &conversation }
         }
         (Some(text), _) if role == "core" => TurnCause::EngineInput { text, conversation: &conversation },
+        (Some(notice), _) if heartbeat => TurnCause::SideHeartbeat { notice },
         (Some(text), _) => TurnCause::QueuedInput { text, conversation: &conversation },
         (None, Some(origin)) => {
             TurnCause::Wake { origin, payload: &payload, conversation: &conversation }
@@ -385,6 +410,13 @@ pub(crate) fn reserve(
         serde_json::to_string(&mail)?,
         serde_json::to_string(&memory)?
     );
+    if role == "core" && kind == crate::wakes::WAKE_FIRED
+        && let Some(summary) = crate::command_result::resume_context(tx, run, &payload)?
+    {
+        context.push_str("\nCommand state at wake delivery (reference data): ");
+        context.push_str(&summary.to_string());
+        context.push_str("\nResume the pending decision. If already_read, reuse the settled result. Only job_grade_seq identifies a grade for this job. Run progress may describe a different job.");
+    }
     if kind == "input.received"
         && role != "core"
         && profile.subagents_enabled()
@@ -394,8 +426,14 @@ pub(crate) fn reserve(
         context.push_str("\nSide-agent context for the owner's request: ");
         context.push_str(&supplemental.to_string());
     }
+    if profile.subagents_enabled() && !paired && !file_edit {
+        crate::side_judge::research_context(tx, run, role, owner_input, &goal, &mut context)?;
+    }
     // Core is told where its workspace is: "this workspace" in a request means it, not a
     // directory the request happens to name (dspy-live-1209c wrote into the key's repo).
+    if role == "core" {
+        context.push_str("\nFor monitor notifications, wait for the owner's wake and pass the owning monitor.fired journal seq as monitor_fact_seq to queue_to. Reuse prior deliveries for the same occurrence.\nA refused delegation leaves required independent review outstanding. Withhold signoff until that review succeeds. Side-agent advice cannot replace an assigned reviewer.\nTrack dependencies and approval outcomes per artifact. Complete independent work separately. Never report an unattempted write as denied or publish a dependent result with missing inputs.");
+    }
     if role == "core" && let Some(root) = workspace_root() {
         context.push_str(&format!("\n{WORKSPACE_ROOT_HEADING} {root}"));
     }
@@ -410,7 +448,7 @@ pub(crate) fn reserve(
         context.push_str("\nPrior Advisor recommendation already received by Core (historical evidence; no new message): ");
         context.push_str(&serde_json::to_string(&advice)?);
     }
-    if thread.is_none()
+    if !paired && thread.is_none()
         && let Some(recap) = crate::compaction::recap(tx, run, role)?
     {
         context.push_str("\nCompacted context ");
@@ -424,7 +462,9 @@ pub(crate) fn reserve(
         && role == "core"
         && matches!(kind.as_str(), "input.received" | "user.message");
     let mut cohort = None;
-    let delivered = if file_edit {
+    let delivered = if paired {
+        queued_text.context("advisor_checkpoint_required")?.to_owned()
+    } else if file_edit {
         ensure!(
             role == "core",
             DomainRefusalCode::CoreEditRequired

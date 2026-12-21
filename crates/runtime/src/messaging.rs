@@ -12,6 +12,52 @@ use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::fmt;
+
+/// Typed configuration failure for missing or malformed `[temper.permissions]` policy sections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyConfigError {
+    pub(crate) section: &'static str,
+    pub(crate) detail: String,
+}
+
+impl fmt::Display for PolicyConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid_messaging_policy ({}): {}", self.section, self.detail)
+    }
+}
+
+impl std::error::Error for PolicyConfigError {}
+
+/// Classify a policy configuration error into a typed `EngineFault` instead of a generic adapter fault.
+pub(crate) fn policy_config_fault(error: &anyhow::Error, ids: FaultIds) -> Option<EngineFault> {
+    if let Some(policy) = error.chain().find_map(|cause| cause.downcast_ref::<PolicyConfigError>()) {
+        return Some(EngineFault::new(
+            "engine",
+            Stage::Admission,
+            FaultCode::PolicyConfigInvalid,
+            policy.to_string(),
+            ids,
+        ));
+    }
+    if let Some(refusal) = error.chain().find_map(|cause| cause.downcast_ref::<crate::fault::Refusal>())
+        && matches!(
+            refusal.code,
+            crate::fault::RefusalCode::Domain(
+                DomainRefusalCode::TemperConfigInvalid | DomainRefusalCode::TemperConfigOutOfBounds
+            )
+        )
+    {
+        return Some(EngineFault::new(
+            "engine",
+            Stage::Admission,
+            FaultCode::PolicyConfigInvalid,
+            format!("{error:#}"),
+            ids,
+        ));
+    }
+    None
+}
 
 const DEFAULT_POLICY: &str = include_str!("../synth-code.toml");
 
@@ -61,6 +107,45 @@ pub(crate) fn queue_to(
     deliver(tx, run, from, cause, Some(turn), &message, None)
 }
 
+enum Origin<'a> {
+    Forward(Forward<'a>),
+    Monitor(i64),
+}
+
+// The journal fact and mailbox delivery commit together. A wake may follow an
+// earlier observation of the same fire, including after a process restart.
+pub(crate) fn queue_monitor(
+    tx: &Transaction,
+    step: &crate::tool_registry::StepContext<'_>,
+    to: &str,
+    text: String,
+    seq: i64,
+) -> Result<Option<MessageReceipt>> {
+    if seq < 1 {
+        return Ok(None);
+    }
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND seq=? AND kind='monitor.fired'
+         AND json_extract(payload,'$.owner')=?)",
+        params![step.run, seq, step.actor],
+        |row| row.get(0),
+    )?;
+    if !valid {
+        return Ok(None);
+    }
+    let message = Message { mode: Mode::Queue, to: to.to_owned(), text, on: None };
+    deliver(
+        tx,
+        step.run,
+        step.actor,
+        step.cause,
+        Some(step.turn),
+        &message,
+        Some(Origin::Monitor(seq)),
+    )
+    .map(Some)
+}
+
 /// Forward the immutable source message with a separate optional instruction.
 pub(crate) struct Forward<'a> {
     pub(crate) message_seq: i64,
@@ -73,7 +158,15 @@ pub(crate) fn forward_to(
     lineage: Forward<'_>,
 ) -> Result<MessageReceipt> {
     let message = Message { mode: Mode::Queue, to: to.to_owned(), text, on: None };
-    deliver(tx, step.run, step.actor, step.cause, Some(step.turn), &message, Some(lineage))
+    deliver(
+        tx,
+        step.run,
+        step.actor,
+        step.cause,
+        Some(step.turn),
+        &message,
+        Some(Origin::Forward(lineage)),
+    )
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -108,9 +201,45 @@ pub(crate) enum MessageReceipt {
     },
 }
 
+fn parse_config(text: &str) -> Result<Config> {
+    let raw: toml::Value = toml::from_str(text).map_err(|err| {
+        anyhow::Error::new(PolicyConfigError {
+            section: "temper.permissions",
+            detail: format!("failed to parse policy TOML: {err}"),
+        })
+    })?;
+    let Some(temper) = raw.get("temper").and_then(toml::Value::as_table) else {
+        return Err(anyhow::Error::new(PolicyConfigError {
+            section: "temper.permissions",
+            detail: "missing required [temper] and [temper.permissions] configuration sections in synth-code.toml".to_owned(),
+        }));
+    };
+    match temper.get("permissions") {
+        None => {
+            return Err(anyhow::Error::new(PolicyConfigError {
+                section: "temper.permissions",
+                detail: "missing required [temper.permissions] configuration section in synth-code.toml".to_owned(),
+            }));
+        }
+        Some(value) if !value.is_table() => {
+            return Err(anyhow::Error::new(PolicyConfigError {
+                section: "temper.permissions",
+                detail: "expected [temper.permissions] configuration section to be a TOML table in synth-code.toml".to_owned(),
+            }));
+        }
+        Some(_) => {}
+    }
+    toml::from_str(text).map_err(|err| {
+        anyhow::Error::new(PolicyConfigError {
+            section: "temper.permissions",
+            detail: format!("invalid [temper.permissions] configuration in synth-code.toml: {err}"),
+        })
+    })
+}
+
 fn config(tx: &Transaction) -> Result<Config> {
     // `[temper.limits]` and `[temper.roles]` are parsed by `temper_config`; this reads the rest.
-    toml::from_str(&crate::temper_config::policy_text(tx)?).context("invalid_messaging_policy")
+    parse_config(&crate::temper_config::policy_text(tx)?)
 }
 
 fn role(tx: &Transaction, run: &str, id: &str) -> Result<(String, String)> {
@@ -145,6 +274,21 @@ fn is_enabled_profile_agent(tx: &Transaction, run: &str, id: &str) -> Result<boo
     }
     Ok(crate::profile_agents::store::active(tx, run)?
         .is_some_and(|set| set.agents.iter().any(|agent| agent.enabled && agent.name == id)))
+}
+
+/// Whether `id` is a side agent (`side`, `advisor`, an enabled profile agent, or a side-agent node).
+pub(crate) fn is_side_agent(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
+    if matches!(id, "side" | "advisor") || is_enabled_profile_agent(tx, run, id)? {
+        return Ok(true);
+    }
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(input,'$[1]') FROM nodes WHERE run=?1 AND id=?2",
+            params![run, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(kind.as_deref(), Some("side_agent" | "sideagent" | "side")))
 }
 
 fn authorized(tx: &Transaction, run: &str, from: &str, m: &Message) -> Result<String> {
@@ -193,12 +337,27 @@ fn deliver(
     cause: i64,
     turn: Option<&str>,
     m: &Message,
-    lineage: Option<Forward<'_>>,
+    lineage: Option<Origin<'_>>,
 ) -> Result<MessageReceipt> {
     let to = authorized(tx, run, from, m)?;
     let payload = match lineage {
         None => json!({"from":from,"to":to,"summary":m.text,"mode":m.mode}),
-        Some(lineage) => {
+        Some(Origin::Monitor(seq)) => {
+            let previous = tx
+                .query_row(
+                    "SELECT seq FROM events WHERE run=? AND seq>? AND kind='agent.message'
+                     AND json_extract(payload,'$.from')=? AND json_extract(payload,'$.to')=?
+                     AND json_extract(payload,'$.monitor_fact_seq')=? ORDER BY seq LIMIT 1",
+                    params![run, seq, from, to, seq],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if let Some(message) = previous {
+                return Ok(MessageReceipt::Delivered { message, to, mode: Mode::Queue });
+            }
+            json!({"from":from,"to":to,"summary":m.text,"mode":m.mode,"monitor_fact_seq":seq})
+        }
+        Some(Origin::Forward(lineage)) => {
             let mut payload = json!({"from":from,"to":to,"summary":m.text,"mode":m.mode,
                 "forward_message_seq":lineage.message_seq,"request":lineage.request});
             if let Some((review_seq, evidence)) = lineage.review {
@@ -231,6 +390,15 @@ fn deliver(
     NodeActor { run, id: &to }.deliver(tx, msg, message)?;
     if matches!(m.mode, Mode::Queue) && is_enabled_profile_agent(tx, run, &to)? {
         crate::wakes::fire_message(tx, run, &to, msg, 0)?;
+    }
+    // Only the Manager's request brings an idle Core back; other side agents' queued notes
+    // wait for Core's next step or turn (`wakes::core_manager`).
+    if matches!(m.mode, Mode::Queue)
+        && from == crate::wakes::core_manager::MANAGER
+        && to == "core"
+        && is_enabled_profile_agent(tx, run, from)?
+    {
+        crate::wakes::core_manager::fire(tx, run, msg)?;
     }
     Ok(MessageReceipt::Delivered {
         message: msg,
@@ -451,4 +619,46 @@ pub fn advice(tx: &Transaction, run: &str, seq: i64, text: &str) -> Result<()> {
         deliver(tx, run, "side", seq, None, &m, None)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn missing_permissions_section_emits_typed_policy_config_fault() -> Result<()> {
+        let incomplete = "[temper.roles.core]\nmax_concurrent_subagents = 2\n";
+        let err = parse_config(incomplete)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("missing permissions must fail closed"))?;
+        let fault = policy_config_fault(&err, FaultIds::turn("run-1", "turn-1"))
+            .ok_or_else(|| anyhow::anyhow!("missing permissions must map to PolicyConfigInvalid fault"))?;
+        assert_eq!(fault.detail.code, FaultCode::PolicyConfigInvalid);
+        assert_eq!(fault.detail.code.name(), "policy_config_invalid");
+        assert!(!fault.in_doubt);
+        assert!(fault.detail.cause.contains("[temper.permissions]"));
+        assert!(fault.label.contains("[temper.permissions]"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_table_permissions_section_fails_closed_as_policy_config_fault() -> Result<()> {
+        let bad = "[temper]\npermissions = \"all\"\n";
+        let err = parse_config(bad)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("non-table permissions must fail closed"))?;
+        let fault = policy_config_fault(&err, FaultIds::turn("run-1", "turn-2"))
+            .ok_or_else(|| anyhow::anyhow!("invalid permissions must map to PolicyConfigInvalid fault"))?;
+        assert_eq!(fault.detail.code, FaultCode::PolicyConfigInvalid);
+        assert!(fault.detail.cause.contains("[temper.permissions]"));
+        Ok(())
+    }
+
+    #[test]
+    fn valid_policy_with_permissions_parses() -> Result<()> {
+        let valid = "[temper.roles.core]\nmax_concurrent_subagents = 2\n\n[temper.permissions.core]\nqueue = [\"subagent\"]\n";
+        let cfg = parse_config(valid)?;
+        assert_eq!(cfg.temper.permissions["core"].queue, vec!["subagent"]);
+        Ok(())
+    }
 }

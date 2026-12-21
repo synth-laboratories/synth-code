@@ -25,6 +25,7 @@ mod file_restore; // SYN-6694
 mod craftax_005_fixture; // SYN-6715 recorded-run replay inputs
 mod effect_worker;
 mod memory_effect;
+mod core_plugin;
 mod mcp_bridge; // lane:mcpbridge
 mod memory_read_op;
 mod pack_activation;
@@ -48,6 +49,11 @@ mod history_views;
 mod input_queue;
 mod journal;
 mod journal_actor;
+mod job_launch_custody;
+mod job_stop_refusal;
+mod memory_record;
+mod plugin_revocation;
+mod context_selected;
 mod journal_reply;
 mod lifecycle;
 mod messaging;
@@ -57,6 +63,7 @@ mod handoff_decision;
 // lane:monitors: wired into the ticker by the wakes lane (SYN-6424).
 #[cfg_attr(not(test), allow(dead_code))]
 mod model_io; // lane:traces
+mod monitor_control;
 mod monitors;
 mod glyph_bridge; // lane:glyph
 mod research_evaluation; // lane:bridge
@@ -65,6 +72,8 @@ mod command_run; // SYN-6712
 mod command_result; // SYN-6713
 mod grade_record; // SYN-6714
 mod script_result; // lane:scriptlaunch SYN-6629
+mod core_eligibility;
+mod model_catalog;
 mod models;
 mod node_actor;
 mod pidfile;
@@ -97,6 +106,7 @@ mod temper_config;
 mod tool_registry;
 mod topology;
 mod turn_actor;
+mod side_angel;
 mod side_judge; // lane:advisoragent
 mod turn_context;
 mod turn_conversation;
@@ -107,6 +117,8 @@ mod turn_live;
 mod turn_settlement;
 mod step_loop;
 mod completed_empty_step;
+mod awaiting_wake;
+mod tool_rows;
 mod step_inbox; // lane:steerstep
 mod step_context;
 mod step_steering;
@@ -207,6 +219,8 @@ async fn main() -> Result<()> {
     let (actor, mut writer_task) = Journal::start(db, &directory, hints.clone())?;
     tokio::spawn(surface::watch_liveness(actor.surfaces().clone())); // lane:glyphhealth
     let mut connections = JoinSet::new();
+    let mut eligibility = JoinSet::new();
+    eligibility.spawn(core_eligibility::watch());
     let live = LiveRetries::default();
     let runs =
         run_supervisor::RunSupervisors::start(actor.clone(), adapter_directory.clone(), live.clone());
@@ -229,6 +243,11 @@ async fn main() -> Result<()> {
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            Some(result) = eligibility.join_next() => {
+                if result.is_err() {
+                    eprintln!("core_eligibility_worker_stopped");
+                }
+            }
             exited = &mut writer_task => {
                 exited.context("journal_writer_failed")?;
                 anyhow::bail!("journal_writer_stopped");

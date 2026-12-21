@@ -140,7 +140,8 @@
               "type": "string",
               "enum": [
                 "panel"
-              ]
+              ],
+              "description": "Display a registered source view in the attached terminal. This creates no monitoring. For a persistent monitored view, send the exact source and view to Visualizer with queue_to and verify the panel_update receipt."
             },
             "expected_revision": {
               "type": "integer",

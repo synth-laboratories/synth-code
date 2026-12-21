@@ -200,7 +200,7 @@ def publish_brief(client, notebook, cursor):
     ) | {"brief_id": brief.brief_id, "brief_proof_sha256": stored.proof_sha256}
 
 
-def publish_content(client, notebook, cursor, content: str, description: str, *, kind="html"):
+def publish_content(client, notebook, cursor, content: str, description: str, *, kind="html", title=None):
     """Publish ``content`` as one immutable hosted revision and journal it (cause = cursor).
 
     The journal record links the newest earlier publication of ``notebook`` as its parent.
@@ -229,7 +229,7 @@ def publish_content(client, notebook, cursor, content: str, description: str, *,
             parent = publication_at(client, lineage.parent_seq)
         artifact = sdk.artifacts.create_artifact(
             notebook,
-            f"Run {client.run} · {cursor}",
+            title or f"Run {client.run} · {cursor}",
             kind,
             content,
             description,

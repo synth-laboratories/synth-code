@@ -15,6 +15,7 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 from .limits import LIMITS
+from .rex_protocol import scrub_osc7577_env
 from .runtime_refusal import runtime_unreachable
 
 REQUEST_BYTES = LIMITS.transport_request_bytes_max
@@ -71,6 +72,7 @@ def connect_socket(address, *, timeout=3.0):
         process = subprocess.Popen(
             [sys.executable, "-I", "-c", _CONNECT, str(child.fileno()), address.name, str(timeout)],
             cwd=address.parent,
+            env=scrub_osc7577_env(),
             pass_fds=(child.fileno(),),
         )
         child.close()

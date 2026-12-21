@@ -13,6 +13,20 @@ use crate::journal_reply::CommandReply;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time};
 
+pub(crate) fn core_dispatch_fault(
+    service: &str,
+    error: &anyhow::Error,
+    ids: FaultIds,
+) -> Option<EngineFault> {
+    let refusal = error.downcast_ref::<crate::fault::Refusal>()?;
+    if !crate::input_queue::is_model_dispatch_refusal(refusal) {
+        return None;
+    }
+    Some(EngineFault::new(
+        service, Stage::Admission, FaultCode::AccessDenied, refusal.failed_check, ids,
+    ))
+}
+
 #[derive(Clone, Copy)]
 pub enum TurnMsg {
     ControlsCommitted,
@@ -199,6 +213,9 @@ impl<'a> Turn<'a> {
     }
 
     pub fn failed(&self, error: anyhow::Error) -> AdapterOutcome {
+        if let Some(policy) = crate::messaging::policy_config_fault(&error, FaultIds::turn(self.run, self.id)) {
+            return AdapterOutcome::failure(policy);
+        }
         AdapterOutcome::failure(
             error.downcast::<EngineFault>().unwrap_or_else(|error| {
                 self.fault(FaultCode::AdapterTransport, format!("{error:#}"))
@@ -208,6 +225,9 @@ impl<'a> Turn<'a> {
 
     /// A stepped turn's failure: a transport error keeps its typed fault code.
     pub(crate) fn step_failed(&self, error: anyhow::Error) -> AdapterOutcome {
+        if let Some(fault) = core_dispatch_fault(self.service, &error, FaultIds::turn(self.run, self.id)) {
+            return AdapterOutcome::failure(fault);
+        }
         match error.downcast_ref::<crate::step_transport::StepTransportError>() {
             Some(transport) => AdapterOutcome::failure(transport.engine_fault(
                 self.service,

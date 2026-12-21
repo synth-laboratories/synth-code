@@ -42,6 +42,7 @@ def main():
             "wire": pack.source_wire_schemas,
             "tiling": pack.default_tiling,
             "receipts": pack.launch_receipts,
+            **({"skill": pack.skill} if name == "econ" else {}),
         }
     elif request["verb"] == "sample":
         from .source_adapter import Sample, SampleReady

@@ -44,6 +44,7 @@ class ToolOutcome(_DisplayState):
     COMPLETED = "completed"
     FAILED = "failed"
     DECLINED = "declined"
+    SUPERSEDED = "superseded"
     CANCELLED = "cancelled"
     INCOMPLETE = "incomplete"
 

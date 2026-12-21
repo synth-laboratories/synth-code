@@ -178,6 +178,9 @@ pub const SUBAGENT_CONCURRENT_SUBAGENTS_MAX: u64 = 2;
 /// Turns a subagent may take before it must report back; past it, its delegate_subagents calls are refused.
 /// count, resource, at limit: typed_refusal. src/delegation.rs
 pub const SUBAGENT_MAX_TURNS: u32 = 12;
+/// Maximum UTF-8 bytes carried in a settled subagent report or inline conversation summary; longer text is cut at a line boundary with an explicit truncation marker.
+/// bytes, resource, at limit: drop_flagged. src/delegation.rs
+pub const DELEGATION_RESULT_BYTES_MAX: usize = 8_192;
 /// Default window a Glyph metric stream folds into one glyph.event summary (last, min, max, rate, count); a source registration may set its own.
 /// seconds, resource, at limit: poll_interval. src/glyph_bridge/mod.rs
 pub const GLYPH_METRIC_WINDOW_SECONDS: u64 = 60;
@@ -331,3 +334,15 @@ pub const SCRIPT_RESULT_TEXT_BYTES_TOTAL: usize = 65_536;
 /// Glyph row bytes script_result reads to find a launch's lifecycle and final measurements.
 /// bytes, resource, at limit: typed_refusal. src/script_result.rs
 pub const SCRIPT_RESULT_GLYPH_BYTES_MAX: usize = 16_777_216;
+/// Maximum UTF-8 bytes for an MCP event_id accepted by mcp.event.record.
+/// bytes, resource, at limit: typed_refusal. src/mcp_bridge/events.rs
+pub const MCP_EVENT_ID_BYTES_MAX: usize = 128;
+/// Maximum UTF-8 bytes for an MCP notification method accepted by mcp.event.record.
+/// bytes, resource, at limit: typed_refusal. src/mcp_bridge/events.rs
+pub const MCP_EVENT_METHOD_BYTES_MAX: usize = 128;
+/// Maximum canonical JSON bytes for an MCP event payload accepted by mcp.event.record.
+/// bytes, resource, at limit: typed_refusal. src/mcp_bridge/events.rs
+pub const MCP_EVENT_PAYLOAD_BYTES_MAX: usize = 4_096;
+/// Maximum piggybacked MCP events journaled per host-step op so a noisy server cannot stall settlement.
+/// count, resource, at limit: drop_flagged. src/mcp_bridge/events.rs
+pub const MCP_STEP_EVENTS_MAX: usize = 32;

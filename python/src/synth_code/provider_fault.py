@@ -70,8 +70,10 @@ _ENTITLEMENT = {
             "interactive_account_grant_required",
             "shoal_inference_grant_required",
             FreeUsageRefusal.SESSION_EXPIRED,
+            FreeUsageRefusal.CREDENTIAL_EXPIRED,
             "customer_grant_required",
             "customer_credential_unavailable",
+            "side_route_credential_missing",
             "inference_grant_expired",
             "codex_auth_missing",
             "codex_auth_invalid",
@@ -82,6 +84,7 @@ _ENTITLEMENT = {
     **dict.fromkeys(
         (
             "paid_inference_not_authorized",
+            "side_route_paid_opt_in_refused",
             "account_org_mismatch",
             "inference_principal_changed",
             "shoal_session_scope_refused",
@@ -129,8 +132,6 @@ _ENTITLEMENT = {
     "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
     "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
     "usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
-    "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
-    "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
     Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE: Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE,
     Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED: Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED,
     "session_turn_in_flight": Code.RATE_LIMIT_EXCEEDED,
@@ -201,11 +202,18 @@ class ProviderFault(RuntimeError):
 
 
 _SIGN_IN_HINT = {
+    "inference_consent_required": "/login synth and allow inference",
+    "inference_principal_changed": "/login synth with the original account",
+    "inference_consent_conflict": "/login synth and confirm the funding choice",
+    "account_org_mismatch": "check SYNTH_CODE_ORG and /login synth",
+    "shoal_credential_slot_occupied": "check the existing Shoal credential before /login synth",
     **dict.fromkeys(
         (
             "interactive_account_grant_required",
             "shoal_inference_grant_required",
+            "side_route_credential_missing",
             FreeUsageRefusal.SESSION_EXPIRED,
+            FreeUsageRefusal.CREDENTIAL_EXPIRED,
             "inference_grant_expired",
         ),
         "/login synth or synth-code login",

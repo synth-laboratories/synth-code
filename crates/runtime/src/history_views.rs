@@ -26,6 +26,7 @@ pub(crate) struct OwnerView {
     /// Side-agent roster and owner-visible settings for this run's edition.
     side_agents: Vec<SideAgent>,
     side_activity: Vec<crate::state_view::SideActivity>,
+    automation: crate::state_view::Automation,
     provider_pauses: Vec<crate::state_view::ProviderPause>,
     /// The delegation limits and doc that govern core's subagents (`[temper.roles.core|subagent]`).
     subagents: SubagentPolicy,
@@ -476,6 +477,7 @@ pub(crate) fn read(
     let pending_effects = pending(db, run)?;
     ensure!(runs.len() <= ITEMS_MAX, "owner_view_runs_limit");
     ensure!(nodes.len() <= ITEMS_MAX, "owner_view_nodes_limit");
+    let (side_activity, automation) = crate::state_view::agent_snapshot(db, run, cursor)?;
     Ok(crate::journal_reply::CommandReply::from(OwnerView {
         runs,
         cursor,
@@ -487,7 +489,8 @@ pub(crate) fn read(
         context_docs: context_docs(db, run)?,
         context_documents,
         side_agents,
-        side_activity: crate::state_view::side_activity(db, run, cursor)?,
+        side_activity,
+        automation,
         provider_pauses: crate::state_view::provider_pauses(db, run)?,
         subagents: subagent_policy(db)?,
         guides: guides(db, run)?,

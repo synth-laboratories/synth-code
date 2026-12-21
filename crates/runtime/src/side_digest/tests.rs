@@ -180,6 +180,8 @@ fn stepped_workspace_evaluate_tool_row_uses_real_tool_name() -> Result<()> {
         omitted_lines: 0,
         touched: Vec::new(),
         inferred: false,
+        replaced_by: None,
+        path: None,
     };
     facts.adapter_update(AdapterFact::ToolStarted(adapter_call(None, None)))?;
     facts.adapter_update(AdapterFact::ToolFinished(adapter_call(
@@ -750,5 +752,34 @@ fn craftax_005_first_digest_has_a_repeat_3_probe_failure_row() -> Result<()> {
         "{rows:?}"
     );
     assert!(digest.context_section()?.contains(r#""kind":"probe""#));
+    Ok(())
+}
+
+/// A failed job reaches the Manager named by its node first (not only by seq), with exit code
+/// and attempt; a job with no node by its operation, as the jobs panel shows it (02B qra7);
+/// a job with neither is "unnamed job", never its id or hash.
+#[test]
+fn a_failed_job_is_named_by_its_node_before_its_seq() -> Result<()> {
+    let mut journal = open_journal("named-job")?;
+    let tx = journal.db.transaction()?;
+    let job = "a".repeat(64);
+    let seq = append_fact(&tx, "job.failed", journal.reservation, json!({
+        "job": job, "operation": "op-1", "state": "failed", "exit_code": 3, "settled_at_ms": 1,
+        "launch_seq": 1, "node": {"node_id": "east", "attempt": 2},
+    }), None)?;
+    append_fact(&tx, "job.failed", journal.reservation, json!({"job": "b".repeat(64), "state": "failed"}), None)?;
+    append_fact(&tx, "job.failed", journal.reservation, json!({
+        "job": "c".repeat(64), "operation": "weekly-import-02b", "state": "failed", "exit_code": 2,
+        "settled_at_ms": 1, "launch_seq": 1,
+    }), None)?;
+    tx.commit()?;
+    let digest = build(&journal.db, RUN, MANAGER, 0, "mgr-1", None)?;
+    let section = digest.context_section()?;
+    let named = format!(concat!(r#"{{"about":"east failed with exit code 3 on attempt 2","attempt":2,"#,
+        r#""exit_code":3,"kind":"job","name":"east","seq":{seq},"state":"failed"}}"#), seq = seq);
+    assert!(section.contains(&named), "{section}");
+    assert!(section.contains(r#"{"about":"unnamed job failed","kind":"job","name":"unnamed job","seq":"#), "{section}");
+    assert!(section.contains(concat!(r#"{"about":"weekly-import-02b failed with exit code 2","exit_code":2,"#,
+        r#""kind":"job","name":"weekly-import-02b","seq":"#)), "{section}");
     Ok(())
 }

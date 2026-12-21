@@ -76,7 +76,7 @@ pub(crate) fn create_gate<'a>(tx: &Transaction, run: &str, actor: &str, id: &str
     }
     let workspace = store::bound_workspace(tx)?;
     if let Err(error) = compute_approval_pin(command, workspace.as_deref()) {
-        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() }));
+        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.validation_refusal_cause() }));
     }
     Ok(Ok(Gate::Approval { command, owner: actor.to_owned() }))
 }
@@ -106,7 +106,7 @@ pub(crate) fn update_gate<'a>(
     }
     let workspace = store::bound_workspace(tx)?;
     if let Err(error) = compute_approval_pin(command, workspace.as_deref()) {
-        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() }));
+        return Ok(Err(MonitorRefusal::ProbeInvalid { cause: error.validation_refusal_cause() }));
     }
     Ok(Ok(Gate::Approval { command, owner: stored.monitor.owner_role }))
 }
@@ -136,7 +136,7 @@ pub(crate) fn propose(
         Ok(pin) => pin,
         Err(error) => {
             return crate::tool_registry::complete(&MonitorToolOutput::Refused {
-                refusal: MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() },
+                refusal: MonitorRefusal::ProbeInvalid { cause: error.validation_refusal_cause() },
             });
         }
     };
@@ -180,7 +180,7 @@ pub(crate) fn deliver(tx: &Transaction, run: &str, body: &str) -> Result<Result<
     let pin = match compute_approval_pin(&proposal.command, workspace.as_deref()) {
         Ok(pin) => pin,
         Err(error) => {
-            let refusal = MonitorRefusal::ProbeInvalid { cause: error.code().to_owned() };
+            let refusal = MonitorRefusal::ProbeInvalid { cause: error.validation_refusal_cause() };
             return Ok(Err(serde_json::to_string(&refusal)?));
         }
     };

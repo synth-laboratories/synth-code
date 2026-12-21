@@ -58,7 +58,7 @@ pub struct WakeSignal(pub String);
 impl WakeSignal {
     /// Parse the spec §2 grammar: `turn.settled:<role>`, `job.finished`, `job.failed`,
     /// `grade.recorded`, `source.registered`, `panel.stale`, `user.asked:<role>` and
-    /// `approval.pending>N min` (N >= 0, matching `schedule_wake`'s `minimum: 0`; the space is optional), and `glyph:<stream>[/kind]`.
+    /// `approval.pending>N min` (N >= 0, matching `schedule_wake`'s `minimum: 0`; the space is optional), `glyph:<stream>[/kind]`, and `mcp:<server>[/<kind>|/event:<name>|/<name>]`.
     pub(crate) fn parse(&self, agent: &str) -> Result<crate::wakes::SignalSource, AgentRefusal> {
         use crate::wakes::SignalSource;
         let raw = self.0.trim();
@@ -83,6 +83,46 @@ impl WakeSignal {
                 None => (rest, None),
             };
             return Ok(SignalSource::Glyph { stream: role(stream)?, kind });
+        }
+        if let Some(rest) = raw.strip_prefix("mcp:") {
+            // `mcp:<server>[/<kind>|/event:<event_name>|/<event_name>]`
+            let valid_event_name = |name: &str, allow_colon: bool| -> bool {
+                !name.is_empty()
+                    && name.len() <= engine_core::limits::MCP_BRIDGE_NAME_BYTES_MAX
+                    && !name.contains('/')
+                    && (allow_colon || !name.contains(':'))
+                    && name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
+                    })
+            };
+            let (server, kind, event_name) = match rest.split_once('/') {
+                Some((server, tail)) => {
+                    let trimmed = tail.trim();
+                    if let Some(raw_name) = trimmed.strip_prefix("event:") {
+                        let name = raw_name.trim();
+                        if !valid_event_name(name, true) {
+                            return Err(unknown());
+                        }
+                        (
+                            server,
+                            Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                            Some(name.to_string()),
+                        )
+                    } else if let Some(parsed_kind) = crate::mcp_bridge::events::McpEventKind::parse(trimmed) {
+                        (server, Some(parsed_kind), None)
+                    } else if valid_event_name(trimmed, false) {
+                        (
+                            server,
+                            Some(crate::mcp_bridge::events::McpEventKind::EventsEvent),
+                            Some(trimmed.to_string()),
+                        )
+                    } else {
+                        return Err(unknown());
+                    }
+                }
+                None => (rest, None, None),
+            };
+            return Ok(SignalSource::McpEvent { server: role(server)?, kind, event_name });
         }
         if let Some(rest) = raw.strip_prefix("approval.pending>") {
             let minutes = rest
@@ -205,6 +245,7 @@ pub struct SpendBudget {
     /// The run's token budget across every role's step receipts.
     pub total_tokens: u64,
     /// The percent of `total_tokens` at which `budget.threshold` is journaled, once.
+    /// Manager's 80% notice also activates the 95% wrap-up milestone.
     /// Validated to [`THRESHOLD_PERCENT_MIN`]..=[`THRESHOLD_PERCENT_MAX`].
     pub threshold_percent: u8,
 }

@@ -236,8 +236,17 @@ enum GlyphSummary {
         reviews: Vec<MountedReview>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         mounted_panels: Vec<MountedPanel>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        owner_mounts: Vec<OwnerMount>,
     },
     Unregistered { source: String },
+}
+
+/// An existing owner view can be referenced but never revised by a side agent.
+#[derive(Serialize)]
+struct OwnerMount {
+    panel_id: engine_core::view_state::MountId,
+    view: engine_core::view_state::ViewId,
 }
 
 #[derive(Serialize)]
@@ -369,7 +378,7 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
             let fact = tx.query_row(
                 "SELECT s.source,s.registration,json_extract(e.payload,'$.kind'),e.payload FROM events e
                  JOIN surface_sources s ON s.run=e.run AND s.source=json_extract(e.payload,'$.source')
-                 WHERE e.run=? AND e.seq=? AND e.kind='source.fact' AND s.source NOT GLOB 'native-*'",
+                 WHERE e.run=? AND e.seq=? AND e.kind='source.fact' AND (s.source NOT GLOB 'native-*' OR s.source='native-research-scores')",
                 params![step.run, seq], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,
                     r.get::<_,String>(2)?, r.get::<_,String>(3)?)),
             ).optional()?;
@@ -377,8 +386,7 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
                 return complete(&serde_json::json!({"status":"source_fact_unavailable","fact_seq":seq}));
             };
             let heads = vec![FactHead { kind, seq, payload:RawValue::from_string(payload)? }];
-            let mounted_panels = panel::list_mounted(tx, step.run, Some(&source))?;
-            return folded(source, registration, heads, false, Vec::new(), mounted_panels);
+            return folded(tx, step.run, source, registration, heads, false, false);
         }
         let Some(source) = args.source else {
             if args.achievement.is_some() {
@@ -392,13 +400,14 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
                  FROM surface_sources s LEFT JOIN surface_fact_heads h ON h.run=s.run AND h.source=s.source
                     AND h.seq=(SELECT max(t.seq) FROM surface_fact_heads t WHERE t.run=s.run AND t.source=s.source)
                  LEFT JOIN events e ON e.run=h.run AND e.seq=h.seq
-                 WHERE s.run=? AND s.source NOT GLOB 'native-*' ORDER BY s.source LIMIT ?",
+                 WHERE s.run=? AND (s.source NOT GLOB 'native-*' OR s.source='native-research-scores')
+                 ORDER BY (s.source='native-research-scores') DESC,s.source LIMIT ?",
             )?;
             let rows = statement.query_map(params![step.run, ROWS as i64 + 1], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let (rows, truncated) = bounded(rows);
+            let (rows, mut truncated) = bounded(rows);
             let mut sources = Vec::with_capacity(rows.len());
             for (source, dialect, plugin, kind, seq, payload) in rows {
                 let mut entry = serde_json::json!({"source":source, "dialect":dialect});
@@ -413,6 +422,20 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
                     }
                 }
                 sources.push(entry);
+            }
+            // Include bridge-only registrations, but never disclose their filesystem endpoints.
+            let mut streams = tx.prepare(
+                "SELECT stream,state,lifecycle FROM glyph_sources g WHERE run=?1 AND NOT EXISTS
+                 (SELECT 1 FROM surface_sources s WHERE s.run=g.run AND s.source=g.stream)
+                 ORDER BY seq DESC LIMIT ?2")?;
+            let remaining = ROWS.saturating_sub(sources.len());
+            let rows = streams.query_map(params![step.run, (remaining+1) as i64], |r|
+                Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?;
+            for row in rows {
+                let (stream,state,lifecycle) = row?;
+                if sources.len() == ROWS { truncated = true; break; }
+                sources.push(serde_json::json!({"source":stream,"dialect":"glyph-stream",
+                    "state":state,"lifecycle":lifecycle,"views":[]}));
             }
             let mounted_panels = panel::list_mounted(tx, step.run, None)?;
             let mut summary = serde_json::json!({"status":"sources", "sources":sources, "truncated":truncated});
@@ -429,6 +452,14 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
             )
             .optional()?;
         let Some(registration) = registration else {
+            let stream = tx.query_row(
+                "SELECT state,lifecycle,last_event,rejected,dropped FROM glyph_sources WHERE run=? AND stream=?",
+                params![step.run,source], |r| Ok(serde_json::json!({
+                    "source":source, "status":"stream","views":[], "state":r.get::<_,String>(0)?,
+                    "lifecycle":r.get::<_,Option<String>>(1)?, "last_event":r.get::<_,i64>(2)?,
+                    "rejected":r.get::<_,i64>(3)?, "dropped":r.get::<_,i64>(4)?
+                }))).optional()?;
+            if let Some(summary) = stream { return complete(&summary); }
             return complete(&GlyphSummary::Unregistered { source });
         };
         let mut statement = tx.prepare(
@@ -450,24 +481,34 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
             }
             return achievement::project(&source, achievement, &heads);
         }
-        let reviews = crate::surface::view::load(tx, step.run)?.layout.mounts.into_iter()
-            .filter(|mount| mount.source_id.as_str() == source && (mount.review_criterion.is_some() || mount.review_checks.is_some()))
-            .map(|mount| MountedReview { mount: mount.id, criterion: mount.review_criterion, checks: mount.review_checks })
-            .collect();
-
-        let mounted_panels = panel::list_mounted(tx, step.run, Some(&source))?;
-        folded(source, registration, heads, truncated, reviews, mounted_panels)
+        folded(tx, step.run, source, registration, heads, truncated, true)
     })
 }
 
 fn folded(
-    source: String, registration: String, heads: Vec<FactHead>, truncated: bool, reviews: Vec<MountedReview>,
-    mounted_panels: Vec<MountedPanel>,
+    tx: &Transaction, run: &str, source: String, registration: String, heads: Vec<FactHead>,
+    truncated: bool, include_reviews: bool,
 ) -> Result<ToolDispatch> {
+    let mut reviews = Vec::new();
+    let mut owner_mounts = Vec::new();
+    for mount in crate::surface::view::load(tx, run)?.layout.mounts {
+        if mount.source_id.as_str() != source {
+            continue;
+        }
+        if mount.mounted_by.is_none() {
+            owner_mounts.push(OwnerMount { panel_id: mount.id.clone(), view: mount.view_id });
+        }
+        if include_reviews && (mount.review_criterion.is_some() || mount.review_checks.is_some()) {
+            reviews.push(MountedReview {
+                mount: mount.id, criterion: mount.review_criterion, checks: mount.review_checks,
+            });
+        }
+    }
+    let mounted_panels = panel::list_mounted(tx, run, Some(&source))?;
     let registered: serde_json::Value = serde_json::from_str(&registration)?;
     let episode_tables = episode_tables(&heads, registered["plugin"] == "glyph")?;
     complete(&GlyphSummary::Folded {
-        reviews, mounted_panels, source, registration: RawValue::from_string(registration)?, episode_tables, heads, truncated,
+        reviews, mounted_panels, owner_mounts, source, registration: RawValue::from_string(registration)?, episode_tables, heads, truncated,
     })
 }
 
@@ -480,7 +521,7 @@ pub(crate) const HILLCLIMB_READ: LaneTool = LaneTool {
 
 pub(crate) const GLYPH_SUMMARIZE: LaneTool = LaneTool {
     name: "glyph_summarize",
-    description: "Call with no arguments to list registered producers and a bounded sample of measured fields from their latest facts. Use those fields to identify the producer that measures the first required comparison. Given a journal citation, supply fact_seq alone to resolve that exact producer fact and its source ID. Supply a source ID to read the current fold and its mounted review checks. An unregistered name can be recovered by listing sources. Supply achievement to inspect exact paired attainment, policy identities, and rollout receipts.",
+    description: "Call with no arguments to list registered producers and a bounded sample of measured fields from their latest facts. Use those fields to identify the producer that measures the first required comparison. Given a journal citation, supply fact_seq alone to resolve that exact producer fact and its source ID. Supply a source ID to read the current fold and its mounted review checks. Reuse an existing owner_mounts entry for the requested view without calling panel_update. An unregistered name can be recovered by listing sources. Supply achievement to inspect exact paired attainment, policy identities, and rollout receipts.",
     parameters: GLYPH_SUMMARIZE_SCHEMA,
     handler: glyph_summarize,
 };

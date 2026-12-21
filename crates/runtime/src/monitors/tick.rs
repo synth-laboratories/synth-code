@@ -170,7 +170,10 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
             store::remove(tx, run, &monitor.id)?;
             continue;
         }
-        if !due(monitor, &stored.state, observed_at_ms) {
+        let control = super::control::state(tx, run, &monitor.id)?;
+        if control.paused || control.next_eligible_at_ms.is_some_and(|at| observed_at_ms < at)
+            || !due(monitor, &stored.state, observed_at_ms)
+        {
             continue;
         }
         let is_probe = matches!(monitor.spec.source, Source::Probe { .. });
@@ -180,6 +183,12 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
             Err(refusal) => {
                 if is_probe {
                     persist_probe_refusal(tx, run, &stored, observed_at_ms, &refusal, &mut outcome)?;
+                } else if let ObservationRefused::FileFailed { cause } = &refusal
+                    && stored.state.file_refusal.as_ref() != Some(cause)
+                {
+                    let mut state = stored.state.clone();
+                    state.file_refusal = Some(cause.clone());
+                    store::save_state(tx, run, &monitor.id, &state)?;
                 }
                 outcome.refused.push((monitor.id.clone(), refusal));
                 continue;
@@ -195,10 +204,16 @@ pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &m
         let mut state = stored.state.clone();
         // Rows the observation folded since this monitor last looked: each is evaluated in
         // order, as an uninterrupted daemon passing between them would have (lane:glyphdur2).
-        for row in replayed(monitor, &state, &reading.observation, observe, &mut outcome)? {
-            match step(monitor, &state, &row, None, None, &BTreeMap::new(), observed_at_ms, &mut outcome) {
-                Some(next) => state = next,
-                None => break,
+        if control.next_eligible_at_ms.is_some() {
+            // The first post-resume sample compares against the retained baseline.
+            // Folded backlogs can contain transitions from the paused interval.
+            super::control::first_observation_after_resume(tx, run, &monitor.id)?;
+        } else {
+            for row in replayed(monitor, &state, &reading.observation, observe, &mut outcome)? {
+                match step(monitor, &state, &row, None, None, &BTreeMap::new(), observed_at_ms, &mut outcome) {
+                    Some(next) => state = next,
+                    None => break,
+                }
             }
         }
         let observation = carried(&state, reading.observation);
@@ -232,7 +247,7 @@ fn persist_probe_refusal(
         ObservationRefused::ProbeFailed { error } => (error.code(), error.is_retryable(), error.failure_detail()),
         ObservationRefused::TooManyEntries { .. } => ("too_many_entries", true, ProbeFailureDetail::default()),
         ObservationRefused::FieldNotFinite { .. } => ("field_not_finite", true, ProbeFailureDetail::default()),
-        ObservationRefused::SourceNotObservable { .. } => ("source_not_observable", false, ProbeFailureDetail::default()),
+        ObservationRefused::FileFailed { .. } => ("file_failed", false, ProbeFailureDetail::default()),
     };
     let state = &stored.state;
     let was_quarantined = state.probe_retry.as_ref().is_some_and(|retry| retry.quarantined);

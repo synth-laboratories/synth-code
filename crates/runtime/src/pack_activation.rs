@@ -272,6 +272,7 @@ fn preference_allows_pack(pack: &str) -> Result<bool> {
 /// `synth_code_plugins/_sdk/backend_environment.py`).
 pub(crate) const ENABLEABLE_PACKS: &[&str] = &[
     "containers",
+    "econ",
     "glyph",
     "harbor",
     "hillclimb",
@@ -281,7 +282,7 @@ pub(crate) const ENABLEABLE_PACKS: &[&str] = &[
 
 /// Shipped in-process adapters enabled by an owner settings effect. They do
 /// not use the isolated backend or add a Core `enable_pack` grant.
-const OWNER_INLINE_PACKS: &[&str] = &["dspy", "tracepress"];
+const OWNER_INLINE_PACKS: &[&str] = &["dspy", "gepa-ai", "tracepress"];
 
 /// Journal-backed owner approval for an inline pack. The CLI verifies the
 /// current installed wheel RECORD before using the granted adapter.
@@ -404,6 +405,11 @@ pub(crate) fn latest_setting(db: &Connection, run: &str, pack: &str) -> Result<O
         return Ok(None);
     };
     if action.as_deref() == Some(enable_action.as_str()) {
+        // An inline adapter can only be enabled by the owner's own setting.
+        // A migrated or replayed backend receipt cannot confer that permission.
+        if OWNER_INLINE_PACKS.contains(&pack) {
+            return Ok(None);
+        }
         let Some(raw) = output.as_deref() else {
             return Ok(None);
         };
@@ -490,16 +496,30 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether `$HOME/.synth-code/plugins/envs/<digest>` is materialized and sealed.
+fn plugin_envs_root(configured: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    let state_home = match configured.filter(|path| !path.to_string_lossy().trim().is_empty()) {
+        Some(path) => {
+            let path = Path::new(path);
+            match path.strip_prefix("~") {
+                Ok(suffix) => home?.join(suffix),
+                Err(_) => path.to_path_buf(),
+            }
+        }
+        None => home?.join(".synth-code"),
+    };
+    Some(state_home.join("plugins").join("envs"))
+}
+
+/// Whether the first-party plugin runtime environment for this digest is sealed.
 pub(crate) fn environment_sealed(digest: &str) -> bool {
     #[cfg(test)]
     if let Some(root) = TEST_ENVS_ROOT.with(|cell| cell.borrow().clone()) {
         return environment_sealed_in(&root, digest);
     }
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
-    };
-    environment_sealed_in(&PathBuf::from(home).join(".synth-code/plugins/envs"), digest)
+    let configured = std::env::var_os("SYNTH_CODE_HOME");
+    let home = std::env::var_os("HOME");
+    plugin_envs_root(configured.as_deref(), home.as_deref().map(Path::new))
+        .is_some_and(|root| environment_sealed_in(&root, digest))
 }
 
 /// Whether `pack` is both enabled in `run` (by committed setting or offline-sealed `default_on`
@@ -554,6 +574,26 @@ mod tests {
     use serde_json::json;
 
     const RUN: &str = "pack-activation-run";
+
+    #[test]
+    fn plugin_runtime_root_uses_configured_home_before_process_home() {
+        use std::ffi::OsStr;
+
+        let home = Path::new("/operator");
+        assert_eq!(
+            plugin_envs_root(Some(OsStr::new("/isolated")), Some(home)),
+            Some(PathBuf::from("/isolated/plugins/envs")),
+        );
+        assert_eq!(
+            plugin_envs_root(Some(OsStr::new("~/isolated")), Some(home)),
+            Some(PathBuf::from("/operator/isolated/plugins/envs")),
+        );
+        assert_eq!(
+            plugin_envs_root(Some(OsStr::new("  ")), Some(home)),
+            Some(PathBuf::from("/operator/.synth-code/plugins/envs")),
+        );
+        assert_eq!(plugin_envs_root(None, None), None);
+    }
 
     #[derive(Serialize)]
     struct Empty {}
@@ -720,6 +760,20 @@ mod tests {
     }
 
     #[test]
+    fn approved_backend_receipt_does_not_activate_inline_adapters() -> Result<()> {
+        let mut fixture = fixture("inline-backend")?;
+        let digest = "a".repeat(64);
+        record_core_enable(&mut fixture.db, &CoreEnable {
+            pack: "gepa-ai", effect: "pack-setting-00000000000000000000000000000001",
+            effect_digest: "approved", approved_digest: Some("approved"), approved_by_owner: true,
+            backend_digest: &digest, cursor: 10,
+        })?;
+        assert_eq!(owner_inline_approval(&fixture.db, RUN, "gepa-ai")?, Some(false));
+        assert_eq!(active_render_digest(&fixture.db, RUN, "gepa-ai")?, None);
+        Ok(())
+    }
+
+    #[test]
     fn core_enable_pack_requires_owner_approval_and_yields_to_disable() -> Result<()> {
         let mut f = fixture("core-enable")?;
         let backend_digest = "a".repeat(64);
@@ -783,6 +837,7 @@ mod tests {
         assert!(can_disable(PackActivation::Explicit));
 
         let mut f = fixture("default-on")?;
+        assert!(!is_enabled(&f.db, RUN, "econ")?);
         let state_dir = f.dir.join("user-state");
         assert!(is_enabled(&f.db, RUN, "core")?);
         assert!(is_enabled(&f.db, RUN, "glyph")?);
@@ -871,7 +926,7 @@ mod tests {
 
     #[test]
     fn eligibility_classifies_unknown_and_edition_scoped_packs() {
-        for pack in ["containers", "glyph", "harbor", "hillclimb"] {
+        for pack in ["containers", "econ", "glyph", "harbor", "hillclimb"] {
             assert_eq!(eligibility(RUN, pack), PackEligibility::Admitted, "{pack}");
         }
         for unknown in ["", "bogus", "docker", "subagents", "core"] {

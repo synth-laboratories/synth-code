@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from synth_code.labels import code_label
 from synth_code.view import fit_cells
 
 STALLED = "data stalled"
@@ -23,6 +24,18 @@ class SidePanel:
     source: str
     view: str
     stalled: bool = False
+    title: str = ""
+
+    @property
+    def name(self) -> str:
+        """The panel's display name: its title, else its id in words (`live-open-reviews` → `Open reviews`).
+
+        Never the registered source or view id (qft39 showed `queue-e1d342f0…/queue`).
+        """
+        if self.title:
+            return self.title
+        stem = self.panel_id.removeprefix("live-").removeprefix("live_")
+        return code_label(stem or self.panel_id)
 
 
 def _fit(text: str, width: int) -> str:
@@ -45,8 +58,11 @@ class SidePanels:
             if data["op"] == "retired":
                 self.panels.pop(panel_id, None)
             else:
+                spec = data["view_spec"]
+                title = data.get("title") or (spec.get("title") if isinstance(spec, dict) else None)
                 self.panels[panel_id] = SidePanel(
-                    panel_id, data["source"], data["view_spec"]["view"]
+                    panel_id, data["source"], spec["view"],
+                    title=title.strip() if isinstance(title, str) else "",
                 )
         elif kind in {"panel.stale", "panel.fresh"}:
             if panel := self.panels.get(data["panel_id"]):
@@ -61,7 +77,7 @@ class SidePanels:
             return []
         rows = [("muted", _fit(_HEADING, width))]
         for panel in self.panels.values():
-            label = f"{panel.panel_id} · {panel.source}/{panel.view}"
+            label = panel.name
             if panel.stalled:
                 room = width - len(_INDENT) - len(_BADGE)
                 if room > 0:

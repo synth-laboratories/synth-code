@@ -1,6 +1,6 @@
-//! Steering a stepped (Inkling) turn is refused, never dropped.
+//! Owner controls and exact request custody for stepped turns.
 //!
-//! A step turn has no live steering channel: a steer claimed by the pulse is
+//! Stepped turns have no live steering channel. For a legacy reservation, a steer claimed by the pulse is
 //! refused with `active_turn_not_steerable` and the owner's message is kept as
 //! input for the next turn of the same node. Queue steers go back to `queued`
 //! through `input_queue::acknowledge_steer`; steering-table steers are marked
@@ -8,16 +8,21 @@
 //! crash between the two steps keeps the message (the claimed row then settles
 //! as delivery-unknown at turn end).
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use engine_core::{EntityId, input_queue::{Part, Submission}};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
     fault::FaultCode,
     journal::append_explicit,
     journal_reply::CommandReply,
+    input_queue::TurnEnd,
+    step_receipt::StepReceipt,
+    turn_settlement::{SteeringPhase, steering},
+    turn_steps::{Answered, Requested, StepKey},
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
 };
 
@@ -92,4 +97,259 @@ fn requeue(db: &mut Connection, run: &str, turn: &str, operation: &str, message:
         },
     )?;
     Ok(id)
+}
+
+
+/// A new public capability. Never map it to the legacy live/threaded steer flag.
+pub(crate) const CAPABILITY: &str = "next_provider_step";
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS step_owner_steering(
+    run TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    reservation INTEGER NOT NULL,
+    step INTEGER NOT NULL CHECK(step > 0),
+    operation TEXT NOT NULL,
+    PRIMARY KEY(run, turn, step),
+    UNIQUE(run, turn, operation),
+    FOREIGN KEY(run, turn, operation) REFERENCES steering(run,id,operation)
+);
+CREATE INDEX IF NOT EXISTS step_owner_steering_recent
+    ON events(run,seq DESC) WHERE kind='input.received'
+    AND json_extract(payload,'$.owner_steering')='next_provider_step';
+CREATE INDEX IF NOT EXISTS step_owner_steering_pending
+    ON steering(run,seq DESC) WHERE phase IN ('step_pending','step_claimed');";
+
+pub(crate) fn supported(role: &str, provider: &str) -> bool {
+    crate::edition::EDITION == crate::edition::Edition::Public
+        && role == "core"
+        && matches!(provider, "inkling-2-mini" | "chatgpt-subscription")
+}
+
+/// Authorize from the exact live reservation, never from a request or its display label.
+pub(crate) fn admits(tx: &Transaction<'_>, run: &str, turn: &str, reservation: i64)
+    -> Result<bool> {
+    let scope = tx.query_row(
+        "SELECT j.provider,t.role,json_extract(e.payload,'$.provider') FROM jobs j JOIN turns t USING(run,id)
+         JOIN events e ON e.run=j.run AND e.seq=j.seq
+         WHERE j.run=?1 AND j.id=?2 AND j.seq=?3 AND j.phase='running'
+           AND e.kind='turn.reserved' AND json_extract(e.payload,'$.id')=j.id
+           AND json_extract(e.payload,'$.capabilities.owner_steering')=?4",
+        params![run, turn, reservation, CAPABILITY],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+    ).optional()?;
+    let Some((provider, role, reserved_provider)) = scope else { return Ok(false) };
+    ensure!(
+        provider == reserved_provider && supported(&role, &provider),
+        "owner_step_steering_reservation_changed"
+    );
+    Ok(true)
+}
+
+/// Snapshot at most one authenticated operation for a naturally required fresh step.
+pub(crate) fn prepare(tx: &Transaction<'_>, key: &StepKey<'_>, reservation: i64, provider: &str) -> Result<()> {
+    let stale: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM step_owner_steering a
+           LEFT JOIN jobs j ON j.run=a.run AND j.id=a.turn
+           WHERE a.run=?1 AND a.turn=?2 AND a.step<=?3
+             AND (a.reservation<>?4 OR j.seq IS NULL OR j.seq<>?4
+                  OR j.provider<>?5 OR j.phase<>'running')
+         )",
+        params![key.run, key.turn, key.step, reservation, provider],
+        |row| row.get(0),
+    )?;
+    ensure!(!stale, "owner_step_steering_reservation_changed");
+    if key.step == 0 || !admits(tx, key.run, key.turn, reservation)? {
+        return Ok(());
+    }
+    let bound_provider: String = tx.query_row(
+        "SELECT provider FROM jobs WHERE run=? AND id=? AND seq=?",
+        params![key.run, key.turn, reservation],
+        |row| row.get(0),
+    )?;
+    ensure!(bound_provider == provider, "owner_step_steering_provider_changed");
+    let requested: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_steps WHERE run=? AND turn=? AND step=?)",
+        params![key.run, key.turn, key.step],
+        |row| row.get(0),
+    )?;
+    if !requested && let Some(owner) = steering::claim_for_step(tx, key.run, key.turn, reservation)? {
+        tx.execute(
+            "INSERT INTO step_owner_steering(run,turn,reservation,step,operation) VALUES(?,?,?,?,?)",
+            params![key.run, key.turn, reservation, key.step, owner.operation],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn journaled(
+    tx: &Transaction<'_>, key: &StepKey<'_>,
+) -> Result<Vec<(u32, String)>> {
+    let mut query = tx.prepare(
+        "SELECT a.step,s.message FROM step_owner_steering a
+         JOIN steering s ON s.run=a.run AND s.id=a.turn AND s.operation=a.operation
+         WHERE a.run=? AND a.turn=? AND a.step<=? ORDER BY a.step",
+    )?;
+    Ok(query.query_map(params![key.run, key.turn, key.step], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn new_bytes(tx: &Transaction<'_>, key: &StepKey<'_>) -> Result<u64> {
+    Ok(tx.query_row(
+        "SELECT length(CAST(s.message AS BLOB)) FROM step_owner_steering a
+         JOIN steering s ON s.run=a.run AND s.id=a.turn AND s.operation=a.operation
+         WHERE a.run=? AND a.turn=? AND a.step=?",
+        params![key.run, key.turn, key.step],
+        |row| row.get(0),
+    ).optional()?.unwrap_or(0))
+}
+
+fn operation(tx: &Transaction<'_>, key: &StepKey<'_>) -> Result<Option<(String, i64)>> {
+    Ok(tx.query_row(
+        "SELECT operation,reservation FROM step_owner_steering WHERE run=? AND turn=? AND step=?",
+        params![key.run, key.turn, key.step],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
+pub(crate) fn record_included(
+    tx: &Transaction<'_>, key: &StepKey<'_>, request: &Requested,
+) -> Result<()> {
+    let Some((operation, _)) = operation(tx, key)? else { return Ok(()) };
+    if request.replayed {
+        return Ok(());
+    }
+    let input = format!("steer:{}/{}", key.turn, operation);
+    append_explicit(
+        tx, key.run, "input.steer_step_included", request.seq,
+        json!({
+            "id":input, "operation":operation, "turn":key.turn, "step":key.step,
+            "requested_seq":request.seq, "request_digest":request.request_digest,
+            "delivery":"turn_only",
+        }),
+        FactMetadata {
+            actor: ActorRef::Engine, cause: CauseRef::Turn(key.turn),
+            subject: SubjectId::Input(&input), turn: Some(key.turn), kind_version: 1,
+        },
+    )?;
+    Ok(())
+}
+
+/// The caller admits the provider receipt and journals it in this transaction.
+pub(crate) fn acknowledge(
+    tx: &Transaction<'_>, key: &StepKey<'_>, request: &Requested, answer: &Answered,
+    receipt: &StepReceipt,
+) -> Result<()> {
+    let Some((operation, reservation)) = operation(tx, key)? else { return Ok(()) };
+    if answer.replayed || receipt.fixture {
+        return Ok(());
+    }
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_steps s JOIN jobs j ON j.run=s.run AND j.id=s.turn
+         JOIN events e ON e.run=s.run AND e.seq=s.answered_seq
+         WHERE s.run=?1 AND s.turn=?2 AND s.step=?3 AND s.requested_seq=?4
+           AND s.request_digest=?5 AND s.idempotency_key=?6 AND s.answered_seq=?7
+           AND e.kind='step.answered' AND e.cause=s.requested_seq AND j.seq=?8 AND j.provider=?9
+           AND json_extract(s.receipt,'$.request_idempotency_key')=s.idempotency_key
+           AND json_extract(s.receipt,'$.provider')=j.provider
+           AND json_extract(s.receipt,'$.step')=s.step
+           AND json_extract(s.receipt,'$.fixture')=0)",
+        params![
+            key.run, key.turn, key.step, request.seq, request.request_digest,
+            request.idempotency_key, answer.cause, reservation, receipt.provider.id(),
+        ],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        bound && receipt.step == key.step
+            && receipt.request_idempotency_key == request.idempotency_key,
+        "owner_step_steering_receipt_scope_mismatch"
+    );
+    steering::acknowledge_step(tx, key.run, key.turn, &operation, answer.cause)
+}
+
+/// Internal phases remain invisible to clients that only understand legacy outcomes.
+pub(crate) fn readback(
+    tx: &Transaction<'_>, run: &str, turn: &str, state: &str,
+) -> Result<String> {
+    let pending = state == SteeringPhase::StepPending.as_str();
+    if !pending && state != SteeringPhase::StepClaimed.as_str() {
+        return Ok(state.to_owned());
+    }
+    // A pre-feature writer cannot claim either isolated phase. If it closed the turn,
+    // recover that terminal disposition without treating the queued text as delivered.
+    let terminal = closed_turn(tx, run, turn)?;
+    let phase = match terminal {
+        Some((seq, stopped)) => {
+            let end = if stopped { TurnEnd::Cancelled } else { TurnEnd::Settled };
+            steering::finish(tx, run, turn, seq, end)?;
+            if !pending { SteeringPhase::Unknown }
+            else if stopped { SteeringPhase::Withdrawn }
+            else { SteeringPhase::NotDelivered }
+        }
+        None if pending => SteeringPhase::Pending,
+        None => SteeringPhase::Claimed,
+    };
+    Ok(phase.as_str().to_owned())
+}
+
+fn closed_turn(db: &Connection, run: &str, turn: &str) -> Result<Option<(i64, bool)>> {
+    Ok(db.query_row(
+        "SELECT e.seq, EXISTS(
+            SELECT 1 FROM events c JOIN fact_metadata cm USING(run,seq)
+            WHERE c.run=e.run AND cm.turn=m.turn AND c.kind='turn.cancel_requested'
+         ) FROM events e JOIN fact_metadata m USING(run,seq) JOIN turns t ON t.run=e.run AND t.id=m.turn
+         WHERE e.run=? AND m.turn=? AND e.kind='turn.finished' AND t.result IS NOT NULL
+         ORDER BY e.seq DESC LIMIT 1",
+        params![run, turn],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+    ).optional()?)
+}
+
+#[derive(Serialize)]
+pub(crate) struct Status {
+    turn: String,
+    operation: String,
+    status: String,
+}
+
+/// Owner-only head projection. Pending operations get their own bounded index
+/// traversal so a burst of settled controls cannot evict unresolved controls.
+pub(crate) fn snapshot(db: &Connection, run: &str) -> Result<Vec<Status>> {
+    const RECENT_MAX: i64 = 64;
+    const UNRESOLVED_MAX: i64 = 64;
+    let mut query = db.prepare(
+        "WITH recent(turn,operation,seq) AS (
+           SELECT json_extract(payload,'$.expected_turn_id'),json_extract(payload,'$.operation'),seq
+           FROM events WHERE run=?1 AND kind='input.received'
+             AND json_extract(payload,'$.owner_steering')='next_provider_step'
+           ORDER BY seq DESC LIMIT ?2
+         ), unresolved(turn,operation,seq) AS (
+           SELECT id,operation,seq FROM steering WHERE run=?1
+             AND phase IN ('step_pending','step_claimed')
+           ORDER BY seq DESC LIMIT ?3
+         ), candidates AS (SELECT * FROM recent UNION SELECT * FROM unresolved)
+         SELECT c.turn,c.operation,s.phase FROM candidates c
+         JOIN steering s ON s.run=?1 AND s.id=c.turn AND s.operation=c.operation AND s.seq=c.seq
+         ORDER BY c.seq DESC",
+    )?;
+    let rows = query.query_map(params![run, RECENT_MAX, UNRESOLVED_MAX], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(|(turn, operation, mut status)| {
+        let pending = status == SteeringPhase::StepPending.as_str();
+        if pending || status == SteeringPhase::StepClaimed.as_str() {
+            let phase = match closed_turn(db, run, &turn)? {
+                Some(_) if !pending => SteeringPhase::Unknown,
+                Some((_, true)) => SteeringPhase::Withdrawn,
+                Some((_, false)) => SteeringPhase::NotDelivered,
+                None if pending => SteeringPhase::Pending,
+                None => SteeringPhase::Claimed,
+            };
+            status = phase.as_str().to_owned();
+        }
+        Ok(Status { turn, operation, status })
+    }).collect()
 }

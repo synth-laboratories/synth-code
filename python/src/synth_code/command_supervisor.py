@@ -272,7 +272,8 @@ def supervise(root: Path) -> dict:
         _open_log(root / "stdout.log") as stdout,
         _open_log(root / "stderr.log") as stderr,
     ):
-        process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=job["env"], stdin=subprocess.DEVNULL,
+        child_env = {k: v for k, v in job["env"].items() if k != "OSC7577_TOKEN"}
+        process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=child_env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
             (root / "command.pid").write_text(str(process.pid), encoding="utf-8")

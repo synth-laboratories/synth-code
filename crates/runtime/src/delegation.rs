@@ -17,7 +17,7 @@
 //! mailbox empty, the same request transaction retires the parent's Ready delegation
 //! wake ([`retire_delivered_wake`]), so no turn opens with nothing to deliver.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use engine_core::lifecycle::Job as JobLifecycle;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,10 @@ use crate::{
     topology::{self, AgentStatus, DelegatedBy, NodePhase, SettlementCause},
 };
 
-/// A node result and a mailbox message are both bounded at 2048 bytes.
-const RESULT_BYTES: usize = 2048;
+/// A settled subagent node result and mailbox delivery summary are bounded at 8 KiB.
+const RESULT_BYTES: usize = engine_core::limits::DELEGATION_RESULT_BYTES_MAX;
 const SAVEPOINT: &str = "delegate_subagents";
+pub(crate) const REFUSED: &str = "delegation.refused";
 /// One call's batch bound; equals `DELEGATE_SCHEMA` `maxItems`.
 const BATCH_MAX: u64 = 8;
 /// Id prefix of the engine wake that follows a parent's settled delegations.
@@ -97,14 +98,13 @@ pub(crate) fn delegate(
 ) -> Result<ToolDispatch> {
     let run = step.run;
     let requested = args.assignments.len() as u64;
-    ensure!(
-        (1..=BATCH_MAX).contains(&requested),
-        Code::AgentAssignmentLimit.range(Some(run), "assignment_batch_size", 1, BATCH_MAX, requested)
-    );
+    if !(1..=BATCH_MAX).contains(&requested) {
+        return capacity_refusal(tx, step, call, CapacityScope::Batch, BATCH_MAX, requested, None);
+    }
     let config = temper_config::load(tx)?;
     let Some(class) = parent_class(tx, run, step.actor)? else {
         // A side agent never delegates: its limit is zero open subagents.
-        return Err(Code::AgentAssignmentLimit.limit(Some(run), "open_subagents_lte", 0, requested).into());
+        return capacity_refusal(tx, step, call, CapacityScope::Concurrent, 0, requested, None);
     };
     let limits = config.delegation(class)?;
     if let Some(max_turns) = limits.max_turns {
@@ -113,10 +113,10 @@ pub(crate) fn delegate(
             params![run, step.actor],
             |row| row.get(0),
         )?;
-        ensure!(
-            turns <= u64::from(max_turns),
-            Code::AgentAssignmentLimit.limit(Some(run), "subagent_turns_lte", max_turns.into(), turns)
-        );
+        let limit = u64::from(max_turns);
+        if turns > limit {
+            return capacity_refusal(tx, step, call, CapacityScope::Turns, limit, requested, Some(turns));
+        }
     }
     // Only subagents this caller delegated count: owner-spawned nodes have their own lifecycle.
     let open: u64 = tx.query_row(
@@ -125,10 +125,11 @@ pub(crate) fn delegate(
         params![run, step.actor, NodePhase::Open.as_str()],
         |row| row.get(0),
     )?;
-    ensure!(
-        open + requested <= limits.concurrent,
-        Code::AgentAssignmentLimit.limit(Some(run), "open_subagents_lte", limits.concurrent, open + requested)
-    );
+    if open + requested > limits.concurrent {
+        return capacity_refusal(
+            tx, step, call, CapacityScope::Concurrent, limits.concurrent, requested, Some(open),
+        );
+    }
     if let Some(per_run) = limits.per_run {
         let delegated: u64 = tx.query_row(
             "SELECT count(*) FROM node_assignments a JOIN nodes n ON n.run=a.run AND n.id=a.node
@@ -136,10 +137,11 @@ pub(crate) fn delegate(
             params![run, step.actor],
             |row| row.get(0),
         )?;
-        ensure!(
-            delegated + requested <= per_run,
-            Code::AgentAssignmentLimit.limit(Some(run), "run_subagents_lte", per_run, delegated + requested)
-        );
+        if delegated + requested > per_run {
+            return capacity_refusal(
+                tx, step, call, CapacityScope::PerRun, per_run, requested, Some(delegated),
+            );
+        }
     }
     let profile: String = tx.query_row(
         "SELECT revision FROM jobs WHERE run=? AND id=?",
@@ -193,6 +195,69 @@ pub(crate) fn delegate(
             Err(error)
         }
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CapacityScope {
+    PerRun,
+    Concurrent,
+    Turns,
+    Batch,
+}
+
+#[derive(Serialize)]
+struct CapacityRefusal<'a> {
+    code: &'static str,
+    parent: &'a str,
+    scope: CapacityScope,
+    limit: u64,
+    requested: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<u64>,
+}
+
+fn capacity_refusal(
+    tx: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    scope: CapacityScope,
+    limit: u64,
+    requested: u64,
+    current: Option<u64>,
+) -> Result<ToolDispatch> {
+    let code = Code::AgentAssignmentLimit;
+    let run = Some(step.run);
+    let refusal = match scope {
+        CapacityScope::PerRun => {
+            code.limit(run, "run_subagents_lte", limit, current.unwrap_or(0) + requested)
+        }
+        CapacityScope::Concurrent => {
+            code.limit(run, "open_subagents_lte", limit, current.unwrap_or(0) + requested)
+        }
+        CapacityScope::Turns => {
+            code.limit(run, "subagent_turns_lte", limit, current.unwrap_or(0))
+        }
+        CapacityScope::Batch => code.range(run, "assignment_batch_size", 1, limit, requested),
+    };
+    // All capacity guards run before the assignment savepoint. The registry converts the
+    // refusal into a settled tool output in this transaction, which rolls back both facts
+    // if settlement fails. Replays dispatch only pending calls.
+    append_explicit(
+        tx,
+        step.run,
+        REFUSED,
+        step.cause,
+        CapacityRefusal { code: code.name(), parent: step.actor, scope, limit, requested, current },
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Tool(call.call_id),
+            subject: SubjectId::Tool(call.call_id),
+            turn: Some(step.turn),
+            kind_version: 1,
+        },
+    )?;
+    Err(refusal.into())
 }
 
 /// The role class whose `[temper.roles.*]` limits apply to `actor`'s delegations; named
@@ -425,14 +490,73 @@ fn is_open(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
     )?)
 }
 
-/// `text` cut on a character boundary to fit a node result or mailbox message.
+/// `text` cut cleanly at a line (or word/UTF-8) boundary with an explicit truncation marker
+/// so settled subagent reports and mailbox deliveries fit within [`RESULT_BYTES`].
 pub(crate) fn bounded(text: &str) -> String {
     if text.len() <= RESULT_BYTES {
         return text.to_owned();
     }
-    let mut end = RESULT_BYTES - '…'.len_utf8();
+    let marker = format!("\n[truncated; original {} bytes]", text.len());
+    let budget = RESULT_BYTES.saturating_sub(marker.len());
+    if budget == 0 {
+        let mut end = RESULT_BYTES;
+        while !marker.is_char_boundary(end) {
+            end -= 1;
+        }
+        return marker[..end].to_owned();
+    }
+    let mut end = budget.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &text[..end])
+    let slice = &text[..end];
+    // Prefer breaking at a newline in the latter half of the budget so multi-line reports
+    // never split mid-sentence or mid-table-row.
+    let cut = slice
+        .rfind('\n')
+        .filter(|&pos| pos >= budget / 2)
+        .or_else(|| {
+            slice
+                .rfind(|ch: char| ch == ' ' || ch == '\t')
+                .filter(|&pos| pos >= (budget * 3) / 4)
+        })
+        .unwrap_or(end);
+    let prefix = slice[..cut].trim_end_matches([' ', '\t', '\r', '\n']);
+    format!("{prefix}{marker}")
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::{RESULT_BYTES, bounded};
+
+    #[test]
+    fn preserves_reports_up_to_limit_without_truncation() {
+        let report = "Line of invoice reconciliation findings.\n".repeat(70);
+        assert!(report.len() > 2048 && report.len() < RESULT_BYTES);
+        assert_eq!(bounded(&report), report);
+    }
+
+    #[test]
+    fn truncates_multiline_reports_on_line_boundary_with_marker() {
+        let mut report = String::new();
+        for idx in 0..400 {
+            report.push_str(&format!("Row {idx:03}: invoice IN-{idx:04} verified ($18.00)\n"));
+        }
+        assert!(report.len() > RESULT_BYTES);
+        let out = bounded(&report);
+        assert!(out.len() <= RESULT_BYTES, "len {} > {RESULT_BYTES}", out.len());
+        let expected_marker = format!("\n[truncated; original {} bytes]", report.len());
+        assert!(out.ends_with(&expected_marker), "missing marker in tail: {:?}", &out[out.len().saturating_sub(80)..]);
+        let body = out.strip_suffix(&expected_marker).unwrap_or_default();
+        let last_line = body.lines().last().unwrap_or_default();
+        assert!(last_line.ends_with("($18.00)"), "cut mid-line: {last_line:?}");
+    }
+
+    #[test]
+    fn truncates_unbroken_multibyte_utf8_within_byte_limit() {
+        let report = "€".repeat(RESULT_BYTES);
+        let out = bounded(&report);
+        assert!(out.len() <= RESULT_BYTES);
+        assert!(out.contains("[truncated; original "));
+    }
 }

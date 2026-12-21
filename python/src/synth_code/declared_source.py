@@ -17,9 +17,12 @@ more data will come). No pack-specific rendering happens here.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 from .limits import LIMITS
+from .paused_measurement import registration_digest
+from .source_measurement import SourceMeasurement
 from .views import Health, SourceSnapshot
 from .views.primitives import Metric, Metrics
 
@@ -52,6 +55,10 @@ class DeclaredSource:
     omitted: set[str] = field(default_factory=set)
     facts: dict = field(default_factory=dict)
     fact_sequence: int = 0
+    journal_backed: bool = False
+    measurement_health: Health = Health.UNAVAILABLE
+    measurement_health_revision: tuple[int, int] = (0, 0)
+    registration_sha256: str | None = None
 
     @classmethod
     def from_registration(cls, payload: dict[str, Any]) -> DeclaredSource | None:
@@ -60,7 +67,10 @@ class DeclaredSource:
         if not isinstance(views, list):
             return None
         declared = frozenset(view for view in views if isinstance(view, str) and view)
-        return cls(declared) if declared else None
+        return cls(
+            declared, journal_backed=payload.get("transport") == "journal",
+            registration_sha256=registration_digest(payload),
+        ) if declared else None
 
     def _put(self, name: object, value: object) -> None:
         if not isinstance(name, str) or not name or not _scalar(value):
@@ -78,6 +88,8 @@ class DeclaredSource:
         if not isinstance(payload, dict) or sequence <= self.fact_sequence:
             return
         for key, value in payload.items():
+            if kind == "state" and key == "measurement":
+                continue
             if isinstance(value, dict):
                 for inner, item in value.items():
                     self._put(key if inner == "value" else f"{key}.{inner}", item)
@@ -104,7 +116,41 @@ class DeclaredSource:
 
     def snapshot(self) -> SourceSnapshot:
         """Rows in first-seen order; no data yet is the engine's own ``No data`` row."""
+        state = self.facts.get("state", {})
+        if "measurement" in state:
+            return self._measurement_snapshot(state["measurement"])
         items = tuple(Metric(label, value) for label, value in self.metrics.items())
         if self.omitted:
             items += (Metric("metrics omitted", len(self.omitted)),)
         return DeclaredSnapshot(self.sequence, Metrics(items) if items else None, self.health, dict(self.facts))
+
+    def source_health(self, health: Health, generation: int, revision: int) -> None:
+        incoming = (generation, revision)
+        if incoming > self.measurement_health_revision:
+            self.measurement_health_revision = incoming
+            self.measurement_health = health
+
+    def _measurement_snapshot(self, raw: object) -> DeclaredSnapshot:
+        try:
+            measurement = SourceMeasurement.from_fact(raw)
+        except ValueError:
+            return DeclaredSnapshot(self.sequence, None, Health.ERROR, dict(self.facts))
+        health = self.health if self.journal_backed else self.measurement_health
+        now_ms = time.time_ns() // 1_000_000
+        fresh = measurement.is_fresh(connected=health is Health.CONNECTED, now_ms=now_ms)
+        if health is Health.UNAVAILABLE:
+            health = Health.STALE
+        if not fresh and health is Health.CONNECTED:
+            health = Health.STALE
+        value_label = "Value · Fresh" if fresh else "Last value"
+        # Local clock time, not the raw UTC ISO stamp (qft39 side pane).
+        source_time = measurement.local_source_time(now_ms=now_ms)
+        cursor = str(measurement.source_cursor)
+        # A one-line card shows two metrics. A stale value says when it was measured there
+        # too (qha19: `View out of date · Queue · Last value 7 · Source cursor 42` had no time).
+        # The fresh card names its source time the same way (qib19: it had none).
+        items = (
+            Metric(f"{measurement.project} · {value_label}", measurement.value),
+            Metric("Source cursor", f"{cursor} · Source time {source_time}" if source_time else cursor),
+        )
+        return DeclaredSnapshot(self.sequence, Metrics(items), health, dict(self.facts))

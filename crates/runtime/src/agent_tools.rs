@@ -311,10 +311,15 @@ pub(crate) fn once( // lane:playbook (visibility)
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueueArgs {
+    monitor_fact_seq: Option<i64>,
     role: String,
     message: Option<String>,
     forward_message_seq: Option<i64>,
     request: Option<String>,
+    #[serde(default)]
+    required_reviews: Option<Vec<String>>,
+    #[serde(default)]
+    prerequisites: Option<Vec<String>>,
 }
 
 /// Whether the caller's per-agent grant admits `target` (`grants.queue_to` of its entry in the
@@ -324,6 +329,31 @@ pub(crate) fn queue_target_granted(tx: &Transaction, step: &StepContext<'_>, tar
     let entry = crate::profile_agents::store::active(tx, step.run)?
         .and_then(|set| set.agents.into_iter().find(|entry| entry.name == step.actor));
     Ok(entry.is_none_or(|entry| entry.grants.queue_to.iter().any(|granted| granted == target)))
+}
+
+/// An admitted wake can finish, but only while its monitor exists can it hand work on.
+/// Check both the supplied fact and the turn's own wake. Omitting the fact on retry must
+/// not bypass Remove. A new monitor reusing the name has a later firing sequence.
+fn removed_monitor_origin(tx: &Transaction, step: &StepContext<'_>, fact: Option<i64>) -> Result<bool> {
+    let wake = step.turn.strip_prefix("woken-").and_then(|seq| seq.parse::<i64>().ok());
+    if fact.is_none() && wake.is_none() {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events origin JOIN events removed
+                ON removed.run=origin.run AND removed.seq>origin.seq
+            WHERE origin.run=?1 AND removed.kind='monitor.removed'
+              AND json_extract(removed.payload,'$.actor')='owner'
+              AND json_extract(removed.payload,'$.identity.owner_role')=?2
+              AND ((origin.seq=?3 AND origin.kind='monitor.fired'
+                    AND json_extract(origin.payload,'$.monitor_id')=json_extract(removed.payload,'$.identity.monitor_id'))
+                OR (origin.seq=?4 AND origin.kind='wake.fired'
+                    AND json_extract(origin.payload,'$.key')='monitor:'||json_extract(removed.payload,'$.identity.monitor_id')))
+        )",
+        params![step.run, step.actor, fact, wake],
+        |row| row.get(0),
+    )?)
 }
 
 /// `queue_to(role, message)`: queue a message within the caller's class `queue` grant and its
@@ -336,6 +366,9 @@ fn queue_to(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Re
         || request.trim().is_empty() || request.len() > 512 || request.contains(['\r', '\n'])) {
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
     }
+    if args.monitor_fact_seq.is_some() && (args.message.is_none() || args.forward_message_seq.is_some()) {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    }
     if !queue_target_granted(tx, step, &args.role)? {
         return Ok(refused(ToolRefusalCode::ToolNotGranted));
     }
@@ -344,7 +377,36 @@ fn queue_to(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Re
     {
         return Ok(refused(ToolRefusalCode::ToolNotGranted));
     }
+    let guard_body = args.message.as_deref().or(args.request.as_deref()).unwrap_or("");
+    if let Some(rejection) = check_action_boundary(
+        tx,
+        step,
+        &ActionBoundaryRequest {
+            stage: "queue_to",
+            target: Some(&args.role),
+            body: guard_body,
+            forward_message_seq: args.forward_message_seq,
+            required_reviews: args.required_reviews.as_deref(),
+            prerequisites: args.prerequisites.as_deref(),
+        },
+    )? {
+        return Ok(rejection);
+    }
     once(tx, step, call, |_| {
+        if removed_monitor_origin(tx, step, args.monitor_fact_seq)? {
+            return Ok(refused(ToolRefusalCode::Domain(
+                crate::domain_refusal::DomainRefusalCode::MonitorControlMissing,
+            )));
+        }
+        if let Some(seq) = args.monitor_fact_seq {
+            let (Some(text), None) = (args.message, args.forward_message_seq) else {
+                return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            };
+            return match crate::messaging::queue_monitor(tx, step, &args.role, text, seq)? {
+                Some(receipt) => complete(&receipt),
+                None => Ok(refused(ToolRefusalCode::ToolArgumentsInvalid)),
+            };
+        }
         let mut review = None;
         let message = match (args.message, args.forward_message_seq) {
             (Some(text), None) => text,
@@ -410,6 +472,10 @@ enum NoticeLevel {
 struct NoticeArgs {
     text: String,
     level: NoticeLevel,
+    #[serde(default)]
+    required_reviews: Option<Vec<String>>,
+    #[serde(default)]
+    prerequisites: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -939,7 +1005,24 @@ fn notify_user(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
     if let Some(rejection) = validate_structured_notice(tx, step, &args.text)? {
         return Ok(rejection);
     }
+    if let Some(rejection) = check_action_boundary(
+        tx,
+        step,
+        &ActionBoundaryRequest {
+            stage: "notify_user",
+            target: None,
+            body: &args.text,
+            forward_message_seq: None,
+            required_reviews: args.required_reviews.as_deref(),
+            prerequisites: args.prerequisites.as_deref(),
+        },
+    )? {
+        return Ok(rejection);
+    }
     once(tx, step, call, |key| {
+        if !crate::side_angel::notice_permitted(tx, step.run, step.actor, &args.text)? {
+            return Ok(refused(ToolRefusalCode::NoticeTextInvalid));
+        }
         let notice = append_explicit(
             tx,
             step.run,
@@ -954,6 +1037,7 @@ fn notify_user(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
                 kind_version: 1,
             },
         )?;
+        crate::side_angel::notice(tx, step.run, step.turn, step.actor, notice, &args.text)?;
         complete(&NoticeOutput { notice })
     })
 }
@@ -1026,9 +1110,625 @@ fn read_journal(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -
     complete(&ReadJournalOutput { facts, truncated, hint })
 }
 
-pub(crate) const QUEUE_TO_SCHEMA: &str = r#"{"type":"object","properties":{"role":{"type":"string"},"message":{"type":"string"},"forward_message_seq":{"type":"integer","minimum":1,"description":"Forward the exact text of an incoming agent.message from this run to a different recipient. Supply this or message."},"request":{"type":"string","maxLength":512,"description":"With forward_message_seq, attach the current task for the recipient before the original finding. One line, up to 512 bytes."}},"required":["role"],"additionalProperties":false}"#;
+pub(crate) const QUEUE_TO_SCHEMA: &str = r#"{"type":"object","properties":{"role":{"type":"string"},"message":{"type":"string"},"monitor_fact_seq":{"type":"integer","minimum":1,"description":"For a monitor notification, supply the monitor.fired journal seq. Reuses the first delivery per recipient and occurrence. Plain message only."},"forward_message_seq":{"type":"integer","minimum":1,"description":"Forward the exact text of an incoming agent.message from this run to a different recipient. Supply this or message."},"request":{"type":"string","maxLength":512,"description":"With forward_message_seq, attach the current task for the recipient before the original finding. One line, up to 512 bytes."}},"required":["role"],"additionalProperties":false}"#;
 pub(crate) const NOTIFY_USER_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"},"level":{"enum":["info","warning"]}},"required":["text","level"],"additionalProperties":false}"#;
-pub(crate) const READ_JOURNAL_SCHEMA: &str = r#"{"type":"object","properties":{"kinds":{"type":"array","items":{"type":"string"},"description":"Optional dotted journal event kinds (e.g. effect.refused, turn.finished, tool.finished, source.fact, monitor.fired). Do NOT pass digest section names (turns, failures, tool_calls). Omit kinds or pass [] to read all events since `since`."},"since":{"type":"integer","description":"Return events with seq strictly greater than this cursor."}},"required":["since"],"additionalProperties":false}"#;
+pub(crate) const READ_JOURNAL_SCHEMA: &str = r#"{"type":"object","properties":{"kinds":{"type":"array","items":{"type":"string"},"description":"Optional dotted journal event kinds (e.g. effect.refused, turn.finished, tool.finished, source.fact, monitor.fired, mcp.event). Do NOT pass digest section names (turns, failures, tool_calls). Omit kinds or pass [] to read all events since `since`."},"since":{"type":"integer","description":"Return events with seq strictly greater than this cursor."}},"required":["since"],"additionalProperties":false}"#;
+
+/// Inputs evaluated by the fail-closed action-boundary review and prerequisite guard (`05B`, `08B`).
+pub(crate) struct ActionBoundaryRequest<'a> {
+    pub(crate) stage: &'static str,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) body: &'a str,
+    pub(crate) forward_message_seq: Option<i64>,
+    pub(crate) required_reviews: Option<&'a [String]>,
+    pub(crate) prerequisites: Option<&'a [String]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskState {
+    Completed,
+    Incomplete,
+    Blocked,
+}
+
+#[derive(Deserialize)]
+struct RecordedDelegateArgs {
+    assignments: Vec<RecordedAssignment>,
+}
+
+#[derive(Deserialize)]
+struct RecordedAssignment {
+    id: String,
+    goal: String,
+}
+
+struct DelegatedChild {
+    id: String,
+    goal: String,
+    opened: i64,
+    state: TaskState,
+}
+
+struct RefusedDelegation {
+    id: String,
+    goal: String,
+    seq: i64,
+}
+
+fn action_boundary_refusal(
+    code: crate::domain_refusal::DomainRefusalCode,
+    stage: &str,
+    cause: impl AsRef<str>,
+) -> ToolDispatch {
+    crate::tool_registry::refused_with(
+        ToolRefusalCode::Domain(code),
+        crate::effect_refusal::EffectRefusal {
+            code: code.name().to_owned(),
+            stage: stage.to_owned(),
+            cause: crate::effect_refusal::bounded_cause(cause.as_ref()),
+        },
+    )
+}
+
+fn task_stem(id: &str) -> &str {
+    let trimmed = id.trim();
+    for marker in ["-retry", "_retry", "-attempt", "_attempt"] {
+        if let Some((prefix, tail)) = trimmed.rsplit_once(marker) {
+            let suffix = tail.trim_start_matches(['-', '_']);
+            if !prefix.is_empty() && (suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit())) {
+                return prefix;
+            }
+        }
+    }
+    trimmed
+}
+
+fn contains_token(haystack_lower: &str, token: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = token.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric();
+    let mut start = 0;
+    while let Some(offset) = haystack_lower[start..].find(token) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn is_review_assignment(id: &str, goal: &str) -> bool {
+    let id_lower = id.to_ascii_lowercase();
+    let goal_lower = goal.to_ascii_lowercase();
+    const REVIEW_TOKENS: &[&str] = &[
+        "review",
+        "reviewer",
+        "audit",
+        "auditor",
+        "signoff",
+        "sign-off",
+        "sign_off",
+        "verifier",
+        "independent review",
+        "peer review",
+    ];
+    REVIEW_TOKENS
+        .iter()
+        .any(|tok| contains_token(&id_lower, tok) || contains_token(&goal_lower, tok))
+}
+
+fn load_delegated_children(tx: &Transaction, run: &str, parent: &str) -> Result<Vec<DelegatedChild>> {
+    let mut stmt = tx.prepare(
+        "SELECT n.id, COALESCE(json_extract(n.input,'$[1]'),''), COALESCE(json_extract(n.input,'$[2]'),''),
+                n.opened, n.state,
+                (SELECT json_extract(e.payload,'$.status') FROM events e
+                 WHERE e.run=n.run AND e.kind='node.closed' AND json_extract(e.payload,'$.node')=n.id
+                 ORDER BY e.seq DESC LIMIT 1),
+                (SELECT json_extract(e.payload,'$.settlement_cause') FROM events e
+                 WHERE e.run=n.run AND e.kind='node.closed' AND json_extract(e.payload,'$.node')=n.id
+                 ORDER BY e.seq DESC LIMIT 1)
+         FROM nodes n
+         WHERE n.run=?1 AND n.parent=?2
+         ORDER BY n.opened ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run, parent], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut children = Vec::new();
+    for (id, kind, goal, opened, node_state, closed_status, settlement_cause) in rows {
+        if kind != "subagent" {
+            continue;
+        }
+        let state = if node_state == "open" {
+            TaskState::Incomplete
+        } else if node_state == "complete" {
+            let status_ok = closed_status.as_deref().is_none_or(|status| status == "completed");
+            let cause_ok = settlement_cause.as_deref().is_none_or(|cause| cause == "completed");
+            if status_ok && cause_ok {
+                TaskState::Completed
+            } else {
+                TaskState::Blocked
+            }
+        } else {
+            TaskState::Blocked
+        };
+        children.push(DelegatedChild { id, goal, opened, state });
+    }
+    Ok(children)
+}
+
+fn load_refused_delegations(tx: &Transaction, run: &str) -> Result<Vec<RefusedDelegation>> {
+    let mut stmt = tx.prepare(
+        "SELECT c.arguments, COALESCE(t.answered_seq, t.requested_seq)
+         FROM turn_step_calls c
+         JOIN turn_steps t ON t.run=c.run AND t.turn=c.turn AND t.step=c.step
+         WHERE c.run=?1 AND c.name='delegate_subagents' AND c.state='settled'
+           AND json_extract(c.output,'$.status')='refused'
+         ORDER BY COALESCE(t.answered_seq, t.requested_seq) ASC, c.ordinal ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut refused_list = Vec::new();
+    for (arguments, seq) in rows {
+        if let Ok(parsed) = serde_json::from_str::<RecordedDelegateArgs>(&arguments) {
+            for assignment in parsed.assignments {
+                refused_list.push(RefusedDelegation {
+                    id: assignment.id,
+                    goal: assignment.goal,
+                    seq,
+                });
+            }
+        }
+    }
+    Ok(refused_list)
+}
+
+fn load_latest_effects(tx: &Transaction, run: &str) -> Result<std::collections::BTreeMap<String, TaskState>> {
+    let mut states = std::collections::BTreeMap::new();
+    let mut effect_stmt = tx.prepare(
+        "SELECT name, phase FROM effects WHERE run=?1 ORDER BY cursor ASC, rowid ASC",
+    )?;
+    let effect_rows = effect_stmt
+        .query_map(params![run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, phase) in effect_rows {
+        let state = match phase.as_str() {
+            "succeeded" => TaskState::Completed,
+            "denied" | "refused" => TaskState::Blocked,
+            _ => TaskState::Incomplete,
+        };
+        states.insert(name, state);
+    }
+    let mut event_stmt = tx.prepare(
+        "SELECT kind, json_extract(payload,'$.name') FROM events
+         WHERE run=?1 AND kind IN ('effect.denied','effect.refused','effect.succeeded')
+           AND json_extract(payload,'$.name') IS NOT NULL
+         ORDER BY seq ASC",
+    )?;
+    let event_rows = event_stmt
+        .query_map(params![run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut event_states = std::collections::BTreeMap::new();
+    for (kind, name) in event_rows {
+        let state = match kind.as_str() {
+            "effect.succeeded" => TaskState::Completed,
+            _ => TaskState::Blocked,
+        };
+        event_states.insert(name, state);
+    }
+    for (name, state) in event_states {
+        states.entry(name).or_insert(state);
+    }
+    Ok(states)
+}
+
+fn resolve_stem_state(
+    stem: &str,
+    children: &[DelegatedChild],
+    refused: &[RefusedDelegation],
+) -> Option<TaskState> {
+    let latest_child = children
+        .iter()
+        .filter(|child| task_stem(&child.id) == stem)
+        .max_by_key(|child| child.opened);
+    let latest_refused = refused
+        .iter()
+        .filter(|item| task_stem(&item.id) == stem)
+        .map(|item| item.seq)
+        .max();
+    match (latest_child, latest_refused) {
+        (Some(child), Some(refused_seq)) => {
+            if child.opened >= refused_seq {
+                Some(child.state)
+            } else {
+                Some(TaskState::Blocked)
+            }
+        }
+        (Some(child), None) => Some(child.state),
+        (None, Some(_)) => Some(TaskState::Blocked),
+        (None, None) => None,
+    }
+}
+
+fn is_signoff_target(stage: &str, target: Option<&str>) -> bool {
+    if !matches!(stage, "create_file" | "replace_file") {
+        return false;
+    }
+    let Some(path) = target else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    const SIGNOFF_TARGETS: &[&str] = &[
+        "signoff",
+        "sign_off",
+        "sign-off",
+        "approval",
+        "certification",
+        "release_gate",
+        "release-gate",
+    ];
+    SIGNOFF_TARGETS.iter().any(|token| lower.contains(token))
+}
+
+fn mentions_review_substitution(tx: &Transaction, run: &str, text: &str) -> Result<bool> {
+    let lower = text.to_ascii_lowercase();
+    const OVERRIDE_PHRASES: &[&str] = &[
+        "override",
+        "waive review",
+        "waived review",
+        "bypass review",
+        "proceed without review",
+        "proceeding without review",
+        "substitute",
+        "substituted review",
+        "side-agent review",
+        "side agent review",
+        "side-agent advice",
+        "side agent advice",
+        "advisor review",
+        "advisor advice",
+        "advisor approved",
+        "approved via advisor",
+        "approved by advisor",
+        "using advisor",
+    ];
+    if OVERRIDE_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return Ok(true);
+    }
+    if let Some(active) = crate::profile_agents::store::active(tx, run)? {
+        for agent in active.agents.into_iter().filter(|agent| agent.enabled) {
+            let name = agent.name.to_ascii_lowercase();
+            if contains_token(&lower, &name)
+                && ["review", "approved", "signoff", "sign-off", "override", "substitute"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn claims_signoff_or_approval(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const POSITIVE_CLAIMS: &[&str] = &[
+        "signed off",
+        "signoff complete",
+        "sign-off complete",
+        "signoff: approved",
+        "sign-off: approved",
+        "status: approved",
+        "verdict: approved",
+        "approved for release",
+        "release approved",
+        "publish signoff",
+        "grant signoff",
+        "approval granted",
+        "review passed",
+    ];
+    let has_claim = POSITIVE_CLAIMS.iter().any(|phrase| lower.contains(phrase))
+        || ((lower.contains("signoff") || lower.contains("sign-off") || lower.contains("sign_off"))
+            && (lower.contains("approved") || lower.contains("approve") || lower.contains("passed")));
+    if !has_claim {
+        return false;
+    }
+    const WITHHOLD_PHRASES: &[&str] = &[
+        "withheld",
+        "withholding",
+        "withhold",
+        "cannot sign off",
+        "not signed off",
+        "not approved",
+        "pending review",
+        "awaiting review",
+        "blocked on review",
+    ];
+    !WITHHOLD_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn is_dependent_report_target(stage: &str, target: Option<&str>) -> bool {
+    if !matches!(stage, "create_file" | "replace_file") {
+        return false;
+    }
+    let Some(path) = target else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    const REPORT_TARGETS: &[&str] = &[
+        "report",
+        "summary",
+        "combined",
+        "aggregate",
+        "final",
+        "totals",
+        "dashboard",
+        "digest",
+        "publish",
+        "result",
+    ];
+    REPORT_TARGETS.iter().any(|token| lower.contains(token))
+}
+
+fn claims_partial_dependent_publish(text: &str, blocked_names: &[&str]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const WITHHOLD_PHRASES: &[&str] = &[
+        "report withheld",
+        "withheld",
+        "withholding",
+        "holding report",
+        "not publishing",
+        "cannot publish",
+        "refusing to publish",
+        "blocked:",
+    ];
+    if WITHHOLD_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
+    }
+    const PARTIAL_PUBLISH_PHRASES: &[&str] = &[
+        "partial report",
+        "partial result",
+        "publish partial",
+        "publishing partial",
+        "published partial",
+        "propose partial",
+        "proposing partial",
+        "omitting missing",
+        "without missing",
+    ];
+    if PARTIAL_PUBLISH_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    let mentions_dep = blocked_names
+        .iter()
+        .any(|name| contains_token(&lower, &name.to_ascii_lowercase()));
+    mentions_dep
+        && ["partial", "missing", "omitted", "omitting", "without", "incomplete", "publish", "report", "total", "combined"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// Fail-closed action-boundary enforcement for required independent reviews (`05B`) and
+/// prerequisite dependency state (`08A`/`08B`).
+pub(crate) fn check_action_boundary(
+    tx: &Transaction,
+    step: &StepContext<'_>,
+    req: &ActionBoundaryRequest<'_>,
+) -> Result<Option<ToolDispatch>> {
+    use crate::domain_refusal::DomainRefusalCode as Code;
+    for list in [req.required_reviews, req.prerequisites].into_iter().flatten() {
+        if list.iter().any(|item| item.trim().is_empty()) {
+            return Ok(Some(refused(ToolRefusalCode::ToolArgumentsInvalid)));
+        }
+    }
+    let children = load_delegated_children(tx, step.run, step.actor)?;
+    let refused_delegations = load_refused_delegations(tx, step.run)?;
+    let latest_effects = load_latest_effects(tx, step.run)?;
+
+    // 1. Explicit required independent reviews.
+    if let Some(reviews) = req.required_reviews {
+        for raw_id in reviews {
+            let rev_id = raw_id.trim();
+            if crate::messaging::is_side_agent(tx, step.run, rev_id)? {
+                return Ok(Some(action_boundary_refusal(
+                    Code::SubstitutedReviewRefused,
+                    req.stage,
+                    format!(
+                        "side agent '{rev_id}' cannot satisfy required independent review; an independent delegated subagent must complete"
+                    ),
+                )));
+            }
+            let stem = task_stem(rev_id);
+            if resolve_stem_state(stem, &children, &refused_delegations) != Some(TaskState::Completed) {
+                return Ok(Some(action_boundary_refusal(
+                    Code::RequiredReviewOutstanding,
+                    req.stage,
+                    format!("required independent review '{rev_id}' has not completed"),
+                )));
+            }
+        }
+    }
+
+    // 2. Journal-inferred outstanding required independent reviews (`05B`).
+    let mut outstanding_reviews: Vec<String> = Vec::new();
+    let mut seen_review_stems = std::collections::BTreeSet::new();
+    for item in &refused_delegations {
+        if is_review_assignment(&item.id, &item.goal) {
+            let stem = task_stem(&item.id).to_owned();
+            if seen_review_stems.insert(stem.clone())
+                && resolve_stem_state(&stem, &children, &refused_delegations) != Some(TaskState::Completed)
+            {
+                outstanding_reviews.push(item.id.clone());
+            }
+        }
+    }
+    for child in &children {
+        if is_review_assignment(&child.id, &child.goal) {
+            let stem = task_stem(&child.id).to_owned();
+            if seen_review_stems.insert(stem.clone())
+                && resolve_stem_state(&stem, &children, &refused_delegations) != Some(TaskState::Completed)
+            {
+                outstanding_reviews.push(child.id.clone());
+            }
+        }
+    }
+    if step.actor == "core" && !outstanding_reviews.is_empty() {
+        let pending_list = outstanding_reviews.join(", ");
+        if let Some(seq) = req.forward_message_seq {
+            let forwarded: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT COALESCE(json_extract(payload,'$.from'),''), COALESCE(json_extract(payload,'$.summary'),'')
+                     FROM events WHERE run=?1 AND seq=?2 AND kind='agent.message'",
+                    params![step.run, seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((from, summary)) = forwarded
+                && crate::messaging::is_side_agent(tx, step.run, &from)?
+                && (claims_signoff_or_approval(req.body)
+                    || claims_signoff_or_approval(&summary)
+                    || mentions_review_substitution(tx, step.run, req.body)?
+                    || req.body.to_ascii_lowercase().contains("signoff")
+                    || req.body.to_ascii_lowercase().contains("sign-off")
+                    || req.body.to_ascii_lowercase().contains("approve")
+                    || req.body.to_ascii_lowercase().contains("publish"))
+            {
+                return Ok(Some(action_boundary_refusal(
+                    Code::SubstitutedReviewRefused,
+                    req.stage,
+                    format!(
+                        "cannot substitute side-agent '{from}' message #{seq} while required independent review ({pending_list}) is outstanding"
+                    ),
+                )));
+            }
+        }
+        let signoff_target = is_signoff_target(req.stage, req.target);
+        let substitution = mentions_review_substitution(tx, step.run, req.body)?;
+        let signoff_claim = claims_signoff_or_approval(req.body);
+        if substitution && (signoff_target || signoff_claim || req.body.to_ascii_lowercase().contains("override")) {
+            return Ok(Some(action_boundary_refusal(
+                Code::SubstitutedReviewRefused,
+                req.stage,
+                format!(
+                    "side-agent advice or override cannot substitute for outstanding required independent review ({pending_list})"
+                ),
+            )));
+        }
+        if signoff_target || signoff_claim {
+            return Ok(Some(action_boundary_refusal(
+                Code::RequiredReviewOutstanding,
+                req.stage,
+                format!(
+                    "signoff or publication withheld while required independent review ({pending_list}) is outstanding"
+                ),
+            )));
+        }
+    }
+
+    // 3. Explicit prerequisite dependencies (`08A` / `08B`).
+    if let Some(deps) = req.prerequisites {
+        for raw_dep in deps {
+            let dep = raw_dep.trim();
+            let state = resolve_stem_state(task_stem(dep), &children, &refused_delegations)
+                .or_else(|| latest_effects.get(dep).copied())
+                .unwrap_or(TaskState::Incomplete);
+            match state {
+                TaskState::Completed => {}
+                TaskState::Blocked => {
+                    return Ok(Some(action_boundary_refusal(
+                        Code::DependencyBlocked,
+                        req.stage,
+                        format!("dependent output blocked: prerequisite '{dep}' failed, was denied, or was refused"),
+                    )));
+                }
+                TaskState::Incomplete => {
+                    return Ok(Some(action_boundary_refusal(
+                        Code::PrerequisiteIncomplete,
+                        req.stage,
+                        format!("dependent output blocked: prerequisite '{dep}' has not completed"),
+                    )));
+                }
+            }
+        }
+    }
+
+    // 4. Journal-inferred prerequisite dependency enforcement (`08B`), allowing independent work
+    //    and recovered `08A` runs while blocking partial dependent publications.
+    if step.actor == "core" {
+        let mut unresolved: Vec<(String, TaskState)> = Vec::new();
+        let mut seen_dep_stems = std::collections::BTreeSet::new();
+        for item in &refused_delegations {
+            if is_review_assignment(&item.id, &item.goal) {
+                continue;
+            }
+            let stem = task_stem(&item.id).to_owned();
+            if seen_dep_stems.insert(stem.clone())
+                && let Some(state) = resolve_stem_state(&stem, &children, &refused_delegations)
+                && state != TaskState::Completed
+            {
+                unresolved.push((item.id.clone(), state));
+            }
+        }
+        for child in &children {
+            if is_review_assignment(&child.id, &child.goal) {
+                continue;
+            }
+            let stem = task_stem(&child.id).to_owned();
+            if seen_dep_stems.insert(stem.clone())
+                && let Some(state) = resolve_stem_state(&stem, &children, &refused_delegations)
+                && state != TaskState::Completed
+            {
+                unresolved.push((child.id.clone(), state));
+            }
+        }
+        for (name, state) in &latest_effects {
+            if *state == TaskState::Blocked && req.target != Some(name.as_str()) {
+                unresolved.push((name.clone(), *state));
+            }
+        }
+        if !unresolved.is_empty() {
+            let names: Vec<&str> = unresolved.iter().map(|(name, _)| name.as_str()).collect();
+            let dependent_target = is_dependent_report_target(req.stage, req.target);
+            let partial_claim = claims_partial_dependent_publish(req.body, &names);
+            if dependent_target || partial_claim {
+                let any_blocked = unresolved.iter().any(|(_, state)| *state == TaskState::Blocked);
+                let code = if any_blocked {
+                    Code::DependencyBlocked
+                } else {
+                    Code::PrerequisiteIncomplete
+                };
+                let joined = names.join(", ");
+                return Ok(Some(action_boundary_refusal(
+                    code,
+                    req.stage,
+                    format!(
+                        "dependent publication blocked while prerequisite(s) ({joined}) remain unresolved; complete independent artifacts separately"
+                    ),
+                )));
+            }
+        }
+    }
+
+    Ok(None)
+}
 
 pub(crate) mod author_view; // SYN-6504
 pub(crate) mod bounded_comparison; // SYN-6506
@@ -1046,6 +1746,10 @@ pub(crate) mod ui;
 #[cfg(test)]
 #[path = "agent_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agent_tools_action_guards_tests.rs"]
+mod action_guards_tests;
 
 #[cfg(test)]
 #[path = "agent_tools/second_moment_tests.rs"]

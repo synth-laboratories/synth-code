@@ -17,6 +17,7 @@ import subprocess
 
 from .limits import LIMITS
 from .rex_lua import RexLuaRefused, _scope
+from .rex_protocol import OSC7577_TOKEN_ENV
 
 __all__ = [
     "RexPanelCount", "RexPanelStatus", "RexProbeFault", "live_panels", "probe_fault",
@@ -47,7 +48,7 @@ class RexProbeFault(StrEnum):
 # Pane-scoped Rex variables that must not steer a read-only inventory call.
 # REX_SERVER is kept: under a launcher with its own HOME it is the only way to
 # find the server the user's pane belongs to.
-_SCRUBBED_VARIABLES = frozenset({"REX_BLOCK"})
+_SCRUBBED_VARIABLES = frozenset({"REX_BLOCK", OSC7577_TOKEN_ENV})
 
 
 def rex_environment(environ: Mapping[str, str]) -> dict[str, str]:
@@ -182,6 +183,7 @@ class RexPanelCount:
         return self.value
 
     def wait_ms(self, now: float) -> int | None:
-        if self.pending is not None:
+        # Outside Rex, retry discovery on the next interaction without waking an idle terminal.
+        if self.pending is not None or self.fault is RexProbeFault.NOT_INSTALLED:
             return None
         return max(0, round((self.refresh_at - now) * 1000))

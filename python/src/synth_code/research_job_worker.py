@@ -11,12 +11,13 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from .job_glyph import JobGlyph
 from .limits import LIMITS
 from .research_job_harbor import RESULT_BYTES_MAX
-from .research_jobs import OUTPUT_BYTES_MAX, POLL_SECONDS, Job, Runner, lock
+from .research_jobs import OUTPUT_BYTES_MAX, POLL_SECONDS, Job, Runner, encode, lock
 from .rex_linux_ports import ListenerReceipt
 
 __all__ = []
@@ -31,7 +32,9 @@ def _request_rex_stop(_signum, _frame):
     _rex_stop_requested = True
 
 
-def _run(job: Job, *, mirror: bool = False):
+def _run(
+    job: Job, *, mirror: bool = False, request_digest: str | None = None
+) -> dict | None:
     with lock(job.directory / "worker.lock"):
         with lock(job.directory / "request.lock"):
             if job.read("claim") is not None or job.read("result") is not None:
@@ -40,12 +43,21 @@ def _run(job: Job, *, mirror: bool = False):
             dispatch = job.read("dispatch")
             if dispatch is None:
                 raise ValueError("Research job dispatch record is missing")
+            if dispatch.get("launch_custody") is True or request_digest is not None:
+                if (
+                    request_digest is None
+                    or request.runner != Runner.LOCAL
+                    or dispatch.get("launcher") != "headless"
+                    or dispatch.get("launch_custody") is not True
+                    or dispatch.get("request_sha256") != request_digest
+                    or hashlib.sha256(encode(asdict(request))).hexdigest() != request_digest
+                ):
+                    raise ValueError("Local job launch witness does not match retained dispatch")
             job.write("claim", {"job": job.identity, "claimed_at_ns": time.time_ns()})
             if job.read("stop") is not None:
-                _settle(
+                return _settle(
                     job, dispatch, "stopped", exit_code=None, cleanup="never_started"
                 )
-                return
             glyph = JobGlyph(job)
             glyph.started(request.operation)
             environment = glyph.environment()
@@ -66,7 +78,7 @@ def _run(job: Job, *, mirror: bool = False):
             except OSError as error:
                 glyph.finished("launch_failed", None)
                 glyph.stream.close()
-                _settle(
+                return _settle(
                     job,
                     dispatch,
                     "launch_failed",
@@ -74,7 +86,6 @@ def _run(job: Job, *, mirror: bool = False):
                     cleanup="never_started",
                     error=str(error),
                 )
-                return
         with child:
             try:
                 job.write(
@@ -119,7 +130,7 @@ def _run(job: Job, *, mirror: bool = False):
                     else None,
                 }
         with lock(job.directory / "request.lock"):
-            _settle(
+            return _settle(
                 job,
                 dispatch,
                 state,
@@ -249,20 +260,25 @@ def _signal(child: subprocess.Popen, signum: int):
             raise
 
 
-def _settle(job: Job, dispatch: dict, state: str, **receipt):
-    job.write(
-        "result",
-        {
-            "job": job.identity,
-            "backend": dispatch["backend"],
-            "state": state,
-            "settled_at_ns": time.time_ns(),
-            **receipt,
-        },
-    )
+def _settle(job: Job, dispatch: dict, state: str, **receipt) -> dict:
+    result = {
+        "job": job.identity,
+        "backend": dispatch["backend"],
+        "state": state,
+        "settled_at_ns": time.time_ns(),
+        **receipt,
+    }
+    job.write("result", result)
+    return result
 
 
 def main():
+    options = sys.argv[2:]
+    witness = None
+    if len(options) == 2 and options[0] == "--launch-custody-fd":
+        from .research_job_launch_custody import read_witness
+
+        witness = read_witness(int(options[1]))
     directory = Path(sys.argv[1]).resolve(strict=True)
     value = json.loads((directory / "request.json").read_bytes())
     job = Job(
@@ -275,11 +291,20 @@ def main():
         raise ValueError(
             "Research job worker directory does not match the retained request"
         )
-    mirror = sys.argv[2:] == ["--rex"]
+    mirror = options == ["--rex"]
+    request_digest = None
+    if witness is not None:
+        request_digest = hashlib.sha256(encode(asdict(job.read_request()))).hexdigest()
     if mirror:
         for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, _request_rex_stop)
-    _run(job, mirror=mirror)
+    result = _run(job, mirror=mirror, request_digest=request_digest)
+    if witness is not None and request_digest is not None and result is not None:
+        from .client import Client
+        from .research_job_launch_custody import report_terminal
+
+        with Client(directory.parent.parent, job.scope[0]) as client:
+            report_terminal(client, job, request_digest, witness, result)
     if mirror:
         result = job.read("result")
         if result is None:

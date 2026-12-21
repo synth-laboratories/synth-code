@@ -39,6 +39,7 @@ def parsers(sub) -> None:
     add.add_argument("--client-id")
     add.add_argument("--callback-port", type=int)
     add.add_argument("--account", help="Default named OAuth account label for this server")
+    add.add_argument("--no-auth", action="store_true", help="Connect without OAuth (for public/unauthenticated HTTP MCP servers)")
     actions.add_parser("list", help="List servers and sign-in state")
     login_p = actions.add_parser("login", help="Interactive OAuth sign-in for an HTTP MCP server")
     login_p.add_argument("server_id")
@@ -51,6 +52,38 @@ def parsers(sub) -> None:
     accounts_p.add_argument("--use", dest="use_account", help="Switch active account to this label")
     for verb in ("tools", "remove"):
         actions.add_parser(verb).add_argument("server_id")
+    events_p = actions.add_parser("events", help="Listen for MCP server notifications")
+    events_p.add_argument("server_id")
+    events_p.add_argument("--wait-seconds", type=float, default=None, help="Listen window in seconds")
+    events_p.add_argument("--max-events", type=int, default=None, help="Maximum events to capture")
+    events_p.add_argument(
+        "--subscribe", action="append", dest="subscribe_resources", default=[], metavar="URI",
+        help="Resource URI to subscribe to before listening (repeatable)",
+    )
+    ev_list_p = actions.add_parser("events-list", help="List SEP-3415 advertised event types and delivery modes")
+    ev_list_p.add_argument("server_id")
+    ev_sub_p = actions.add_parser("events-subscribe", help="Subscribe to a SEP-3415 event type (push or poll)")
+    ev_sub_p.add_argument("server_id")
+    ev_sub_p.add_argument("event_name")
+    ev_sub_p.add_argument("--args", dest="event_args", default="{}", help="JSON object of subscription arguments")
+    ev_mode = ev_sub_p.add_mutually_exclusive_group()
+    ev_mode.add_argument("--push", action="store_true", help="Use push (events/stream) delivery")
+    ev_mode.add_argument("--poll", action="store_true", help="Use poll (events/poll) delivery")
+    ev_poll_p = actions.add_parser("events-poll", help="Force an immediate SEP-3415 poll for a subscription")
+    ev_poll_p.add_argument("subscription_id")
+    ev_poll_p.add_argument("--defer-commit", action="store_true", help="Stage events and cursor until explicitly acknowledged")
+    ev_watch_p = actions.add_parser("events-watch", help="Watch a SEP-3415 subscription (push/poll with cursor reconnect)")
+    ev_watch_p.add_argument("subscription_id")
+    ev_watch_p.add_argument("--duration", type=float, default=15.0, help="Watch window in seconds")
+    ev_watch_p.add_argument("--max-events", type=int, default=None, help="Stop after N delivered events")
+    ev_watch_p.add_argument("--defer-commit", action="store_true", help="Stage events and cursor until explicitly acknowledged")
+    ev_ack_p = actions.add_parser("events-ack", help="Acknowledge staged SEP-3415 events and commit cursor")
+    ev_ack_p.add_argument("subscription_id")
+    ev_ack_p.add_argument("--event-id", action="append", dest="event_ids", default=None, help="Acknowledged event_id (repeatable)")
+    ev_subs_p = actions.add_parser("events-subs", help="List persisted SEP-3415 event subscriptions")
+    ev_subs_p.add_argument("--server", dest="filter_server", default=None, help="Filter by server id")
+    ev_unsub_p = actions.add_parser("events-unsubscribe", help="Remove one SEP-3415 subscription or 'all'")
+    ev_unsub_p.add_argument("subscription_id")
     broker_p = actions.add_parser("broker", help="Run the optional long-lived Unix-socket MCP host broker")
     broker_p.add_argument("--socket", dest="broker_socket", type=Path, required=True, help="Private Unix socket path")
     broker_p.add_argument("--idle-seconds", type=float, default=None, help="Idle shutdown timeout in seconds")
@@ -139,14 +172,20 @@ def _add(home: Home, args: dict[str, Any]) -> dict[str, Any]:
         next_step = f"synth-code mcp enable {server.id}"
     elif args.get("url"):
         server_id = args.get("server_id") or args.get("catalog_id") or derived_id(args["url"])
+        auth_mode = "none" if args.get("no_auth") else "oauth"
         server = ServerDef(
             server_id,
             args["url"],
             client_id=args.get("client_id"),
             callback_port=args.get("callback_port"),
             account=args.get("account"),
+            auth=auth_mode,
         )
-        next_step = f"synth-code mcp login {server.id} && synth-code mcp enable {server.id}"
+        next_step = (
+            f"synth-code mcp enable {server.id}"
+            if auth_mode == "none"
+            else f"synth-code mcp login {server.id} && synth-code mcp enable {server.id}"
+        )
     else:
         if not args.get("catalog_id"):
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "give a catalog id (linear), --url, or --stdio")
@@ -183,12 +222,49 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
     import anyio
 
     from .auth import FileTokenStorage, has_tokens
-    from .ops import Context, op_catalog
+    from .ops import (
+        Context,
+        op_catalog,
+        op_events,
+        op_events_ack,
+        op_events_list,
+        op_events_poll,
+        op_events_subscribe,
+        op_events_subscriptions,
+        op_events_unsubscribe,
+        op_events_watch,
+    )
 
     home = home or Home()
     action = args["mcp_action"]
     if action == "add":
         return _add(home, args)
+    if action == "events-subs":
+        return anyio.run(op_events_subscriptions, Context(home), {"server": args.get("filter_server")})
+    if action == "events-unsubscribe":
+        sub_id = args["subscription_id"]
+        req_unsub = {"all": True} if sub_id == "all" else {"subscription_id": sub_id}
+        return anyio.run(op_events_unsubscribe, Context(home), req_unsub)
+    if action == "events-poll":
+        req_p: dict[str, Any] = {"subscription_id": args["subscription_id"]}
+        if args.get("defer_commit"):
+            req_p["defer_commit"] = True
+        return anyio.run(op_events_poll, Context(home), req_p)
+    if action == "events-watch":
+        req_w: dict[str, Any] = {
+            "subscription_id": args["subscription_id"],
+            "duration_seconds": args.get("duration", 15.0),
+        }
+        if args.get("max_events") is not None:
+            req_w["max_events"] = args["max_events"]
+        if args.get("defer_commit"):
+            req_w["defer_commit"] = True
+        return anyio.run(op_events_watch, Context(home), req_w)
+    if action == "events-ack":
+        req_a: dict[str, Any] = {"subscription_id": args["subscription_id"]}
+        if args.get("event_ids") is not None:
+            req_a["event_ids"] = list(args["event_ids"])
+        return anyio.run(op_events_ack, Context(home), req_a)
     if action == "broker":
         import asyncio
 
@@ -198,10 +274,26 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
         return {"ok": True, "socket": str(args["broker_socket"]), "stopped": True}
     if action == "list":
         return {"ok": True, "servers": [
-            {"id": s.id, "identity": s.identity, "transport": s.transport, "catalog": s.catalog, "signed_in": has_tokens(home, s)}
+            {"id": s.id, "identity": s.identity, "transport": s.transport, "auth": s.auth, "catalog": s.catalog, "signed_in": s.auth == "none" or has_tokens(home, s)}
             for s in all_servers(home)
         ]}
     server = load(home, args["server_id"])
+    if action == "events-list":
+        return anyio.run(op_events_list, Context(home), {"server": server.id})
+    if action == "events-subscribe":
+        raw_args = args.get("event_args") or "{}"
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except ValueError as err:
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"--args must be valid JSON: {err}") from None
+        if not isinstance(parsed_args, dict):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--args must decode to a JSON object")
+        mode = "push" if args.get("push") else "poll" if args.get("poll") else None
+        return anyio.run(
+            op_events_subscribe,
+            Context(home),
+            {"server": server.id, "name": args["event_name"], "arguments": parsed_args, "mode": mode},
+        )
     if action in ("enable", "disable"):
         return enablement(home, server, action, args.get("mcp_workspace") or args.get("workspace") or Path.cwd())
     if action == "login":
@@ -218,6 +310,15 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
         catalog = anyio.run(op_catalog, Context(home), {"server": server.id, "refresh": True})
         return {"ok": True, "server": server.id, "digest": catalog["digest"],
                 "tools": [{"name": t["name"], "class": t["class"]} for t in catalog["tools"]]}
+    if action == "events":
+        req: dict[str, Any] = {"server": server.id}
+        if args.get("wait_seconds") is not None:
+            req["wait_seconds"] = args["wait_seconds"]
+        if args.get("max_events") is not None:
+            req["max_events"] = args["max_events"]
+        if args.get("subscribe_resources"):
+            req["subscribe_resources"] = list(args["subscribe_resources"])
+        return anyio.run(op_events, Context(home), req)
     FileTokenStorage(home, server).clear()
     return {"ok": True, "server": server.id, "removed": remove(home, server.id)}
 

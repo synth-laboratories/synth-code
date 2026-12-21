@@ -2,10 +2,18 @@
 
 import html
 import json
+from dataclasses import replace
 
 from . import approvals
 from .panels import comparison
 from .research_events import research_event
+
+
+def _decision_line(decision: approvals.Decision) -> str:
+    """The terminal's decision line with its exact UTC time: an exported page is read elsewhere,
+    where the terminal's local `1:05 AM` names no zone (b119ff29b made the clock local)."""
+    line = replace(decision, at=None).line()
+    return f"{line} · {decision.at}" if decision.at else line
 
 
 def report(events):
@@ -18,7 +26,7 @@ def report(events):
     for event in events:
         payload = event["payload"]
         decision = approvals.decision(event, targets)
-        body = decision.line() if decision else payload.get("summary")
+        body = _decision_line(decision) if decision else payload.get("summary")
         if event["kind"] == "experiment.paired_grade":
             pair = payload["pair"]
             score = lambda value: "not scored" if value is None else str(value)

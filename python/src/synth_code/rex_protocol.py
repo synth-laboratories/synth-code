@@ -1,4 +1,4 @@
-"""Publish changed job records to the Rex terminal hosting this TUI."""
+"""Publish changed job records (OSC 7501) and program resume records (OSC 7577)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,23 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping
+import weakref
+from collections.abc import Callable, Mapping
 
 from .limits import LIMITS
 
+OSC7577_TOKEN_ENV = "OSC7577_TOKEN"
 _SEGMENT = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
+_OSC7577_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}", re.ASCII)
 _STATES = {"idle", "working", "blocked", "done", "error", "clear"}
+
+# Process-local (PID-keyed) capture of OSC7577_TOKEN so child processes never inherit it,
+# while in-process run switches, clean exits, and same-PID exec reloads keep working.
+_CAPTURED_TOKEN: tuple[int, str] | None = None
+_ACTIVE_RESUME_STREAMS: weakref.WeakKeyDictionary[object, tuple[int, str]] = (
+    weakref.WeakKeyDictionary()
+)
+_ACTIVE_RESUME_FALLBACK: tuple[int, str] | None = None
 
 
 class RexProtocolRefused(ValueError):
@@ -79,23 +90,133 @@ def status(state, identity=None, *, title=None, progress=None, permission=False)
     return "\x1b]7501;" + ":".join(fields) + "\x1b\\"
 
 
-def resume(argv, token, pid, timestamp):
+def _valid_token(token: object) -> bool:
+    return isinstance(token, str) and bool(_OSC7577_TOKEN.fullmatch(token))
+
+
+def _valid_process_identity(pid: object, timestamp: object) -> bool:
+    return (
+        type(pid) is int
+        and 0 < pid < 2**31
+        and type(timestamp) is int
+        and 0 < timestamp < 2**63
+    )
+
+
+def _valid_program(program: str) -> bool:
+    if not program or program in {".", ".."}:
+        return False
+    if "/" in program:
+        return program.startswith("/") and not program.endswith("/")
+    return True
+
+
+def scrub_osc7577_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``env`` (defaulting to ``os.environ``) without ``OSC7577_TOKEN``."""
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items() if key != OSC7577_TOKEN_ENV}
+
+
+def _captured_osc7577_token() -> str | None:
+    if _CAPTURED_TOKEN is not None and _CAPTURED_TOKEN[0] == os.getpid():
+        return _CAPTURED_TOKEN[1]
+    return None
+
+
+def capture_osc7577_token() -> str | None:
+    """Pop ``OSC7577_TOKEN`` from ``os.environ`` into PID-scoped memory so children cannot inherit it."""
+    global _CAPTURED_TOKEN
+    pid = os.getpid()
+    raw = os.environ.pop(OSC7577_TOKEN_ENV, None)
+    if raw is not None:
+        if _valid_token(raw):
+            _CAPTURED_TOKEN = (pid, raw)
+            return raw
+        if _CAPTURED_TOKEN is not None and _CAPTURED_TOKEN[0] == pid:
+            _CAPTURED_TOKEN = None
+        return None
+    if _CAPTURED_TOKEN is not None:
+        if _CAPTURED_TOKEN[0] == pid:
+            return _CAPTURED_TOKEN[1]
+        _CAPTURED_TOKEN = None
+    return None
+
+
+def reload_osc7577_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build an exec environment for same-PID reload, restoring a captured ``OSC7577_TOKEN``."""
+    result = scrub_osc7577_env(env)
+    source = os.environ if env is None else env
+    raw = source.get(OSC7577_TOKEN_ENV)
+    token = raw if _valid_token(raw) else _captured_osc7577_token()
+    if token is not None:
+        result[OSC7577_TOKEN_ENV] = token
+    return result
+
+
+def _reset_osc7577_state() -> None:
+    """Reset process-local OSC 7577 tracking state (for test isolation)."""
+    global _CAPTURED_TOKEN, _ACTIVE_RESUME_FALLBACK
+    _CAPTURED_TOKEN = None
+    _ACTIVE_RESUME_STREAMS.clear()
+    _ACTIVE_RESUME_FALLBACK = None
+
+
+def _get_active_resume(stream: object, pid: int, token: str) -> bool:
+    try:
+        return _ACTIVE_RESUME_STREAMS.get(stream) == (pid, token)
+    except TypeError:
+        return _ACTIVE_RESUME_FALLBACK == (pid, token)
+
+
+def _set_active_resume(stream: object, pid: int, token: str) -> None:
+    global _ACTIVE_RESUME_FALLBACK
+    try:
+        _ACTIVE_RESUME_STREAMS[stream] = (pid, token)
+    except TypeError:
+        _ACTIVE_RESUME_FALLBACK = (pid, token)
+
+
+def _clear_active_resume(stream: object, pid: int, token: str) -> None:
+    global _ACTIVE_RESUME_FALLBACK
+    try:
+        if _ACTIVE_RESUME_STREAMS.get(stream) == (pid, token):
+            _ACTIVE_RESUME_STREAMS.pop(stream, None)
+    except TypeError:
+        if _ACTIVE_RESUME_FALLBACK == (pid, token):
+            _ACTIVE_RESUME_FALLBACK = None
+
+
+def resume(argv, token, pid, timestamp, *, cwd=None):
     if (
-        not isinstance(token, str)
-        or not token
+        not _valid_token(token)
         or not isinstance(argv, (tuple, list))
         or not 1 <= len(argv) <= LIMITS.rex_resume_argv_max
         or not all(isinstance(arg, str) for arg in argv)
-        or not argv[0]
-        or type(pid) is not int
-        or not 0 < pid < 2**31
-        or type(timestamp) is not int
-        or not 0 < timestamp < 2**63
+        or not _valid_program(argv[0])
+        or not _valid_process_identity(pid, timestamp)
     ):
         raise ValueError("Invalid Rex resume request")
     body = f"pid={pid}:time={timestamp}:argv=" + ",".join(
         _text(arg, 2048) for arg in argv
     )
+    if cwd is not None:
+        if not isinstance(cwd, (str, os.PathLike)):
+            raise ValueError("Invalid Rex resume request")
+        cwd_str = os.fspath(cwd)
+        if not isinstance(cwd_str, str) or not cwd_str or not os.path.isabs(cwd_str):
+            raise ValueError("Invalid Rex resume request")
+        body += ":cwd=" + _text(cwd_str, 2048)
+    mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
+    report = f"\x1b]7577;{body}:mac={mac}\x1b\\"
+    if len(report) > 2048:
+        raise ValueError("Rex resume command exceeds protocol limit")
+    return report
+
+
+def resume_clear(token, pid, timestamp):
+    if not _valid_token(token) or not _valid_process_identity(pid, timestamp):
+        raise ValueError("Invalid Rex resume request")
+    body = f"pid={pid}:time={timestamp}:clear=1"
     mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
     report = f"\x1b]7577;{body}:mac={mac}\x1b\\"
     if len(report) > 2048:
@@ -110,6 +231,8 @@ def _record_id(plugin, source):
 
 
 def resume_run_args(run):
+    if not isinstance(run, str) or not run:
+        raise ValueError("Invalid Rex resume run")
     # Rex preview.25 trusts identifiers and UUIDs. Preserve the readable form
     # for both, and encode other supported labels as two bounded identifiers.
     if "-" not in run or re.fullmatch(
@@ -134,11 +257,54 @@ def decode_resume_run(parts):
     return run
 
 
+def _build_resume_argv(client, endpoint: str | None, *, display_block=None, cwd=None) -> list[str]:
+    prefix = [
+        "synth-code",
+        *(("--rex-server", endpoint) if endpoint is not None else ()),
+        "--state",
+        str(client.state.resolve()),
+        *resume_run_args(client.run),
+    ]
+    if display_block is None:
+        return [*prefix, "attach"]
+    if (not isinstance(display_block, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", display_block)
+            or not cwd or not os.path.isabs(cwd)):
+        raise ValueError("Invalid Rex display identity")
+    # A display is attach-only. It cannot recreate a dismissed block or a run.
+    return [*prefix, "--offline", "--workspace", os.fspath(cwd), "side-angel", "display", "--block", display_block]
+
+
 class ProgramStatus:
-    def __init__(self, stream, *, server: str | None = None):
+    def __init__(
+        self,
+        stream,
+        *,
+        server: str | None = None,
+        status_enabled: bool = True,
+        resume_token: str | None = None,
+        resume_argv: tuple[str, ...] | list[str] | None = None,
+        resume_cwd: str | os.PathLike[str] | None = None,
+        resume_builder: Callable[[], list[str]] | None = None,
+    ):
         self.stream = stream
         self.previous = {}
         self.server = server
+        self.status_enabled = status_enabled
+        self._resume_token = resume_token if _valid_token(resume_token) else None
+        self._resume_argv = None if resume_argv is None else tuple(resume_argv)
+        self._resume_cwd = resume_cwd
+        self._resume_builder = resume_builder
+        self._resume_reported = False
+
+    @property
+    def resume_enabled(self) -> bool:
+        return self._resume_token is not None and (
+            self._resume_argv is not None or self._resume_builder is not None
+        )
+
+    @property
+    def resume_reported(self) -> bool:
+        return self._resume_reported
 
     @classmethod
     def connect(
@@ -146,11 +312,14 @@ class ProgramStatus:
         client,
         *,
         server: str | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         platform: str | None = None,
         environ: Mapping[str, str] | None = None,
         stream=None,
         is_tty: bool | None = None,
+        display_block: str | None = None,
     ):
+        explicit_env = environ is not None
         env = os.environ if environ is None else environ
         target_platform = sys.platform if platform is None else platform
         out = sys.stdout if stream is None else stream
@@ -165,39 +334,110 @@ class ProgramStatus:
                         "connect",
                         f"Rex status and resume require macOS or Linux with an explicit unix:// endpoint via --rex-server (got {target_platform}).",
                     )
-                if not tty:
-                    return None
-            elif in_rex or env.get("OSC7577_TOKEN"):
+            elif in_rex:
                 raise RexProtocolRefused(
                     "unsupported_platform",
                     "connect",
                     "Ambient desktop Rex resume requires macOS; on non-macOS hosts pass an explicit isolated unix:// endpoint via --rex-server (or server=).",
                 )
-            else:
-                return None
-        elif not in_rex or not tty:
+        status_enabled = in_rex or endpoint is not None
+        raw_token = (
+            env.get(OSC7577_TOKEN_ENV)
+            if explicit_env
+            else (env.get(OSC7577_TOKEN_ENV) or _captured_osc7577_token())
+        )
+        token = raw_token if _valid_token(raw_token) else None
+        if not tty:
             return None
-        feed = cls(out, server=endpoint)
-        token = env.get("OSC7577_TOKEN")
-        if token:
-            try:
-                argv = [
-                    "synth-code",
-                    *(("--rex-server", endpoint) if endpoint is not None else ()),
-                    "--state",
-                    str(client.state.resolve()),
-                    *resume_run_args(client.run),
-                    "attach",
-                ]
-                report = resume(argv, token, os.getpid(), int(time.time()))
-            except ValueError:
-                pass  # An unrepresentable path must still allow the TUI to open.
-            else:
-                feed.stream.write(report)
-                feed.stream.flush()
+        if not status_enabled and token is None:
+            return None
+        if not explicit_env and OSC7577_TOKEN_ENV in os.environ:
+            captured = capture_osc7577_token()
+            token = captured if _valid_token(captured) else None
+        feed = cls(
+            out,
+            server=endpoint,
+            status_enabled=status_enabled,
+            resume_token=token,
+            resume_cwd=cwd,
+            resume_builder=lambda: _build_resume_argv(client, endpoint, display_block=display_block, cwd=cwd),
+        )
+        if feed.resume_enabled:
+            feed.report_resume()
         return feed
 
+    def _has_active_resume(self, pid: int) -> bool:
+        if self._resume_token is None:
+            return False
+        return self._resume_reported or _get_active_resume(
+            self.stream, pid, self._resume_token
+        )
+
+    def _write_frame(self, frame: str) -> bool:
+        try:
+            self.stream.write(frame)
+            self.stream.flush()
+        except OSError:
+            return False
+        return True
+
+    def report_resume(self) -> bool:
+        """Emit (or refresh) the signed OSC 7577 resume report for this process.
+
+        If building or encoding the resume command fails (for example, an unrepresentable
+        path or frame exceeding 2048 bytes), any prior active report for this PID is
+        cleared with ``clear=1`` so stale state is never resurrected.
+        """
+        if not self.resume_enabled or self._resume_token is None:
+            return False
+        pid = os.getpid()
+        now = int(time.time())
+        try:
+            argv = (
+                self._resume_builder()
+                if self._resume_builder is not None
+                else list(self._resume_argv or ())
+            )
+            report = resume(
+                argv, self._resume_token, pid, now, cwd=self._resume_cwd
+            )
+        except ValueError:
+            if self._has_active_resume(pid):
+                self.clear_resume()
+            return False
+        if not self._write_frame(report):
+            return False
+        self._resume_reported = True
+        _set_active_resume(self.stream, pid, self._resume_token)
+        return True
+
+    def clear_resume(self) -> bool:
+        """Emit a signed OSC 7577 ``clear=1`` frame if a report is active; idempotent."""
+        if self._resume_token is None:
+            return False
+        pid = os.getpid()
+        if not self._has_active_resume(pid):
+            return False
+        try:
+            frame = resume_clear(self._resume_token, pid, int(time.time()))
+        except ValueError:
+            return False
+        written = self._write_frame(frame)
+        self._resume_reported = False
+        _clear_active_resume(self.stream, pid, self._resume_token)
+        return written
+
+    def close_cleanly(self) -> None:
+        """Clear active OSC 7577 resume state and OSC 7501 status records on intentional exit."""
+        self.clear_resume()
+        if self.status_enabled and self.previous:
+            clears = [status("clear", key) for key in self.previous]
+            self.previous = {}
+            self._write_frame("".join(clears))
+
     def update(self, sources, blocked):
+        if not self.status_enabled:
+            return
         current = {}
         for name, source in sources.items():
             if not source.pack.launch_receipts:

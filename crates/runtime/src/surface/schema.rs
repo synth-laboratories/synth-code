@@ -45,6 +45,13 @@ impl PluginData {
             .as_str()
     }
 
+    pub(super) fn decode_field<'a, T: Deserialize<'a>>(
+        &'a self,
+        name: &str,
+    ) -> Option<serde_json::Result<T>> {
+        self.0.get(name).map(T::deserialize)
+    }
+
     pub(super) fn bounded(&self) -> bool {
         bounded_payload(&self.0)
     }

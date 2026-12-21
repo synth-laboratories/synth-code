@@ -279,7 +279,7 @@ const fn public_offers(feature: EditionFeature, listed: &[EditionFeature]) -> bo
 /// (beta `release/v<version>.toml`). A bundled pack is still off until a profile enables it.
 #[rustfmt::skip]
 pub(crate) const PUBLIC_BUNDLED_PACKS: &[&str] = &[
-    "containers", "core", "dspy", "gepa-ai", "glyph", "harbor", "hillclimb", "jobs", "tracepress",
+    "containers", "core", "dspy", "econ", "gepa-ai", "glyph", "harbor", "hillclimb", "jobs", "tracepress",
     "pressure", "tanha", // release:memory
     "subagents", // release:subagents
 ];

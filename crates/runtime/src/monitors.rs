@@ -19,8 +19,10 @@
 //! - [`probe`]: probe sources become `MonitorProbe` approval proposals; approval stores them.
 //! - [`probe_runner`]: safe, digest-pinned, sandboxed executor for approved probes (SYN-6465).
 //! - [`facts`]: the `monitor.fired` journal fact the ticker records per fire.
+mod control;
 pub(crate) mod evaluate;
 pub(crate) mod facts;
+pub(crate) mod file_observer;
 pub(crate) mod model;
 pub(crate) mod probe;
 pub(crate) mod probe_runner;
@@ -33,5 +35,7 @@ pub(crate) mod tools;
 mod tests;
 #[cfg(test)]
 mod registry_tests;
+#[cfg(test)]
+mod file_observer_tests;
 
 pub(crate) use store::SCHEMA;

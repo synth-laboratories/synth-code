@@ -28,6 +28,7 @@ pub enum GatewayCommand {
         client_version: String,
         capabilities: Vec<String>,
     },
+    MacPanelHost { enabled: bool },
     Subscribe {
         after: u64,
         #[serde(default)]
@@ -54,6 +55,16 @@ pub struct Request {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    #[serde(rename = "job.launch.bind")]
+    JobLaunchBind(crate::job_launch_custody::Bind),
+    #[serde(rename = "job.launch.settle")]
+    JobLaunchSettle(crate::job_launch_custody::Settle),
+    #[serde(rename = "job.stop.refused")]
+    JobStopRefused(crate::job_stop_refusal::StopRefused),
+    #[serde(rename = "memory.record")]
+    MemoryRecord(crate::memory_record::MemoryRecord),
+    #[serde(rename = "plugin.access.revoked")]
+    PluginAccessRevoked(crate::plugin_revocation::Revoked),
     #[serde(rename = "source.register")]
     SourceRegister(crate::surface::Registration),
     #[serde(rename = "glyph.register")]
@@ -66,6 +77,9 @@ pub enum Command {
     EvidenceBind(crate::agent_tools::evidence_bind_op::Request), // SYN-6492
     #[serde(rename = "memory.read.record")]
     MemoryReadRecord(crate::memory_read_op::Request), // SYN-6247
+    #[serde(rename = "mcp.event.record")]
+    McpEventRecord(crate::mcp_bridge::events::RecordRequest),
+    SideAngel { request: Box<crate::side_angel::Request> },
     #[serde(rename = "source.fact")]
     SourceFact(crate::surface::SourceFact),
     #[serde(rename = "source.frame")]
@@ -78,6 +92,7 @@ pub enum Command {
     SourceEvents(crate::surface::SourceEvents),
     #[serde(rename = "source.snapshot")]
     SourceSnapshot(crate::surface::SourceLookup),
+    Portal(crate::surface::portal::Request),
     UiManage(engine_core::view_state::Manage),
     AgentUiOwner(crate::surface::agent_ui::OwnerAction),
     RexOpenView {
@@ -146,6 +161,12 @@ pub enum Command {
         effect: String,
         digest: String,
     },
+    #[serde(rename = "monitor.control")]
+    MonitorControl(crate::monitor_control::Control),
+    #[serde(rename = "monitor.control_status")]
+    MonitorControlStatus { subscription_id: String },
+    #[serde(rename = "monitor.control_identity")]
+    MonitorControlIdentity { monitor_id: String },
     BuildWakeAuthority {
         turn: String,
         revision: String,
@@ -263,6 +284,8 @@ pub enum Command {
         initial_side_models: Vec<crate::models::SideModelBinding>,
     },
     SetModel {
+        #[serde(default)]
+        bind_provider: bool,
         role: String,
         provider: crate::models::Provider,
         model: Option<String>,
@@ -277,6 +300,12 @@ pub enum Command {
         model: String,
         tier: String,
     },
+    #[serde(rename = "model/list")]
+    ModelList(crate::model_catalog::ModelListRequest),
+    #[serde(rename = "model/inspect")]
+    ModelInspect(crate::model_catalog::ModelInspectRequest),
+    #[serde(rename = "model/select")]
+    ModelSelect(crate::model_catalog::ModelSelectRequest),
     Turn {
         id: String,
         role: String,

@@ -392,6 +392,11 @@ pub(crate) fn resolve(
 /// Record the docs of turn `turn` once (a restarted turn keeps its first record). Returns the
 /// memory read to journal when this turn is the run's first to read `MEMORY.md`.
 pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<MemoryRead>> {
+    // The checkpoint already contains the complete consented context. In
+    // particular, do not implicitly read the research record or memory index.
+    if crate::side_angel::owns_turn(tx, run, turn)? || crate::side_angel::manager::owns_turn(tx, run, turn)? {
+        return Ok(None);
+    }
     let recorded: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn_context_docs WHERE run=? AND turn=?)",
         params![run, turn],
@@ -522,6 +527,7 @@ pub(crate) fn record_guide_read(
 }
 
 /// A recorded `context.docs` fact of a turn.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordedDoc {
     pub(crate) kind: DocKind,
@@ -535,6 +541,7 @@ pub(crate) struct RecordedDoc {
 }
 
 /// The recorded docs of a turn, in context order.
+#[cfg(test)]
 pub(crate) fn recorded(db: &Connection, run: &str, turn: &str) -> Result<Vec<RecordedDoc>> {
     let mut statement = db.prepare(
         "SELECT d.kind,d.role,d.path,d.sha256,d.state,p.revision FROM turn_context_docs d
@@ -555,6 +562,12 @@ pub(crate) fn recorded(db: &Connection, run: &str, turn: &str) -> Result<Vec<Rec
 /// `truncated` doc renders the part it recorded). An `AGENTS.md` body opens with a heading naming
 /// its file. A turn with no record (started before `context_v1`) gets the preamble alone.
 pub(crate) fn instructions(db: &Connection, run: &str, turn: &str, role: StepRole) -> Result<String> {
+    if role == StepRole::Side && crate::side_angel::manager::owns_turn(db, run, turn)? {
+        return crate::side_angel::manager::instructions(db, run);
+    }
+    if role == StepRole::Side && crate::side_angel::owns_turn(db, run, turn)? {
+        return Ok(crate::side_angel::REVIEW_INSTRUCTIONS.to_owned());
+    }
     let mut text = role.instructions().to_owned();
     let mut statement = db.prepare(
         "SELECT d.kind,d.role,d.path,b.body FROM turn_context_docs d JOIN blobs b ON b.sha256=d.sha256

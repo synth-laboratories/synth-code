@@ -5,19 +5,27 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
 from functools import cache
 from importlib.resources import files
 from typing import cast
 
 from jsonschema import Draft7Validator, ValidationError
 
+from .limits import LIMITS
 from .blobs import read_blob
 from .history_generated import SCHEMA_SHA256, DurableEvent, HistorySnapshot, InputPart
 
 __all__ = [
+    "OwnerSteerRecord",
+    "OwnerSteerStatus",
     "StepReceiptInvalid",
     "input_text",
     "message_text",
+    "owner_steer_record",
+    "owner_steer_rpc_status",
+    "owner_steer_snapshot",
     "read_event",
     "read_history",
     "read_scoped_event",
@@ -187,3 +195,83 @@ def steering_receipt(event):
         event["kind"] in {"input.steered", "input.not_delivered", "input.quarantined"}
         and payload.get("delivery") == "turn_only"
     )
+
+
+class OwnerSteerStatus(StrEnum):
+    PENDING = "pending"
+    CLAIMED = "claimed"
+    DELIVERED = "delivered"
+    NOT_DELIVERED = "not_delivered"
+    WITHDRAWN = "withdrawn"
+    UNKNOWN = "unknown"
+
+
+_OWNER_STEER_EVENTS = {
+    "input.received": OwnerSteerStatus.PENDING,
+    "input.queued": OwnerSteerStatus.PENDING,
+    "input.steer_claimed": OwnerSteerStatus.CLAIMED,
+    "input.steer_step_included": OwnerSteerStatus.CLAIMED,
+    "input.steered": OwnerSteerStatus.DELIVERED,
+    "input.not_delivered": OwnerSteerStatus.NOT_DELIVERED,
+    "input.withdrawn": OwnerSteerStatus.WITHDRAWN,
+    "input.quarantined": OwnerSteerStatus.UNKNOWN,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerSteerRecord:
+    turn: str
+    operation: str
+    status: OwnerSteerStatus
+
+    def to_dict(self) -> dict[str, str]:
+        return {"turn": self.turn, "operation": self.operation, "status": self.status.value}
+
+
+def owner_steer_record(event: Mapping[str, object]) -> OwnerSteerRecord | None:
+    """Read one durable owner steer transition, retaining its immutable target."""
+    kind, turn, payload = event.get("kind"), event.get("turn"), event.get("payload")
+    if not isinstance(kind, str) or not isinstance(turn, str) or not turn:
+        return None
+    status = _OWNER_STEER_EVENTS.get(kind)
+    if status is None or not isinstance(payload, Mapping) or payload.get("delivery") != "turn_only":
+        return None
+    operation = payload.get("operation")
+    if not isinstance(operation, str) or not operation:
+        return None
+    if "turn" in payload and payload["turn"] != turn:
+        return None
+    if status is OwnerSteerStatus.DELIVERED and payload.get("outcome") != "delivered":
+        return None
+    return OwnerSteerRecord(turn, operation, status)
+
+
+def owner_steer_rpc_status(outcome: object) -> OwnerSteerStatus | None:
+    """An RPC acknowledgement does not substitute for the delivered journal fact."""
+    if outcome in ("claimed", "step_claimed"):
+        return OwnerSteerStatus.CLAIMED
+    if outcome in ("pending", "step_pending", "accepted", "applied", "delivered"):
+        return OwnerSteerStatus.PENDING
+    return None
+
+
+def owner_steer_snapshot(raw: object) -> tuple[OwnerSteerRecord, ...]:
+    """Decode the optional bounded native snapshot projection for an already verified cursor."""
+    if not isinstance(raw, list):
+        return ()
+    records = []
+    for entry in raw[-LIMITS.owner_steer_snapshot_records:]:
+        if not isinstance(entry, Mapping):
+            continue
+        turn, operation = entry.get("turn"), entry.get("operation")
+        if not isinstance(turn, str) or not isinstance(operation, str) or not turn or not operation:
+            continue
+        status = entry.get("status")
+        if not isinstance(status, str):
+            continue
+        try:
+            state = OwnerSteerStatus(status)
+        except ValueError:
+            continue
+        records.append(OwnerSteerRecord(turn, operation, state))
+    return tuple(records)
