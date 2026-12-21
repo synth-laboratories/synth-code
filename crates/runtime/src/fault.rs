@@ -28,6 +28,7 @@ fault_codes! {
     EffectWorkerUnavailable => ("effect_worker_unavailable", "Effect worker could not start"),
     AdapterTransport => ("adapter_transport", "Provider adapter communication failed"),
     AdapterProtocol => ("adapter_protocol", "Invalid provider adapter frame"),
+    PolicyConfigInvalid => ("policy_config_invalid", "Invalid policy configuration: missing or invalid [temper.permissions] section"),
     AgentToolNotAvailable => ("agent_tool_not_available", "Native agent tools are retired"),
     OutputBudgetExceeded => ("output_budget_exceeded", "Turn output budget exhausted"),
     // Retired 2026-12-11 (turns have no step limit): nothing produces it; earlier journals decode.

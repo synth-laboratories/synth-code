@@ -59,6 +59,10 @@ struct Decision {
     checkpoint_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     section: Option<String>,
+    /// Hash of the quiet state without the monitor list, so a window whose only news is the
+    /// owner's own monitor control (which also changes that list) is recognized as unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_hash: Option<String>,
 }
 
 /// Decide `turn` of `role`; idempotent per turn.
@@ -79,7 +83,10 @@ pub(crate) fn gate(db: &mut Connection, run: &str, turn: &str, role: &str) -> Re
     let digest = build(&tx, run, role, since, turn, agent.budget)?;
     super::spend::record_threshold(&tx, run, role, digest.through_seq, digest.spend)?;
     let hash = digest.hash()?;
-    let unchanged = checkpoint.as_ref().is_some_and(|c| c.checkpoint_hash == hash);
+    let state_hash = content_hash(&digest.content.state_without_monitors())?;
+    let owner_only = digest.content.only_owner_controls()
+        && checkpoint.as_ref().is_some_and(|c| c.state_hash.as_deref() == Some(state_hash.as_str()));
+    let unchanged = owner_only || checkpoint.as_ref().is_some_and(|c| c.checkpoint_hash == hash);
     let skip = agent.wake.skip_when_unchanged
         && unchanged
         && woken(&tx, run, turn)? == Woken::Cadence
@@ -90,8 +97,9 @@ pub(crate) fn gate(db: &mut Connection, run: &str, turn: &str, role: &str) -> Re
             turn: turn.to_owned(),
             through_seq: digest.through_seq,
             hash: hash.clone(),
-            checkpoint_hash: hash.clone(),
+            checkpoint_hash: content_hash(&digest.content.quiet())?,
             section: None,
+            state_hash: Some(state_hash),
         };
         (SKIPPED_UNCHANGED, decision, Gate::Skip { hash })
     } else {
@@ -103,6 +111,7 @@ pub(crate) fn gate(db: &mut Connection, run: &str, turn: &str, role: &str) -> Re
             hash,
             checkpoint_hash: content_hash(&digest.content.quiet())?,
             section: Some(section.clone()),
+            state_hash: Some(state_hash),
         };
         (REVIEWED, decision, Gate::Review { section })
     };

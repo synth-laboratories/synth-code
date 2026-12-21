@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.5"
+version = "0.0.6"
 description = "A terminal coding agent for researchers with default-on side agents (Inkling via Synth, GPT via ChatGPT), Glyph visual views, Rex Lua pane controls, plugin packs, research records, MCP server support, and approval-gated changes."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,24 +18,28 @@ requires-python = ">=3.11"
 dependencies = [
     "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
     "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
-    "anyio==4.16.0",  # mcp_host imports it directly (SYN-6466); already locked through mcp and httpx
+    "anyio==4.16.0",  # mcp_host imports it directly; already locked through mcp and httpx
     "synth-glyph>=0.0.5,<0.1", "zstandard==0.26.0"]
 
 [project.urls]
-Documentation = "https://usesynth.ai/docs/synth-code/install"
-Homepage = "https://usesynth.ai"
+Documentation = "https://www.usesynth.ai/docs/synth-code/install"
+Homepage = "https://www.usesynth.ai/synth-code"
 Repository = "https://github.com/synth-laboratories/synth-code"
 Changelog = "https://github.com/synth-laboratories/synth-code/blob/main/CHANGELOG.md"
 Issues = "https://github.com/synth-laboratories/synth-code/issues"
 
 [project.scripts]
+synth-portal = "synth_code.portals.__main__:main"
+synth-trajectory = "synth_code.portals.trajectory_host:main"
 synth-code = "synth_code.cli:main"
 synth-code-daemon = "synth_code.daemon:main"
+synth-econ = "synth_code_plugins.econ.cli:main"
 
 [project.entry-points."synth_code.bundled_packs"]
 containers = "synth_code_plugins.containers:PACK"
 core = "synth_code_plugins.core:PACK"
 dspy = "synth_code_plugins.dspy:PACK"
+econ = "synth_code_plugins.econ:PACK"
 gepa-ai = "synth_code_plugins.gepa_ai:PACK"
 glyph = "synth_code_plugins.glyph:PACK"
 harbor = "synth_code_plugins.harbor:PACK"
@@ -48,14 +52,15 @@ pressure = "synth_code_plugins.pressure:PACK"  # release:memory
 subagents = "synth_code_plugins.subagents:PACK"  # release:subagents
 tanha = "synth_code_plugins.tanha:PACK"  # release:memory
 
-# The subagents pack's terminal panel and status snapshot (SYN-6299), as in the beta wheel.
+# The subagents pack's terminal panel and status snapshot, as in the beta wheel.
 [project.entry-points."synth_code.agent_panel"]  # release:subagents
 panel = "synth_code_plugins.subagents.agents:AgentPanels"  # release:subagents
 status = "synth_code_plugins.subagents.source:subagent_snapshot"  # release:subagents
 
 [project.optional-dependencies]
-# Deprecated empty alias, kept for one release so `synth-code[synth]` still installs; its
-# packages moved into the base dependencies. Remove after v0.0.2.
+speech = ["mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "numpy==2.5.5; python_version >= '3.12'", "scipy==1.18.1; python_version >= '3.12'"]  # release:side_agents_mcp
+trajectories = ["synth-containers[atif2]>=0.4.2.dev20260903; python_version >= '3.12'", "atif[pydantic]==2.0.0; python_version >= '3.12'"]
+# Deprecated empty alias retained for compatibility; its packages are now base dependencies.
 synth = []
 glyph = []
 tracepress = ["tracepress==0.2.7", "dspy==3.5.0"]
@@ -64,13 +69,33 @@ tracepress = ["tracepress==0.2.7", "dspy==3.5.0"]
 package-dir = { "" = "src" }
 packages = [
     "synth_code",
+    "synth_code.acp",
+    "synth_code.auth_session",
+    "synth_code.bundled_integrations",
+    "synth_code.harness_services",
+    "synth_code.marketplace",
+    "synth_code.model_runtime",
+    "synth_code.model_ui",
+    "synth_code.plugin_authoring",
+    "synth_code.plugin_runtime",
+    "synth_code.plugin_sdk",
+    "synth_code.plugins_ui",
+    "synth_code.provider_discovery",
+    "synth_code.research_env",
+    "synth_code.research_platform",
+    "synth_code.role_definitions",
+    "synth_code.session_client",
+    "synth_code.temper",
     "synth_code.views",
+    "synth_code.portals",
     "synth_code.memory",  # release:memory
+    "synth_code.companion",  # release:side_agents_mcp
     "synth_code.mcp_host",  # release:mcp
     "synth_code_plugins._sdk",
     "synth_code_plugins.containers",
     "synth_code_plugins.core",
     "synth_code_plugins.dspy",
+    "synth_code_plugins.econ",
     "synth_code_plugins.gepa_ai",
     "synth_code_plugins.glyph",
     "synth_code_plugins.harbor",
@@ -83,7 +108,9 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
+"synth_code.portals" = ["*.swift", "*.cjs"]
 synth_code = [
+    "desktop_src/*",  # release:side_agents_mcp
     "starter.json", "schema/*.json", "synth_code.lua",
     "guides/*/SKILL.md",  # release:subagents
 ]
@@ -91,6 +118,7 @@ synth_code = [
 "synth_code_plugins.containers" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_containers_backend.py"]
 "synth_code_plugins.core" = ["plugin.toml", "SKILL.md"]
 "synth_code_plugins.dspy" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
+"synth_code_plugins.econ" = ["plugin.toml", "SKILL.md", "README.md", "RUNE-TUTOR.md", "views.toml", "panels.lua", "skills/*.md", "skills/*/SKILL.md", "backend/*.py", "backend/pyproject.toml", "backend/uv.lock", "backend/src/synth_econ/*.py", "reader/*", "rune_assets/*", "rune_assets/vendor/*", "rune_assets/vendor/socratic-tutor/*"]
 "synth_code_plugins.gepa_ai" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
 "synth_code_plugins.glyph" = ["plugin.toml", "SKILL.md", "views.toml", "skills/*/SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_glyph_backend.py"]
 "synth_code_plugins.harbor" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_harbor_backend.py"]
@@ -107,5 +135,5 @@ synth_code = [
 "synth_code_plugins.jobs" = ["plugin.toml", "SKILL.md"]
 "synth_code_plugins.tracepress" = ["plugin.toml", "SKILL.md"]
 "synth_code_plugins.pressure" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_pressure_backend.py"]  # release:memory
-"synth_code_plugins.subagents" = ["plugin.toml", "SKILL.md", "playbooks/*.md"]  # release:subagents
+"synth_code_plugins.subagents" = ["plugin.toml", "SKILL.md", "playbooks/*.md", "skills/*/SKILL.md"]  # release:subagents
 "synth_code_plugins.tanha" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_tanha_backend.py"]  # release:memory

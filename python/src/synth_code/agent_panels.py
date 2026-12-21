@@ -14,6 +14,12 @@ from functools import cache
 from typing import Any, Protocol
 
 from .edition import Edition, Feature, feature_available, side_agents_shipped
+from .terminal_automations import (
+    AutomationControlOutcome,
+    AutomationsPane,
+    DrawerGroup,
+    ThreeGroupDrawerState,
+)
 
 __all__ = [
     "SUBAGENTS_PACK",
@@ -37,8 +43,13 @@ class AgentPanelView(Protocol):
     focused: bool
     detail: bool
     offset: int
+    automations: AutomationsPane
 
-    def restore_snapshot(self, profile: dict, activity: list[dict]) -> None: ...
+    def restore_snapshot(
+        self, profile: dict, activity: list[dict], *, nodes: tuple[dict, ...] = ()
+    ) -> None: ...
+    def restore_handoffs(self, events: list[dict]) -> None: ...
+    def restore_automation(self, snapshot: dict, events: list[dict]) -> None: ...
     def roster_rows(self, width: int, side_models: dict[str, str] | None = None) -> tuple: ...
     def observe(self, event: dict) -> None: ...
     def observe_live(self, frame: dict) -> None: ...
@@ -54,13 +65,18 @@ class AgentPanelView(Protocol):
     def title(self, *, width: int | None = None) -> str: ...
     def side_summary(self) -> str: ...
     def subagent_summary(self) -> str: ...
+    def automation_summary(self) -> str: ...
+    def set_automations(self, projection: Any) -> None: ...
+    def toggle_playbook(self) -> bool: ...
+    def handle_automation_key(self, key: int | str, *, on_control: Any = None) -> Any: ...
 
 
 class SingleAgentPanels:
-    """The panel of a single-agent session: no side agents, no subagents, never opens.
+    """The panel of a single-agent session: no side agents or subagents, with F4 automations.
 
-    Opening a group leaves the panel closed, so F2/F3, ``/sidebar`` and panel requests
+    Opening side/subagents leaves the panel closed, so F2/F3, ``/sidebar`` and panel requests
     from a runtime that predates the edition field are inert rather than failing.
+    Opening ``automations`` (F4) shows the workspace's live Temper automations drawer.
     Unread findings already recorded in the saved view are kept as they were.
     """
 
@@ -72,8 +88,18 @@ class SingleAgentPanels:
         self.focused = False
         self.detail = False
         self.offset = 0
+        self.automations = AutomationsPane()
+        self.drawer_state = ThreeGroupDrawerState()
 
-    def restore_snapshot(self, profile: dict, activity: list[dict]) -> None:
+    def restore_snapshot(
+        self, profile: dict, activity: list[dict], *, nodes: tuple[dict, ...] = ()
+    ) -> None:
+        return None
+
+    def restore_handoffs(self, events: list[dict]) -> None:
+        return None
+
+    def restore_automation(self, snapshot: dict, events: list[dict]) -> None:
         return None
 
     def roster_rows(self, width: int, side_models: dict[str, str] | None = None) -> tuple:
@@ -86,17 +112,38 @@ class SingleAgentPanels:
         return None
 
     def open(self, group: str | None, *, finding: bool = False) -> None:
+        if group == "automations":
+            self.group = "automations"
+            self.focused = True
+            self.detail = False
+            self.offset = 0
+            self.drawer_state.expand(DrawerGroup.AUTOMATIONS)
+            self.automations.detail_open = False
+            self.automations.offset = 0
+            self.selected = self.automations.selected_id
+            return
         self.group, self.selected, self.focused, self.detail, self.offset = (
             None, None, False, False, 0,
         )
+        self.drawer_state.expand(None)
 
     def move(self, step: int) -> None:
-        return None
+        if self.group == "automations":
+            self.automations.move(step)
+            self.selected = self.automations.selected_id
+            self.offset = self.automations.offset
 
     def enter(self) -> None:
-        return None
+        if self.group == "automations" and self.automations.enter():
+            self.detail, self.offset = True, 0
 
     def back(self) -> None:
+        if self.group == "automations":
+            if self.automations.back():
+                self.detail, self.offset = False, 0
+            else:
+                self.open(None)
+            return
         self.open(None)
 
     def playbook_agent(self) -> str | None:
@@ -112,9 +159,13 @@ class SingleAgentPanels:
         return False
 
     def rows(self, events, width: int, capacity: int, advisor_model: str = "", *, side_models: dict[str, str] | None = None) -> list:
+        if self.group == "automations":
+            return self.automations.rows(width, focused=self.focused)
         return [("muted", "This edition runs a single agent")]
 
     def title(self, *, width: int | None = None) -> str:
+        if self.group == "automations":
+            return self.automations.title(width=width)
         return "Agent"
 
     def side_summary(self) -> str:
@@ -122,6 +173,30 @@ class SingleAgentPanels:
 
     def subagent_summary(self) -> str:
         return ""
+
+    def automation_summary(self) -> str:
+        return self.automations.summary()
+
+    def set_automations(self, projection: Any) -> None:
+        self.automations.set_projection(projection)
+        if self.group == "automations":
+            self.selected = self.automations.selected_id
+            self.detail = self.automations.detail_open
+            self.offset = self.automations.offset
+
+    def toggle_playbook(self) -> bool:
+        return False
+
+    def handle_automation_key(self, key: int | str, *, on_control: Any = None) -> AutomationControlOutcome:
+        if self.group != "automations":
+            return AutomationControlOutcome(handled=False)
+        outcome = self.automations.handle_key(key, on_control=on_control)
+        self.selected = self.automations.selected_id
+        self.detail = self.automations.detail_open
+        self.offset = self.automations.offset
+        if outcome.close_drawer:
+            self.open(None)
+        return outcome
 
 
 def subagents_shipped() -> bool:

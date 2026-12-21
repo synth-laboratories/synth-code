@@ -1,6 +1,6 @@
 """Typed Core accounting identities carried on an Inkling turn receipt.
 
-Production Shoal does not send a Core usage-record id or a funding source on
+Shoal can conditionally send a Core usage-record id and funding source on
 `/v1/responses`. A bare `null` cannot say whether the service reported "none"
 or never reported at all, so each field is either REPORTED with a value or
 UNREPORTED with a typed reason. `shoal_receipt_id` stays the receipt key.
@@ -36,6 +36,8 @@ class UnreportedReason(StrEnum):
     INVALID_FROM_SHOAL = "invalid_from_shoal"
     # A receipt written before this marker existed recorded `null`.
     LEGACY_RECEIPT_NULL = "legacy_receipt_null"
+    # ChatGPT subscription turns do not go through Shoal and have no Shoal usage record.
+    INCLUDED_IN_CHATGPT_SUBSCRIPTION = "included_in_chatgpt_subscription"
 
 
 class AccountingName(StrEnum):

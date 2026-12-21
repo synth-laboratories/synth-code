@@ -73,6 +73,8 @@ struct Budgets {
 struct Capabilities {
     threaded: bool,
     steerable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_steering: Option<&'static str>,
     streams: bool,
 }
 
@@ -176,6 +178,8 @@ impl Reservation<'_> {
             capabilities: Capabilities {
                 threaded: can_steer,
                 steerable: can_steer,
+                owner_steering: crate::step_steering::supported(self.node, self.provider)
+                    .then_some(crate::step_steering::CAPABILITY),
                 streams: self.provider != "synth-swarms",
             },
             details,

@@ -80,6 +80,7 @@ _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
 _PASTE_IDLE_SECONDS = LIMITS.paste_idle_seconds
 _COMPOSER_FORMAT_CHARS = frozenset(("\u00a0", "\u200c", "\u200d"))
+_LEFT_PRESS = re.compile(r"\x1b\[<0;([1-9][0-9]*);([1-9][0-9]*)M")
 _WHEEL_REPORT = re.compile(r"\x1b\[<(64|65);([1-9][0-9]*);[1-9][0-9]*M")
 _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[A": curses.KEY_UP,
@@ -97,9 +98,12 @@ _SPLIT_KEYS: dict[str, int | str] = {
     "\x1b[8~": curses.KEY_END,
     "\x1b[12~": curses.KEY_F2,
     "\x1b[17~": curses.KEY_F6,
+    "\x1b[18~": curses.KEY_F7,
     "\x1b[13~": curses.KEY_F3,
+    "\x1b[14~": curses.KEY_F4,
     "\x1b[[B": curses.KEY_F2,
     "\x1b[[C": curses.KEY_F3,
+    "\x1b[[D": curses.KEY_F4,
     "\x1b[Z": curses.KEY_BTAB,
     "\x1b[1;2A": curses.KEY_SR,
     "\x1b[1;2B": curses.KEY_SF,
@@ -111,8 +115,10 @@ _SPLIT_KEYS: dict[str, int | str] = {
     "\x1bOD": curses.KEY_LEFT,
     "\x1bOH": curses.KEY_HOME,
     "\x1bOF": curses.KEY_END,
+    "\x1bOP": curses.KEY_F1,
     "\x1bOQ": curses.KEY_F2,
     "\x1bOR": curses.KEY_F3,
+    "\x1bOS": curses.KEY_F4,
     "\x1b[1;3D": "word_left",
     "\x1b[1;5D": "word_left",
     "\x1b[5D": "word_left",
@@ -141,11 +147,12 @@ class InputEventKind(StrEnum):
     PASTE_CANCEL = "paste_cancel"  # an unterminated paste went idle
     WHEEL_UP = "wheel_up"  # stroke: 0-based column
     WHEEL_DOWN = "wheel_down"
+    LEFT_PRESS = "left_press"  # stroke: zero-based (column, row)
     RESIZE = "resize"
     EOF = "eof"
 
 
-InputEvent = tuple[InputEventKind, str | int]
+InputEvent = tuple[InputEventKind, str | int | tuple[int, int]]
 
 
 class TerminalInput:
@@ -157,13 +164,25 @@ class TerminalInput:
         self.wake_r.setblocking(False)
         self.wake_w.setblocking(False)
         self.resized = False
+        self.resumed = False
         self.external_wake: tuple[int, ...] = ()
         self._prev_winch = signal.getsignal(signal.SIGWINCH)
         signal.signal(signal.SIGWINCH, self._on_winch)
+        self._prev_cont = None
+        if hasattr(signal, "SIGCONT"):
+            self._prev_cont = signal.getsignal(signal.SIGCONT)
+            signal.signal(signal.SIGCONT, self._on_cont)
 
     def _on_winch(self, _signum: int, _frame: object) -> None:
         self.resized = True
         self.wake()
+
+    def _on_cont(self, _signum: int, _frame: object) -> None:
+        self.resumed = True
+        self.resized = True
+        self.wake()
+        if callable(self._prev_cont):
+            self._prev_cont(_signum, _frame)
 
     def wake(self) -> None:
         try:
@@ -173,6 +192,11 @@ class TerminalInput:
 
     def close(self) -> None:
         signal.signal(signal.SIGWINCH, self._prev_winch)
+        if hasattr(signal, "SIGCONT"):
+            signal.signal(
+                signal.SIGCONT,
+                signal.SIG_DFL if self._prev_cont is None else self._prev_cont,
+            )
         self.wake_r.close()
         self.wake_w.close()
 
@@ -402,6 +426,8 @@ class InputDecoder:
                 return [(InputEventKind.PASTE_MODE, 1)]
             if seq == _PASTE_END:
                 return []
+            if press := _LEFT_PRESS.fullmatch(seq):
+                return [(InputEventKind.LEFT_PRESS, (int(press[1]) - 1, int(press[2]) - 1))]
             if wheel := _WHEEL_REPORT.fullmatch(seq):
                 direction = InputEventKind.WHEEL_UP if wheel[1] == "64" else InputEventKind.WHEEL_DOWN
                 return [(direction, int(wheel[2]) - 1)]
@@ -545,6 +571,9 @@ def _prev_word_pos(draft: str, caret: int) -> int:
             and not _is_word_char(draft[pos - 1])
         ):
             pos -= 1
+    for start, end in atomic_spans(draft):
+        if start < pos < end:
+            return start
     return _snap(draft, pos, left=True)
 
 
@@ -559,6 +588,9 @@ def _next_word_pos(draft: str, caret: int) -> int:
     else:
         while pos < n and not draft[pos].isspace() and not _is_word_char(draft[pos]):
             pos += 1
+    for start, end in atomic_spans(draft):
+        if start < pos < end:
+            return end
     return _snap(draft, pos, left=False)
 
 
@@ -947,6 +979,13 @@ def composer_view(draft: str, caret: int, width: int, max_rows: int) -> Composer
             if used + size > budget:
                 rows.append("")
                 used = 0
+                if word.isspace():
+                    # The space a wrap falls on hangs at the row's end, never opening the next row
+                    # one column in (qvb19, qve35, qve51: ` reading for the handoff?`).
+                    if index <= pos < index + len(cluster):
+                        cursor = len(rows) - 1, 0
+                    index += len(cluster)
+                    continue
             # A caret inside a cluster sits on it: the cluster is one glyph.
             if index <= pos < index + len(cluster):
                 cursor = len(rows) - 1, used
@@ -981,6 +1020,8 @@ _VIEW_FIELDS = {
     "agent_ui": str,
     "notify": str,
     "operation": (str, type(None)),
+    "draft_steering": (dict, type(None)),
+    "manager_composer": (dict, type(None)),
 }
 
 
@@ -1011,14 +1052,33 @@ def _read_saved_view(path: Path) -> dict:
     return saved
 
 
+def _view_basename(run: str, name: str) -> str:
+    return hashlib.sha256(json.dumps([run, name]).encode()).hexdigest()
+
+
+def desktop_panels_enabled(state: Path, run: str) -> bool:
+    # Ask needs a live terminal to handle the prompt. Never self-confirm on the Mac pipe.
+    path = state / "views" / (_view_basename(run, "main") + ".json")
+    try:
+        return not path.is_symlink() and _read_saved_view(path).get("agent_ui", "on") == "on"
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def discard_view(_fields):
+    """The explicit ephemeral view has no durable composer state."""
+
+
 @contextmanager
 def workspace_view(state: Path, run: str, name: str | None):
     if name is None:
-        yield {}, lambda _: None
+        yield {}, discard_view
         return
     folder = state / "views"
     folder.mkdir(mode=0o700, exist_ok=True)
-    basename = hashlib.sha256(json.dumps([run, name]).encode()).hexdigest()
+    basename = _view_basename(run, name)
     path = folder / (basename + ".json")
     with (folder / (basename + ".lock")).open("a") as lock:
         try:

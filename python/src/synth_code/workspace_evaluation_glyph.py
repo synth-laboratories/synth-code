@@ -45,7 +45,7 @@ def _measurements(scores: dict[Split, dict]) -> list[tuple[str, float]]:
     return rows
 
 
-def write_evaluation(state: Path, run: str, operation: str, scores: dict[Split, dict]) -> Path:
+def write_evaluation(state: Path, run: str, operation: str, scores: dict[Split, dict], *, immutable=False) -> Path:
     """Write one evaluation's producer file atomically; returns the run's Glyph root."""
     if Split.TRAIN not in scores:
         raise ValueError("workspace_evaluation_train_missing")
@@ -66,6 +66,12 @@ def write_evaluation(state: Path, run: str, operation: str, scores: dict[Split, 
     ]
     target = producer / (EPOCH + _PRODUCER_SUFFIX)
     staged = producer / (EPOCH + ".tmp")
-    staged.write_text("".join(line + "\n" for line in lines))
+    content = "".join(line + "\n" for line in lines)
+    if immutable and target.exists():
+        # Replaying a completed evaluation must not reset its age or replace its measurements.
+        if target.stat().st_size != len(content) or target.read_text() != content:
+            raise ValueError("workspace_evaluation_conflict")
+        return root
+    staged.write_text(content)
     os.replace(staged, target)
     return root

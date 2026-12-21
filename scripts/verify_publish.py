@@ -70,9 +70,10 @@ QUALIFICATION_HOOKS = (
     b"SYNTH_CODE_EXIT_AFTER_WRITE",
     b"SYNTH_CODE_EXIT_BEFORE_STREAM_PROJECTION",
 )
-MAX_MEMBERS = 512
-# A platform wheel includes its runtime and the three lock-verified companion wheels.
-MAX_BYTES = 64 * 1024 * 1024
+# v0.0.6 ships ~800 wheel members (Python modules, bundled packs, desktop Swift sources, runtime, companions).
+MAX_MEMBERS = 2048
+# A platform wheel includes its runtime and the three lock-verified companion wheels (~63 MiB uncompressed on Linux).
+MAX_BYTES = 128 * 1024 * 1024
 # Multi-wheel manifest. The string `synth-code.publish-manifest.v2` already named the
 # single-wheel shape (one `wheel` object); that shape and anything older is refused with
 # `publish_manifest_schema_unsupported`, never read: no v0.0.1 asset was published with it.

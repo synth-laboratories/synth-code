@@ -252,6 +252,12 @@ pub(crate) fn propose(
             code.required(Some(run), "research_effect_requires_core_turn")
         );
     }
+    if action == Action::PluginRead {
+        ensure!(
+            matches!(&origin, ProposalOrigin::Turn { actor, .. } if *actor == "core"),
+            code.required(Some(run), "plugin_effect_requires_core_turn")
+        );
+    }
     let revision_required = matches!(action, Action::Replace | Action::CountBytes);
     let revision_provided = before.is_some();
     ensure!(
@@ -372,6 +378,7 @@ pub(crate) fn propose(
         "INSERT INTO effect_delivery(run,id,operation,origin_seq,turn) VALUES(?,?,?,?,?)",
         params![run, effect, operation.0, seq, turn],
     )?;
+    super::supersede::settle_replaced(transaction, run, &effect, &action, &name, before.as_deref())?;
     Ok(ProposalReceipt { effect, digest })
 }
 
@@ -459,6 +466,45 @@ fn persist_change(
     cancelled: Option<Cancellation<'_>>,
     decision_actor: &str,
 ) -> Result<u64> {
+    persist_change_as(transaction, previous, change, resolution, cancelled, decision_actor, None)
+}
+
+/// How a terminal Denied phase that nobody denied came about: the fact names it instead.
+#[derive(Clone, Copy)]
+pub(super) enum Closure<'a> {
+    /// A newer proposal for the same file and base replaced it (`effect.superseded`).
+    Superseded(&'a str),
+    /// The owner revoked the grant it needed (`effect.invalidated`); 10B.
+    Invalidated { reason: &'a str, package: &'a str },
+}
+
+/// The owner's revoke ends a still-undelivered read: terminal, as `effect.invalidated`.
+pub(super) fn append_invalidated(transaction: &Transaction, previous: &FileEffect, reason: &str, package: &str) -> Result<u64> {
+    persist_change_as(
+        transaction, previous, &EffectChange::Deny, None, None, "owner",
+        Some(Closure::Invalidated { reason, package }),
+    )
+}
+
+/// A proposal replaced by a newer one for the same file and base (`replaced_by`) settles as
+/// `effect.superseded` by the runtime, never as the owner's denial. The state is the same
+/// terminal `Denied` phase, so nothing can apply it afterwards.
+pub(super) fn append_superseded(transaction: &Transaction, previous: &FileEffect, replaced_by: &str) -> Result<u64> {
+    persist_change_as(transaction, previous, &EffectChange::Deny, None, None, SUPERSEDED_ACTOR, Some(Closure::Superseded(replaced_by)))
+}
+
+pub(super) const SUPERSEDED_ACTOR: &str = "runtime";
+
+#[allow(clippy::too_many_arguments)]
+fn persist_change_as(
+    transaction: &Transaction,
+    previous: &FileEffect,
+    change: &EffectChange,
+    resolution: Option<Resolution<'_>>,
+    cancelled: Option<Cancellation<'_>>,
+    decision_actor: &str,
+    closure: Option<Closure<'_>>,
+) -> Result<u64> {
     let next = previous.state.advance(change)?;
     let operation = &previous.operation;
     let reconciled = match change {
@@ -469,6 +515,8 @@ fn persist_change(
     };
     let kind = match (reconciled, &next) {
         (Some(_), _) => "effect.reconciled",
+        (_, Effect::Denied) if matches!(closure, Some(Closure::Superseded(_))) => "effect.superseded",
+        (_, Effect::Denied) if matches!(closure, Some(Closure::Invalidated { .. })) => "effect.invalidated",
         (_, Effect::Approved) => "effect.approved",
         (_, Effect::Denied) => "effect.denied",
         (_, Effect::Claimed { .. }) => "effect.claimed",
@@ -522,6 +570,20 @@ fn persist_change(
         fields.insert("at".into(), json!(at));
         fields.insert("digest".into(), json!(previous.digest));
         fields.insert("path".into(), json!(previous.name));
+        // The phase is the terminal Denied, but nobody denied it: the fact says what happened.
+        match closure {
+            Some(Closure::Superseded(replaced_by)) => {
+                fields.insert("replaced_by".into(), json!(replaced_by));
+                fields.insert("change".into(), json!("supersede"));
+            }
+            Some(Closure::Invalidated { reason, package }) => {
+                fields.insert("change".into(), json!("invalidate"));
+                fields.insert("reason".into(), json!(reason));
+                fields.insert("package".into(), json!(package));
+                fields.insert("operation".into(), json!(operation));
+            }
+            None => {}
+        }
     }
     let (actor, cause_ref, cause) = match cancelled {
         Some(cancellation) => (
@@ -531,6 +593,7 @@ fn persist_change(
         ),
         None => {
             let actor = match change {
+                EffectChange::Deny if matches!(closure, Some(Closure::Superseded(_))) => ActorRef::Engine,
                 EffectChange::Approve | EffectChange::Deny => ActorRef::Owner,
                 _ => ActorRef::Engine,
             };

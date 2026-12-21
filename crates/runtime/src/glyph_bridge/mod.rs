@@ -343,6 +343,7 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
             if source.stream.starts_with(crate::command_run::STREAM_PREFIX)
                 && let Some((status, duration_ms)) = row.command_exit()
             {
+                crate::command_result::record_finished_grades(tx, &source.run, &source.stream, source.cause)?;
                 sample(tx, source, "exit_status", Some(f64::from(status)), observed_ms)?;
                 sample(tx, source, "duration_ms", Some(f64::from(duration_ms)), observed_ms)?;
                 close_windows(tx, source, observed_ms, true)?;

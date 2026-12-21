@@ -13,6 +13,7 @@
 //! reaches the host from the step loop: it becomes an `Action::McpCall` effect behind an
 //! approval card, and only delivery after approval runs the host `call` op.
 
+pub(crate) mod events;
 pub(crate) mod host;
 pub(crate) mod servers_line; // lane:mcpinteg
 
@@ -93,23 +94,23 @@ CREATE TABLE IF NOT EXISTS mcp_catalog_pins(
     PRIMARY KEY(run,turn,server)
 );";
 
-/// Migration step `mcp_run_v1` (lane:mcprun): `mcp_host_calls.op` admits `run`. SQLite cannot
-/// alter a CHECK, so a journal whose table predates `run` is rebuilt once; the rows are kept.
+/// Admit code mode and confined plugin operations on existing host queues. SQLite cannot
+/// alter a CHECK, so older queues are rebuilt once and retain their rows.
 pub(crate) fn migrate_run_op(tx: &Transaction) -> Result<()> {
     let sql: Option<String> = tx
         .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='mcp_host_calls'", [], |row| row.get(0))
         .optional()?;
-    if sql.is_none_or(|sql| sql.contains("'run'")) {
+    if sql.is_none_or(|sql| sql.contains("'plugin_read'")) {
         return Ok(());
     }
     tx.execute_batch(
-        "ALTER TABLE mcp_host_calls RENAME TO mcp_host_calls_pre_run;
+        "ALTER TABLE mcp_host_calls RENAME TO mcp_host_calls_previous;
          CREATE TABLE mcp_host_calls(
              run TEXT NOT NULL,
              turn TEXT NOT NULL,
              step INTEGER NOT NULL,
              call_id TEXT NOT NULL,
-             op TEXT NOT NULL CHECK(op IN ('search','describe','call','run')),
+             op TEXT NOT NULL CHECK(op IN ('search','describe','call','run','plugin_discover','plugin_read')),
              request TEXT NOT NULL,
              request_digest TEXT NOT NULL,
              workspace TEXT NOT NULL,
@@ -118,8 +119,8 @@ pub(crate) fn migrate_run_op(tx: &Transaction) -> Result<()> {
              cause INTEGER NOT NULL,
              PRIMARY KEY(run,turn,step,call_id)
          );
-         INSERT INTO mcp_host_calls SELECT * FROM mcp_host_calls_pre_run;
-         DROP TABLE mcp_host_calls_pre_run;",
+         INSERT INTO mcp_host_calls SELECT * FROM mcp_host_calls_previous;
+         DROP TABLE mcp_host_calls_previous;",
     )?;
     Ok(())
 }
@@ -171,6 +172,8 @@ enum Intent {
     Call { server: String, tool: String, arguments: String },
     /// lane:mcprun: the model's script; only its stdout and call count come back.
     Run { server: String, script: String },
+    PluginDiscover { arguments: crate::core_plugin::Discover },
+    PluginRead { arguments: crate::core_plugin::Read },
 }
 
 impl Intent {
@@ -180,19 +183,24 @@ impl Intent {
             Self::Describe { .. } => HostOp::Describe,
             Self::Call { .. } => HostOp::Call,
             Self::Run { .. } => HostOp::Run,
+            Self::PluginDiscover { .. } => HostOp::PluginDiscover,
+            Self::PluginRead { .. } => HostOp::PluginRead,
         }
     }
 
     fn server(&self) -> Option<&str> {
         match self {
             Self::Search { server, .. } => server.as_deref(),
+            Self::PluginDiscover { .. } => None,
+            Self::PluginRead { arguments } => Some(&arguments.package),
             Self::Describe { server, .. } | Self::Call { server, .. } | Self::Run { server, .. } => Some(server),
         }
     }
 
     fn tool(&self) -> Option<&str> {
         match self {
-            Self::Search { .. } | Self::Run { .. } => None,
+            Self::Search { .. } | Self::Run { .. } | Self::PluginDiscover { .. } => None,
+            Self::PluginRead { arguments } => Some(&arguments.tool),
             Self::Describe { tool, .. } | Self::Call { tool, .. } => Some(tool),
         }
     }
@@ -264,6 +272,30 @@ pub(crate) fn dispatch(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall
     let Some(intent) = intent(call.name, call.arguments) else {
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
     };
+    enqueue(tx, step, call, &role, &intent)
+}
+
+pub(crate) fn dispatch_plugin(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
+    let key = StepKey { run: step.run, turn: step.turn, step: step.step };
+    if !cfg!(feature = "public-edition") || step.actor != "core" || !crate::research_actions::is_core(tx, &key)? {
+        return Ok(refused(ToolRefusalCode::UnknownTool));
+    }
+    let intent = match call.name {
+        crate::core_plugin::DISCOVER => serde_json::from_str::<crate::core_plugin::Discover>(call.arguments)
+            .ok().filter(|args| args.query.len() <= NAME_BYTES_MAX && !args.query.chars().any(char::is_control))
+            .map(|arguments| Intent::PluginDiscover { arguments }),
+        crate::core_plugin::READ => serde_json::from_str::<crate::core_plugin::Read>(call.arguments)
+            .ok().filter(crate::core_plugin::Read::valid)
+            .map(|arguments| Intent::PluginRead { arguments }),
+        _ => None,
+    };
+    let Some(intent) = intent else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    enqueue(tx, step, call, "core", &intent)
+}
+
+fn enqueue(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>, role: &str, intent: &Intent) -> Result<ToolDispatch> {
     let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0))?;
     let request = serde_json::to_string(&intent)?;
     let digest = hex(request.as_bytes());
@@ -350,9 +382,16 @@ impl HostSource {
 /// How one host-phase call ends.
 enum Resolution {
     /// The model sees this `function_call_output`; `bytes` of host output were journaled.
-    Settled { output: String, server: Option<String>, tool: Option<String>, op: HostOp },
+    Settled {
+        output: String,
+        server: Option<String>,
+        tool: Option<String>,
+        op: HostOp,
+        events: Vec<events::RecordRequest>,
+    },
     /// A write-class call: propose the approval-gated effect instead.
     ProposeWrite { pin: Pin, tool: String, arguments: Box<RawValue> },
+    ProposePlugin { binding: crate::core_plugin::Binding, arguments: Box<RawValue> },
 }
 
 fn refusal_output(refusal: &HostRefusal) -> String {
@@ -383,14 +422,19 @@ pub(crate) async fn run_host_step<J: StepJournal>(
     let (owned_run, owned_turn) = (run.to_owned(), turn.to_owned());
     let requests = journal.transact(move |db| load_requests(db, &owned_run, &owned_turn, step)).await?;
     for request in requests {
-        let resolution = match source.resolve() {
-            Ok(host) => resolve(journal, host, run, turn, &request).await?,
-            Err(refusal) => Resolution::Settled {
-                output: refusal_output(&refusal),
-                server: request.intent.server().map(str::to_owned),
-                tool: request.intent.tool().map(str::to_owned),
-                op: request.intent.op(),
-            },
+        let resolution = if matches!(request.intent, Intent::PluginDiscover { .. } | Intent::PluginRead { .. }) {
+            resolve_plugin(run, &request).await?
+        } else {
+            match source.resolve() {
+                Ok(host) => resolve(journal, host, run, turn, &request).await?,
+                Err(refusal) => Resolution::Settled {
+                    output: refusal_output(&refusal),
+                    server: request.intent.server().map(str::to_owned),
+                    tool: request.intent.tool().map(str::to_owned),
+                    op: request.intent.op(),
+                    events: Vec::new(),
+                },
+            }
         };
         let (run, turn) = (run.to_owned(), turn.to_owned());
         journal
@@ -398,11 +442,14 @@ pub(crate) async fn run_host_step<J: StepJournal>(
                 let tx = db.transaction()?;
                 let key = StepKey { run: &run, turn: &turn, step };
                 match resolution {
-                    Resolution::Settled { output, server, tool, op } => {
-                        settle(&tx, &key, &request.call_id, &output, server.as_deref(), tool.as_deref(), op)?;
+                    Resolution::Settled { output, server, tool, op, events } => {
+                        settle(&tx, &key, &request.call_id, &output, server.as_deref(), tool.as_deref(), op, &events)?;
                     }
                     Resolution::ProposeWrite { pin, tool, arguments } => {
                         propose_write(&tx, &key, &request, &pin, &tool, arguments)?;
+                    }
+                    Resolution::ProposePlugin { binding, arguments } => {
+                        propose_plugin(&tx, &key, &request, binding, arguments)?;
                     }
                 }
                 tx.commit()?;
@@ -422,6 +469,102 @@ pub(crate) async fn run_host_step<J: StepJournal>(
             Ok(())
         })
         .await
+}
+
+
+async fn resolve_plugin(run: &str, request: &HostRequest) -> Result<Resolution> {
+    let settle = |output: String| Resolution::Settled {
+        output,
+        server: request.intent.server().map(str::to_owned),
+        tool: request.intent.tool().map(str::to_owned),
+        op: request.intent.op(),
+        events: Vec::new(),
+    };
+    let refuse = |code| settle(ToolOutput::Refused { code, refusal: None }.encode());
+    let query = match &request.intent {
+        Intent::PluginDiscover { arguments } => &arguments.query,
+        Intent::PluginRead { arguments } => &arguments.package,
+        _ => unreachable!("non-plugin operation entered plugin host"),
+    };
+    if request.role != "core" || request.actor != "core" {
+        return Ok(refuse(ToolRefusalCode::ToolNotGranted));
+    }
+    let (workspace, run, query) = (request.workspace.clone(), run.to_owned(), query.clone());
+    let result = tokio::task::spawn_blocking(move || crate::core_plugin::discover(&workspace, &run, &query)).await;
+    let Ok(Ok(tools)) = result else {
+        return Ok(refuse(ToolRefusalCode::PluginUnavailable));
+    };
+    if let Intent::PluginRead { arguments } = &request.intent {
+        return Ok(match prepare_plugin_read(arguments, tools) {
+            Ok(resolution) => resolution,
+            Err(code) => refuse(code),
+        });
+    }
+    let tools: Vec<_> = tools.iter().map(crate::core_plugin::Tool::discovery_output).collect();
+    let output = to_raw_value(&json!({"tools": tools}))?;
+    Ok(settle(ToolOutput::Complete { output: Some(output) }.encode()))
+}
+
+fn prepare_plugin_read(
+    request: &crate::core_plugin::Read,
+    tools: Vec<crate::core_plugin::Tool>,
+) -> std::result::Result<Resolution, ToolRefusalCode> {
+    let Some(tool) = tools.into_iter().find(|tool| request.matches(&tool.binding)) else {
+        return Err(ToolRefusalCode::PluginBindingChanged);
+    };
+    let arguments = request.arguments().map_err(|_| ToolRefusalCode::ToolArgumentsInvalid)?;
+    if !tool.binding.allows_arguments(&arguments) {
+        return Err(ToolRefusalCode::PluginArgumentsOutOfScope);
+    }
+    Ok(Resolution::ProposePlugin { binding: tool.binding, arguments })
+}
+
+fn propose_plugin(
+    tx: &Transaction,
+    key: &StepKey<'_>,
+    request: &HostRequest,
+    binding: crate::core_plugin::Binding,
+    arguments: Box<RawValue>,
+) -> Result<()> {
+    let identity = key.identity(tx)?;
+    let cause: i64 = tx.query_row(
+        "SELECT cause FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+        params![key.run, key.turn, key.step, request.call_id],
+        |row| row.get(0),
+    )?;
+    let summary = ApprovalSummary::PluginRead {
+        package: binding.package.clone(),
+        tool: binding.tool.clone(),
+        read_scope: binding.read_scope.clone(),
+        arguments: preview(arguments.get()),
+    };
+    let body = crate::core_plugin::Body {
+        workspace: request.workspace.to_str().context("plugin_workspace_invalid")?.to_owned(),
+        binding,
+        arguments,
+        summary: approval_summary::to_value(&summary)?,
+    };
+    let digest = effect_id(&identity, key.step, &request.call_id);
+    let effect = format!("plugin-read-{}", &digest[..32]);
+    let proposal = crate::effect_delivery::propose(tx, key.run, ProposalInput {
+        cause,
+        origin: ProposalOrigin::Turn { id: key.turn, actor: &request.actor },
+        action: Action::PluginRead,
+        before: None,
+        name: format!("{effect}.json"),
+        effect,
+        content: serde_json::to_string(&body)?,
+    });
+    match proposal {
+        Ok(receipt) => record_awaiting_approval(tx, key, &request.call_id, &receipt.effect),
+        Err(error) => match crate::tool_registry::effect_domain_code(&error) {
+            Some(code) => {
+                let output = ToolOutput::Refused { code, refusal: None }.encode();
+                settle(tx, key, &request.call_id, &output, Some(&body.binding.package), Some(&body.binding.tool), HostOp::PluginRead, &[])
+            }
+            None => Err(error),
+        },
+    }
 }
 
 fn load_requests(db: &mut Connection, run: &str, turn: &str, step: u32) -> Result<Vec<HostRequest>> {
@@ -455,20 +598,25 @@ async fn host_op(host: McpHost, op: HostOp, workspace: PathBuf, role: String, re
 
 async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &str, request: &HostRequest) -> Result<Resolution> {
     let settled = |reply: Result<Box<RawValue>, HostRefusal>| -> Result<Resolution> {
-        let output = match reply {
-            Ok(reply) => ToolOutput::Complete { output: Some(reply) }.encode(),
-            Err(refusal) if matches!(request.intent, Intent::Run { .. }) => run_refusal_output(&refusal),
-            Err(refusal) => refusal_output(&refusal),
+        let (output, events) = match reply {
+            Ok(reply) => {
+                let events = events::extract_host_events(reply.get());
+                (ToolOutput::Complete { output: Some(reply) }.encode(), events)
+            }
+            Err(refusal) if matches!(request.intent, Intent::Run { .. }) => (run_refusal_output(&refusal), Vec::new()),
+            Err(refusal) => (refusal_output(&refusal), Vec::new()),
         };
         Ok(Resolution::Settled {
             output,
             server: request.intent.server().map(str::to_owned),
             tool: request.intent.tool().map(str::to_owned),
             op: request.intent.op(),
+            events,
         })
     };
     let (workspace, role) = (request.workspace.clone(), request.role.clone());
     match &request.intent {
+        Intent::PluginDiscover { .. } | Intent::PluginRead { .. } => anyhow::bail!("plugin_requires_confined_host"),
         Intent::Search { query, server } => {
             let servers: Vec<&str> = server.iter().map(String::as_str).collect();
             let body = to_raw_value(&json!({"query": query, "servers": servers, "limit": SEARCH_RESULTS_MAX}))?;
@@ -542,6 +690,7 @@ async fn pinned<J: StepJournal>(
         Ok(reply) => reply,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let piggybacked = events::extract_host_events(reply.get());
     let catalog = match serde_json::from_str::<CatalogReply>(reply.get()) {
         Ok(catalog) if catalog.server == server && catalog.tools.len() <= CATALOG_TOOLS_MAX => catalog,
         Ok(_) => return Ok(Err(HostRefusal::host_failed("catalog", "catalog_reply_mismatch"))),
@@ -549,7 +698,7 @@ async fn pinned<J: StepJournal>(
     };
     let pin = Pin { server: catalog.server, identity: catalog.identity, digest: catalog.digest, tools: catalog.tools };
     let (r, t) = (run.to_owned(), turn.to_owned());
-    let stored = journal.transact(move |db| record_pin(db, &r, &t, pin)).await?;
+    let stored = journal.transact(move |db| record_pin(db, &r, &t, pin, &piggybacked)).await?;
     Ok(Ok(stored))
 }
 
@@ -568,7 +717,7 @@ fn read_pin(db: &Connection, run: &str, turn: &str, server: &str) -> Result<Opti
 }
 
 /// Journal the turn's pin once (`mcp.catalog.pinned`); a pin already journaled wins.
-fn record_pin(db: &mut Connection, run: &str, turn: &str, pin: Pin) -> Result<Pin> {
+fn record_pin(db: &mut Connection, run: &str, turn: &str, pin: Pin, piggybacked: &[events::RecordRequest]) -> Result<Pin> {
     let tx = db.transaction()?;
     if let Some(existing) = read_pin(&tx, run, turn, &pin.server)? {
         tx.commit()?;
@@ -598,11 +747,13 @@ fn record_pin(db: &mut Connection, run: &str, turn: &str, pin: Pin) -> Result<Pi
         "INSERT INTO mcp_catalog_pins(run,turn,server,identity,digest,tools,seq) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![run, turn, pin.server, pin.identity, pin.digest, serde_json::to_string(&pin.tools)?, seq],
     )?;
+    events::record_piggybacked(&tx, run, cause, Some(turn), None, piggybacked)?;
     tx.commit()?;
     Ok(pin)
 }
 
 /// Settle one host-phase call: `mcp.call.settled` carries the output digest and size only.
+#[allow(clippy::too_many_arguments)]
 fn settle(
     tx: &Transaction,
     key: &StepKey<'_>,
@@ -611,6 +762,7 @@ fn settle(
     server: Option<&str>,
     tool: Option<&str>,
     op: HostOp,
+    piggybacked: &[events::RecordRequest],
 ) -> Result<()> {
     let cause: i64 = tx.query_row(
         "SELECT cause FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
@@ -632,6 +784,7 @@ fn settle(
             kind_version: 1,
         },
     )?;
+    events::record_piggybacked(tx, key.run, cause, Some(key.turn), Some(call_id), piggybacked)?;
     record_call_settled(tx, key, call_id, output)
 }
 
@@ -699,7 +852,7 @@ fn propose_write(
         Err(error) => match crate::tool_registry::effect_domain_code(&error) {
             Some(code) => {
                 let output = ToolOutput::Refused { code, refusal: None }.encode();
-                settle(tx, key, &request.call_id, &output, Some(&pin.server), Some(tool), HostOp::Call)
+                settle(tx, key, &request.call_id, &output, Some(&pin.server), Some(tool), HostOp::Call, &[])
             }
             None => Err(error),
         },
@@ -744,7 +897,7 @@ pub(crate) fn transcript_target(name: &str, arguments: &str) -> String {
         Some(Intent::Describe { server, tool }) => format!("{server} · describe {tool}"),
         Some(Intent::Call { server, tool, .. }) => format!("{server} · {tool}"),
         Some(Intent::Run { server, .. }) => format!("{server} · run"),
-        None => name.to_owned(),
+        _ => name.to_owned(),
     }
 }
 

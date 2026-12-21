@@ -88,7 +88,21 @@ const SHIPPED: &[Guide] = &[
     entry("pressure", "pressure", "synth_code_plugins/pressure/SKILL.md", guide!("pressure/SKILL.md")), // release:memory
     entry("tanha", "tanha", "synth_code_plugins/tanha/SKILL.md", guide!("tanha/SKILL.md")), // release:memory
     entry("subagents", "subagents", "synth_code_plugins/subagents/SKILL.md", guide!("subagents/SKILL.md")), // release:subagents
+    entry("research-core", "subagents", "synth_code_plugins/subagents/skills/research-core/SKILL.md", guide!("subagents/skills/research-core/SKILL.md")), // release:subagents
+    entry("research-manager", "subagents", "synth_code_plugins/subagents/skills/research-manager/SKILL.md", guide!("subagents/skills/research-manager/SKILL.md")), // release:subagents
+    entry("research-advisor", "subagents", "synth_code_plugins/subagents/skills/research-advisor/SKILL.md", guide!("subagents/skills/research-advisor/SKILL.md")), // release:subagents
+    entry("research-visualizer", "subagents", "synth_code_plugins/subagents/skills/research-visualizer/SKILL.md", guide!("subagents/skills/research-visualizer/SKILL.md")), // release:subagents
+    entry("research-subagent", "subagents", "synth_code_plugins/subagents/skills/research-subagent/SKILL.md", guide!("subagents/skills/research-subagent/SKILL.md")), // release:subagents
     entry("dspy", "dspy", "synth_code_plugins/dspy/SKILL.md", guide!("dspy/SKILL.md")),
+    entry("econ", "econ", "synth_code_plugins/econ/SKILL.md", guide!("econ/SKILL.md")),
+    entry("econ-explain", "econ", "synth_code_plugins/econ/skills/econ-explain/SKILL.md", guide!("econ/skills/econ-explain/SKILL.md")),
+    entry("econ-formalize", "econ", "synth_code_plugins/econ/skills/econ-formalize/SKILL.md", guide!("econ/skills/econ-formalize/SKILL.md")),
+    entry("econ-intake", "econ", "synth_code_plugins/econ/skills/econ-intake/SKILL.md", guide!("econ/skills/econ-intake/SKILL.md")),
+    entry("econ-review", "econ", "synth_code_plugins/econ/skills/econ-review/SKILL.md", guide!("econ/skills/econ-review/SKILL.md")),
+    entry("econ-solve", "econ", "synth_code_plugins/econ/skills/econ-solve/SKILL.md", guide!("econ/skills/econ-solve/SKILL.md")),
+    entry("econ-statement", "econ", "synth_code_plugins/econ/skills/econ-statement/SKILL.md", guide!("econ/skills/econ-statement/SKILL.md")),
+    entry("econ-submit", "econ", "synth_code_plugins/econ/skills/econ-submit/SKILL.md", guide!("econ/skills/econ-submit/SKILL.md")),
+    entry("econ-teach", "econ", "synth_code_plugins/econ/skills/econ-teach/SKILL.md", guide!("econ/skills/econ-teach/SKILL.md")),
     entry("gepa-ai", "gepa-ai", "synth_code_plugins/gepa_ai/SKILL.md", guide!("gepa_ai/SKILL.md")),
     entry("dspy-build", "dspy", "synth_code_plugins/dspy/skills/dspy-build/SKILL.md", guide!("dspy/skills/dspy-build/SKILL.md")),
     entry("gepa-ai-optimize", "gepa-ai", "synth_code_plugins/gepa_ai/skills/gepa-ai-optimize/SKILL.md", guide!("gepa_ai/skills/gepa-ai-optimize/SKILL.md")),
@@ -118,6 +132,7 @@ pub(crate) fn find(name: &str) -> Option<&'static Guide> {
 }
 
 /// Every guide name, in catalog order.
+#[cfg(test)]
 pub(crate) fn names() -> Vec<&'static str> {
     catalog().map(|guide| guide.name).collect()
 }

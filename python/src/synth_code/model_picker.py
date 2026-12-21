@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from . import side_agents_preference, slash, subscriptions
+from .core_eligibility import projected_core_refusal
 
 _AGENT_NAMES = {
     "core": "Core",
@@ -122,6 +123,8 @@ class ModelPicker:
         self.requested = self.requested_effort = None
         self.selected_model = None
         self.details = {}
+        self.bind_provider = False
+        self.names["@children"] = "Subagent default"
         parts = arguments.split()
         if len(parts) > 3:
             raise ValueError("Usage: /model [AGENT|side [MODEL [EFFORT]]]")
@@ -145,6 +148,18 @@ class ModelPicker:
             if role is None:
                 raise ValueError(f"Unknown live agent {parts[0]}")
             self.target_index = role
+            if len(parts) >= 2 and "/" in parts[1]:
+                key, parts[1] = parts[1].split("/", 1)
+                provider = subscriptions.BINDINGS.get(key)
+                ids = self.target.get("supported_by_provider", {}).get(provider)
+                if not ids or self.target["role"] in ("core", "side"):
+                    raise ValueError("Use /providers for Core or the side group")
+                if key == "codex" and subscriptions.codex().state != "Connected":
+                    raise ValueError("Sign in with ChatGPT first")
+                self.bind_provider = True
+                self.targets[role] = dict(self.target, provider=provider, supported_model_ids=ids)
+                if key == "codex":
+                    self.target.setdefault("effort", None)
             self.open_models()
             self.requested = parts[1] if len(parts) >= 2 else None
             self.requested_effort = parts[2] if len(parts) == 3 else None
@@ -156,7 +171,7 @@ class ModelPicker:
     def open_models(self):
         self.catalog = self.submit(
             subscriptions.selectable_models, self.target["provider"], self.workspace,
-            self.target.get("supported_model_ids") if self.target["role"] == "core" else None,
+            self.target.get("supported_model_ids"),
         )
         self.step = PickerStep.MODEL
         self.models = []
@@ -203,6 +218,8 @@ class ModelPicker:
                 if i == selected
                 else ("detail", "  " + names[i])
             )
+        if self.step is PickerStep.MODEL and (refusal := projected_core_refusal(self.target)):
+            rows.append(("muted", f"{self.target['model']} · {refusal[1]}"))
         if self.step is PickerStep.MODEL and "privacy" in self.details[self.models[selected]]:
             rows += [("muted", "  " + line) for line in self.details[self.models[selected]]["privacy"]]
         return rows
@@ -264,8 +281,9 @@ class ModelPicker:
                 provider=target_provider,
                 model=model,
                 effort=effort,
+                **({"bind_provider": True} if self.bind_provider else {}),
             )
-            if (
+            if (not self.bind_provider and
                 target_provider in side_agents_preference.SIDE_MODEL_PROVIDERS
                 and target_role in ("side", *side_agents_preference.SIDE_AGENT_ROLES)
             ):
@@ -301,10 +319,17 @@ class ServiceTierPicker:
     def __init__(self, client, submit, arguments, workspace=None, *, role="core"):
         if client.viewer is not None:
             raise ValueError("Changing service tiers requires the owner terminal")
-        self.requested = arguments.casefold()
-        if self.requested and self.requested not in subscriptions.SERVICE_TIERS:
-            raise ValueError("Usage: /service-tier [standard|fast|ultrafast]")
         snapshot = client.send("snapshot")
+        parts = arguments.split()
+        roles = {row["role"] for row in snapshot.get("model_targets", [])}
+        if parts and parts[0].casefold() not in subscriptions.SERVICE_TIERS:
+            proposed = parts.pop(0)
+            role = proposed if proposed in roles else proposed.casefold()
+            if role not in roles:
+                raise ValueError(f"Unknown live agent {proposed}")
+        self.requested = parts[0].casefold() if parts else ""
+        if len(parts) > 1 or (self.requested and self.requested not in subscriptions.SERVICE_TIERS):
+            raise ValueError("Usage: /service-tier [AGENT] [standard|fast|ultrafast]")
         self.target = next(
             (row for row in snapshot.get("model_targets", []) if row["role"] == role),
             None,
@@ -316,7 +341,8 @@ class ServiceTierPicker:
         self.model = self.target["model"]
         self.client = client
         self.catalog = submit(
-            subscriptions.available_models, self.target["provider"], workspace
+            subscriptions.selectable_models, self.target["provider"], workspace,
+            self.target.get("supported_model_ids"),
         )
         self.tiers = {}
         self.current = None
@@ -334,7 +360,7 @@ class ServiceTierPicker:
             self.index = list(self.tiers).index(self.current)
 
     def rows(self):
-        title = ("brand", f"{self.model} · Service tier")
+        title = ("brand", f"{self.target['role']} · {self.model} · Service tier")
         if not self.tiers:
             return [title, ("muted", "Loading service tiers…")]
         rows = [title]

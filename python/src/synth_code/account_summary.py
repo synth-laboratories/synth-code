@@ -13,6 +13,8 @@ from datetime import datetime, tzinfo
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .labels import code_label
+
 __all__ = [
     "FreeAllowance",
     "account_summary_lines",
@@ -126,7 +128,7 @@ def _plan(status: Mapping[str, Any], funding: Mapping[str, Any] | None) -> str |
         funding.get("plan") if funding is not None else None,
     ):
         if isinstance(plan, str) and plan:
-            return plan.replace("_", " ").capitalize()
+            return code_label(plan)
     return None
 
 
@@ -157,7 +159,12 @@ def account_summary_lines(status: Mapping[str, Any], *, tz: tzinfo | None = None
     reload = _auto_reload(status)
     if reload is not None:
         lines.append("Auto-reload: " + ("on" if reload else "off"))
-    if status.get("usage_state") not in (None, "ok") or status.get("account_details_errors"):
+    if (
+        status.get("partial") is True
+        or status.get("usage_state") not in (None, "ok")
+        or status.get("account_details_errors")
+        or status.get("auto_reload_error")
+    ):
         lines.append(
             "Some account details could not be read. "
             "Run `synth-code account --json` for the full receipt."

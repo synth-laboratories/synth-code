@@ -67,6 +67,10 @@ domain_refusal_codes! {
     ProviderApprovalClosed => ("provider_approval_closed", Admission),
     UnknownTurn => ("unknown_turn", Admission),
     InvalidSteer => ("invalid_steer", Request),
+    InvalidMonitorControl => ("invalid_monitor_control", Request),
+    MonitorControlConflict => ("monitor_control_conflict", Admission),
+    MonitorControlMissing => ("monitor_control_missing", Admission),
+    MonitorControlIdentityChanged => ("monitor_control_identity_changed", Admission),
     SteeringIdentityConflict => ("steering_identity_conflict", Admission),
     ActiveProviderTurnRequired => ("active_provider_turn_required", Admission),
     InvalidTurnIdentity => ("invalid_turn_identity", Request),
@@ -127,6 +131,7 @@ domain_refusal_codes! {
     EffectAlreadyDispatched => ("effect_already_dispatched", Admission),
     ApprovalDenied => ("approval_denied", Admission),
     ApprovalRequired => ("approval_required", Admission),
+    PluginGrantRevoked => ("plugin_grant_revoked", Admission),
     ApprovalGrantUnavailable => ("approval_grant_unavailable", Admission), // SYN-6659
     InvalidTargetOrEffect => ("invalid_target_or_effect", Request),
     EditTooLarge => ("edit_too_large", Request),
@@ -257,6 +262,11 @@ domain_refusal_codes! {
     InvalidEvidenceBinding => ("invalid_evidence_binding", Request), // SYN-6492
     InvalidViewIntent => ("invalid_view_intent", Request), // SYN-6551
     ViewIntentConflict => ("view_intent_conflict", Admission), // SYN-6551
+    InvalidMcpEvent => ("invalid_mcp_event", Request),
+    RequiredReviewOutstanding => ("required_review_outstanding", Admission),
+    SubstitutedReviewRefused => ("substituted_review_refused", Admission),
+    PrerequisiteIncomplete => ("prerequisite_incomplete", Admission),
+    DependencyBlocked => ("dependency_blocked", Admission),
 }
 
 #[derive(Debug)]

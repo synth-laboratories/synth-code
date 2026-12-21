@@ -12,6 +12,7 @@
 
 pub(crate) mod build;
 pub(crate) mod gate;
+pub(crate) mod owner_controls;
 pub(crate) mod spend;
 #[cfg(test)]
 mod tests;
@@ -98,6 +99,7 @@ pub(crate) enum ToolOutcome {
     Completed,
     Failed,
     Declined,
+    Superseded,
     Cancelled,
     /// Inferred at settlement: the provider never reported the finish.
     Incomplete,
@@ -137,7 +139,27 @@ pub(crate) struct JobRow {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Failure {
-    Job { seq: i64 },
+    /// A failed job, named first by its workflow node so the Manager can say it in words;
+    /// `seq` is for tools that take one, never for the answer.
+    /// The digest serializes with sorted keys, so `about` (the plain sentence) reads first.
+    Job {
+        about: String,
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attempt: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        seq: i64,
+    },
+    CommandExit { seq: i64, source: String, code: i64 },
+    Denied {
+        seq: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        advisor_message_seq: Option<i64>,
+        recent_command_denials: i64,
+    },
     Turn { id: String, role: String },
     /// A refused effect. When it settled a tool call, `seq` names the settlement and
     /// `repeat` counts consecutive settled calls with the same tool and class.
@@ -236,7 +258,7 @@ pub(crate) enum Budget {
     Tokens { total_tokens: u64, threshold_percent: u8, used_percent: u64 },
 }
 
-/// Where spend stands against the profile's threshold (hashed: it changes once).
+/// Where spend stands against the profile's threshold (hashed once per milestone).
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum BudgetState {
@@ -297,16 +319,30 @@ pub(crate) enum Notes {
 
 /// What changed since the checkpoint, and the state now. Hashed (see [`Digest::hash`]).
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct ResearchProgress {
+    pub(crate) last_measurement_seq: i64,
+    pub(crate) new_measurements: i64,
+    pub(crate) core_commands: i64,
+    pub(crate) inspect_stall: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Content {
     pub(crate) goal: Goal,
+    pub(crate) recent_owner_requests: Vec<(i64, Bounded)>,
     pub(crate) turns: Vec<TurnRow>,
     pub(crate) tool_calls: Vec<ToolRow>,
     pub(crate) jobs: Vec<JobRow>,
     pub(crate) failures: Vec<Failure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) research_progress: Option<ResearchProgress>,
     pub(crate) pending_approvals: Vec<PendingApproval>,
     pub(crate) budget: BudgetState,
     pub(crate) monitors: Vec<MonitorRow>,
     pub(crate) monitor_fires: Vec<MonitorFire>,
+    /// The owner's own pause, resume and remove of monitors in the window: decisions, not faults.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) owner_controls: Vec<owner_controls::OwnerControl>,
     pub(crate) source_facts: Vec<SourceFactRow>,
     /// Any list hit its digest row bound; page the rest with `read_journal`.
     pub(crate) truncated: bool,
@@ -320,11 +356,33 @@ impl Content {
             tool_calls: Vec::new(),
             jobs: Vec::new(),
             failures: Vec::new(),
+            research_progress: None,
             monitor_fires: Vec::new(),
+            owner_controls: Vec::new(),
             source_facts: Vec::new(),
             truncated: false,
             ..self.clone()
         }
+    }
+
+    /// The window holds nothing but the owner's own monitor controls.
+    pub(crate) fn only_owner_controls(&self) -> bool {
+        !self.owner_controls.is_empty()
+            && self.turns.is_empty()
+            && self.tool_calls.is_empty()
+            && self.jobs.is_empty()
+            && self.failures.is_empty()
+            && self.research_progress.as_ref().is_none_or(|progress| {
+                progress.new_measurements == 0 && progress.core_commands == 0 && !progress.inspect_stall
+            })
+            && self.monitor_fires.is_empty()
+            && self.source_facts.is_empty()
+            && !self.truncated
+    }
+
+    /// The quiet state without the monitor list, which an owner control changes.
+    pub(crate) fn state_without_monitors(&self) -> Self {
+        Self { monitors: Vec::new(), ..self.quiet() }
     }
 }
 

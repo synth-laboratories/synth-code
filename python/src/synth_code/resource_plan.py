@@ -98,7 +98,7 @@ def _read_effect(client, effect: str) -> dict:
         (
             event
             for event in history
-            if event["kind"] in ("effect.approved", "effect.denied")
+            if event["kind"] in ("effect.approved", "effect.denied", "effect.superseded")
         ),
         None,
     )
@@ -121,6 +121,7 @@ def _read_effect(client, effect: str) -> dict:
         "in_doubt": "delivery_in_doubt",
         "refused": "stale_plan" if code in _STALE_REFUSALS else "delivery_refused",
         "denied": "cancelled" if cancelled else "denied",
+        "superseded": "replaced",
     }.get(phase)
     if status is None:
         raise ResourcePlanError(

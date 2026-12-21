@@ -138,7 +138,17 @@ fn tool_is_offered_to_core_on_both_editions() -> Result<()> {
     assert!(ADVERTISED, "the launcher, wake, cancel and lifecycle are in place");
     assert!(serde_json::from_str::<serde_json::Value>(SCHEMA).is_ok());
     assert!(!DESCRIPTION.contains("Beta only"), "the owner wants command_run on the public build");
-    assert!(DESCRIPTION.contains("monitor_create") && DESCRIPTION.contains("command_cancelled"));
+    assert!(DESCRIPTION.contains("command_cancelled"));
+    for (description, result) in [(DESCRIPTION, "command_result"), (crate::script_launch::DESCRIPTION, "script_result")] {
+        assert!(description.contains(result));
+        if result == "command_result" {
+            assert!(description.contains("Short jobs include result"));
+            assert!(!description.contains("call command_result directly"));
+        }
+        assert!(description.contains("Only if the job is still running"));
+        assert!(description.contains("monitor_create for missing finished and failed"));
+        assert!(!description.contains("Right after the started receipt"));
+    }
     let tools = crate::research_actions::definitions()?;
     ensure!(tools.iter().filter(|tool| tool.name == TOOL).count() == 1, "command_run is not in Core's definitions");
     ensure!(tools.iter().filter(|tool| tool.name == crate::command_result::TOOL).count() == 1, "command_result is not in Core's definitions");
@@ -268,5 +278,40 @@ fn the_read_only_rule_approves_only_read_only_cards() -> Result<()> {
     drop(tx);
     drop(db);
     drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn advisor_reference_cannot_change_a_command_or_grant() -> Result<()> {
+    let mut args = base();
+    let original = digest_of(&args)?;
+    args["advisor_message_seq"] = json!(123);
+    ensure!(digest_of(&args)? == original);
+    args["advisor_message_seq"] = json!(0);
+    ensure!(validated(&args.to_string()).is_err());
+    Ok(())
+}
+
+#[test]
+fn code_mode_requires_one_source_and_keeps_command_scope() -> Result<()> {
+    let mut args = base();
+    for bad in [json!(["synth-js"]), json!(["synth-js", " "]), json!(["synth-js", "x", "y"])] {
+        args["argv"] = bad;
+        ensure!(validated(&args.to_string()).is_err());
+    }
+    args["argv"] = json!(["synth-js", "text(1)"]);
+    for (writes, network, read_only) in [
+        (json!(["scratch"]), "off", false),
+        (json!([]), "on", false),
+        (json!([]), "off", true),
+    ] {
+        args["writes"] = writes;
+        args["network"] = json!(network);
+        let card = validated(&args.to_string())
+            .map_err(|r| anyhow::anyhow!("{}: {}", r.code, r.cause))?;
+        let body = card.body()?;
+        ensure!(body.contains("text(1)"));
+        ensure!(is_read_only(&body)? == read_only);
+    }
     Ok(())
 }

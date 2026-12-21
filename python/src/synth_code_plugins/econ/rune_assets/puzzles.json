@@ -1,0 +1,29 @@
+[
+  {
+    "id": "robot-javelin",
+    "title": "Robot Javelin",
+    "date": "December 2025",
+    "question": "Two robots independently draw first throws uniformly on [0,1]. Each can keep its distance or replace it with a second independent uniform throw that it must accept. The larger final distance wins. Spears can choose a threshold d and learn whether Java-lin's first throw lies above d before deciding to rethrow. Spears assumes Java-lin uses the symmetric equilibrium of the game without a leak. Java-lin knows this and can best respond. What is Java-lin's resulting chance of winning?",
+    "source": "https://www.janestreet.com/puzzles/robot-javelin-index/",
+    "solution": "https://www.janestreet.com/puzzles/robot-javelin-solution/",
+    "reference": "Use t=(sqrt(5)-1)/2. Against a robot that redraws below c, the final-score CDF is F_c(y)=c*y+max(y-c,0). A redraw against it wins with probability integral F_c=(1-c+c^2)/2. At the symmetric threshold t, F_t(t)=t^2 equals this integral. This gives t^2+t=1.\n\nJane Street's solution identifies Spears' optimal bit as d=t. Conditional on Java-lin's first throw below t, Spears anticipates a uniform final opponent and redraws below 1/2. Conditional on Java-lin's first above t, it anticipates a final U[t,1]. For first throw x in [t,1], keeping wins with probability (x-t)/(1-t) and a redraw with (1-t)/2. Their equality gives the high-signal threshold h=t+(1-t)^2/2=1-t/2. If asked to verify the optimization over d, for fixed Spears first score z, let\nD(z,x) = z-1/2 for x<t, and D(z,x)=1{z>x}-(1-x) for x>=t.\nThe gain from an arbitrary bit over always redrawing is\nintegral_0^1 ([integral_0^d D(z,x) dx]_+ + [integral_d^1 D(z,x) dx]_+) dz.\nThis is an exact one-dimensional objective for checking the threshold. Do not claim a global maximization proof from conditional threshold indifference alone.\n\nJava-lin knows which bit its actual first throw sends. In the low-signal branch it faces F_{1/2}. Redrawing wins 3/8, and for x>=1/2 keeping wins (3/2)x-1/2. The equality is x=7/12. In the high-signal branch, at x=t<h, keeping wins h*t=t- t^2/2 which exceeds the redraw value (1-h+h^2)/2. Keeping improves above t, hence Java-lin keeps everywhere on the high branch. Its probability of winning is therefore\n(7/12)(3/8) + integral_{7/12}^t ((3/2)x-1/2) dx + integral_t^1 (h*x+max(x-h,0)) dx\n= (229-60 sqrt(5))/192, approximately 0.4939370904.\n\nThe inference to test is that the leaked bit depends on the first throw even if Java-lin decides to keep where Spears expected a redraw. A transfer can remove the leak entirely, force a constant signal, or fix an opponent redraw threshold at a new value. Ask for the actual threshold or winning comparison under the change, with enough givens to solve it. Verify derivations rather than agreeing with a bare decimal."
+  },
+  {
+    "id": "single-cross",
+    "title": "Single-Cross",
+    "date": "February 2020",
+    "question": "Place a line segment of length D at a uniformly random location modulo the unit square grid, with uniformly random orientation. Which D maximizes the chance of crossing exactly one grid line, and what is that chance?",
+    "source": "https://www.janestreet.com/puzzles/single-cross-index/",
+    "solution": "https://www.janestreet.com/puzzles/single-cross-solution/",
+    "reference": "Jane Street's published optimum is D=1, giving 2/pi. Condition on direction theta and use the independent uniform horizontal and vertical offsets. The projected lengths are u=D*abs(cos theta), v=D*abs(sin theta). A projection of length x crosses zero lines with probability (1-x)_+ and exactly one with probability (1-abs(x-1))_+. Multiply these probabilities across coordinates and add the two ways to get one crossing. Average over theta with density 2/pi on [0,pi/2]. On 0<=D<=1 this gives (4D-2D^2)/pi. For larger D the clipping in the projection probabilities matters; splitting at the angles where the projections cross 1 and 2 verifies the global optimum. A simple transfer fixes the orientation at pi/4 and optimizes D under the same offset distribution. Distinguish optimal fixed-angle D from the isotropic answer."
+  },
+  {
+    "id": "robot-long-jump",
+    "title": "Robot Long Jump",
+    "date": "March 2023",
+    "question": "Each competitor advances along a unit runway by adding independent U[0,1] increments. After an advance it can jump by adding a final fresh uniform increment to its position, or take another advance. An advance past 1 before jumping produces a zero. Tied attempts are discarded and the first unequal attempt decides the match. Under optimal head-to-head play, what is the probability the first attempt scores zero?",
+    "source": "https://www.janestreet.com/puzzles/robot-long-jump-index/",
+    "solution": "https://www.janestreet.com/puzzles/robot-long-jump-solution/",
+    "reference": "Jane Street gives the symmetric optimal threshold x as the solution of (x^3-3x+2)e^x=3x near 0.416195355. Below the threshold the robot keeps advancing; reaching [x,1] triggers the jump. The density of total increments visiting a runway point s in [0,x) is e^s, since the densities for n>=1 visits are s^(n-1)/(n-1)!. The final advance into [x,1] has density 1+integral_0^x e^s ds=e^x, including the first advance. Therefore success probability is (1-x)e^x and failure is about 0.114845886. Distinguish this per-attempt event from failure conditional on an attempt settling the match. A transfer may force a new threshold and ask learners to compute its single-attempt failure probability without claiming it is optimal."
+  }
+]

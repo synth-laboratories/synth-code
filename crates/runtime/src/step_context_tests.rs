@@ -57,7 +57,7 @@ fn user() -> Result<Box<RawValue>> {
 /// transaction. Returns the plan and the request input.
 fn request(tx: &Transaction, cause: i64, step: u32, checkpoints: bool) -> Result<(ContextPlan, String)> {
     let plan = plan(tx, &key(step), cause, WINDOW, checkpoints, None)?;
-    let input = serde_json::to_string(&rebuild_input(tx, RUN, TURN, user()?, &plan)?)?;
+    let input = serde_json::to_string(&rebuild_input(tx, &key(step), user()?, &plan)?)?;
     let body = RawValue::from_string(serde_json::json!({"step": step, "input": input}).to_string())?;
     record_requested(tx, &key(step), cause, &body)?;
     Ok((plan, input))
@@ -145,7 +145,7 @@ fn old_large_outputs_hide_in_stable_blocks() -> Result<()> {
     // A resend reads the journaled plan and rebuilds the same bytes.
     for step in [10, 24, 41] {
         let plan = plan(&tx, &key(step), journal.cause, WINDOW, true, None)?;
-        let again = serde_json::to_string(&rebuild_input(&tx, RUN, TURN, user()?, &plan)?)?;
+        let again = serde_json::to_string(&rebuild_input(&tx, &key(step), user()?, &plan)?)?;
         // The resend sees later steps too; the request's own prefix is what must not drift.
         ensure!(again.starts_with(inputs[step as usize].trim_end_matches(']')), "step {step} drifted");
     }

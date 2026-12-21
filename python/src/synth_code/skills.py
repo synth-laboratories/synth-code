@@ -22,7 +22,7 @@ _GLYPH_PACK = "synth_code_plugins.glyph"
 _PLUGINS_PACKAGE = "synth_code_plugins"
 # Match the shipped guide catalog's public pack ids. Python package names use underscores.
 _PACK_GUIDES = (
-    "containers", "core", "dspy", "gepa-ai", "glyph", "harbor",
+    "containers", "core", "dspy", "econ", "gepa-ai", "glyph", "harbor",
     "hillclimb", "jobs", "pressure", "subagents", "tanha", "tracepress",
 )
 _GLYPH_SKILLS = ("glyph-emit", "glyph-views", "glyph-sources", "tui-control")
@@ -30,8 +30,21 @@ _GLYPH_SKILLS = ("glyph-emit", "glyph-views", "glyph-sources", "tui-control")
 # name; offered while `/skills` offers the pack's own guide (`plugin_guides`).
 _PACK_SKILLS = {
     "dspy-build": "dspy",
+    "econ-explain": "econ",
+    "econ-formalize": "econ",
+    "econ-intake": "econ",
+    "econ-review": "econ",
+    "econ-solve": "econ",
+    "econ-statement": "econ",
+    "econ-submit": "econ",
+    "econ-teach": "econ",
     "gepa-ai-optimize": "gepa-ai",
     "hillclimb-launch": "hillclimb",
+    "research-core": "subagents",
+    "research-manager": "subagents",
+    "research-advisor": "subagents",
+    "research-visualizer": "subagents",
+    "research-subagent": "subagents",
 }
 FEATURE_SKILLS: dict[str, Feature] = {"subagent-delegation": Feature.MULTI_AGENT}
 

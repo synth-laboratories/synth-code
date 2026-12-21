@@ -34,7 +34,7 @@ use crate::{
 };
 
 pub(crate) const TOOL: &str = "script_result";
-pub(crate) const DESCRIPTION: &str = "Read what a script_launch job left, by the stream its started receipt named. Returns state (running or ended), the run's lifecycle, reason and detail, its final measurement values, a bounded stdout/stderr tail, and the files the script wrote under SYNTH_CODE_OUTPUT_DIR (UTF-8 text content bounded; binary files listed only). Approved credential values are redacted. Call it after a finished or failed monitor on the stream wakes you; while the job still runs it returns the partial state.";
+pub(crate) const DESCRIPTION: &str = "Read what a script_launch job left, by the stream its started receipt named. Returns state (running or ended), the run's lifecycle, reason and detail, its final measurement values, a bounded stdout/stderr tail, and the files the script wrote under SYNTH_CODE_OUTPUT_DIR (UTF-8 text content bounded; binary files listed only). Approved credential values are redacted. Read directly for short jobs or after a background wake. Running jobs return partial state.";
 pub(crate) const SCHEMA: &str =
     r#"{"type":"object","properties":{"stream":{"type":"string"}},"required":["stream"],"additionalProperties":false}"#;
 

@@ -72,6 +72,31 @@ mod register_after_tests {
         Ok(())
     }
 
+    #[test]
+    fn manager_job_wakes_follow_the_exact_native_evaluation_outcome() -> Result<()> {
+        for (source, seq, kind) in [
+            (SignalSource::JobFailed, 5, "workspace.evaluation.failed"),
+            (SignalSource::JobFinished, 4, "workspace.evaluation.recorded"),
+        ] {
+            let (mut db, _) = journal_with_grade()?;
+            let tx = db.transaction()?;
+            let condition = Condition::Signal { source: source.clone() };
+            register(&tx, "r", "manager", "k", &condition)?;
+            let wakes = pending(&tx)?;
+            let [wake] = wakes.as_slice() else { anyhow::bail!("expected one Manager wake") };
+            for (index, producer, event) in [
+                (3, "another-stream", "workspace.evaluation.failed"),
+                (4, "native-workspace", "workspace.evaluation.recorded"),
+                (5, "native-workspace", "workspace.evaluation.failed"),
+            ] {
+                let payload = serde_json::json!({"source": producer, "kind": event});
+                tx.execute("INSERT INTO events VALUES('r',?,'source.fact',?)", (index, payload.to_string()))?;
+            }
+            assert_eq!(first_match(&tx, wake, &source, 0)?, Some((seq, kind.to_owned())));
+        }
+        Ok(())
+    }
+
     /// Guard (owner decision H): `grade.recorded` matches a hillclimb grade too, and
     /// the match names the kind that matched.
     #[test]
@@ -94,6 +119,76 @@ mod register_after_tests {
             tx.commit()?;
         }
         ensure!(stored_match(&mut db)?.is_none(), "the kind set is closed");
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_event_signal_matches_server_and_optional_kind() -> Result<()> {
+        let (mut db, _) = journal_with_grade()?;
+        db.execute(
+            "INSERT INTO events VALUES('r',3,'mcp.event','{\"server\":\"linear\",\"event_id\":\"e1\",\"kind\":\"resources.updated\",\"method\":\"notifications/resources/updated\",\"observed_at\":1}')",
+            [],
+        )?;
+        let any_linear = SignalSource::McpEvent { server: "linear".into(), kind: None, event_name: None };
+        let updated_linear = SignalSource::McpEvent {
+            server: "linear".into(),
+            kind: Some(crate::mcp_bridge::events::McpEventKind::ResourcesUpdated),
+            event_name: None,
+        };
+        let tools_linear = SignalSource::McpEvent {
+            server: "linear".into(),
+            kind: Some(crate::mcp_bridge::events::McpEventKind::ToolsListChanged),
+            event_name: None,
+        };
+        let other_server = SignalSource::McpEvent { server: "github".into(), kind: None, event_name: None };
+
+        let cond = Condition::Signal { source: updated_linear.clone() };
+        {
+            let tx = db.transaction()?;
+            register_after(&tx, "r", "side", "mcp-k", &cond, 2)?;
+            tx.commit()?;
+        }
+        let tx = db.transaction()?;
+        let wakes = pending(&tx)?;
+        let [wake] = wakes.as_slice() else { anyhow::bail!("expected one live mcp wake"); };
+        ensure!(first_match(&tx, wake, &any_linear, 0)? == Some((3, "mcp.event".to_owned())));
+        ensure!(first_match(&tx, wake, &updated_linear, 0)? == Some((3, "mcp.event".to_owned())));
+        ensure!(first_match(&tx, wake, &tools_linear, 0)?.is_none());
+        ensure!(first_match(&tx, wake, &other_server, 0)?.is_none());
+        drop(tx);
+
+        // SEP-3415 event-name wake matching (`mcp:<server>/event:<name>` and shorthand `mcp:<server>/<name>`),
+        // strictly distinct from generic event kinds.
+        db.execute(
+            "INSERT INTO events VALUES('r',4,'mcp.event','{\"server\":\"playground\",\"event_id\":\"ev1\",\"kind\":\"events.event\",\"method\":\"notifications/events/event\",\"event_name\":\"job.status_changed\",\"subscription_id\":\"sub1\",\"observed_at\":2}')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO events VALUES('r',5,'mcp.event','{\"server\":\"playground\",\"event_id\":\"prog1\",\"kind\":\"progress\",\"method\":\"notifications/progress\",\"observed_at\":3}')",
+            [],
+        )?;
+        let job_wake = crate::profile_agents::WakeSignal("mcp:playground/job.status_changed".into())
+            .parse("side")
+            .map_err(anyhow::Error::new)?;
+        let explicit_job_wake = crate::profile_agents::WakeSignal("mcp:playground/event:job.status_changed".into())
+            .parse("side")
+            .map_err(anyhow::Error::new)?;
+        ensure!(job_wake == explicit_job_wake);
+        let generic_progress_wake = crate::profile_agents::WakeSignal("mcp:playground/progress".into())
+            .parse("side")
+            .map_err(anyhow::Error::new)?;
+        let named_progress_wake = crate::profile_agents::WakeSignal("mcp:playground/event:progress".into())
+            .parse("side")
+            .map_err(anyhow::Error::new)?;
+        let pulse_wake = crate::profile_agents::WakeSignal("mcp:playground/system.pulse".into())
+            .parse("side")
+            .map_err(anyhow::Error::new)?;
+        let tx = db.transaction()?;
+        ensure!(first_match(&tx, wake, &job_wake, 0)? == Some((4, "mcp.event".to_owned())));
+        ensure!(first_match(&tx, wake, &generic_progress_wake, 0)? == Some((5, "mcp.event".to_owned())));
+        // Generic `progress` notification must NOT match a named `event:progress` subscription!
+        ensure!(first_match(&tx, wake, &named_progress_wake, 0)?.is_none());
+        ensure!(first_match(&tx, wake, &pulse_wake, 0)?.is_none());
         Ok(())
     }
 }

@@ -41,7 +41,7 @@ The Synth SDK (`synth-ai`) owns the Synth credential file, `~/.config/synth/cred
 
 ## Telemetry
 
-Synth Code sends no automatic client telemetry or crash reports. See [Data and network](docs/NETWORK.md) for sign-in records and network calls.
+Synth Code sends no automatic client telemetry or crash reports. See [Data and network](docs/NETWORK.md) for sign-in records, manual feedback, and network calls.
 
 ## Local data
 

@@ -43,6 +43,9 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS run_state(run TEXT PRIMARY KEY REFERENCES runs,phase TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(run TEXT REFERENCES runs, seq INTEGER, kind TEXT,
             cause INTEGER, payload TEXT NOT NULL, PRIMARY KEY(run,seq));
+        CREATE TABLE IF NOT EXISTS revoked_plugin_reads(
+            run TEXT NOT NULL REFERENCES runs, package TEXT NOT NULL, path TEXT NOT NULL,
+            PRIMARY KEY(run,package,path));
         CREATE TABLE IF NOT EXISTS file_actions(run TEXT,id TEXT,action TEXT,before TEXT,output TEXT,PRIMARY KEY(run,id));
         CREATE TABLE IF NOT EXISTS effects(run TEXT REFERENCES runs,id TEXT,name TEXT,body TEXT,
             digest TEXT,phase TEXT,cursor INTEGER,PRIMARY KEY(run,id));
@@ -54,9 +57,14 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
          SELECT r.run,COALESCE(e.phase,?) FROM runs r LEFT JOIN endings e ON e.run=r.run",
         [RunLifecycle::Active.phase()],
     )?;
+    tx.execute_batch(crate::monitor_control::SCHEMA)?;
+    tx.execute_batch(crate::job_launch_custody::SCHEMA)?;
+    crate::job_launch_custody::migrate_node(&tx)?;
     tx.execute_batch(crate::blobs::SCHEMA)?;
     tx.execute_batch(crate::models::SCHEMA)?;
+    tx.execute_batch(crate::side_angel::SCHEMA)?;
     tx.execute_batch(crate::advice::SCHEMA)?;
+    tx.execute_batch(crate::state_view::ADVISOR_HISTORY_INDEX)?;
     tx.execute_batch(crate::topology::SCHEMA)?;
     tx.execute_batch(crate::agent_tools_legacy::SCHEMA)?;
     tx.execute_batch(crate::hillclimb::SCHEMA)?;
@@ -101,10 +109,13 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::mcp_bridge::SCHEMA)?;
     // Migration step `mcp_run_v1` (lane:mcprun, SYN-6466): `mcp_host_calls.op` admits `run`.
     crate::mcp_bridge::migrate_run_op(&tx)?;
+    // Migration step `mcp_events_v1`: per-run deduplication index for `mcp.event` facts.
+    tx.execute_batch(crate::mcp_bridge::events::SCHEMA)?;
     // Migration step `mcp_integ_v1` (lane:mcpinteg, SYN-6466): the turn's journaled MCP server line.
     tx.execute_batch(crate::mcp_bridge::servers_line::SCHEMA)?;
     // Migration step `step_inbox_v1` (lane:steerstep, SYN-6469): step-boundary inbox deliveries.
     tx.execute_batch(crate::step_inbox::SCHEMA)?;
+    tx.execute_batch(crate::step_steering::SCHEMA)?;
     // Migration step `step_context_v1` (owner, 2026-12-11): each step's context plan.
     tx.execute_batch(crate::step_context::SCHEMA)?;
     tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)

@@ -2,6 +2,7 @@
 
 pub(crate) mod file_authority;
 mod store;
+pub(crate) mod supersede; // 07B replaced proposals
 
 use self::file_authority::{ApplyFailure, FileLookup, FileWitness, Prepared};
 use self::store::{FileEffect, append_change};
@@ -46,6 +47,9 @@ pub(crate) enum DeliveryReceipt {
     },
     Denied {
         seq: u64,
+        /// The newer proposal that had already replaced this one: the deny changed nothing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaced_by: Option<String>,
     },
     Unknown {
         seq: u64,
@@ -64,6 +68,9 @@ pub(crate) fn approve<'a>(
         effect.digest == digest,
         DomainRefusalCode::ApprovalDigestConflict.required(Some(run), "effect_digest_matches")
     );
+    if crate::plugin_revocation::invalidated(transaction, run, id)? {
+        return Err(crate::plugin_revocation::refusal(run));
+    }
     ensure!(
         effect.state != Effect::Denied,
         DomainRefusalCode::ApprovalDenied.required(Some(run), "effect_allows_approval")
@@ -90,7 +97,7 @@ pub(crate) fn approve_yolo(
         effect.state != Effect::Denied,
         DomainRefusalCode::ApprovalDenied.required(Some(run), "effect_allows_approval")
     );
-    if effect.state == Effect::Proposed {
+    if effect.state == Effect::Proposed && effect.action != crate::files::Action::PluginRead {
         store::append_yolo_approve(transaction, &effect)?;
     }
     Ok(())
@@ -128,7 +135,7 @@ pub(crate) fn read_only_command_approved(connection: &Connection, run: &str, id:
 #[cfg(not(feature = "public-edition"))]
 pub(crate) fn approve_granted(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
     let effect = FileEffect::read(transaction, run, id)?;
-    if effect.state != Effect::Proposed || effect.action == crate::files::Action::WorkspaceCompare {
+    if effect.state != Effect::Proposed || matches!(effect.action, crate::files::Action::WorkspaceCompare | crate::files::Action::PluginRead) {
         return Ok(false);
     }
     store::append_policy_approve(transaction, &effect, crate::approval_grants::GRANT_ACTOR)?;
@@ -150,6 +157,9 @@ pub(crate) fn deny(
         effect.digest == digest,
         DomainRefusalCode::ApprovalDigestConflict.required(Some(run), "effect_digest_matches")
     );
+    if crate::plugin_revocation::invalidated(transaction, run, id)? {
+        return Err(crate::plugin_revocation::refusal(run));
+    }
     ensure!(
         matches!(
             effect.state,
@@ -157,15 +167,39 @@ pub(crate) fn deny(
         ),
         DomainRefusalCode::EffectAlreadyDispatched.required(Some(run), "effect_allows_denial")
     );
-    let cursor = if effect.state == Effect::Denied {
-        effect.cursor
+    let replacement = if effect.state == Effect::Proposed {
+        supersede::replaced_by(transaction, run, id)?
     } else {
-        append_change(transaction, &effect, &EffectChange::Deny, None)?
+        None
     };
-    let receipt = DeliveryReceipt::Denied { seq: cursor };
-    let wake =
-        crate::step_wake::settle_step_effect(transaction, run, id, crate::step_wake::StepVerdict::Denied)?;
+    let cursor = match (&effect.state, &replacement) {
+        (Effect::Denied, _) => effect.cursor,
+        (_, Some(replaced_by)) => store::append_superseded(transaction, &effect, replaced_by)?,
+        (_, None) => append_change(transaction, &effect, &EffectChange::Deny, None)?,
+    };
+    let replaced_by = match (&effect.state, replacement.clone()) {
+        (Effect::Denied, _) => supersede::superseded_by(transaction, run, id)?,
+        (_, replacement) => replacement,
+    };
+    let receipt = DeliveryReceipt::Denied { seq: cursor, replaced_by };
+    let verdict = match &replacement {
+        Some(replaced_by) => crate::step_wake::StepVerdict::Superseded { replaced_by },
+        None => crate::step_wake::StepVerdict::Denied,
+    };
+    let wake = crate::step_wake::settle_step_effect(transaction, run, id, verdict)?;
     Ok((receipt, wake))
+}
+
+/// The owner's revoke ends a still-undelivered read (proposed or approved, 10B): the record goes
+/// to the terminal phase with `effect.invalidated {reason, package, operation, actor:"owner"}`.
+/// Returns whether it was undelivered and is now closed.
+pub(crate) fn invalidate(transaction: &Transaction, run: &str, id: &str, reason: &str, package: &str) -> Result<bool> {
+    let effect = FileEffect::read(transaction, run, id)?;
+    if !matches!(effect.state, Effect::Proposed | Effect::Approved) {
+        return Ok(false);
+    }
+    store::append_invalidated(transaction, &effect, reason, package)?;
+    Ok(true)
 }
 
 pub fn deny_for_run_cancel(
@@ -242,7 +276,9 @@ impl DeliveryFailure {
         let code = if refusal.is_some() { ToolRefusalCode::ResearchEffectRefused } else { effect_refusal_code(error) };
         let file_revision_conflict = error
             .downcast_ref::<Refusal>()
-            .filter(|refusal| refusal.code == RefusalCode::Domain(DomainRefusalCode::TargetRevisionConflict))
+            .filter(|refusal| matches!(refusal.code, RefusalCode::Domain(
+                DomainRefusalCode::TargetRevisionConflict | DomainRefusalCode::PluginGrantRevoked
+            )))
             .cloned()
             .map(Box::new);
         Self { detail: error.to_string(), code, refusal, file_revision_conflict }
@@ -295,6 +331,10 @@ pub(crate) fn execute(
     notify_commit: &impl Fn(),
 ) -> Result<Step> {
     let mut effect = FileEffect::read(connection, run, id)?;
+    if effect.action == crate::files::Action::PluginRead {
+        // 10B: a revoked read is terminal in the store; any apply gets the revoke's own refusal.
+        refuse_invalidated(connection, run, id, notify_commit)?;
+    }
     match effect.state {
         Effect::Succeeded { .. } | Effect::Refused { .. } => {
             return render_result(&effect).map(Step::Settled);
@@ -310,6 +350,9 @@ pub(crate) fn execute(
     }
     if effect.action == crate::files::Action::HillclimbLaunch {
         crate::research_actions::require_unique_launch(connection, run, id, &effect.body)?;
+    }
+    if effect.action == crate::files::Action::PluginRead {
+        require_plugin_approval(connection, &effect)?;
     }
     let now = observation_time()?;
     if let Effect::Claimed { lease_until } = effect.state
@@ -349,6 +392,53 @@ pub(crate) fn execute(
 
     effect = FileEffect::read(connection, run, id)?;
     Pending::new(connection, effect, Probe::Dispatch).map(|pending| Step::Perform(Box::new(pending)))
+}
+
+/// qha43: a read whose plugin access the owner revoked (`effect.invalidated`) is never
+/// claimed or dispatched. Core's call settles with the same `plugin_grant_revoked` refusal the
+/// admission check gives, and nothing is written to the effect.
+fn refuse_invalidated(connection: &mut Connection, run: &str, id: &str, notify_commit: &impl Fn()) -> Result<()> {
+    if !crate::plugin_revocation::invalidated(connection, run, id)? {
+        return Ok(());
+    }
+    let error = crate::plugin_revocation::refusal(run);
+    let transaction = connection.transaction()?;
+    let wake = crate::step_wake::settle_step_effect(
+        &transaction, run, id, crate::step_wake::StepVerdict::Refused(effect_refusal_code(&error), None),
+    )?;
+    transaction.commit()?;
+    notify_commit();
+    if let Some(wake) = wake {
+        wake.wake();
+    }
+    Err(error)
+}
+
+fn require_plugin_approval(connection: &Connection, effect: &FileEffect) -> Result<()> {
+    let approved: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM effect_delivery AS delivery
+            JOIN turns AS turn ON turn.run=delivery.run AND turn.id=delivery.turn AND turn.role='core'
+            JOIN events ON events.run=delivery.run AND events.seq>delivery.origin_seq
+            JOIN fact_metadata AS decision ON decision.run=events.run AND decision.seq=events.seq
+            WHERE delivery.run=?1 AND delivery.id=?2 AND events.kind='effect.approved'
+              AND decision.turn=delivery.turn
+              AND json_extract(decision.actor, '$.kind')='owner'
+              AND json_extract(decision.subject, '$.kind')='effect'
+              AND json_extract(decision.subject, '$.id')=delivery.id
+              AND json_extract(events.payload, '$.effect')=delivery.id
+              AND json_extract(events.payload, '$.digest')=?3
+              AND json_extract(events.payload, '$.op_id')=delivery.operation
+              AND json_extract(events.payload, '$.actor')='local_owner'
+        )",
+        params![effect.run, effect.id, effect.digest],
+        |row| row.get(0),
+    )?;
+    ensure!(approved, DomainRefusalCode::ApprovalRequired.required(Some(&effect.run), "exact_owner_plugin_approval"));
+    let body: crate::core_plugin::Body = serde_json::from_str(&effect.body)?;
+    let workspace: String = connection.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0))?;
+    ensure!(body.workspace == workspace, DomainRefusalCode::InvalidTarget.required(Some(&effect.run), "plugin_workspace_matches"));
+    Ok(())
 }
 
 impl Pending {
@@ -411,8 +501,11 @@ impl Pending {
         if effect.action == crate::files::Action::McpCall {
             return self.dispatch_mcp(commit); // lane:mcpbridge
         }
+        if effect.action == crate::files::Action::PluginRead {
+            return self.dispatch_read(crate::core_plugin::deliver(&effect.run, &effect.body), commit);
+        }
         if effect.action == crate::files::Action::ReadExternal {
-            return self.dispatch_external_read(commit);
+            return self.dispatch_read(crate::tool_registry::deliver_external_read(&effect.body), commit);
         }
         if effect.action.is_journal() {
             // The change stages inside the settling transaction (`Settlement::commit`).
@@ -539,8 +632,7 @@ impl Pending {
         Ok(self.current())
     }
 
-    fn dispatch_external_read(&self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
-        let result = crate::tool_registry::deliver_external_read(&self.prior.body);
+    fn dispatch_read(&self, result: Result<Box<RawValue>>, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
         let (outcome, output, failure) = match &result {
             Ok(output) => (DispatchOutcome::Succeeded, Some(output.clone()), None),
             Err(error) => (
@@ -561,7 +653,7 @@ impl Pending {
     }
 
     fn reconcile(self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
-        if self.prior.action == crate::files::Action::McpCall {
+        if matches!(self.prior.action, crate::files::Action::McpCall | crate::files::Action::PluginRead) {
             // lane:mcpbridge: the host keeps no receipt to look up, so the write stays in doubt.
             commit(Checkpoint::LookedUp(self.settlement(Outcome::Lookup(LookupOutcome::Pending), None, None)))?;
             return Ok(self.current());

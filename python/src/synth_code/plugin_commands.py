@@ -18,6 +18,7 @@ from synth_code_plugins._sdk.backend_environment import (
     PUBLIC_PACKS,
     bundled_backend,
     ensure_environment,
+    plugin_envs_root,
     verified_environment,
 )
 from synth_code_plugins._sdk.backend_process import BackendRefused, invoke_backend
@@ -261,7 +262,7 @@ def temper_launch_access(state: Path, workspace: Path, values: dict) -> tuple[Pa
 
 
 def prepare_launch(pack, verb, effect, research_operation, values, state, permissions, *,
-                   hillclimb_preflight, inspect_image=None, resolve=None, issue=None):
+                   hillclimb_preflight, inspect_image=None, resolve=None, issue=None, before_mint=None):
     """Docker, local checks, Hillclimb's own $0 dry run, then (last) the grant: ``(grant, docker)``.
 
     Minting reserves the card's cap for up to an hour, so every check that can refuse
@@ -280,6 +281,8 @@ def prepare_launch(pack, verb, effect, research_operation, values, state, permis
             raise BackendRefused(
                 "hillclimb_preflight_refused", "preflight", refused.cause, refused.detail
             ) from refused
+    if before_mint is not None:
+        before_mint()
     grant = scoped_launch_grant(pack, verb, effect, research_operation, values, state, issue=issue)
     return grant, docker
 
@@ -332,9 +335,21 @@ def parsers(sub):
     download.add_argument("pack")
     download.add_argument("--commit", required=True, help="Exact commit from the Synth release lock")
     download.add_argument("--sha256", required=True, help="SHA-256 from the Synth release lock")
+    list_cmd = actions.add_parser("list", help="List all plugins from the unified registry")
+    list_cmd.set_defaults(pack=None)
+    list_cmd.add_argument("--origin", choices=("built_in", "user", "project", "session", "community"))
+    list_cmd.add_argument("--edition", dest="edition_scope", choices=("public", "development"))
+    list_cmd.add_argument("--experimental", action="store_true", default=None)
+    inspect_cmd = actions.add_parser("inspect", help="Inspect one plugin package, capabilities, permissions and activity")
+    inspect_cmd.add_argument("pack")
+    perms_cmd = actions.add_parser("permissions", help="Inspect declared and effective permissions for a plugin")
+    perms_cmd.add_argument("pack")
+    activity_cmd = actions.add_parser("activity", help="Inspect observed runtime and approval activity")
+    activity_cmd.add_argument("pack", nargs="?", default=None)
+    activity_cmd.add_argument("--limit", type=int, default=50)
     for action in ("enable", "disable", "undo", "status", "call"):
         command = actions.add_parser(action)
-        command.add_argument("pack", choices=PUBLIC_PACKS + INLINE_APPROVAL_PACKS)
+        command.add_argument("pack")
         if action == "call":
             command.add_argument("verb")
             command.add_argument("--arguments", default="{}")
@@ -359,7 +374,7 @@ _UNDO_PREFIX = _SETTING_PREFIX + "undo-"
 _DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
 
 
-def _scan_setting_events(client, pack):
+def _scan_setting_events(client, pack, *, rows=None):
     """Scan journal events for authorized committed settings and pending enable candidates."""
     # The marker file is only the native effect destination. Authority comes
     # from the committed proposal and its successful delivery in this run.
@@ -372,7 +387,7 @@ def _scan_setting_events(client, pack):
     terminal = set()
     committed = []
     committed_order = 0
-    for order, row in enumerate(events(client), start=1):
+    for order, row in enumerate(events(client) if rows is None else rows, start=1):
         payload = row["payload"]
         effect = payload.get("effect")
         if not isinstance(effect, str) or not effect.startswith(_SETTING_PREFIX):
@@ -406,7 +421,7 @@ def _scan_setting_events(client, pack):
             if effect in owner_proposals or effect in approved_core:
                 committed.append(effect)
                 committed_order = order
-        elif kind in ("effect.denied", "effect.refused") or (
+        elif kind in ("effect.denied", "effect.superseded", "effect.refused") or (
             kind == "effect.reconciled" and payload.get("result") == "refused"
         ):
             terminal.add(effect)
@@ -739,7 +754,13 @@ def run_runtime(client, workspace, *, runtime_action, pack, endpoint=None,
     if runtime_action == "show":
         return registry.show(scope, pack, digest)
     if runtime_action == "revoke":
-        return registry.revoke(scope, pack, digest)
+        from .plugin_revocation_notice import notify_access_revoked
+
+        revoked = registry.revoke(scope, pack, digest)
+        notice = notify_access_revoked(client, pack)
+        if notice.warning is not None:
+            return {**revoked, "warning": notice.warning.line, "warning_code": notice.warning.code}
+        return {**revoked, "invalidated_effects": list(notice.invalidated)}
     if runtime_action != "register":
         raise BackendRefused("plugin_request_invalid", "runtime", "runtime_action")
     source = None
@@ -845,9 +866,55 @@ def inline_pack_status(client, pack, *, previous=None):
     if previous is None:
         previous = _latest(client, pack)
     setting = json.loads(previous["content"]) if previous else {}
-    enabled = setting == {"pack": pack, "enabled": True, "digest": digest}
+    enabled = ((previous or {}).get("action") != "enable_pack"
+               and setting == {"pack": pack, "enabled": True, "digest": digest})
     return {"pack": pack, "enabled": enabled,
             "status": "active" if enabled else "approval_required", "digest": digest}
+
+
+class InlineApproval:
+    """One owner grant for an already installed, in-process adapter and one run."""
+
+    def __init__(self, client, pack):
+        from synth_code_plugins._sdk.backend_environment import inline_pack
+
+        if client.viewer is not None:
+            raise BackendRefused("plugin_not_allowed", "source", "owner_required")
+        self.client, self.run, self.pack = client, client.run, pack
+        self.installed = inline_pack(pack)
+        self.cursor = 0
+        self.effect = self._approved_effect()
+        self.require_current()
+
+    def _approved_effect(self):
+        def rows():
+            for row in events(self.client):
+                self.cursor = row["seq"]
+                yield row
+
+        committed, *_ = _scan_setting_events(self.client, self.pack, rows=rows())
+        if committed:
+            setting = _setting(self.client, self.pack, committed[-1])
+            if (setting.get("action") != "enable_pack" and json.loads(setting["content"]) ==
+                    {"pack": self.pack, "enabled": True, "digest": self.installed.digest}):
+                return committed[-1]
+        raise BackendRefused("plugin_disabled", "source", "approved_enable_required")
+
+    def require_current(self):
+        """Read only new events between frames. Even re-enabling the same bytes needs a new feed."""
+        if self.client.viewer is not None or self.client.run != self.run or self.effect is None:
+            raise BackendRefused("plugin_disabled", "source", "approval_changed")
+        original, self.effect = self.effect, None
+        self.installed.require_current()
+        for row in events(self.client, after=self.cursor):
+            self.cursor = row["seq"]
+            if row["kind"] in ("effect.succeeded", "effect.reconciled") and str(
+                row["payload"].get("effect", "")
+            ).startswith(_SETTING_PREFIX):
+                if self._approved_effect() != original:
+                    raise BackendRefused("plugin_disabled", "source", "approval_changed")
+                break
+        self.effect = original
 
 
 def _inline_pack_action(client, pack, action, *, verb, arguments):
@@ -855,16 +922,17 @@ def _inline_pack_action(client, pack, action, *, verb, arguments):
     scan = _scan_setting_events(client, pack)
     committed, order, candidates, _, terminal = scan
     previous = _setting(client, pack, committed[-1]) if committed else None
-    status = inline_pack_status(client, pack, previous=previous)
     name = f"synth-plugin-{pack}.json"
+    if action == "disable":
+        # Revoking a recorded grant must also work after an upgrade or removal.
+        if previous and json.loads(previous["content"]).get("enabled") is True:
+            return _propose(client, name, {"pack": pack, "enabled": False}, previous)
+        return {"pack": pack, "enabled": False, "status": "disabled"}
+    status = inline_pack_status(client, pack, previous=previous)
     if action == "status":
         return status
     if action == "undo":
         return _undo(client, pack, previous)
-    if action == "disable":
-        if status["enabled"]:
-            return _propose(client, name, {"pack": pack, "enabled": False}, previous)
-        return status
     if action == "enable":
         if status["enabled"]:
             return status
@@ -886,8 +954,93 @@ def _inline_pack_action(client, pack, action, *, verb, arguments):
             raise ValueError
     except (TypeError, ValueError, RecursionError) as error:
         raise BackendRefused("plugin_request_invalid", "validate", "declared_schema") from error
+    approval = InlineApproval(client, pack)
     adapter = packs(include={pack})[pack]
-    return adapter.manage(client, verb, values["source"]).result
+    approval.require_current()
+    result = adapter.manage(client, verb, values["source"]).result
+    approval.require_current()
+    return result
+
+
+def _status_from_registry(client, workspace, pack):
+    """Project CLI `plugins status` from the unified registry while preserving legacy pack shapes."""
+    from . import plugin_registry
+
+    ctx = plugin_registry.RegistryContext(workspace=workspace, client=client)
+    try:
+        inspected = plugin_registry.inspect_plugin(ctx, pack)
+    except plugin_registry.PluginRegistryError as error:
+        raise BackendRefused(error.code, error.stage, error.cause, error.detail) from error
+    record = inspected.plugin
+    if pack in INLINE_APPROVAL_PACKS:
+        if client.viewer is not None:
+            raise BackendRefused("plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required")
+        if record.last_error is not None and not record.present:
+            raise BackendRefused(
+                record.last_error.code, record.last_error.stage, record.last_error.cause, record.last_error.detail
+            )
+        return {
+            "pack": pack,
+            "enabled": record.enabled,
+            "status": "active" if record.enabled else "approval_required",
+            "digest": record.identity.revision,
+        }
+    if pack in PUBLIC_PACKS:
+        if client.viewer is not None:
+            raise BackendRefused("plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required")
+        if (
+            record.last_error is not None
+            and record.eligibility is plugin_registry.EligibilityState.UNVERIFIED
+            and record.last_error.code.startswith("preference_")
+        ):
+            raise BackendRefused(record.last_error.code, record.last_error.stage, record.last_error.cause)
+        if not record.enabled:
+            if record.readiness is plugin_registry.ReadinessState.AWAITING_APPROVAL and record.refusal_reason == "approval_required":
+                return {"pack": pack, "enabled": False, "status": "approval_required"}
+            return {"pack": pack, "enabled": False}
+        if record.activation_preference is plugin_registry.ActivationPreference.DEFAULT_ON:
+            payload = {
+                "pack": pack,
+                "enabled": True,
+                "activation": "default_on",
+                "status": "active" if record.ready else "awaiting_environment",
+            }
+            if record.ready and record.identity.revision:
+                payload["environment"] = record.identity.revision
+            if "seal_error" in record.owner_metadata:
+                payload["error"] = dict(record.owner_metadata["seal_error"])
+            return payload
+        return {
+            "pack": pack,
+            "enabled": record.ready,
+            "status": "active" if record.ready else "awaiting_environment",
+        }
+    return {"pack": pack, **record.to_dict(agent_facing=ctx.is_agent_facing)}
+
+
+def _registry_query(client, workspace, plugin_action, pack, *, origin=None, edition_scope=None, experimental=None, limit=50):
+    from . import plugin_registry
+
+    ctx = plugin_registry.RegistryContext(workspace=workspace, client=client)
+    try:
+        if plugin_action == "list":
+            return plugin_registry.list_plugins(
+                ctx,
+                origin=plugin_registry.PluginOrigin(origin) if origin else None,
+                edition_scope=plugin_registry.EditionScope(edition_scope) if edition_scope else None,
+                experimental=experimental,
+            ).to_dict()
+        if plugin_action == "inspect":
+            return plugin_registry.inspect_plugin(ctx, pack).to_dict()
+        if plugin_action == "permissions":
+            return plugin_registry.plugin_permissions(ctx, pack).to_dict()
+        if plugin_action == "activity":
+            return plugin_registry.plugin_activity(ctx, pack, limit=limit).to_dict()
+    except (plugin_registry.PluginRegistryError, ValueError) as error:
+        if isinstance(error, plugin_registry.PluginRegistryError):
+            raise BackendRefused(error.code, error.stage, error.cause, error.detail) from error
+        raise BackendRefused("plugin_request_invalid", "registry", str(error)) from error
+    raise BackendRefused("plugin_request_invalid", "registry", str(plugin_action))
 
 
 def run(
@@ -895,7 +1048,7 @@ def run(
     workspace,
     *,
     plugin_action,
-    pack,
+    pack=None,
     verb=None,
     arguments="{}",
     effect=None,
@@ -907,7 +1060,22 @@ def run(
     research_operation=None,
     research_run_id=None,
     task_dir=None,
+    origin=None,
+    edition_scope=None,
+    experimental=None,
+    limit=50,
 ):
+    if plugin_action in ("list", "inspect", "permissions", "activity"):
+        return _registry_query(
+            client,
+            workspace,
+            plugin_action,
+            pack,
+            origin=origin,
+            edition_scope=edition_scope,
+            experimental=experimental,
+            limit=limit,
+        )
     if plugin_action == "runtime":
         return run_runtime(
             client,
@@ -918,6 +1086,14 @@ def run(
             credential_file=credential_file,
             effect=effect,
         )
+    if plugin_action == "status":
+        if pack in PUBLIC_PACKS or pack in INLINE_APPROVAL_PACKS:
+            if client.viewer is not None:
+                raise BackendRefused(
+                    "plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required"
+                )
+            client.send("start")
+        return _status_from_registry(client, workspace, pack)
     if pack in INLINE_APPROVAL_PACKS and client.viewer is None:
         return _inline_pack_action(client, pack, plugin_action, verb=verb, arguments=arguments)
     if pack not in PUBLIC_PACKS or client.viewer is not None:
@@ -940,7 +1116,7 @@ def run(
     except SideAgentsPreferenceError as error:
         raise BackendRefused(error.code, "activate", error.detail) from error
     root = Path.home() / ".synth-code" / "plugins"
-    envs_root = root / "envs"
+    envs_root = plugin_envs_root()
     if plugin_action == "stage-harbor":
         if not enabled:
             raise BackendRefused("plugin_disabled", "stage-harbor", "approved_enable_required")
@@ -1000,8 +1176,8 @@ def run(
             }
         ensure_environment(backend, envs_root)
         return {"pack": pack, "enabled": True, "environment": backend.digest}
-    env = root / "envs" / backend.digest
-    if not verified_environment(backend, root / "envs"):
+    env = envs_root / backend.digest
+    if not verified_environment(backend, envs_root):
         raise BackendRefused("plugin_backend_absent", "dispatch", "environment_missing")
     declared = (
         next((v for v in backend.manifest.tool.verbs if v.id == verb), None)
@@ -1046,6 +1222,8 @@ def run(
         "context": {"state_dir": str(state), "effect_id": None},
     }
     receipt_path = None
+    launch_fence = None
+    already_claimed = False
     scoped_grant = None
     docker = None
     build_lane = None
@@ -1119,10 +1297,17 @@ def run(
             if research_run_id is None or (pack, verb) != ("hillclimb", "launch") or approved != expected:
                 raise BackendRefused("plugin_approval_invalid", "dispatch", "exact_research_intent")
             request["context"]["reserved_run_id"] = research_run_id
-            # Only this approved paid launch gets a credential (a fresh Shoal session
-            # capped at the card's cost_usd_max) and Docker. Checks run first and the
-            # mint last, all before the claim, so a refusal here is definite and strands
-            # no reservation. A retry of an already-claimed effect mints nothing.
+            # GEPA must still have the activation the owner saw. Reserve its
+            # effect exclusively after dry-run checks and before minting.
+            if values["algorithm"] == "gepa":
+                from synth_code_plugins.hillclimb.approval import LaunchFence
+
+                if not committed:
+                    raise BackendRefused("plugin_disabled", "launch", "explicit_activation_required")
+                launch_fence = LaunchFence(effect, research_operation, committed[-1], backend.digest,
+                                           tuple(intent["permissions"]), approved)
+                launch_fence.check(client, envs_root)
+            # A retry of an already-claimed effect mints nothing.
             if not (root / "claims" / scope / effect).exists():
                 ar = values["algorithm"] in _AR_ALGORITHMS
                 if values["algorithm"] == "ar-swarm":
@@ -1165,10 +1350,18 @@ def run(
 
                     require_image(access, ar_admission["image_tag"], ar_admission["image_digest"])
 
+                def reserve_gepa():
+                    nonlocal already_claimed
+                    if launch_fence is not None:
+                        launch_fence.check(client, envs_root)
+                        launch_fence.claim(root / "claims" / scope)
+                        already_claimed = True
+
                 scoped_grant, docker = prepare_launch(
                     pack, verb, effect, research_operation, values, state,
                     backend.manifest.permissions, hillclimb_preflight=preflight,
                     inspect_image=check_ar_image if ar else None,
+                    **({"before_mint": reserve_gepa} if launch_fence is not None else {}),
                 )
         if not read_only:
             request["context"]["effect_id"] = effect
@@ -1178,7 +1371,8 @@ def run(
         claims.mkdir(mode=0o700, parents=True, exist_ok=True)
         receipt_path = claims / (effect + ".json")
         try:
-            (claims / effect).touch(mode=0o600, exist_ok=False)
+            if not already_claimed:
+                (claims / effect).touch(mode=0o600, exist_ok=False)
         except FileExistsError as error:
             if receipt_path.is_file():
                 return json.loads(receipt_path.read_text())
@@ -1190,6 +1384,8 @@ def run(
                     "plugin_call_in_doubt", "dispatch", "effect_already_claimed"
                 ) from error
     def invoke(phase=None, operation_result=None):
+        if launch_fence is not None:
+            launch_fence.check(client, envs_root)
         return invoke_backend(
             env / "bin/python",
             (env / "bin/python").resolve().parent.parent,
@@ -1233,7 +1429,7 @@ def run(
             request["context"]["foreground"] = True
             result = hillclimb_ar_worker.launch(
                 root, scope, state, backend.digest, request, ar_admission,
-                scoped_grant=scoped_grant, docker=docker,
+                scoped_grant=scoped_grant, docker=docker, envs_root=envs_root,
             )
         else:
             result = invoke()

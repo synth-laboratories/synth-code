@@ -41,6 +41,7 @@ allow = ["delegate_subagents"]
 
 [temper.tools.sideagent]
 allow = [
+  "advisor_list", "advisor_read", "advisor_count", "advisor_ask_owner", # Also require a live pairing and pinned manifest.
   "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake", "finish_review",
   "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
   "set_workflow_status", "hide_monitor", "open_side_agent_panel",

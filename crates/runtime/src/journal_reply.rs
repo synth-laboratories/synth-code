@@ -62,6 +62,7 @@ command_reply! {
     TurnReservation(crate::roles::TurnReservation),
     ControlBatch(crate::turn_actor::ControlBatch),
     AdapterStarted(crate::turn_actor::AdapterStarted),
+    SideControls(crate::side_angel::ControlReceipt),
     Cancel(crate::turn_settlement::CancelReceipt),
     ProviderResumed(crate::turn_settlement::ProviderResumed),
     Steering(crate::turn_settlement::SteeringReceipt),

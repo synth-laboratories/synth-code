@@ -12,19 +12,83 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from .local_index_readonly import IndexExcerpt
+from .paired_comparison import ComparisonDecision, EvidenceCitation, canonical_sha256
+
 __all__ = (
+    "BUNDLE_SCHEMA",
     "CALLBACKS",
     "DROPPED_FIELDS",
     "Receipt",
     "ReceiptError",
     "ReceiptRecorder",
+    "RedactedReceiptBundle",
     "UpstreamIdentity",
+    "build_redacted_receipt_bundle",
     "receipt_from_event",
+    "redact_receipt_payload",
 )
+
+BUNDLE_SCHEMA = "synth-code.gepa-ai-redacted-receipts.v1"
+_SENSITIVE_FIELDS = frozenset(
+    {
+        "api_key",
+        "x_api_key",
+        "authorization",
+        "proxy_authorization",
+        "access_token",
+        "auth_token",
+        "refresh_token",
+        "bearer_token",
+        "api_token",
+        "x_auth_token",
+        "x_access_token",
+        "token",
+        "secret",
+        "client_secret",
+        "api_secret",
+        "password",
+        "passwd",
+        "private_key",
+        "cookie",
+        "set_cookie",
+        "credential",
+        "credentials",
+        "env",
+        "environ",
+        "environment",
+        "environment_variables",
+        "env_vars",
+        "env_values",
+        "environment_values",
+        "process_env",
+    }
+)
+_SECRET_VALUE_RE = re.compile(
+    "(?:"
+    + "|".join(
+        (
+            r"sk-(?:proj-|ant-api\d+-|svcacct-)?[A-Za-z0-9_-]{12,}",
+            r"(?:gh[pousr]_|github_pat_|glpat-|hf_)[A-Za-z0-9_-]{16,}",
+            "x-access" + r"-token:[^@\s]+",
+            r"(?i:\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*)",
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+            r"(?i:/(?:home|users)/[^\s/\"'<>]+|/root/[^\s/\"'<>]+)",
+        )
+    )
+    + ")"
+)
+
+
+def _is_sensitive_field(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    return normalized in _SENSITIVE_FIELDS
 
 
 class Callback(StrEnum):
@@ -131,12 +195,15 @@ def receipt_from_event(cursor: int, callback: Callback, event: dict[str, Any]) -
     pinned: dict[str, Any] = {}
     dropped = []
     for key, value in event.items():
-        if key in DROPPED_FIELDS:
+        if key in DROPPED_FIELDS or _is_sensitive_field(key):
             dropped.append(key)
         elif key == "exception":
-            pinned[key] = {"type": type(value).__name__, "message": str(value)}
+            pinned[key] = {
+                "type": type(value).__name__,
+                "message": redact_receipt_payload(str(value)),
+            }
         else:
-            pinned[key] = _json_value(value, key)
+            pinned[key] = redact_receipt_payload(_json_value(value, key))
     receipt = Receipt(cursor, callback, pinned, tuple(sorted(dropped)))
     json.dumps(receipt.as_json(), allow_nan=False)
     return receipt
@@ -172,3 +239,178 @@ class ReceiptRecorder:
         except ValueError:
             raise AttributeError(name) from None
         return lambda event: self._record(callback, event)
+
+
+def redact_receipt_payload(value: Any) -> Any:
+    """Recursively drop engine/path/auth/env fields and redact inline secret values."""
+    if isinstance(value, str):
+        return _SECRET_VALUE_RE.sub("[REDACTED]", value)
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if key in DROPPED_FIELDS or _is_sensitive_field(key):
+                continue
+            cleaned[key] = redact_receipt_payload(item)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [redact_receipt_payload(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class RedactedReceiptBundle:
+    """Tamper-evident, redacted gepa-ai receipt bundle with verified ledger & comparison citations."""
+
+    schema: str
+    run_id: str
+    upstream: UpstreamIdentity | None
+    receipts: tuple[dict[str, Any], ...]
+    citations: tuple[EvidenceCitation, ...]
+    decision: dict[str, Any] | None
+    bundle_sha256: str
+
+    def _unsigned_json(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "upstream": None if self.upstream is None else self.upstream.as_json(),
+            "receipts": list(self.receipts),
+            "citations": [citation.to_dict() for citation in self.citations],
+            "decision": self.decision,
+        }
+
+    def as_json(self) -> dict[str, Any]:
+        payload = self._unsigned_json()
+        payload["bundle_sha256"] = self.bundle_sha256
+        return payload
+
+    @classmethod
+    def from_json(cls, raw: object) -> RedactedReceiptBundle:
+        if not isinstance(raw, Mapping) or raw.get("schema") != BUNDLE_SCHEMA:
+            raise ReceiptError("receipt_bundle_schema")
+        run_id = raw.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ReceiptError("receipt_bundle_run_id")
+        raw_upstream = raw.get("upstream")
+        upstream = (
+            None
+            if raw_upstream is None
+            else UpstreamIdentity(
+                package=str(raw_upstream["package"]),
+                version=str(raw_upstream["version"]),
+                commit=str(raw_upstream["commit"]),
+                source=str(raw_upstream["source"]),
+            )
+        )
+        raw_receipts = raw.get("receipts")
+        raw_citations = raw.get("citations")
+        if not isinstance(raw_receipts, list) or not isinstance(raw_citations, list):
+            raise ReceiptError("receipt_bundle_shape")
+        citations = tuple(EvidenceCitation.from_dict(item) for item in raw_citations)
+        bundle_sha256 = raw.get("bundle_sha256")
+        if not isinstance(bundle_sha256, str):
+            raise ReceiptError("receipt_bundle_sha256")
+        bundle = cls(
+            schema=BUNDLE_SCHEMA,
+            run_id=run_id,
+            upstream=upstream,
+            receipts=tuple(raw_receipts),
+            citations=citations,
+            decision=raw.get("decision"),
+            bundle_sha256=bundle_sha256,
+        )
+        expected = canonical_sha256(bundle._unsigned_json())
+        if bundle.bundle_sha256 != expected:
+            raise ReceiptError("receipt_bundle_sha256_mismatch")
+        return bundle
+
+
+def build_redacted_receipt_bundle(
+    run_id: str,
+    receipts: Sequence[Receipt],
+    *,
+    upstream: UpstreamIdentity | None = None,
+    decision: ComparisonDecision | None = None,
+    ledger_excerpts: Sequence[IndexExcerpt] = (),
+    extra_citations: Sequence[EvidenceCitation] = (),
+) -> RedactedReceiptBundle:
+    """Build a redacted, digest-signed receipt bundle with exact ledger & comparison citations."""
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ReceiptError("receipt_bundle_run_id")
+
+    ordered: list[dict[str, Any]] = []
+    expected_cursor: int | None = None
+    for receipt in receipts:
+        if expected_cursor is not None and receipt.cursor <= expected_cursor:
+            raise ReceiptError("receipt_cursor_order")
+        expected_cursor = receipt.cursor
+        redacted_event = redact_receipt_payload(receipt.event)
+        ordered.append(
+            {
+                "cursor": receipt.cursor,
+                "callback": receipt.callback.value,
+                "event": redacted_event,
+                "dropped": list(receipt.dropped),
+            }
+        )
+
+    citations: list[EvidenceCitation] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(citation: EvidenceCitation) -> None:
+        key = (citation.role, citation.locator, citation.content_sha256)
+        if key not in seen:
+            seen.add(key)
+            citations.append(citation)
+
+    decision_summary: dict[str, Any] | None = None
+    if decision is not None:
+        verified = ComparisonDecision.from_dict(decision.to_dict())
+        for citation in verified.citations:
+            _add(citation)
+        decision_summary = {
+            "schema": verified.schema,
+            "decision": verified.decision.value,
+            "rationale": redact_receipt_payload(verified.rationale),
+            "baseline_run_id": verified.baseline_run_id,
+            "candidate_run_id": verified.candidate_run_id,
+            "split": verified.split,
+            "mean_delta": verified.mean_delta,
+            "scored_pairs": verified.scored_pairs,
+            "regressed_count": verified.regressed_count,
+            "first_failing_case": (
+                None if verified.first_failing_case is None else verified.first_failing_case.to_dict()
+            ),
+            "decision_sha256": verified.decision_sha256,
+        }
+
+    for excerpt in ledger_excerpts:
+        _add(
+            EvidenceCitation(
+                role="ledger_excerpt",
+                locator=excerpt.locator,
+                content_sha256=excerpt.content_sha256,
+            )
+        )
+    for citation in extra_citations:
+        _add(citation)
+
+    unsigned = {
+        "schema": BUNDLE_SCHEMA,
+        "run_id": run_id,
+        "upstream": None if upstream is None else upstream.as_json(),
+        "receipts": ordered,
+        "citations": [citation.to_dict() for citation in citations],
+        "decision": decision_summary,
+    }
+    json.dumps(unsigned, sort_keys=True, allow_nan=False)
+    return RedactedReceiptBundle(
+        schema=BUNDLE_SCHEMA,
+        run_id=run_id,
+        upstream=upstream,
+        receipts=tuple(ordered),
+        citations=tuple(citations),
+        decision=decision_summary,
+        bundle_sha256=canonical_sha256(unsigned),
+    )

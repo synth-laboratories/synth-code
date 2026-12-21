@@ -57,8 +57,19 @@ def check_runtime_identity(state: Path, status: dict, expected: str) -> None:
         raise RuntimeIdentityMismatch(state, expected, actual)
 
 
-def connect(client, target, profile):
+def connect_runtime(client, target):
+    """Reach the pinned workspace daemon without creating or configuring a run."""
     target = target.resolve(strict=True)
+    state = client.state.resolve()
+    if state.is_relative_to(target) or target.is_relative_to(state):
+        raise Rejected(
+            "overlapping_roots",
+            refusal={
+                "code": "overlapping_roots",
+                "detail": "The workspace and private runtime state must be separate directories.",
+                "hint": "Open a project directory with --workspace or choose a separate --state.",
+            },
+        )
     client.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     expected_runtime = expected_runtime_sha256(client.state)
 
@@ -69,9 +80,12 @@ def connect(client, target, profile):
         check_runtime_identity(client.state, status, expected_runtime)
 
     def spawn():
+        from .rex_protocol import scrub_osc7577_env
+
         with (client.state / "daemon.log").open("ab") as log:
             return subprocess.Popen(
                 [*daemon_command(), client.state, target],
+                env=scrub_osc7577_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
@@ -83,6 +97,12 @@ def connect(client, target, profile):
     except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
         # A reset means the runtime exited idle (SYN-6658) as this client connected.
         _await_daemon(spawn, describe, client.state)
+
+
+def connect(client, target, profile, *, require_capability=None):
+    connect_runtime(client, target)
+    if require_capability and require_capability not in client.capabilities:
+        raise ValueError("incompatible_runtime")
     client.send("start")
     if client.send("snapshot")["profile"] is None:
         configure_new_run(client, profile)
@@ -316,3 +336,129 @@ def revise(client, kind, scope, key, expected, text, operation=None, cause=1):
 def latest(client, scope, key):
     rows = client.send("documents", scope=scope, id=key)
     return rows[0] if rows else None
+
+
+def project_id_for(workspace: Path | str) -> str:
+    """Return the canonical project namespace ID for ``workspace``."""
+    from .provider_runtime_hooks import workspace_project_id
+
+    return workspace_project_id(workspace)
+
+
+def resolve_project_model_context(
+    *,
+    workspace: Path | str | None = None,
+    project_id: str | None = None,
+    preference_store_path: Path | str | None = None,
+    recall_store_path: Path | str | None = None,
+    recall_sources: tuple[str, ...] = ("owner", "local"),
+    recall_task_tags: tuple[str, ...] = (),
+    recall_query: str = "",
+    recall_version_tag: str = "",
+    recall_policy_hash: str = "default",
+    recall_max_bytes: int | None = None,
+    recall_max_tokens: int | None = None,
+    request: dict | None = None,
+):
+    """Freshly resolve project preferences and scoped memory recall for a session."""
+    from .provider_runtime_hooks import ProjectContextConfig, resolve_project_context
+
+    max_bytes = LIMITS.memory_index_bytes_max if recall_max_bytes is None else recall_max_bytes
+    max_tokens = max_bytes // 4 if recall_max_tokens is None else recall_max_tokens
+    config = ProjectContextConfig(
+        project_id=project_id,
+        workspace=None if workspace is None else Path(workspace),
+        preference_store_path=None if preference_store_path is None else Path(preference_store_path),
+        recall_store_path=None if recall_store_path is None else Path(recall_store_path),
+        recall_sources=recall_sources,
+        recall_task_tags=recall_task_tags,
+        recall_query=recall_query,
+        recall_version_tag=recall_version_tag,
+        recall_policy_hash=recall_policy_hash,
+        recall_max_bytes=max_bytes,
+        recall_max_tokens=max_tokens,
+    )
+    return resolve_project_context(config, request=request or {})
+
+
+def project_step_hooks(
+    *,
+    workspace: Path | str | None = None,
+    project_id: str | None = None,
+    preference_store_path: Path | str | None = None,
+    recall_store_path: Path | str | None = None,
+    recall_sources: tuple[str, ...] = ("owner", "local"),
+    recall_task_tags: tuple[str, ...] = (),
+    recall_query: str = "",
+    recall_version_tag: str = "",
+    recall_policy_hash: str = "default",
+    recall_max_bytes: int | None = None,
+    recall_max_tokens: int | None = None,
+):
+    """Create fresh per-session runtime hooks bound to one project's preferences and recall."""
+    from .provider_runtime_hooks import ProjectContextConfig, ProviderStepRuntimeHooks
+
+    max_bytes = LIMITS.memory_index_bytes_max if recall_max_bytes is None else recall_max_bytes
+    max_tokens = max_bytes // 4 if recall_max_tokens is None else recall_max_tokens
+    config = ProjectContextConfig(
+        project_id=project_id,
+        workspace=None if workspace is None else Path(workspace),
+        preference_store_path=None if preference_store_path is None else Path(preference_store_path),
+        recall_store_path=None if recall_store_path is None else Path(recall_store_path),
+        recall_sources=recall_sources,
+        recall_task_tags=recall_task_tags,
+        recall_query=recall_query,
+        recall_version_tag=recall_version_tag,
+        recall_policy_hash=recall_policy_hash,
+        recall_max_bytes=max_bytes,
+        recall_max_tokens=max_tokens,
+    )
+    return ProviderStepRuntimeHooks(project_context=config)
+
+
+def revoke_project_recall(
+    *,
+    workspace: Path | str | None = None,
+    project_id: str | None = None,
+    recall_store_path: Path | str | None = None,
+    entry_ids: tuple[str, ...] = (),
+    forget_optional: bool = False,
+) -> dict[str, object]:
+    """Revoke scoped memory recall for a project and invalidate derived recall caches immediately."""
+    from .budgeted_recall import BudgetedRecallStore
+
+    pid = (
+        project_id.strip()
+        if isinstance(project_id, str) and project_id.strip()
+        else (project_id_for(workspace) if workspace is not None else "")
+    )
+    if not pid or "\x00" in pid:
+        raise ValueError("revoke_project_recall requires a non-empty project_id or workspace")
+    if recall_store_path is None:
+        explicit = os.environ.get("SYNTH_CODE_HOME")
+        home = Path(explicit).expanduser() if explicit and explicit.strip() else Path.home() / ".synth-code"
+        path = home / "budgeted-recall.json"
+    else:
+        path = Path(recall_store_path)
+
+    store = BudgetedRecallStore(path)
+    revoked_entries: list[str] = []
+    for entry_id in entry_ids:
+        existing = store.get_entry(entry_id)
+        if existing is None or existing.workspace_id != pid:
+            continue
+        if forget_optional:
+            store.forget_optional(entry_id)
+        else:
+            store.withdraw(entry_id)
+        revoked_entries.append(entry_id)
+    store.set_workspace_opt_in(pid, False)
+    generation = store.bump_grant_generation(pid)
+    return {
+        "project_id": pid,
+        "recall_opt_in": False,
+        "grant_generation": generation,
+        "revoked_entries": revoked_entries,
+        "forgotten_optional": forget_optional,
+        "store_path": str(path),
+    }

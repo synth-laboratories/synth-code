@@ -192,6 +192,10 @@ struct StoredTool {
     touched: Vec<String>,
     #[serde(default)]
     inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     role: String,
 }
 
@@ -800,6 +804,8 @@ impl TurnFacts<'_> {
             omitted_lines: tool.omitted_lines,
             touched: tool.touched,
             inferred: tool.inferred,
+            replaced_by: tool.replaced_by,
+            path: tool.path,
             role: self.role.to_owned(),
         };
         self.append(kind.kind(), SubjectId::Tool(&tool_id), payload)
@@ -848,7 +854,7 @@ fn core_outcome(
     match outcome {
         AdapterToolOutcome::Completed => ToolOutcome::Succeeded,
         AdapterToolOutcome::Failed => ToolOutcome::Failed { exit_code },
-        AdapterToolOutcome::Declined | AdapterToolOutcome::Cancelled => ToolOutcome::Aborted {
+        AdapterToolOutcome::Declined | AdapterToolOutcome::Superseded | AdapterToolOutcome::Cancelled => ToolOutcome::Aborted {
             after_ms: elapsed,
             inferred,
         },

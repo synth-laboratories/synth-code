@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synth Econ Reader</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="katex.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="byline">
+        <a class="wordmark" href="./">Synth Econ</a>
+        <span id="visibility"></span>
+      </div>
+      <h1 id="question">Results</h1>
+      <nav id="tabs" aria-label="Workspace views" hidden>
+        <button data-view="research">Research</button>
+        <button data-view="proof">Proof &amp; Review</button>
+        <button data-view="learn">Learn &amp; Publish</button>
+      </nav>
+    </header>
+    <div id="error" role="alert" hidden></div>
+    <section id="view" aria-live="polite"></section>
+  </main>
+</body>
+</html>

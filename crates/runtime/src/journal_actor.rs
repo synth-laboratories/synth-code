@@ -253,6 +253,11 @@ fn write_loop(
     while let Some(message) = next.take().or_else(|| mailbox.blocking_recv()) {
         let before = db.total_changes();
         let mut announce = |db: &Connection, success: bool| {
+            // Turns a superseding proposal settled: wake them only once the proposal committed.
+            let superseded = crate::effect_delivery::supersede::take_wakes();
+            if success {
+                superseded.into_iter().for_each(crate::step_wake::WakeTurn::wake);
+            }
             if !success || db.total_changes() == before {
                 return;
             }

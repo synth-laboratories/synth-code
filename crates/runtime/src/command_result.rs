@@ -11,6 +11,7 @@
 //! no credentials by name, so known secret shapes (provider keys, tokens, JWTs, private keys,
 //! `*_KEY=`/`*TOKEN=`-style assignments) are masked by pattern before Core sees them.
 //! The full log stays in the job root (`<state>/research-effects/<operation>/output.log`).
+//! External research jobs publish through their registered source and use separate result custody.
 use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -30,10 +31,11 @@ use crate::{
 };
 
 pub(crate) const TOOL: &str = "command_result";
-pub(crate) const DESCRIPTION: &str = "Read what a command_run job left, by the job (operation id) or stream its started receipt named. Returns state (running, done, failed, timeout or cancelled), exit_status, signal and duration_ms, separate bounded stdout and stderr tails with secrets redacted, and a bounded terminal file manifest (path, exact bytes, sha256) under approved write paths. Check files.status for an incomplete or unavailable manifest. For a log page pass stream (stdout, stderr, or null for the default) and offset (0 first, then next_offset for the same stream). The output field contains the selected page. Without stream and offset, output is the stdout tail (combined output for older jobs). A failed command can include a recovery_hint alongside stderr. Call it after the receipt stream's monitor wakes you; running jobs return partial state.";
-pub(crate) const SCHEMA: &str = r#"{"type":"object","properties":{"job":{"type":"string"},"offset":{"type":["integer","null"],"minimum":0},"stream":{"enum":["stdout","stderr",null]}},"required":["job","offset","stream"],"additionalProperties":false}"#;
+pub(crate) const DESCRIPTION: &str = "Read the result of a command_run job in this run. Pass the job operation ID or stream from its started receipt. External research jobs report through their registered source facts. Returns state (running, done, failed, timeout or cancelled), exit_status, signal and duration_ms, separate bounded stdout and stderr tails with secrets redacted, and a bounded terminal file manifest (path, exact bytes, sha256) under approved write paths. Check files.status for an incomplete or unavailable manifest. For a log page pass stream (stdout, stderr, or null for the default) and offset (0 first, then next_offset for the same stream). The output field contains the selected page. Without stream and offset, output is the stdout tail (combined output for older jobs). A failed command can include a recovery_hint alongside stderr. Use only when the launch omitted a result, after a wake or for missing pages. Running jobs return partial state.";
+pub(crate) const SCHEMA: &str = r#"{"type":"object","properties":{"job":{"type":"string","description":"The job operation ID or stream from a command_run started receipt in this run."},"offset":{"type":["integer","null"],"minimum":0},"stream":{"enum":["stdout","stderr",null]}},"required":["job","offset","stream"],"additionalProperties":false}"#;
 
 const STAGE: &str = "result";
+const RESULT_SCOPE: &str = "command_result reads command_run jobs in this run. External research job results are reported in their registered source facts.";
 const JOB_SCHEMA: &str = "synth-code.command-job.v1";
 const JOB_BYTES_MAX: u64 = 1_048_576;
 /// One output page; a page ends at the last line break inside it when there is one.
@@ -457,14 +459,108 @@ pub(crate) fn page(path: &Path, offset: u64, finished: bool) -> Value {
 }
 
 /// `command_result`: core only (dispatch gates it).
-pub(crate) fn read(tx: &Transaction<'_>, run: &str, arguments: &str) -> Result<ToolDispatch> {
+/// A monitor may wait behind a running turn. Read settled facts at reservation,
+/// so a late wake sees results consumed after the monitor fired.
+pub(crate) fn resume_context(tx: &Transaction<'_>, run: &str, payload: &str) -> Result<Option<Value>> {
+    let wake: Value = serde_json::from_str(payload)?;
+    let monitor = &wake["trigger"]["monitor"]["monitor"];
+    let Some(stream) = monitor["source"]["stream"].as_str() else { return Ok(None) };
+    if monitor["source"]["type"] != "glyph" || !stream.starts_with(STREAM_PREFIX) {
+        return Ok(None);
+    }
+    let Ok((root, job)) = locate(tx, run, stream)? else { return Ok(None) };
+    let Some(exit) = read_exit(&root) else { return Ok(None) };
+    let mut summary = ending(Some(&exit));
+    summary["job"] = json!(job.operation);
+    // Page reads and earlier running states cannot establish delivery of a terminal result.
+    let read: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_step_calls c JOIN turns t ON t.run=c.run AND t.id=c.turn
+         WHERE c.run=?1 AND t.role='core' AND c.state='settled' AND (
+           (c.name='command_result' AND json_extract(c.arguments,'$.job') IN (?2,?3)
+             AND json_extract(c.arguments,'$.offset') IS NULL
+             AND json_extract(c.output,'$.output.state') IN ('done','failed','timeout','cancelled'))
+           OR (c.name='command_run' AND json_extract(c.output,'$.output.job')=?2
+             AND json_extract(c.output,'$.output.result.state') IN ('done','failed','timeout','cancelled'))))",
+        params![run, job.operation, stream], |r| r.get(0))?;
+    summary["already_read"] = json!(read);
+    let (last, latest): (Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT max(CASE WHEN json_extract(payload,'$.job')=?3 THEN seq END),max(seq)
+         FROM native_domain_events WHERE run=?1 AND kind=?2",
+        params![run, crate::surface::native::MEASUREMENT_GRADE, job.operation], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    summary["job_grade_seq"] = json!(last);
+    // This may be another job's result, for example a baseline before a timeout.
+    if let Some(seq) = latest {
+        summary["latest_run_progress"] = crate::grade_record::experiment_progress(tx, run, seq)?;
+    }
+    Ok(Some(summary))
+}
+
+/// Background jobs can finish without a later result request. Consume their
+/// private grade references on the terminal Glyph row even when Core moved on.
+/// The stream prompts a read of the authoritative exit record.
+pub(crate) fn record_finished_grades(
+    tx: &Transaction<'_>, run: &str, stream: &str, cause: i64,
+) -> Result<()> {
+    let Ok((root, job)) = locate(tx, run, stream)? else { return Ok(()) };
+    let Some(exit) = read_exit(&root) else { return Ok(()) };
+    attach_evaluator_grades(tx, run, cause, &root, &job, &exit, &mut ending(Some(&exit)))
+}
+
+// A script can exit with an error after its evaluator has committed valid grades.
+// In that case only the dedicated reference channel can recover those grades.
+fn attach_evaluator_grades(
+    tx: &Transaction<'_>, run: &str, cause: i64, root: &Path, job: &Job,
+    exit: &Exit, result: &mut Value,
+) -> Result<()> {
+    if exit.ending != "exited" || !exit.status.is_some_and(|status| status >= 0) {
+        return Ok(());
+    }
+    crate::grade_record::attach(tx, run, cause, root, &job.operation, exit.status == Some(0), result)
+}
+
+/// Only the model-facing settled call is enriched. The immutable launch receipt
+/// remains valid for reconciliation, and replay reads the original settled output.
+pub(crate) fn inline(tx: &Transaction<'_>, run: &str, cause: i64, started: &serde_json::value::RawValue) -> Result<String> {
+    let mut receipt: Value = serde_json::from_str(started.get())?;
+    let job = receipt["job"].as_str().ok_or_else(|| anyhow::anyhow!("missing command job"))?;
+    if let Ok((root, record)) = locate(tx, run, job)? {
+        if let Some(exit) = read_exit(&root) {
+            let mut result = result_tail(&root, &record, &exit);
+            attach_evaluator_grades(tx, run, cause, &root, &record, &exit, &mut result)?;
+            receipt["result"] = result;
+        }
+    }
+    Ok(crate::tool_registry::ToolOutput::Complete {
+        output: Some(serde_json::value::to_raw_value(&receipt)?),
+    }.encode())
+}
+
+fn result_tail(root: &Path, job: &Job, exit: &Exit) -> Value {
+    let mut result = ending(Some(exit));
+    let stdout = selected_stream(root, None);
+    let finished = log_final(Some(exit));
+    result["stdout"] = tail(&root.join(stdout.log()), finished);
+    result["stderr"] = tail(&root.join(Stream::Stderr.log()), finished);
+    result["files"] = files(Some(exit));
+    result["redaction"] = json!("patterns");
+    if let Some(hint) = recovery_hint(job, Some(exit), &result["stderr"]) {
+        result["recovery_hint"] = json!(hint);
+    }
+    result
+}
+
+pub(crate) fn read(tx: &Transaction<'_>, run: &str, cause: i64, arguments: &str) -> Result<ToolDispatch> {
     let Ok(args) = serde_json::from_str::<Args>(arguments) else {
         return Ok(refusal(ToolRefusalCode::ToolArgumentsInvalid, "command_result_arguments_invalid", "job".to_owned()));
     };
     let (root, job) = match locate(tx, run, &args.job)? {
         Ok(found) => found,
         Err(cause) => {
-            return Ok(refusal(ToolRefusalCode::CommandResultUnknownJob, "command_result_unknown_job", format!("{}: {cause}", args.job)));
+            return Ok(refusal(
+                ToolRefusalCode::CommandResultUnknownJob,
+                "command_result_unknown_job",
+                format!("{cause}. {RESULT_SCOPE}"),
+            ));
         }
     };
     let exit = read_exit(&root);
@@ -492,6 +588,11 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, arguments: &str) -> Result<T
         if let Some(hint) = recovery_hint(&job, exit.as_ref(), &reply["stderr"]) {
             reply["recovery_hint"] = json!(hint);
         }
+    }
+    if args.offset.is_none()
+        && let Some(exit) = exit.as_ref()
+    {
+        attach_evaluator_grades(tx, run, cause, &root, &job, exit, &mut reply)?;
     }
     reply["files"] = files(exit.as_ref());
     reply["redaction"] = json!("patterns");

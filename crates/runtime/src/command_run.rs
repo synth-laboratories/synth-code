@@ -54,7 +54,10 @@ pub(crate) const DESCRIPTION: &str = concat!(
     "When inspection needs shell filtering or aggregation, group related queries in one bounded ",
     "command and print the findings needed for the decision. For read-only inspection, ",
     "use writes=[] and network=off. ",
-    "Run one shell command as a confined background job. A read-only command (writes=[] and network=\"off\") starts at once with no approval card; any other command waits for the owner to approve its card. Pass exactly one of argv (program and arguments, no shell) or command (one /bin/sh -c string); the other is null. cwd is workspace-relative (\".\" for the root). timeout_seconds is at most 1800. The workspace is read-only outside the paths listed in writes. See the writes field for outputs that must start absent. network is \"off\" unless the command itself must reach the network. The card shows each field and the owner approves exactly what it shows. Right after the started receipt, unless monitor_list already shows them, call monitor_create for `finished` and `failed` (`source: {\"type\":\"glyph\",\"stream\":\"<receipt stream>\"}`, `every: {\"type\":\"on_commit\"}`, `expires: {\"type\":\"after_fire\"}`, `retention: \"run_scoped\"`) so you wake once when the command ends with its ending (completed, command_timeout or command_cancelled), exit_status and duration_ms. Then call command_result with the receipt job for its output and the files it wrote. Example (a benchmark): {\"argv\":[\"zig\",\"build\",\"bench\",\"-Doptimize=ReleaseFast\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":600,\"writes\":[\"zig-out\",\".zig-cache\"],\"network\":\"off\"}. Record each measurement you read with grade_record.",
+    "Code Mode: argv=[\"synth-js\", source], command=null runs JavaScript with top-level await in the same sandbox (requires Node 18+). ",
+    "Use text(value), await tools.read(path), await tools.write(path,string), await tools.run([program,...args]) for checked stdout. ",
+    "Use cwd=. and include scratch in writes for store(key,jsonValue). load(key) reads saved run data. ",
+    "Run one shell command as a confined background job. A read-only command (writes=[] and network=\"off\") starts at once with no approval card; any other command waits for the owner to approve its card. Pass exactly one of argv (program and arguments, no shell) or command (one /bin/sh -c string); the other is null. cwd is workspace-relative (\".\" for the root). timeout_seconds is at most 1800. The workspace is read-only outside the paths listed in writes. See the writes field for outputs that must start absent. network is \"off\" unless the command itself must reach the network. The card shows each field and the owner approves exactly what it shows. Short jobs include result with redacted stdout, stderr and exit status. Use it directly. Call command_result only for a pending job or missing pages. Do not create monitors for completed work. Only if the job is still running and you need a later wake, use monitor_create for missing finished and failed conditions on the receipt Glyph stream (on_commit, after_fire, run_scoped). After a wake, fetch only unread results or missing pages. Check the ending (completed, command_timeout or command_cancelled), exit status, stderr and expected output before reporting success. Example (a benchmark): {\"argv\":[\"zig\",\"build\",\"bench\",\"-Doptimize=ReleaseFast\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":600,\"writes\":[\"zig-out\",\".zig-cache\"],\"network\":\"off\"}. Skip grade_record when the evaluator already records grades.",
 );
 
 pub(crate) const SCHEMA: &str = r#"{
@@ -69,6 +72,7 @@ pub(crate) const SCHEMA: &str = r#"{
             "items": {"type": "string"},
             "description": "Workspace-relative paths the command may write. On Linux, missing entries are created as directories before the command starts. When an output must not exist at startup, list its dedicated parent directory in writes and pass a fresh child path to the program. For example, with cwd=\".\" and writes=[\"results\"], pass results/run-1 as the output path. Leave the child out of writes."
         },
+        "advisor_message_seq": {"type": ["integer", "null"], "minimum": 1, "description": "Only when testing an accepted Advisor recommendation, cite its original message sequence on the evaluation command. Otherwise omit or pass null."},
         "network": {"type": "string", "enum": ["off", "on"]}
     },
     "required": ["argv", "command", "cwd", "timeout_seconds", "writes", "network"],
@@ -78,6 +82,8 @@ pub(crate) const SCHEMA: &str = r#"{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandArgs {
+    // Journal attribution only. Never pass this field through to the shell or approval grant.
+    advisor_message_seq: Option<i64>,
     argv: Option<Vec<String>>,
     command: Option<String>,
     cwd: String,
@@ -139,6 +145,9 @@ fn command(args: &CommandArgs) -> Result<Command, EffectRefusal> {
             if program.is_empty() || argv.len() > ARGV_ITEMS_MAX {
                 return Err(invalid("argv_shape"));
             }
+            if program == "synth-js" && (argv.len() != 2 || argv[1].trim().is_empty()) {
+                return Err(invalid("code_mode_source"));
+            }
             let chars: usize = argv.iter().map(String::len).sum();
             if chars > COMMAND_CHARS_MAX || argv.iter().any(|arg| arg.contains('\0')) {
                 return Err(invalid("argv_bytes"));
@@ -158,6 +167,9 @@ fn command(args: &CommandArgs) -> Result<Command, EffectRefusal> {
 /// The card this call pins, or the typed refusal the call gets before any card.
 pub(crate) fn validated(raw: &str) -> Result<CommandCard, EffectRefusal> {
     let args: CommandArgs = serde_json::from_str(raw).map_err(|error| invalid(format!("schema: {error}")))?;
+    if args.advisor_message_seq.is_some_and(|seq| seq <= 0) {
+        return Err(invalid("advisor_message_seq"));
+    }
     let command = command(&args)?;
     let cwd = match args.cwd.as_str() {
         "" | "." => ".".to_owned(),

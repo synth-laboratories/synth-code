@@ -286,7 +286,7 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
 
     ROOT is the dispatch's exclusive retained effect directory. ENVIRON is where ``env``
     credentials resolve (the daemon environment, passed explicitly). ENV_CACHE is where package
-    environments are cached (default: the pack backends' ``~/.synth-code/plugins/envs``).
+    environments are cached (default: the configured first-party plugin environment root).
     """
     if not _DIGEST.fullmatch(operation):
         raise _refuse("script_arguments_invalid", "operation")
@@ -340,12 +340,14 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
         "argv": argv,
     }
     (root / "job.json").write_text(json.dumps(job, separators=(",", ":")), encoding="utf-8")
+    from .rex_protocol import scrub_osc7577_env
+
     with (root / "worker.log").open("ab") as log:
         worker = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", _SUPERVISOR_BOOTSTRAP,
              *map(str, host_import_roots()), str(root)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root,
-            env={"LC_ALL": "C", **credentials}, start_new_session=True,
+            env=scrub_osc7577_env({"LC_ALL": "C", **credentials}), start_new_session=True,
         )
     # The runtime stays up while this worker lives and exit.json is absent (SYN-6658).
     pending = root / "worker.pid.tmp"

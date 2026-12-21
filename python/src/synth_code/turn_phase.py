@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 
 from .renderer_events import EventKind, RenderEvent
@@ -72,3 +72,16 @@ def turn_steerable(turn: str | None, timeline: Sequence[RenderEvent]) -> bool:
 def steering_target(turn: str | None, timeline: Sequence[RenderEvent]) -> str | None:
     """The `expected_turn_id` for a prompt sent now: the turn only while it is running and steerable."""
     return turn if turn_steerable(turn, timeline) else None
+
+
+OWNER_STEERING_NEXT_STEP = "next_provider_step"
+
+
+def owner_steering(payload: object) -> str | None:
+    """The explicit owner control is separate from automatic composer steering."""
+    if not isinstance(payload, Mapping) or payload.get("role") != "core":
+        return None
+    capabilities = payload.get("capabilities")
+    if isinstance(capabilities, Mapping) and capabilities.get("owner_steering") == OWNER_STEERING_NEXT_STEP:
+        return OWNER_STEERING_NEXT_STEP
+    return None

@@ -170,6 +170,46 @@ fn cohort(
     Ok(Cohort::measured(measured))
 }
 
+// Command grades carry scalar observations. Only paired evidence has a producer panel.
+fn measurement_review(
+    context: &str,
+    comparison: &measurements::Comparison,
+    typed: bool,
+    standards: Option<&crate::agent_tools::memory::ReviewStandards>,
+) -> Result<String> {
+    let values = serde_json::to_string(comparison)?;
+    let mut prompt = format!(
+        "{context} Committed command measurements for this review: {values}. \
+         Compare both candidates with the baseline on these seeds. Cite measurement sequences \
+         and job receipts. Report uncertainty and distinguish development gains from promotion. \
+         Check the experiment scope before recommending one feasible next test. When held-out \
+         evaluation is reserved for the verifier, leave it there. Never promote without held-out evidence. Development \
+         scores alone are insufficient. Avoid inferring causes from aggregate scores. \
+         Treat these as aggregate-only measurements unless a producer explicitly provides episode rows. \
+         Do not ask Core for unavailable breakdowns or more seeds. Use the current task and recent \
+         changes to propose one controlled edit that can be judged by the existing metric on the \
+         same inputs. Give a rejection criterion. Abstain if you cannot identify such a test."
+    );
+    if comparison.since_improvement >= 8 {
+        prompt.push_str(" The measured search has plateaued. Observations are baseline, latest and best edit. \
+            Challenge one assumption behind the current approach using the run goal and evidence. \
+            Offer a falsifiable alternative mechanism and an in-scope comparison on the same inputs. \
+            Treat prior_reviews as evidence only. Choose a different mechanism from those already proposed. \
+            Never assume an accepted test was executed. Avoid requesting new seeds or treating a tie as progress.");
+    }
+    if let Some(standard) = standards {
+        prompt.push_str(" Apply relevant approved standards from this snapshot: ");
+        prompt.push_str(&standard.snapshot);
+    }
+    prompt.push_str(if typed {
+        " Close with finish_review. Recommend one actionable change, use no_change if Core is \
+         already doing it, or abstain if evidence is insufficient."
+    } else {
+        " Send an actionable finding to Core with queue_to only if it changes the next step."
+    });
+    Ok(prompt)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn wake_delivery(
     tx: &Transaction,
@@ -184,6 +224,24 @@ pub fn wake_delivery(
     let woken: Wake = serde_json::from_str(payload).context("read scheduled advice wake")?;
     let typed = role == "advisor" && crate::agent_tools::side_tools(tx, run, role)?
         .iter().any(|tool| tool == "finish_review");
+    ensure!(
+        role == delivery::queued_role(tx, run, id)? && id == format!("wake-{}", woken.grade),
+        DomainRefusalCode::WakeIdentityConflict
+            .required(Some(run), "wake_turn_identity_matches")
+            .with_turn(id)
+    );
+    if let Some(comparison) = woken.measurements {
+        let standards = crate::agent_tools::memory::grade_standards(tx, run, id, role)?;
+        let mut prompt = measurement_review(context, &comparison, typed, standards.as_ref())?;
+        if typed {
+            let citations = serde_json::to_string(&comparison.citations(tx, run)?)?;
+            prompt.push_str(&format!(
+                " For these observations copy the matching finish_review evidence entries exactly: {citations}. \
+                 Preserve the producer source, sequence and receipt together."
+            ));
+        }
+        return Ok((prompt, None));
+    }
     // The decision-JSON instruction is the legacy anonymous actor's contract only. A
     // profile agent acts through its typed tools, described by its own profile docs
     // (§0.1); asking it for JSON made the live Advisor drop its steer (SYN-6469).
@@ -207,15 +265,6 @@ pub fn wake_delivery(
     } else {
         String::new()
     };
-    ensure!(
-        role == delivery::queued_role(tx, run, id)? && id == format!("wake-{}", woken.grade),
-        DomainRefusalCode::WakeIdentityConflict
-            .required(Some(run), "wake_turn_identity_matches")
-            .with_turn(id)
-    );
-    if let Some(comparison) = woken.measurements {
-        return Ok((format!("{context} Committed command measurements for this review: {}. Compare the two measured candidates with the baseline on the recorded seeds. Say whether either is ready for promotion, cite the measurement sequences and job receipts, and state which held-out evidence is missing.{ask}", serde_json::to_string(&comparison)?), None));
-    }
     if woken.intent.is_some() {
         ensure!(
             tx.query_row(
@@ -410,20 +459,12 @@ where
         |r| r.get::<_, String>(0),
     )?;
     if role != delivery::ADVICE_ROLE && result.reason.is_none() {
-        if role == "advisor" && crate::agent_tools::side_tools(tx, run, &role)?
-            .iter().any(|tool| tool == "finish_review")
-            && crate::review_handoff::mark_incomplete(tx, run, id, &role, seq)?
-        {
-            return jobs::complete::<()>(
-                tx, jobs::Queue::Advice, run, id, seq,
-                jobs::Completion::Failed {
-                    code: "advisor_review_incomplete",
-                    detail: "Advisor ended the grade review without a committed outcome",
-                    fault: (),
-                },
-            ).map(drop);
-        }
-        return settle_agent(tx, run, id, seq, result.last_message());
+        let incomplete = role == "advisor"
+            && crate::agent_tools::side_tools(tx, run, &role)?
+                .iter()
+                .any(|tool| tool == "finish_review")
+            && crate::review_handoff::mark_incomplete(tx, run, id, &role, seq)?;
+        return settle_agent(tx, run, id, seq, result.last_message(), incomplete);
     }
     let d = match parse_decision(result) {
         Ok(decision) => decision,
@@ -509,17 +550,23 @@ where
     Ok(())
 }
 
-/// A profile agent's advice turn (see [`agent_reply`]): its tools already acted, so a
-/// prose or tool-only reply completes the row, and the legacy decision JSON fails it
-/// with the typed [`agent_reply::UNROUTED_DECISION`] fault instead of a silent Done.
+/// Preserve the missing-handoff fact even for a legacy JSON reply. Report
+/// the specific routing failure so the operator can tell that Core never
+/// received the steer. Plain prose cannot substitute for a required review.
 fn settle_agent(
     tx: &Transaction,
     run: &str,
     id: &str,
     seq: i64,
     final_text: Option<&str>,
+    incomplete: bool,
 ) -> Result<()> {
     let completion = match agent_reply::classify(final_text) {
+        agent_reply::AgentReply::Acted if incomplete => jobs::Completion::Failed {
+            code: "advisor_review_incomplete",
+            detail: "Advisor ended the grade review without a committed outcome",
+            fault: (),
+        },
         agent_reply::AgentReply::Acted => jobs::Completion::Done,
         agent_reply::AgentReply::LegacyDecision(fields) => {
             let detail = fields.detail();
@@ -711,6 +758,30 @@ mod delivery_tests;
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn command_review_uses_job_evidence_and_respects_verifier_scope() -> Result<()> {
+        let rows = [("baseline", 1.0), ("a", 2.0), ("b", 3.0)];
+        let comparison = serde_json::from_value(json!({
+            "metric":"score", "higher_is_better":true, "seed_count":8,
+            "observations": rows.iter().enumerate().map(|(i, (candidate, value))|
+                json!({"candidate":candidate,"seq":i+1,"value":value,"job":format!("job-{i}")})
+            ).collect::<Vec<_>>()
+        }))?;
+        let standard = crate::agent_tools::memory::ReviewStandards {
+            snapshot: "retain coverage".to_owned(), empty: false,
+        };
+        for typed in [true, false] {
+            let prompt = measurement_review("development", &comparison, typed, Some(&standard))?;
+            for evidence in ["job-2", "retain coverage", "reserved for the verifier", "Never promote"] {
+                assert!(prompt.contains(evidence));
+            }
+            assert_eq!(prompt.contains("finish_review"), typed);
+            assert_eq!(prompt.contains("queue_to"), !typed);
+            assert!(!prompt.contains("glyph_summarize"));
+        }
+        Ok(())
+    }
 
     fn comparison_journal() -> Result<Connection> {
         let db = Connection::open_in_memory()?;

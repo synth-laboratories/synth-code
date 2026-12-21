@@ -116,6 +116,7 @@ struct Header {
 #[serde(rename_all = "snake_case")]
 enum GatewayOperation {
     Initialize,
+    MacPanelHost,
     Subscribe,
     #[serde(rename = "source.subscribe")]
     SourceSubscribe,
@@ -255,6 +256,27 @@ fn schema_error(error: serde_json::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_job_settlement_wire_refusal_omits_witness() -> Result<()> {
+        let witness = "sensitive-noncanonical-witness";
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "version": 2, "id": 3, "run": "code-launch",
+            "command": {
+                "op": "job.launch.settle", "job": "a".repeat(64),
+                "request_sha256": "b".repeat(64), "custody": witness,
+                "terminal": {"state": "failed", "exit_code": 7, "settled_at_ns": 42},
+            },
+        }))?;
+        let frame = parse(&raw);
+        assert_eq!(frame.id, Some(3));
+        let error = frame.request.err().ok_or_else(|| anyhow::anyhow!("malformed witness accepted"))?;
+        let refusal = error.downcast_ref::<Refusal>().ok_or_else(|| anyhow::anyhow!("schema refusal required"))?;
+        assert_eq!(refusal.failed_check, "request_schema");
+        assert!(!format!("{error:?}").contains(witness));
+        assert!(!serde_json::to_string(refusal)?.contains(witness));
+        Ok(())
+    }
 
     #[test]
     fn full_and_scoped_subscriptions_require_v2_and_keep_request_ids() -> Result<()> {

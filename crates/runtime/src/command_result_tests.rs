@@ -121,3 +121,34 @@ fn terminal_manifest_is_retained_even_for_failed_commands() {
     assert_eq!(files(Some(&failed))["reason"], "manifest_unavailable");
     assert_eq!(files(None)["reason"], "job_running");
 }
+
+
+#[test]
+fn registered_external_job_does_not_become_a_command_result() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE glyph_sources(run TEXT, stream TEXT, endpoint TEXT)")?;
+    let job = "a".repeat(64);
+    let stream = format!("job-{}", &job[..32]);
+    db.execute(
+        "INSERT INTO glyph_sources VALUES (?1, ?2, ?3)",
+        params!["test-run", stream, "/research-jobs/fixture/glyph"],
+    )?;
+    let tx = db.transaction()?;
+    for argument in [&job, &stream] {
+        let dispatch = read(
+            &tx,
+            "test-run",
+            0,
+            &json!({"job": argument, "offset": null, "stream": null}).to_string(),
+        )?;
+        let ToolDispatch::RefusedWith { code, refusal } = dispatch else {
+            anyhow::bail!("external research job entered command-result custody");
+        };
+        assert_eq!(code, ToolRefusalCode::CommandResultUnknownJob);
+        assert_eq!(refusal.code, "command_result_unknown_job");
+        assert_eq!(refusal.stage, "result");
+        assert!(refusal.cause.contains("command_run jobs in this run"));
+        assert!(refusal.cause.contains("registered source facts"));
+    }
+    Ok(())
+}

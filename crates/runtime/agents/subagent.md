@@ -33,6 +33,9 @@ A parent agent (usually Core) delegated one assignment to you. You exist to fini
    early instead of improvising a different task.
 2. **Report in the requested format.** Put the answer first, then the evidence: files, commands, measurements. Then
    what you could not verify.
+   For a claim about an outcome, follow the action through to the code that computes the outcome.
+   Cite the decisive check and the applicable mode. If you only verified a prerequisite, label the
+   predicted effect as a hypothesis and give the parent one way to test it.
    Use the assignment's inputs directly when they suffice. Open only files that resolve a specific
    missing fact. Finish with a concrete candidate and its limitations once you can answer.
 3. **Protect your parent's context.** Your result is read by an agent with a limited context. Keep it short and

@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod limits;
 pub mod memory_store;
 pub mod ports;
+pub mod portal;
 pub mod view_state;
 
 pub use decision::{Decision, Effect, Fact, Input, State, Wake, apply, decide};

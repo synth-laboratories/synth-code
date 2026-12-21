@@ -4,18 +4,22 @@ Synth Code sends no automatic client telemetry or crash reports. This page lists
 
 ## Synth hosts
 
-Synth Code contacts Synth hosts for sign-in, account checks, and Inkling turns.
+Synth Code contacts Synth hosts for sign-in, account checks, Inkling turns, and voluntary feedback you choose to send.
 
 | Host | Used for |
 | --- | --- |
-| `api.usesynth.ai` | Synth sign-in, account status, and balance |
+| `api.usesynth.ai` | Synth sign-in, account status, balance, and voluntary feedback |
 | `mcp.usesynth.ai` | Synth OAuth sign-in |
 | `shoal.usesynth.ai` | Inkling model inference |
 
 All three use HTTPS.
 
 Synth records a successful new Synth Code OAuth sign-in with your account ID,
-organization ID, time, and sign-in method.
+organization ID, time, and sign-in method. `/feedback MESSAGE` and
+`synth-code feedback MESSAGE` send only the text you enter, a report ID, the
+installed version, and your operating system (`macos`, `linux`, or `other`) to
+`https://api.usesynth.ai/v1/synth-code/feedback` when you are signed in to Synth.
+Reports contain no automatically attached transcripts, workspace files, or logs.
 
 ## ChatGPT / Codex subscription host
 

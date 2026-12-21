@@ -19,6 +19,7 @@ from .external_editor import EditorRunner, EditorStatus, curses_suspended, edit_
 from .history_search import CTRL_S, HistoryFileInvalid, HistorySearch, PromptHistory
 from .notify import DEFAULT_NOTIFY_MODE, Notifier, NotifyChange, notify_mode
 from .paste_blob import PASTE_BYTES_MAX, DraftBlobs, PastedTextUnreadable, PasteRefusal
+from .rex_protocol import scrub_osc7577_env
 from .view import COMPOSER_BYTES_MAX
 
 CTRL_G = 7
@@ -28,11 +29,12 @@ CTRL_G = 7
 class ComposerChange:
     draft: str
     status_line: str
+    editor_ran: bool = False
 
 
 def run_editor(argv: Sequence[str]) -> int:
     """Run the editor on the real tty; ``OSError`` (missing binary) propagates as typed."""
-    return subprocess.run(list(argv), check=False).returncode
+    return subprocess.run(list(argv), env=scrub_osc7577_env(), check=False).returncode
 
 
 def write_tty(payload: bytes) -> None:
@@ -113,9 +115,10 @@ class TerminalUx:
             suspend=lambda: self._suspend(self._screen, self._write),
             byte_limit=PASTE_BYTES_MAX,
         )
+        editor_ran = outcome.status is not EditorStatus.NO_EDITOR
         if outcome.status is not EditorStatus.EDITED:
-            return ComposerChange(draft, outcome.status_line())
+            return ComposerChange(draft, outcome.status_line(), editor_ran=editor_ran)
         collapsed = self._blobs.collapse(outcome.draft, COMPOSER_BYTES_MAX)
         if isinstance(collapsed, PasteRefusal):
-            return ComposerChange(draft, f"{collapsed.message} · draft kept")
-        return ComposerChange(collapsed, outcome.status_line())
+            return ComposerChange(draft, f"{collapsed.message} · draft kept", editor_ran=editor_ran)
+        return ComposerChange(collapsed, outcome.status_line(), editor_ran=editor_ran)

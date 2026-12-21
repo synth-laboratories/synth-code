@@ -10,7 +10,7 @@ from typing import Any
 
 from .agent_panels import AgentPanelView
 from .client import Client
-from .history_wire import steering_receipt
+from .history_wire import owner_steer_record, steering_receipt
 from .live_turns import LiveTurns
 from .model_picker import model_binding
 from .protocol import Event
@@ -49,6 +49,9 @@ class TerminalJournal:
         self.history_before: int | None = None
         self.inspected_event: Event | None = None
         self.earlier_history: Future | None = None
+        self._activity_revision = 0
+        self._activity_read: tuple[int, Future] | None = None
+        self._activity_shown: int | None = None
         self.event_request: tuple[int, Future] | None = None
         self.timeline: list[RenderEvent] = []
         self.workflow: dict[str, Any] | None = None
@@ -64,7 +67,7 @@ class TerminalJournal:
         self.delivery_gaps = 0
         self.last_gap_after: int | None = None
 
-    def update(self, status: str, steering_operation: str | None, surface_listener=lambda _: None) -> tuple[str, str]:
+    def update(self, status: str, steering_operation: tuple[str, str] | str | None, surface_listener=lambda _: None) -> tuple[str, str]:
         for raw in self.subscription.drain():
             decoded = decode_frame(raw)
             if isinstance(decoded, WireRefusal):
@@ -124,6 +127,44 @@ class TerminalJournal:
                 status = self._observe(frame["event"], status, steering_operation)
         return status, self.connection_status
 
+    def refresh_activity(self, submit) -> None:
+        """Read a committed next deadline after a wake. Never predict it from cadence."""
+        visible = (
+            self.panels.group == "side" and self.panels.detail
+            and self.client.viewer is None and self.connection is JournalConnection.LIVE
+        )
+        if not visible:
+            self._activity_shown = None
+            if self._activity_read is not None:
+                # Invalidate the in-flight result without issuing a second concurrent read.
+                revision, request = self._activity_read
+                if request.done():
+                    self._activity_read = None
+                elif revision >= 0:
+                    self._activity_read = -1, request
+            return
+        if self._activity_read is not None:
+            revision, request = self._activity_read
+            if not request.done():
+                return
+            self._activity_read = None
+            if revision == self._activity_revision:
+                self._activity_shown = revision
+                try:
+                    cursor, automation = request.result()
+                except JOURNAL_ERRORS as error:
+                    self.connection_status = f"Read agent activity · {error}"
+                    return
+                if cursor >= revision and automation is not None:
+                    self.panels.restore_automation(automation, [])
+                    self.live_revision += 1
+        if self._activity_shown != self._activity_revision:
+            self._activity_read = self._activity_revision, submit(self._read_activity)
+
+    def _read_activity(self):
+        state = self.client.send("owner_view")
+        return state["cursor"], state.get("automation")
+
     def _refuse(self, refusal: WireRefusal) -> str:
         """Show a refused frame as a timeline row; the stream continues past it."""
         if refusal.type is FrameType.LIVE:
@@ -146,7 +187,7 @@ class TerminalJournal:
         }))
         return refusal.label
 
-    def _seed(self, history, state, status: str, steering_operation: str | None) -> str:
+    def _seed(self, history, state, status: str, steering_operation: tuple[str, str] | str | None) -> str:
         self.history_at = history["cursor"]
         self.history_before = history.get("before")
         seeded = history_rows(history, state)
@@ -183,7 +224,24 @@ class TerminalJournal:
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
-        self.panels.restore_snapshot(self.profile, state.get("side_activity") or [])
+        self.panels.restore_snapshot(
+            self.profile, state.get("side_activity") or [], nodes=tuple(state.get("nodes") or ())
+        )
+        earlier = state.get("earlier", ())
+        for page in earlier:
+            self.prepend_history((page, {}))
+        # Pages arrive newest first. Retain only delivered messages by sequence.
+        messages = {
+            event["seq"]: event for page in (*earlier, history) for event in page["rows"]
+            if isinstance(event, dict) and event.get("kind") == "agent.message"
+            and type(event.get("seq")) is int
+            and isinstance(event.get("payload"), dict)
+        }
+        if messages:
+            self.panels.restore_handoffs([messages[seq] for seq in sorted(messages)])
+        if state.get("automation") is not None:
+            self.panels.restore_automation(state["automation"], history["rows"])
+        self._activity_revision = self.cursor
         for event in open_tools:
             self.panels.observe(event)
         for target in state["model_targets"]:
@@ -200,7 +258,15 @@ class TerminalJournal:
                 self.service_tiers[role, provider, model] = tier
         return status
 
-    def _observe(self, event: Event, status: str, steering_operation: str | None) -> str:
+    def _observe(self, event: Event, status: str, steering_operation: tuple[str, str] | str | None) -> str:
+        if (event.get("kind") in {"companion.changed", "advisor.question"} and self.client.viewer is None
+                and self.notification_floor is not None and event["seq"] > self.notification_floor
+                and "side_angel_v1" in getattr(self.client, "capabilities", ())):
+            try:
+                from .companion.terminal import alert
+                status = alert(self.client) or status
+            except (ImportError, ValueError, OSError, KeyError, EOFError, RuntimeError):
+                pass  # The owner can inspect the queued decision after recovery.
         typed = render_event(event)
         self.cursor = typed.sequence
         kind, payload = typed.kind, event["payload"]
@@ -228,6 +294,8 @@ class TerminalJournal:
             )
         self.live.observe(typed)
         self.panels.observe(event)
+        if event["kind"].startswith(("wake.", "monitor.", "agent_wakes.", "agent.profile.", "machine.")):
+            self._activity_revision = self.cursor
         if self.workflow is not None and "watch" in self.workflow:
             if typed_monitor:
                 durable_states = {
@@ -248,8 +316,27 @@ class TerminalJournal:
                 self.workflow["agents"] = agents
             else:
                 self._observe_monitor_node(typed)
-        if steering_receipt(event) and payload.get("operation") == steering_operation:
-            status = "Steering · " + payload["outcome"]
+        key = (event.get("turn"), payload.get("operation"))
+        matches_steering = (
+            key == steering_operation if isinstance(steering_operation, tuple)
+            else payload.get("operation") == steering_operation and steering_operation is not None
+        )
+        if matches_steering:
+            if (
+                kind is EventKind.INPUT_STEER_STEP_INCLUDED
+                and owner_steer_record(event) is not None
+            ):
+                status = "Steering · awaiting provider receipt"
+            elif event["kind"] == "core.steer.receipt" and steering_receipt(event):
+                status = "Steering · " + payload["outcome"]
+            elif (
+                kind in {
+                    EventKind.INPUT_STEERED, EventKind.INPUT_NOT_DELIVERED,
+                    EventKind.INPUT_QUARANTINED, EventKind.INPUT_WITHDRAWN,
+                }
+                and (record := owner_steer_record(event)) is not None
+            ):
+                status = "Steering · " + record.status.value.replace("_", " ")
         if kind == EventKind.CORE_PROFILE_ACTIVE:
             self.profile = payload["config"]
             self.profile_revision = payload["revision"]

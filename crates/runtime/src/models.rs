@@ -9,13 +9,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-const STANDARD_SERVICE_TIER: &str = "default";
+pub(crate) const STANDARD_SERVICE_TIER: &str = "default";
 pub(crate) const SIDE_AGENT_ROLES: &[&str] = &["advisor", "manager", "visualizer"];
-const SHOAL_MODELS: &[&str] = &[crate::step_receipt::STEP_MODEL];
-const CORE_SHOAL_MODELS: &[&str] = &[crate::step_receipt::STEP_MODEL, "ember-1.1"];
+const CHILDREN: &str = "@children";
+const SHOAL_MODELS: &[&str] = &[crate::step_receipt::STEP_MODEL, "ember-1.1"];
 pub(crate) const CHATGPT_SUBSCRIPTION_DEFAULT_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const CHATGPT_SUBSCRIPTION_MODELS: &[&str] = &[
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
     "gpt-6.1-terra",
     "gpt-6-luna",
     "gpt-5.4",
@@ -25,7 +26,10 @@ pub(crate) const CHATGPT_SUBSCRIPTION_MODELS: &[&str] = &[
 ];
 pub(crate) const CHATGPT_SUBSCRIPTION_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
-pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_overrides(
+pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS role_providers(
+    run TEXT REFERENCES runs, role TEXT NOT NULL, provider TEXT NOT NULL,
+    PRIMARY KEY(run,role));
+    CREATE TABLE IF NOT EXISTS model_overrides(
     run TEXT REFERENCES runs, role TEXT, provider TEXT, model TEXT,
     PRIMARY KEY(run,role,provider));
     CREATE TABLE IF NOT EXISTS model_efforts(
@@ -102,6 +106,26 @@ fn inherits_side_binding(db: &Connection, run: &str, role: &str) -> Result<bool>
     }))
 }
 
+fn child(db: &Connection, run: &str, role: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE run=? AND id=? AND json_extract(input,'$[1]')='subagent')",
+        params![run, role], |row| row.get(0),
+    )?)
+}
+
+fn provider_choice(db: &Connection, run: &str, role: &str, fallback: &'static str) -> Result<&'static str> {
+    let selected: Option<String> = db.query_row(
+        "SELECT provider FROM role_providers WHERE run=? AND role=?",
+        params![run, role], |row| row.get(0),
+    ).optional()?;
+    match selected.as_deref() {
+        Some("chatgpt-subscription") => Ok("chatgpt-subscription"),
+        Some("inkling-2-mini") => Ok("inkling-2-mini"),
+        Some(_) => anyhow::bail!("unknown stored provider"),
+        None => Ok(fallback),
+    }
+}
+
 impl Profile {
     pub fn assignment(
         &self,
@@ -119,9 +143,15 @@ impl Profile {
                 set.agents.iter().any(|agent| agent.enabled && agent.name == role)
             }) =>
             {
-                Ok((self.side.id(), String::new()))
+                Ok((provider_choice(db, run, role, self.side.id())?, String::new()))
             }
-            _ => crate::topology::assignment(db, run, role, self.core.id(), self.side.id()),
+            _ => {
+                let (base, goal) = crate::topology::assignment(db, run, role, self.core.id(), self.side.id())?;
+                let base = if child(db, run, role)? {
+                    provider_choice(db, run, CHILDREN, self.core.id())?
+                } else { base };
+                Ok((provider_choice(db, run, role, base)?, goal))
+            }
         }
     }
 }
@@ -144,16 +174,25 @@ pub(crate) enum SettingsOutcome {
     NoThread,
 }
 
+#[cfg(test)]
 pub fn set<'a>(
+    db: &mut Connection, run: &str, role: &'a str, provider: Provider,
+    model: Option<&'a str>, effort: Option<&str>,
+) -> Result<ModelReceipt<'a>> {
+    set_target(db, run, role, provider, model, effort, false)
+}
+
+pub fn set_target<'a>(
     db: &mut Connection,
     run: &str,
     role: &'a str,
     provider: Provider,
     model: Option<&'a str>,
     effort: Option<&str>,
+    bind_provider: bool,
 ) -> Result<ModelReceipt<'a>> {
     ensure!(
-        identifier(role) && role != "swarm-dispatch",
+        (identifier(role) || role == CHILDREN) && role != "swarm-dispatch",
         DomainRefusalCode::InvalidModelRole.required(Some(run), "model_role_supported")
     );
     ensure!(
@@ -176,10 +215,16 @@ pub fn set<'a>(
             DomainRefusalCode::ModelProfileRequired.required(Some(run), "active_profile_exists")
         })?;
     let profile: Profile = crate::role_migration::profile(&raw)?;
-    let (active_provider, _) = profile.assignment(&tx, run, role)?;
+    let active_provider = if role == CHILDREN {
+        provider_choice(&tx, run, role, profile.core.id())?
+    } else {
+        profile.assignment(&tx, run, role)?.0
+    };
     let provider_id = provider.id();
+    let independent = bind_provider && (role == CHILDREN || SIDE_AGENT_ROLES.contains(&role)
+        || child(&tx, run, role)?);
     ensure!(
-        provider_id == active_provider,
+        independent || provider_id == active_provider,
         DomainRefusalCode::ModelProviderMismatch.required(Some(run), "provider_matches_role")
     );
 
@@ -193,7 +238,21 @@ pub fn set<'a>(
         settings: SettingsOutcome::NoThread,
     };
     crate::settings_boundary::clear(&tx, run, role)?;
-    if previous.as_deref() == model && previous_effort.as_deref() == effort {
+    if independent {
+        if model.is_some() {
+            tx.execute("INSERT INTO role_providers VALUES(?,?,?) ON CONFLICT(run,role)
+                DO UPDATE SET provider=excluded.provider", params![run, role, provider_id])?;
+        } else {
+            ensure!(active_provider == provider_id, "provider changed before reset");
+            tx.execute("DELETE FROM role_providers WHERE run=? AND role=?", params![run, role])?;
+        }
+        tx.execute("DELETE FROM model_efforts WHERE run=? AND role=? AND provider<>?",
+            params![run, role, provider_id])?;
+        tx.execute("DELETE FROM model_overrides WHERE run=? AND role=? AND provider<>?",
+            params![run, role, provider_id])?;
+    }
+    if !independent && previous.as_deref() == model && previous_effort.as_deref() == effort {
+        ensure_core_model_eligible(&tx, run, role, provider_id, model)?;
         tx.commit()?;
         return Ok(receipt);
     }
@@ -201,6 +260,30 @@ pub fn set<'a>(
     tx.commit()?;
     receipt.seq = Some(seq);
     Ok(receipt)
+}
+
+fn ensure_core_model_eligible(
+    db: &Connection,
+    run: &str,
+    role: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<()> {
+    if role != "core" {
+        return Ok(());
+    }
+    let effective_model = match model {
+        Some(model) => Some(model),
+        // A historical reset can drain retired settings without selecting a live route.
+        None if provider == Provider::Retired.id() => None,
+        None => default_model(provider)?,
+    };
+    if let Some(model) = effective_model
+        && let Some(refusal) = crate::model_catalog::core_refusal(db, run, provider, model)?
+    {
+        return Err(refusal.into());
+    }
+    Ok(())
 }
 
 /// Make `model` and `effort` the role's live selection and journal the change.
@@ -212,6 +295,7 @@ pub(crate) fn write_selection(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<i64> {
+    ensure_core_model_eligible(tx, run, role, provider_id, model)?;
     let profile_seq: i64 = tx
         .query_row(
             "SELECT seq FROM profiles WHERE run=? ORDER BY seq DESC LIMIT 1",
@@ -327,7 +411,6 @@ fn validate(run: &str, role: &str, provider: Provider, model: &str) -> Result<()
 
 fn supported_model_ids(provider: &str, role: &str) -> &'static [&'static str] {
     match (provider, role) {
-        ("inkling-2-mini", "core") => CORE_SHOAL_MODELS,
         ("inkling-2-mini", _) => SHOAL_MODELS,
         ("chatgpt-subscription", _) => CHATGPT_SUBSCRIPTION_MODELS,
         _ => &[],
@@ -389,6 +472,15 @@ pub(crate) fn resolve_binding(
             scope: Some(scope),
         });
     }
+    if role != CHILDREN && !matches!(role, "core" | "side") && child(db, run, role)?
+        && let Some(model) = explicit(db, run, CHILDREN, provider)?
+    {
+        return Ok(ResolvedModelBinding {
+            model: Some(model),
+            effort: explicit_effort(db, run, CHILDREN, provider)?,
+            scope: None,
+        });
+    }
     if inherits_side_binding(db, run, role)?
         && let Some(model) = explicit(db, run, "side", provider)?
     {
@@ -405,6 +497,7 @@ pub(crate) fn resolve_binding(
     })
 }
 
+#[cfg(test)]
 pub fn reasoning_effort(
     db: &Connection,
     run: &str,
@@ -433,7 +526,7 @@ pub fn set_service_tier<'a>(
     tier: &'a str,
 ) -> Result<ServiceTierReceipt<'a>> {
     ensure!(
-        identifier(role) && role != "swarm-dispatch",
+        (identifier(role) || role == CHILDREN) && role != "swarm-dispatch",
         DomainRefusalCode::InvalidModelRole.required(Some(run), "model_role_supported")
     );
     ensure!(
@@ -448,13 +541,18 @@ pub fn set_service_tier<'a>(
     }
     let tx = db.transaction()?;
     let (_, profile) = crate::profiles::load_active(&tx, run)?;
-    let (active_provider, _) = profile.assignment(&tx, run, role)?;
+    let active_provider = if role == CHILDREN {
+        provider_choice(&tx, run, role, profile.core.id())?
+    } else {
+        profile.assignment(&tx, run, role)?.0
+    };
     let provider_id = provider.id();
     ensure!(
         active_provider == provider_id
             && selected(&tx, run, role, provider_id)?.as_deref() == Some(model),
         DomainRefusalCode::ServiceTierModelChanged.required(Some(run), "provider_and_model_match")
     );
+    ensure_core_model_eligible(&tx, run, role, provider_id, Some(model))?;
     let mut receipt = ServiceTierReceipt {
         role,
         provider,
@@ -565,9 +663,12 @@ pub(crate) struct ModelOverride {
 
 #[derive(Serialize)]
 pub(crate) struct ModelTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_refusal: Option<&'static str>,
     role: String,
     provider: &'static str,
     model: String,
+    supported_by_provider: BTreeMap<&'static str, &'static [&'static str]>,
     supported_model_ids: &'static [&'static str],
     service_tier: Option<String>,
     // Providers with configurable reasoning effort (chatgpt-subscription) carry their
@@ -591,7 +692,7 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
         "SELECT id FROM nodes WHERE run=? AND state=?
          AND json_extract(input,'$[1]') IN ('core','side_agent','subagent','swarm','workflow','worker') ORDER BY opened",
     )?;
-    let mut roles = vec!["core".to_owned(), "side".to_owned()];
+    let mut roles = vec!["core".to_owned(), "side".to_owned(), CHILDREN.to_owned()];
     if let Some(set) = crate::profile_agents::store::active(db, run)? {
         roles.extend(set.agents.into_iter().filter_map(|agent| {
             (agent.enabled && agent.role == crate::profile_agents::RoleClass::Side)
@@ -605,7 +706,9 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
     }
     let mut seen = std::collections::HashSet::new();
     for role in roles.into_iter().filter(|role| seen.insert(role.clone())) {
-        let (provider, _) = profile.assignment(db, run, &role)?;
+        let provider = if role == CHILDREN {
+            provider_choice(db, run, CHILDREN, profile.core.id())?
+        } else { profile.assignment(db, run, &role)?.0 };
         let override_model = explicit(db, run, &role, provider)?;
         let resolved = resolve_binding(db, run, &role, provider)?;
         let model = resolved.model.ok_or_else(|| {
@@ -613,9 +716,21 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
                 .required(Some(run), "model_target_exists")
         })?;
         let effort = (provider == "chatgpt-subscription").then_some(resolved.effort);
+        let dispatch_refusal = if role == "core" {
+            crate::model_catalog::core_refusal(db, run, provider, &model)?
+                .map(|refusal| refusal.failed_check)
+                .or_else(|| crate::core_eligibility::projected_refusal(provider, &model))
+        } else {
+            None
+        };
         snapshot.targets.push(ModelTarget {
+            dispatch_refusal,
             service_tier: service_tier(db, run, &role, provider, Some(&model))?,
             effort,
+            supported_by_provider: BTreeMap::from([
+                ("inkling-2-mini", SHOAL_MODELS),
+                ("chatgpt-subscription", CHATGPT_SUBSCRIPTION_MODELS),
+            ]),
             supported_model_ids: supported_model_ids(provider, &role),
             role: role.clone(),
             provider,
@@ -629,6 +744,8 @@ pub fn snapshot(db: &Connection, run: &str, profile: Option<&Profile>) -> Result
     }
     Ok(snapshot)
 }
+
+pub(crate) use crate::model_catalog::{catalog_inspect, catalog_list, catalog_select};
 
 #[cfg(test)]
 mod tests {
@@ -692,8 +809,17 @@ mod tests {
             assert_eq!(core_json.get("effort"), Some(&serde_json::json!("high")));
             assert_eq!(side_json.get("effort"), None);
             assert_eq!(core_json["supported_model_ids"], serde_json::json!(CHATGPT_SUBSCRIPTION_MODELS));
-            assert_eq!(side_json["supported_model_ids"], serde_json::json!(["inkling-2-mini"]));
-            assert!(validate(run, "side", Provider::Inkling, "ember-1.1").is_err());
+            validate(run, "core", Provider::ChatGptSubscription, "gpt-6.3-astra")?;
+            assert_eq!(side_json["supported_model_ids"], serde_json::json!(SHOAL_MODELS));
+            for role in ["core", CHILDREN, "child", "side", "advisor", "manager", "visualizer"] {
+                for model in SHOAL_MODELS {
+                    validate(run, role, Provider::Inkling, model)?;
+                }
+                for model in CHATGPT_SUBSCRIPTION_MODELS {
+                    validate(run, role, Provider::ChatGptSubscription, model)?;
+                }
+                assert!(validate(run, role, Provider::ChatGptSubscription, "unknown").is_err());
+            }
             assert!(validate(run, "core", Provider::Inkling, "muse-ember-1.1").is_err());
 
             let mut shoal_profile = serde_json::to_value(&profile)?;

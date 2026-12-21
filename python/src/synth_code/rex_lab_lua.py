@@ -747,7 +747,24 @@ class IsolatedRexHost:
             )
         self.endpoint = endpoint
         self.rex_bin = rex_bin
-        self._env = {k: v for k, v in os.environ.items() if k not in {"REX_SERVER", "REX_BLOCK"}}
+        self._env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"REX_SERVER", "REX_BLOCK", "OSC7577_TOKEN"}
+        }
+        self._capabilities: Any = None
+
+    def server_capabilities(self, *, refresh: bool = False):
+        from .rex_view import detect_rex_server_capabilities
+
+        if refresh or self._capabilities is None:
+            self._capabilities = detect_rex_server_capabilities(
+                server=self.endpoint,
+                rex_bin=self.rex_bin,
+                env=self._env,
+                timeout=_CLI_TIMEOUT_SECONDS,
+            )
+        return self._capabilities
 
     def _run(self, argv: Sequence[str], *, timeout_seconds: float, stage: str) -> dict[str, Any]:
         try:
@@ -799,7 +816,21 @@ class IsolatedRexHost:
         label: str | None = None,
         focus: bool = False,
         keep_open: bool = True,
+        operation_id: str | None = None,
+        run_id: str | None = None,
+        role: str | None = None,
+        target: str | None = None,
+        idempotency_key: str | None = None,
+        capabilities: Any = None,
+        max_attempts: int = 2,
     ) -> dict[str, Any]:
+        from .rex_view import (
+            build_new_split_payload,
+            compute_split_idempotency_key,
+            supports_idempotent_split,
+        )
+
+        # Validate all split inputs via the strict builder regardless of transport.
         argv = build_rex_split_argv(
             child_cmd,
             endpoint=self.endpoint,
@@ -812,6 +843,51 @@ class IsolatedRexHost:
             keep_open=keep_open,
             rex_bin=self.rex_bin,
         )
+        caps = self.server_capabilities() if capabilities is None else capabilities
+        if supports_idempotent_split(caps):
+            key = (
+                idempotency_key
+                if idempotency_key is not None
+                else compute_split_idempotency_key(
+                    operation_id=operation_id,
+                    run_id=run_id,
+                    anchor_block=anchor_block,
+                    role=role or label or direction,
+                    target=target
+                    if target is not None
+                    else json.dumps(list(child_cmd), separators=(",", ":")),
+                    session_id=session_id,
+                )
+            )
+            payload = build_new_split_payload(
+                anchor_block,
+                child_cmd,
+                direction=direction,
+                ratio=ratio,
+                label=label,
+                focus=focus,
+                keep_open=keep_open,
+                idempotency_key=key,
+            )
+            api_argv = [
+                self.rex_bin,
+                "--autostart=false",
+                "-S",
+                self.endpoint,
+                "api",
+                "call",
+                "-s",
+                session_id,
+                "session.new_split",
+                json.dumps(payload),
+            ]
+            attempts = max(1, min(LIMITS.rex_split_attempts_max, max_attempts))
+            for attempt in range(attempts):
+                try:
+                    return self._run(api_argv, timeout_seconds=_SPLIT_TIMEOUT_SECONDS, stage="split")
+                except RexLabRefused as error:
+                    if error.code not in {"rex_timeout_in_doubt", "rex_invalid_json"} or attempt + 1 >= attempts:
+                        raise
         return self._run(argv, timeout_seconds=_SPLIT_TIMEOUT_SECONDS, stage="split")
 
     def resize_pane(self, session_id: str, block_id: str, columns: int, rows: int = 24) -> dict[str, Any]:

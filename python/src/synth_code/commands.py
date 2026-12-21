@@ -106,6 +106,7 @@ class Action(Enum):
     PICKER = "picker"  # open the command's picker (model, service tier, permissions, providers)
     COMPACT = "compact"  # checkpoint under the draft's operation id
     TRIAL = "trial"  # start the public-evidence comparison when no command is pending
+    MANAGER = "manager"  # enter the separate Manager composer
 
 
 class AgentUiPolicy(Enum):

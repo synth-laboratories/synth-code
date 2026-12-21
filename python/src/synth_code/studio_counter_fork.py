@@ -366,10 +366,14 @@ def launch_counter_producer(client, workspace, source, panel, seed, checkpoint_c
     if find_spec("synth_containers") is not None:
         return run_counter_producer(client, workspace, source, panel, seed, checkpoint_count, target)
 
-    from synth_code_plugins._sdk.backend_environment import bundled_backend, verified_environment
+    from synth_code_plugins._sdk.backend_environment import (
+        bundled_backend,
+        plugin_envs_root,
+        verified_environment,
+    )
 
     backend = bundled_backend("containers")
-    envs = Path.home() / ".synth-code" / "plugins" / "envs"
+    envs = plugin_envs_root()
     if not verified_environment(backend, envs):
         raise ValueError("counter_producer_requires_approved_containers_environment")
     interpreter = envs / backend.digest / "bin" / "python"

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from subprocess import TimeoutExpired
 from threading import Lock
 
+from .client import Rejected
 from .limits import LIMITS
 
 MAX_FRAME = LIMITS.stdio_frame_bytes_max
@@ -25,6 +26,10 @@ def serve(client, source, sink):
                 command["op"], **{k: v for k, v in command.items() if k != "op"}
             )
             reply = {"ok": True, "result": result}
+        except Rejected as exc:
+            reply = {"ok": False, "error": str(exc)}
+            if isinstance(exc.refusal, dict):
+                reply["refusal"] = exc.refusal
         except (ValueError, TypeError, OSError, TimeoutExpired) as exc:
             reply = {"ok": False, "error": str(exc)}
         with lock:

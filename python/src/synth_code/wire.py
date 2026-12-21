@@ -16,6 +16,7 @@ from enum import StrEnum
 from typing import Any
 
 from .limits import LIMITS
+from .model_catalog_schema import CatalogFreshness, CatalogOrigin, CatalogUpdateReason
 from .transcript_frames import MessagePhase
 
 __all__ = [
@@ -66,6 +67,8 @@ class PanelOp(StrEnum):
     MOUNTED = "mounted"
     REVISED = "revised"
     RETIRED = "retired"
+    HIDDEN = "hidden"
+    SHOWN = "shown"
 
 
 class PanelBadge(StrEnum):
@@ -309,6 +312,16 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
         case "node.status" | "node.closed":
             ident(payload, "node", "payload.node")
             text(payload, "status", "payload.status", limit=IDENTIFIER_MAX)
+        case "input.steer_step_included":
+            ident(payload, "operation", "payload.operation")
+            turn = ident(payload, "turn", "payload.turn")
+            if turn != event.get("turn") or payload.get("delivery") != "turn_only":
+                raise WireError(WireFault.OUT_OF_RANGE, "payload.turn_or_delivery")
+            integer(payload, "step", "payload.step", low=1)
+            integer(payload, "requested_seq", "payload.requested_seq", low=1)
+            digest = text(payload, "request_digest", "payload.request_digest", limit=64)
+            if len(digest) != 64 or not all(character in "0123456789abcdef" for character in digest):
+                raise WireError(WireFault.OUT_OF_RANGE, "payload.request_digest")
         case "input.withdrawn":
             # Queue path (input_queue.rs append_status): {id, target, status, steering};
             # `/steer` path (turn_steering.rs disposition): {id, status, operation, outcome, delivery}.
@@ -343,6 +356,14 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             choice(payload, "level", "payload.level", NoticeLevel)
         case "tool.approval_pending":
             ident(payload, "effect_id", "payload.effect_id")
+        case "turn.awaiting_wake":
+            # awaiting_wake.rs: {step, pending: [node, …]}; Core's turn ended on its delegation.
+            integer(payload, "step", "payload.step", low=0)
+            pending = _get(payload, "pending", "payload.pending")
+            if not isinstance(pending, list) or not pending:
+                raise WireError(WireFault.WRONG_TYPE, "payload.pending")
+            for index, node in enumerate(pending):
+                ident({"node": node}, "node", f"payload.pending[{index}]")
         case "wake.fired":
             # wakes.rs fire: {key, role, trigger: {deadline: {at_ms}} | {signal: {kind, seq}}, observed_at}.
             ident(payload, "key", "payload.key")
@@ -406,6 +427,45 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             # step_steering.rs SteerRefused: {turn, operation, code, requeued_as?}.
             text(payload, "code", "payload.code", limit=IDENTIFIER_MAX)
             opt_text(payload, "requeued_as", "payload.requeued_as")
+        case "mcp.event":
+            # mcp_bridge/events.rs EventFact: {server, event_id, kind, method, ...}.
+            ident(payload, "server", "payload.server")
+            ident(payload, "event_id", "payload.event_id")
+            text(payload, "kind", "payload.kind", limit=IDENTIFIER_MAX)
+            text(payload, "method", "payload.method", limit=IDENTIFIER_MAX)
+            opt_text(payload, "event_name", "payload.event_name", limit=IDENTIFIER_MAX)
+            opt_text(payload, "subscription_id", "payload.subscription_id", limit=IDENTIFIER_MAX)
+            opt_text(payload, "cursor", "payload.cursor", limit=None)
+            opt_text(payload, "resource_uri", "payload.resource_uri", limit=None)
+            opt_text(payload, "level", "payload.level")
+            opt_text(payload, "summary", "payload.summary", limit=None)
+            opt_integer(payload, "observed_at", "payload.observed_at", low=0)
+        case "model/updated":
+            # SUB-611: scoped catalog update notification (model_catalog.py / model_catalog.rs).
+            ident(payload, "schema_version", "payload.schema_version")
+            scope = obj(payload, "scope", "payload.scope")
+            for field in ("provider", "account", "workspace", "session", "role"):
+                opt_text(scope, field, f"payload.scope.{field}")
+            ident(payload, "revision", "payload.revision")
+            opt_text(payload, "previous_revision", "payload.previous_revision")
+            choice(payload, "freshness", "payload.freshness", CatalogFreshness)
+            choice(payload, "origin", "payload.origin", CatalogOrigin)
+            ident(payload, "observed_at", "payload.observed_at")
+            timestamp(payload, "observed_at", "payload.observed_at")
+            timestamp(payload, "expires_at", "payload.expires_at")
+            choice(payload, "reason", "payload.reason", CatalogUpdateReason)
+            for list_field in ("added", "removed", "changed"):
+                entries = payload.get(list_field)
+                if entries is None:
+                    continue
+                if not isinstance(entries, list):
+                    raise WireError(WireFault.WRONG_TYPE, f"payload.{list_field}")
+                for idx, entry in enumerate(entries):
+                    entry_path = f"payload.{list_field}.{idx}"
+                    if not isinstance(entry, Mapping):
+                        raise WireError(WireFault.WRONG_TYPE, entry_path)
+                    ident(entry, "provider_id", f"{entry_path}.provider_id")
+                    ident(entry, "model_id", f"{entry_path}.model_id")
 
 
 def _event(body: Mapping[str, Any]) -> None:

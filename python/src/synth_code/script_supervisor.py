@@ -39,6 +39,7 @@ from synth_glyph import Writer
 
 from .glyph_progress import GLYPH_DIR_ENV, OUTPUT_DIR_ENV, RUN_ENV
 from .limits import LIMITS
+from .rex_protocol import OSC7577_TOKEN_ENV, scrub_osc7577_env
 from .script_sandbox import Builder, EnvInstallFailed, PackageEnv, ensure_env
 
 __all__ = ("Ending", "Outcome", "close_run", "main", "terminal_state")
@@ -194,7 +195,7 @@ def _run_script(root: Path, job: dict, env: dict[str, str]) -> tuple[Ending, int
     deadline = time.monotonic() + job["timeout_seconds"]
     with (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
         process = subprocess.Popen(
-            job["argv"], cwd=job["snapshot"], env=env, stdin=subprocess.DEVNULL,
+            job["argv"], cwd=job["snapshot"], env=scrub_osc7577_env(env), stdin=subprocess.DEVNULL,
             stdout=out, stderr=err, start_new_session=True,
         )
         ending, status = Ending.TIMEOUT, None
@@ -229,7 +230,11 @@ def supervise(root: Path) -> Outcome:
     run = UUID(job["run_id"])
     glyph = Path(job["glyph"])
     names = [credential["name"] for credential in job["credentials"]]
-    credentials = {name: os.environ[name] for name in names if name in os.environ}
+    credentials = {
+        name: os.environ[name]
+        for name in names
+        if name in os.environ and name != OSC7577_TOKEN_ENV
+    }
     secrets = [value for value in credentials.values() if value]
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGHUP, _stop)

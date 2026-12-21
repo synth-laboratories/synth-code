@@ -11,6 +11,7 @@ from __future__ import annotations
 import difflib
 from dataclasses import dataclass
 
+from synth_code.conversation import markdown_text
 from synth_code.playbook_history import PlaybookHistory
 from synth_code.view import fit_cells
 
@@ -49,12 +50,18 @@ class RevisionPair:
 class PlaybookView:
     """One agent's playbook history plus the chosen pair of revisions."""
 
-    def __init__(self, history: PlaybookHistory) -> None:
+    def __init__(self, history: PlaybookHistory, *, expanded: bool = False) -> None:
         self.history = history
         self.pair = RevisionPair.latest(len(history.revisions))
+        self.expanded = expanded
+
+    def toggle(self) -> bool:
+        self.expanded = not self.expanded
+        return self.expanded
 
     def pick(self, step: int, *, older: bool) -> None:
         if self.pair is not None:
+            self.expanded = True
             self.pair.move(step, older=older, count=len(self.history.revisions))
 
     def diff(self) -> list[str]:
@@ -74,12 +81,28 @@ class PlaybookView:
             )
         ]
 
+    def summary_rows(self, width: int) -> list[tuple[str, str]]:
+        """Concise collapsed playbook summary for narrow F2 side-agent detail panes."""
+        current = self.history.current
+        if current is None:
+            return [("muted", _fit("Playbook · not seeded yet", width))]
+        count = len(self.history.revisions)
+        unit = "rev" if count == 1 else "revs"
+        header = f"Playbook · r{current.revision} · {count} {unit} · b expand"
+        detail = f"  Latest · {current.author} · {current.operation}"
+        return [
+            ("brand", _fit(header, width)),
+            ("muted", _fit(detail, width)),
+        ]
+
     def rows(self, width: int, wrap) -> list[tuple[str, str]]:
         current = self.history.current
         if current is None:
             return [("muted", _fit("Playbook · not seeded yet", width))]
+        if not self.expanded:
+            return self.summary_rows(width)
         rows = [("brand", _fit(f"Playbook · r{current.revision}", width))]
-        rows += [("detail", row) for line in current.body.splitlines() for row in wrap(line, width) or [""]]
+        rows.extend(("detail", row) for row in markdown_text(current.body, width).splitlines())
         rows.append(("muted", _fit("Revisions", width)))
         pair = self.pair
         for index, revision in enumerate(self.history.revisions):

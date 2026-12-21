@@ -505,6 +505,7 @@ pub enum Action {
     MemoryAdopt,
     /// An approval-gated MCP write (MCP_PLAN.md §4.3): delivery runs the host `call` op.
     McpCall,
+    PluginRead,
     /// An approval-gated agent-written script run as a confined background job (SYN-6629).
     ScriptLaunch,
     /// An approval-gated shell command run as a confined detached job (SYN-6712); delivery

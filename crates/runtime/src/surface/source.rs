@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 #[path = "source_live.rs"]
 mod live;
+#[path = "source_measurement.rs"]
+mod measurement;
 use live::Health;
 pub(crate) use live::{FrameReceipt, LiveSource};
 pub(crate) use live::{Feed, FrameRequest, HealthRequest, Notice, NoticeDelivery, SourceReceiver};
@@ -43,6 +45,14 @@ CREATE TABLE IF NOT EXISTS surface_fact_heads(
     kind TEXT NOT NULL,
     seq INTEGER NOT NULL,
     PRIMARY KEY(run,source,kind),
+    FOREIGN KEY(run,source) REFERENCES surface_sources(run,source),
+    FOREIGN KEY(run,seq) REFERENCES events(run,seq)
+);
+CREATE TABLE IF NOT EXISTS surface_measurement_heads(
+    run TEXT NOT NULL,
+    source TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY(run,source),
     FOREIGN KEY(run,source) REFERENCES surface_sources(run,source),
     FOREIGN KEY(run,seq) REFERENCES events(run,seq)
 );
@@ -169,6 +179,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Registration {
+    pub(super) fn research_scores() -> Result<Self> {
+        let mut registration = Self::workspace_score()?;
+        registration.source = SourceId::try_from(super::native::RESEARCH_SCORES.to_owned())
+            .map_err(|_| anyhow::anyhow!("research_score_identifier"))?;
+        Ok(registration)
+    }
+
     pub(super) fn workspace_score() -> Result<Self> {
         use super::schema::JsonType::{Array, Integer, String as Text};
 
@@ -628,6 +645,11 @@ pub(super) fn record(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let seq = record_fact(&tx, run, &registration, &fact, None)?;
     tx.commit()?;
+    if registration.transport == Transport::Push && fact.kind == "state"
+        && let Some(until) = measurement::valid_until(run, &fact.payload)
+    {
+        feed.note_valid_until(run, &fact.source, until)?;
+    }
     Ok(SourceReceipt {
         source: fact.source,
         seq,
@@ -682,6 +704,14 @@ fn record_fact(
                 fact.cause
             )
         );
+        let measurement = if registration.transport == Transport::Push && fact.kind == "state" {
+            measurement::admit(tx, run, fact)?
+        } else {
+            measurement::Admission::Untracked
+        };
+        if let measurement::Admission::Replay { seq } = measurement {
+            return Ok(seq);
+        }
         let seq = append_explicit(
             tx,
             run,
@@ -694,6 +724,9 @@ fn record_fact(
             "INSERT INTO surface_fact_operations(run,source,operation,seq) VALUES(?,?,?,?)",
             params![run, fact.source.as_str(), fact.id, seq],
         )?;
+        if let measurement::Admission::Advance = measurement {
+            measurement::advance(tx, run, fact.source.as_str(), seq)?;
+        }
         if registration.plugin == "glyph" && fact.kind == "state" {
             paired_evidence_ready(tx, run, fact.source.as_str(), seq, registration)?;
         }
@@ -805,11 +838,14 @@ struct SourceSummary {
     dialect: String,
     dialect_version: u32,
     schema_ref: String,
+    /// The source's first `source.registered` seq: launch order, stable across reattach and
+    /// re-registration, so a client can number same-named jobs (06B).
+    registered_seq: i64,
 }
 
 pub(crate) fn index(db: &Connection, run: &str) -> Result<Vec<impl Serialize>> {
     let mut summaries = Vec::new();
-    for registration in registered(db, run)? {
+    for (registration, registered_seq) in registered(db, run)? {
         let Registration {
             source,
             plugin,
@@ -824,23 +860,28 @@ pub(crate) fn index(db: &Connection, run: &str) -> Result<Vec<impl Serialize>> {
             dialect,
             dialect_version,
             schema_ref,
+            registered_seq,
         });
     }
     Ok(summaries)
 }
 
-fn registered(db: &Connection, run: &str) -> Result<Vec<Registration>> {
+fn registered(db: &Connection, run: &str) -> Result<Vec<(Registration, i64)>> {
     // Receipt-bound journal sources hydrate through their pins. The single
     // workspace score board also appears beside other views, so attach includes it.
+    // Launch order (first registration), never id order: same-named jobs keep their numbers.
     let mut query = db.prepare_cached(
-        "SELECT registration FROM surface_sources
-         WHERE run=? AND (json_extract(registration,'$.transport')='push' OR source=?) ORDER BY source",
+        "SELECT s.registration,coalesce((SELECT min(e.seq) FROM events e WHERE e.run=s.run
+                  AND e.kind='source.registered' AND json_extract(e.payload,'$.source')=s.source),s.seq) AS first
+         FROM surface_sources s
+         WHERE s.run=? AND (json_extract(s.registration,'$.transport')='push' OR s.source=?)
+         ORDER BY first,s.source",
     )?;
     let mut rows = query.query(params![run, super::native::WORKSPACE_SCORE_SOURCE])?;
     let mut registrations = Vec::new();
     while let Some(row) = rows.next()? {
         let body: String = row.get(0)?;
-        registrations.push(serde_json::from_str(&body)?);
+        registrations.push((serde_json::from_str(&body)?, row.get(1)?));
     }
     Ok(registrations)
 }

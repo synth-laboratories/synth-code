@@ -63,7 +63,17 @@ def run_jobs(client, workspace: Path, *, job_command: str, operation: str, **arg
         _require_workspace(client, workspace)
         runner, argv = ((Runner.LOCAL, arguments["argv"]) if job_command == "launch"
                         else (Runner.HARBOR, [arguments["task"], arguments["agent"]]))
-        result = job.launch(runner, tuple(argv), timeout_seconds=arguments["timeout_seconds"])
+        owner_client = (
+            client
+            if runner == Runner.LOCAL
+            and client.viewer is None
+            and "job_launch_custody" in client.capabilities
+            else None
+        )
+        result = job.launch(
+            runner, tuple(argv), timeout_seconds=arguments["timeout_seconds"],
+            owner_client=owner_client,
+        )
         start(client, job, turn, tool)
         return result
     match job_command:
@@ -86,6 +96,12 @@ def run_jobs(client, workspace: Path, *, job_command: str, operation: str, **arg
                 return result
             return job.status()
         case "stop":
+            request = job.read_request()
+            if request.runner == Runner.LOCAL and job.status()["result"] is not None:
+                # The job outlived this Stop. Nothing is stopped, so the refusal goes on the journal.
+                from .research_job_launch_custody import record_stop_refused
+
+                record_stop_refused(client, job, operation)
             return job.stop()
         case "observe":
             return job.observe(after=arguments["after"])

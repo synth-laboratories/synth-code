@@ -26,8 +26,9 @@ use crate::{
     budgets::LIMITS,
     credential_gate::{Priority, SplitLane},
     fault::{EngineFault, FaultCode, FaultIds, ProviderFault, Stage},
+    journal_actor::Journal,
     provider_session::ProviderSession,
-    step_loop::{StepRole, StepTransport},
+    step_loop::{StepJournal, StepRole, StepTransport},
     step_receipt::{PartialStepReceipt, StepReceipt, StepRefusal},
 };
 
@@ -296,6 +297,8 @@ pub(crate) struct AdapterStepTransport<S> {
     inkling_max_in_flight: usize,
     /// Upper bound on single-flight collision re-queues for one step (SYN-6598).
     single_flight_requeue_max: u32,
+    dispatch_journal: Option<(Journal, String)>,
+    core_model: Option<String>,
     sink: S,
 }
 
@@ -317,6 +320,8 @@ impl<S: StepSink> AdapterStepTransport<S> {
             provider: crate::roles::DispatchProvider::Inkling,
             inkling_max_in_flight: engine_core::limits::PROVIDER_CREDENTIAL_INKLING_MAX_IN_FLIGHT,
             single_flight_requeue_max: engine_core::limits::PROVIDER_SINGLE_FLIGHT_REQUEUE_MAX,
+            dispatch_journal: None,
+            core_model: None,
             sink,
         }
     }
@@ -324,6 +329,12 @@ impl<S: StepSink> AdapterStepTransport<S> {
     #[must_use]
     pub(crate) const fn with_provider(mut self, provider: crate::roles::DispatchProvider) -> Self {
         self.provider = provider;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_dispatch_journal(mut self, journal: Journal, run: String) -> Self {
+        self.dispatch_journal = Some((journal, run));
         self
     }
 
@@ -372,10 +383,10 @@ impl<S: StepSink> AdapterStepTransport<S> {
         &mut self,
         request: &RawValue,
         idempotency_key: &str,
-    ) -> Result<StepReceipt, StepTransportError> {
+    ) -> Result<StepReceipt> {
         let mut cancelled = self.cancel.subscribe();
         if *cancelled.borrow_and_update() {
-            return Err(StepTransportError::Cancelled);
+            return Err(StepTransportError::Cancelled.into());
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -417,19 +428,41 @@ impl<S: StepSink> AdapterStepTransport<S> {
             tokio::pin!(admission);
             let (admitted, waited) = tokio::select! {
                 biased;
-                _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
+                _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
                 admitted = &mut admission => (admitted, false),
                 () = time::sleep(CREDENTIAL_QUEUE_NOTICE_DELAY) => {
                     self.admission_progress("Waiting for an available provider slot…")?;
                     let admitted = tokio::select! {
                         biased;
-                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
+                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
                         admitted = &mut admission => admitted,
                     };
                     (admitted, true)
                 }
             };
             let permit = admitted.map_err(StepTransportError::CredentialBusy)?;
+            if let (Some((journal, run)), Some(model)) = (&self.dispatch_journal, &self.core_model) {
+                let (run, model, provider) = (run.clone(), model.clone(), self.provider.id());
+                let observed = crate::core_eligibility::recheck(provider, &model).await;
+                // Admission is serialized with local policy updates. Each retry earns a new
+                // admission after waiting for its permit. The journal is free during handoff.
+                let admission = journal.transact(move |db| {
+                    if let Some(refusal) = crate::model_catalog::core_refusal(db, &run, provider, &model)?
+                        .or_else(|| observed.and_then(|denial| denial.refusal(&run, provider, &model)))
+                    {
+                        return Err(refusal.into());
+                    }
+                    Ok(())
+                }).await;
+                if let Err(error) = admission {
+                    permit.release_unsettled();
+                    return Err(error);
+                }
+                if *cancelled.borrow_and_update() {
+                    permit.release_unsettled();
+                    return Err(StepTransportError::Cancelled.into());
+                }
+            }
             if !started {
                 self.sink
                     .event(StepEvent::StepStarted)
@@ -495,7 +528,7 @@ impl<S: StepSink> AdapterStepTransport<S> {
                         return Err(StepTransportError::SingleFlightExhausted {
                             fault,
                             requeues: single_flight_requeues,
-                        });
+                        }.into());
                     }
                 }
                 eprintln!(
@@ -535,11 +568,11 @@ impl<S: StepSink> AdapterStepTransport<S> {
                     attempt += 1;
                     tokio::select! {
                         biased;
-                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
+                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
                         () = time::sleep(self.admission_backoff) => {}
                     }
                 }
-                ended => return ended,
+                ended => return ended.map_err(anyhow::Error::from),
             }
         }
     }
@@ -796,8 +829,12 @@ impl<S: StepSink> StepTransport for AdapterStepTransport<S> {
         };
     }
 
+    fn set_core_model(&mut self, model: Option<&str>) {
+        self.core_model = model.map(str::to_owned);
+    }
+
     async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
-        Ok(self.run(request, idempotency_key).await?)
+        self.run(request, idempotency_key).await
     }
 }
 

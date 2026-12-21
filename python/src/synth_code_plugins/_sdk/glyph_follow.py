@@ -78,6 +78,9 @@ def follow_glyph(
     """Publish ``project_state(directory)`` while it changes. ``polls`` bounds the loop (tests)."""
     if not endpoint:
         raise GlyphSourceError(f"{label} requires the run's Glyph directory")
+    require_enabled = getattr(source, "require_enabled", None)
+    if require_enabled:
+        require_enabled()
     path = Path(endpoint).resolve(strict=True)
     if not path.is_dir():
         raise GlyphSourceError(f"{label} endpoint must be a Glyph directory")
@@ -85,11 +88,15 @@ def follow_glyph(
     heartbeat = 0.0
     remaining = polls
     while remaining is None or remaining > 0:
+        if require_enabled:
+            require_enabled()
         current = producer_signature(path)
         # No producer file yet: the producer has not started its run.
         data = None
         if current and current != signature:
             data = project_state(path)
+            if require_enabled:
+                require_enabled()
             signature = current
             if run is None and waiting_since is None:
                 waiting_since = time.monotonic()
@@ -107,9 +114,8 @@ def follow_glyph(
                 source.fact(f"{source.job_key}-{sha256(raw).hexdigest()[:32]}", data)
                 source.update(data)
                 previous = raw
-        if run is None and waiting_since is not None:
-            if time.monotonic() - waiting_since >= _DECLARATION_WAIT_SECONDS:
-                raise GlyphSourceError(f"{label} Glyph run declaration timed out")
+        if run is None and waiting_since is not None and time.monotonic() - waiting_since >= _DECLARATION_WAIT_SECONDS:
+            raise GlyphSourceError(f"{label} Glyph run declaration timed out")
         if run is not None and time.monotonic() >= heartbeat:
             source.health(Health.CONNECTED)
             heartbeat = time.monotonic() + LIMITS.source_heartbeat_seconds

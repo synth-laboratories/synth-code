@@ -1,5 +1,43 @@
 # Changelog
 
+**Build** `0.0.6`
+
+## 0.0.6 (2026-12-18)
+
+### Unified macOS Desktop, Pill, and TUI sessions
+
+- Attach the macOS Desktop app, floating Pill, and terminal TUI to the same local Synth Code session over `push.v1` event streaming with independent navigation across clients.
+- Reliable Stop and Steer controls across long sessions, native cross-client approval cards, and session-scoped Manager routing with isolated drafts and replies.
+- Send Manager a typed message or an edited local dictation transcript, follow Advisor and Visualizer in Sessions, and hide the window while work continues. The macOS Desktop companion and its local speech model remain separate from the Python wheel.
+- Added interactive **Portals** (`/portals`, `synth-portal`, and `synth-trajectory`) for versioned run documents and ATIF v2 trajectory replay across terminal, macOS Swift, and local web mounts, with agent-authorable drafts under owner policy control.
+
+### First-class Temper automations
+
+- Added the `automations` drawer alongside subagents and side agents across Desktop and TUI.
+- Supports agent-authored Temper state machines, live stream panels, cron wakes, event triggers, and DAG/job orchestration.
+
+### Unified plugin architecture and packs
+
+- Consolidated plugins behind a single manifest and registry with scoped permissions, replaceable harness services, and reproducible research environments.
+- Added conversational plugin authoring with isolated offline testing, community marketplace inspection, and bundled packs including the optional `econ` pack for local reading and review tools. Plugin permissions and route availability are visible before use.
+
+### Dynamic model catalog and capability-aware controls
+
+- Live model discovery and revocation without client rebuilds, paired with a unified capability-aware model picker and subscription usage/reset display.
+- Per-model reasoning effort with cache-safe immediate or deferred-to-compaction switching, fast and ultrafast speed tiers, persistent and interleaved reasoning, async tools, and Code Mode.
+
+### ACP editor adapter
+
+- Added the optional `synth-code acp` stdio adapter (ACP v1) so external editors and clients such as Zed and Pool can attach to Synth Code sessions with approval bridging.
+
+### Upgraded sign-in, account recovery, and reviews
+
+- Implemented the `synth.auth-session.v1` sign-in contract with macOS Desktop browser PKCE sign-in, visible device-code fallback, unified ChatGPT sign-in across profiles, independent provider recovery, and clearer account and eligibility diagnostics.
+- Offline startup recognizes a stored sign-in for the configured service; account eligibility and available usage still require a server check. A conflicting Mac shortcut leaves the previous shortcut available.
+- Bound Advisor reviews in external hosts enforce scoped permissions, evidence roots, and a spending limit, show pending questions and delivered answers on reconnect, and remove access on revocation.
+- Compare paired results, inspect individual cases, and keep or undo project decisions across sessions; local preferences and recall can be disabled.
+- Rex adds saved layouts, typed Lua actions, bounded event hooks, and local evidence panels that preserve hidden views and flag source changes.
+
 ## 0.0.5 (2026-12-11)
 
 - Sign in with `synth-code login`. Synth checks eligibility and enforces included usage on the server. `synth-code account` shows your plan and reported usage.
@@ -109,11 +147,11 @@ Known issue in 0.0.4: the hosted Inkling side-agent session can fail with HTTP 4
 
 ### Fixes
 
-- `synth-code approvals` with no runtime running now prints a typed `runtime_not_running` error and exits 2. In 0.0.1 it printed a Python traceback (SYN-6362).
-- Creating a file that already exists is refused with a typed `target_already_exists` error, and failed changes report their real cause (SYN-6407).
-- `synth-code skills` on a missing or invalid directory exits 2 with `skills_dir_not_found` or `skills_dir_invalid`. It used to report `internal_error` (SYN-6408).
-- The Rex interaction source is included in the public install (SYN-6409).
-- When the Rex listener cannot find its block, it now keeps Rex's own error and reports `rex_unavailable` or `block_unavailable` (SYN-6410).
+- `synth-code approvals` with no runtime running now prints a typed `runtime_not_running` error and exits 2. In 0.0.1 it printed a Python traceback.
+- Creating a file that already exists is refused with a typed `target_already_exists` error, and failed changes report their real cause.
+- `synth-code skills` on a missing or invalid directory exits 2 with `skills_dir_not_found` or `skills_dir_invalid`. It used to report `internal_error`.
+- The Rex interaction source is included in the public install.
+- When the Rex listener cannot find its block, it now keeps Rex's own error and reports `rex_unavailable` or `block_unavailable`.
 - The `synth-code job` commands (`stop`, `status`, `follow`, `modal-attach`) are in the public install, so Rex views can be stopped and read. `job record` and `job snapshot` are not included.
 - `rex listen` stops promptly on Ctrl+C or SIGTERM and always clears its binding.
 - Pack source feeds exit cleanly on SIGTERM or SIGINT.

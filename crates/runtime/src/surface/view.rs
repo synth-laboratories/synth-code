@@ -473,8 +473,17 @@ pub(super) fn ui_manage_in_tx(
         })
     });
     if detached {
-        // Undo can restore a visual mount without rearming its retired automation.
+        // A closed panel's monitors end with a fact each; its registration is kept for undo.
         crate::agent_tools::panel::retire_detached(tx, run, &candidate.layout.mounts)?;
+    }
+    let attached = candidate.layout.mounts.iter().any(|new| {
+        !current.layout.mounts.iter().any(|mount| {
+            mount.id == new.id && mount.source_id == new.source_id && mount.view_id == new.view_id
+        })
+    });
+    if attached {
+        // A closed panel shown again (undo) gets its registration and monitors back (09B).
+        crate::agent_tools::panel::retired::restore_reattached(tx, run, &candidate.layout.mounts)?;
     }
     for source in super::paired::criterion_changed_sources(&current.layout, &candidate.layout) {
         super::source::reevaluate_paired_evidence(tx, run, &source)?;

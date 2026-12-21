@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .limits import LIMITS
 
-__all__ = ["Job", "Runner"]
+__all__ = ["Job", "Runner", "WorkflowNode"]
 
 SCHEMA = "synth-code.research-job.v1"
 OUTPUT_BYTES_MAX = LIMITS.research_job_output_bytes_max
@@ -30,7 +30,22 @@ PAGE_BYTES_MAX = LIMITS.research_job_page_bytes_max
 REQUEST_BYTES_MAX = LIMITS.research_job_request_bytes_max
 POLL_SECONDS = LIMITS.research_job_poll_seconds
 TIMEOUT_SECONDS_MAX = LIMITS.research_job_timeout_seconds_max
+STOP_ALREADY_FINISHED = "The selected job has already finished"
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowNode:
+    """The DAG node and attempt a workflow job runs; plain jobs have none."""
+
+    node_id: str
+    attempt: int
+
+    def __post_init__(self):
+        if not IDENTIFIER.fullmatch(self.node_id):
+            raise ValueError("Invalid workflow node id")
+        if type(self.attempt) is not int or not 1 <= self.attempt <= 1024:
+            raise ValueError("Workflow node attempt must be between 1 and 1024")
 
 
 class Runner(StrEnum):
@@ -89,8 +104,16 @@ class Job:
         *,
         timeout_seconds: int,
         rex_dispatch: Callable[[Job], None] | None = None,
+        owner_client=None,
+        node: WorkflowNode | None = None,
     ) -> dict:
         run, workspace, operation = self.scope
+        if owner_client is not None and (
+            runner != Runner.LOCAL or rex_dispatch is not None
+            or owner_client.viewer is not None or owner_client.run != run
+            or owner_client.state.resolve() != self.directory.parent.parent
+        ):
+            raise ValueError("Job launch custody requires the bound local owner")
         request = Request(
             SCHEMA, operation, run, workspace, runner, arguments, timeout_seconds
         )
@@ -123,6 +146,8 @@ class Job:
                         "backend": backend,
                         "launcher": launcher,
                         "request_sha256": request_digest,
+                        **({"launch_custody": True} if owner_client is not None else {}),
+                        **({"node": asdict(node)} if node is not None else {}),
                     },
                 )
                 self.write("request", asdict(request))
@@ -134,21 +159,31 @@ class Job:
             if rex_dispatch is not None:
                 rex_dispatch(self)
             elif self.read("claim") is None and self.read("result") is None:
-                command = [
-                    sys.executable,
-                    "-m",
-                    "synth_code.research_job_worker",
-                    str(self.directory),
-                ]
-                with (self.directory / "worker.log").open("ab") as log:
-                    worker = subprocess.Popen(
-                        command,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=log,
-                        start_new_session=True,
-                    )
-                threading.Thread(target=worker.wait, daemon=True).start()
+                if dispatch.get("launch_custody") is True:
+                    if previous is None:
+                        from .research_job_launch_custody import launch_worker
+
+                        worker = launch_worker(
+                            owner_client, self, dispatch["request_sha256"], node=node,
+                        )
+                    else:
+                        # The existing supervisor may still be waiting to claim the job.
+                        # Its one-use witness cannot be recovered from the journal.
+                        worker = None
+                else:
+                    command = [
+                        sys.executable, "-m", "synth_code.research_job_worker", str(self.directory),
+                    ]
+                    with (self.directory / "worker.log").open("ab") as log:
+                        worker = subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=log,
+                            stderr=log,
+                            start_new_session=True,
+                        )
+                if worker is not None:
+                    threading.Thread(target=worker.wait, daemon=True).start()
         return self.status()
 
     def status(self) -> dict:
@@ -188,6 +223,8 @@ class Job:
             "stop": stop,
             "result": result,
         }
+        if (node := dispatch.get("node")) is not None:
+            status["node"] = node
         if (rex := self.read("rex-block")) is not None:
             status["rex"] = rex
         if request.runner == Runner.HARBOR:
@@ -287,7 +324,7 @@ class Job:
                 return
             time.sleep(POLL_SECONDS)
 
-    def stop(self) -> dict:
+    def stop(self, *, require_active: bool = False) -> dict:
         request = self.read_request()
         if request.runner != Runner.LOCAL:
             raise ValueError("Stop is available for owned local jobs only")
@@ -295,6 +332,8 @@ class Job:
             status = self.status()
             if status["state"] == "in_doubt":
                 raise ValueError("Research job worker custody is in doubt")
+            if require_active and status["result"] is not None:
+                raise ValueError(STOP_ALREADY_FINISHED)
             if status["result"] is None and status["stop"] is None:
                 self.write(
                     "stop", {"job": self.identity, "requested_at_ns": time.time_ns()}

@@ -618,10 +618,11 @@ pub(crate) fn turn_settled(
         |row| row.get(0),
     )?;
     if delegated {
-        let text = crate::delegation::bounded(final_text.unwrap_or_default());
+        let raw = final_text.unwrap_or_default();
+        let text = crate::delegation::bounded(raw);
         let settlement = turn_settlement_cause(tx, run, Some(turn), Some(seq), outcome)?;
         close_fact(tx, run, role, seq, Some(turn), outcome, &text)?;
-        crate::delegation::report_settled(tx, run, role, Some(turn), seq, outcome, settlement, &text)?;
+        crate::delegation::report_settled(tx, run, role, Some(turn), seq, outcome, settlement, raw)?;
     } else {
         let status_after_turn = if outcome == AgentStatus::Shutdown {
             AgentStatus::Interrupted

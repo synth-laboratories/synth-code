@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS history_latest(
     PRIMARY KEY(run,kind),
     FOREIGN KEY(run,seq) REFERENCES history_events(run,seq)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_agent_handoff ON events(run,seq DESC)
+    WHERE kind='agent.message';
 CREATE INDEX IF NOT EXISTS history_monitor_panel ON events(run,seq DESC)
     WHERE kind='agent.panel_requested' AND json_extract(payload,'$.panel')='monitor';
 CREATE INDEX IF NOT EXISTS history_fact_turn ON fact_metadata(run,turn,seq) WHERE turn IS NOT NULL;
@@ -131,6 +133,7 @@ enum ToolResult {
     Completed,
     Failed,
     Declined,
+    Superseded,
     Cancelled,
     Incomplete,
 }
@@ -249,6 +252,7 @@ fn display_kind(kind: &str) -> bool {
             | "approval.resolved"
             | "approval.refused"
             | "approval.closed"
+            | crate::delegation::REFUSED
             | "node.opened"
             | "node.status"
             | "node.closed"
@@ -275,12 +279,26 @@ fn display_kind(kind: &str) -> bool {
             | "effect.proposed"
             | "effect.approved"
             | "effect.denied"
+            | "effect.superseded"
+            | "effect.approval.refused"
+            | "effect.invalidated"
             | "effect.claimed"
             | "effect.dispatching"
             | "effect.succeeded"
             | "effect.refused"
             | "effect.in_doubt"
             | "effect.reconciled"
+            | crate::job_stop_refusal::KIND
+            // The owner's Pause/Resume/Remove row (owner_activity.py) has no other replay path.
+            | "monitor.control"
+            | crate::monitor_control::REFUSED_KIND
+            // A client reopened while Core waits on its delegation paints `Waiting on <names>`.
+            | crate::awaiting_wake::KIND
+            // 12B: the owner's memory changes paint a lasting row; ids and revisions only.
+            | "memory.preference_revised"
+            | "memory.preference_undone"
+            | "memory.recall_changed"
+            | "memory.recall_entry_added"
             | "machine.transition"
             | "wake.scheduled"
             | "wake.fired"
@@ -291,6 +309,7 @@ fn display_kind(kind: &str) -> bool {
             | crate::monitors::facts::MONITOR_FIRED
             | crate::monitors::facts::MONITOR_EVIDENCE_REVISED
             | crate::profile_agents::applied::AGENT_PROFILE_APPLIED
+            | crate::mcp_bridge::events::EVENT_KIND
     )
 }
 
@@ -664,7 +683,11 @@ struct SnapshotReply<'a, State> {
     state: State,
     workflow_settled: bool,
     workflow_event: Option<DurableEvent>,
+    // A seek hint for conversation views only. Raw event pagination stays contiguous.
+    previous_display_anchor: Option<u64>,
     history: &'a HistorySnapshot,
+    #[serde(skip_serializing_if = "<[crate::step_steering::Status]>::is_empty")]
+    steering: &'a [crate::step_steering::Status],
     transcript: &'a [TranscriptRow],
 }
 
@@ -676,6 +699,11 @@ pub(crate) fn reply(
 ) -> Result<crate::journal_reply::CommandReply> {
     let mut history = seed(db, run, at)?;
     let state = crate::state_view::snapshot(db, run, history.cursor, at.is_some())?;
+    let steering = if at.is_none() && before.is_none() {
+        crate::step_steering::snapshot(db, run)?
+    } else {
+        Vec::new()
+    };
     let workflow_event = latest_workflow(db, run)?;
     let workflow_settled = match &workflow_event {
         Some(event) => crate::history_views::monitor_settled(db, run, event)?,
@@ -688,7 +716,9 @@ pub(crate) fn reply(
         state,
         workflow_settled,
         workflow_event,
+        previous_display_anchor: Some(u64::MAX),
         history: &history,
+        steering: &steering,
         transcript: &[],
     };
     let fixed_bytes = serde_json::to_vec(&header)?.len();
@@ -702,11 +732,30 @@ pub(crate) fn reply(
 
     history.before = None;
     display_page(db, &mut history, before, SNAPSHOT_BYTES_MAX - fixed_bytes)?;
+    // A healthy monitor can write thousands of non-display events overnight.
+    // Seek the previous input, message, reasoning or tool via history_blocks_anchor.
+    // Use the original anchor, never the date a tool's outcome became visible.
+    let previous_display_anchor = match history.before {
+        Some(bound) => db.query_row(
+            // A delivered handoff belongs to a side session, not a Core block.
+            // Both branches use an index and respect the pinned history cursor.
+            "SELECT MAX(anchor) FROM (
+                SELECT MAX(anchor) AS anchor FROM history_blocks WHERE run=?1 AND anchor<?2 AND seq<=?3
+                UNION ALL
+                SELECT MAX(seq) FROM events WHERE run=?1 AND kind='agent.message' AND seq<?2 AND seq<=?3
+            )",
+            params![run, bound, history.cursor],
+            |row| row.get::<_, Option<u64>>(0),
+        )?,
+        None => None,
+    };
     let reply = SnapshotReply {
+        previous_display_anchor,
         state,
         workflow_settled,
         workflow_event,
         history: &history,
+        steering: &steering,
         transcript: &history.transcript,
     };
     check_size(run, serde_json::to_vec(&reply)?.len(), SNAPSHOT_BYTES_MAX)?;
@@ -798,6 +847,16 @@ mod tests {
         for kind in ["agent.notice", "agent_wakes.armed", "monitor.fired", "agent.profile.applied"] {
             assert!(display_kind(kind), "{kind} is not a history display kind");
         }
+        // Guard: a reattached view still shows the owner's refused Stop (06B).
+        assert!(display_kind("job.stop.refused"));
+        assert!(display_kind("monitor.control"));
+        assert!(display_kind(crate::awaiting_wake::KIND));
+        for kind in crate::memory_record::KINDS {
+            assert!(display_kind(kind), "{kind} is not replayed on reattach");
+        }
+        assert!(!display_kind("panel.updated"), "nothing paints a restored-panel row");
+        // Job rows replay through the jobs source notices; these would paint them twice.
+        assert!(!display_kind("job.failed") && !display_kind("job.launch.settled"));
         assert!(!display_kind("effect.unsupported"));
         assert!(!display_kind("core.wake.synthetic"));
     }

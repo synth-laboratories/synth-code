@@ -19,6 +19,7 @@ from .source_view import (
 from .terminal_agent_ui import PanelCaption
 from .view import InputEventKind, fit_cells
 from .views import Health, Style
+from .views.engine import health_badge
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +96,7 @@ class GlyphPreview:
             and entry.health in (Health.STALE, Health.IN_DOUBT)
             and all_lines
             and all_lines[0].key is None
-            and all_lines[0].text == f"[{entry.health.value}]"
+            and all_lines[0].text == health_badge(entry.health)
         ):
             badge, body_lines = all_lines[0], all_lines[1:]
         occurrence = state.selected_occurrence if state.selected_key == target else 0

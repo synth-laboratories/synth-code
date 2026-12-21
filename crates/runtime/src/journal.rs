@@ -162,7 +162,7 @@ fn validate_run_exists(db: &Connection, request: &Request) -> Result<()> {
     Ok(())
 }
 
-fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
+pub(crate) fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
     let run = request.run.as_str();
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM endings WHERE run=?)",
@@ -182,6 +182,8 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::Start
             | Command::Snapshot { .. }
             | Command::OwnerView { .. }
+            | Command::MonitorControlStatus { .. }
+            | Command::MonitorControlIdentity { .. }
             | Command::ApprovalsList { .. }
             | Command::ActiveNodes
             | Command::HillclimbResults { .. }
@@ -190,7 +192,11 @@ fn validate_run_policy(db: &Connection, request: &Request) -> Result<()> {
             | Command::CommandLog { .. }
             | Command::Documents { .. }
             | Command::Playbook { .. } // lane:playbook2
+            | Command::ModelList(_)
+            | Command::ModelInspect(_)
             | Command::Read { .. } => true,
+            Command::SideAngel { request } => crate::side_angel::after_end(request),
+            Command::Portal(req) => req.read_only(),
             Command::UiManage(_)
             | Command::AgentUiOwner(_)
             | Command::SourceSnapshot(_)
@@ -432,6 +438,15 @@ pub fn apply_writer(
     request: Request,
     surfaces: &crate::surface::Feed,
 ) -> Result<crate::journal_reply::CommandReply> {
+    apply_writer_with_checked_denial(db, request, surfaces, None)
+}
+
+pub(crate) fn apply_writer_with_checked_denial(
+    db: &mut Connection,
+    request: Request,
+    surfaces: &crate::surface::Feed,
+    observed: Option<&crate::core_eligibility::CheckedDenial>,
+) -> Result<crate::journal_reply::CommandReply> {
     let run = request.run.as_str();
     validate_run_id(run)?;
     ensure!(
@@ -455,9 +470,11 @@ pub fn apply_writer(
     match request.command {
         Command::SubmitInput(submission) => {
             if submission.target.0 != "core" { crate::edition::require_for_run(db, run, crate::edition::EditionFeature::Subagents)?; } // lane:pubedition: side targets need the subagents pack in public
-            return Ok(CommandReply::from(crate::input_queue::submit(
-                db, run, submission,
-            )?));
+            let receipt = match observed {
+                Some(denial) => crate::input_queue::submit_checked(db, run, submission, Some(denial))?,
+                None => crate::input_queue::submit(db, run, submission)?,
+            };
+            return Ok(CommandReply::from(receipt));
         }
         Command::WithdrawInput { id } => {
             return Ok(CommandReply::from(crate::input_queue::withdraw(
@@ -466,11 +483,34 @@ pub fn apply_writer(
         }
         _ => (),
     }
+    if let Command::MonitorControl(control) = &request.command {
+        return crate::monitor_control::apply(db, &request, control);
+    }
+    if let Command::JobLaunchBind(bind) = &request.command {
+        return crate::job_launch_custody::bind(db, &request, bind);
+    }
+    if let Command::JobLaunchSettle(settle) = &request.command {
+        return crate::job_launch_custody::settle(db, &request, settle);
+    }
+    if let Command::JobStopRefused(refused) = &request.command {
+        return crate::job_stop_refusal::record(db, &request, refused);
+    }
+    if let Command::MemoryRecord(memory) = &request.command {
+        return crate::memory_record::record(db, &request, memory);
+    }
+    if let Command::PluginAccessRevoked(revoked) = &request.command {
+        return crate::plugin_revocation::record(db, &request, revoked);
+    }
     validate_run_policy(db, &request)?;
     if let Command::GlyphRegister(glyph) = &request.command { return crate::glyph_bridge::register_op::handle(db, run, glyph); } // lane:glyph2
     if let Command::GlyphViewIntentRecord(intent) = &request.command { return crate::glyph_bridge::view_intent_op::record(db, run, intent); } // SYN-6551
     if let Command::GlyphViewIntentResolve(resolution) = &request.command { return crate::glyph_bridge::view_intent_op::resolve(db, run, resolution); } // SYN-6551
     if let Command::MemoryReadRecord(read) = &request.command { return crate::memory_read_op::handle(db, run, read); } // SYN-6247
+    if let Command::SideAngel { request: operation } = &request.command {
+        ensure!(request.viewer.is_none(), "owner_required");
+        return crate::side_angel::handle(db, run, operation);
+    }
+    if let Command::McpEventRecord(event) = &request.command { return crate::mcp_bridge::events::handle(db, run, event); }
     if let Command::EvidenceBind(bind) = &request.command { return crate::agent_tools::evidence_bind_op::handle(db, run, bind); } // SYN-6492
     if crate::surface::is_command(&request.command) {
         return crate::surface::write(db, run, request.command, surfaces);
@@ -563,18 +603,20 @@ pub fn apply_writer(
             return Ok(CommandReply::from(receipt));
         }
         Command::SetModel {
+            bind_provider,
             role,
             provider,
             model,
             effort,
         } => {
-            return CommandReply::encoded(&crate::models::set(
+            return CommandReply::encoded(&crate::models::set_target(
                 db,
                 run,
                 &role,
                 provider,
                 model.as_deref(),
                 effort.as_deref(),
+                bind_provider,
             )?);
         }
         Command::SetSettingsApply { role } => {
@@ -589,6 +631,9 @@ pub fn apply_writer(
             return CommandReply::encoded(&crate::models::set_service_tier(
                 db, run, &role, provider, &model, &tier,
             )?);
+        }
+        Command::ModelSelect(selection) => {
+            return CommandReply::encoded(&crate::models::catalog_select(db, run, &selection)?);
         }
         Command::Turn { id, role, cause } => {
             return Ok(CommandReply::from(crate::roles::turn(
@@ -637,6 +682,9 @@ pub fn apply_writer(
         | Command::SetModel { .. }
         | Command::SetSettingsApply { .. }
         | Command::SetServiceTier { .. }
+        | Command::ModelList(_)
+        | Command::ModelInspect(_)
+        | Command::ModelSelect(_)
         | Command::Turn { .. }
         | Command::SubmitInput(_)
         | Command::GetInput { .. }
@@ -655,24 +703,35 @@ pub fn apply_writer(
         | Command::RexOpenView { .. }
         | Command::RexLookupView { .. }
         | Command::RexCloseView { .. }
+        | Command::JobLaunchBind(_)
+        | Command::JobLaunchSettle(_)
+        | Command::JobStopRefused(_)
+        | Command::MemoryRecord(_)
+        | Command::PluginAccessRevoked(_)
         | Command::SourceRegister(_)
         | Command::GlyphRegister(_) // lane:glyph2
         | Command::GlyphViewIntentRecord(_) // SYN-6551
         | Command::GlyphViewIntentResolve(_) // SYN-6551
         | Command::EvidenceBind(_) // SYN-6492
         | Command::MemoryReadRecord(_) // SYN-6247
+        | Command::McpEventRecord(_)
+        | Command::SideAngel { .. }
         | Command::SourceFact(_)
         | Command::SourceFrame(_)
         | Command::SourceHealth(_)
         | Command::SourceSnapshot(_)
         | Command::SourceViewer(_)
         | Command::SourceEvents(_)
+        | Command::Portal(_)
         | Command::UiManage(_)
             | Command::AgentUiOwner(_)
         | Command::Snapshot { .. }
         | Command::OwnerView { .. }
         | Command::ApprovalsList { .. }
         | Command::BuildWakeAuthority { .. }
+        | Command::MonitorControl(_)
+        | Command::MonitorControlStatus { .. }
+        | Command::MonitorControlIdentity { .. }
         | Command::ActiveNodes
         | Command::HillclimbResults { .. }
         | Command::ResumeProvider { .. }
@@ -772,7 +831,15 @@ pub fn apply_writer(
             return Ok(CommandReply::from(receipt));
         }
         Command::Approve { effect, digest, scope } => {
-            let approved = crate::effect_delivery::approve(&tx, run, &effect, &digest)?;
+            let approved = match crate::effect_delivery::approve(&tx, run, &effect, &digest) {
+                Ok(approved) => approved,
+                Err(refusal) => {
+                    // The approve wrote nothing; journal why it was refused, then refuse as before.
+                    crate::effect_delivery::supersede::record_refused_approval(&tx, run, &effect, &digest)?;
+                    tx.commit()?;
+                    return Err(refusal);
+                }
+            };
             let grant = crate::approval_grants::record(&tx, run, &effect, scope)?;
             let reply = CommandReply::encoded(&Approved {
                 approved,
@@ -887,6 +954,10 @@ pub struct ProposalInput<'a> {
 #[cfg(test)]
 #[path = "routing_tests.rs"]
 mod routing_tests;
+
+#[cfg(test)]
+#[path = "monitor_control_tests.rs"]
+mod monitor_control_tests;
 
 #[cfg(test)]
 #[path = "history_tests.rs"]

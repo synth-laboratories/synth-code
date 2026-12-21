@@ -61,6 +61,83 @@ mod gating {
         Ok(Journal { dir, db })
     }
 
+    #[test]
+    fn a_short_child_audit_inherits_only_the_guide_of_its_launching_request() -> Result<()> {
+        let mut journal = journal("research-child")?;
+        let tx = journal.db.transaction()?;
+        let mut cause = crate::journal::append_test_fact(&tx, RUN, "run.started", 0, json!({}))?;
+        for (child, brief) in [
+            ("audit", "Review the Craftax hypothesis. Private trial 318."),
+            ("general", "Read the changelog."),
+            ("unrelated", "Review a different experiment."),
+        ] {
+            let turn = format!("launch-{child}");
+            cause = crate::journal::append_test_fact(&tx, RUN, "input.received", cause, json!({
+                "from": "owner", "target": "core", "id": turn, "parts": [{"type":"text","text":brief}]
+            }))?;
+            tx.execute("INSERT INTO turns(run,id,role,cause) VALUES(?,?,'core',?)",
+                rusqlite::params![RUN, turn, cause])?;
+            cause = crate::journal::append_test_fact(&tx, RUN, "node.opened", cause, json!({
+                "class":"subagent", "node":child, "parent":"core", "opened_by_turn":turn
+            }))?;
+            tx.execute("INSERT INTO nodes(run,id,parent,depth,opened,state) VALUES(?,?,'core',1,?,'open')",
+                rusqlite::params![RUN, child, cause])?;
+        }
+        let mut audit = String::from("Review the counts.");
+        super::super::research_context(&tx, RUN, "audit", false, "Read trace.jsonl.", &mut audit)?;
+        assert!(audit.contains("name: research-subagent"));
+        assert!(!audit.contains("Private trial"));
+        assert!(!audit.contains("research-core"));
+        let mut ordinary = String::new();
+        super::super::research_context(&tx, RUN, "general", false, "Summarize.", &mut ordinary)?;
+        assert!(ordinary.is_empty());
+        assert!(!super::super::research_parent(&tx, "another-run", "audit")?);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_digest_recall_is_local_bounded_and_excludes_cancelled_answers() -> Result<()> {
+        use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+        let mut journal = journal("recall")?;
+        let tx = journal.db.transaction()?;
+        let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
+        store::seed(&tx, RUN, &crate::profile_agents::defaults()?, &catalog, &store::ChangeActor::User)?;
+        assert!(super::super::last_core_answer(&tx, RUN)?.is_none());
+        let mut cause = crate::journal::append_test_fact(&tx, RUN, "run.started", 0, json!({}))?;
+        let mut committed = 0;
+        for (id, role, phase, status, text) in [
+            ("decision", "core", "final", "complete", "✓".repeat(1025)),
+            ("stopped", "core", "final", "cancelled", "obsolete".to_owned()),
+            ("partial", "core", "commentary", "complete", "uncommitted".to_owned()),
+            ("other", "advisor", "final", "complete", "unrelated".to_owned()),
+        ] {
+            tx.execute(
+                "INSERT INTO jobs(run,id,seq,revision,provider,phase) VALUES(?,?,?,'test','test',?)",
+                rusqlite::params![RUN, id, cause, status],
+            )?;
+            cause = crate::journal::append_explicit(
+                &tx, RUN, "message.completed", cause, json!({ "message_id": id, "index": 0, "actor": role,
+                    "stream_final": true, "text": text, "role": role, "phase": phase }),
+                FactMetadata {
+                    actor: ActorRef::Engine, cause: CauseRef::System("fixture"),
+                    subject: SubjectId::Run(RUN), turn: Some(id), kind_version: 1,
+                },
+            )?;
+            if id == "decision" {
+                committed = cause;
+            }
+        }
+        assert_eq!(super::super::last_core_answer(&tx, RUN)?,
+            Some(json!({"seq": committed, "text": "✓".repeat(1024), "truncated": true})));
+        assert!(super::super::last_core_answer(&tx, "other")?.is_none());
+        for (role, direct, expected) in [("manager", true, true), ("manager", false, false), ("advisor", true, false)] {
+            let mut context = String::new();
+            super::super::research_context(&tx, RUN, role, direct, "research", &mut context)?;
+            assert_eq!(context.contains("\"last_core_answer\":"), expected, "{role}, direct={direct}");
+        }
+        Ok(())
+    }
+
     fn advisor(items: &[&str]) -> Result<AgentEntry> {
         let text = json!([{"name":"advisor","role":"side","enabled":true,"prompt":{"inline":{"text":"judge"}},
             "tools":[],"wake":{"cadence":"none","signals":[]},"context":{"items":items},
@@ -220,4 +297,41 @@ mod gating {
         }
         Ok(())
     }
+}
+
+
+#[test]
+fn twelve_public_seeds_fit_the_judge_budget_without_merging_different_identities() -> anyhow::Result<()> {
+    use rusqlite::params;
+    use serde_json::json;
+
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    let tx = db.transaction()?;
+    tx.execute_batch("CREATE TABLE native_domain_events(run TEXT, seq INTEGER, kind TEXT, payload TEXT, cause INTEGER)")?;
+    let kind = "experiment.paired_grade.recorded";
+    for seed in 7_000_000..7_000_012 {
+        let fact = json!({
+            "id":format!("pair-0123456789abcdef-{seed}"),"profile":"c".repeat(64),
+            "pair":{"baseline":0.5045454545454545,"candidate":0.4136363636363637,
+                "seed":seed,"split":"public","metric":"craftax_classic","disposition":"scored",
+                "baseline_hash":"a".repeat(64),"candidate_hash":"b".repeat(64)}
+        });
+        tx.execute("INSERT INTO native_domain_events VALUES('run',?1,?2,?3,123)",
+                   params![seed, kind, fact.to_string()])?;
+    }
+    let (rows, truncated) = super::evidence(&tx, "run")?;
+    assert!(!truncated);
+    assert_eq!(rows.len(), 12);
+    assert!(serde_json::to_vec(&rows)?.len() <= super::EVIDENCE_BYTES);
+    assert_eq!(rows[2].fact["pair"]["seed"], 7_000_002);
+    assert_eq!(rows[2].fact["identity_seq"], rows[11].seq);
+    assert_eq!(rows[11].fact["pair"]["candidate_hash"], "b".repeat(64));
+    tx.execute("UPDATE native_domain_events SET cause=222 WHERE seq=7000010", [])?;
+    let (other, _) = super::evidence(&tx, "run")?;
+    assert!(other[other.len()-2].fact.get("identity_seq").is_none());
+    tx.execute("UPDATE native_domain_events SET payload=json_set(payload,'$.pair.split','heldout')", [])?;
+    let (heldout, partial) = super::evidence(&tx, "run")?;
+    assert!(partial);
+    assert!(heldout.iter().all(|row| row.fact.get("identity_seq").is_none()));
+    Ok(())
 }

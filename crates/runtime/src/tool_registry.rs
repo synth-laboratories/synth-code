@@ -77,6 +77,8 @@ pub(crate) enum ToolRefusalCode {
     MemoryPackDisabled,
     /// A `research_record_*` tool call was refused by store containment, runtime bounds, or schema/log validation (SYN-6638).
     ResearchRecordRefused,
+    /// A `temper_automation` tool call was refused by validation, bounds, path containment, or missing approval (SUB-635..640).
+    TemperAutomationRefused,
     /// `enable_pack` named a pack outside the bundled backend packs.
     PackUnknown,
     /// `enable_pack` named a pack not shipped in this edition or release scope.
@@ -110,6 +112,9 @@ pub(crate) enum ToolRefusalCode {
     TargetNotUtf8,
     /// Delivery refused the approved operation without a recorded domain code.
     EffectDeliveryRefused,
+    PluginUnavailable,
+    PluginBindingChanged,
+    PluginArgumentsOutOfScope,
     /// The research adapter refused the approved effect; the output's `refusal` says why. // lane:refusecause
     ResearchEffectRefused,
     /// `read_file` named a `.env` / `.env.*` file: credentials cross by name only (`credential_list`). // lane:scriptlaunch
@@ -289,6 +294,10 @@ struct PathField {
 struct CreateArgs {
     path: String,
     content: String,
+    #[serde(default)]
+    required_reviews: Option<Vec<String>>,
+    #[serde(default)]
+    prerequisites: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +310,10 @@ enum ReplaceArgs {
         /// The model means to discard most of the file; skips the fragment guard.
         #[serde(default)]
         rewrite: Option<bool>,
+        #[serde(default)]
+        required_reviews: Option<Vec<String>>,
+        #[serde(default)]
+        prerequisites: Option<Vec<String>>,
     },
     Restore { path: String, restore_sha256: String, before: String },
 }
@@ -414,25 +427,70 @@ impl ToolRegistry {
                 && crate::profile_agents::store::active(tx, key.run)?.is_some_and(|set|
                     set.agents.iter().any(|entry| entry.enabled && entry.name == "visualizer"))
             {
-                queue.description = "Queue a message to a permitted role; sending to an enabled side agent queues the message and wakes it. Visualizer is enabled: send a panel request to role visualizer with the research question, source ID and supporting receipt. For an incoming Advisor panel request, use forward_message_seq with its agent.message sequence to preserve every citation. Attach the current researcher request in request so Visualizer knows which view to open.";
+                queue.description = "Queue a message to a permitted role; sending to an enabled side agent queues the message and wakes it. Visualizer is enabled: for a persistent monitored panel, send role visualizer the exact registered source ID, declared view ID and freshness requirement. Confirm the panel_update receipt before reporting it ready. For an incoming Advisor panel request, use forward_message_seq with its agent.message sequence to preserve every citation, and attach the current question in request.";
+            }
+            if cfg!(feature = "public-edition") {
+                tools.extend(crate::core_plugin::definitions()?);
             }
             tools.extend(crate::research_actions::definitions()?);
             tools.extend(crate::campaign_read::definition(tx, key.run)?); // lane:hcread
+            tools.push(crate::surface::temper_automation_definition()?);
         }
         if let Some(terminals) = &self.terminals
             && let Some(full) = terminals.tools_for(tx, key)?
         {
+            if full && actor == "core"
+                && crate::surface::agent_ui::portal_enabled(tx, key.run, key.turn)?
+            {
+                tools.push(FunctionTool {
+                    kind: "function", name: "portal", strict: true,
+                    description: include_str!("surface/portal_tool.txt"),
+                    parameters: serde_json::from_str(r#"{"type":"object","properties":{"request_json":{"type":"string"}},"required":["request_json"],"additionalProperties":false}"#)?,
+                });
+            }
             let (description, schema) = if full {
-                ("Observe or change attached terminal presentation: notice, checklist, pill, panel, layout, expand, follow, focus or group. Observe before mutating. A null pill text or panel view clears it; a null tiling undoes the last presentation change.",
+                ("Observe before changing attached terminal presentation. The panel action displays a source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group.",
                  include_str!("surface/agent_ui.schema.json"))
             } else {
                 ("Observe the agent UI revision, post an agent notice, or update your task checklist. Observe before changing state.",
                  include_str!("surface/agent_ui_legacy.schema.json"))
             };
+            let swift = crate::surface::agent_ui::swift_enabled(tx, key.run, key.turn)?;
+            if swift && !full && actor != "core" {
+                return Ok(tools);
+            }
+            let (description, parameters) = if swift && actor == "core" {
+                static SCHEMA: std::sync::OnceLock<Box<RawValue>> = std::sync::OnceLock::new();
+                static MAC_SCHEMA: std::sync::OnceLock<Box<RawValue>> = std::sync::OnceLock::new();
+                let cache = if full { &SCHEMA } else { &MAC_SCHEMA };
+                if cache.get().is_none() {
+                    let mut ui: serde_json::Value = serde_json::from_str(schema)?;
+                    let variants = ui["properties"]["request"]["anyOf"].as_array_mut()
+                        .ok_or_else(|| anyhow::anyhow!("agent_ui_request_schema"))?;
+                    if !full {
+                        variants.retain(|v| v["properties"]["action"]["enum"][0] == "observe");
+                    }
+                    variants.push(serde_json::from_str(include_str!("surface/swift_panel.schema.json"))?);
+                    let _ = cache.set(to_raw_value(&ui)?);
+                }
+                if let Some(queue) = tools.iter_mut().find(|tool| tool.name == "queue_to"
+                    && tool.description.contains("Visualizer is enabled"))
+                {
+                    queue.description = "Queue a message to a permitted role and wake it. For a persistent monitored view, send role visualizer the exact registered source ID, declared view ID and freshness requirement. Confirm its panel_update receipt. Preserve Advisor citations via forward_message_seq. For general Mac panels use ui.swift_panel directly.";
+                }
+                let description = if !full {
+                    "Observe first. Use action swift_panel directly to create Mac charts, metrics or tables. Update by sending the full panel again with the same id and latest revision. Null removes it. Committed means saved, visibility needs host verification."
+                } else {
+                    "Observe before mutating the owner UI. Use action swift_panel directly for general Mac panels, charts, metrics and tables. Create with a stable id and replace data with the same id. No source, Glyph or visualizer required. Null panel removes it. Committed means saved, visibility needs host verification. The panel action displays a registered source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group."
+                };
+                (description, cache.get().ok_or_else(|| anyhow::anyhow!("agent_ui_schema"))?.as_ref())
+            } else {
+                (description, serde_json::from_str(schema)?)
+            };
             tools.push(FunctionTool {
                 kind: "function", name: "ui", strict: true,
                 description,
-                parameters: serde_json::from_str(schema)?,
+                parameters,
             });
         }
         Ok(tools)
@@ -531,7 +589,7 @@ impl ToolRegistry {
             if !crate::command_run::ADVERTISED || step.actor != "core" {
                 return Ok(refused(ToolRefusalCode::UnknownTool));
             }
-            return recover_refusal(crate::command_result::read(transaction, step.run, call.arguments));
+            return recover_refusal(crate::command_result::read(transaction, step.run, step.cause, call.arguments));
         }
         if call.name == crate::grade_record::TOOL { // SYN-6714: Core records each measurement it ran
             if !crate::command_run::ADVERTISED || step.actor != "core" {
@@ -552,8 +610,20 @@ impl ToolRegistry {
             return recover_refusal(crate::research_actions::propose(transaction, step, call, action));
         }
         if call.name == crate::campaign_read::NAME { return recover_refusal(crate::campaign_read::dispatch(transaction, step, call)); } // lane:hcread
+        if matches!(call.name, crate::core_plugin::DISCOVER | crate::core_plugin::READ) {
+            return recover_refusal(crate::mcp_bridge::dispatch_plugin(transaction, step, call));
+        }
         if crate::mcp_bridge::is_bridge_tool(call.name) {
             return recover_refusal(crate::mcp_bridge::dispatch(transaction, step, call)); // lane:mcpbridge
+        }
+        if call.name == crate::surface::TEMPER_AUTOMATION_TOOL {
+            return recover_refusal(crate::surface::temper_automation_dispatch(transaction, step, call));
+        }
+        if call.name == "portal" {
+            if let Some(terminals) = &self.terminals {
+                return crate::surface::agent_ui::portal_dispatch(terminals, transaction, step, call);
+            }
+            return Ok(refused(ToolRefusalCode::UiUnavailable));
         }
         if call.name == "ui" {
             if let Some(terminals) = &self.terminals {
@@ -589,10 +659,16 @@ impl ToolRegistry {
             (_, "hide_monitor") => parse(call.arguments).map(|args| crate::agent_tools::ui::hide_monitor(transaction, step, call, args)), // lane:uitools
             (_, "open_side_agent_panel") => parse(call.arguments).map(|args| crate::agent_tools::ui::open_side_agent_panel(transaction, step, call, args)), // lane:uitools
             (ToolKind::Agent, _) => return Ok(refused(ToolRefusalCode::ToolUnavailable)),
-            (_, "read_file") => parse(call.arguments).map(|args: ReadArgs| read_file(&args)),
-            (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| count_bytes(&args.path)),
+            (_, "read_file") => parse(call.arguments).map(|args: ReadArgs| {
+                crate::plugin_revocation::check_read(transaction, step.run, &args.path)?;
+                read_file(&args)
+            }),
+            (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| {
+                crate::plugin_revocation::check_read(transaction, step.run, &args.path)?;
+                count_bytes(&args.path)
+            }),
             (_, "create_file") => parse(call.arguments).map(|args: CreateArgs| {
-                propose(transaction, step, call, Action::Create, args.path, args.content, None)
+                create_file(transaction, step, call, args)
             }),
             (_, "replace_file") => parse(call.arguments).map(|args| replace_file(transaction, step, call, args)),
             (_, name) => anyhow::bail!("tool_registry_missing_dispatch tool={name}"),
@@ -626,6 +702,8 @@ pub(crate) fn catalog_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .map(|tool| tool.name)
         .chain(crate::agent_tools::LANE_TOOLS.iter().map(|tool| tool.name))
+        .chain(crate::side_angel::EVIDENCE_TOOLS)
+        .chain([crate::side_angel::QUESTION_TOOL, crate::surface::TEMPER_AUTOMATION_TOOL])
 }
 
 #[cfg(test)]
@@ -888,6 +966,29 @@ pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
     Ok(encoded)
 }
 
+fn create_file(
+    transaction: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+    args: CreateArgs,
+) -> Result<ToolDispatch> {
+    if let Some(rejection) = crate::agent_tools::check_action_boundary(
+        transaction,
+        step,
+        &crate::agent_tools::ActionBoundaryRequest {
+            stage: "create_file",
+            target: Some(&args.path),
+            body: &args.content,
+            forward_message_seq: None,
+            required_reviews: args.required_reviews.as_deref(),
+            prerequisites: args.prerequisites.as_deref(),
+        },
+    )? {
+        return Ok(rejection);
+    }
+    propose(transaction, step, call, Action::Create, args.path, args.content, None)
+}
+
 fn replace_file(
     transaction: &Transaction,
     step: &StepContext<'_>,
@@ -895,7 +996,28 @@ fn replace_file(
     args: ReplaceArgs,
 ) -> Result<ToolDispatch> {
     let (path, content, before) = match args {
-        ReplaceArgs::Content { path, content, before, rewrite } => {
+        ReplaceArgs::Content {
+            path,
+            content,
+            before,
+            rewrite,
+            required_reviews,
+            prerequisites,
+        } => {
+            if let Some(rejection) = crate::agent_tools::check_action_boundary(
+                transaction,
+                step,
+                &crate::agent_tools::ActionBoundaryRequest {
+                    stage: "replace_file",
+                    target: Some(&path),
+                    body: &content,
+                    forward_message_seq: None,
+                    required_reviews: required_reviews.as_deref(),
+                    prerequisites: prerequisites.as_deref(),
+                },
+            )? {
+                return Ok(rejection);
+            }
             if rewrite != Some(true) && let Some(refusal) = replace_fragment(&path, &content, &before) {
                 return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
             }
@@ -1033,7 +1155,7 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "read_journal",
-        description: "Read run facts after seq since, optionally filtered by dotted journal event kinds (e.g. effect.refused, turn.finished, tool.finished, source.fact, monitor.fired). Do NOT pass digest section names (turns, failures, tool_calls); omit kinds or pass [] to read all events since `since`. Bounded and read-only; page with since.",
+        description: "Read run facts after seq since, optionally filtered by dotted journal event kinds (e.g. effect.refused, turn.finished, tool.finished, source.fact, monitor.fired, mcp.event). Do NOT pass digest section names (turns, failures, tool_calls); omit kinds or pass [] to read all events since `since`. Bounded and read-only; page with since.",
         kind: ToolKind::Agent,
         parameters: crate::agent_tools::READ_JOURNAL_SCHEMA,
     },
@@ -1231,6 +1353,149 @@ mod tests {
     }
 
     #[test]
+    fn ui_mac_host_only_grants_panels() -> Result<()> {
+        use crate::surface::agent_ui::{Policy, Terminals};
+        use crate::turn_steps::StepKey;
+
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let mut journal = journal("mac-host")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let key = StepKey { run: RUN, turn: context.turn, step: 0 };
+        let host = terminals.attach(RUN, Policy::MacPanels)?;
+        let defs = registry.step_definitions(&tx, &key, context.actor)?;
+        let ui = defs
+            .iter()
+            .find(|t| t.name == "ui")
+            .ok_or_else(|| anyhow::anyhow!("attached owner"))?;
+        let schema: serde_json::Value = serde_json::from_str(ui.parameters.get())?;
+        let variants = schema["properties"]["request"]["anyOf"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("ui schema anyOf array"))?;
+        assert_eq!(variants.len(), 2);
+        let notice = call("ui", r#"{"request":{"action":"notice","expected_revision":0,"text":"Ready"}}"#);
+        assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UnknownTool));
+        let panel = call("ui", r#"{"request":{"action":"swift_panel","expected_revision":0,"id":"report","panel":{"title":"Builds","subtitle":"","style":"table","unit":"","rows":[{"label":"Status","value":"Ready"}]}}}"#);
+        assert!(matches!(registry.dispatch(&tx, &context, &panel)?, ToolDispatch::Completed { .. }));
+        drop(host);
+        assert_eq!(registry.dispatch(&tx, &context, &panel)?, refused(ToolRefusalCode::UiUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn ui_swift_panel_lifecycle_and_permissions() -> Result<()> {
+        use crate::surface::agent_ui::{Policy, Terminals};
+        use crate::turn_steps::StepKey;
+        use serde_json::json;
+
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let mut journal = journal("swift-panel")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let key = StepKey { run: RUN, turn: context.turn, step: 0 };
+        let _owner = terminals.attach(RUN, Policy::On)?;
+        let defs = registry.step_definitions(&tx, &key, "core")?;
+        assert!(defs.iter().any(|t| t.name == "ui" && t.parameters.get().contains("swift_panel")));
+        let panel = |value: i64| json!({"title":"Builds","subtitle":"","style":"bars",
+            "unit":"%","rows":[{"label":"Passed","value":value}]});
+        let request = |revision: i64, panel: serde_json::Value| json!({"request":{
+            "action":"swift_panel","expected_revision":revision,"id":"demo","panel":panel
+        }}).to_string();
+        let latest = || tx.query_row(
+            "SELECT seq,json_extract(payload,'$.state.presentation.swift_panels.demo.rows[0].value')
+             FROM events WHERE kind='agent.ui.changed' ORDER BY seq DESC LIMIT 1", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?)));
+        let send = |args: &str| registry.dispatch(&tx, &context, &call("ui", args));
+        let create = request(0, panel(30));
+        let off = terminals.attach(RUN, Policy::Off)?;
+        assert_eq!(send(&create)?, refused(ToolRefusalCode::UiControlDisabled));
+        drop(off);
+        assert_eq!(send(&request(0, panel(101)))?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+        assert!(matches!(send(&create)?, ToolDispatch::Completed { .. }));
+        assert_eq!(latest()?.1, Some(30.0));
+        assert_eq!(send(&create)?, refused(ToolRefusalCode::UiRevisionConflict));
+        assert!(matches!(send(&request(latest()?.0, panel(80)))?, ToolDispatch::Completed { .. }));
+        assert_eq!(latest()?.1, Some(80.0));
+        assert!(matches!(send(&request(latest()?.0, json!(null)))?, ToolDispatch::Completed { .. }));
+        assert_eq!(latest()?.1, None);
+        let _ask = terminals.attach(RUN, Policy::Ask)?;
+        assert!(matches!(send(&request(latest()?.0, panel(90)))?, ToolDispatch::Completed { .. }));
+        assert_eq!(latest()?.1, None);
+        assert_eq!(send(&request(latest()?.0, panel(91)))?, refused(ToolRefusalCode::UiConfirmationPending));
+        Ok(())
+    }
+
+    #[test]
+    fn portal_requires_pinned_turn_and_live_permission() -> Result<()> {
+        use crate::surface::agent_ui::{Policy, Terminals};
+        use crate::turn_steps::StepKey;
+        let terminals = Terminals::default();
+        let registry = ToolRegistry::with_terminals(terminals.clone());
+        let mut journal = journal("portal")?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let key = StepKey {
+            run: RUN,
+            turn: context.turn,
+            step: 0,
+        };
+        let request = call("portal", r#"{"request_json":"{\"op\":\"list\"}"}"#);
+        let owner = terminals.attach(RUN, Policy::On)?;
+        assert_eq!(
+            registry.dispatch(&tx, &context, &request)?,
+            refused(ToolRefusalCode::UiControlDisabled)
+        );
+        assert!(
+            registry
+                .step_definitions(&tx, &key, "core")?
+                .iter()
+                .any(|t| t.name == "portal")
+        );
+        assert!(matches!(
+            registry.dispatch(&tx, &context, &request)?,
+            ToolDispatch::Completed { .. }
+        ));
+        let send = |action: serde_json::Value| {
+            let args = serde_json::json!({"request_json":action.to_string()}).to_string();
+            registry.dispatch(&tx, &context, &call("portal", &args))
+        };
+        let page = serde_json::json!({"id":"plan","name":"Plan","blocks":[
+            {"kind":"slider","label":"Size","min":1,"max":10,"number":2},
+            {"kind":"calc","label":"Double","program":["$0","2","*"]}
+        ]});
+        let put = serde_json::json!({"op":"edit","name":"agent-plan","base":0,
+            "mutation":"create","change":{"kind":"put","document":{
+                "schema":"synth.portal/1","title":"Trial","pages":[page]
+            }}});
+        assert!(matches!(send(put)?, ToolDispatch::Completed { .. }));
+        let simulate = serde_json::json!({"op":"simulate","name":"agent-plan","base":1,
+            "page":"plan","index":0,"input":{"kind":"slide","number":7}});
+        let preview = send(simulate)?;
+        assert!(format!("{preview:?}").contains("14"), "{preview:?}");
+        let feedback = send(serde_json::json!({"op":"feedback","name":"agent-plan"}))?;
+        assert!(format!("{feedback:?}").contains("reports"));
+        let notices: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE run=? AND kind='portal.changed'",
+            [RUN], |r| r.get(0),
+        )?;
+        assert_eq!(notices, 1);
+        let veto = terminals.attach(RUN, Policy::Ask)?;
+        assert_eq!(
+            registry.dispatch(&tx, &context, &request)?,
+            refused(ToolRefusalCode::UiControlDisabled)
+        );
+        drop(veto);
+        drop(owner);
+        assert_eq!(
+            registry.dispatch(&tx, &context, &request)?,
+            refused(ToolRefusalCode::UiControlDisabled)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ui_actions_require_an_attached_owner_and_current_revision() -> Result<()> {
         use crate::surface::agent_ui::{Policy, Terminals};
         use crate::turn_steps::StepKey;
@@ -1278,7 +1543,17 @@ mod tests {
         let context = step(journal.cause);
         let tx = journal.db.transaction()?;
         let key = StepKey { run: RUN, turn: context.turn, step: 0 };
-        registry.step_definitions(&tx, &key, context.actor)?;
+        let definitions = registry.step_definitions(&tx, &key, context.actor)?;
+        let ui = definitions.iter().find(|tool| tool.name == "ui").context("attached UI tool")?;
+        assert!(ui.description.contains("without monitors"));
+        assert!(ui.description.contains("exact source and view"));
+        assert!(ui.description.contains("panel_update receipt"));
+        assert!(!definitions.iter().any(|tool| tool.name == "panel_update"));
+        let schema: WireJson = serde_json::from_str(ui.parameters.get())?;
+        let variants = schema["properties"]["request"]["anyOf"].as_array().context("UI variants")?;
+        assert!(variants.iter().any(|variant| variant["properties"]["action"]["enum"][0] == "panel"
+            && variant["properties"]["action"]["description"].as_str()
+                .is_some_and(|description| description.contains("creates no monitoring"))));
         tx.execute("INSERT INTO surface_sources VALUES(?,?,?,?)",
             rusqlite::params![RUN, "jobs", r#"{"views":["jobs"]}"#, journal.cause])?;
         let target = serde_json::json!({"turn":"turn-1","tool":"t1"});
@@ -1308,7 +1583,23 @@ mod tests {
             action["expected_revision"] = serde_json::json!(revision);
             let argument = serde_json::json!({"request":action}).to_string();
             let request = call("ui", &argument);
-            assert!(matches!(registry.dispatch(&tx, &context, &request)?, ToolDispatch::Completed { .. }));
+            let ToolDispatch::Completed { output_json } = registry.dispatch(&tx, &context, &request)? else {
+                anyhow::bail!("native UI action did not complete");
+            };
+            let receipt: WireJson = serde_json::from_str(&output_json)?;
+            if changed == "panels" {
+                assert_eq!(receipt["output"]["panel_scope"], "terminal_presentation");
+                assert_eq!(receipt["output"]["monitors_created"], false);
+                let persistent: i64 = tx.query_row(
+                    "SELECT count(*) FROM side_panels_v1 WHERE run=?", [RUN], |row| row.get(0),
+                )?;
+                let monitors: i64 = tx.query_row(
+                    "SELECT count(*) FROM monitors_v1 WHERE run=?", [RUN], |row| row.get(0),
+                )?;
+                assert_eq!((persistent, monitors), (0, 0));
+            } else {
+                assert!(receipt["output"].get("panel_scope").is_none());
+            }
             let state = serde_json::to_value(crate::surface::agent_ui::snapshot(&tx, RUN, i64::MAX)?)?;
             revision = state["revision"].as_i64().context("UI revision")?;
             assert_ne!(previous["presentation"][changed], state["presentation"][changed]);
@@ -1431,6 +1722,129 @@ mod tests {
     }
 
     #[test]
+    fn native_ui_observe_reports_only_scoped_owner_mount_and_effective_measurement() -> Result<()> {
+        use crate::protocol::Command;
+        use crate::surface::{self, Feed, agent_ui::Policy};
+        use crate::turn_steps::StepKey;
+        use engine_core::view_state::ViewState;
+        use serde_json::json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let feed = Feed::default();
+        let registry = ToolRegistry::with_terminals(feed.terminals.clone());
+        let _terminal = feed.terminals.attach(RUN, Policy::Ask)?;
+        let mut journal = journal("ui-owner-measurement")?;
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let registration = || serde_json::from_value(json!({
+            "source": "queue-source", "plugin": "rex", "dialect": "status",
+            "dialect_version": 1, "schema_ref": "measurement-state", "transport": "push",
+            "bounds": {"max_payload_bytes": 1024}, "facts": {"state": {"type": "object"}},
+            "streams": {}, "views": ["queue"]
+        }));
+        let mount = || serde_json::from_value(json!({
+            "id": "owner-queue", "source_id": "queue-source", "view_id": "queue",
+            "slot": "right.top", "density": "standard"
+        }));
+
+        let db = &mut journal.db;
+        let other_run = "other-owner-run";
+        db.execute("INSERT INTO runs VALUES(?)", [other_run])?;
+        db.execute("INSERT INTO run_state VALUES(?,'active')", [other_run])?;
+        {
+            let tx = db.transaction()?;
+            crate::journal::append_test_fact(&tx, other_run, "run.started", 0, json!({}))?;
+            tx.commit()?;
+        }
+        let seed = |db: &mut Connection, run: &str, value: i64| -> Result<i64> {
+            let registered = surface::write(db, run, Command::SourceRegister(registration()?), &feed)?
+                .into_wire()?;
+            let cause = registered["seq"].as_i64().ok_or_else(|| anyhow::anyhow!("missing source seq"))?;
+            let receipt = surface::write(db, run, Command::SourceFact(serde_json::from_value(json!({
+                "source": "queue-source", "dialect": "status", "dialect_version": 1,
+                "id": "measurement", "kind": "state", "cause": cause,
+                "payload": {"measurement": {
+                    "project": "private title", "source_cursor": 42, "source_time_ms": now - 2000,
+                    "valid_until_ms": now + 120000, "value": value
+                }, "unrelated": "private content"}
+            }))?), &feed)?.into_wire()?;
+            let mut layout = ViewState::default().layout;
+            layout.mounts.push(mount()?);
+            if run == RUN {
+                layout.mounts.push(serde_json::from_value(json!({
+                    "id": "advisor-queue", "source_id": "queue-source", "view_id": "queue",
+                    "slot": "right.bottom", "density": "standard", "mounted_by": "advisor"
+                }))?);
+            } else {
+                layout.mounts[0].id = serde_json::from_value(json!("foreign-queue"))?;
+            }
+            db.execute(
+                "INSERT INTO run_view_state(run,revision,layout) VALUES(?,?,?)",
+                rusqlite::params![run, 1, serde_json::to_string(&layout)?],
+            )?;
+            receipt["seq"].as_i64().ok_or_else(|| anyhow::anyhow!("missing measurement seq"))
+        };
+        let own_seq = seed(db, RUN, 7)?;
+        seed(db, other_run, 99)?;
+        let health = |db: &mut Connection, run: &str, state: &str| -> Result<()> {
+            surface::write(db, run, Command::SourceHealth(serde_json::from_value(json!({
+                "source": "queue-source", "dialect": "status", "dialect_version": 1,
+                "generation": 1, "state": state
+            }))?), &feed)?;
+            Ok(())
+        };
+        health(db, RUN, "connected")?;
+        health(db, other_run, "stale")?;
+        let context = step(journal.cause);
+        let observe = |db: &mut Connection, actor: &str| -> Result<WireJson> {
+            let tx = db.transaction()?;
+            let scope = StepContext { actor, ..context };
+            let key = StepKey { run: RUN, turn: scope.turn, step: 0 };
+            feed.terminals.tools_for(&tx, &key)?;
+            let ToolDispatch::Completed { output_json } = registry.dispatch(
+                &tx, &scope, &call("ui", r#"{"request":{"action":"observe"}}"#),
+            )? else {
+                anyhow::bail!("native observe did not return a result");
+            };
+            tx.commit()?;
+            Ok(serde_json::from_str(&output_json)?)
+        };
+        let reply = observe(db, "core")?;
+        assert_eq!(reply["output"]["owner_mounts"], json!([{
+            "id": "owner-queue", "source_id": "queue-source", "view_id": "queue",
+            "measurement": {"journal_seq": own_seq, "source_cursor": 42, "source_time_ms": now - 2000,
+                            "valid_until_ms": now + 120000, "value": 7, "freshness": "fresh"}
+        }]));
+        assert!(!reply.to_string().contains("private"));
+        assert!(!reply.to_string().contains("foreign-queue"));
+        assert!(observe(db, "advisor")?["output"].get("owner_mounts").is_none());
+
+        health(db, RUN, "unavailable")?;
+        let stale = observe(db, "core")?;
+        let measurement = &stale["output"]["owner_mounts"][0]["measurement"];
+        assert_eq!(measurement["freshness"], "stale");
+        assert_eq!(measurement["source_cursor"], 42);
+        assert_eq!(measurement["value"], 7);
+
+        // Reconnect the publisher, then commit an actually expired sample. A
+        // connected publisher does not extend that sample's authored lifetime.
+        health(db, RUN, "connected")?;
+        surface::write(db, RUN, Command::SourceFact(serde_json::from_value(json!({
+            "source": "queue-source", "dialect": "status", "dialect_version": 1,
+            "id": "expired", "kind": "state", "cause": own_seq,
+            "payload": {"measurement": {
+                "project": "private title", "source_cursor": 43, "source_time_ms": now - 1000,
+                "valid_until_ms": now - 1, "value": 8
+            }}
+        }))?), &feed)?;
+        let expired = observe(db, "core")?;
+        let measurement = &expired["output"]["owner_mounts"][0]["measurement"];
+        assert_eq!(measurement["freshness"], "stale");
+        assert_eq!(measurement["source_cursor"], 43);
+        assert_eq!(measurement["valid_until_ms"], now - 1);
+        Ok(())
+    }
+
+    #[test]
     fn definitions_golden_public_vs_beta() -> Result<()> {
         let public = ToolRegistry::new(ToolSurface::Workspace);
         assert_eq!(names(&public)?, ["read_file", "count_bytes", "create_file", "replace_file", "mcp_search", "mcp_describe", "mcp_call", "mcp_run"]); // lane:mcpbridge lane:mcprun
@@ -1505,6 +1919,7 @@ mod tests {
             "tool.finished",
             "source.fact",
             "monitor.fired",
+            "mcp.event",
             "turns, failures, tool_calls",
             "omit kinds",
         ] {
@@ -1946,7 +2361,7 @@ mod tests {
     #[test]
     fn settled_effects_map_to_function_call_output() -> Result<()> {
         assert_eq!(
-            effect_output(&DeliveryReceipt::Denied { seq: 4 })?.as_deref(),
+            effect_output(&DeliveryReceipt::Denied { seq: 4, replaced_by: None })?.as_deref(),
             Some(r#"{"status":"denied"}"#)
         );
         assert_eq!(effect_output(&DeliveryReceipt::Approved { seq: 4 })?, None);

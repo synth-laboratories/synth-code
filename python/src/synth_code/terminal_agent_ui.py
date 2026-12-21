@@ -9,6 +9,7 @@ from . import ui_trace
 from .job_tray import JobRow
 from .limits import LIMITS
 from .omission import fit_rows, fit_tail, more_marker
+from .terminal_automations import AutomationsPane, render_automation_list
 from .view import fit_cells, sanitize_text
 
 
@@ -82,7 +83,8 @@ class AgentUi:
             closed.get(key) == turn for key in (intent["id"], f"{view['source']}:{view['view']}")
         )
         accepted = actor == "owner" and pending is not None and (
-            view is not None or intent["action"] == "layout" and intent.get("tiling") is not None
+            view is not None or intent["action"] == "swift_panel"
+            or intent["action"] == "layout" and intent.get("tiling") is not None
         )
         ui_trace.emit(
             "agent", kind, **fields, intent=intent["action"], turn=turn_key,
@@ -113,6 +115,13 @@ class AgentUi:
         if self.pending is None:
             return None
         action = self.pending["action"]
+        if action["action"] == "swift_panel":
+            verb = "Remove" if action["panel"] is None else "Set"
+            suffix = f"? [y/n] #{self.revision}"
+            label = f"{verb} panel {action['id']}"
+            if width < len(verb) + len(suffix) + 8:
+                return None
+            return fit_cells(label, width - len(suffix)) + suffix
         detail = (
             f"mount {action['view']['view']}"
             if action["action"] == "panel"
@@ -249,6 +258,20 @@ class AgentUi:
             lines = host.single(panel["view"], panel["source"], width, size - 1, compact=compact)
             rows.extend((line.style.value, line.text) for line in lines[:size - 1])
         return rows[:limit]
+
+    @staticmethod
+    def automation_rows(automations: AutomationsPane, width: int, limit: int) -> list:
+        """Project compact Temper automation drawer rows bounded to `limit`."""
+        if limit <= 0 or automations.projection is None or not automations.projection.rows:
+            return []
+        rows = render_automation_list(
+            automations.projection,
+            width,
+            selected_id=automations.selected_id,
+            focused=False,
+            panel_names=automations.panel_names,
+        )
+        return _fit_agent_rows(rows, limit)
 
 
 def _fit_agent_rows(rows: list, limit: int) -> list:

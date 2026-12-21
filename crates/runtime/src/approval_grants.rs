@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const GRANT_SET: &str = "approval.grant.set";
 pub(crate) const GRANT_CLEARED: &str = "approval.grant.cleared";
 /// The decision actor on an approval a grant made.
+#[cfg(any(test, not(feature = "public-edition")))]
 pub(crate) const GRANT_ACTOR: &str = "session_grant";
 
 /// What one owner approval also allows for the rest of this runtime process.
@@ -48,6 +49,7 @@ pub(crate) enum Rule {
     All,
 }
 
+#[cfg(any(test, not(feature = "public-edition")))]
 impl Rule {
     fn covers(&self, tool: &str) -> bool {
         match self {

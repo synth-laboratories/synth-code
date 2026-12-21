@@ -12,7 +12,7 @@ from .edition import beta_env
 from .shoal import ShoalError
 
 
-def read(origin, *, side=False, session_credential=None):
+def read(origin, *, side=False, session_credential=None, force_side_refresh=False):
     """The (token, organization) for `origin`.
 
     `session_credential` is the renewing lease reader used when no grant file or session
@@ -53,15 +53,36 @@ def read(origin, *, side=False, session_credential=None):
         raise ShoalError("inference_grant_origin_mismatch", status=403)
     if not token:
         if side:
+            if force_side_refresh:
+                from .side_enrollment import recover_side_route_credential
+
+                return recover_side_route_credential(force_refresh=True)
             from .side_enrollment import active_side_credential
 
             return active_side_credential()
         if session_credential is None:
             from .lease_renewal import session_credential
 
+            if enrollment.own_record()[0] is None:
+                with enrollment.changing_credentials(create=False):
+                    enrollment.inference_record()
+
         token, lease = session_credential()
         return token, lease["binding"]["org_id"]
     return token, beta_env("SYNTH_CODE_ORG")
+
+
+def read_side(origin, *, force_refresh: bool = False, seams=None):
+    """Resolve a side-route credential with explicit free-only recovery and latching."""
+    from . import enrollment
+
+    if beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE") or beta_env("SYNTH_CODE_INFERENCE_SESSION"):
+        return read(origin, side=True)
+    if origin.rstrip("/") != enrollment.SHOAL:
+        raise ShoalError("inference_grant_origin_mismatch", status=403)
+    from .side_enrollment import recover_side_route_credential
+
+    return recover_side_route_credential(seams, force_refresh=force_refresh)
 
 
 def renewable(origin):

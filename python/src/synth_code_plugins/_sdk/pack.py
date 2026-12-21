@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
     from synth_code.views import RenderContext, StyledLine
 
 from .contracts import (
@@ -168,7 +169,9 @@ class SourcePublisher:
         *,
         identity: str | None = None,
         anchor: JobAnchor | None = None,
+        require_enabled: Callable[[], None] | None = None,
     ) -> None:
+        self.require_enabled = require_enabled
         self.gateway = gateway
         self.pack = pack
         self.spec = next(spec for spec in pack.manifest.sources if spec.id == source)
@@ -229,6 +232,8 @@ class SourcePublisher:
                     "approval": "read",
                 }
             }
+        if self.require_enabled:
+            self.require_enabled()
         reply = self.gateway.send(
             "source.register",
             **self.binding,
@@ -349,6 +354,8 @@ class SourcePublisher:
     ) -> object:
         registered = self._required_registration()
         self.validate(payload)
+        if self.require_enabled:
+            self.require_enabled()
         return self.gateway.send(
             "source.fact",
             **self.binding,
@@ -361,6 +368,8 @@ class SourcePublisher:
     def tick(self, revision: int, payload: JsonObject) -> object:
         self._required_registration()
         self.validate(payload)
+        if self.require_enabled:
+            self.require_enabled()
         return self.gateway.send(
             "source.frame",
             **self.binding,
@@ -373,6 +382,8 @@ class SourcePublisher:
         self._required_registration()
         if self.spec.bounds.max_tail_bytes is None:
             raise ValueError(f"Source {self.identity} has no append stream")
+        if self.require_enabled:
+            self.require_enabled()
         return self.gateway.send(
             "source.frame",
             **self.binding,
@@ -383,6 +394,8 @@ class SourcePublisher:
 
     def health(self, state: Health) -> object:
         self._required_registration()
+        if self.require_enabled and state is Health.CONNECTED:
+            self.require_enabled()
         reply = self.gateway.send(
             "source.health", **self.binding, **self._generation_field, state=state.value
         )

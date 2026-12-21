@@ -671,7 +671,7 @@ impl JournalSources<'_> {
                 let status = match crate::campaign_read::source_lifecycle(self.tx, self.run, id)? {
                     Some(CampaignState::Completed | CampaignState::Cancelled) => SourceStatus::Finished,
                     Some(CampaignState::Failed | CampaignState::InDoubt) => SourceStatus::Failed,
-                    _ => SourceStatus::Running,
+                    _ => super::job_source::settled_status(self.tx, self.run, id)?.unwrap_or(SourceStatus::Running),
                 };
                 Observation {
                     shape: reading.shape,
@@ -709,15 +709,23 @@ impl JournalSources<'_> {
         }))
     }
 
+    fn file_reading(&self, glob: &str) -> Result<Result<ObservedReading, ObservationRefused>> {
+        let Some(workspace) = bound_workspace(self.tx)? else {
+            return Ok(Err(ObservationRefused::FileFailed {
+                cause: "file_workspace_unbound".to_owned(),
+            }));
+        };
+        Ok(crate::monitors::file_observer::observe_file(&workspace, glob, self.observed_at))
+    }
+
     fn observe_reading(&self, source: &Source) -> Result<Result<ObservedReading, ObservationRefused>> {
-        let not_yet = |source| Ok(Err(ObservationRefused::SourceNotObservable { source }));
         match source {
             Source::Journal { kind } => self.journal_reading(kind).map(Ok),
             Source::Job { id } => self.job_reading(id).map(Ok),
             Source::Panel { id } => self.panel(id).map(|obs| Ok(ObservedReading::from(obs))),
             Source::Glyph { stream } => Ok(crate::glyph_bridge::observe(self.tx, self.run, stream, self.observed_at)?.map(ObservedReading::from)),
             Source::Hillclimb { run } => self.hillclimb_reading(run).map(Ok), // lane:advisoragent
-            Source::File { .. } => not_yet("file"),
+            Source::File { glob } => self.file_reading(glob),
             // Probes always require `observe_stored` so approval state and SHA-256 pin are verified.
             Source::Probe { .. } => Ok(Err(ObservationRefused::ProbeFailed {
                 error: ProbeObservationError::ProbeNotApproved,

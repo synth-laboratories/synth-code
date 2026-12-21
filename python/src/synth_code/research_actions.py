@@ -22,6 +22,7 @@ from synth_code_plugins._sdk.backend_environment import (
     PUBLIC_PACKS,
     bundled_backend,
     ensure_environment,
+    plugin_envs_root,
     verified_environment,
 )
 from synth_code_plugins._sdk.backend_process import BackendRefused
@@ -267,7 +268,7 @@ def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict
             "glyph_request_changed", "mount", "staged_request_digest_required"
         )
     run = state / "runs" / run_id
-    hillclimb = _hillclimb_executable(plugins)
+    hillclimb = _hillclimb_executable()
     if hillclimb is None:
         raise BackendRefused(
             "plugin_backend_absent", "mount", "hillclimb_environment_missing"
@@ -327,8 +328,8 @@ def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict
     }
 
 
-def _hillclimb_executable(plugins: Path) -> Path | None:
-    envs = plugins / "envs"
+def _hillclimb_executable() -> Path | None:
+    envs = plugin_envs_root()
     backend = bundled_backend("hillclimb")
     if not verified_environment(backend, envs):
         return None
@@ -429,7 +430,7 @@ def resume_glyph_feeds(client: Client, workspace: Path) -> None:
             continue
         operation = by_sequence[mounted["cause"]]["payload"]["op_id"]
         output = _retained(client.state, operation) / "glyph"
-        hillclimb = _hillclimb_executable(plugins)
+        hillclimb = _hillclimb_executable()
         if hillclimb is not None and output.is_dir():
             feed = _start_feed(
                 client,
@@ -628,7 +629,7 @@ def mount_liveness(snapshot: dict, producer_run: str) -> MountLiveness:
 def _revive_awaiting_mount(client: Client, mount: dict, operation: str) -> subprocess.Popen:
     workspace = Path(client.send("describe")["target"])
     plugins = Path.home() / ".synth-code" / "plugins"
-    hillclimb = _hillclimb_executable(plugins)
+    hillclimb = _hillclimb_executable()
     output = _retained(client.state, operation) / "glyph"
     if hillclimb is None or not output.is_dir():
         raise BackendRefused(
@@ -777,7 +778,7 @@ def _deliver(
                 activation = plugin_commands.run(
                     client, workspace, plugin_action="status", pack="hillclimb"
                 )
-                executable = _hillclimb_executable(plugins)
+                executable = _hillclimb_executable()
                 if activation.get("status") != "active" or executable is None:
                     raise BackendRefused("plugin_disabled", "launch", "approved_hillclimb_enable_required")
 
@@ -845,8 +846,7 @@ def _deliver(
                     "plugin_approval_invalid", "enable", "pack_id"
                 )
             backend = bundled_backend(pack)
-            plugins = Path.home() / ".synth-code" / "plugins"
-            ensure_environment(backend, plugins / "envs")
+            ensure_environment(backend, plugin_envs_root())
             result = {
                 "pack": pack,
                 "enabled": True,

@@ -13,6 +13,24 @@ use crate::monitors::tick::{Observe, ObservedReading, tick};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
+#[test]
+fn advertised_probe_metric_parses_and_flat_output_is_rejected() {
+    let schema: serde_json::Value =
+        serde_json::from_str(crate::monitors::tools::CREATE_SCHEMA).unwrap();
+    let probe = schema["properties"]["spec"]["properties"]["source"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["properties"]["type"]["const"] == "probe")
+        .unwrap();
+    let description = probe["properties"]["command"]["description"].as_str().unwrap();
+    let sample = r#"{"fields":{"queue_depth":5}}"#;
+    assert!(description.contains(sample));
+    let result = parse_probe_output(sample.as_bytes(), 10).unwrap();
+    assert_eq!(result.observation.fields.get("queue_depth"), Some(&5.0));
+    assert!(parse_probe_output(br#"{"queue_depth":5}"#, 10).is_err());
+}
+
 fn probe_spec(command: &str, condition: Condition, every: Every) -> MonitorSpec {
     MonitorSpec {
         source: Source::Probe {

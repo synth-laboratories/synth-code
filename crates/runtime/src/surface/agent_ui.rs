@@ -11,6 +11,7 @@ use crate::domain_refusal::DomainRefusalCode;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -27,25 +28,45 @@ CREATE TABLE IF NOT EXISTS agent_ui_turns (
 CREATE TABLE IF NOT EXISTS agent_ui_full_turns (
     run TEXT NOT NULL, turn TEXT NOT NULL, PRIMARY KEY(run, turn)
 );
+CREATE TABLE IF NOT EXISTS agent_ui_swift_turns (
+    run TEXT NOT NULL, turn TEXT NOT NULL, PRIMARY KEY(run, turn)
+);
 CREATE INDEX IF NOT EXISTS agent_ui_changes ON events(run,seq) WHERE kind='agent.ui.changed';";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
+    // Connections can only request this via the owner-only Mac panel handshake.
+    #[serde(skip)]
+    MacPanels,
     On,
     Ask,
     Off,
 }
 
 type Attached = BTreeMap<String, Vec<Weak<Policy>>>;
+type SourceConnection = dyn Fn(&str, &SourceId) -> Result<bool> + Send + Sync;
 
 #[derive(Clone, Default)]
-pub(crate) struct Terminals(Arc<Mutex<Attached>>);
+pub(crate) struct Terminals {
+    attached: Arc<Mutex<Attached>>,
+    source_connected: Option<Arc<SourceConnection>>,
+}
 
 impl Terminals {
+    pub(in crate::surface) fn with_source_connection(
+        source_connected: impl Fn(&str, &SourceId) -> Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        Self { source_connected: Some(Arc::new(source_connected)), ..Self::default() }
+    }
+
+    fn source_connected(&self, run: &str, source: &SourceId) -> Result<Option<bool>> {
+        self.source_connected.as_ref().map(|lookup| lookup(run, source)).transpose()
+    }
+
     pub(crate) fn attach(&self, run: &str, policy: Policy) -> Result<Arc<Policy>> {
         let mut attached = self
-            .0
+            .attached
             .lock()
             .map_err(|_| anyhow!("terminal_registry_poisoned"))?;
         attached.retain(|_, readers| {
@@ -62,7 +83,7 @@ impl Terminals {
 
     fn policy(&self, run: &str) -> Result<Option<Policy>> {
         let attached = self
-            .0
+            .attached
             .lock()
             .map_err(|_| anyhow!("terminal_registry_poisoned"))?;
         Ok(attached
@@ -77,14 +98,20 @@ impl Terminals {
     /// Pin the advertised schema before step zero. Legacy journal retries keep their original bytes.
     pub(crate) fn tools_for(&self, tx: &Transaction, key: &StepKey<'_>) -> Result<Option<bool>> {
         if key.step == 0
-            && self.policy(key.run)?.is_some()
+            && let Some(policy) = self.policy(key.run)?
             && tx.execute(
                 "INSERT OR IGNORE INTO agent_ui_turns SELECT ?1,?2 WHERE NOT EXISTS
                 (SELECT 1 FROM turn_steps WHERE run=?1 AND turn=?2)",
                 params![key.run, key.turn],
             )? == 1
         {
-            tx.execute("INSERT INTO agent_ui_full_turns VALUES (?,?)", params![key.run, key.turn])?;
+            if policy != Policy::MacPanels {
+                tx.execute("INSERT INTO agent_ui_full_turns VALUES (?,?)", params![key.run, key.turn])?;
+                if policy == Policy::On {
+                    tx.execute("INSERT INTO portal_turns VALUES (?,?)", params![key.run, key.turn])?;
+                }
+            }
+            tx.execute("INSERT INTO agent_ui_swift_turns VALUES (?,?)", params![key.run, key.turn])?;
         }
         if !enabled(tx, key.run, key.turn)? {
             return Ok(None);
@@ -94,6 +121,14 @@ impl Terminals {
             params![key.run, key.turn], |row| row.get(0),
         )?))
     }
+}
+
+pub(crate) fn swift_enabled(tx: &Transaction, run: &str, turn: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_ui_swift_turns WHERE run=? AND turn=?)",
+        params![run, turn],
+        |row| row.get(0),
+    )?)
 }
 
 fn enabled(tx: &Transaction, run: &str, turn: &str) -> Result<bool> {
@@ -123,6 +158,12 @@ enum Action {
         items: Vec<Item>,
     },
     Pill { expected_revision: i64, id: String, text: Option<String> },
+    SwiftPanel {
+        expected_revision: i64,
+        id: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        panel: Option<SwiftPanel>,
+    },
     Panel { expected_revision: i64, id: String, view: Option<PanelView> },
     Layout { expected_revision: i64, tiling: Option<Tiling> },
     Expand { expected_revision: i64, target: ToolTarget, expanded: bool },
@@ -211,8 +252,60 @@ enum FollowTarget {
     Job { id: String },
 }
 
+// A panel describes data only. The owner client supplies all markup and styling.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SwiftPanel {
+    title: String,
+    subtitle: String,
+    style: PanelStyle,
+    unit: String,
+    rows: Vec<PanelRow>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PanelStyle {
+    Bars,
+    Metrics,
+    Table,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PanelRow {
+    label: String,
+    value: PanelValue,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum PanelValue {
+    Number(f64),
+    Text(String),
+}
+
+impl SwiftPanel {
+    fn valid(&self) -> bool {
+        label(&self.title) && self.title.len() <= 96
+            && (self.subtitle.is_empty() || label(&self.subtitle))
+            && self.unit.len() <= 16 && (self.unit.is_empty() || label(&self.unit))
+            && (1..=24).contains(&self.rows.len())
+            && self.rows.iter().all(|row| {
+                label(&row.label) && row.label.len() <= 80 && match &row.value {
+                    PanelValue::Number(n) => n.is_finite() && n.abs() <= 1e15
+                        && (!matches!(self.style, PanelStyle::Bars)
+                            || (*n >= 0.0 && (self.unit != "%" || *n <= 100.0))),
+                    PanelValue::Text(s) => !matches!(self.style, PanelStyle::Bars) && label(s),
+                }
+            })
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Presentation {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    swift_panels: BTreeMap<String, SwiftPanel>,
     panels: BTreeMap<String, PanelView>,
     pills: BTreeMap<String, String>,
     tiling: Tiling,
@@ -268,6 +361,27 @@ impl State {
     }
 }
 
+/// Only committed workspace panel data belongs in Visualizer context. Never
+/// copy pending actions or executable content into a role's instructions.
+pub(crate) fn panel_preview(db: &Connection, run: &str) -> Result<serde_json::Value> {
+    let current = snapshot(db, run, i64::MAX)?;
+    let mut panels = BTreeMap::new();
+    for (id, panel) in &current.presentation.swift_panels {
+        let mut preview = panel.clone();
+        preview.rows.truncate(8);
+        let mut data = serde_json::to_value(&preview)?;
+        if serde_json::to_vec(&data)?.len() > 2_048 {
+            data = serde_json::json!({"title":panel.title, "omitted":true});
+        }
+        panels.insert(id, serde_json::json!({
+            "revision": current.panel_revisions.get(id),
+            "truncated": preview.rows.len() < panel.rows.len(),
+            "panel": data
+        }));
+    }
+    Ok(serde_json::to_value(panels)?)
+}
+
 pub(crate) fn snapshot(db: &Connection, run: &str, cursor: i64) -> Result<State> {
     let row = db.query_row(
         "SELECT seq,json_extract(payload,'$.state') FROM events
@@ -293,6 +407,7 @@ impl Action {
         Some(*match self {
             Self::Observe => return None,
             Self::Notice { expected_revision, .. } | Self::Checklist { expected_revision, .. }
+            | Self::SwiftPanel { expected_revision, .. }
             | Self::Pill { expected_revision, .. } | Self::Panel { expected_revision, .. }
             | Self::Layout { expected_revision, .. } | Self::Expand { expected_revision, .. }
             | Self::Follow { expected_revision, .. } | Self::Focus { expected_revision, .. }
@@ -301,7 +416,7 @@ impl Action {
     }
 
     fn confirmation(&self) -> bool {
-        matches!(self, Self::Panel { view: Some(_), .. } | Self::Layout { .. })
+        matches!(self, Self::Panel { view: Some(_), .. } | Self::SwiftPanel { .. } | Self::Layout { .. })
     }
 }
 
@@ -373,6 +488,19 @@ fn transition(
                 ui.pills.insert(id.clone(), text.clone());
             } else {
                 ui.pills.remove(id);
+            }
+        }
+        Action::SwiftPanel { id, panel, .. } if identity(id) && id.len() <= 48 => {
+            if let Some(panel) = panel {
+                if !panel.valid() {
+                    return Ok(Some(Code::ToolArgumentsInvalid));
+                }
+                if !ui.swift_panels.contains_key(id) && ui.swift_panels.len() >= 4 {
+                    return Ok(Some(Code::UiPanelLimit));
+                }
+                ui.swift_panels.insert(id.clone(), panel.clone());
+            } else {
+                ui.swift_panels.remove(id);
             }
         }
         Action::Panel { id, view, .. } if identity(id) => {
@@ -476,6 +604,110 @@ struct Observation {
     sources: Vec<ObservedSource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     glyph_status: Vec<super::view::ObservedGlyphStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    owner_mounts: Vec<ObservedOwnerMount>,
+}
+
+#[derive(Serialize)]
+struct PanelObservation<'a> {
+    revision: i64,
+    swift_panels: &'a BTreeMap<String, SwiftPanel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    owner_mounts: Vec<ObservedOwnerMount>,
+}
+
+#[derive(Serialize)]
+struct ObservedOwnerMount {
+    id: String,
+    source_id: SourceId,
+    view_id: ViewId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stalled_at_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement: Option<ObservedMeasurement>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ObservedFreshness {
+    Fresh,
+    Stale,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct ObservedMeasurement {
+    journal_seq: i64,
+    source_cursor: i64,
+    source_time_ms: i64,
+    valid_until_ms: i64,
+    value: serde_json::Number,
+    freshness: ObservedFreshness,
+}
+
+fn observed_owner_mounts(
+    terminals: &Terminals,
+    db: &Connection,
+    run: &str,
+    now_ms: i64,
+) -> Result<Vec<ObservedOwnerMount>> {
+    let layout = super::view::load(db, run)?.layout;
+    let mut registration = db.prepare_cached(
+        "SELECT json_extract(s.registration,'$.transport'), p.stalled_at_seq
+         FROM surface_sources s
+         LEFT JOIN side_panels_v1 p ON p.run=s.run AND p.source=s.source AND p.panel_id=?3
+         WHERE s.run=?1 AND s.source=?2
+           AND EXISTS(SELECT 1 FROM json_each(s.registration,'$.views') WHERE value=?4)",
+    )?;
+    let mut head = db.prepare_cached(
+        "SELECT e.seq,json_extract(e.payload,'$.payload.measurement.source_cursor'),
+                json_extract(e.payload,'$.payload.measurement.source_time_ms'),
+                json_extract(e.payload,'$.payload.measurement.valid_until_ms'),
+                CAST(json_extract(e.payload,'$.payload.measurement.value') AS TEXT)
+         FROM surface_measurement_heads h JOIN events e ON e.run=h.run AND e.seq=h.seq
+         WHERE h.run=?1 AND h.source=?2 AND e.kind='source.fact'
+           AND json_extract(e.payload,'$.source')=h.source
+           AND json_extract(e.payload,'$.kind')='state'
+           AND json_type(e.payload,'$.payload.measurement.value') IN ('integer','real')",
+    )?;
+    let mut observed = Vec::new();
+    // These are configured mounts. This path has no viewport or focus evidence.
+    for mount in layout.mounts.into_iter().filter(|mount| mount.mounted_by.is_none()) {
+        let origin = registration.query_row(
+            params![run, mount.source_id.as_str(), mount.id.as_str(), mount.view_id.as_str()],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?)),
+        ).optional()?;
+        let Some((transport, stalled_at_seq)) = origin else { continue; };
+        let retained = head.query_row(
+            params![run, mount.source_id.as_str()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                      row.get::<_, i64>(3)?, row.get::<_, String>(4)?)),
+        ).optional()?;
+        let measurement = if let Some((journal_seq, source_cursor, source_time_ms, valid_until_ms, value)) = retained {
+            let freshness = if stalled_at_seq.is_some() || !(source_time_ms..valid_until_ms).contains(&now_ms) {
+                ObservedFreshness::Stale
+            } else if transport.as_deref() == Some("push") {
+                match terminals.source_connected(run, &mount.source_id)? {
+                    Some(true) => ObservedFreshness::Fresh,
+                    Some(false) => ObservedFreshness::Stale,
+                    None => ObservedFreshness::Unknown,
+                }
+            } else {
+                ObservedFreshness::Unknown
+            };
+            Some(ObservedMeasurement {
+                journal_seq, source_cursor, source_time_ms, valid_until_ms,
+                value: serde_json::from_str(&value)?, freshness,
+            })
+        } else {
+            None
+        };
+        observed.push(ObservedOwnerMount {
+            id: mount.id.as_str().to_owned(), source_id: mount.source_id, view_id: mount.view_id,
+            stalled_at_seq, measurement,
+        });
+    }
+    Ok(observed)
 }
 
 #[derive(Serialize)]
@@ -507,11 +739,31 @@ pub(crate) fn dispatch(
     else {
         return Ok(refused(Code::ToolArgumentsInvalid));
     };
+    let swift = swift_enabled(tx, step.run, step.turn)?;
+    let panel_only = policy == Policy::MacPanels || (!full && swift);
+    if (matches!(action, Action::SwiftPanel { .. }) && (!swift || step.actor != "core"))
+        || (panel_only && (step.actor != "core" || !matches!(action, Action::SwiftPanel { .. } | Action::Observe)))
+    {
+        return Ok(refused(Code::UnknownTool));
+    }
     let mut state = snapshot(tx, step.run, i64::MAX)?;
-    if !full && !matches!(action, Action::Observe | Action::Notice { .. } | Action::Checklist { .. }) {
+    if !full && !swift && !matches!(action, Action::Observe | Action::Notice { .. } | Action::Checklist { .. }) {
         return Ok(refused(Code::ToolArgumentsInvalid));
     }
     let Some(expected) = action.expected() else {
+        let owner_mounts = if step.actor == "core" && (full || swift) {
+            let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+            observed_owner_mounts(terminals, tx, step.run, now_ms)?
+        } else {
+            Vec::new()
+        };
+        if !full && swift {
+            return complete(&PanelObservation {
+                revision: state.revision,
+                swift_panels: &state.presentation.swift_panels,
+                owner_mounts,
+            });
+        }
         if !full {
             return complete(&LegacyReceipt { revision: state.revision });
         }
@@ -533,7 +785,7 @@ pub(crate) fn dispatch(
         } else {
             Vec::new()
         };
-        return complete(&Observation { state, sources, glyph_status });
+        return complete(&Observation { state, sources, glyph_status, owner_mounts });
     };
     if !full && matches!(&action, Action::Checklist { items, .. } if items.is_empty()) {
         return Ok(refused(Code::ToolArgumentsInvalid));
@@ -589,6 +841,23 @@ pub(crate) fn dispatch(
             kind_version: 1,
         },
     )?;
+    if let Action::SwiftPanel { id, panel, .. } = &action {
+        let stage = if requires_confirmation { "pending" }
+            else if panel.is_none() { "removed" } else { "committed" };
+        return complete(&serde_json::json!({
+            "revision": revision, "pending": requires_confirmation, "id": id,
+            "surface_id": format!("swift-{id}"), "stage": stage, "visibility": "unverified",
+        }));
+    }
+    if matches!(action, Action::Panel { view: Some(_), .. }) {
+        return complete(&serde_json::json!({
+            "revision": revision,
+            "pending": requires_confirmation,
+            "panel_scope": "terminal_presentation",
+            "monitors_created": false,
+            "monitored_view": "Request the exact source and view from Visualizer via queue_to and verify its panel_update receipt.",
+        }));
+    }
     if full {
         complete(&Receipt { revision, pending: requires_confirmation })
     } else {
@@ -702,4 +971,44 @@ pub(crate) fn owner(
     )?;
     tx.commit()?;
     crate::journal_reply::CommandReply::encoded(&Receipt { revision, pending: false })
+}
+pub(crate) fn portal_enabled(tx: &Transaction, run: &str, turn: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM portal_turns WHERE run=? AND turn=?)",
+        params![run, turn],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn portal_dispatch(
+    terminals: &Terminals,
+    tx: &Transaction,
+    step: &StepContext<'_>,
+    call: &ToolCall<'_>,
+) -> Result<ToolDispatch> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        request_json: String,
+    }
+    if step.actor != "core"
+        || terminals.policy(step.run)? != Some(Policy::On)
+        || !portal_enabled(tx, step.run, step.turn)?
+    {
+        return Ok(refused(ToolRefusalCode::UiControlDisabled));
+    }
+    let Ok(input) = serde_json::from_str::<Input>(call.arguments) else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    let Ok(action) = serde_json::from_str(&input.request_json) else {
+        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+    };
+    let metadata = FactMetadata {
+        actor: ActorRef::Agent(step.actor),
+        cause: CauseRef::Tool(call.call_id),
+        subject: SubjectId::Turn(step.turn),
+        turn: Some(step.turn),
+        kind_version: 1,
+    };
+    complete(&super::portal::apply(tx, step.run, action, Some((step.cause, metadata)))?)
 }

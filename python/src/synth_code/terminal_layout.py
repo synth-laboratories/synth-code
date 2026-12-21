@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import curses
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 
@@ -18,6 +19,7 @@ from .limits import LIMITS
 from .mention_completion import MENU_TITLE, PathChoice
 from .paste_blob import display_draft
 from .render_types import DisplayRole, PanelState, Row, Span
+from .turn_status import IDLE
 from .view import (
     ComposerView,
     composer_view,
@@ -39,11 +41,11 @@ def palette(environ: Mapping[str, str] = os.environ):
     if theme == "auto":
         theme = "light" if background in {"7", "15"} else "dark"
     styles = dict.fromkeys(("user", "approval", "error", "brand"), curses.A_BOLD)
-    styles.update(status=curses.A_BOLD, core=curses.A_BOLD, agent=curses.A_BOLD,
-                  tool=curses.A_UNDERLINE, detail=curses.A_NORMAL)
+    styles.update(status=curses.A_NORMAL, core=curses.A_NORMAL, agent=curses.A_NORMAL,
+                  tool=curses.A_NORMAL, detail=curses.A_NORMAL, user=curses.A_NORMAL)
     styles["agent-notice"] = curses.A_NORMAL
     styles["agent-warning"] = curses.A_BOLD
-    styles["code"] = curses.A_BOLD
+    styles["code"] = curses.A_NORMAL
     styles["selection"] = curses.A_REVERSE | curses.A_BOLD
     styles["approval-header"] = curses.A_REVERSE | curses.A_BOLD
     styles["approval-card"] = curses.A_NORMAL
@@ -70,10 +72,23 @@ def palette(environ: Mapping[str, str] = os.environ):
     for pair, (key, color) in enumerate(colors.items(), 1):
         curses.init_pair(pair, color, -1)
         styles[key] = styles.get(key, 0) | curses.color_pair(pair)
+    # Rex remaps indexed backgrounds on a light surface. Use its native paper
+    # behind prose and leave selection and approval emphasis intact.
+    rex_light = theme == "light" and environ.get("TERM_PROGRAM") == "rex"
+    if rex_light:
+        styles["core"] = styles["agent"] = curses.A_NORMAL
+        styles["tool"] = styles["muted"]
     user_turn_pair = len(colors) + 1
-    if curses.COLORS >= 256 and user_turn_pair < curses.COLOR_PAIRS:
-        foreground = -1 if known_background else 234
-        tint = 236 if known_background and theme == "dark" else 254
+    tint = -1
+    # Embedded terminals can inherit COLORFGBG from an unrelated shell.
+    if rex_light:
+        pass
+    elif environ.get("SYNTH_CODE_THEME", "").casefold() not in {"dark", "light"}:
+        styles["user-turn"] = styles["user"] if known_background else curses.A_NORMAL
+        if not known_background:
+            styles["code"] = curses.A_NORMAL
+    elif curses.COLORS >= 256 and user_turn_pair < curses.COLOR_PAIRS:
+        foreground, tint = (252, 236) if theme == "dark" else (238, 254)
         curses.init_pair(user_turn_pair, foreground, tint)
         styles["user-turn"] = curses.color_pair(user_turn_pair)
     if curses.COLORS < 256 or not known_background:
@@ -199,6 +214,20 @@ def geometry(height, width, inspector=False, *, mounted=False, draft="", caret=0
         composer,
         thumbnail,
     )
+
+
+_COUNT_TAIL = re.compile(r"( · \d+ of \d+| \(\d+ of \d+\))$")
+
+
+def fit_status(text: str, room: int) -> str:
+    """TEXT in ROOM cells, ending `…`; a trailing count (` · 1 of 3`) stays whole (qha43 cut `(1 of…`)."""
+    if cell_width(text) <= room:
+        return text
+    tail = match.group(1) if (match := _COUNT_TAIL.search(text)) is not None else ""
+    head_room = room - 1 - cell_width(tail)
+    if not tail or head_room < 1:
+        return fit_cells(text, room - 1).rstrip() + "…"
+    return fit_cells(text[: -len(tail)], head_room).rstrip(" ·") + "…" + tail
 
 
 def monitor_status(monitor):
@@ -353,6 +382,7 @@ def compose_frame(
     type_ahead=(),
     dock=(),
     footer=None,
+    status_free=False,
     panel_title="Side agents",
     panel_group=None,
     roster=(),
@@ -362,6 +392,7 @@ def compose_frame(
     completion_index=0,
     visible_tools=None,
     mounted_inline=(),
+    disclosure_row=None,
 ) -> PaintFrame:
     height, width = size
     ops: list[tuple[int, int, str, int]] = []
@@ -376,7 +407,8 @@ def compose_frame(
 
     padding = panes.composer_padding
     footer_row = height - 2
-    tray_top = footer_row - len(tray)
+    disclosure_lines = 1 if disclosure_row is not None and footer_row > 1 else 0
+    tray_top = footer_row - disclosure_lines - len(tray)
     prompt = max(0, tray_top - len(panes.composer.lines) - padding)
     composer_top = prompt - padding - len(panes.thumbnail)
     # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`); the
@@ -428,10 +460,12 @@ def compose_frame(
         put(0, left + 15, version_label, panes.core_width - 15, "muted")
         mode_start = 15 + (len(version_label) + 3 if version_label else 0)
         header_mode = " · ".join(
-            part for part in ("Reattached" if reattached else "", mode, hidden_badge) if part
+            part for part in ("Reconnected" if reattached else "", mode, hidden_badge) if part
         )
         put(0, left + mode_start, header_mode, panes.core_width - mode_start, "muted")
-        for i, content in enumerate(body[: panes.capacity]):
+        capacity = panes.capacity + (IDLE_STATUS_ROWS if status_free else 0)
+        body_limit = min(capacity, max(0, status_row - 1 - (not status_free))) if disclosure_lines else capacity
+        for i, content in enumerate(body[:body_limit]):
             row = 2 + i
             style, line = content
             if style == "user" and mode in {"", "Conversation"} and shaded:
@@ -456,14 +490,20 @@ def compose_frame(
             put(roster_top, x, "Side agents", panes.side_width, "side")
             for i, content in enumerate(visible_roster, roster_top + 1):
                 _paint_row(put, i, x, panes.side_width, content)
-        for i, content in enumerate(side[side_offset : side_offset + side_capacity]):
+        for i, content in enumerate(side_page(side, side_offset, side_capacity)):
             _paint_row(put, 2 + i, x, panes.side_width, content)
         if not panes.side_only:
             for y in range(height - 1):
                 put(y, panes.core_end, "│", 1, "muted")
 
     # The core composer keeps its position through scrolling, resizing and inspector toggles.
-    if recipient and not menu:
+    spinner = footer.status.work_frame(footer.now) if footer is not None else ""
+    if spinner and not menu and not recipient and status_row >= 2 and not panes.side_only:
+        put(status_row, left, spinner, 1, "brand")
+        put(status_row, left + 2, footer.status.label(footer.now), max(0, panes.core_width - 2), "muted")
+        # Keep the original footer clock running, but display the phase only once.
+        footer = replace(footer, status=IDLE)
+    elif recipient and not menu:
         put(status_row, left, recipient, panes.core_width, "muted")
     elif not shaded and not menu and not workflow:
         put(status_row, 0, "─" * panes.core_end, panes.core_end, "muted")
@@ -506,6 +546,9 @@ def compose_frame(
             )
     for row, (style, label) in enumerate(tray, tray_top):
         put(row, left, label, panes.core_width, style)
+    if disclosure_lines and disclosure_row is not None:
+        d_style, d_text = disclosure_row
+        put(footer_row - 1, left, d_text, panes.core_width, d_style)
     _compose_footer(
         put, height, width, left, panes, panel_group, status, agent_binding,
         active_core_model, summary, footer, side_binding, subagents,
@@ -578,7 +621,7 @@ def _compose_footer(
         if full_footer_cells > footer_room:
             primary_status = footer_status
     if footer_status and footer_room > 0 and cell_width(sanitize_text(primary_status)) > footer_room:
-        primary_status = fit_cells(sanitize_text(primary_status), footer_room - 1).rstrip() + "…"
+        primary_status = fit_status(sanitize_text(primary_status), footer_room)
     put(
         footer_row,
         left,
@@ -590,16 +633,21 @@ def _compose_footer(
         put(footer_row, summary_start, label, label_cells, "side")
         put(footer_row, summary_start + label_cells, shortcut, len(shortcut), "muted")
 
-    run_detail = footer.fit(width - left - 2) if footer is not None else ""
-    put(height - 1, left, run_detail, width - left - 2, "muted")
+    side_detail = ""
     if width >= 22:
         right_room = width // 2 - 2
-        side_detail = fit_cells(side_binding, right_room)
+        side_detail = fit_cells(f"Side · {side_binding}", right_room) if side_binding else ""
         if subagents:
-            label = fit_cells(subagents, right_room - 5).rstrip()
-            side_detail = label + " · F3" if label else "F3"
-        side_cells = cell_width(side_detail)
-        if not run_detail or left + cell_width(run_detail) < right_edge - side_cells:
+            side_detail = subagent_footer_cell(subagents, right_room)
+    side_cells = cell_width(side_detail)
+    detail_room = right_edge - left
+    if subagents and side_cells and detail_room - side_cells - footer_gap >= LIMITS.footer_status_floor_cells:
+        # The subagent count outranks model and effort: the run detail drops whole segments first.
+        detail_room -= side_cells + footer_gap
+    run_detail = footer.fit(detail_room) if footer is not None else ""
+    put(height - 1, left, run_detail, width - left - 2, "muted")
+    if side_detail:
+        if not run_detail or left + cell_width(run_detail) + footer_gap <= right_edge - side_cells:
             put(
                 height - 1,
                 right_edge - side_cells,
@@ -607,6 +655,16 @@ def _compose_footer(
                 right_room,
                 "side" if subagents else "muted",
             )
+
+
+def subagent_footer_cell(summary: str, room: int) -> str:
+    """`Subagents · 1 done · F3`, or `1 done · F3` when that does not fit: a count never loses its
+    state (qya23 05B at 42 columns: `Subagents · 1 · F3`)."""
+    short = summary.removeprefix("Subagents · ")
+    for label in (summary, short):
+        if cell_width(f"{label} · F3") <= room:
+            return f"{label} · F3"
+    return "F3"
 
 
 def _paint_rows(screen, ops, cursor, cache, force, size, relink=(), *, flush=None):
@@ -665,16 +723,58 @@ class ViewWindow:
     follow: bool
     # Rows below the view's bottom edge; the "↓ N new" count while scrolled up.
     below: int
+    capacity: int = 0
 
-    def new_rows_indicator(self) -> str:
-        return f"↓ {self.below} new" if not self.follow and self.below else ""
+    def new_rows_indicator(self, seen: int | None = None) -> str:
+        """`↓ N new`: rows below the view the owner has not had on screen (qva11, qva15: it counted
+        rows already read before scrolling up). SEEN is the furthest row count shown at the bottom."""
+        if self.follow or not self.below:
+            return ""
+        total = self.offset + self.capacity + self.below
+        new = self.below if seen is None else max(0, min(self.below, total - seen))
+        # Rows below that were read before: a plain count, matching the top edge's `↑ N lines`.
+        return f"↓ {new} new" if new else f"↓ {self.below} lines"
+
+    def seen_through(self, seen: int) -> int:
+        """The furthest row (exclusive) this view has shown, for `new_rows_indicator`."""
+        return max(seen, self.offset + self.capacity)
+
+
+@dataclass
+class SeenRows:
+    """What the transcript view has shown, so `↓ N new` names only rows from journal events that
+    arrived after the view last showed its bottom (qya39 09B: a re-layout that added one row while
+    paging up read `↓ 1 new` with nothing journaled since)."""
+
+    rows: int = 0
+    cursor: int = -1
+
+    def observe(self, window: ViewWindow, row_count: int, cursor: int) -> None:
+        if window.below == 0:
+            self.rows, self.cursor = row_count, cursor
+        else:
+            self.rows = window.seen_through(min(self.rows, row_count))
+
+    def indicator(self, window: ViewWindow, cursor: int) -> str:
+        if cursor <= self.cursor:
+            return window.new_rows_indicator(window.offset + window.capacity + window.below)
+        return window.new_rows_indicator(self.rows)
+
+
+# The status row and the gap above it, free for transcript rows while nothing is shown there.
+IDLE_STATUS_ROWS = 2
+
+
+def status_row_free(*, shaded: bool, working: bool, recipient: bool, workflow: bool, inline: bool) -> bool:
+    """qra51: an idle shaded status row left 3 blank rows above the composer while rows scrolled off the top."""
+    return shaded and not (working or recipient or workflow or inline)
 
 
 def follow_window(row_count: int, capacity: int, offset: int, *, follow: bool) -> ViewWindow:
     """Auto-follow only at the bottom; a scrolled-up view keeps its top row as rows append."""
     end = max(0, row_count - capacity)
     top = end if follow else min(max(0, offset), end)
-    return ViewWindow(top, follow, max(0, row_count - capacity - top))
+    return ViewWindow(top, follow, max(0, row_count - capacity - top), capacity)
 
 
 def scroll(offset, rows, capacity, step):
@@ -688,11 +788,21 @@ def move_panel(panels, rows, capacity, step):
         panels.move(step)
 
 
+_RULE_CHARS = frozenset("-─━═")
+
+
+def _overlay_pieces(line: str, width: int) -> list[str]:
+    """Wrap one overlay line; a divider (only rule characters) is cut to the width, never wrapped."""
+    if line and set(line) <= _RULE_CHARS:
+        return [line[: max(1, width)]]
+    return wrap_cells(line, width) or [""]
+
+
 def overlay_rows(text, width):
     return [
         Row("detail", piece)
         for line in text.splitlines()
-        for piece in (wrap_cells(line, width) or [""])
+        for piece in _overlay_pieces(line, width)
     ]
 
 
@@ -819,6 +929,9 @@ class TranscriptProjector:
             self.activity_group_rows = self._conversation.activity_group_rows
             self._block_rows = self._conversation.block_rows
         summary = self._summary.text
+        # A finding this view has painted inline (`Manager → Core ›`, or Core's later reply) is read.
+        if not trace:
+            self._conversation.inline_reads.mark(panels)
         unread = [agent.name for key, agent in panels.agents.items() if panels.unread(key)]
         if unread:
             summary += " · " + (
@@ -832,6 +945,23 @@ class TranscriptProjector:
 def project_transcript(timeline, commands, panels, content_width, trace):
     """Project once without keeping state; the terminal uses TranscriptProjector."""
     return TranscriptProjector().project(timeline, commands, panels, content_width, trace)
+
+
+def side_page(rows, offset: int, capacity: int) -> list:
+    """The side pane's rows from `offset`, with the Rune desk's scroll markers.
+
+    Rows scrolled off the top leave `↑ N rows above`; rows below the pane leave
+    `… N more rows` (qft23: `0 automations` vanished at 42 columns with no sign).
+    """
+    page = list(rows[offset : offset + capacity])
+    if capacity < 3 or not page:
+        return page
+    if offset > 0:
+        page[0] = ("muted", f"↑ {offset + 1} rows above")
+    below = len(rows) - (offset + capacity)
+    if below > 0:
+        page[-1] = ("muted", f"… {below + 1} more rows")
+    return page
 
 
 def detail_rows(overlay, shown, overlay_command, content_width):
@@ -897,8 +1027,8 @@ def _frame_body_row(text: str, inner_width: int) -> str:
     return f"{_CARD_LEFT}{text}{' ' * pad}{_CARD_RIGHT}"
 
 
-def _approval_body_role(index: int, identity_row: int, line: str) -> str:
-    if index == identity_row or line.startswith("… "):
+def _approval_body_role(line: str) -> str:
+    if line.startswith("… "):
         return "approval-meta"
     if line.startswith("+") and not line.startswith("+++"):
         return "approval-add"
@@ -916,7 +1046,6 @@ def approval_rows(queue, width: int, capacity: int, *, draft_active: bool = Fals
     if not rows:
         return []
     last = len(rows) - 1
-    identity_row = queue.identity_row
     styled: list[Row] = []
     for index, row in enumerate(rows):
         if index == 0:
@@ -927,5 +1056,5 @@ def approval_rows(queue, width: int, capacity: int, *, draft_active: bool = Fals
             styled.append(Row("approval-actions", content))
         else:
             content = _frame_body_row(row, inner_width) if framed else row
-            styled.append(Row(_approval_body_role(index, identity_row, row), content))
+            styled.append(Row(_approval_body_role(row), content))
     return styled

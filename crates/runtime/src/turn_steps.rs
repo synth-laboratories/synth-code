@@ -266,28 +266,21 @@ pub(crate) fn record_workspace_tools_started(
     };
     for call in calls {
         let (kind, target) = match call.name.as_str() {
-            "read_file" | "count_bytes" => ("read", call.name.as_str()),
-            "create_file" | "replace_file" => ("patch", call.name.as_str()),
-            "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare" | "enable_pack" | "script_launch" | crate::command_run::TOOL => {
-                ("command", call.name.as_str())
+            crate::core_plugin::DISCOVER | crate::core_plugin::READ => {
+                // Plugin calls run through the bridge host phase, but read as tools like any other.
+                ("mcp", crate::core_plugin::transcript_target(&call.name, &call.arguments))
             }
             name if crate::mcp_bridge::is_bridge_tool(name) => { // lane:mcpbridge
-                if crate::adapter_frames::identity(&call.call_id) {
-                    let target = crate::mcp_bridge::transcript_target(name, &call.arguments);
-                    facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, "mcp", &target)))?;
-                }
-                continue;
+                ("mcp", crate::mcp_bridge::transcript_target(name, &call.arguments))
             }
-            crate::guides::TOOL => ("read", crate::guides::transcript_target(&call.arguments)),
-            crate::script_launch::CREDENTIAL_LIST | crate::script_result::TOOL | crate::command_result::TOOL => ("read", call.name.as_str()), // lane:scriptlaunch
-            _ => continue,
+            name => crate::tool_rows::display(name, &call.arguments),
         };
         // Older providers may use a call identity the transcript cannot display.
         // Leave the step receipt and dispatch unchanged in that case.
         if !crate::adapter_frames::identity(&call.call_id) {
             continue;
         }
-        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, target)))?;
+        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, &target)))?;
     }
     Ok(())
 }
@@ -297,6 +290,7 @@ fn workspace_tool(call_id: &str, kind: &str, target: &str) -> Tool {
         tool_id: call_id.to_owned(), tool_kind: kind.to_owned(), target: target.to_owned(),
         actions: Vec::new(), parent_tool_id: None, outcome: None, exit_code: None,
         duration_ms: None, preview: Vec::new(), omitted_lines: 0, touched: Vec::new(), inferred: false,
+        replaced_by: None, path: None,
     }
 }
 
@@ -313,6 +307,8 @@ struct RefusalSummary {
     code: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    cause: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -320,13 +316,35 @@ struct RefusalSummary {
 enum WorkspaceToolResult {
     Complete,
     Denied,
+    /// `{"status":"superseded","replaced_by":…}`: a newer proposal replaced it.
+    Superseded {
+        #[serde(default)]
+        replaced_by: Option<String>,
+    },
     Refused {
         #[serde(default)]
         code: Option<String>,
         #[serde(default)]
         refusal: Option<RefusalSummary>,
     },
+    #[serde(other)]
     Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PanelResult {
+    Mounted,
+    Revised,
+    Retired,
+    Shown,
+    Hidden,
+    Refused { refusal: RefusalSummary },
+}
+
+#[derive(Deserialize)]
+struct PanelReceipt {
+    output: PanelResult,
 }
 
 #[derive(Deserialize)]
@@ -405,6 +423,22 @@ fn classify_workspace_refusal(
         Some("tool_not_granted") => (ToolOutcome::Declined, "Tool not granted".to_owned()),
         Some("unknown_tool") => (ToolOutcome::Failed, "Unknown tool".to_owned()),
         Some("tool_unavailable") => (ToolOutcome::Failed, "Tool unavailable".to_owned()),
+        Some("monitor_control_missing") => (ToolOutcome::Failed, "Automation removed".to_owned()),
+        Some("temper_automation_refused") => {
+            // Show the rejected field, without echoing the spec or a list of accepted fields.
+            let field = refusal
+                .filter(|summary| summary.code.as_deref() == Some("invalid_spec_json"))
+                .and_then(|summary| summary.cause.as_deref())
+                .and_then(|cause| cause.strip_prefix("unknown field `"))
+                .and_then(|rest| rest.split_once('`'))
+                .map(|(name, _)| name)
+                .filter(|name| crate::journal::identifier(name));
+            let preview = match field {
+                Some(name) => format!("Automation refused · unknown field {name}"),
+                None => "Refused (temper_automation_refused)".to_owned(),
+            };
+            (ToolOutcome::Failed, preview)
+        }
         Some("research_effect_refused") => {
             let reason = refusal
                 .and_then(|summary| summary.detail.as_deref().or(summary.code.as_deref()))
@@ -500,9 +534,32 @@ fn finish_workspace_tool(
     }
     let start: WorkspaceToolStart = serde_json::from_str(&start)?;
     let mut tool = workspace_tool(call_id, &start.kind, &start.target);
-    let (outcome, preview) = match serde_json::from_str(output_json)? {
+    // Every tool's output is the dispatch envelope; one this reader cannot place is unknown.
+    let (outcome, preview) = match serde_json::from_str(output_json).unwrap_or(WorkspaceToolResult::Unknown) {
+        WorkspaceToolResult::Complete if start.target == "panel_update" => {
+            // Dispatch succeeded even when the panel authority refused the requested change.
+            match serde_json::from_str::<PanelReceipt>(output_json).ok().map(|receipt| receipt.output) {
+                Some(PanelResult::Refused { refusal }) => {
+                    let reason = match refusal.code.as_deref() {
+                        Some("already_mounted") => "View already mounted",
+                        _ => "View change refused",
+                    };
+                    (ToolOutcome::Failed, reason.to_owned())
+                }
+                Some(PanelResult::Mounted | PanelResult::Revised | PanelResult::Retired
+                    | PanelResult::Shown | PanelResult::Hidden) => {
+                    (ToolOutcome::Completed, "View change completed".to_owned())
+                }
+                None => (ToolOutcome::Failed, "View change outcome unknown".to_owned()),
+            }
+        }
         WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed".to_owned()),
         WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change".to_owned()),
+        WorkspaceToolResult::Superseded { replaced_by } => {
+            tool.replaced_by = replaced_by;
+            tool.path = call_path_preview(tx, key, call_id);
+            (ToolOutcome::Superseded, "Replaced by a newer proposal for the same file".to_owned())
+        }
         WorkspaceToolResult::Refused { code, refusal } => {
             let (outcome, reason) = classify_workspace_refusal(code.as_deref(), refusal.as_ref());
             let preview = match call_path_preview(tx, key, call_id) {
@@ -639,6 +696,9 @@ pub(crate) fn record_answered(
         requested_seq,
         AnsweredFact { step: key.step, receipt, function_calls: calls },
         key.metadata(SubjectId::Turn(key.turn)),
+    )?;
+    crate::context_selected::record(
+        tx, key.run, key.turn, key.step, receipt, cause, key.metadata(SubjectId::Turn(key.turn)),
     )?;
     tx.execute(
         "UPDATE turn_steps SET state=?1,answered_seq=?2,receipt=?3,messages=?4
@@ -862,11 +922,11 @@ pub(crate) enum InputItem {
 /// instruction to write one. `ContextPlan::WHOLE` renders every step whole.
 pub(crate) fn rebuild_input(
     tx: &Transaction,
-    run: &str,
-    turn: &str,
+    key: &StepKey<'_>,
     user_input: Box<RawValue>,
     plan: &crate::step_context::ContextPlan,
 ) -> Result<Vec<InputItem>> {
+    let StepKey { run, turn, .. } = *key;
     let mut items = vec![InputItem::User(user_input)];
     let mut statement = tx.prepare(
         "SELECT step,messages FROM turn_steps WHERE run=?1 AND turn=?2 AND state<>?3 AND step>=?4
@@ -876,7 +936,10 @@ pub(crate) fn rebuild_input(
         .query_map(params![run, turn, StepState::Requested.as_str(), plan.base], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // lane:steerstep: step-boundary deliveries, read from the journal (never the live inbox).
-    let mut mail = crate::step_inbox::journaled(tx, run, turn)?.into_iter().peekable();
+    let mut deliveries = crate::step_inbox::journaled(tx, run, turn)?;
+    deliveries.extend(crate::step_steering::journaled(tx, key)?);
+    deliveries.sort_by_key(|(step, _)| *step);
+    let mut mail = deliveries.into_iter().peekable();
     if let Some(checkpoint) = plan.checkpoint {
         while let Some((_, content)) = mail.next_if(|(at, _)| *at <= checkpoint) {
             items.push(InputItem::Message { kind: "message", role: "user", content });
@@ -1310,7 +1373,7 @@ mod tests {
         answer(&tx, journal.cause, 1, &[call("c3", "create_file")])?;
         record_call_settled(&tx, &key(1), "c3", "out-3")?;
         let user = raw(r#"{"type":"message","role":"user","content":"hi"}"#)?;
-        let items = rebuild_input(&tx, RUN, TURN, user, &crate::step_context::ContextPlan::WHOLE)?;
+        let items = rebuild_input(&tx, &key(2), user, &crate::step_context::ContextPlan::WHOLE)?;
         assert_eq!(
             serde_json::to_string(&items)?,
             concat!(
@@ -1367,6 +1430,19 @@ mod tests {
         Ok(())
     }
 
+    #[path = "plugin_rows.rs"]
+    mod plugin_rows;
+
+    #[test]
+    fn automation_refusal_names_only_the_invalid_field() -> Result<()> {
+        let summary = serde_json::from_str(
+            r#"{"code":"invalid_spec_json","cause":"unknown field `id`, expected one of `automation_id`"}"#,
+        )?;
+        let (_, preview) = classify_workspace_refusal(Some("temper_automation_refused"), Some(&summary));
+        assert_eq!(preview, "Automation refused · unknown field id");
+        Ok(())
+    }
+
     #[test]
     fn workspace_tool_refusals_report_specific_outcomes_and_paths() -> Result<()> {
         let mut journal = journal("tool-refusal-ux")?;
@@ -1387,6 +1463,11 @@ mod tests {
                 name: "count_bytes".to_owned(),
                 arguments: r#"{"path":"src"}"#.to_owned(),
             },
+            StepCall {
+                call_id: "c4".to_owned(),
+                name: "panel_update".to_owned(),
+                arguments: r#"{"op":"mount"}"#.to_owned(),
+            },
         ];
         answer(&tx, journal.cause, 0, &calls)?;
         record_workspace_tools_started(&tx, &key(0), "core", journal.cause, &calls)?;
@@ -1397,6 +1478,10 @@ mod tests {
             &key(0),
             "c3",
             r#"{"status":"refused","code":"bounded_regular_file_required"}"#,
+        )?;
+        record_call_settled(
+            &tx, &key(0), "c4",
+            r#"{"status":"complete","output":{"status":"refused","refusal":{"code":"already_mounted"}}}"#,
         )?;
         let rows: Vec<(String, String, String)> = {
             let mut stmt = tx.prepare(
@@ -1420,6 +1505,7 @@ mod tests {
                     "Path outside workspace or invalid · ../escape.txt".to_owned(),
                 ),
                 ("c3".to_owned(), "failed".to_owned(), "Not a bounded regular file · src".to_owned()),
+                ("c4".to_owned(), "failed".to_owned(), "View already mounted".to_owned()),
             ]
         );
         Ok(())

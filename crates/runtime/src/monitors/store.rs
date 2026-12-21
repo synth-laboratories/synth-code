@@ -2,25 +2,40 @@
 //!
 //! Rows survive restarts; [`clear_run_end`] removes run-scoped rows when a run ends.
 //! A probe source is stored `pending` and never evaluated until [`approve`] runs.
+#[cfg(test)]
+pub(crate) use super::control::MonitorControlPhase;
+pub(crate) use super::control::{Incarnation, incarnation, reinstate, retire_for_panel};
+pub(crate) use super::control::{
+    MonitorControlIdentity, control_identity, remove_controlled, set_paused,
+};
 use super::evaluate::{MonitorState, OccurrenceSummary};
 use super::model::{
     Condition, Monitor, MonitorSpec, Observation, ProducerDisposition, Retention, Source,
     SpecInvalid,
 };
 use anyhow::{Context, Result};
-use engine_core::limits::{MONITORS_LIVE_PER_AGENT_MAX, PENDING_GLOBAL_MAX};
-use rusqlite::{OptionalExtension, Transaction, params};
+use engine_core::limits::MONITORS_LIVE_PER_AGENT_MAX;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Migration step `monitors_v1`, `probe_pins_v1` approval-digest pins (SYN-6465), and
 /// `monitor_occurrences_v1` retained delivery/evidence-revision projection (v0.0.4 7.13).
+/// `monitor_control_v1` keeps owner lifecycle state distinct from the evaluation baseline.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS monitors_v1(
     run TEXT NOT NULL, id TEXT NOT NULL, owner_role TEXT NOT NULL,
     spec TEXT NOT NULL, state TEXT NOT NULL, approval TEXT NOT NULL,
     retention TEXT NOT NULL, PRIMARY KEY(run,id));
+CREATE TABLE IF NOT EXISTS monitor_control_v1(
+    spec_revision INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, id TEXT NOT NULL,
+    born_after_seq INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+    next_eligible_at_ms INTEGER, UNIQUE(run,id));
+INSERT INTO monitor_control_v1(run,id,born_after_seq)
+    SELECT run,id,0 FROM monitors_v1 m
+    WHERE NOT EXISTS(SELECT 1 FROM monitor_control_v1 c WHERE c.run=m.run AND c.id=m.id)
+    ORDER BY run,id;
 CREATE TABLE IF NOT EXISTS probe_pins_v1(
     run TEXT NOT NULL, id TEXT NOT NULL, command_sha256 TEXT NOT NULL,
     script_path TEXT, script_sha256 TEXT, PRIMARY KEY(run,id));
@@ -106,6 +121,8 @@ pub(crate) enum MonitorRefusal {
     LimitReached { max: usize },
     AlreadyExists,
     NotFound,
+    ControlIdentityChanged,
+    ControlBound,
     /// Only the owner, or an agent granted `manage_monitors`, may change or delete a monitor.
     NotOwner,
     /// The monitor is recorded as a pending proposal; it runs once the user approves.
@@ -213,6 +230,7 @@ pub(crate) fn create(tx: &Transaction, run: &str, monitor: &Monitor) -> Result<R
             retention_str(monitor.spec.retention),
         ],
     )?;
+    super::control::initialize(tx, run, &monitor.id)?;
     Ok(match approval {
         Approval::Approved => Ok(()),
         Approval::Pending => Err(MonitorRefusal::ProbeNeedsApproval { id: monitor.id.clone() }),
@@ -233,6 +251,20 @@ pub(crate) fn update(
     spec: &MonitorSpec,
 ) -> Result<Result<(), MonitorRefusal>> {
     update_with_cause(tx, run, actor, manage_others, id, spec, None)
+}
+
+/// An exact owner control claim fences spec rewrites until its subscription is removed.
+pub(crate) fn spec_write_claimed(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
+    // The standalone legacy monitor store has no owner-control operations.
+    let has_control: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_control_operations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_control {
+        return Ok(false);
+    }
+    crate::monitor_control::monitor_claimed(tx, run, id, None)
 }
 
 /// Same as [`update`], recording `edit_cause` when a source or condition edit resets the baseline.
@@ -261,6 +293,9 @@ pub(crate) fn update_with_cause(
             Approval::Pending => Err(MonitorRefusal::ProbeNeedsApproval { id: id.to_owned() }),
         });
     }
+    if spec_write_claimed(tx, run, id)? {
+        return Ok(Err(MonitorRefusal::ControlBound));
+    }
     let keeps_approval = stored.approval == Approval::Approved && stored.monitor.spec.source == spec.source;
     let approval = if spec.source.needs_approval() && !keeps_approval { Approval::Pending } else { Approval::Approved };
     let next_state = if stored.monitor.spec.evaluation_basis_eq(spec) {
@@ -283,6 +318,7 @@ pub(crate) fn update_with_cause(
             retention_str(spec.retention),
         ],
     )?;
+    super::control::spec_changed(tx, run, id)?;
     if !keeps_approval {
         tx.execute("DELETE FROM probe_pins_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     }
@@ -322,6 +358,7 @@ pub(crate) fn bound_workspace(tx: &Transaction) -> Result<Option<PathBuf>> {
 }
 
 /// The user's approval of a pending probe monitor; computes and persists its SHA-256 pin.
+#[cfg(test)]
 pub(crate) fn approve(tx: &Transaction, run: &str, id: &str) -> Result<Result<(), MonitorRefusal>> {
     let Some(stored) = load(tx, run, id)? else {
         return Ok(Err(MonitorRefusal::NotFound));
@@ -333,7 +370,7 @@ pub(crate) fn approve(tx: &Transaction, run: &str, id: &str) -> Result<Result<()
                 Ok(pin) => Some(pin),
                 Err(error) => {
                     return Ok(Err(MonitorRefusal::ProbeInvalid {
-                        cause: error.code().to_owned(),
+                        cause: error.validation_refusal_cause(),
                     }));
                 }
             }
@@ -405,8 +442,8 @@ pub(crate) fn list(tx: &Transaction, run: &str) -> Result<Vec<StoredMonitor>> {
     rows.map(|row| decode(row?)).collect()
 }
 
-pub(crate) fn load(tx: &Transaction, run: &str, id: &str) -> Result<Option<StoredMonitor>> {
-    tx.query_row(
+pub(crate) fn load(db: &Connection, run: &str, id: &str) -> Result<Option<StoredMonitor>> {
+    db.query_row(
         "SELECT id,owner_role,spec,state,approval FROM monitors_v1 WHERE run=?1 AND id=?2",
         params![run, id],
         row_parts,
@@ -425,6 +462,7 @@ pub(crate) fn save_state(tx: &Transaction, run: &str, id: &str, state: &MonitorS
 }
 
 pub(crate) fn remove(tx: &Transaction, run: &str, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM monitor_control_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     tx.execute("DELETE FROM probe_pins_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     tx.execute("DELETE FROM monitors_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     Ok(())
@@ -432,6 +470,11 @@ pub(crate) fn remove(tx: &Transaction, run: &str, id: &str) -> Result<()> {
 
 /// Run end: drop every run-scoped monitor and its probe pin; pinned ones stay. Returns the count removed.
 pub(crate) fn clear_run_end(tx: &Transaction, run: &str) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM monitor_control_v1 WHERE run=?1
+         AND id IN (SELECT id FROM monitors_v1 WHERE run=?1 AND retention='run_scoped')",
+        [run],
+    )?;
     tx.execute(
         "DELETE FROM probe_pins_v1 WHERE run=?1
          AND id IN (SELECT id FROM monitors_v1 WHERE run=?1 AND retention='run_scoped')",
@@ -654,116 +697,9 @@ fn sync_live_monitor_revision(
     save_state(tx, run, monitor_id, &stored.state)
 }
 
-const OCCURRENCE_SELECT: &str = "
-    SELECT occurrence_id, monitor_id, owner_role, spec_revision, source_id, monitor_json,
-           initial_monitor_fact_seq, initial_wake_seq, initial_snapshot,
-           admitted_input_id, admitted_evidence_revision, admitted_snapshot,
-           active_wake_seq, active_input_id, evidence_revision, current_revision_seq,
-           current_evidence_digest, current_comparison_key, current_disposition, current_snapshot,
-           resolution_delivered, superseded, deleted, updated_at_ms
-    FROM monitor_occurrences_v1";
-
-pub(crate) fn list_active_occurrences(tx: &Transaction, run: &str) -> Result<Vec<MonitorOccurrence>> {
-    let limit = i64::try_from(PENDING_GLOBAL_MAX).unwrap_or(i64::MAX);
-    let mut statement = tx.prepare(&format!(
-        "{OCCURRENCE_SELECT}
-         WHERE run=?1 AND deleted=0 AND superseded=0
-         ORDER BY initial_monitor_fact_seq ASC
-         LIMIT ?2"
-    ))?;
-    let rows = statement.query_map(params![run, limit], decode_occurrence_row)?;
-    rows.collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .collect()
-}
-
-pub(crate) fn list_occurrences(tx: &Transaction, run: &str) -> Result<Vec<MonitorOccurrence>> {
-    let limit = i64::try_from(PENDING_GLOBAL_MAX).unwrap_or(i64::MAX);
-    let mut statement = tx.prepare(&format!(
-        "{OCCURRENCE_SELECT}
-         WHERE run=?1
-         ORDER BY initial_monitor_fact_seq DESC
-         LIMIT ?2"
-    ))?;
-    let mut items: Vec<MonitorOccurrence> = statement
-        .query_map(params![run, limit], decode_occurrence_row)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    items.reverse();
-    Ok(items)
-}
-
-fn decode_occurrence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MonitorOccurrence>> {
-    let occurrence_id: String = row.get(0)?;
-    let monitor_id: String = row.get(1)?;
-    let owner_role: String = row.get(2)?;
-    let spec_revision: i64 = row.get(3)?;
-    let source_id: String = row.get(4)?;
-    let monitor_json: String = row.get(5)?;
-    let initial_monitor_fact_seq: i64 = row.get(6)?;
-    let initial_wake_seq: i64 = row.get(7)?;
-    let initial_snapshot_json: String = row.get(8)?;
-    let admitted_input_id: Option<String> = row.get(9)?;
-    let admitted_evidence_revision: Option<i64> = row.get(10)?;
-    let admitted_snapshot_json: Option<String> = row.get(11)?;
-    let active_wake_seq: i64 = row.get(12)?;
-    let active_input_id: String = row.get(13)?;
-    let evidence_revision: i64 = row.get(14)?;
-    let current_revision_seq: i64 = row.get(15)?;
-    let current_evidence_digest: String = row.get(16)?;
-    let current_comparison_key: String = row.get(17)?;
-    let current_disposition_json: Option<String> = row.get(18)?;
-    let current_snapshot_json: String = row.get(19)?;
-    let resolution_delivered: i64 = row.get(20)?;
-    let superseded: i64 = row.get(21)?;
-    let deleted: i64 = row.get(22)?;
-    let updated_at_ms: i64 = row.get(23)?;
-    Ok((|| -> Result<MonitorOccurrence> {
-        let monitor = serde_json::from_str(&monitor_json)
-            .with_context(|| format!("monitor_occurrence_monitor_corrupt id={occurrence_id}"))?;
-        let initial_snapshot = serde_json::from_str(&initial_snapshot_json)
-            .with_context(|| format!("monitor_occurrence_initial_corrupt id={occurrence_id}"))?;
-        let admitted_snapshot = admitted_snapshot_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .with_context(|| format!("monitor_occurrence_admitted_corrupt id={occurrence_id}"))?;
-        let current_disposition = current_disposition_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .with_context(|| format!("monitor_occurrence_disposition_corrupt id={occurrence_id}"))?;
-        let current_snapshot = serde_json::from_str(&current_snapshot_json)
-            .with_context(|| format!("monitor_occurrence_current_corrupt id={occurrence_id}"))?;
-        Ok(MonitorOccurrence {
-            occurrence_id,
-            monitor_id,
-            owner_role,
-            spec_revision: u64::try_from(spec_revision).unwrap_or(0),
-            source_id,
-            monitor,
-            initial_monitor_fact_seq,
-            initial_wake_seq,
-            initial_snapshot,
-            admitted_input_id,
-            admitted_evidence_revision: admitted_evidence_revision.and_then(|v| u64::try_from(v).ok()),
-            admitted_snapshot,
-            active_wake_seq,
-            active_input_id,
-            evidence_revision: u64::try_from(evidence_revision).unwrap_or(1),
-            current_revision_seq,
-            current_evidence_digest,
-            current_comparison_key,
-            current_disposition,
-            current_snapshot,
-            resolution_delivered: resolution_delivered != 0,
-            superseded: superseded != 0,
-            deleted: deleted != 0,
-            updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
-        })
-    })())
-}
+#[path = "occurrence_queries.rs"]
+mod occurrence_queries;
+pub(crate) use occurrence_queries::{list_active_occurrences, list_occurrences};
 
 type RowParts = (String, String, String, String, String);
 

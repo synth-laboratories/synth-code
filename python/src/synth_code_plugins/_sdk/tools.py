@@ -43,7 +43,11 @@ def packs(
         try:
             from synth_code.edition import BUILD_EDITION, Edition
 
-            if BUILD_EDITION is Edition.PUBLIC and entry.name not in {"jobs", "core", "dspy", "gepa-ai", "tracepress"}:
+            isolated_econ = entry.name == "econ"
+            if isolated_econ or (
+                BUILD_EDITION is Edition.PUBLIC
+                and entry.name not in {"jobs", "core", "dspy", "gepa-ai", "tracepress"}
+            ):
                 from .backend_environment import PUBLIC_PACKS
                 from .backend_process import BackendRefused
                 from .public_adapter import load_public

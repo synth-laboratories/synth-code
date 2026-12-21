@@ -19,6 +19,7 @@ from mcp.shared.exceptions import McpError
 from ..limits import LIMITS
 from . import policy
 from .auth import Mode, SynthOAuthProvider, has_tokens, provider
+from .events import EventCollector
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef
 from .stdio_sandbox import build_env, wrap_command
@@ -29,6 +30,7 @@ class Connected:
     session: ClientSession
     instructions: str
     auth: SynthOAuthProvider | None
+    events: EventCollector
 
 
 def _leaves(error: BaseException) -> list[BaseException]:
@@ -78,6 +80,7 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
     policy.check(home, server)
     init_timeout = LIMITS.mcp_connect_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
     read_timeout = LIMITS.mcp_call_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
+    collector = EventCollector(server.id)
     if server.transport == "stdio":
         command, args = wrap_command(server.argv, home=home, sandbox=server.sandbox)
         env = build_env(server.env_map)
@@ -86,11 +89,16 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
             with _open_devnull() as devnull:
                 async with (
                     stdio_client(params, errlog=devnull) as (read, write),
-                    ClientSession(read, write, read_timeout_seconds=timedelta(seconds=read_timeout)) as session,
+                    ClientSession(
+                        read,
+                        write,
+                        read_timeout_seconds=timedelta(seconds=read_timeout),
+                        message_handler=collector.handle_message,
+                    ) as session,
                 ):
                     with anyio.fail_after(init_timeout):
                         init = await session.initialize()
-                    yield Connected(session, init.instructions or "", None)
+                    yield Connected(session, init.instructions or "", None, collector)
         except McpRefusal:
             raise
         except BaseException as error:
@@ -102,24 +110,33 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CONNECT, f"transport {server.transport!r} is not supported")
     raw_account = auth_options.pop("account_label", None)
     account_label = server.account if raw_account is None else str(raw_account)
-    if mode is Mode.HEADLESS and not has_tokens(home, server, account_label=account_label):
-        suffix = f" --account {account_label}" if account_label else ""
-        raise McpRefusal(
-            Code.AUTH_REQUIRED,
-            Stage.AUTH,
-            f"not signed in to {server.id!r}; run `synth-code mcp login {server.id}{suffix}`",
-        )
-    auth = provider(home, server, mode, account_label=account_label, **auth_options)  # type: ignore[arg-type]
+    auth: SynthOAuthProvider | None
+    if server.auth == "none":
+        auth = None
+    else:
+        if mode is Mode.HEADLESS and not has_tokens(home, server, account_label=account_label):
+            suffix = f" --account {account_label}" if account_label else ""
+            raise McpRefusal(
+                Code.AUTH_REQUIRED,
+                Stage.AUTH,
+                f"not signed in to {server.id!r}; run `synth-code mcp login {server.id}{suffix}`",
+            )
+        auth = provider(home, server, mode, account_label=account_label, **auth_options)  # type: ignore[arg-type]
     timeout = httpx.Timeout(LIMITS.mcp_call_timeout_seconds, connect=LIMITS.mcp_connect_timeout_seconds)
     try:
         async with (
             httpx.AsyncClient(auth=auth, timeout=timeout, follow_redirects=False) as client,
             streamable_http_client(server.url, http_client=client) as (read, write, _),
-            ClientSession(read, write, read_timeout_seconds=timedelta(seconds=read_timeout)) as session,
+            ClientSession(
+                read,
+                write,
+                read_timeout_seconds=timedelta(seconds=read_timeout),
+                message_handler=collector.handle_message,
+            ) as session,
         ):
             with anyio.fail_after(init_timeout):
                 init = await session.initialize()
-            yield Connected(session, init.instructions or "", auth)
+            yield Connected(session, init.instructions or "", auth, collector)
     except McpRefusal:
         raise
     except BaseException as error:

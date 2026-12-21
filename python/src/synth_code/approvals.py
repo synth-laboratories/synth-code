@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import ast
 import difflib
+import io
 import json
 import re
+import time
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
@@ -27,6 +30,7 @@ from .client import Rejected
 from .edition import BUILD_EDITION, auto_approve_available
 from .limits import LIMITS
 from .redact import redact
+from .labels import code_label, code_words
 from .wire import IDENTIFIER_MAX, WireError, WireFault, ident, opt_text
 
 PREVIEW_LINES = LIMITS.approval_preview_lines
@@ -36,7 +40,21 @@ OWNER = "local owner"
 YOLO_ACTOR = "yolo policy"
 CARD_TITLE = "Approval required"
 APPROVED_AWAITING_APPLY_TITLE = "Approved · awaiting apply"
+APPROVED_TITLE = "Approved"
 DELIVERY_UNCERTAIN_TITLE = DELIVERY_UNCERTAIN_LEAD
+# A proposal a later proposal for the same file replaced: approve is refused, deny still clears it.
+# One word for a proposal a newer one superseded: `Replaced` read as applied (qvb31).
+REPLACED_TITLE = "Superseded"
+# The replaced card's own title says what replaced it: the next card (qfv31).
+REPLACED_HEADING = "Replaced by a newer request"
+# An approved read whose plugin grant was revoked before it ran: nothing is pending, so close only.
+REVOKED_TITLE = "Revoked"
+REVOKED_KEYS = "d close"
+# The runtime fact that a pending effect can no longer run (kind to be confirmed by the runtime lane;
+# inert until it is emitted).
+EFFECT_INVALIDATED = "effect.invalidated"
+EFFECT_SUPERSEDED = "effect.superseded"
+_REVOKED_REASONS = frozenset({"grant_revoked"})
 _GLYPH_MOUNT = "glyph_mount"
 _HILLCLIMB_LAUNCH = "hillclimb_launch"
 _WORKSPACE_EVALUATE = "workspace_evaluate"
@@ -66,9 +84,11 @@ _SYNTHETIC_TARGETS = {
     "monitor-probe": "Monitor probe",
     "script-launch": "Script launch",
     "command-run": "Command run",
+    # An extension read with no known package or file (a reattach): never its effect id (qha43).
+    "plugin-read": "Extension read",
 }
 _SYNTHETIC_TARGET_RE = re.compile(
-    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe|script-launch|command-run)-[0-9a-f]{16,64}\.json$"
+    r"^(glyph-mount|workspace-evaluate|hillclimb-launch|mcp-call|agent-profile|monitor-probe|script-launch|command-run|plugin-read)-[0-9a-f]{16,64}\.json$"
 )
 # Hex digits of a pinned SHA-256 the preview shows; `v details` shows the whole value.
 HASH_SHOWN = LIMITS.approval_hash_chars_shown
@@ -80,8 +100,14 @@ APPLY_KEYS = "a apply · d deny"
 # card's tool; `!` approves every later card and says so. Neither sits next to `a` or `d`.
 GRANT_ALL_LABEL = "session auto-approve-dangerously"
 FAULT_KEYS = "d deny · approve disabled"
+# A replaced proposal: `d` clears it from the queue; the newer card carries the decision.
+# `d` on a replaced card is recorded as the owner's denial: the key says deny (qfv31).
+# Closing a replaced card is not a denial: `d` only closes it on this screen (no decision is sent).
+REPLACED_KEYS = "d close · approve disabled"
 VIEW_DETAILS = "v details"
 VIEW_NEXT = "v next page"
+DETAILS_ID_LABEL = "Id"
+DETAILS_DIGEST_LABEL = "Digest"
 VIEW_BACK = "v back to summary"
 _VIEW_SHORT = {VIEW_DETAILS: "v details", VIEW_NEXT: "v next", VIEW_BACK: "v back"}
 # An approval-gated agent profile change (src/agent_tools/profile.rs `ProfileProposal`).
@@ -91,13 +117,16 @@ AGENT_PROFILE_EFFECT = "Approving applies at the agent's next turn"
 # An approval-gated probe monitor (src/monitors/probe.rs `ProbeProposal`).
 _MONITOR_PROBE = "monitor_probe"
 MONITOR_PROBE_LABEL = "Monitor probe"
-MONITOR_PROBE_EFFECT = "Approving stores the monitor; probes are not run yet"
+MONITOR_PROBE_EFFECT = "Approving stores the monitor and runs the bounded read-only probe on schedule"
 # An approval-gated MCP write (src/mcp_bridge.rs `WriteBody`, src/approval_summary.rs `McpCall`).
 _MCP_CALL = "mcp_call"
 MCP_CALL_LABEL = "MCP write"
 # An approval-gated external file read/count (src/tool_registry.rs `ExternalReadBody`).
 _READ_EXTERNAL = "read_external"
 READ_EXTERNAL_LABEL = "read outside workspace"
+# An extension's gated read (qfr43 showed it as `create`): it reads, it never writes.
+_PLUGIN_READ = "plugin_read"
+PLUGIN_READ_LABEL = "read"
 # A file replace (src/files.rs `Action::Replace`): its preview leads with the changed lines.
 _REPLACE = "replace"
 # The row that stands for unchanged lines the preview leaves out (`v details` shows them).
@@ -112,7 +141,7 @@ WRAP_MARK = "↳"
 # Cells of a long changed line's head kept before the cut, so the row still names its statement.
 CHANGE_HEAD_CELLS = LIMITS.approval_change_head_cells
 NO_CHANGE = "no change from the current file"
-_DECISION_KINDS = {"effect.approved": "Approved", "effect.denied": "Denied"}
+_DECISION_KINDS = {"effect.approved": "Approved", "effect.denied": "Denied", "effect.superseded": REPLACED_TITLE}
 # `effect.denied` with `cancelled_by` (src/effect_delivery/store.rs) is the engine
 # withdrawing a parked edit because its turn was cancelled, not a denial: say so.
 CANCELLED_VERDICT = "Cancelled"
@@ -287,7 +316,7 @@ def grant_keys(tool: str | None) -> tuple[str, ...]:
     """The card's grant keys, widest first, or none where this edition has no auto-approve."""
     if not auto_approve_available(BUILD_EDITION):
         return ()
-    tool = tool or "this tool"
+    tool = "monitor creation" if tool == "monitor_create" else tool or "this tool"
     return (f"t auto-approve {tool} · ! {GRANT_ALL_LABEL}", f"t auto {tool} · ! auto all")
 
 
@@ -344,6 +373,10 @@ class ApprovalCard:
     restore_sha256: str | None = None
     operation: str | None = None
     cursor: int | None = None
+    # A later queued proposal for the same file (and turn) replaced this one.
+    superseded: bool = False
+    # The runtime invalidated it (its plugin grant was revoked): apply can no longer succeed.
+    revoked: bool = False
 
     @classmethod
     def from_preview(
@@ -413,6 +446,10 @@ class ApprovalCard:
     @property
     def heading(self) -> str:
         if self.fault is None:
+            if self.revoked:
+                return REVOKED_TITLE
+            if self.superseded:
+                return REPLACED_HEADING
             if self.delivery_phase is DeliveryPhase.AWAITING_APPLY:
                 return APPROVED_AWAITING_APPLY_TITLE
             if self.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
@@ -462,6 +499,8 @@ class ApprovalCard:
             return MCP_CALL_LABEL
         if self.source_action == _READ_EXTERNAL:
             return READ_EXTERNAL_LABEL
+        if _PLUGIN_READ in (self.source_action, self.source_tool):
+            return PLUGIN_READ_LABEL
         if self.source_action == _COMMAND_RUN:
             return COMMAND_RUN_LABEL
         if self.source_action in _RESEARCH_APPROVALS:
@@ -469,6 +508,54 @@ class ApprovalCard:
         if self.restore_sha256 is not None:
             return "restore revision"
         return "create" if self.creates else "replace"
+
+    @property
+    def read_target(self) -> str | None:
+        """The file an extension read reads (qfr43 showed only its plugin-read-<hex>.json body)."""
+        if _PLUGIN_READ not in (self.source_action, self.source_tool):
+            return None
+        request = self._plugin_request()
+        if "source_path" not in request:
+            arguments = request.get("arguments")
+            if isinstance(arguments, dict):
+                request = arguments
+            else:
+                try:
+                    request = json.loads(request.get("arguments_json") or "{}")
+                except (ValueError, TypeError, RecursionError):
+                    return None
+        path = request.get("source_path") if isinstance(request, dict) else None
+        if not isinstance(path, str) or not 0 < len(path) <= LIMITS.plugin_read_source_path_chars_max:
+            return None
+        return path
+
+    def _plugin_request(self) -> dict:
+        try:
+            request = json.loads(self.content)
+        except (ValueError, TypeError, RecursionError):
+            return {}
+        return request if isinstance(request, dict) else {}
+
+    @property
+    def read_plugin(self) -> str | None:
+        """The extension package that reads (`binding.package` in the read proposal, qfv43)."""
+        if _PLUGIN_READ not in (self.source_action, self.source_tool):
+            return None
+        binding = self._plugin_request().get("binding")
+        package = binding.get("package") if isinstance(binding, dict) else None
+        return package if isinstance(package, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", package) else None
+
+    @property
+    def read_label(self) -> str | None:
+        """`invoice-reconcile · read · invoices.csv`: who reads what, never the effect id (qfv43)."""
+        if (path := self.read_target) is None:
+            return None
+        return " · ".join(filter(None, (self.read_plugin, "read", visible(path))))
+
+    @property
+    def target_name(self) -> str:
+        """What a decision on this card is about: the file read, the panel, or the written path."""
+        return self.read_target or self.panel_name or self.path
 
     @property
     def size(self) -> str:
@@ -481,6 +568,12 @@ class ApprovalCard:
     def hidden(self) -> bool:
         """The proposal holds characters a terminal would not print (shown as marks)."""
         return has_hidden(self.content) or has_hidden(self.before or "")
+
+    def details_body(self, width: int | None = None) -> list[str]:
+        """The details view (`v`): the effect id and whole digest the decision binds, each on its
+        own labelled row (qsb31), then every line."""
+        return [identity_row(DETAILS_ID_LABEL, self.effect, width),
+                identity_row(DETAILS_DIGEST_LABEL, self.digest, width), *self.body()]
 
     def body(self) -> list[str]:
         """The complete preview, split on `\\n` only, every control character visible."""
@@ -502,16 +595,19 @@ class ApprovalCard:
             return proposed
         if self.before == self.content:
             return ["No changes to the original revision"]
-        return [
-            visible(line)
-            for line in difflib.unified_diff(
-                self.before.split("\n"),
-                self.content.split("\n"),
-                fromfile=f"{self.path} (before)",
-                tofile=f"{self.path} (proposed)",
-                lineterm="",
-            )
-        ]
+        # Keep LF on each real line so a terminating LF cannot add a phantom context row.
+        rows = []
+        for line in difflib.unified_diff(
+            io.StringIO(self.before).readlines(),
+            io.StringIO(self.content).readlines(),
+            fromfile=f"{self.path} (before)",
+            tofile=f"{self.path} (proposed)",
+        ):
+            rows.append(visible(line.removesuffix("\n")))
+            if not line.endswith("\n"):
+                rows.append(r"\ No newline at end of file")
+        return rows
+
 
     def argument(self, key: str) -> str | None:
         if self.source_action not in _RESEARCH_APPROVALS:
@@ -563,6 +659,8 @@ class ApprovalCard:
             return command_run_summary(self.content) + flag
         if self.fault is None and self.source_action == _READ_EXTERNAL:
             return read_external_summary(self.content) + flag
+        if self.fault is None and (read := self.read_label) is not None:
+            return f"{read}{flag}"
         if (probe := self.probe_command) is not None:
             return f"{MONITOR_PROBE_LABEL} · $ {probe}{flag}"
         if self.fault is None and self.restore_sha256 is not None:
@@ -638,6 +736,9 @@ class ApprovalCard:
                 ]
         if self.fault is None and self.before is not None and self.source_action in (None, _REPLACE):
             return change_preview(self.before, self.content, width, python=self.path.endswith(".py"))
+        if self.fault is None and self.read_label is not None:
+            # The request JSON is behind `v details`; the summary row already names the read.
+            return []
         return self.body()
 
     @property
@@ -1324,6 +1425,8 @@ def change_preview(before: str, after: str, width: int | None = None, *, python:
         return [NO_CHANGE]
     rows = [row for hunk in hunks for row in hunk.rows]
     old, new = before.split("\n"), after.split("\n")
+    if old[-1] == "" and new[-1] == "" and len(old) > 1 and len(new) > 1:
+        old, new = old[:-1], new[:-1]  # a shared trailing newline ends the last line; it is not one
     unchanged = sum(
         block.size for block in difflib.SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks()
     )
@@ -1380,8 +1483,8 @@ class CardPaint:
     """One painted card: its rows and what the spec check needs to know about them."""
 
     rows: list[str]
-    # Index of the `effect · digest` row: the painted binding keys are checked against.
-    identity_row: int
+    # The painted title: keys decide only the card whose title is on screen.
+    title_row: str
     pages: int
     summary_shown: bool
     hidden_lines: int
@@ -1390,6 +1493,10 @@ class CardPaint:
 
 def _card_action_candidates(card: ApprovalCard, action: str) -> list[str]:
     views = (action, _VIEW_SHORT[action])
+    if card.fault is None and card.revoked:
+        return [f"{REVOKED_KEYS} · {view}" for view in views]
+    if card.fault is None and card.superseded:
+        return [f"{REPLACED_KEYS} · {view}" for view in views]
     if card.fault is not None:
         return [f"{FAULT_KEYS} · {view}" for view in views]
     if card.delivery_phase is DeliveryPhase.AWAITING_APPLY:
@@ -1408,6 +1515,16 @@ def _card_action_candidates(card: ApprovalCard, action: str) -> list[str]:
     ]
 
 
+
+def _tool_and_action(tool: str, action: str) -> str:
+    """`Replace file`, not `Replace file · replace`: the action word shows only when the tool label lacks it."""
+    label = code_label(tool)
+    words = {word.lower() for word in label.split()}
+    # qua31: `Run command · run command`: an action every word of which the label has adds nothing.
+    if not action or set(action.lower().split()) <= words:
+        return label
+    return f"{label} · {action}"
+
 def paint_card(
     card: ApprovalCard,
     width: int,
@@ -1425,11 +1542,8 @@ def paint_card(
     and then return (`v back to summary`): no line is ever hidden with no way to reach it.
     """
     index, total = position
-    digest = card.digest[:12]
-    effect_room = width - len(digest) - 3
-    identity = f"{_clip(card.effect, effect_room)} · {digest}" if effect_room > 0 else digest
     resolved_heading = card.heading if heading is None else heading
-    title = f"{resolved_heading} · {card.tool} · {card.action_label} · {index}/{total}"
+    title = card_title(card, resolved_heading, index, total)
     spend = card.spend_cap
     # The summary wraps rather than clips: it is the line the owner decides on.
     # A file card's line is its path and size (the diff headers repeat the path) and clips.
@@ -1439,13 +1553,22 @@ def paint_card(
         and card.source_action in (_WORKSPACE_EVALUATE, _HILLCLIMB_LAUNCH, _READ_EXTERNAL, _ENABLE_PACK, _MONITOR_PROBE)
         and width >= 8
     )
-    frame = len((title, identity, "hint"))  # rows around the summary and body
+    frame = len((title, "hint"))  # rows around the summary and body
     if wraps and height < len(wrap_cells(card.summary, width)) + frame + 1:
         wraps = False  # too short to wrap and still show a body row: clip, keep the keys bound
     summary = (wrap_cells(card.summary, width) if wraps else None) or [card.summary]
-    header = [title if spend is None else f"{spend} · {title}", *summary, identity]
+    if card.fault is None and card.read_label is not None and card.summary == card.read_label:
+        summary = []  # the title already names the read (qha43)
+    # The effect id and digest the runtime binds the decision to are for checking, not deciding:
+    # only the details view (`v`) shows them, whole; the card speaks in the owner's terms (07B/08B/10B).
+    header = [title if spend is None else f"{spend} · {title}", *summary]
     room = max(height - len(header) - 1, 0)
-    lines = card.body() if full else card.preview_body(width)
+    lines = card.details_body(width) if full else card.preview_body(width)
+    if full:
+        # An unchanged blank line at the end of the context is not a visible row to
+        # page to or count (qvb31: `… 7 more lines`, then six lines and a blank row).
+        while lines and not lines[-1].strip():
+            lines = lines[:-1]
     # Profile diff rows wrap even in preview: a clipped `before → after` hides what is approved.
     if (full or card.source_action in (_AGENT_PROFILE, _MONITOR_PROBE)) and width >= 8:
         lines = [part for line in lines for part in (wrap_cells(line, width) or [""])]
@@ -1454,10 +1577,10 @@ def paint_card(
     pages, start = 1, 0
     if full and len(lines) > room and room > 0:
         size = max(room - 1, 1)  # one row says how many lines the next page holds
-        pages = -(-len(lines) // size)
+        pages = _details_pages(len(lines), room)
         page = min(max(page, 0), pages - 1)
         start = page * size
-        window = lines[start : start + size]
+        window = lines[start : start + (room if page == pages - 1 else size)]
     else:
         page = 0
         window = lines if len(lines) <= room else lines[: max(room - 1, 0)]
@@ -1469,11 +1592,12 @@ def paint_card(
         hunks = None if full else card.preview_hunks(width)
         # live16-onarm2 P2': a replace's fold names the hunks under it, so none is silently
         # hidden; at a width too narrow for the breakdown, the plain count stays.
-        candidates = [f"… {after} more lines · {action}"]
+        # The key row below names the action once (qve35, qya35: `v details` twice; qya31: `v next page`).
+        candidates = [f"… {after} more lines"]
         if hunks:
             candidates[:0] = [
-                f"… {after} more lines{_hidden_hunks(hunks, len(window))} · {action}",
-                f"… {after} more{_hidden_hunks(hunks, len(window), brief=True)} · {action}",
+                f"… {after} more lines{_hidden_hunks(hunks, len(window))}",
+                f"… {after} more{_hidden_hunks(hunks, len(window), brief=True)}",
             ]
         window = [*window, next((row for row in candidates if cell_width(row) <= width), candidates[-1])]
     candidates = _card_action_candidates(card, action)
@@ -1484,7 +1608,7 @@ def paint_card(
     rows = [_clip(row, width) for row in rows]
     return CardPaint(
         rows=rows,
-        identity_row=1 + len(summary),
+        title_row=rows[0] if rows else "",
         pages=pages,
         summary_shown=len(rows) > len(summary) + 1
         and rows[1 : 1 + len(summary)] == [_clip(part, width) for part in summary],
@@ -1494,6 +1618,37 @@ def paint_card(
         # With no body row at all, paging can never show a line: that is unreachable.
         next_reveals=room > 0 and (not full or not last_page),
     )
+
+
+def identity_row(label: str, value: str, _width: int | None = None) -> str:
+    """`Digest <value>`, always whole (07B proves the effect by reading it on film): on its own
+    labelled row, so at 80 columns and wider it is one row; narrower, the details wrap it onto a
+    continuation row and it stays complete on screen."""
+    return f"{label} {value}"
+
+
+def _details_pages(count: int, room: int) -> int:
+    """Pages for COUNT lines in ROOM rows: every page but the last gives one row to `… N more lines`;
+    the last holds what remains, so no page is ever empty (qsb31's page 3)."""
+    if count <= room:
+        return 1
+    size = max(room - 1, 1)
+    return 1 + -(-(count - max(room, 1)) // size)
+
+
+def card_title(card: ApprovalCard, heading: str, index: int, total: int) -> str:
+    """The card's top row. An extension read names what reads what, state first (qha43):
+    `invoice-reconcile · read · invoices.csv · 1/1` while it waits, then
+    `Approved · … · 1/1` (the footer says awaiting apply) and `Revoked · … · 1/1`."""
+    position = f"{index}/{total}"
+    if card.fault is None and (read := card.read_label) is not None:
+        if heading == CARD_TITLE:
+            return f"{read} · {position}"
+        state = APPROVED_TITLE if heading == APPROVED_AWAITING_APPLY_TITLE else heading
+        return f"{state} · {read} · {position}"
+    if card.fault is None and card.revoked and heading == REVOKED_TITLE:
+        return f"{REVOKED_TITLE} · {card.target_name} · {position}"
+    return f"{heading} · {_tool_and_action(card.tool, card.action_label)} · {position}"
 
 
 def render_card(
@@ -1509,6 +1664,11 @@ def render_card(
     return paint_card(card, width, height, position=position, full=full, page=page).rows
 
 
+def superseded_refusal(card: ApprovalCard) -> str:
+    """The one line a refused approve on a replaced card shows, naming the change."""
+    return f"{REPLACED_TITLE} · {card.path} · {card.digest[:HASH_SHOWN]} · approve refused"
+
+
 def _state(full: bool) -> str:
     """The `specs/ui_approval.toml` state of a painted card."""
     return "diff" if full else "card"
@@ -1517,15 +1677,73 @@ def _state(full: bool) -> str:
 class ApprovalQueue:
     """Pending cards in journal order, rebuilt from the daemon on every sync."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, close_settled: bool = True) -> None:
+        # Whether a card the runtime settles (replaced, revoked) leaves the queue at once (qia31).
+        self.close_settled = close_settled
         self.cards: list[ApprovalCard] = []
         self.full = False
         # The details page on screen, and how many the last paint had (`v` pages through them).
         self.page = 0
         self.pages = 1
-        self.identity_row = 2
+        self.title_row = ""
         # The decision the daemon is still answering; no second decision starts meanwhile.
         self.deciding: DecisionRequest | None = None
+        # Replaced cards the owner closed: (effect, digest). The runtime settles them, not a denial.
+        self.closed: set[tuple[str, str]] = set()
+        # Effects the runtime invalidated (`EFFECT_INVALIDATED`, grant revoked) that may still be listed.
+        self.revoked: set[str] = set()
+        # Effects the runtime settled as replaced (`effect.superseded`). The runtime is the only
+        # authority: a card reads Replaced if and only if this fact arrived for it.
+        self.superseded: set[str] = set()
+        self.replaced_by: dict[str, str] = {}
+        # When this client first saw each card (qve35, qve43: `Awaiting approval · 36s` counted turn time).
+        self.first_seen: dict[str, float] = {}
+
+    def observe(self, event: Mapping) -> None:
+        """A runtime fact that settles a card closes it at once: superseded, or invalidated (grant
+        revoked). Neither needs a decision; the next card shows in its place (qia31, qia43)."""
+        data = event.get("payload") or {}
+        effect = data.get("effect")
+        if not isinstance(effect, str) or not effect:
+            return
+        if event.get("kind") == EFFECT_SUPERSEDED:
+            self.superseded.add(effect)
+            if isinstance(replaced_by := data.get("replaced_by"), str) and replaced_by:
+                self.replaced_by[effect] = replaced_by
+        elif event.get("kind") == EFFECT_INVALIDATED and data.get("reason") in _REVOKED_REASONS:
+            self.revoked.add(effect)
+        else:
+            return
+        focused = self.focused
+        self.cards = self._marked(self.cards)
+        if self.focused is not focused:
+            self.full, self.page = False, 0
+
+    def carry(self, previous: ApprovalQueue) -> None:
+        """Keep PREVIOUS's local marks on this freshly synced queue: closed, replaced and
+        revoked cards stay gone."""
+        self.closed |= previous.closed
+        self.revoked |= previous.revoked
+        self.superseded |= previous.superseded
+        self.replaced_by = {**previous.replaced_by, **self.replaced_by}
+        self.first_seen = {**previous.first_seen, **self.first_seen}
+        self.cards = self._marked(self.cards)
+
+    def _marked(self, cards: list[ApprovalCard]) -> list[ApprovalCard]:
+        """CARDS without those the owner closed. A card the runtime settled (replaced, revoked)
+        closes itself in the terminal; the desktop dialog keeps it, marked, for its Close button."""
+        shown = []
+        for card in cards:
+            if (card.effect, card.digest) in self.closed:
+                continue
+            superseded = card.superseded or card.effect in self.superseded
+            revoked = card.revoked or card.effect in self.revoked
+            if self.close_settled and (superseded or revoked):
+                continue
+            if (superseded, revoked) != (card.superseded, card.revoked):
+                card = replace(card, superseded=superseded, revoked=revoked)
+            shown.append(card)
+        return shown
 
     def sync(self, client, workspace: Path | None = None) -> None:
         """Rebuild the queue; raise ApprovalsUnavailable and keep the old cards on failure."""
@@ -1544,7 +1762,10 @@ class ApprovalQueue:
                     cards.append(card)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ApprovalsUnavailable(error) from error
-        self.cards = cards
+        self.cards = self._marked([card for card in cards if (card.effect, card.digest) not in self.closed])
+        now = time.time()
+        for card in self.cards:
+            self.first_seen.setdefault(card.effect, now)
         self.full, self.page = False, 0
 
     @property
@@ -1559,15 +1780,40 @@ class ApprovalQueue:
             return ""
         focused = self.cards[0]
         if focused.fault is None:
+            # A runtime temp name (`command-run-<hex>.json`) reads as its action, never the id.
+            target = effect_target_label(focused.target_name) or focused.target_name
+            if focused.revoked:
+                return f"{REVOKED_TITLE} · {target} · 1 of {len(self.cards)}"
+            if focused.superseded:
+                return f"{REPLACED_TITLE} · {focused.path} · 1 of {len(self.cards)}"
             if focused.delivery_phase is DeliveryPhase.AWAITING_APPLY:
-                return f"approved · awaiting apply (1 of {len(self.cards)})"
+                return f"Awaiting apply · {target} · 1 of {len(self.cards)}"
             if focused.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
                 return f"approved · delivery uncertain (1 of {len(self.cards)})"
         return f"waiting for your approval (1 of {len(self.cards)})"
 
+    @property
+    def undecided(self) -> int:
+        """Open cards still waiting on the owner: not decided here, revoked or superseded (qsb31)."""
+        deciding = self.deciding.effect if self.deciding is not None else None
+        return sum(
+            1 for card in self.cards
+            if card.phase == "proposed" and not (card.revoked or card.superseded) and card.effect != deciding
+        )
+
+    def undecided_since(self) -> float | None:
+        """When the oldest undecided card arrived here; the approval wait counts from it."""
+        deciding = self.deciding.effect if self.deciding is not None else None
+        times = [self.first_seen[card.effect] for card in self.cards
+                 if card.phase == "proposed" and not (card.revoked or card.superseded)
+                 and card.effect != deciding and card.effect in self.first_seen]
+        return min(times, default=None)
+
     def waiting_label(self, turn: str) -> str:
         for card in self.cards:
-            if card.source_turn == turn and card.phase == "proposed":
+            # A proposal with no recorded turn still blocks the current one (qfr31: "Thinking"
+            # spun under a pending card).
+            if card.source_turn in (turn, None) and card.phase == "proposed":
                 if self.applying_decision(turn):
                     return ""
                 return (
@@ -1592,7 +1838,7 @@ class ApprovalQueue:
             heading=heading,
         )
         self.pages = paint.pages
-        self.identity_row = paint.identity_row
+        self.title_row = paint.title_row
         ui_trace.emit("approval", "paint", source=_state(self.full), target=_state(self.full),
                       summary_shown=paint.summary_shown, hidden_lines=paint.hidden_lines,
                       next_reveals=paint.next_reveals)
@@ -1604,19 +1850,12 @@ class ApprovalQueue:
         return rows
 
     def painted_binding(self, rows: list[str]) -> tuple[str, str] | None:
-        """The (effect, digest) the painted ROWS show on their identity row, else None.
+        """The (effect, digest) of the focused card when ROWS show its painted title, else None.
 
-        Keys decide only a card whose identity was on screen; the row sits below the summary,
-        which may wrap, so its index comes from the paint, never a fixed position.
+        Keys decide only a card that is on screen; the runtime enforces the digest binding.
         """
         card = self.focused
-        identity = self.identity_row
-        if card is None or len(rows) <= identity:
-            return None
-        line = rows[identity]
-        if line.startswith("│ ") and line.endswith(" │"):
-            line = line.removeprefix("│ ").removesuffix(" │").rstrip()
-        if not line.endswith(card.digest[:HASH_SHOWN]):
+        if card is None or not rows or not self.title_row or self.title_row.strip() not in rows[0]:
             return None
         return (card.effect, card.digest)
 
@@ -1654,6 +1893,21 @@ class ApprovalQueue:
         if card.fault is None and card.delivery_phase in (DeliveryPhase.DISPATCHING, DeliveryPhase.IN_DOUBT):
             return f"{DELIVERY_UNCERTAIN_TITLE} · {card.operation or card.effect}"
         verdict = Verdict.DENY if choice is ApprovalKey.DENY else Verdict.APPROVE
+        if card.fault is None and card.revoked:
+            if verdict is Verdict.APPROVE:
+                return None
+            self.closed.add((card.effect, card.digest))
+            self.cards = self._marked([item for item in self.cards if item is not card])
+            self.full, self.page = False, 0
+            return f"{REVOKED_TITLE} · {card.target_name}"
+        if card.fault is None and card.superseded:
+            if verdict is Verdict.APPROVE:
+                return superseded_refusal(card)
+            # `d` closes a replaced card; it never sends a denial for that proposal.
+            self.closed.add((card.effect, card.digest))
+            self.cards = self._marked([item for item in self.cards if item is not card])
+            self.full, self.page = False, 0
+            return f"{REPLACED_TITLE} · {card.target_name}"
         scope = _KEY_SCOPE.get(choice, ApprovalScope.ONCE)
         if scope is not ApprovalScope.ONCE and (
             not auto_approve_available(BUILD_EDITION)
@@ -1836,7 +2090,13 @@ def _send(
     **fields,
 ):
     try:
-        return client.send(op, **fields)
+        try:
+            return client.send(op, **fields)
+        except (ConnectionError, TimeoutError, InterruptedError):
+            # Only a preview is replayable. _current still checks the displayed digest.
+            if stage != DecisionStage.CHECK or op != "preview":
+                raise
+            return client.send(op, **fields)
     except _DAEMON_ERRORS as error:
         raise ApprovalFailed.from_error(
             stage,
@@ -1907,10 +2167,61 @@ def approve_with_receipt(
         locator = f" · op {receipt.operation_id}" if receipt.operation_id else ""
         message = f"{DELIVERY_UNCERTAIN_TITLE} · {label} · effect {effect}{locator}"
         return ApprovalOutcome(message, receipt)
-    message = f"Approved · {label} · by {OWNER}"
+    message = decided_message("Approved", label)
     if granted:
         message += f" · {grant_line(granted)} · /approvals stop"
     return ApprovalOutcome(message, receipt)
+
+
+def is_one_off_approval_notice(message: str) -> bool:
+    """True when MESSAGE is a plain one-off local-owner approval without a standing grant hint."""
+    return (
+        message.startswith("Approved · ")
+        and "/approvals" not in message
+    )
+
+
+def decided_message(verdict: str, label: str) -> str:
+    """The owner's own decision reads as a state: `Denied · statement.txt` (qfv31: no `by local owner`)."""
+    return f"{verdict} · {label}"
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionReceipt:
+    """A footer `Denied · statement.txt` that lasts until the next card or turn event (qfv31)."""
+
+    message: str
+    cards: frozenset[str]
+    sequence: int
+
+    def spent(self, cards: Iterable[str], newest_first: Iterable[Mapping]) -> bool:
+        """True once a card not on screen at the decision appears, or a later turn event lands.
+
+        NEWEST_FIRST is the journal from its newest event back; the scan stops at the decision.
+        """
+        if frozenset(cards) - self.cards:
+            return True
+        for event in newest_first:
+            if int(event.get("seq") or 0) <= self.sequence:
+                return False
+            if str(event.get("kind") or "").startswith("turn."):
+                return True
+        return False
+
+
+def local_clock(at: str | None) -> str:
+    """A journal timestamp as the owner's clock time: `1:40 PM` today, `Dec 18 1:40 PM` before."""
+    if not at:
+        return ""
+    try:
+        moment = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        return ""
+    local = moment.astimezone()
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    return clock if local.date() == datetime.now().astimezone().date() else f"{local.strftime('%b %d')} {clock}"
 
 
 def approve(client, effect: str, shown: str, scope: ApprovalScope = ApprovalScope.ONCE) -> ApprovalMessage:
@@ -1943,7 +2254,7 @@ def deny(client, effect: str, shown: str) -> str:
     if not shown:
         raise ApprovalFailed(DecisionStage.DENY, CardFault.MALFORMED_DIGEST.value, label,
                              "no digest to deny against; see /approvals")
-    _send(
+    reply = _send(
         client,
         DecisionStage.DENY,
         label,
@@ -1954,7 +2265,10 @@ def deny(client, effect: str, shown: str) -> str:
         effect=effect,
         digest=shown,
     )
-    return f"Denied · {label} · by {OWNER}"
+    if isinstance(reply, Mapping) and reply.get("replaced_by"):
+        # The runtime had already replaced it: the deny changed nothing and is no owner denial.
+        return decided_message(REPLACED_TITLE, label)
+    return decided_message("Denied", label)
 
 
 def resolve_target(client, words: list[str], verb: str = "approve") -> tuple[str, str]:
@@ -1986,20 +2300,91 @@ class Decision:
     actor: str
     # Set when the effect was withdrawn by a turn cancel (`cancelled_by` turn id).
     cancelled_by: str | None = None
+    reason: str | None = None
 
     @property
     def auto_approved(self) -> bool:
-        return self.verdict == "Approved" and self.actor == YOLO_ACTOR
+        return self.verdict == "Approved" and self.actor in {YOLO_ACTOR, "read only command"}
 
     def detail(self) -> str:
         """Everything after the verdict: `path · by actor[ · at]`, or
         `path · turn cancelled[ · at]` for an edit withdrawn by a turn cancel."""
-        when = f" · {self.at}" if self.at else ""
-        cause = TURN_CANCELLED if self.cancelled_by else f"by {self.actor}"
-        return f"{self.path} · {cause}{when}"
+        cause = TURN_CANCELLED if self.cancelled_by else self.by()
+        if self.reason and not self.cancelled_by:
+            cause = " · ".join(filter(None, (cause, self.reason)))
+        return " · ".join(filter(None, (self.path, cause, local_clock(self.at))))
+
+    def by(self) -> str:
+        """`by yolo policy` for a policy decision; the owner's own decision names no one (qfv43)."""
+        return "" if self.actor == OWNER or self.verdict == REPLACED_TITLE else f"by {self.actor}"
 
     def line(self) -> str:
         return f"{self.verdict} · {self.detail()}"
+
+
+@dataclass(frozen=True, slots=True)
+class DeniedFilePreview:
+    proposal_seq: int
+    digest: str
+    base_revision: str | None
+
+    def summary(self, decision: Decision, path: str) -> str:
+        """The row reads like every decision (`Denied · statement.txt · 1:40 PM`); the exact
+        preview identities stay in `inspection` (qha31: a trailing `· Preview` read as noise)."""
+        return " · ".join(filter(None, (path, decision.by(), decision.reason, local_clock(decision.at))))
+
+    def inspection(self, decision: Decision, event: Mapping) -> str:
+        fields = (
+            ("Decision", str(event["seq"])),
+            ("Time", decision.at),
+            ("Path", decision.path),
+            ("Effect", decision.effect),
+            ("Operation", event["payload"].get("op_id")),
+            ("Preview event", str(self.proposal_seq)),
+            ("Preview SHA-256", self.digest),
+            ("Base revision", self.base_revision),
+            ("Reason", decision.reason),
+        )
+        return "\n".join(f"{label} · {sanitize_text(value)}" for label, value in fields
+                         if isinstance(value, str) and value)
+
+
+class DeniedFilePreviews:
+    """Retain exact file proposals until their denial appears in this projection."""
+
+    def __init__(self) -> None:
+        self._proposals: dict[str, tuple[str, DeniedFilePreview]] = {}
+
+    def observe(self, event: Mapping) -> DeniedFilePreview | None:
+        kind, data = event.get("kind"), event.get("payload") or {}
+        if kind not in {"effect.proposed", "effect.denied", "effect.succeeded", "effect.superseded"}:
+            return None
+        effect, digest = data.get("effect"), data.get("digest")
+        if not isinstance(effect, str) or not effect:
+            return None
+        if kind in {"effect.succeeded", "effect.superseded"}:
+            self._proposals.pop(effect, None)
+            return None
+        if kind == "effect.denied":
+            proposal = self._proposals.pop(effect, None)
+            if proposal is not None and not data.get("cancelled_by"):
+                target, preview = proposal
+                if (data.get("path"), digest) == (target, preview.digest):
+                    return preview
+            return None
+        target, sequence = data.get("target"), event.get("seq")
+        if (
+            data.get("action") in {"create", "replace"}
+            and isinstance(target, str) and target
+            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and type(sequence) is int and sequence > 0
+        ):
+            before = data.get("before")
+            preview = DeniedFilePreview(sequence, digest, before if isinstance(before, str) else None)
+            self._proposals[effect] = (target, preview)
+            if len(self._proposals) > 256:
+                self._proposals.pop(next(iter(self._proposals)))
+        return None
 
 
 DECISION_EVENT_KINDS = frozenset(_DECISION_KINDS) | frozenset(_LEGACY_KINDS)
@@ -2025,6 +2410,12 @@ def decision(event, targets: dict[str, str]) -> Decision | None:
             at=data.get("at") or event.get("at"),
             actor=_actor(data.get("actor")) or OWNER,
             cancelled_by=cancelled_by,
+            reason=(
+                {"digest_changed": "preview changed", "scope_mismatch": "outside approval scope",
+                 "budget_exceeded": "spending limit reached", "expired": "approval expired",
+                 "policy_denied": "blocked by policy"}.get(str(data.get("reason")))
+                if kind == "effect.denied" else None
+            ),
         )
     if kind in _LEGACY_KINDS:
         return Decision(
@@ -2039,7 +2430,7 @@ def decision(event, targets: dict[str, str]) -> Decision | None:
 
 def _actor(actor: str | None) -> str | None:
     """Wire actor ids read as people: `local_owner` → `local owner`."""
-    return actor.replace("_", " ") if actor else None
+    return code_words(actor) if actor else None
 
 
 def decisions(events, targets: dict[str, str] | None = None) -> list[Decision]:
@@ -2064,6 +2455,7 @@ def listing(client, events=(), *, include_effect_state: bool = False) -> dict:
         "decisions": [
             {"verdict": d.verdict, "effect": d.effect, "path": d.path, "at": d.at, "actor": d.actor,
              "cancelled_by": d.cancelled_by,
+             **({"reason": d.reason} if d.reason else {}),
              **({"effect_state": states[d.effect]} if d.effect in states else {})}
             for d in recent
         ],
@@ -2109,11 +2501,14 @@ def _command_row(card: ApprovalCard) -> dict | None:
 
 def _listing_decision(row: dict) -> str:
     decision = Decision(row["verdict"], row["effect"], row["path"], row["at"], row["actor"],
-                        row.get("cancelled_by"))
+                        row.get("cancelled_by"), row.get("reason"))
+    if (decision.verdict == "Denied" and not decision.reason and not decision.cancelled_by
+            and (row.get("effect_state") or {}).get("reason")):
+        decision = replace(decision, reason=sanitize_text(row["effect_state"]["reason"])[:100])
     state = row.get("effect_state")
     if state is None or state["phase"] == decision.verdict.lower():
         return decision.line()
-    phase = state["phase"].replace("_", " ")
+    phase = code_words(state["phase"])
     reason = f" ({sanitize_text(state['reason'])})" if state.get("reason") else ""
     path = f"{decision.path} · {phase}{reason}"
     return replace(decision, path=path).line()

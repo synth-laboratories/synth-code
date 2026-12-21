@@ -5,8 +5,7 @@ macOS runs the script under ``/usr/bin/sandbox-exec`` with a deny-default profil
 interpreter, Synth Code's own code (so ``synth_code.glyph_progress`` and ``synth_glyph`` import),
 its package environment when it named packages, its snapshot, its Glyph directory and its output
 directory; it writes only the Glyph and output directories. Network is denied unless the owner
-approved ``network: true``. The environment is the caller's literal dict; this module never reads
-``os.environ``.
+approved ``network: true``. The confined command receives the caller's literal environment dict.
 
 A launch that names packages runs under a cached virtual environment keyed by
 :func:`env_key`. The detached worker builds it on the host (``uv`` preferred, ``python -m venv``
@@ -36,6 +35,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .limits import LIMITS
+from .plugin_envs import plugin_envs_root
 
 __all__ = (
     "COMMAND_CREDENTIAL_PATHS",
@@ -243,8 +243,8 @@ def env_key(packages: tuple[str, ...]) -> str:
 
 
 def default_env_cache() -> Path:
-    """The per-user environment cache the pack backends already use (``~/.synth-code/plugins/envs``)."""
-    return Path.home() / ".synth-code" / "plugins" / "envs"
+    """Use the same environment cache root as the installed pack backends."""
+    return plugin_envs_root()
 
 
 def package_env(packages: tuple[str, ...], cache: Path) -> PackageEnv | None:

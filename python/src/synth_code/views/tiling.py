@@ -97,20 +97,44 @@ class Router:
         }
         self._used: dict[Slot, int] = dict.fromkeys(self._extents, 0)
 
-    def plan(self, mounts: tuple[ViewMount, ...]) -> tuple[Placement | None, ...]:
-        """Reserve primary regions before placing views that must degrade."""
+    def plan(
+        self, mounts: tuple[ViewMount, ...], *, overflow_priority: tuple[int, ...] = (),
+    ) -> tuple[Placement | None, ...]:
+        """Keep normal routes unless a higher-priority mount lost the shared composer band."""
         dedicated_rex = (
             len(mounts) == 1
             and mounts[0].slot in _REX_SLOTS
             and self._extents.keys() == {mounts[0].slot}
         )
-        placements = [
-            self._place(mount, fallback=False, dedicated_rex=dedicated_rex)
-            for mount in mounts
-        ]
-        for index, mount in enumerate(mounts):
-            if placements[index] is None:
-                placements[index] = self._place(mount, fallback=True)
+        placements: list[Placement | None] = [None] * len(mounts)
+
+        def reserve(indices, dedicated=False):
+            for index in indices:
+                placements[index] = self._place(mounts[index], fallback=False, dedicated_rex=dedicated)
+            for index in indices:
+                if placements[index] is None:
+                    placements[index] = self._place(mounts[index], fallback=True)
+
+        reserve(range(len(mounts)), dedicated_rex)
+        if self._extents.keys() == {Slot.COMPOSER_TOP} and overflow_priority:
+            visible = [score for score, placement in zip(overflow_priority, placements, strict=True) if placement]
+            hidden = [score for score, placement in zip(overflow_priority, placements, strict=True) if placement is None]
+            if visible and hidden and max(hidden) > min(visible):
+                self._used[Slot.COMPOSER_TOP] = 0
+                for score in sorted(set(overflow_priority), reverse=True):
+                    indices = tuple(index for index, priority in enumerate(overflow_priority) if priority == score)
+                    reserve(indices)
+        # A standard comparison normally gets four rows. Only use unclaimed
+        # room after siblings have been placed, never expand into the composer.
+        for index, (mount, placed) in enumerate(zip(mounts, placements)):
+            if (placed is None or placed.slot not in (Slot.RIGHT_TOP, Slot.RIGHT_BOTTOM)
+                    or placed.density is not Density.STANDARD or mount.density is not Density.STANDARD
+                    or not mount.comparison or mount.comparison.get("rows") != ["metrics"]
+                    or placed.row + placed.rows != self._used[placed.slot]):
+                continue
+            rows = min(_DENSITY_ROWS[Density.FULL], self._extents[placed.slot].rows - placed.row)
+            self._used[placed.slot] = placed.row + rows
+            placements[index] = Placement(placed.slot, placed.row, placed.columns, rows, placed.density)
         return tuple(placements)
 
     def _place(

@@ -153,11 +153,18 @@ async def run_script(ctx: Context, server: ServerDef, digest: str, script: str,
                 status = await _drive(state, setup, live, out, err)
             if wall.cancelled_caught:
                 raise McpRefusal(Code.RUN_TIMEOUT, Stage.RUN, f"the script ran past {ctx.run_timeout} s")
+            captured = live.events.drain()
+            dropped = live.events.dropped
         if killed_by(status, _KILLED_BY_LIMIT):
             raise McpRefusal(Code.RUN_TIMEOUT, Stage.RUN, f"the script hit its {LIMITS.mcp_run_cpu_seconds} s CPU limit")
         if status != 0:
             raise McpRefusal(Code.RUN_SCRIPT_ERROR, Stage.RUN, _tail(err))
-        return _stdout(ctx, server, out, state.calls)
+        response = _stdout(ctx, server, out, state.calls)
+        if captured or dropped > 0:
+            response["events"] = [event.to_wire() for event in captured]
+            if dropped > 0:
+                response["events_dropped"] = dropped
+        return response
 
 
 def _spawn_sandbox(

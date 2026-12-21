@@ -18,12 +18,16 @@ from .turn_phase import TurnPhase, turn_phase
 
 _SECONDS_PER_MINUTE = 60
 _MS_PER_SECOND = 1000
+_FRAME_MS = 125
+_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 class TurnStatusKind(StrEnum):
     IDLE = "idle"
     THINKING = "thinking"
     RUNNING_TOOL = "running_tool"
+    # The only open call is one whose access the owner revoked: it waits to be settled (qha43).
+    ACCESS_REVOKED = "access_revoked"
     WRITING = "writing"
     AWAITING_APPROVAL = "awaiting_approval"
     APPLYING_DECISION = "applying_decision"
@@ -52,6 +56,7 @@ _LABELS = {
     TurnStatusKind.IDLE: "Idle",
     TurnStatusKind.THINKING: "Thinking",
     TurnStatusKind.RUNNING_TOOL: "Running tool",
+    TurnStatusKind.ACCESS_REVOKED: "Access revoked",
     TurnStatusKind.WRITING: "Writing",
     TurnStatusKind.AWAITING_APPROVAL: "Awaiting approval",
     TurnStatusKind.APPLYING_DECISION: "Applying decision",
@@ -81,6 +86,8 @@ class TurnStatus:
     retry_cause: str | None = None
     retry_at: float | None = None
     retry_after_seconds: float | None = None
+    # Approval cards open and undecided; the label counts them when more than one (qsb31).
+    approvals: int = 0
 
     def __post_init__(self) -> None:
         if type(self.gaps) is not int or self.gaps < 0:
@@ -100,8 +107,11 @@ class TurnStatus:
     def _gap_tag(self) -> str:
         if not self.gaps:
             return ""
-        label = "gaps" if self.has_active_gap else "reconnects"
-        return f"{label} {self.gaps}"
+        # A recovered drop reads as a state in words (qfu27 D11: `reconnects 1` beside a `Reattached` header).
+        if self.has_active_gap:
+            return f"gaps {self.gaps}"
+        # A bare `Reconnected · 1` said nothing about what 1 counts (qia27): name it or drop it.
+        return "Reconnected" if self.gaps == 1 else f"Reconnected {self.gaps} times"
 
     def elapsed_seconds(self, now: float) -> int | StartTime:
         """Wall-clock seconds since the turn started; ticks with no tokens arriving."""
@@ -109,14 +119,21 @@ class TurnStatus:
             return self.started_at
         return max(0, int(now - self.started_at))
 
-    def next_tick_ms(self, now: float) -> int | None:
-        """Milliseconds until the elapsed or retry-countdown label changes.
+    def work_frame(self, now: float) -> str:
+        """One terminal cell while Core is actively working."""
+        if self.kind not in (
+            TurnStatusKind.THINKING, TurnStatusKind.RUNNING_TOOL, TurnStatusKind.WRITING,
+        ):
+            return ""
+        return _FRAMES[int(now * _MS_PER_SECOND) // _FRAME_MS % len(_FRAMES)]
 
-        `None` (no deadline) when nothing ticks: idle, or no known start or retry deadline.
-        """
+    def next_tick_ms(self, now: float) -> int | None:
+        """Wake for an animation frame, elapsed time or retry countdown."""
         if self.kind is TurnStatusKind.IDLE:
             return None
         waits: list[int] = []
+        if self.work_frame(now):
+            waits.append(_FRAME_MS - int(now * _MS_PER_SECOND) % _FRAME_MS)
         if not isinstance(self.started_at, StartTime):
             into_second = max(0.0, now - self.started_at) % 1
             waits.append(max(1, math.ceil((1 - into_second) * _MS_PER_SECOND)))
@@ -154,6 +171,8 @@ class TurnStatus:
             minutes, seconds = divmod(elapsed, _SECONDS_PER_MINUTE)
             duration = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
             base = f"{_LABELS[self.kind]} · {duration}"
+        if self.kind is TurnStatusKind.AWAITING_APPROVAL and self.approvals > 1:
+            base = base.replace(_LABELS[self.kind], f"{_LABELS[self.kind]} ({self.approvals})", 1)
         return f"{base} · {tag}" if tag else base
 
 
@@ -171,6 +190,8 @@ def turn_status(
     connection: JournalConnection,
     delivery_gaps: int = 0,
     applying_decision: bool = False,
+    pending_approvals: int = 0,
+    approval_since: float | None = None,
 ) -> TurnStatus:
     """Classify `turn`; precedence is reconnecting > stopping > applying decision > approval > retrying > tool >
     writing > thinking. Reconnecting shows with or without a turn: the link is down."""
@@ -188,6 +209,12 @@ def turn_status(
             if delivery_gaps == 0
             else TurnStatus(TurnStatusKind.LOADING_SESSION, gaps=delivery_gaps, gap_active=True)
         )
+    if (turn is None or turn not in live.active) and pending_approvals:
+        # qsb31: the turn finished with a card still open and undecided; it still waits on the owner.
+        # qya31 07B: the card's timer stays when the turn ends with it open.
+        return TurnStatus(TurnStatusKind.AWAITING_APPROVAL,
+                          approval_since if approval_since is not None else StartTime.UNKNOWN,
+                          gaps=delivery_gaps, gap_active=False, approvals=pending_approvals)
     if turn is None or turn not in live.active:
         return (
             IDLE
@@ -202,13 +229,20 @@ def turn_status(
         kind = TurnStatusKind.STOPPING
     elif applying_decision:
         return TurnStatus(TurnStatusKind.APPLYING_DECISION)
-    elif awaiting_approval:
+    elif awaiting_approval or pending_approvals:
         kind = TurnStatusKind.AWAITING_APPROVAL
+        if approval_since is not None:
+            started_at = approval_since  # time since the undecided card arrived (qve35, qve43)
     elif turn in live.retrying:
         kind = TurnStatusKind.RETRYING
         retry_detail = live.retry_details.get(turn)
     elif state["tools"]:
         kind = TurnStatusKind.RUNNING_TOOL
+    elif state.get("answered"):
+        # The final answer is painted: no working line in the moment before `turn.finished`.
+        return IDLE if delivery_gaps == 0 else TurnStatus(TurnStatusKind.IDLE, gaps=delivery_gaps, gap_active=False)
+    elif state.get("revoked_tools"):
+        kind = TurnStatusKind.ACCESS_REVOKED
     elif live.transcript.has_message(turn):
         kind = TurnStatusKind.WRITING
     else:
@@ -222,4 +256,5 @@ def turn_status(
         retry_cause=retry_detail.cause if retry_detail is not None else None,
         retry_at=retry_detail.retry_at if retry_detail is not None else None,
         retry_after_seconds=retry_detail.retry_after_seconds if retry_detail is not None else None,
+        approvals=pending_approvals if kind is TurnStatusKind.AWAITING_APPROVAL else 0,
     )

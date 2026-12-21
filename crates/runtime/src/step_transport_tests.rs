@@ -1146,6 +1146,64 @@ async fn single_flight_requeue_past_bound_returns_typed_exhausted_error() -> Res
 }
 
 #[tokio::test]
+async fn core_withdrawal_while_waiting_for_a_credential_slot_stops_dispatch() -> Result<()> {
+    use crate::journal_actor::CommitHints;
+
+    const RUN: &str = "loop-run";
+    let fixture = Fixture::new(
+        "core-withdrawal",
+        "touch \"$(dirname \"$0\")/survived\"; exit 91",
+    )?;
+    let db = crate::journal::open(&fixture.state)?;
+    db.execute("INSERT INTO runs VALUES(?1)", [RUN])?;
+    let (journal, writer_task) = Journal::start(db, &fixture.state, CommitHints::default())?;
+
+    let (queued, progress) = tokio::sync::oneshot::channel();
+    let mut queued = Some(queued);
+    let mut transport = fixture.transport(move |event: StepEvent| {
+        if let StepEvent::Progress { label } = event
+            && label == "Waiting for an available provider slot…"
+        {
+            queued.take().context("duplicate queue progress")?.send(())
+                .map_err(|()| anyhow::anyhow!("queue progress not observed"))?;
+        }
+        Ok(())
+    })
+    .with_dispatch_journal(journal.clone(), RUN.to_owned())
+    .with_inkling_max_in_flight(1);
+    transport.set_core_model(Some(crate::step_receipt::STEP_MODEL));
+
+    let gate = &*crate::credential_gate::STEP_CREDENTIALS;
+    let credential = format!("{}:{}", transport.program.to_string_lossy(), transport.provider.id());
+    let lane = gate.lane_key(&credential, StepRole::Core);
+    let permit = gate.admit(&lane, Priority::Foreground).await?;
+    let request = request()?;
+    let withdraw = async {
+        time::timeout(Duration::from_secs(2), progress).await??;
+        journal.transact(|db| crate::model_catalog::withdraw_core_for_test(
+            db, RUN, "inkling-2-mini", crate::step_receipt::STEP_MODEL,
+        )).await
+    };
+    let (result, withdrawal) = tokio::join!(transport.send(&request, KEY), async move {
+        let withdrawal = withdraw.await;
+        permit.release_unsettled();
+        withdrawal
+    });
+    drop(transport);
+    drop(journal);
+    writer_task.await?;
+    withdrawal?;
+    let error = result.err().context("withdrawn Core model dispatched")?;
+    assert_eq!(
+        error.downcast_ref::<crate::fault::Refusal>().map(|refusal| refusal.failed_check),
+        Some("model_dispatch_authorized"),
+    );
+    assert!(!fixture.marker().exists());
+    assert_eq!(std::fs::read_dir(fixture.state.join("adapters"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_agents_share_one_adapter_slot_and_cancel_without_dispatch() -> Result<()> {
     // These turns share the same provider program and credential. The core
     // adapter echoes progress and waits for an explicit release signal.

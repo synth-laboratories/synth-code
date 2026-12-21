@@ -34,6 +34,8 @@ pub(crate) enum HostOp {
     Call,
     /// lane:mcprun: P5 read-only code mode.
     Run,
+    PluginDiscover,
+    PluginRead,
 }
 
 impl HostOp {
@@ -44,6 +46,8 @@ impl HostOp {
             Self::Describe => "describe",
             Self::Call => "call",
             Self::Run => "run",
+            Self::PluginDiscover => "plugin_discover",
+            Self::PluginRead => "plugin_read",
         }
     }
 }

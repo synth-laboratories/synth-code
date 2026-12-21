@@ -25,7 +25,7 @@ work=$(mktemp -d) || fail bootstrap_directory_failed
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-base=${SYNTH_CODE_RELEASES:-https://usesynth.ai/synth-code}
+base=${SYNTH_CODE_RELEASES:-https://www.usesynth.ai/synth-code}
 case "$base" in
     https://* | file:///*) ;;
     *) fail installer_source_invalid ;;

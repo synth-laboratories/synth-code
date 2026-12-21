@@ -214,12 +214,14 @@ class EditionUnavailable(RuntimeError):
 
 
 # Features the public build enables too. Hosted artifacts, memory and the subagents pack are
-# public from v0.0.3 (SYN-6284, SYN-6247, SYN-6299); the Swarms surface (HOSTED_SERVICES) stays beta-only. Each line is
-# tagged with its release feature: the public export removes it when the release scope
-# (beta release/v<version>.toml) drops the feature, so the feature's commands are absent
-# and refuse typed.
+# public from v0.0.3 (SYN-6284, SYN-6247, SYN-6299); voluntary feedback is public from v0.0.6
+# (SYN-6739); the Swarms surface (HOSTED_SERVICES) stays beta-only. Release-scoped lines are
+# tagged with their release feature: the public export removes a tagged line when the release
+# scope (beta release/v<version>.toml) drops the feature, so its commands are absent and refuse
+# typed.
 PUBLIC_FEATURES: frozenset[Feature] = frozenset(
     {
+        Feature.FEEDBACK,
         Feature.HOSTED_ARTIFACTS,  # release:artifactory
         Feature.MEMORY,  # release:memory
         Feature.MULTI_AGENT,  # release:subagents
@@ -257,9 +259,9 @@ def require_feature(feature: Feature) -> ModuleType:
 # unless this build ships the subagents pack (PUBLIC_PACK_COMMANDS).
 PUBLIC_HIDDEN_COMMANDS = frozenset(
     {
-        "feedback",  # Voluntary feedback is scheduled for v0.0.6 (SYN-6739).
         "subagents",
         "sideagents",
+        "manager",
         "yolo",
         "sidebar",
         "agents",
@@ -272,6 +274,10 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
         "study",
         "trial",
         "panel",
+        "research",
+        "forge",
+        "rhodes",
+        "index",
     }
 )
 
@@ -301,6 +307,9 @@ FEATURE_COMMANDS: dict[str, Feature] = {
     "pressure": Feature.MEMORY,
     "tanha": Feature.MEMORY,
     "mcp": Feature.MCP,  # lane:mcphost
+    "mcp-events": Feature.MCP,  # lane:mcphost
+    "desktop": Feature.SIDE_AGENTS_MCP,
+    "side-angel": Feature.SIDE_AGENTS_MCP,
     "serve-mcp": Feature.SIDE_AGENTS_MCP,
     "verify-draft": Feature.SIDE_AGENTS_MCP,
 }
@@ -372,7 +381,7 @@ def auto_approve_available(edition: Edition) -> bool:
 # turns the subagents pack on, in a build that ships it (SYN-6299); with the pack off the run
 # is single-agent and its runtime refuses delegation and the Advisor with
 # `plugin_unavailable:subagents`, naming the profile switch.
-PUBLIC_PACK_COMMANDS = frozenset({"subagents", "sideagents", "agents"})
+PUBLIC_PACK_COMMANDS = frozenset({"subagents", "sideagents", "agents", "manager"})
 
 # The profile field the runtime validates as the subagents pack switch (src/profiles.rs).
 SUBAGENTS_PROFILE_FIELD = "subagents"
@@ -407,7 +416,14 @@ HILLCLIMB_AR_PANELS = HillclimbArPanels.OFF
 # Slash commands the public edition shows only where their release feature ships: a release
 # scope that drops the feature removes its PUBLIC_FEATURES line, which hides the command.
 PUBLIC_FEATURE_SLASH_COMMANDS: dict[str, Feature] = {
+    "angel": Feature.SIDE_AGENTS_MCP,
+    "keys": Feature.SIDE_AGENTS_MCP,
+    "plugins": Feature.SIDE_AGENTS_MCP,
+    "experimental": Feature.SIDE_AGENTS_MCP,
+    "events": Feature.MCP,
+    "feedback": Feature.FEEDBACK,
     "mcp": Feature.MCP,
+    "memory": Feature.MEMORY,
     "save-workflow": Feature.REVIEW_WORKFLOW,
     "workflow": Feature.REVIEW_WORKFLOW,
 }

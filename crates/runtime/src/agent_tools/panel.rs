@@ -6,13 +6,22 @@
 //!
 //! - `mount` creates the panel and its monitors through `monitors::store`, owned by the caller:
 //!   `stale` (after the spec's `stale_after_ms`, badging the panel) and `shape_changed`.
-//!   Mounting an already-mounted id is a revise.
+//!   Mounting an existing side-agent panel ID revises it. Owner mounts are read-only to this tool.
 //! - `revise` replaces the spec and updates the monitors in place.
+//! - `show` transitions a warm-hidden or minimized panel back to `visible` (defaulting
+//!   `focus = false` and optionally updating `placement`) without recreating monitors.
+//! - `hide` transitions a live panel to `hidden_warm` without deleting its monitors or state.
 //! - `retire` deletes the panel and its monitors; an unknown id is a typed refusal.
 //!
 //! Every write is checked before anything is written, so a refusal leaves no partial state.
+//! Side-agent tool calls cannot self-promote `trust_state` to `semantically_verified` or
+//! `human_approved`.
 //! Facts: `panel.updated` per change, `panel.stale` when the stale monitor badges the panel
-//! "data stalled", `panel.fresh` when the source moves again ([`after_monitor_tick`]).
+//! "data stalled" or when [`invalidate_panels_for_target`] marks a bound target digest stale,
+//! `panel.fresh` when the source moves again ([`after_monitor_tick`]).
+#[path = "panel_retired.rs"]
+pub(crate) mod retired;
+
 use anyhow::Result;
 use engine_core::limits::{MONITORS_LIVE_PER_AGENT_MAX, SIDE_PANELS_LIVE_MAX};
 use engine_core::view_state::{Change, Density, Mount, MountId, Slot, SourceId, ViewId};
@@ -44,6 +53,60 @@ enum Op {
     Mount,
     Revise,
     Retire,
+    Show,
+    Hide,
+}
+
+/// Surface kind backed by a mounted panel.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PanelKind {
+    #[default]
+    Glyph,
+    LocalApp,
+    RuneApp,
+    Terminal,
+}
+
+/// Runtime visibility state of a mounted panel.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PanelVisibility {
+    #[default]
+    Visible,
+    HiddenWarm,
+    Minimized,
+}
+
+/// Optional host placement hint for a mounted panel.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PanelPlacement {
+    Popup,
+    BesidePill,
+    Floating,
+    Split,
+    RexLayer,
+}
+
+/// Trust level claimed for a panel's output.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrustState {
+    CompiledOnly,
+    SemanticallyVerified,
+    ProvisionalUnderstanding,
+    TimedCredit,
+    HumanApproved,
+}
+
+impl TrustState {
+    /// Side-agent `panel_update` tool calls may only set non-privileged trust states;
+    /// `semantically_verified` and `human_approved` require privileged promotion outside
+    /// agent tool dispatch.
+    const fn allowed_for_agent_tool(self) -> bool {
+        matches!(self, Self::CompiledOnly | Self::ProvisionalUnderstanding | Self::TimedCredit)
+    }
 }
 
 /// The view spec: which declared view of the source to draw, and when its data counts as stalled.
@@ -56,6 +119,20 @@ pub(crate) struct ViewSpec {
     slot: Option<Slot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comparison: Option<engine_core::view_state::EpisodeComparison>,
+    #[serde(default)]
+    kind: PanelKind,
+    #[serde(default)]
+    visibility: PanelVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<PanelPlacement>,
+    #[serde(default)]
+    focus: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust_state: Option<TrustState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,13 +140,19 @@ pub(crate) struct ViewSpec {
 struct Args {
     op: Op,
     panel_id: MountId,
-    /// Required for mount and revise; ignored by retire.
+    /// Required for mount and revise; ignored by retire, show, and hide.
     #[serde(default)]
     source: Option<SourceId>,
     #[serde(default)]
     view_spec: Option<ViewSpec>,
     #[serde(default)]
     handoff: Option<HandoffAnchor>,
+    /// Optional placement hint applied on `show` (or fallback when omitted from `view_spec`).
+    #[serde(default)]
+    placement: Option<PanelPlacement>,
+    /// Optional focus hint applied on `show` (defaults to `false` — non-focus-stealing).
+    #[serde(default)]
+    focus: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -218,11 +301,18 @@ pub(crate) enum PanelRefusal {
     StaleWindowZero,
     /// The source is not registered, or does not declare `view`.
     ViewUnknown,
-    /// `revise` or `retire` of a panel that is not mounted.
+    /// `revise`, `retire`, `show`, or `hide` of a panel that is not mounted.
     PanelUnknown {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         mounted_panel_ids: Vec<String>,
     },
+    /// Side-agent tool calls cannot self-promote `trust_state` to `semantically_verified`
+    /// or `human_approved`.
+    TrustPromotionForbidden { requested: TrustState },
+    /// The owner already mounted this source and view. Reuse the existing panel reference.
+    AlreadyMounted { panel_id: MountId, source: SourceId, view: ViewId },
+    /// This ID belongs to an owner-controlled mount and cannot be changed by the agent.
+    OwnerPanelIdInUse { panel_id: MountId, source: SourceId, view: ViewId },
     /// Only the panel's owner, or an agent granted `manage_monitors`, may change it.
     NotOwner,
     /// The caller's monitors would exceed the per-agent cap.
@@ -238,22 +328,44 @@ pub(crate) enum PanelOutput {
     Mounted { panel_id: String, monitors: Vec<String>, fact: i64 },
     Revised { panel_id: String, monitors: Vec<String>, fact: i64 },
     Retired { panel_id: String, monitors: Vec<String>, fact: i64 },
+    Shown {
+        panel_id: String,
+        visibility: PanelVisibility,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        placement: Option<PanelPlacement>,
+        focus: bool,
+        monitors: Vec<String>,
+        fact: i64,
+    },
+    Hidden {
+        panel_id: String,
+        visibility: PanelVisibility,
+        monitors: Vec<String>,
+        fact: i64,
+    },
     Refused { refusal: PanelRefusal },
 }
 
 struct Mounted {
     owner_role: String,
+    source: String,
+    view_spec: String,
+    stalled_at_seq: Option<i64>,
 }
 
 fn mounted(tx: &Transaction, run: &str, panel_id: &str) -> Result<Option<Mounted>> {
-    Ok(tx
-        .query_row(
-            "SELECT owner_role FROM side_panels_v1 WHERE run=?1 AND panel_id=?2",
-            params![run, panel_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .map(|owner_role| Mounted { owner_role }))
+    tx.query_row(
+        "SELECT owner_role, source, view_spec, stalled_at_seq FROM side_panels_v1 WHERE run=?1 AND panel_id=?2",
+        params![run, panel_id],
+        |row| Ok(Mounted {
+            owner_role: row.get(0)?,
+            source: row.get(1)?,
+            view_spec: row.get(2)?,
+            stalled_at_seq: row.get(3)?,
+        }),
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 /// The panel's monitor ids, derived from the panel id so retire finds them.
@@ -324,10 +436,11 @@ pub(crate) fn retire_detached(
 
 fn remove_registration(tx: &Transaction<'_>, run: &str, id: &str, owner: &str) -> Result<()> {
     let [stale, shape] = monitor_ids(id);
+    retired::archive(tx, run, id, &[stale.clone(), shape.clone()])?;
     let ended = ended_wake_key(id);
     for monitor in [&stale, &shape] {
         // A monitor may already have been removed or claimed by a different role.
-        let removed = store::delete(tx, run, owner, false, monitor)?;
+        let removed = store::retire_for_panel(tx, run, owner, monitor, id)?;
         match removed {
             Ok(()) | Err(MonitorRefusal::NotFound | MonitorRefusal::NotOwner) => {}
             Err(refusal) => anyhow::bail!("panel_monitor_retire_failed panel={id} monitor={monitor}: {refusal:?}"),
@@ -412,6 +525,34 @@ fn metadata<'a>(step: &'a StepContext<'a>) -> FactMetadata<'a> {
     }
 }
 
+fn active_monitors(tx: &Transaction, run: &str, ids: &[String; MONITORS_PER_PANEL]) -> Result<Vec<String>> {
+    let mut monitors = Vec::with_capacity(ids.len());
+    for id in ids {
+        if store::load(tx, run, id)?.is_some() {
+            monitors.push(id.clone());
+        }
+    }
+    Ok(monitors)
+}
+
+fn owner_mount_refusal(args: &Args, mounts: &[Mount]) -> Option<PanelRefusal> {
+    let binding = if matches!(args.op, Op::Mount | Op::Revise) {
+        args.source.as_ref().zip(args.view_spec.as_ref().map(|spec| &spec.view))
+    } else {
+        None
+    };
+    let mut owner_mounts = mounts.iter().filter(|mount| mount.mounted_by.is_none());
+    let same_id = owner_mounts.clone().find(|mount| mount.id == args.panel_id);
+    let binding_matches = |mount: &Mount| binding == Some((&mount.source_id, &mount.view_id));
+    let owner = same_id.or_else(|| owner_mounts.find(|mount| binding_matches(mount)))?;
+    let (panel_id, source, view) = (owner.id.clone(), owner.source_id.clone(), owner.view_id.clone());
+    Some(if binding_matches(owner) {
+        PanelRefusal::AlreadyMounted { panel_id, source, view }
+    } else {
+        PanelRefusal::OwnerPanelIdInUse { panel_id, source, view }
+    })
+}
+
 /// Apply one checked change; `Err(PanelRefusal)` writes nothing.
 fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Result<PanelOutput> {
     let refuse = |refusal| Ok(PanelOutput::Refused { refusal });
@@ -422,6 +563,15 @@ fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Res
         && !manages_others(tx, step)?
     {
         return refuse(PanelRefusal::NotOwner);
+    }
+    if let Some(requested) = args.view_spec.as_ref().and_then(|spec| spec.trust_state)
+        && !requested.allowed_for_agent_tool()
+    {
+        return refuse(PanelRefusal::TrustPromotionForbidden { requested });
+    }
+    let layout = crate::surface::view::load(tx, step.run)?.layout;
+    if let Some(refusal) = owner_mount_refusal(&args, &layout.mounts) {
+        return refuse(refusal);
     }
     let ids = monitor_ids(panel_id);
     if args.op == Op::Retire {
@@ -439,7 +589,85 @@ fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Res
         )?;
         return Ok(PanelOutput::Retired { panel_id: panel_id.to_owned(), monitors: ids.to_vec(), fact });
     }
-    let (Some(source), Some(spec)) = (args.source, args.view_spec) else { return refuse(PanelRefusal::SpecMissing) };
+    if args.op == Op::Hide {
+        if args.handoff.is_some() { return refuse(PanelRefusal::HandoffProjectionUnverified); }
+        let Some(panel) = existing else { return refuse(panel_unknown(tx, step.run)?) };
+        let mut spec: ViewSpec = serde_json::from_str(&panel.view_spec)?;
+        spec.visibility = PanelVisibility::HiddenWarm;
+        spec.focus = false;
+        let view_spec = serde_json::to_string(&spec)?;
+        tx.execute(
+            "UPDATE side_panels_v1 SET view_spec=?3 WHERE run=?1 AND panel_id=?2",
+            params![step.run, panel_id, view_spec],
+        )?;
+        let monitors = active_monitors(tx, step.run, &ids)?;
+        let stalled = panel.stalled_at_seq.is_some();
+        let payload = json!({
+            "op": "hidden",
+            "panel_id": panel_id,
+            "source": panel.source,
+            "view_spec": spec,
+            "visibility": spec.visibility,
+            "focus": spec.focus,
+            "monitors": monitors,
+            "stalled": stalled,
+            "call": key,
+        });
+        let fact = append_explicit(tx, step.run, "panel.updated", step.cause, payload, metadata(step))?;
+        return Ok(PanelOutput::Hidden {
+            panel_id: panel_id.to_owned(),
+            visibility: spec.visibility,
+            monitors,
+            fact,
+        });
+    }
+    if args.op == Op::Show {
+        if args.handoff.is_some() { return refuse(PanelRefusal::HandoffProjectionUnverified); }
+        let Some(panel) = existing else { return refuse(panel_unknown(tx, step.run)?) };
+        let mut spec: ViewSpec = serde_json::from_str(&panel.view_spec)?;
+        spec.visibility = PanelVisibility::Visible;
+        spec.focus = args.focus.unwrap_or(false);
+        if let Some(placement) = args.placement {
+            spec.placement = Some(placement);
+        }
+        let view_spec = serde_json::to_string(&spec)?;
+        tx.execute(
+            "UPDATE side_panels_v1 SET view_spec=?3 WHERE run=?1 AND panel_id=?2",
+            params![step.run, panel_id, view_spec],
+        )?;
+        let monitors = active_monitors(tx, step.run, &ids)?;
+        let stalled = panel.stalled_at_seq.is_some();
+        let mut payload = json!({
+            "op": "shown",
+            "panel_id": panel_id,
+            "source": panel.source,
+            "view_spec": spec,
+            "visibility": spec.visibility,
+            "focus": spec.focus,
+            "monitors": monitors,
+            "stalled": stalled,
+            "call": key,
+        });
+        if let Some(placement) = spec.placement {
+            payload["placement"] = serde_json::to_value(placement)?;
+        }
+        let fact = append_explicit(tx, step.run, "panel.updated", step.cause, payload, metadata(step))?;
+        return Ok(PanelOutput::Shown {
+            panel_id: panel_id.to_owned(),
+            visibility: spec.visibility,
+            placement: spec.placement,
+            focus: spec.focus,
+            monitors,
+            fact,
+        });
+    }
+    let (Some(source), Some(mut spec)) = (args.source, args.view_spec) else { return refuse(PanelRefusal::SpecMissing) };
+    if spec.placement.is_none() {
+        spec.placement = args.placement;
+    }
+    if !spec.focus && let Some(focus) = args.focus {
+        spec.focus = focus;
+    }
     if spec.stale_after_ms == 0 {
         return refuse(PanelRefusal::StaleWindowZero);
     }
@@ -461,7 +689,7 @@ fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Res
     let slot = match spec.slot {
         Some(slot @ (Slot::RightTop | Slot::RightBottom)) => slot,
         Some(_) => return refuse(PanelRefusal::SideSlotRequired),
-        None if existing.is_some() => crate::surface::view::load(tx, step.run)?.layout.mounts.iter()
+        None if existing.is_some() => layout.mounts.iter()
             .find(|mount| mount.id == args.panel_id).map_or(Slot::RightTop, |mount| mount.slot),
         None => Slot::RightTop,
     };
@@ -475,6 +703,15 @@ fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Res
     let op = match existing {
         // Mounting an already-mounted id is a revise; `revise` of an unknown id is refused.
         Some(panel) => {
+            // Check both monitors before writing either; a refused revision leaves the panel intact.
+            for (id, proposed) in ids.iter().zip(&specs) {
+                if let Some(current) = store::load(tx, step.run, id)?
+                    && !proposed.as_ref().is_some_and(|spec| current.monitor.spec.semantically_eq(spec))
+                    && store::spec_write_claimed(tx, step.run, id)?
+                {
+                    return refuse(PanelRefusal::Monitor { refusal: MonitorRefusal::ControlBound });
+                }
+            }
             for (id, spec) in ids.iter().zip(&specs) {
                 let Some(spec) = spec else {
                     if let Err(refusal) = store::delete(tx, step.run, &panel.owner_role, false, id)?
@@ -495,7 +732,11 @@ fn apply(tx: &Transaction, step: &StepContext<'_>, key: &str, args: Args) -> Res
             }
             tx.execute(
                 "UPDATE side_panels_v1 SET source=?3,view_spec=?4,
-                    stalled_at_seq=CASE WHEN source=?3 THEN stalled_at_seq END
+                    stalled_at_seq=CASE
+                        WHEN source=?3
+                         AND COALESCE(json_extract(view_spec,'$.target_sha256'),'') = COALESCE(json_extract(?4,'$.target_sha256'),'')
+                        THEN stalled_at_seq
+                    END
                  WHERE run=?1 AND panel_id=?2",
                 params![step.run, panel_id, source.as_str(), view_spec],
             )?;
@@ -717,17 +958,72 @@ fn consume_owner_signal(tx: &Transaction, run: &str, owner: &str, badge: i64) ->
     Ok(())
 }
 
+/// Invalidate any mounted panel in `run` bound to `target_path` whose recorded `target_sha256`
+/// differs from `new_sha256`. Affected panels are marked stalled in `side_panels_v1` and emit a
+/// `panel.stale` fact; panels with a matching digest or bound to other paths are left untouched.
+/// Returns the sorted IDs of invalidated panels.
+#[allow(dead_code)]
+pub(crate) fn invalidate_panels_for_target(
+    tx: &Transaction<'_>,
+    run: &str,
+    target_path: &str,
+    new_sha256: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut statement = tx.prepare(
+            "SELECT panel_id, source, json_extract(view_spec, '$.target_sha256')
+             FROM side_panels_v1
+             WHERE run=?1 AND json_extract(view_spec, '$.target_path')=?2
+             ORDER BY panel_id ASC",
+        )?;
+        statement
+            .query_map(params![run, target_path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut invalidated = Vec::new();
+    for (panel_id, source, bound_sha256) in rows {
+        let Some(bound_sha256) = bound_sha256 else { continue };
+        if bound_sha256 == new_sha256 {
+            continue;
+        }
+        let seq = progress(tx, run, &source)?;
+        tx.execute(
+            "UPDATE side_panels_v1 SET stalled_at_seq=?3 WHERE run=?1 AND panel_id=?2",
+            params![run, panel_id, seq],
+        )?;
+        engine_fact(
+            tx,
+            run,
+            "panel.stale",
+            json!({
+                "panel_id": panel_id,
+                "source": source,
+                "badge": "target_invalidated",
+                "reason": "target_sha256_changed",
+                "target_path": target_path,
+                "previous_sha256": bound_sha256,
+                "new_sha256": new_sha256,
+            }),
+            &panel_id,
+        )?;
+        invalidated.push(panel_id);
+    }
+    Ok(invalidated)
+}
+
 pub(crate) const UPDATE: LaneTool = LaneTool {
     name: "panel_update",
-    description: "Mount, revise or retire a side-agent panel. A panel shows one declared view of a registered source; choose a view ID from its registration and a positive stale_after_ms for your monitor (for example 30000). For an episode comparison, mount the producer that measures the requested priority. Its rows, identity, numeric fields and receipt references all come from that producer. Give the comparison a title that describes those fields across runs. Place the priority comparison in right.top. A supporting source can go in a separate right.bottom panel. Mount creates the panel's stale and shape_changed monitors (you own them); retire deletes them. Mounting a mounted id revises it.",
+    description: "Mount, revise, show, hide or retire a side-agent panel. A panel shows one declared view of a registered source; choose a view ID from its registration and a positive stale_after_ms for your monitor (for example 30000). For an episode comparison, mount the producer that measures the requested priority. Its rows, identity, numeric fields and receipt references all come from that producer. Give the comparison a title that describes those fields across runs. Place the priority comparison in right.top. A supporting source can go in a separate right.bottom panel. Mount creates the panel's stale and shape_changed monitors (you own them); hide marks it hidden_warm while keeping monitors alive; show makes it visible again without stealing focus by default; retire deletes it and its monitors. Mounting an existing side-agent panel ID revises it. If the owner already mounted this source and view, already_mounted returns their panel reference. Reuse it without attempting another mount.",
     parameters: SCHEMA_JSON,
     handler,
 };
 
 const SCHEMA_JSON: &str = r#"{"type":"object","properties":{
-"op":{"enum":["mount","revise","retire"]},
+"op":{"enum":["mount","revise","retire","show","hide"]},
 "panel_id":{"type":"string","minLength":1,"maxLength":96},
 "source":{"type":"string","minLength":1,"maxLength":96},
+"placement":{"description":"Optional placement hint for show or mount.","enum":["popup","beside_pill","floating","split","rex_layer"]},
+"focus":{"type":"boolean","description":"Optional focus hint for show (defaults to false so panels do not steal focus)."},
 "handoff":{"type":"object","properties":{
  "forwarded_message_seq":{"type":"integer","minimum":1,"description":"Copy handoff.forwarded_message_seq from the delivered Core message."},
  "producer_seq":{"type":"integer","minimum":1,"description":"The producer fact sequence cited in the delivered evidence."},
@@ -737,6 +1033,13 @@ const SCHEMA_JSON: &str = r#"{"type":"object","properties":{
  "view":{"type":"string","minLength":1,"maxLength":96},
  "stale_after_ms":{"type":"integer","minimum":1},
  "slot":{"description":"Primary comparison or supporting side panel. Omit to retain the current placement on revision.","enum":["right.top","right.bottom"]},
+ "kind":{"description":"Surface kind backed by the panel (defaults to glyph).","enum":["glyph","local_app","rune_app","terminal"]},
+ "visibility":{"description":"Visibility state of the panel (defaults to visible).","enum":["visible","hidden_warm","minimized"]},
+ "placement":{"description":"Optional host placement hint.","enum":["popup","beside_pill","floating","split","rex_layer"]},
+ "focus":{"type":"boolean","description":"Whether the panel requests focus (defaults to false)."},
+ "trust_state":{"description":"Optional trust state; agent tools may set compiled_only, provisional_understanding, or timed_credit (semantically_verified and human_approved are refused).","enum":["compiled_only","semantically_verified","provisional_understanding","timed_credit","human_approved"]},
+ "target_path":{"type":"string","minLength":1,"maxLength":512,"description":"Optional target file path bound to this panel."},
+ "target_sha256":{"type":"string","minLength":1,"maxLength":128,"description":"Optional exact SHA-256 digest of target_path bound to this panel."},
  "comparison":{"type":"object","properties":{
    "title":{"type":"string","minLength":1,"maxLength":96},
    "rows":{"description":"Exact path to the episode array from glyph_summarize.episode_tables[].rows","type":"array","minItems":1,"maxItems":4,"items":{"type":"string","maxLength":64}},

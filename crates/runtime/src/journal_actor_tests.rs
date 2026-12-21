@@ -787,6 +787,7 @@ fn owner_view_context_lists_latest_turn_docs_per_role_and_turn_documents() -> Re
     }
     assert_eq!(state("core"), Some(serde_json::json!("not_enableable")));
     assert_eq!(state("dspy"), Some(serde_json::json!("off")));
+    assert_eq!(state("gepa-ai"), Some(serde_json::json!("off")));
     assert_eq!(state("tracepress"), Some(serde_json::json!("off")));
     let glyph = plugins.iter().find(|plugin| plugin["name"] == "glyph").context("glyph plugin")?;
     assert_eq!(glyph["guide"], "glyph");

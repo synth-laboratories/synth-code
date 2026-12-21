@@ -35,6 +35,7 @@ pub(crate) enum UnreportedReason {
     NotReportedByShoal,
     InvalidFromShoal,
     LegacyReceiptNull,
+    IncludedInChatgptSubscription,
 }
 
 /// `accounting.py` `AccountingField`: REPORTED carries a value only; UNREPORTED
@@ -110,6 +111,10 @@ pub(crate) struct StepReceipt {
     /// Set by the runtime, never by the adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) budget_wait: Option<crate::budget_settle::BudgetSettleWait>,
+    /// The project memory this step carried (case 12), journaled as `context.selected`.
+    /// Absent from older adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_context: Option<crate::context_selected::ProjectContext>,
 }
 
 impl StepReceipt {
@@ -181,6 +186,8 @@ pub(crate) struct ExpectedStep {
     pub(crate) byte_limit: usize,
     pub(crate) checkpoint_request: bool,
     pub(crate) allow_completed_empty: bool,
+    /// The turn's own delegated work is still pending, so an empty step ends it cleanly (09B).
+    pub(crate) awaiting_own_work: bool,
 }
 
 /// Every reason a step receipt is refused. Closed; each maps to one fault code.
@@ -303,7 +310,7 @@ pub(crate) fn admit_step(
         if !expected.allow_completed_empty || expected.checkpoint_request || !receipt.confirmed_empty() {
             return Err(StepRefusal::InvalidCompletedEmptyReceipt);
         }
-    } else if !expected.checkpoint_request && empty {
+    } else if !expected.checkpoint_request && empty && !expected.awaiting_own_work {
         return Err(StepRefusal::EmptyStepOutput);
     }
     let canonical = canonical(&receipt).map_err(|error| StepRefusal::Malformed {
@@ -416,6 +423,7 @@ pub(crate) mod tests {
             byte_limit: 64 * 1024,
             checkpoint_request: false,
             allow_completed_empty: true,
+            awaiting_own_work: false,
         }
     }
 
@@ -484,6 +492,8 @@ pub(crate) mod tests {
         ] {
             assert!(serde_json::from_str::<StepReceipt>(&bad).is_err(), "{bad}");
         }
+        let sub = wire(0, CALL, "").replace("not_reported_by_shoal", "included_in_chatgpt_subscription");
+        assert!(serde_json::from_str::<StepReceipt>(&sub).is_ok(), "{sub}");
     }
 
     #[test]

@@ -99,6 +99,7 @@ impl ResearchRefused {
 /// domain [`Refusal`], preserving wire parity when a refused effect is replayed.
 fn stored_file_refusal(failure: &str) -> Option<Refusal> {
     let (code, failed_check) = match failure {
+        "plugin_grant_revoked" => (DomainRefusalCode::PluginGrantRevoked, "active_plugin_binding_matches"),
         "target_revision_conflict" => (DomainRefusalCode::TargetRevisionConflict, "target_revision_matches"),
         "target_already_exists" => (DomainRefusalCode::TargetAlreadyExists, "target_absent"),
         "expected_revision" => (DomainRefusalCode::ExpectedRevision, "expected_revision_provided"),

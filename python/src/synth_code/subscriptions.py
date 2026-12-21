@@ -5,7 +5,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from . import account
-from .account_http import INKLING, SERVICE_HTTP, AdapterCode, AdapterError, api
+from .account_http import EXPIRED_SESSION_CODES, INKLING, SERVICE_HTTP, AdapterCode, AdapterError, api
 from .edition import beta_env
 from .model_privacy import INKLING_RETENTION, privacy
 
@@ -72,20 +72,33 @@ def available_models(provider, workspace=None):
 
 def selectable_models(provider, workspace=None, supported_model_ids=None):
     """Intersect the owner target's supported models with the verified lease's catalog."""
+    if provider == "chatgpt-subscription" and supported_model_ids is not None:
+        if not isinstance(supported_model_ids, list):
+            raise ValueError("Runtime catalog unavailable")
+        return {k: v for k, v in available_models(provider, workspace).items()
+                if k in supported_model_ids}
     if provider != INKLING or supported_model_ids is None:
         return available_models(provider, workspace)
     if not isinstance(supported_model_ids, list) or any(
         not isinstance(model, str) or not model for model in supported_model_ids
     ):
         raise ValueError("Synth Code could not verify which models this runtime supports.")
-    from . import enrollment
+    from . import enrollment, lease_renewal
+
+    def read_catalog():
+        return enrollment.active(include_model_catalog=True)
 
     try:
-        _, lease = enrollment.active(include_model_catalog=True)
+        # A catalog read may refresh an existing Free session. It must never
+        # authorize a new grant, renew a paid reservation or change providers.
+        _, lease = lease_renewal.session_renewer().credential(read_catalog, renew_free_only=True)
+    except lease_renewal.LeaseRenewalFailed as error:
+        reason = {"sign_in": "Synth sign-in required", "allowance": "Synth allowance exhausted"}
+        raise ValueError(reason.get(error.reason, "Synth renewal unavailable")) from error
     except AdapterError as error:
-        raise ValueError(
-            "Synth Code could not check your available Synth models. Check your sign-in and try again."
-        ) from error
+        if error.kind.base in ("shoal_inference_grant_required", *EXPIRED_SESSION_CODES):
+            raise ValueError("Synth sign-in required") from error
+        raise ValueError("Synth model catalog unavailable") from error
     eligible = frozenset(lease["eligible_model_ids"])
     return {
         model: synth_model_details(model)
@@ -238,15 +251,26 @@ def _format_synth_login_result(result: dict) -> str:
     return f"Synth account verified · {account.inference_login_hint(grant or 'unreported')}"
 
 
-def synth_login_options(device: bool) -> dict:
-    """``account.lifecycle("login")`` options for ``/login synth``: enroll Inkling, renew consent."""
-    return {"device": device, "account_only": False, "renew": True}
+def synth_login_options(device: bool, *, renew: bool | None = None) -> dict:
+    """``account.lifecycle("login")`` options for ``/login synth``.
+
+    Reuses a valid eligible lease instead of forcing ``renew=True`` unless explicit
+    renewal is requested, preserving any pending idempotent ``request_id`` across
+    uncertain failures.
+    """
+    if renew is None:
+        from . import enrollment
+
+        effective_renew = not enrollment.has_valid_eligible_free_lease()
+    else:
+        effective_renew = bool(renew)
+    return {"device": device, "account_only": False, "renew": effective_renew}
 
 
-def _run_synth_login(device: bool) -> str:
+def _run_synth_login(device: bool, *, renew: bool | None = None) -> str:
     if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         return "Synth uses SYNTH_CODE_CUSTOMER_KEY · update or unset it to change accounts"
-    result = account.lifecycle("login", **synth_login_options(device))
+    result = account.lifecycle("login", **synth_login_options(device, renew=renew))
     return _format_synth_login_result(result)
 
 
@@ -254,7 +278,7 @@ def synth_login(action="synth", *, _login_fn=None, _browser_available=None):
     """Run Synth (with Inkling lease enrollment), Codex, or MCP server sign-in, or report status."""
     if action == "mcp" or action.startswith("mcp "):
         return _mcp_login(action.removeprefix("mcp").strip())
-    if action not in ("", "status", "synth", "synth device", "codex"):
+    if action not in ("", "status", "synth", "synth device", "synth renew", "synth device renew", "codex"):
         raise ValueError("Usage: /login [synth|synth device|codex|mcp ID]")
     if action in ("", "status"):
         return f"Synth · {synth().state} | Codex · {codex().state}"
@@ -264,8 +288,15 @@ def synth_login(action="synth", *, _login_fn=None, _browser_available=None):
         return codex_sub.login()
     from . import oauth
 
-    use_device = True if action == "synth device" else not (_browser_available or oauth.browser_available)()
-    runner = _login_fn or _run_synth_login
+    explicit_renew = action in ("synth renew", "synth device renew")
+    use_device = (
+        True
+        if action in ("synth device", "synth device renew")
+        else not (_browser_available or oauth.browser_available)()
+    )
+    runner = _login_fn or (
+        (lambda dev: _run_synth_login(dev, renew=True)) if explicit_renew else _run_synth_login
+    )
     import curses
 
     suspended = False

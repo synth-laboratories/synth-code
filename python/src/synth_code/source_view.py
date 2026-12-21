@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Any
 from uuid import uuid4
 
@@ -20,7 +20,9 @@ from .cells import cell_width
 from .evidence_refs import EvidenceRef, EvidenceRefError, EvidenceState, check, refs_in
 from .limits import LIMITS
 from .live_turns import submit
+from .paused_measurement import PANEL_POLL_MS, PausedMeasurements, owner_workspace
 from .plugin_host import SurfaceHost
+from .source_measurement import SourceMeasurement
 from .source_view_ansi import (
     AnsiRenderResult,
     RenderMode,
@@ -867,8 +869,12 @@ def render_frame(
     else:
         state.scroll_offset = scroll
     visible = all_lines[scroll : scroll + body_rows] if body_rows else ()
-    entry = host.sources.get(source) or host.declared.get(source)
+    declared = host.declared.get(source)
+    entry = host.sources.get(source) or declared
     health = entry.health if entry is not None else Health.CONNECTED
+    if entry is declared and declared is not None and view_id in declared.views:
+        if "measurement" in declared.facts.get("state", {}):
+            health = declared.snapshot().health
     selected = state.selected_key if comparison and state.selected_key in selectable_keys else None
     if comparison and len(visible) < body_rows:
         if state.inspecting is None and selected is not None:
@@ -989,6 +995,33 @@ def _viewer(screen, client, host, source, view_id, state, panel=None, instance_i
         inp.close()
 
 
+def _paused_frame(paused, height, width):
+    columns, body_rows = max(0, width - 3), max(0, height - 2)
+    rows = tuple(StyledLine(fit_cells(f"{label} {value}", columns)) for label, value in paused.rows())
+    return RenderedSourceFrame(fit_cells("Paused", columns), "warning", rows[:body_rows],
+                               rows, (), body_rows, 0)
+
+
+def _measurement_clock(host, source, view_id, now_ms):
+    """Return the visible validity state and time until the next local transition."""
+    declared = host.declared.get(source)
+    if source in host.sources or declared is None or view_id not in declared.views:
+        return None, None
+    state = declared.facts.get("state", {})
+    if "measurement" not in state:
+        return None, None
+    try:
+        measurement = SourceMeasurement.from_fact(state["measurement"])
+    except ValueError:
+        # The normal renderer displays invalid measurements as unavailable.
+        return None, None
+    if now_ms < measurement.source_time_ms:
+        return False, measurement.source_time_ms - now_ms
+    if now_ms < measurement.valid_until_ms:
+        return True, measurement.valid_until_ms - now_ms
+    return False, None
+
+
 def _render(
     screen,
     inp,
@@ -1013,6 +1046,7 @@ def _render(
     linked_rows = set()
     view_state = load_view_state(client.state, client.run, source, view_id, panel, instance_id=instance_id)
     last_frame = RenderedSourceFrame("", "brand", (), (), (), 0, 0)
+    paused_measurements = None
     if view_id == _RESOURCE_VIEW:
         from .resource_dispute_cli import dispute_revision
     while True:
@@ -1070,14 +1104,53 @@ def _render(
             curses.resize_term(*size)
         height, width = screen.getmaxyx()
         resource_revision = dispute_revision(client.state, client.run) if view_id == _RESOURCE_VIEW else None
-        signature = height, width, host.generation, scoped, error, view_state.key_tuple(), resource_revision
+        measurement_validity, _ = _measurement_clock(
+            host, source, view_id, time_ns() // 1_000_000,
+        )
+        paused = None
+        declared = host.declared.get(source)
+        measurement_mounts = [
+            mount["id"] for mount in scoped.get("mounts", ())
+            if mount.get("source_id") == source and mount.get("view_id") == view_id
+            and (panel is None or mount["id"] == panel)
+        ]
+        pause_eligible = (
+            len(measurement_mounts) == 1 and declared is not None
+            and declared.registration_sha256 is not None
+            and "measurement" in declared.facts.get("state", {})
+            and getattr(client, "viewer", None) is None
+        )
+        if pause_eligible:
+            if paused_measurements is None:
+                paused_measurements = PausedMeasurements(owner_workspace(client), client.run)
+            paused = paused_measurements.get(measurement_mounts[0], source, view_id, declared.registration_sha256)
+        signature = (
+            height, width, host.generation, scoped, error, view_state.key_tuple(),
+            resource_revision, measurement_validity if paused is None else None, paused,
+        )
         if signature != last:
-            last_frame = render_frame(host, source, view_id, scoped, height, width, view_state, panel)
+            if paused is None:
+                last_frame = render_frame(host, source, view_id, scoped, height, width, view_state, panel)
+            else:
+                last_frame = _paused_frame(paused, height, width)
             linked_rows = _paint_frame(
                 screen, styles, host, source, last_frame, height, width, error, linked_rows, client.run
             )
             last = signature
-        inp.poll(decoder.timeout_ms(monotonic()))
+        input_timeout = decoder.timeout_ms(monotonic())
+        current_validity, measurement_timeout = _measurement_clock(
+            host, source, view_id, time_ns() // 1_000_000,
+        )
+        if current_validity != measurement_validity:
+            # Expiry can fall during painting. Repaint before waiting indefinitely.
+            continue
+        if measurement_timeout is not None:
+            input_timeout = (
+                measurement_timeout if input_timeout is None else min(input_timeout, measurement_timeout)
+            )
+        if pause_eligible:
+            input_timeout = PANEL_POLL_MS if input_timeout is None else min(input_timeout, PANEL_POLL_MS)
+        inp.poll(input_timeout)
         events = (
             decode_batch(inp, decoder, monotonic)
             if inp.buf

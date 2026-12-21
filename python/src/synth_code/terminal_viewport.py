@@ -117,6 +117,15 @@ class TerminalViewport:
             body = details[detail_offset : detail_offset + capacity]
         else:
             body = self.projected[offset : offset + capacity]
+            above = 0
+            if not panel_open and capacity >= 3 and body and offset > 0:
+                conversation = self.transcript._conversation
+                answer = conversation.latest_answer_row() if conversation and not self.transcript._trace else None
+                start = self._pin_positions.visible_row(answer) if answer is not None else None
+                above = answer_rows_above(self.projected, offset, answer_start=start)
+            if above:
+                # qva11, qva15: the answer's start is above the pane; the top edge says so.
+                body[0] = Row("muted", f"↑ {above} lines")
         groups = self.highlight_groups(body, offset) if not (inspecting or panel_open) else {}
         tools = self.select_visible_tools(body, offset, permitted=tool_selection_permitted)
         return VisibleTranscript(body, groups, tools, details, detail_offset)
@@ -198,3 +207,24 @@ class TerminalViewport:
         if anchor is not None and (restored := self.transcript.viewport_offset(anchor)) is not None:
             return self._pin_positions.visible_row(restored, pill)
         return offset
+
+
+def answer_rows_above(rows, offset: int, *, answer_start: int | None = None) -> int:
+    """The latest turn's rows hidden at the pane's top, or 0.
+
+    One rule (qya15, qya23, qya31, qya35): the marker shows only while the first row of the latest
+    answer is above the pane; N counts that turn's rows from the owner's prompt row through the row
+    the marker covers (prompt, summary, tool, workflow and answer rows). No marker when the answer's
+    first row is on screen, or when the pane sits above the turn's start.
+    """
+    prompt_end = next((index for index in range(len(rows) - 1, -1, -1) if rows[index][0] == "user"), None)
+    if prompt_end is None:
+        return 0
+    prompt = prompt_end
+    while prompt > 0 and rows[prompt - 1][0] == "user":
+        prompt -= 1
+    start = max(prompt_end + 1, answer_start or 0)
+    answer = next((index for index in range(start, len(rows)) if rows[index][0] == "core"), None)
+    if answer is None or answer >= offset or offset <= prompt:
+        return 0
+    return offset - prompt + 1

@@ -26,6 +26,8 @@ use crate::{
 pub(crate) enum SteeringPhase {
     Pending,
     Claimed,
+    StepPending,
+    StepClaimed,
     Delivered,
     Rejected,
     NotDelivered,
@@ -38,6 +40,8 @@ impl SteeringPhase {
         match self {
             Self::Pending => "pending",
             Self::Claimed => "claimed",
+            Self::StepPending => "step_pending",
+            Self::StepClaimed => "step_claimed",
             Self::Delivered => "delivered",
             Self::Rejected => "rejected",
             Self::NotDelivered => "not_delivered",
@@ -236,6 +240,8 @@ pub fn steer(
                 .required(Some(run), "steering_message_matches")
                 .with_turn(id)
         );
+        let state = crate::step_steering::readback(&tx, run, id, &state)?;
+        tx.commit()?;
         return Ok(SteeringReceipt { seq, outcome: state }.into());
     }
     let (seq, role): (i64, String) = tx
@@ -266,18 +272,31 @@ pub fn steer(
         )
         .into());
     }
-    let cursor = steering::Steering {
-        run,
-        turn: id,
-        operation,
-    }
-    .queue(&tx, seq, &role, message, steering::Author::Owner)?;
+    let control = steering::Steering { run, turn: id, operation };
+    let cursor = if crate::step_steering::admits(&tx, run, id, seq)? {
+        control.queue_for_step(&tx, seq, &role, message, steering::Author::Owner)?
+    } else {
+        control.queue(&tx, seq, &role, message, steering::Author::Owner)?
+    };
     tx.commit()?;
     Ok(SteeringReceipt {
         seq: cursor,
         outcome: SteeringPhase::Pending.as_str().to_owned(),
     }
     .into())
+}
+
+/// The start fact must name the same role as reservation and settlement.
+fn start_reserved_turn(tx: &Transaction, run: &str, id: &str, reservation: i64) -> Result<String> {
+    let (digest, role): (String, String) = tx.query_row(
+        "SELECT json_extract(e.payload,'$.context_ref.sha256'),t.role
+         FROM events e JOIN turns t ON t.run=e.run AND t.id=?3
+         WHERE e.run=?1 AND e.seq=?2",
+        params![run, reservation, id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    crate::turn_lifecycle::start(run, id, &digest)?;
+    Ok(role)
 }
 
 pub fn adapter_started(
@@ -312,12 +331,7 @@ pub fn adapter_started(
                 adapter: AdapterId(pgid.to_string()),
             })?;
         }
-        let digest: String = tx.query_row(
-            "SELECT json_extract(payload,'$.context_ref.sha256') FROM events WHERE run=? AND seq=?",
-            params![run, reservation],
-            |row| row.get(0),
-        )?;
-        crate::turn_lifecycle::start(run, id, &digest)?;
+        let role = start_reserved_turn(&tx, run, id, reservation)?;
         tx.execute(
             "INSERT INTO adapter_groups(run,id,reservation,pgid) VALUES(?,?,?,?)",
             params![run, id, reservation, pgid],
@@ -327,7 +341,7 @@ pub fn adapter_started(
             run,
             "turn.started",
             reservation,
-            json!({"id":id,"pgid":pgid}),
+            json!({"id":id,"role":role,"pgid":pgid}),
             FactMetadata {
                 actor: ActorRef::Engine,
                 cause: CauseRef::Turn(id),
@@ -366,12 +380,7 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
     )?;
     let phase = JobPhase::from_storage(&phase)?;
     if phase == JobPhase::Running {
-        let digest: String = tx.query_row(
-            "SELECT json_extract(payload,'$.context_ref.sha256') FROM events WHERE run=? AND seq=?",
-            params![run, reservation],
-            |row| row.get(0),
-        )?;
-        crate::turn_lifecycle::start(run, id, &digest)?;
+        let role = start_reserved_turn(&tx, run, id, reservation)?;
         // SYN-6422: every stepped turn (core, delegate, side) records its agent-set version.
         crate::wakes::policy::turn_version(&tx, run, id)?;
         // SYN-6435/6432: the role doc (and a side agent's playbook) this turn reads, by revision.
@@ -399,7 +408,7 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
             run,
             "turn.started",
             reservation,
-            json!({"id":id,"stepped":true}),
+            json!({"id":id,"role":role,"stepped":true}),
             FactMetadata {
                 actor: ActorRef::Engine,
                 cause: CauseRef::Turn(id),

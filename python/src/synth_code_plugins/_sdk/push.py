@@ -23,9 +23,10 @@ def publish(
     adapter: Callback,
     *,
     anchor: JobAnchor | None = None,
+    require_enabled: Callable[[], None] | None = None,
 ) -> None:
     spec = _compatible_source(client, pack, identity)
-    source = SourcePublisher(client, pack, spec.id, identity=identity, anchor=anchor)
+    source = SourcePublisher(client, pack, spec.id, identity=identity, anchor=anchor, require_enabled=require_enabled)
     source.register()
     try:
         adapter(source, endpoint)

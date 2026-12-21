@@ -81,7 +81,17 @@ pub(crate) struct InputReceipt {
 }
 
 pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<InputReceipt> {
+    submit_checked(db, run, request, None)
+}
+
+pub(crate) fn submit_checked(
+    db: &mut Connection,
+    run: &str,
+    request: Submission,
+    observed: Option<&crate::core_eligibility::CheckedDenial>,
+) -> Result<InputReceipt> {
     let tx = db.transaction()?;
+    crate::side_angel::manager::guard_owner_input(&tx, run)?;
     let input_id = request.id.0.clone();
     let existing = lookup(&tx, run, &input_id)?;
     if let Some(prior) = existing {
@@ -155,6 +165,18 @@ pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<Inp
         provider != "synth-swarms",
         "explicit_swarm_request_required"
     );
+    if target == "core"
+        && (crate::core_eligibility::applies_provider(provider)
+            || crate::model_catalog::has_dynamic_catalog(&tx)?)
+        && let Some(model) = crate::models::selected(&tx, run, target, provider)?
+    {
+        crate::core_eligibility::interested(provider, &model);
+        if let Some(refusal) = crate::model_catalog::core_refusal(&tx, run, provider, &model)?
+            .or_else(|| observed.and_then(|denial| denial.refusal(run, provider, &model)))
+        {
+            return Err(refusal.into());
+        }
+    }
 
     let pending_count = tx.query_row(
         "SELECT count(*) FROM input_queue WHERE run=? AND status=?",
@@ -227,7 +249,7 @@ pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<Inp
         },
     )?;
     let message_seq = received;
-    let status_seq = append_status(&tx, run, received, "input.queued", &entry, None)?;
+    let status_seq = append_status(&tx, run, received, "input.queued", &entry, None, None)?;
     tx.execute(
         "INSERT INTO input_queue(run,id,message_seq,status_seq,entry) VALUES(?,?,?,?,?)",
         params![
@@ -265,7 +287,7 @@ pub(crate) fn enqueue_engine(
     )?;
     let entry = Entry::submit(request, None, pending_count, None)
         .map_err(|error| refusal(run, &input_id, error))?;
-    let status_seq = append_status(tx, run, message_seq, "input.queued", &entry, None)?;
+    let status_seq = append_status(tx, run, message_seq, "input.queued", &entry, None, None)?;
     tx.execute(
         "INSERT INTO input_queue(run,id,message_seq,status_seq,entry) VALUES(?,?,?,?,?)",
         params![
@@ -533,7 +555,15 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
                 let reserved = if superseded {
                     Err(anyhow::anyhow!("profile_superseded"))
                 } else {
-                    crate::roles::reserve(&tx, &run, &id, &input.entry.submission().target.0, wake, None) // lane:evals5
+                    tx.execute_batch("SAVEPOINT advice_reservation")?;
+                    let reservation = crate::roles::reserve(
+                        &tx, &run, &id, &input.entry.submission().target.0, wake, None,
+                    );
+                    if !matches!(&reservation, Ok(crate::roles::TurnReservation::Dispatch(_))) {
+                        tx.execute_batch("ROLLBACK TO advice_reservation")?;
+                    }
+                    tx.execute_batch("RELEASE advice_reservation")?;
+                    reservation
                 };
                 let reason = match reserved {
                     Err(error) if crate::journal_contention(&error) => return Err(error),
@@ -588,7 +618,26 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
 
         let id = request.id.clone();
         let text = resolve_parts(&tx, &run, &request.parts)?;
-        let reserved = match crate::roles::reserve(&tx, &run, &id.0, role, message_seq, Some(&text)) {
+        // The route can change while queued, including at compaction. A denial
+        // must unwind any reservation writes and let unrelated inputs proceed.
+        let guarded = role == "core" && crate::model_catalog::has_dynamic_catalog(&tx)?;
+        if guarded {
+            tx.execute_batch("SAVEPOINT core_route")?;
+        }
+        let reservation = crate::roles::reserve(&tx, &run, &id.0, role, message_seq, Some(&text));
+        if guarded {
+            if let Some(refusal) = reservation.as_ref().err()
+                .and_then(|error| error.downcast_ref::<Refusal>())
+                .filter(|refusal| is_model_dispatch_refusal(refusal))
+            {
+                tx.execute_batch("ROLLBACK TO core_route; RELEASE core_route")?;
+                let next = input.entry.evidence(Delivery::TargetUnavailable)?;
+                persist_status(&tx, &run, input, next, "input.not_delivered", Some(refusal))?;
+                continue;
+            }
+            tx.execute_batch("RELEASE core_route")?;
+        }
+        let reserved = match reservation {
             Err(error) if crate::journal_contention(&error) => return Err(error),
             Err(error)
                 if error
@@ -613,9 +662,9 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<crate::advice::jobs::C
         }));
     }
     if let Some((run, id, wake, reason)) = blocked {
-        // The failed reservation may have written: roll it back, then block the row
-        // in a fresh transaction. The input stays queued for `advice::resume`.
-        drop(tx);
+        // The reservation savepoint already rolled back. Keep previous candidates'
+        // dispositions before blocking this input for `advice::resume`.
+        tx.commit()?;
         crate::advice::delivery::block(db, &run, &id, wake, &reason)?;
         return Ok(Some(crate::advice::jobs::Claim::Retry {
             retry_admission: true,
@@ -854,12 +903,28 @@ impl Stored {
     }
 }
 
+pub(crate) fn is_model_dispatch_refusal(refusal: &Refusal) -> bool {
+    refusal.code == RefusalCode::Domain(crate::domain_refusal::DomainRefusalCode::InvalidProviderModel)
+        && matches!(refusal.failed_check, "model_dispatch_authorized" | "model_not_shut_down")
+}
+
 fn persist(
     tx: &Transaction<'_>,
     run: &str,
     previous: Stored,
     entry: Entry,
     event: &str,
+) -> Result<Stored> {
+    persist_status(tx, run, previous, entry, event, None)
+}
+
+fn persist_status(
+    tx: &Transaction<'_>,
+    run: &str,
+    previous: Stored,
+    entry: Entry,
+    event: &str,
+    refusal: Option<&Refusal>,
 ) -> Result<Stored> {
     if previous.entry == entry {
         return Ok(previous);
@@ -871,6 +936,7 @@ fn persist(
         event,
         &entry,
         Some(&previous.entry),
+        refusal,
     )?;
     let updated = tx.execute(
         "UPDATE input_queue SET entry=?,status_seq=? WHERE run=? AND id=? AND status_seq=?",
@@ -897,6 +963,7 @@ fn append_status(
     event: &str,
     entry: &Entry,
     previous: Option<&Entry>,
+    refusal: Option<&Refusal>,
 ) -> Result<i64> {
     #[derive(Serialize)]
     struct Status<'a> {
@@ -905,6 +972,8 @@ fn append_status(
         #[serde(flatten)]
         outcome: &'a Input,
         steering: Option<&'a Steering>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refusal: Option<&'a Refusal>,
     }
 
     let payload = Status {
@@ -912,6 +981,7 @@ fn append_status(
         target: &entry.submission().target,
         outcome: entry.outcome(),
         steering: entry.steering(),
+        refusal,
     };
     let id = &entry.submission().id.0;
     let turn = input_turn(entry).or_else(|| previous.and_then(input_turn));

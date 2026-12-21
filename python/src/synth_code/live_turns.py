@@ -1,6 +1,7 @@
 """Track reserved turns and their provider-reported actions across TUI attaches."""
 
 import math
+from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,6 +9,7 @@ from enum import StrEnum
 from threading import Thread
 from time import time
 
+from .history_wire import OwnerSteerStatus, owner_steer_rpc_status
 from .image_input import image_draft
 from .limits import LIMITS
 from .paste_blob import message_parts, paste_tokens, readable_draft
@@ -15,6 +17,7 @@ from .renderer_events import EventKind, RenderEvent
 from .session import validate_message
 from .subscriptions import preview_tier
 from .transcript_frames import LiveTranscript
+from .turn_phase import owner_steering
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
 from .view import fit_cells
 
@@ -68,6 +71,25 @@ class PastedSteerRefused(ValueError):
         super().__init__(
             f"Steering takes text only; send pasted text as a message · {readable_draft(message)}"
         )
+
+
+class SteerRefused(ValueError):
+    """`Steer refused · <reason> · <the turns that can be steered, by name>` (qra27 06B): one lasting
+    transcript line, so an owner who cannot type a 32-hex turn id sees what to name instead."""
+
+    def __init__(self, reason: str, choices: Sequence[str] = ()) -> None:
+        self.reason = reason
+        super().__init__(" · ".join(("Steer refused", reason, *([", ".join(choices)] if choices else ()))))
+
+    def record(self, sequence: int) -> dict:
+        """The local `terminal.command` record the Core transcript paints as one lasting line."""
+        from .job_control import REFUSAL_KEY
+
+        return {"seq": sequence, "kind": "terminal.command",
+                "payload": {"summary": str(self), REFUSAL_KEY: {"action": "Steer", "job": "", "reason": self.reason}}}
+
+
+STEER_PREFIX_MIN = LIMITS.steer_turn_prefix_chars_min
 
 
 class LiveActivityKind(StrEnum):
@@ -226,6 +248,31 @@ def format_retry_label(
     return f"Retrying {attempt or '?'}/{limit or '?'}…"
 
 
+@dataclass(frozen=True, slots=True)
+class SteeringDraft:
+    operation: str
+    turn: str
+    message: str
+    next_step: bool
+
+    @classmethod
+    def restore(cls, raw: object, operation: str):
+        if not isinstance(raw, dict) or raw.get("operation") != operation:
+            return None
+        turn, message, next_step = raw.get("turn"), raw.get("message"), raw.get("next_step")
+        if (
+            not isinstance(turn, str) or not turn or len(turn) > LIMITS.wire_identifier_max
+            or not isinstance(message, str) or not message.strip() or "\0" in message
+            or type(next_step) is not bool
+        ):
+            return None
+        return cls(operation, turn, message, next_step)
+
+    def to_dict(self) -> dict[str, str | bool]:
+        return {"operation": self.operation, "turn": self.turn, "message": self.message,
+                "next_step": self.next_step}
+
+
 class LiveTurns:
     def __init__(self):
         self.active = {}
@@ -237,6 +284,8 @@ class LiveTurns:
         self.transcript = LiveTranscript()
         # Cancels in flight off the UI thread: turn -> (job, action shown before "Stopping…").
         self._cancels: dict[str, tuple[UiJob, str | None]] = {}
+        # Proposal effect → (turn, tool id) of the call waiting on it (`tool.approval_pending`).
+        self._effect_tools: dict[str, tuple[str, str]] = {}
 
     def observe_live(self, frame, after=0):
         self.transcript.observe(frame, after)
@@ -294,6 +343,7 @@ class LiveTurns:
             self.queued_steer_targets.pop(identity, None)
         self.transcript.commit(event)
         identity = event.get("turn") or data.get("id")
+        self._observe_effect_link(event["kind"], identity, data)
         if kind in {
             EventKind.TURN_CANCEL_REQUESTED, EventKind.TURN_FINISHED, EventKind.MESSAGE_COMPLETED,
             EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED, EventKind.REASONING_SUMMARY,
@@ -308,6 +358,11 @@ class LiveTurns:
                 "model": data.get("model"),
                 "effort": data.get("effort"),
                 "service_tier": data.get("service_tier"),
+                "owner_steering": owner_steering(data),
+                # The owner steers a turn with an owner-steering mode or a steerable capability (qra27).
+                "steerable": owner_steering(data) is not None
+                or (data.get("capabilities") or {}).get("steerable") is not False,
+                "name": str(data.get("display_name") or data["role"]),
                 "action": "Working…",
                 "tools": {},
                 "started_at": (
@@ -337,6 +392,9 @@ class LiveTurns:
                     reference["bytes"] if isinstance(reference, dict) else 0
                 )
                 turn["output_bytes"] = turn.get("output_bytes", 0) + size
+                if kind == EventKind.MESSAGE_COMPLETED and data.get("phase") == "final":
+                    # The answer is on screen; only `turn.finished` is left (qya7: `Thinking · 16s`).
+                    turn["answered"] = True
             elif kind == EventKind.TOOL_STARTED:
                 started = event.get("at")
                 turn["tools"][data["tool_id"]] = (
@@ -345,8 +403,26 @@ class LiveTurns:
                 )
             elif kind == EventKind.TOOL_FINISHED:
                 turn["tools"].pop(data["tool_id"], None)
+                turn.get("revoked_tools", set()).discard(data["tool_id"])
             elif kind == EventKind.CORE_TURN_SERVICE_TIER:
                 turn["service_tier"] = data["service_tier"]
+
+    def _observe_effect_link(self, kind, turn, data) -> None:
+        """A revoked read is no longer running: its tool leaves `tools`, so no
+        `Running tool` timer counts for it (qha43 frames 118-124)."""
+        if kind == "tool.approval_pending":
+            call, effect = data.get("call_id"), data.get("effect_id")
+            if isinstance(turn, str) and isinstance(call, str) and isinstance(effect, str):
+                self._effect_tools[effect] = (turn, call)
+        elif kind == "effect.invalidated" and data.get("reason") == "grant_revoked":
+            linked = self._effect_tools.pop(data.get("effect"), None) if isinstance(data.get("effect"), str) else None
+            if linked is not None and (active := self.active.get(linked[0])) is not None:
+                if active["tools"].pop(linked[1], None) is not None:
+                    # The call still waits for the runtime to settle it; nothing runs or thinks.
+                    active.setdefault("revoked_tools", set()).add(linked[1])
+        elif kind == "turn.finished" and isinstance(turn, str):
+            for effect in [key for key, (owner, _) in self._effect_tools.items() if owner == turn]:
+                del self._effect_tools[effect]
 
     def _mark_stopping(self, identity):
         if identity in self.active:
@@ -464,23 +540,66 @@ class LiveTurns:
         """Steer a turn; cancel goes through `request_cancel`, off the UI thread."""
         if command != "steer":
             raise ValueError(f"Unknown turn control {command}")
+        return self.send_steering(client, self.steering_draft(rest, operation, current))
+
+    def steerable(self) -> dict[str, str]:
+        """`turn -> the name the panel shows for it` (`core`, `advisor`, `sales-check`), for live turns
+        that take steering."""
+        return {turn: data.get("name") or turn for turn, data in self.active.items() if data.get("steerable")}
+
+    def _steer_target(self, token: str) -> str:
+        """The live turn TOKEN names: its full id, a unique prefix of 4+ characters, or its name."""
+        choices = self.steerable()
+        if token in choices:
+            return token
+        if token in self.known:
+            raise SteerRefused("turn finished", sorted(set(choices.values())))
+        named = [turn for turn, name in choices.items() if name.casefold() == token.casefold()]
+        prefixed = [turn for turn in choices if len(token) >= STEER_PREFIX_MIN and turn.startswith(token)]
+        matches = named or prefixed
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise SteerRefused("ambiguous", sorted(choices[turn] for turn in matches))
+        if token.casefold() in {str(data.get("name")).casefold() for data in self.active.values()}:
+            raise SteerRefused("not steerable", sorted(set(choices.values())))
+        raise SteerRefused("not found" if choices else "no running turn", sorted(set(choices.values())))
+
+    def steering_draft(self, rest: str, operation: str, current: str | None) -> SteeringDraft:
         first, _, remaining = rest.partition(" ")
-        target, message = (
-            (first, remaining)
-            if command == "steer" and first in self.known
-            else (current, rest)
-        )
-        if not target:
-            raise ValueError(
-                "Choose a turn to steer" if self.active else "No active turn"
-            )
+        if first == "--turn":
+            token, _, message = remaining.lstrip().partition(" ")
+            target = self._steer_target(token)
+        elif first in self.known:
+            target, message = self._steer_target(first), remaining
+        else:
+            message = rest
+            choices = self.steerable()
+            if current:
+                target = current  # the turn on screen, as before
+            elif len(choices) == 1:
+                target = next(iter(choices))
+            else:
+                raise SteerRefused("choose a turn" if choices else "no running turn",
+                                   sorted(set(choices.values())))
         if not message.strip():
             raise ValueError("Enter a steering message")
         if paste_tokens(message):
             raise PastedSteerRefused(message)
-        result = client.send("steer", id=target, operation=operation, message=message)
-        return (
-            "Steering queued"
-            if result.get("outcome") == "pending"
-            else result.get("outcome", "Steering requested")
-        )
+        active = self.active.get(target, {})
+        return SteeringDraft(operation, target, message, active.get("owner_steering") is not None)
+
+    @staticmethod
+    def send_steering(client, draft: SteeringDraft) -> str:
+        if paste_tokens(draft.message):
+            raise PastedSteerRefused(draft.message)
+        result = client.send("steer", id=draft.turn, operation=draft.operation, message=draft.message)
+        outcome = result.get("outcome")
+        status = owner_steer_rpc_status(outcome)
+        if not draft.next_step:
+            return "Steering queued" if outcome == "pending" else result.get("outcome", "Steering requested")
+        if status is None:
+            raise ValueError("The steering request could not be queued")
+        if status is OwnerSteerStatus.CLAIMED:
+            return "Steering · awaiting provider receipt"
+        return "Steering · waiting for the next step"

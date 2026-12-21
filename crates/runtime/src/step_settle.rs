@@ -167,6 +167,12 @@ impl std::error::Error for ProviderInterpreterRequired {}
 /// factory refusal is `AdapterStart`, an engine fault passes through.
 fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
     let ids = FaultIds::turn(run, turn);
+    if let Some(fault) = crate::turn_actor::core_dispatch_fault("engine", &error, ids.clone()) {
+        return fault;
+    }
+    if let Some(policy) = crate::messaging::policy_config_fault(&error, ids.clone()) {
+        return policy;
+    }
     if let Some(transport) = error.downcast_ref::<crate::step_transport::StepTransportError>() {
         return transport.engine_fault("engine", Stage::Settlement, ids);
     }
@@ -438,6 +444,7 @@ pub(crate) fn install_node_waker(
     after_resume: AfterResume,
 ) -> Result<()> {
     let after_resume = std::sync::Arc::new(after_resume);
+    let dispatch_journal = journal.clone();
     let resume = std::sync::Arc::new(StepResume {
         rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
         registry: ToolRegistry::with_terminals(journal.surfaces().terminals.clone()),
@@ -451,7 +458,8 @@ pub(crate) fn install_node_waker(
                 format!("{}-{}", view.run, view.turn),
                 sink,
             )
-            .with_provider(view.provider))
+            .with_provider(view.provider)
+            .with_dispatch_journal(dispatch_journal.clone(), view.run.to_owned()))
         }),
         surface: Box::new(LiveResumeSurface { journal: journal.clone(), live }),
     });

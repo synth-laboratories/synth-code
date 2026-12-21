@@ -72,6 +72,7 @@ pub enum ToolOutcome {
     Completed,
     Failed,
     Declined,
+    Superseded,
     Cancelled,
 }
 
@@ -114,6 +115,12 @@ pub struct Tool {
     pub touched: Vec<String>,
     #[serde(default)]
     pub inferred: bool,
+    /// 07B: the newer proposal that replaced this call's proposal (not an owner's denial).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    /// The workspace file a replaced proposal targeted, when the target names only the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

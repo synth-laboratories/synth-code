@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from .account_http import SERVICE_HTTP, AdapterError, FreeUsageRefusal
+from .account_http import EXPIRED_SESSION_CODES, SERVICE_HTTP, AdapterError, FreeUsageRefusal
 from .limits import LIMITS
 
 # Renew this many seconds before the lease expires; earlier calls use the current lease.
@@ -43,6 +43,7 @@ _SIGN_IN_AGAIN = frozenset(
         "api_key_revoked",
         "api_key_expired",
         "api_key_invalid",
+        *EXPIRED_SESSION_CODES,
     }
 )
 
@@ -148,7 +149,13 @@ class LeaseRenewer:
         self._clock = clock or Clock()
         self._failure: _Failure | None = None
 
-    def credential(self, read: Callable[[], tuple[str, dict]] | None = None) -> tuple[str, dict]:
+    def credential(
+        self,
+        read: Callable[[], tuple[str, dict]] | None = None,
+        *,
+        renew_free_only: bool = False,
+        allow_paid_renewal: bool = True,
+    ) -> tuple[str, dict]:
         """The current lease, renewed first when it is within ``RENEW_BEFORE_SECONDS`` of expiry.
 
         ``read`` replaces the source's own lease read (the side route reads the included
@@ -158,6 +165,13 @@ class LeaseRenewer:
         stored = self._source.stored()
         if stored is None:
             # Signed out: nothing to renew; the source reports the sign-in refusal.
+            return read()
+        # Side-route recovery must never renew or touch a paid opt-in lease.
+        if not allow_paid_renewal and stored.paid_opt_in:
+            raise AdapterError("side_route_paid_opt_in_refused", uncertain=False)
+        # Catalog reads may renew only a pre-existing Free lease. The source
+        # rechecks this exact observation under lock before replacing it.
+        if renew_free_only and (not stored.server_free or stored.paid_opt_in):
             return read()
         self._forget_stale_failure(stored)
         now = self._clock.now()
@@ -169,7 +183,7 @@ class LeaseRenewer:
         try:
             return read()
         except AdapterError as error:
-            if error.kind.base != "shoal_session_expired":
+            if error.kind.base not in EXPIRED_SESSION_CODES:
                 raise
         # The lease ended early (server clock or revocation): renew once, retry once.
         if self._may_try(now) and self._renew(stored):
@@ -249,11 +263,16 @@ class EnrollmentSeams:
     def default(cls) -> EnrollmentSeams:
         from . import enrollment
 
+        def enroll_lease(cap: int | None, paid: bool, *, renew: bool) -> dict:
+            if renew and cap is None and not paid:
+                return enrollment.renew_free_lease()
+            return enrollment.enroll(cap, paid, renew=renew)
+
         # Resolved at call time, so the process-wide renewer always uses the live module.
         return cls(
             own_record=lambda: enrollment.own_record(),
             active=lambda: enrollment.active(),
-            enroll=lambda cap, paid, *, renew: enrollment.enroll(cap, paid, renew=renew),
+            enroll=enroll_lease,
             lock=lambda: enrollment.changing_credentials(create=False),
         )
 

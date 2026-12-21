@@ -356,3 +356,150 @@ fn separate_connection_registration_fences_outgoing_publisher() -> Result<()> {
     assert_eq!(snap_after["streams"]["status"]["revision"], json!(1));
     Ok(())
 }
+
+#[test]
+fn push_measurement_cursor_never_regresses_or_refreshes_on_replay() -> Result<()> {
+    struct Fixture(std::path::PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "source-measurement-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    )));
+    std::fs::create_dir(&fixture.0)?;
+    let mut db = crate::journal::open(&fixture.0)?;
+    db.execute("INSERT INTO runs VALUES('run')", [])?;
+    db.execute("INSERT INTO run_state VALUES('run','active')", [])?;
+    let tx = db.transaction()?;
+    crate::journal::append_test_fact(&tx, "run", "run.started", 0, json!({}))?;
+    tx.commit()?;
+
+    let feed = Feed::default();
+    let registration: Registration = serde_json::from_value(json!({
+        "source":"measurement", "plugin":"rex", "dialect":"status", "dialect_version":1,
+        "schema_ref":"measurement-state", "transport":"push", "bounds":{"max_payload_bytes":1024},
+        "facts":{"state":{"type":"object"}}, "streams":{}
+    }))?;
+    let registered = register(&mut db, "run", registration, &feed)?.into_wire()?;
+    let cause = registered["seq"].as_i64().context("registration sequence")?;
+    let input = |id, cursor, measured_at, valid_until, value| {
+        serde_json::from_value::<SourceFact>(json!({
+            "source":"measurement", "dialect":"status", "dialect_version":1,
+            "id":id, "kind":"state", "cause":cause,
+            "payload":{"measurement":{
+                "project":"Northwind", "source_cursor":cursor, "source_time_ms":measured_at,
+                "valid_until_ms":valid_until, "value":value
+            }}
+        }))
+    };
+    let fresh = input("fresh", 42, 1_000, 2_000, 7)?;
+    let first = record(&mut db, "run", fresh.clone(), &feed)?.into_wire()?;
+    let seq = first["seq"].as_i64().context("measurement sequence")?;
+    let expect_refusal = |result: Result<crate::journal_reply::CommandReply>, check| {
+        let error = result.err().context("measurement should have been refused")?;
+        let refusal = error.downcast_ref::<Refusal>().context("typed measurement refusal")?;
+        assert_eq!(refusal.code, crate::fault::RefusalCode::Domain(Code::SourceIdentityConflict));
+        assert_eq!(refusal.failed_check, check);
+        Ok::<_, anyhow::Error>(())
+    };
+
+    expect_refusal(record(&mut db, "run", input("late", 41, 900, 9_000, 6)?, &feed),
+        "source_measurement_cursor_gte")?;
+    expect_refusal(record(&mut db, "run", input("conflict", 42, 1_000, 9_000, 8)?, &feed),
+        "source_measurement_cursor_immutable")?;
+    expect_refusal(record(&mut db, "run", input("fake-heartbeat", 42, 1_100, 9_000, 7)?, &feed),
+        "source_measurement_cursor_immutable")?;
+    assert_eq!(record(&mut db, "run", fresh.clone(), &feed)?.into_wire()?, first);
+    assert_eq!(
+        record(&mut db, "run", input("duplicate", 42, 1_000, 2_000, 7)?, &feed)?.into_wire()?,
+        first,
+    );
+
+    let lookup = SourceLookup { source: fresh.source.clone(), view_id: None };
+    let current = serde_json::to_value(snapshot(&db, "run", &lookup)?)?;
+    assert_eq!(current["facts"]["state"]["seq"], seq);
+    assert_eq!(current["facts"]["state"]["fact"]["payload"]["measurement"]["valid_until_ms"], 2_000);
+
+    let extended = record(&mut db, "run", input("heartbeat", 42, 1_000, 3_000, 7)?, &feed)?.into_wire()?;
+    assert_eq!(extended["seq"], seq + 1);
+    assert_eq!(
+        record(&mut db, "run", input("old-expiry", 42, 1_000, 2_000, 7)?, &feed)?.into_wire()?,
+        extended,
+    );
+    let current = serde_json::to_value(snapshot(&db, "run", &lookup)?)?;
+    let measurement = &current["facts"]["state"]["fact"]["payload"]["measurement"];
+    assert_eq!(measurement["source_cursor"], 42);
+    assert_eq!(measurement["source_time_ms"], 1_000);
+    assert_eq!(measurement["valid_until_ms"], 3_000);
+    assert_eq!(measurement["value"], 7);
+
+    let mut unrelated = fresh;
+    unrelated.id = "ordinary".to_owned();
+    unrelated.payload = PluginData::from_serializable(json!({"status": "ready"}))?;
+    let ordinary = record(&mut db, "run", unrelated, &feed)?.into_wire()?;
+    assert_eq!(ordinary["seq"], seq + 2);
+    expect_refusal(record(&mut db, "run", input("still-late", 41, 900, 9_000, 6)?, &feed),
+        "source_measurement_cursor_gte")?;
+    let next = record(&mut db, "run", input("next", 43, 1_200, 4_000, 9)?, &feed)?.into_wire()?;
+    assert_eq!(next["seq"], seq + 3);
+    Ok(())
+}
+
+/// 09B (qha39): a quiet producer whose retained measurement is still valid is not out of date;
+/// once the measurement's own validity has passed, the silence lapse applies (case 04B).
+#[tokio::test]
+async fn a_quiet_producer_lapses_only_after_its_measurement_expires() -> Result<()> {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let names = ["job".to_owned()];
+    let (db, registrations) = live_fixture("rex", &names)?;
+    let source = registrations[0].source.clone();
+    let feed = Feed::default();
+    health(&db, "run", reported("job", "connected")?, &feed)?;
+    let silent = Duration::from_secs(engine_core::limits::SOURCE_SILENT_SECONDS);
+    let later = Instant::now() + silent;
+    let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    feed.note_valid_until("run", &source, now_ms + 600_000)?;
+    assert_eq!(feed.lapse(later, silent)?, 0, "a measurement valid for 10 minutes went stale after 15 s");
+    assert_eq!(serde_json::to_value(feed.snapshot("run", &source)?)?["health"], json!("connected"));
+    feed.note_valid_until("run", &source, now_ms - 1)?;
+    assert_eq!(feed.lapse(later, silent)?, 1, "an expired measurement from a silent producer stayed live");
+    assert_eq!(serde_json::to_value(feed.snapshot("run", &source)?)?["health"], json!("stale"));
+    Ok(())
+}
+
+/// 06B (qna27): two jobs of one name come back in launch order with their first registration
+/// seq, even when the first one wrote last and its id sorts after the second's.
+#[test]
+fn sources_list_in_launch_order_with_their_first_seq() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runs(run TEXT PRIMARY KEY);
+         CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+         INSERT INTO runs VALUES('run');
+         INSERT INTO events VALUES('run',1,'run.started',0,'{}');",
+    )?;
+    db.execute_batch(SCHEMA)?;
+    let schema = json!({"type":"object","properties":{"count":{"type":"integer"}}});
+    let body = |name: &str| json!({"source":name,"plugin":"jobs","dialect":"status",
+        "dialect_version":1,"schema_ref":"fixture-state","transport":"push",
+        "bounds":{"max_payload_bytes":128},
+        "facts":{"state":schema},"streams":{"status":{"mode":"latest_value","schema":schema}}}).to_string();
+    // The first export (id sorts last) registers at 2, the second at 3; the first re-registers at 5.
+    for (seq, name) in [(2, "job-zzz-export"), (3, "job-aaa-export"), (5, "job-zzz-export")] {
+        db.execute("INSERT INTO events VALUES('run',?1,'source.registered',1,?2)", rusqlite::params![seq, body(name)])?;
+    }
+    db.execute("INSERT INTO surface_sources VALUES('run','job-zzz-export',?1,5)", [body("job-zzz-export")])?;
+    db.execute("INSERT INTO surface_sources VALUES('run','job-aaa-export',?1,3)", [body("job-aaa-export")])?;
+    let listed = serde_json::to_value(index(&db, "run")?)?;
+    let order: Vec<(String, i64)> = listed.as_array().context("source list")?.iter()
+        .map(|row| (row["source"].as_str().unwrap_or_default().to_owned(), row["registered_seq"].as_i64().unwrap_or(0)))
+        .collect();
+    assert_eq!(order, [("job-zzz-export".to_owned(), 2), ("job-aaa-export".to_owned(), 3)]);
+    Ok(())
+}

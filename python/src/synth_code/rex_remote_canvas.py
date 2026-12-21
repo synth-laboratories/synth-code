@@ -12,6 +12,7 @@ from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
 from .limits import LIMITS
+from .rex_protocol import OSC7577_TOKEN_ENV
 from .rex_view import RexJobRefused
 
 
@@ -73,7 +74,11 @@ def forward(run, *, server, session, block, url_only=False):
             r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", tail
         ):
             raise RexJobRefused("rex_canvas_invalid_target", "remote-canvas")
-    env = {k: v for k, v in os.environ.items() if k not in {"REX_SERVER", "REX_BLOCK"}}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
+    }
     rex = ["rex", "--autostart=false", "-S", server]
 
     def read(*args):

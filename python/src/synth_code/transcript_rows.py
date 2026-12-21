@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import copy
 
-from .activity_grouping import AutoEffectRows, ToolRows, group_activity
+from .activity_grouping import TURN_CALLS_PREFIX, AutoEffectRows, ToolRows, TurnReply, group_activity
 from .render_types import Row
 
 ROW_CHUNK = 256
@@ -167,6 +167,7 @@ class Frame:
         self.children = defaultdict(set)
         self._tool_blocks = {}
         self._auto_effect_blocks: dict[int, AutoEffectRows] = {}
+        self._reply_blocks: dict[int, TurnReply] = {}
         self.tool_revision = 0
         self._group_key = None
         self._group_overlay = None
@@ -179,7 +180,7 @@ class Frame:
         if start == 0:
             # A full rebuild drops every record at once instead of popping per block.
             self.rows = RowBuffer()
-            if self.tools or self._auto_effect_blocks:
+            if self.tools or self._auto_effect_blocks or self._reply_blocks:
                 self.tool_revision += 1
             self.blocks.clear()
             self.block_rows.clear()
@@ -189,6 +190,7 @@ class Frame:
             self.children.clear()
             self._tool_blocks.clear()
             self._auto_effect_blocks.clear()
+            self._reply_blocks.clear()
             del self.checkpoints[1:]
             return
         if row < len(self.rows):
@@ -200,6 +202,8 @@ class Frame:
                 self.block_rows.pop(sequence)
                 self._anchors.pop()
             if self._auto_effect_blocks.pop(index, None) is not None:
+                self.tool_revision += 1
+            if self._reply_blocks.pop(index, None) is not None:
                 self.tool_revision += 1
             if key is not None:
                 self.tool_rows.pop(key, None)
@@ -219,7 +223,7 @@ class Frame:
         """Start an empty frame; return the earlier one, whose records stay intact."""
         earlier = copy(self)
         self.rows = RowBuffer()
-        if self.tools or self._auto_effect_blocks:
+        if self.tools or self._auto_effect_blocks or self._reply_blocks:
             self.tool_revision += 1
         self.checkpoints = self.checkpoints[:1]
         self.blocks = []
@@ -230,6 +234,7 @@ class Frame:
         self.children = defaultdict(set)
         self._tool_blocks = {}
         self._auto_effect_blocks = {}
+        self._reply_blocks = {}
         return earlier
 
     def splice(self, earlier, first, stop):
@@ -255,6 +260,9 @@ class Frame:
         earlier_effects, own_effects = earlier._auto_effect_blocks, self._auto_effect_blocks
         shifted = False
         for index, (_, key) in enumerate(entries, first):
+            if (reply := earlier._reply_blocks.get(index)) is not None:
+                self._reply_blocks[index] = reply if not shift else TurnReply(reply.turn, reply.start + shift)
+                shifted = True
             if (effect := earlier_effects.get(index)) is not None:
                 own_effects[index] = (
                     effect if not shift else AutoEffectRows(effect.turn, effect.start + shift, effect.stop + shift)
@@ -304,11 +312,17 @@ class Frame:
         self.tool_revision += 1
         self._auto_effect_blocks[index] = effect
 
+    def set_reply(self, index: int, reply: TurnReply) -> None:
+        self.tool_revision += 1
+        self._reply_blocks[index] = reply
+
     def group_overlay(
         self, groups, width, *, consolidate_tools: bool = False,
-        expanded_auto_groups: frozenset[str] = frozenset(),
+        expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
+        turn_calls=None,
     ):
         key = groups, width, self.tool_revision, consolidate_tools, expanded_auto_groups
+        key = key, len(work_times or ()), replying, getattr(turn_calls, "revision", 0)
         rows = RowPrefix(self.rows)
         if key != self._group_key:
             tools = (
@@ -322,8 +336,10 @@ class Frame:
                 groups,
                 width,
                 consolidate_tools=consolidate_tools,
-                expanded_auto_groups=expanded_auto_groups,
+                expanded_auto_groups=expanded_auto_groups, work_times=work_times, replying=replying,
+                turn_calls=None if turn_calls is None else turn_calls.turn_calls,
                 auto_effects=tuple(self._auto_effect_blocks.values()) if consolidate_tools else (),
+                replies=tuple(self._reply_blocks.values()) if consolidate_tools else (),
             )
             self._group_overlay = RowOverlay(rows, hidden, insertions)
             self._group_key = key
@@ -482,15 +498,18 @@ class AdjustedAnchors(Mapping):
 
 def grouped_frame(
     frame, groups, width, *, consolidate_tools: bool = False,
-    expanded_auto_groups: frozenset[str] = frozenset(),
+    expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
+    turn_calls=None,
 ):
     overlay = frame.group_overlay(
         groups, width, consolidate_tools=consolidate_tools,
-        expanded_auto_groups=expanded_auto_groups,
+        expanded_auto_groups=expanded_auto_groups, work_times=work_times, replying=replying,
+        turn_calls=turn_calls,
     )
     return (
         overlay,
         AdjustedAnchors(frame.block_rows, overlay, span=True),
         AdjustedAnchors(frame.tool_rows, overlay),
-        overlay.inserted,
+        # A count with nothing under it is not a group the owner can open.
+        {key: row for key, row in overlay.inserted.items() if not key.startswith(TURN_CALLS_PREFIX)},
     )

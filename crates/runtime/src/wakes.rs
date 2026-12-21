@@ -11,7 +11,10 @@
 
 mod idle_cadence;
 pub(crate) mod condition;
+pub(crate) mod core_job_failure;
+pub(crate) mod core_manager;
 pub(crate) mod delivery;
+pub(crate) mod job_source; // 06B D2
 pub(crate) mod monitor_payload;
 pub(crate) mod policy;
 pub(crate) mod rearm;
@@ -116,10 +119,6 @@ pub(crate) enum TurnIdentity {
     Woken,
     /// An advice-keyed wake: input `wake-{grade}`, caused by the advice wake event,
     /// so `roles` routes it through `advice::wake_delivery` and `advice::reserve`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Advisor wakes only on grades until the advice switch lands (78686eb5)")
-    )]
     Advice { grade: i64, wake: i64 },
 }
 

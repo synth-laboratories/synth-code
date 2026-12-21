@@ -59,7 +59,17 @@ pub(super) fn allows_signal(
         }
         let registered: Registered<'_> = serde_json::from_str(payload)?;
         if matches!(source, SignalSource::GlyphSourceRegistered) {
+            // Ordinary command streams carry job lifecycle, not a new dashboard or review.
+            let command = registered.source.strip_prefix(crate::command_run::STREAM_PREFIX)
+                .is_some_and(|id| id.len() == engine_core::limits::COMMAND_STREAM_PREFIX_CHARS
+                    && id.bytes().all(|c| c.is_ascii_hexdigit()));
+            if command && matches!(role, "advisor" | "visualizer") && key.starts_with(SIGNAL_KEY_PREFIX) {
+                return Ok(false);
+            }
             return Ok(registered.source != crate::research_evaluation::STREAM);
+        }
+        if registered.source == crate::surface::native::RESEARCH_SCORES {
+            return Ok(role == "visualizer");
         }
         if registered.source == crate::research_evaluation::STREAM && role == "visualizer" {
             return Ok(false);
@@ -415,4 +425,16 @@ pub(crate) fn turn_version(db: &Connection, run: &str, turn: &str) -> Result<i64
     }
     seed(db, run)?;
     store::begin_turn(db, run, turn)
+}
+
+#[test]
+fn routine_command_burst_skips_automatic_reviews() -> Result<()> {
+    for role in ["advisor","visualizer"] {
+        for i in 0..100 {
+            let payload = format!(r#"{{"source":"command-{i:012x}"}}"#);
+            assert!(!allows_signal(role,"signal:glyph.source.registered",&SignalSource::GlyphSourceRegistered,&payload)?);
+            assert!(allows_signal(role,"custom",&SignalSource::GlyphSourceRegistered,&payload)?);
+        }
+    }
+    Ok(())
 }

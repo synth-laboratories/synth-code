@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import re
 import sys
+from typing import TYPE_CHECKING
 
+from .limits import LIMITS
 from .edition import Edition, EditionUnavailable, Feature, require_feature
 from .image_input import turn_image
 from .provider_fault import (
@@ -27,12 +32,20 @@ from .provider_frames import (
     wire_bytes,
 )
 
+if TYPE_CHECKING:
+    from .provider_runtime_hooks import ProviderStepRuntimeHooks
+
 __all__ = [
     "ProviderFault",
     "adapter",
     "infer_shoal_step",
     "main",
 ]
+
+_CONTEXT_TRACE_WORKSPACE = "SYNTH_CODE_CONTEXT_TRACE_WORKSPACE"
+_CONTEXT_TRACE_MARKER = "SYNTH_CODE_CONTEXT_TRACE_MARKER"
+_SYNTHETIC_MARKER = re.compile(r"ATLAS-PRIVATE-[A-Z0-9_-]{1,120}")
+_TRACE_RECALL_IDS_MAX = LIMITS.provider_trace_recall_ids_max
 
 RETIRED_PROVIDERS = frozenset({"codex"})
 RETIRED_PROVIDER_MESSAGE = "This run used a retired provider; start a new run."
@@ -99,10 +112,94 @@ def _retrying(stream, event) -> None:
     stream.send("retrying", **fields)
 
 
-def infer_shoal_turn(request, infer_turn):
+def _bind_workspace_project_context(request: dict) -> dict:
+    """Bind the daemon's active workspace when local preference or recall stores exist."""
+    if any(request.get(key) is not None for key in ("project_context", "project_id", "workspace")):
+        return request
+    explicit = os.environ.get("SYNTH_CODE_HOME")
+    if explicit and explicit.strip():
+        home = Path(explicit).expanduser()
+        has_store = (home / "interaction-preferences.json").is_file() or (home / "budgeted-recall.json").is_file()
+    else:
+        home = Path.home() / ".synth-code"
+        if not os.access(home, os.R_OK | os.X_OK):
+            return request
+        has_store = (home / "interaction-preferences.json").is_file() or (home / "budgeted-recall.json").is_file()
+    if has_store:
+        return request | {"workspace": str(Path.cwd())}
+    return request
+
+
+def _observe_prepared_context(
+    prepared: dict, hooks: ProviderStepRuntimeHooks, *, model_input_field: str
+) -> None:
+    """Write one metadata-only witness to the daemon's existing adapter stderr pipe."""
+    trace_workspace = os.environ.get(_CONTEXT_TRACE_WORKSPACE)
+    if not trace_workspace or trace_workspace != str(Path.cwd().resolve()):
+        return
+
+    wire = json.dumps(
+        prepared, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
+    )
+    identity = prepared.get("identity", prepared.get("request_identity"))
+    step = prepared.get("step")
+    preparation = hooks.last_preparation
+    context = None if preparation is None else preparation.project_context
+    preference = None if context is None else context.preferences["reporting_units"]
+    selection = None if context is None else context.recall_selection
+    entries = () if selection is None else selection.selected
+    input_text = prepared.get(model_input_field)
+    marker = os.environ.get(_CONTEXT_TRACE_MARKER, "")
+    marker_present = None
+    if _SYNTHETIC_MARKER.fullmatch(marker):
+        marker_present = marker.casefold() in wire.casefold()
+    key = None
+    if isinstance(identity, str) and type(step) is int:
+        key = hashlib.sha256(f"{identity}\x1f{step}".encode("utf-8")).hexdigest()
+    elif isinstance(identity, str) and model_input_field == "context":
+        key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    receipt = {
+        "kind": "provider.project_context.prepared",
+        "version": 1,
+        "provider": prepared.get("provider"),
+        "role": prepared.get("role"),
+        "identity": identity,
+        "step": step,
+        "idempotency_key": key,
+        "project_id": None if context is None else context.project_id,
+        "context_injected": (
+            context is not None
+            and isinstance(input_text, str)
+            and context.rendered_block in input_text
+        ),
+        "reporting_units": None if preference is None else preference.value,
+        "preference_source": None if preference is None else preference.source_layer.value,
+        "preference_revision": None if preference is None else preference.revision,
+        "recall_enabled": None if context is None else context.recall_opt_in,
+        "selected_recall_count": len(entries),
+        "selected_recall_id_sha256": [
+            hashlib.sha256(entry.entry_id.encode("utf-8")).hexdigest()
+            for entry in entries[:_TRACE_RECALL_IDS_MAX]
+        ],
+        "synthetic_marker_present": marker_present,
+        "prepared_request_sha256": hashlib.sha256(wire.encode("utf-8")).hexdigest(),
+    }
+    print(json.dumps(receipt, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
+def infer_shoal_turn(request, infer_turn, *, runtime_hooks=None):
+    from .provider_runtime_hooks import ProviderStepRuntimeHooks
     from .shoal import RETRYING_EVENT
 
-    stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
+    hooks = (
+        runtime_hooks
+        if runtime_hooks is not None
+        else ProviderStepRuntimeHooks.from_request(request)
+    )
+    prepared_request = hooks.prepare_request(request)
+    _observe_prepared_context(prepared_request, hooks, model_input_field="context")
+    stream = ProviderFrames(emit, AdapterBudgets.resolve(prepared_request))
     turn = None
 
     def message_id(item, content_index):
@@ -116,6 +213,7 @@ def infer_shoal_turn(request, infer_turn):
 
     def on_event(event):
         nonlocal turn
+        hooks.observe_event(event)
         if event.get("type") == RETRYING_EVENT:
             # The throttled attempt produced no output; the re-send opens a new response.
             turn = None
@@ -132,7 +230,7 @@ def infer_shoal_turn(request, infer_turn):
                 )
 
     try:
-        result = infer_turn(request, on_event=on_event)
+        result = infer_turn(prepared_request, on_event=on_event)
         if turn is not None and turn != result["turn"]:
             raise protocol("Responses changed the turn identity")
         turn = result["turn"]
@@ -163,15 +261,23 @@ def infer_shoal_turn(request, infer_turn):
         raise fault from error
 
 
-def infer_shoal_step(request, infer_step):
+def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
     """Stateless per-step handler for the version-3 `step` frame (TEMPER_TOOL_LOOP.md section 2).
 
     Streams message deltas, then returns the single terminal `step.receipt` frame.
     Function calls are reported, never executed; Rust owns dispatch and the journal.
     """
+    from .provider_runtime_hooks import ProviderStepRuntimeHooks
     from .shoal import RETRYING_EVENT, StepInvalid
 
-    stream = ProviderFrames(emit, AdapterBudgets.resolve(request))
+    hooks = (
+        runtime_hooks
+        if runtime_hooks is not None
+        else ProviderStepRuntimeHooks.from_request(request)
+    )
+    prepared_request = hooks.prepare_request(request)
+    _observe_prepared_context(prepared_request, hooks, model_input_field="instructions")
+    stream = ProviderFrames(emit, AdapterBudgets.resolve(prepared_request))
     turn = None
     streamed_calls: dict[str, dict[str, str]] = {}
 
@@ -191,6 +297,7 @@ def infer_shoal_step(request, infer_step):
 
     def on_event(event):
         nonlocal turn
+        hooks.observe_event(event)
         if event.get("type") == RETRYING_EVENT:
             # The throttled attempt produced no output or call; the re-send opens a new response.
             turn = None
@@ -244,7 +351,7 @@ def infer_shoal_step(request, infer_step):
 
     try:
         try:
-            result = infer_step(request, on_event=on_event)
+            result = infer_step(prepared_request, on_event=on_event)
         except StepInvalid as invalid:
             raise protocol(f"{invalid.code}: {invalid.cause}") from invalid
         if turn is not None and turn != result["turn"]:
@@ -277,13 +384,20 @@ def infer_shoal_step(request, infer_step):
         messages = stream.results()
         if any(not message["stream_final"] for message in messages):
             raise ProviderFault(Code.INCOMPLETE)
+        hooks.finalize_response(result, calls)
+        from .context_selection import project_context_receipt
+
+        preparation = hooks.last_preparation
+        selection = project_context_receipt(None if preparation is None else preparation.project_context)
         return frame(
             "step.receipt",
             **result,
             messages=messages,
             function_calls=[call.wire() for call in calls],
+            **({} if selection is None else {"project_context": selection}),
         )
     except Exception as error:
+        hooks.record_step_failed()
         fault = ProviderFault(exception_fault(error))
         messages = stream.results()
         if messages and turn is not None:
@@ -336,7 +450,7 @@ async def adapter():
         if request["provider"] == "chatgpt-subscription" and request.get("kind") == "step":
             from .codex_sub import infer_step as infer_codex_step
 
-            return infer_shoal_step(request, infer_codex_step)
+            return infer_shoal_step(_bind_workspace_project_context(request), infer_codex_step)
         if request["provider"] == "inkling-2-mini" and request.get("kind") == "step":
             from .shoal import infer_step, supervisor_custody
 
@@ -347,7 +461,10 @@ async def adapter():
 
             previous = signal.signal(signal.SIGUSR1, interrupt)
             try:
-                return infer_shoal_step(request, partial(infer_step, has_custody=custody))
+                return infer_shoal_step(
+                    _bind_workspace_project_context(request),
+                    partial(infer_step, has_custody=custody),
+                )
             except Requested as cancellation:
                 raise ProviderFault(Fault(Code.CANCEL_REQUESTED, "shoal_cancel_unconfirmed")) from cancellation
             finally:
@@ -356,7 +473,7 @@ async def adapter():
             from .shoal import infer_turn, supervisor_custody
 
             custody = supervisor_custody(parent_pid=initial_ppid, watch_stdio=True)
-            request = request | {"context": _core_status_context(request)}
+            request = _bind_workspace_project_context(request | {"context": _core_status_context(request)})
             return infer_shoal_turn(request, partial(infer_turn, has_custody=custody))
         raise ValueError("Unsupported provider")
     finally:

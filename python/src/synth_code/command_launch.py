@@ -19,13 +19,13 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
+from . import code_mode
 from .limits import LIMITS
 from .script_sandbox import (
     CommandPathRefused,
@@ -95,7 +95,7 @@ def parse_card(content: str) -> Card:
 
 
 def start(workspace: Path, content: str, root: Path, operation: str, *, effect: str,
-          home: Path | None = None) -> dict:
+          home: Path | None = None, session: str | None = None) -> dict:
     """Confine and start the approved command detached; return the ``started`` receipt.
 
     ROOT is the dispatch's exclusive retained directory (already created). HOME is whose
@@ -113,7 +113,10 @@ def start(workspace: Path, content: str, root: Path, operation: str, *, effect: 
     except CommandPathRefused as error:
         raise _refuse(error.code, error.path) from error
     try:
-        argv = command_run_argv(confinement, list(card.program))
+        program = code_mode.program(
+            card.program, workspace=confinement.workspace, session=session or operation, writes=card.writes,
+        )
+        argv = command_run_argv(confinement, program)
     except ValueError as error:
         raise _refuse(str(error), "host_confinement_required") from error
     job = {
@@ -124,6 +127,7 @@ def start(workspace: Path, content: str, root: Path, operation: str, *, effect: 
         "output_bytes_max": LIMITS.script_launch_output_bytes_max,
         "writes": [str(path) for path in confinement.writes],
         "env": {"LC_ALL": "C", "HOME": str(confinement.home), "TMPDIR": str(confinement.tmp),
+                "SYNTH_GRADE_REFS": str(confinement.tmp / "grade-refs"),
                 "PATH": os.pathsep.join(command_search_path())},
         "argv": argv,
     }
@@ -229,7 +233,22 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
         root = _retained(state, operation)
         root.parent.mkdir(mode=0o700, exist_ok=True)
         root.mkdir(mode=0o700)  # Exclusive claim: an interrupted launch is reconciled, never rerun.
-        _save(root, start(workspace, preview["content"], root, operation, effect=effect))
+        session = f"{state.resolve()}:{run}"
+        _save(root, start(workspace, preview["content"], root, operation, effect=effect, session=session))
+    # The durable receipt already exists. Wait outside the journal transaction
+    # and client connection, so long jobs retain normal cancellation and recovery.
+    _wait_for_exit(root)
+
+
+def _wait_for_exit(root: Path, window: float = 2.0) -> None:
+    import time
+
+    deadline = time.monotonic() + window
+    while not (root / "exit.json").exists():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.025, remaining))
 
 
 def main(argv: list[str]) -> int:

@@ -19,6 +19,10 @@ from .declared_source import DeclaredSource
 from .job_surface import JOB_PACKS, project_job
 from .job_tray import TERMINAL
 from .limits import LIMITS
+from .paused_measurement import (
+    PausedMeasurements, owner_removed_panel, paused_row_text, removed_row_text, resumed_row_text,
+)
+from .source_measurement import SourceMeasurement
 from .transcript_rows import RowOverlay
 from .view import fit_cells
 from .views import (
@@ -39,7 +43,10 @@ from .views import (
     ViewFrame,
     ViewMount,
 )
+from .views.engine import BADGE_JOIN, STALE_BADGE
 from .views.primitives import Payload, render_content
+
+_STALE_LEAD = STALE_BADGE + BADGE_JOIN
 
 # The native layout bounds mounts and authored pins independently of receipt pins.
 _MAX_SOURCES = LIMITS.plugin_host_sources_max
@@ -131,6 +138,13 @@ class Source:
     next_offset: int = 0
     progress_high_water: int | None = None
     progress_mismatch: bool = False
+    # The earliest journal seq that names this source: its registration, else its first fact seen.
+    # A reattached client registers sources in id order (06B qna27), so launch order reads this.
+    first_sequence: int | None = None
+
+    def noted(self, sequence: int) -> None:
+        if sequence > 0 and (self.first_sequence is None or sequence < self.first_sequence):
+            self.first_sequence = sequence
 
     def validate(self, identity: str, payload: object) -> JsonObject:
         data = _object(payload)
@@ -196,6 +210,7 @@ class Source:
     def apply_fact(self, payload: JsonObject, sequence: int) -> None:
         """Install an authoritative durable state fact and rebase job progress when sequence advances."""
         advances = sequence > self.fact_sequence
+        self.noted(sequence)
         self.fact = payload
         self.fact_sequence = sequence
         if not advances or self.pack.manifest.id not in JOB_PACKS:
@@ -322,7 +337,15 @@ class SurfaceHost:
         self.layout = Layout(0, Tiling.BALANCED, ())
         self.mount_ids: dict[str, ViewMount] = {}
         self.stalled_panels: set[str] = set()
+        # Panels whose checks the owner removed (journal facts); they stay mounted but read Removed.
+        self.removed_panels: set[str] = set()
+        # Each paused panel's last committed measurement: after Resume it shows until the next tick.
+        self._paused_last: dict[str, SourceMeasurement] = {}
         self.focus: str | None = None
+        # Attention rank per mount id: the render that last saw its state change. Equal ranks keep
+        # registration order; ranks move only when a panel's state does, so the band never flickers.
+        self._attention: dict[str, tuple[tuple[object, ...], int]] = {}
+        self._attention_clock = 0
         self.approval_pending = False
         self.pins: tuple[tuple[str | None, str, str, str], ...] = ()
         self._receipt_pins: dict[tuple[str, str], tuple[str, str, str, str]] = {}
@@ -512,6 +535,9 @@ class SurfaceHost:
             if declared is not None:
                 for kind, head in sorted(result.get("facts", {}).items(), key=lambda item: item[1]["seq"]):
                     declared.fact(head["fact"]["payload"], head["seq"], kind)
+                live = result.get("live")
+                if live and not declared.journal_backed:
+                    self._declared_health(declared, live, "health")
                 self.generation += 1
             return
         identity = registration["source"]
@@ -559,6 +585,10 @@ class SurfaceHost:
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        if (removed := owner_removed_panel(event)) is not None:
+            self.removed_panels.add(removed)
+            self.generation += 1
+            return
         if kind in {"panel.updated", "panel.stale", "panel.fresh"}:
             payload = event["payload"]
             panel = payload["panel_id"]
@@ -587,15 +617,28 @@ class SurfaceHost:
         if kind in {"source.health", "source.frame"}:
             self._source_event(kind, body, 0)
 
+    @staticmethod
+    def _declared_health(declared: DeclaredSource, body: dict[str, Any], key: str) -> None:
+        generation = _opt_generation(body)
+        revision = _opt_health_revision(body)
+        if generation is not None and revision is not None:
+            declared.source_health(Health(wire.choice(body, key, f"source.{key}", Health)), generation, revision)
+
     def _source_event(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         identity = body.get("source")
         if not isinstance(identity, str):
             return
         source = self.sources.get(identity)
-        if kind == "source.fact" and source is None and (declared := self.declared.get(identity)) is not None:
-            declared.fact(body.get("payload"), sequence, body.get("kind", "state"))
-            self.generation += 1
-            return
+        declared = self.declared.get(identity)
+        if source is None and declared is not None:
+            if kind == "source.fact":
+                declared.fact(body.get("payload"), sequence, body.get("kind", "state"))
+                self.generation += 1
+                return
+            if kind == "source.health":
+                self._declared_health(declared, body, "state")
+                self.generation += 1
+                return
         try:
             if kind == "source.registered":
                 registered = self.registration(body)
@@ -629,6 +672,8 @@ class SurfaceHost:
                         source.advance_generation(generation)
                     self._frame(source, identity, _object(body["frame"]), generation=generation)
             if source is not None:
+                if kind == "source.registered":
+                    source.noted(sequence)
                 source.sequence = max(source.sequence + 1, sequence)
         except (KeyError, TypeError, ValueError):
             if source is not None:
@@ -730,6 +775,7 @@ class SurfaceHost:
 
     def render(
         self, columns: int, regions: dict[Slot, Extent], *, loading_sources: Collection[str] = (),
+        paused_measurements: PausedMeasurements | None = None,
     ) -> ViewFrame:
         inputs = self._inputs(self.layout.mounts)
         # Generated Craftax boards share a seat. Put the newest producer there on
@@ -749,12 +795,111 @@ class SurfaceHost:
             prior = {id(mount) for _, _, mount in boards}
             ordered = iter(mount for _, _, mount in sorted(boards, key=lambda item: item[:2], reverse=True))
             mounts = [next(ordered) if id(mount) in prior else mount for mount in mounts]
+        stalled = {id(self.mount_ids[panel]) for panel in self.stalled_panels}
+        focused = self.mount_ids.get(self.focus) if self.focus is not None else None
+        priority = ()
+        if regions.keys() == {Slot.COMPOSER_TOP}:
+            ranks = self._attention_ranks(inputs, stalled, loading_sources, paused_measurements)
+            identities = {id(mount): identity for identity, mount in self.mount_ids.items()}
+            top = 2 * (max(ranks.values(), default=0) + 1)
+            priority = tuple(
+                top if mount is focused else 2 * ranks.get(identities.get(id(mount), ""), 0) + int(
+                    id(mount) not in stalled and mount.source_id in inputs
+                    and inputs[mount.source_id].health is Health.CONNECTED
+                    and inputs[mount.source_id].content is not None
+                )
+                for mount in mounts
+            )
         frame = self.engine.render_regions(
             replace(self.layout, mounts=tuple(mounts)), inputs, columns=columns, regions=regions,
+            overflow_priority=priority,
         )
-        stalled = {id(self.mount_ids[panel]) for panel in self.stalled_panels}
         slots = [self._annotate_slot(slot, id(slot.mount) in stalled, loading_sources) for slot in frame.slots]
+        if paused_measurements is not None:
+            mount_ids = {id(mount): identity for identity, mount in self.mount_ids.items()}
+            slots = [self._paused_slot(slot, mount_ids.get(id(slot.mount)), paused_measurements) for slot in slots]
+        if self.removed_panels:
+            panels = {id(mount): identity for identity, mount in self.mount_ids.items()}
+            slots = [self._removed_slot(slot, panels.get(id(slot.mount))) for slot in slots]
         return replace(frame, slots=tuple(slots))
+
+    def _removed_slot(self, slot: RenderedSlot, panel: str | None) -> RenderedSlot:
+        """After the owner's Remove the panel keeps its place but shows no live counters."""
+        if panel is None or panel not in self.removed_panels:
+            return slot
+        text = removed_row_text(panel)
+        return replace(slot, lines=(StyledLine(fit_cells(text, slot.placement.columns), Style.MUTED),),
+                       frame_ir=None, selectable_keys=(), fault=None)
+
+    def _attention_ranks(
+        self, inputs: Mapping[str, SourceSnapshot], stalled: set[int], loading_sources: Collection[str],
+        paused_measurements: PausedMeasurements | None,
+    ) -> dict[str, int]:
+        """Rank each mount by the last render in which its state changed (mounted, paused, resumed, failed).
+
+        Every mount that changed in the same render shares one rank, so equal ranks keep
+        registration order. A source still loading keeps its previous state.
+        """
+        changed: list[tuple[str, tuple[object, ...]]] = []
+        for identity, mount in self.mount_ids.items():
+            previous = self._attention.get(identity)
+            if previous is not None and mount.source_id in loading_sources:
+                continue
+            snapshot = inputs.get(mount.source_id)
+            declared = self.declared.get(mount.source_id)
+            paused = (
+                paused_measurements is not None and declared is not None
+                and paused_measurements.get(identity, mount.source_id, mount.view_id,
+                                            declared.registration_sha256) is not None
+            )
+            state = (
+                mount.source_id, mount.view_id, mount.slot, id(mount) in stalled, paused,
+                None if snapshot is None else snapshot.health,
+                None if declared is None else declared.measurement_health,
+            )
+            if previous is None or previous[0] != state:
+                changed.append((identity, state))
+        if changed:
+            self._attention_clock += 1
+            for identity, state in changed:
+                self._attention[identity] = (state, self._attention_clock)
+        for identity in tuple(self._attention):
+            if identity not in self.mount_ids:
+                del self._attention[identity]
+        return {identity: rank for identity, (_, rank) in self._attention.items()}
+
+    def _paused_slot(self, slot: RenderedSlot, panel: str | None, measurements: PausedMeasurements) -> RenderedSlot:
+        mount = slot.mount
+        declared = self.declared.get(mount.source_id)
+        if panel is None or declared is None or "measurement" not in declared.facts.get("state", {}):
+            return slot
+        paused = measurements.get(panel, mount.source_id, mount.view_id, declared.registration_sha256)
+        if paused is None:
+            return self._resumed_slot(slot, panel, declared)
+        measurement = paused.measurement
+        if measurement is not None:
+            self._paused_last[panel] = measurement
+        text = paused_row_text(measurement)
+        return replace(slot, lines=(StyledLine(fit_cells(text, slot.placement.columns), Style.MUTED),),
+                       capture=replace(slot.capture, source_seq=paused.journal_seq or None),
+                       frame_ir=None, selectable_keys=(), fault=None)
+
+    def _resumed_slot(self, slot: RenderedSlot, panel: str, declared: DeclaredSource) -> RenderedSlot:
+        """Just resumed, next tick not yet in: the last committed value and cursor, not `View out
+        of date` with no cursor (qjb39 09B). The next measurement replaces it."""
+        held = self._paused_last.get(panel)
+        if held is None:
+            return slot
+        try:
+            current = SourceMeasurement.from_fact(declared.facts["state"]["measurement"])
+        except ValueError:
+            current = None
+        if current is not None and current.source_cursor > held.source_cursor:
+            del self._paused_last[panel]
+            return slot
+        text = resumed_row_text(held)
+        return replace(slot, lines=(StyledLine(fit_cells(text, slot.placement.columns), Style.MUTED),),
+                       frame_ir=None, selectable_keys=(), fault=None)
 
     def _annotate_slot(
         self, slot: RenderedSlot, is_stalled: bool, loading_sources: Collection[str],
@@ -790,10 +935,10 @@ class SurfaceHost:
                 lines = slot.lines
                 if slot.health is Health.STALE and lines:
                     health_line, *measurements = lines
-                    if health_line.text == "[stale]":
+                    if health_line.text == STALE_BADGE:
                         lines = tuple(measurements)
-                    elif health_line.text.startswith("[stale] "):
-                        lines = (replace(health_line, text=health_line.text.removeprefix("[stale] ")), *measurements)
+                    elif health_line.text.startswith(_STALE_LEAD):
+                        lines = (replace(health_line, text=health_line.text.removeprefix(_STALE_LEAD)), *measurements)
                 if is_stalled:
                     source = self.sources[slot.mount.source_id]
                     progress = source.fact | source.live
@@ -814,9 +959,12 @@ class SurfaceHost:
         if is_stalled and slot.lines:
             first, *rest = slot.lines
             reported = first.text
-            if not glyph_column and slot.mount.view_id == "glyph-status" and reported.startswith("[stale] "):
-                reported = "Last " + reported.removeprefix("[stale] ")
-            slot = replace(slot, lines=(StyledLine(fit_cells(f"Data stalled · {reported}", cols), Style.WARNING, first.key), *rest))
+            if not glyph_column and slot.mount.view_id == "glyph-status" and reported.startswith(_STALE_LEAD):
+                reported = "Last " + reported.removeprefix(_STALE_LEAD)
+            stalled = f"Data stalled · {reported}"
+            # A cut row ends with `…` (qfu27 D4 ended mid-id).
+            stalled = stalled if fit_cells(stalled, cols) == stalled else fit_cells(stalled, max(cols - 1, 0)) + "…"
+            slot = replace(slot, lines=(StyledLine(stalled, Style.WARNING, first.key), *rest))
         return slot
 
     def single_slot(

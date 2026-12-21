@@ -328,6 +328,16 @@ def comparison_lines(board, spec, context, *, inspect=False):
     if paired is not None:
         for text, warning in paired.summary():
             yield line(text, Style.WARNING if warning else Style.HEADING)
+    # A named metric list can mix counts, ratios and durations. There is no
+    # common distribution for that column. Keep its labels next to the values.
+    if (spec["rows"] == ["metrics"] and spec["episode"] == "name" and spec["fields"] == ["value"]
+            and not paired and not spec.get("references") and not spec.get("subject")):
+        for key, row in unique:
+            value = _number(row.get("value"))
+            number = "unmeasured" if value is None else f"{value:g}"
+            yield line(_fit_labeled_suffix(key, number, context.columns),
+                       Style.WARNING if value is None else Style.NORMAL, key=key)
+        return
     for field in spec["fields"]:
         values = [v for _, row in unique if (v := _number(row.get(field))) is not None]
         if values:

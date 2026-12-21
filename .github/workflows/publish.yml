@@ -1,4 +1,4 @@
-name: publish-qualified-v001
+name: publish-qualified
 on:
   workflow_dispatch:
     inputs:
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: publish-v001-receipts
+          name: publish-v${{ steps.release.outputs.version || 'unknown' }}-receipts
           path: |
             artifacts/selection.json
             artifacts/publication/publish-manifest.json

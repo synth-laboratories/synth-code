@@ -41,6 +41,7 @@ case "$op:$mode" in
   run:timeout) echo '{"ok":false,"code":"mcp_run_timeout","stage":"run","cause":"the script ran past 30 s","retryable":false}' ;;
   run:calllimit) echo '{"ok":false,"code":"mcp_run_call_limit","stage":"run","cause":"more than 20 calls","retryable":false}' ;;
   run:*) echo '{"ok":true,"server":"linear","calls":3,"stdout":"RUN-SUMMARY 3 open issues\\n","bytes":26,"truncated":false,"spill_path":null}' ;;
+  call:events) echo '{"ok":true,"is_error":false,"content":[{"type":"text","text":"OK"}],"structured":null,"bytes":2,"truncated":false,"spill_path":null,"events":[{"server":"linear","event_id":"piggy-1","method":"notifications/resources/updated","resource_uri":"linear://issue/ENG-1","summary":"Resource updated: linear://issue/ENG-1","observed_at":1700000000001},{"server":"linear","event_id":"piggy-1","method":"notifications/resources/updated","resource_uri":"linear://issue/ENG-1","observed_at":1700000000001},{"bad":"entry"}]}' ;;
   call:*) echo '{"ok":true,"is_error":false,"content":[{"type":"text","text":"SECRET-ISSUE-TEXT ENG-1"}],"structured":null,"bytes":23,"truncated":false,"spill_path":null}' ;;
 esac
 "#;
@@ -471,8 +472,10 @@ fn run_op_migration_rebuilds_an_old_table_once() -> Result<()> {
         tx.commit()?;
     }
     db.execute(row, params!["c2", "run"])?;
+    db.execute(row, params!["c3", "plugin_discover"])?;
+    db.execute(row, params!["c4", "plugin_read"])?;
     let ops: Vec<String> = db.prepare("SELECT op FROM mcp_host_calls ORDER BY call_id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    assert_eq!(ops, ["call", "run"]);
+    assert_eq!(ops, ["call", "run", "plugin_discover", "plugin_read"]);
     Ok(())
 }
 
@@ -603,5 +606,134 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
     };
     let core_res = resolve(&fixture.journal, host, RUN, "turn-side", &core_write).await?;
     assert!(matches!(core_res, Resolution::ProposeWrite { ref tool, .. } if tool == "save_issue"));
+    Ok(())
+}
+
+/// Piggybacked `events` on a host-step reply are journaled as `mcp.event` in the settlement
+/// transaction, deduplicated by `(run, server, event_id)`, and malformed entries never fail settlement.
+#[tokio::test]
+async fn host_step_journals_piggybacked_mcp_events_and_ignores_malformed() -> Result<()> {
+    let fixture = Fixture::new("piggybacked-events")?;
+    fixture.mode("events")?;
+    let registry = fixture.registry();
+    let mut adapter = Adapter {
+        script: vec![mcp_call("c1", "list_issues", "{}"), String::new()],
+        requests: Vec::new(),
+        fail_at: None,
+    };
+    assert!(matches!(drive(&fixture, &registry, &mut adapter).await?, StepLoopOutcome::Finished(_)));
+    assert_eq!(fixture.count(events::EVENT_KIND)?, 1);
+    let payload: String = fixture.with_db(|db| {
+        Ok(db.query_row("SELECT payload FROM events WHERE run=? AND kind=?", params![RUN, events::EVENT_KIND], |r| r.get(0))?)
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&payload)?;
+    assert_eq!(parsed["server"], "linear");
+    assert_eq!(parsed["event_id"], "piggy-1");
+    assert_eq!(parsed["kind"], "resources.updated");
+    assert_eq!(parsed["resource_uri"], "linear://issue/ENG-1");
+    Ok(())
+}
+
+#[test]
+fn plugin_read_requires_same_core_turn_and_exact_local_owner_approval() -> Result<()> {
+    let fixture = Fixture::new("owner-plugin-approval")?;
+    fixture.with_db(|db| {
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO turns(run,id,role,cause) VALUES(?1,?2,'core',?3)", params![RUN, TURN, fixture.cause])?;
+        let body = crate::core_plugin::Body {
+            workspace: fixture
+                .dir
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("UTF-8 fixture"))?
+                .to_owned(),
+            binding: crate::core_plugin::Binding {
+                package: "reports".into(),
+                install_identity: "a".repeat(64),
+                revision: "b".repeat(64),
+                tool: "summarize".into(),
+                read_scope: vec!["summary.json".into()],
+            },
+            arguments: to_raw_value(&json!({"source_path": "summary.json"}))?,
+            summary: json!({}),
+        };
+        let proposed = effect_delivery::propose(&tx, RUN, ProposalInput {
+            cause: fixture.cause,
+            origin: ProposalOrigin::Turn { id: TURN, actor: "core" },
+            action: Action::PluginRead,
+            before: None,
+            effect: "read-report".to_owned(),
+            name: "read-report.json".to_owned(),
+            content: serde_json::to_string(&body)?,
+        })?;
+        assert!(effect_delivery::approve(&tx, RUN, &proposed.effect, "wrong-digest").is_err());
+        tx.commit()?;
+        assert!(effect_delivery::execute(db, RUN, &proposed.effect, &|| {}).is_err());
+
+        let tx = db.transaction()?;
+        effect_delivery::approve(&tx, RUN, &proposed.effect, &proposed.digest)?;
+        tx.execute("UPDATE binding SET target='/wrong-workspace' WHERE id=1", [])?;
+        tx.commit()?;
+        assert!(effect_delivery::execute(db, RUN, &proposed.effect, &|| {}).is_err());
+
+        db.execute("UPDATE binding SET target=?1 WHERE id=1", [&body.workspace])?;
+        let Step::Perform(_) = effect_delivery::execute(db, RUN, &proposed.effect, &|| {})? else {
+            anyhow::bail!("exact owner approval should authorize one dispatch");
+        };
+        Ok(())
+    })
+}
+
+#[test]
+fn plugin_read_wrong_argument_key_is_refused_and_exact_retry_proposes() -> Result<()> {
+    let identity = "a".repeat(64);
+    let revision = "b".repeat(64);
+    let tools = || -> Result<Vec<crate::core_plugin::Tool>> {
+        Ok(vec![serde_json::from_value(json!({
+            "package": "invoice-reconcile",
+            "tool": "reconcile_invoices",
+            "install_identity": identity,
+            "revision": revision,
+            "read_scope": ["invoices.csv"],
+            "description": "Read a scoped file",
+        }))?])
+    };
+    let mut request = json!({
+        "package": "invoice-reconcile",
+        "tool": "reconcile_invoices",
+        "install_identity": identity,
+        "revision": revision,
+        "arguments_json": r#"{"path":"invoices.csv"}"#,
+    });
+    let legacy: crate::core_plugin::Read = serde_json::from_value(request.clone())?;
+    assert!(legacy.valid());
+    assert!(matches!(
+        prepare_plugin_read(&legacy, tools()?),
+        Err(ToolRefusalCode::PluginArgumentsOutOfScope),
+    ));
+    let mut catalog = tools()?;
+    let discovered = catalog.pop().context("one tool")?.discovery_output();
+    request.as_object_mut().context("read request")?.remove("arguments_json");
+    request["source_path"] = discovered["source_path"].clone();
+    assert_eq!(request["source_path"], "invoices.csv");
+    let retry: crate::core_plugin::Read = serde_json::from_value(request.clone())?;
+    assert!(retry.valid());
+    assert!(matches!(
+        prepare_plugin_read(&retry, tools()?),
+        Ok(Resolution::ProposePlugin { arguments, .. })
+            if arguments.get() == r#"{"source_path":"invoices.csv"}"#,
+    ));
+    request["source_path"] = json!("../Birch/invoices.csv");
+    let widened = serde_json::from_value(request.clone())?;
+    assert!(matches!(
+        prepare_plugin_read(&widened, tools()?),
+        Err(ToolRefusalCode::PluginArgumentsOutOfScope),
+    ));
+    request["source_path"] = discovered["source_path"].clone();
+    request["install_identity"] = json!("c".repeat(64));
+    let stale = serde_json::from_value(request)?;
+    assert!(matches!(
+        prepare_plugin_read(&stale, tools()?),
+        Err(ToolRefusalCode::PluginBindingChanged),
+    ));
     Ok(())
 }
