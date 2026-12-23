@@ -1,0 +1,8 @@
+schema = "synth.research-environment.v1"
+name = "craftax-policy"
+version = "1.0.0"
+title = "Craftax policy change"
+workflow = "workflow.toml"
+files = ["workflow.toml", "trials.json", "notes.md"]
+compute = "on request"
+requires = []

@@ -1,0 +1,87 @@
+name: nightly
+on:
+  push:
+    branches: [nightly]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: synth-code-nightly-release
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'synth-laboratories/synth-code' && github.ref == 'refs/heads/nightly' && vars.SYNTH_CODE_NIGHTLY_ENABLED == 'true'
+    uses: ./.github/workflows/build-wheels.yml
+    with:
+      channel: nightly
+
+  publish:
+    needs: build
+    if: needs.build.result == 'success'
+    environment: pypi-nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+      MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+      EXPECTED_REPOSITORY_ID: ${{ github.repository_id }}
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-v${{ needs.build.outputs.version }}
+          path: artifacts/publication
+      - name: Verify both wheels and the pinned nightly source
+        id: verified
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_publish.py --assets artifacts/publication --repo . --export-tree . \
+            --check-git --channel nightly --version "$RELEASE_VERSION" --manifest-sha256 "$MANIFEST_SHA256" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Prepare the pinned publisher
+        run: |
+          set -euo pipefail
+          uv="$(python3 scripts/bootstrap_tools.py uv)"
+          "$uv" sync --project tools/publish --locked --no-build
+          dirname "$uv" >> "$GITHUB_PATH"
+      - name: Sign, verify and publish the selected wheels
+        env:
+          WHEELS: ${{ steps.verified.outputs.wheels }}
+        run: |
+          set -euo pipefail
+          for wheel in $WHEELS; do
+            tools/publish/.venv/bin/python -m pypi_attestations sign "artifacts/publication/$wheel"
+          done
+          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publication --repo . \
+            --channel nightly --version "$RELEASE_VERSION" --manifest-sha256 "$MANIFEST_SHA256" \
+            --repository-id "$EXPECTED_REPOSITORY_ID"
+          selected=()
+          for wheel in $WHEELS; do
+            selected+=("artifacts/publication/$wheel" "artifacts/publication/$wheel.publish.attestation")
+          done
+          uv publish --trusted-publishing always --keyring-provider disabled \
+            --publish-url https://upload.pypi.org/legacy/ --check-url https://pypi.org/simple/ "${selected[@]}"
+      - name: Verify the registry bytes and signing identity
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_publish.py --assets artifacts/publication --repo . --check-git --registry \
+            --channel nightly --version "$RELEASE_VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+          tools/publish/.venv/bin/python scripts/verify_attestation.py --assets artifacts/publication --repo . \
+            --channel nightly --version "$RELEASE_VERSION" --manifest-sha256 "$MANIFEST_SHA256" \
+            --repository-id "$EXPECTED_REPOSITORY_ID" --registry
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: nightly-publication-receipts
+          path: artifacts/publication/
+          retention-days: 3

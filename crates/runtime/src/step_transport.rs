@@ -1,0 +1,913 @@
+//! One adapter process per Inkling step (TEMPER_TOOL_LOOP.md §2).
+//!
+//! `AdapterStepTransport` spawns `python -I -m synth_code.provider` under the
+//! same process-group custody as every provider process, writes one `kind:"step"` request
+//! line, forwards streaming frames to a caller-supplied [`StepSink`], and returns
+//! the terminal `step.receipt`. Every other ending is a typed
+//! [`StepTransportError`]; the adapter's process group is released on every path.
+
+use std::{
+    ffi::OsString,
+    fmt,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::Result;
+use serde_json::value::RawValue;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt},
+    sync::watch,
+    time,
+};
+
+use crate::{
+    adapter_frames::{Message, MessagePhase, RetryProgress, StepFrame},
+    budgets::LIMITS,
+    credential_gate::{Priority, SplitLane},
+    fault::{EngineFault, FaultCode, FaultIds, ProviderFault, Stage},
+    journal_actor::Journal,
+    provider_session::ProviderSession,
+    step_loop::{StepJournal, StepRole, StepTransport},
+    step_receipt::{PartialStepReceipt, StepReceipt, StepRefusal},
+    worker::AdapterOutcome,
+};
+
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CREDENTIAL_QUEUE_NOTICE_DELAY: Duration = Duration::from_millis(250);
+
+/// A streaming step frame, forwarded to the surface in adapter order.
+#[derive(Clone, Debug)]
+pub(crate) enum StepEvent {
+    MessageDelta {
+        message_id: String,
+        phase: MessagePhase,
+        offset: usize,
+        text: String,
+    },
+    MessageCompleted(Message),
+    ReasoningDelta {
+        item: String,
+        offset: usize,
+        text: String,
+    },
+    ReasoningSummary {
+        item: String,
+        text: String,
+    },
+    Progress {
+        label: String,
+    },
+    Retrying {
+        fault: ProviderFault,
+        progress: RetryProgress,
+    },
+    /// One step's provider call begins (once per `send`, never per admission re-send):
+    /// its messages are numbered from 0 again.
+    StepStarted,
+}
+
+/// Where streaming frames go. A sink error ends the step as `Surface`.
+pub(crate) trait StepSink {
+    fn event(&mut self, event: StepEvent) -> Result<()>;
+}
+
+impl<F: FnMut(StepEvent) -> Result<()>> StepSink for F {
+    fn event(&mut self, event: StepEvent) -> Result<()> {
+        self(event)
+    }
+}
+
+/// Cancels the in-flight step: the adapter's process group is killed.
+#[derive(Clone)]
+pub(crate) struct StepCancel(watch::Sender<bool>);
+
+impl StepCancel {
+    pub(crate) fn new() -> Self {
+        Self(watch::Sender::new(false))
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+}
+
+/// Every way a step ends without an admitted `step.receipt`. Closed.
+#[derive(Debug)]
+pub(crate) enum StepTransportError {
+    Start { cause: String },
+    /// Another call held this credential's one in-flight slot for the whole wait
+    /// (`credential_gate`); nothing was sent. Retryable.
+    CredentialBusy(crate::credential_gate::CredentialWaitExpired),
+    Write { cause: String },
+    /// The adapter's `fault` frame, with its text-only partial receipt.
+    Fault {
+        fault: ProviderFault,
+        partial: Option<PartialStepReceipt>,
+        output_observed: bool,
+    },
+    /// A `fault` frame whose partial receipt is itself refused.
+    PartialRefused { fault: ProviderFault, refusal: StepRefusal },
+    Budget { budget: &'static str, limit: usize, actual: usize },
+    /// Shoal refused the budget carve again after the step waited for sibling settles
+    /// (budget402): final, with the wait as a typed fact.
+    BudgetSettleRefused {
+        fault: ProviderFault,
+        wait: crate::budget_settle::BudgetSettleWait,
+        end: crate::budget_settle::SettleEnd,
+    },
+    /// Upstream kept returning a single-flight hold past `PROVIDER_SINGLE_FLIGHT_REQUEUE_MAX`
+    /// collisions while siblings were in flight (SYN-6598).
+    SingleFlightExhausted {
+        fault: ProviderFault,
+        requeues: u32,
+    },
+    Protocol { cause: String },
+    /// The adapter requested a retired native agent tool.
+    AgentToolNotAvailable,
+    Surface { cause: String },
+    IdleTimeout { seconds: u64 },
+    Cancelled,
+    ShoalCancellationUnknown { response_id: Option<String> },
+    Exited { status: String },
+    Incomplete,
+    IdempotencyKeyMismatch { expected: String, actual: String },
+}
+
+impl StepTransportError {
+    pub(crate) const fn fault_code(&self) -> FaultCode {
+        match self {
+            Self::Start { .. } => FaultCode::AdapterStart,
+            Self::CredentialBusy(_) => FaultCode::RateLimitExceeded,
+            Self::Write { .. } => FaultCode::AdapterTransport,
+            Self::Fault { fault, .. }
+            | Self::PartialRefused { fault, .. }
+            | Self::BudgetSettleRefused { fault, .. }
+            | Self::SingleFlightExhausted { fault, .. } => fault.code,
+            Self::Budget { .. } => FaultCode::OutputBudgetExceeded,
+            Self::Protocol { .. } | Self::IdempotencyKeyMismatch { .. } | Self::Surface { .. } => {
+                FaultCode::AdapterProtocol
+            }
+            Self::AgentToolNotAvailable => FaultCode::AgentToolNotAvailable,
+            Self::IdleTimeout { .. } => FaultCode::Deadline,
+            Self::Cancelled | Self::ShoalCancellationUnknown { .. } => FaultCode::CancelRequested,
+            Self::Exited { .. } => FaultCode::AdapterExited,
+            Self::Incomplete => FaultCode::Incomplete,
+        }
+    }
+
+    /// Whether a later attempt may pass: a credential wait, or an adapter fault the
+    /// adapter itself marked retryable.
+    pub(crate) const fn retryable(&self) -> bool {
+        match self {
+            Self::CredentialBusy(_) => true,
+            Self::Fault { fault, .. }
+            | Self::PartialRefused { fault, .. }
+            | Self::SingleFlightExhausted { fault, .. } => fault.retryable,
+            _ => false,
+        }
+    }
+
+    /// How a turn ends on this error: its typed fault and the text it had already shown.
+    pub(crate) fn turn_failure(&self, service: &str, stage: Stage, ids: FaultIds) -> AdapterOutcome {
+        let partial = match self {
+            Self::Fault { partial: Some(partial), .. } => partial.turn_receipt(),
+            _ => None,
+        };
+        AdapterOutcome::Failed { fault: self.engine_fault(service, stage, ids), partial }
+    }
+
+    pub(crate) fn engine_fault(&self, service: &str, stage: Stage, ids: FaultIds) -> EngineFault {
+        if let Self::Fault { fault, .. }
+        | Self::PartialRefused { fault, .. }
+        | Self::SingleFlightExhausted { fault, .. } = self
+        {
+            let mut detail = fault.clone();
+            if fault.code != FaultCode::CancelRequested {
+                detail.cause = self.to_string();
+            }
+            let mut result = EngineFault::from_provider(service, detail, ids);
+            if fault.code == FaultCode::CancelRequested {
+                result.in_doubt = !matches!(fault.cause.as_str(), "shoal_cancel_confirmed" | "shoal_cancel_already_finished");
+            }
+            return result;
+        }
+        let mut fault = EngineFault::new(service, stage, self.fault_code(), self.to_string(), ids);
+        fault.detail.retryable = self.retryable();
+        if let Self::ShoalCancellationUnknown { response_id } = self {
+            fault.detail.shoal_response_id = response_id.clone();
+            fault.in_doubt = true;
+        }
+        fault
+    }
+}
+
+impl fmt::Display for StepTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start { cause } => write!(f, "step_adapter_start: {cause}"),
+            Self::CredentialBusy(expired) => write!(f, "rate_limit_exceeded: {expired}"),
+            Self::Write { cause } => write!(f, "step_adapter_write: {cause}"),
+            Self::Fault { fault, .. } => write!(f, "step_fault: {}", fault.cause),
+            Self::PartialRefused { fault, refusal } => {
+                write!(f, "step_fault: {}; partial receipt refused: {refusal}", fault.cause)
+            }
+            Self::Budget { budget, limit, actual } => {
+                write!(f, "{budget}: limit {limit}, actual {actual}")
+            }
+            Self::BudgetSettleRefused { fault, wait, end } => write!(
+                f,
+                "step_fault: {}; budget.wait_for_settle {end}: {} refusals, {} re-sends over {}ms",
+                fault.cause, wait.refusals, wait.resends, wait.waited_ms
+            ),
+            Self::SingleFlightExhausted { fault, requeues } => write!(
+                f,
+                "step_fault: {}; single_flight_requeue_exhausted: {requeues} collisions",
+                fault.cause
+            ),
+            Self::Protocol { cause } => write!(f, "step_adapter_protocol: {cause}"),
+            Self::AgentToolNotAvailable => f.write_str(
+                "agent_tool_not_available: adapter requested a native agent tool; native agent tools are retired",
+            ),
+            Self::Surface { cause } => write!(f, "step_surface: {cause}"),
+            Self::IdleTimeout { seconds } => write!(f, "step_adapter_idle: no frame in {seconds}s"),
+            Self::Cancelled => f.write_str("step_cancelled"),
+            Self::ShoalCancellationUnknown { .. } => f.write_str("shoal_cancel_unconfirmed"),
+            Self::Exited { status } => write!(f, "step_adapter_exited: {status}"),
+            Self::Incomplete => f.write_str("step_adapter_incomplete: no terminal step.receipt"),
+            Self::IdempotencyKeyMismatch { expected, actual } => write!(
+                f,
+                "step_receipt_idempotency_key_mismatch: expected {expected}, actual {actual}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StepTransportError {}
+
+/// Stamp transport-only hints (`budget_resend`, `fail_fast_single_flight`) on the adapter
+/// step frame without mutating the journaled semantic step fields (`shoal.py` `step_body`
+/// excludes both from the `/v1/responses` payload, so replays remain byte-identical).
+fn with_transport_hints(
+    request: &RawValue,
+    budget_resend: Option<u32>,
+    fail_fast_single_flight: bool,
+) -> Result<Box<RawValue>, String> {
+    let base = match budget_resend {
+        Some(resend) => Some(crate::budget_settle::with_budget_resend(request, resend)?),
+        None => None,
+    };
+    let current = base.as_deref().unwrap_or(request);
+    if !fail_fast_single_flight {
+        return Ok(current.to_owned());
+    }
+    let mut frame: std::collections::BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(current.get()).map_err(|error| format!("step_request_frame: {error}"))?;
+    let flag = RawValue::from_string("true".to_owned())
+        .map_err(|error| format!("fail_fast_single_flight: {error}"))?;
+    frame.insert("fail_fast_single_flight".to_owned(), flag);
+    serde_json::value::to_raw_value(&frame).map_err(|error| format!("step_request_frame: {error}"))
+}
+
+/// The adapter's typed report of a Gateway refusal at call admission (`dependency_unavailable`
+/// at `call_admission`): admission stage, retryable, nothing dispatched. No other fault is
+/// re-sent here.
+fn gateway_admission_refused(fault: &ProviderFault) -> bool {
+    matches!(fault.stage, crate::fault::Stage::Admission)
+        && fault.code == FaultCode::ProviderUnavailable
+        && fault.retryable
+        && fault.shoal_response_id.is_none()
+}
+
+/// Spawns one adapter per step; see the module docs.
+pub(crate) struct AdapterStepTransport<S> {
+    program: OsString,
+    /// The custody directory (`<state>/pgids`); stderr logs go to `<state>/adapters`.
+    custody: PathBuf,
+    label: String,
+    idle: Duration,
+    /// Pause before re-sending a step the Gateway refused at call admission.
+    admission_backoff: Duration,
+    /// Longest total wait for sibling settles after a refused budget carve (budget402).
+    budget_settle_wait: Duration,
+    /// Whether the current attempt forwarded model output; such an attempt is never re-sent.
+    streamed: bool,
+    cancel: StepCancel,
+    priority: Priority,
+    /// The step's role: its permit lane (core, side or delegate) once the adapter confirms it.
+    role: StepRole,
+    provider: crate::roles::DispatchProvider,
+    /// Concurrent calls one Inkling credential (lane) admits. Shoal admits one open turn per
+    /// conversation, not per session token, and carves each call's maximum cost from the grant's
+    /// hold under the wallet lock, so distinct turns may overlap without passing the cap.
+    inkling_max_in_flight: usize,
+    /// Upper bound on single-flight collision re-queues for one step (SYN-6598).
+    single_flight_requeue_max: u32,
+    dispatch_journal: Option<(Journal, String)>,
+    core_model: Option<String>,
+    sink: S,
+}
+
+impl<S: StepSink> AdapterStepTransport<S> {
+    /// `program` is the provider Python (`SYNTH_CODE_PROVIDER_PYTHON`); `label`
+    /// names stderr logs (`<run>-<turn>`).
+    pub(crate) fn new(program: OsString, custody: PathBuf, label: String, sink: S) -> Self {
+        Self {
+            program,
+            custody,
+            label,
+            idle: Duration::from_secs(LIMITS.adapter_timeout_seconds),
+            admission_backoff: Duration::from_secs(engine_core::limits::PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS),
+            budget_settle_wait: Duration::from_secs(engine_core::limits::PROVIDER_BUDGET_SETTLE_WAIT_SECONDS),
+            streamed: false,
+            cancel: StepCancel::new(),
+            priority: Priority::Foreground,
+            role: StepRole::Core,
+            provider: crate::roles::DispatchProvider::Inkling,
+            inkling_max_in_flight: engine_core::limits::PROVIDER_CREDENTIAL_INKLING_MAX_IN_FLIGHT,
+            single_flight_requeue_max: engine_core::limits::PROVIDER_SINGLE_FLIGHT_REQUEUE_MAX,
+            dispatch_journal: None,
+            core_model: None,
+            sink,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_provider(mut self, provider: crate::roles::DispatchProvider) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_dispatch_journal(mut self, journal: Journal, run: String) -> Self {
+        self.dispatch_journal = Some((journal, run));
+        self
+    }
+
+    /// Models a server that admits one call per credential (a saturated lane).
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn with_inkling_max_in_flight(mut self, max_in_flight: usize) -> Self {
+        self.inkling_max_in_flight = max_in_flight;
+        self
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn with_idle(mut self, idle: Duration) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn with_admission_backoff(mut self, backoff: Duration) -> Self {
+        self.admission_backoff = backoff;
+        self
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn with_budget_settle_wait(mut self, wait: Duration) -> Self {
+        self.budget_settle_wait = wait;
+        self
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn with_single_flight_requeue_max(mut self, max: u32) -> Self {
+        self.single_flight_requeue_max = max;
+        self
+    }
+
+    /// A handle that kills the in-flight step's process group.
+    pub(crate) fn cancel_handle(&self) -> StepCancel {
+        self.cancel.clone()
+    }
+
+    async fn run(
+        &mut self,
+        request: &RawValue,
+        idempotency_key: &str,
+    ) -> Result<StepReceipt> {
+        let mut cancelled = self.cancel.subscribe();
+        if *cancelled.borrow_and_update() {
+            return Err(StepTransportError::Cancelled.into());
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let log = format!("adapters/{}-step-{nanos}.stderr", self.label);
+        // Bounded in-flight calls per credential: key on program + provider so distinct
+        // subscription credentials (Synth vs ChatGPT Codex) never serialize each other.
+        // Inkling admits `inkling_max_in_flight` calls per credential lane (core, side and
+        // delegate lanes split when the adapter reports their own grants); ChatGPT subscription
+        // allows concurrent calls.
+        let credential = format!("{}:{}", self.program.to_string_lossy(), self.provider.id());
+        let max_in_flight = match self.provider {
+            crate::roles::DispatchProvider::ChatGptSubscription => {
+                engine_core::limits::PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT
+            }
+            crate::roles::DispatchProvider::Inkling => self.inkling_max_in_flight,
+            crate::roles::DispatchProvider::Retired | crate::roles::DispatchProvider::Swarms => 1,
+        };
+        let gate = &*crate::credential_gate::STEP_CREDENTIALS;
+        // A Gateway refusal at call admission dispatched nothing: re-send with the same key,
+        // releasing the credential permit before retry backoff so queued agents are never
+        // blocked during sleep.
+        let attempts = match self.priority {
+            Priority::Foreground => engine_core::limits::PROVIDER_GATEWAY_ADMISSION_ATTEMPTS,
+            Priority::Side => engine_core::limits::PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS,
+        };
+        let inkling_deadline = (self.provider == crate::roles::DispatchProvider::Inkling).then(|| {
+            time::Instant::now() + Duration::from_secs(engine_core::limits::PROVIDER_CREDENTIAL_INKLING_WAIT_SECONDS)
+        });
+        let mut attempt = 1;
+        let mut started = false;
+        // budget402: set once a carve is refused with siblings in flight.
+        let mut settle: Option<(crate::budget_settle::BudgetSettleWait, time::Instant)> = None;
+        let mut single_flight_requeues: u32 = 0;
+        let mut sends: u32 = 0;
+        loop {
+            let lane = gate.lane_key(&credential, self.role);
+            let admission = gate.admit_before(&lane, self.priority, max_in_flight, inkling_deadline);
+            tokio::pin!(admission);
+            let (admitted, waited) = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
+                admitted = &mut admission => (admitted, false),
+                () = time::sleep(CREDENTIAL_QUEUE_NOTICE_DELAY) => {
+                    self.admission_progress("Waiting for an available provider slot…")?;
+                    let admitted = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
+                        admitted = &mut admission => admitted,
+                    };
+                    (admitted, true)
+                }
+            };
+            let permit = admitted.map_err(StepTransportError::CredentialBusy)?;
+            if let (Some((journal, run)), Some(model)) = (&self.dispatch_journal, &self.core_model) {
+                let (run, model, provider) = (run.clone(), model.clone(), self.provider.id());
+                let observed = crate::core_eligibility::recheck(provider, &model).await;
+                // Admission is serialized with local policy updates. Each retry earns a new
+                // admission after waiting for its permit. The journal is free during handoff.
+                let admission = journal.transact(move |db| {
+                    if let Some(refusal) = crate::model_catalog::core_refusal(db, &run, provider, &model)?
+                        .or_else(|| observed.and_then(|denial| denial.refusal(&run, provider, &model)))
+                    {
+                        return Err(refusal.into());
+                    }
+                    Ok(())
+                }).await;
+                if let Err(error) = admission {
+                    permit.release_unsettled();
+                    return Err(error);
+                }
+                if *cancelled.borrow_and_update() {
+                    permit.release_unsettled();
+                    return Err(StepTransportError::Cancelled.into());
+                }
+            }
+            if !started {
+                self.sink
+                    .event(StepEvent::StepStarted)
+                    .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })?;
+                started = true;
+            }
+            if waited {
+                self.admission_progress("Sending provider request…")?;
+            }
+            // Each adapter gets its own stderr log (the log is created exclusively).
+            sends += 1;
+            let attempt_log = if sends == 1 { log.clone() } else { format!("{log}.attempt-{sends}") };
+            let mut watch = permit.settle_watch();
+            self.streamed = false;
+            // A budget re-send carries its count, so the adapter sends a fresh key (budget402).
+            // When siblings are already in flight on the same credential lane, tell the adapter
+            // to fail fast on single-flight holds instead of retrying ~60 s in-process (SYN-6598).
+            let budget_resend = match &settle {
+                Some((wait, _)) if wait.resends > 0 => Some(wait.resends),
+                _ => None,
+            };
+            let decorated = if budget_resend.is_some() || permit.has_siblings() {
+                Some(
+                    with_transport_hints(request, budget_resend, permit.has_siblings())
+                        .map_err(|cause| StepTransportError::Protocol { cause })?,
+                )
+            } else {
+                None
+            };
+            let sent = decorated.as_deref().unwrap_or(request);
+            let outcome = self.attempt(&attempt_log, &mut cancelled, sent, idempotency_key).await;
+            let carve_refused = matches!(
+                &outcome,
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed
+                        && fault.shoal_response_id.is_none()
+                        && crate::budget_settle::budget_carve_refused(fault)
+            );
+            // starve (F5) + SYN-6598: an upstream single-flight hold while siblings are in flight
+            // lowers the credential to the upstream's concurrency; the step re-queues at the gate
+            // under a hard per-step bound.
+            let held_by_siblings = matches!(
+                &outcome,
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed
+                        && fault.shoal_response_id.is_none()
+                        && crate::credential_gate::single_flight_hold(fault)
+            ) && permit.lower_to_siblings();
+            let new_capacity = if held_by_siblings { Some(permit.current_capacity()) } else { None };
+            if carve_refused || held_by_siblings {
+                permit.release_unsettled();
+            } else {
+                permit.release_settled();
+            }
+            if held_by_siblings {
+                single_flight_requeues = single_flight_requeues.saturating_add(1);
+                if single_flight_requeues > self.single_flight_requeue_max {
+                    if let Err(StepTransportError::Fault { fault, .. }) = outcome {
+                        eprintln!(
+                            "step_single_flight_requeue_exhausted key={idempotency_key} requeues={single_flight_requeues} max={} cause={}",
+                            self.single_flight_requeue_max, fault.cause
+                        );
+                        return Err(StepTransportError::SingleFlightExhausted {
+                            fault,
+                            requeues: single_flight_requeues,
+                        }.into());
+                    }
+                }
+                eprintln!(
+                    "step_single_flight_requeue key={idempotency_key} requeue={single_flight_requeues}/{} capacity={}: the upstream admits fewer calls than were in flight",
+                    self.single_flight_requeue_max,
+                    new_capacity.unwrap_or(1),
+                );
+                continue;
+            }
+            let outcome = match outcome {
+                Err(StepTransportError::Fault { fault, .. }) if carve_refused => {
+                    match self.await_settle(&mut settle, &mut watch, &mut cancelled, fault, idempotency_key).await? {
+                        Some(ended) => ended,
+                        None => continue,
+                    }
+                }
+                outcome => outcome,
+            };
+            match outcome {
+                Ok(mut receipt) => {
+                    // Only the runtime reports the wait; an adapter-set value is replaced.
+                    receipt.budget_wait = settle.take().map(|(mut wait, began)| {
+                        wait.waited_ms = elapsed_ms(began);
+                        wait
+                    });
+                    // Only Synth's Shoal route mints a staging side grant; any other
+                    // provider (the ChatGPT/Codex subscription) keeps one lane.
+                    if self.provider == crate::roles::DispatchProvider::Inkling {
+                        gate.record_lane(&credential, SplitLane::Side, receipt.credential_lane.as_ref());
+                        gate.record_lane(&credential, SplitLane::Delegate, receipt.delegate_lane.as_ref());
+                    }
+                    return Ok(receipt);
+                }
+                Err(StepTransportError::Fault { fault, partial: None, output_observed: false })
+                    if !self.streamed && attempt < attempts && gateway_admission_refused(&fault) => {
+                    eprintln!("step_gateway_admission_retry key={idempotency_key} attempt={attempt}/{attempts}: {}", fault.cause);
+                    attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return Err(StepTransportError::Cancelled.into()),
+                        () = time::sleep(self.admission_backoff) => {}
+                    }
+                }
+                ended => return ended.map_err(anyhow::Error::from),
+            }
+        }
+    }
+
+    /// A refused budget carve (budget402): wait for one sibling call on the credential to
+    /// settle, then `Ok(None)` re-sends. With no sibling in flight and no settle since the
+    /// send, or once the bounded wait runs out, the refusal is final (`Ok(Some(..))`).
+    async fn await_settle(
+        &self,
+        settle: &mut Option<(crate::budget_settle::BudgetSettleWait, time::Instant)>,
+        watch: &mut crate::credential_gate::SettleWatch,
+        cancelled: &mut watch::Receiver<bool>,
+        fault: ProviderFault,
+        idempotency_key: &str,
+    ) -> Result<Option<Result<StepReceipt, StepTransportError>>, StepTransportError> {
+        use crate::budget_settle::{BudgetSettleWait, SettleEnd};
+        let mut settled = watch.take_settle();
+        if !settled && settle.is_none() && watch.siblings_in_flight() == 0 {
+            // Nothing else held the grant: the refusal is final, as before budget402.
+            return Ok(Some(Err(StepTransportError::Fault { fault, partial: None, output_observed: false })));
+        }
+        let (mut wait, began) = settle.take().unwrap_or_else(|| (BudgetSettleWait::new(), time::Instant::now()));
+        wait.refusals += 1;
+        let deadline = began + self.budget_settle_wait;
+        if settled && time::Instant::now() >= deadline {
+            settled = false;
+        }
+        let end = if settled {
+            None
+        } else if time::Instant::now() >= deadline {
+            Some(SettleEnd::WaitExpired)
+        } else if watch.siblings_in_flight() == 0 {
+            Some(SettleEnd::NoSiblings)
+        } else {
+            eprintln!(
+                "step_budget_wait_for_settle key={idempotency_key} siblings={}",
+                watch.siblings_in_flight()
+            );
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(StepTransportError::Cancelled),
+                () = time::sleep_until(deadline) => Some(SettleEnd::WaitExpired),
+                () = watch.next_settle() => None,
+            }
+        };
+        if let Some(end) = end {
+            wait.waited_ms = elapsed_ms(began);
+            return Ok(Some(Err(StepTransportError::BudgetSettleRefused { fault, wait, end })));
+        }
+        wait.resends += 1;
+        *settle = Some((wait, began));
+        Ok(None)
+    }
+
+    /// One adapter process for the step.
+    async fn attempt(
+        &mut self,
+        log: &str,
+        cancelled: &mut watch::Receiver<bool>,
+        request: &RawValue,
+        idempotency_key: &str,
+    ) -> Result<StepReceipt, StepTransportError> {
+        let mut session = ProviderSession::spawn_step(&self.program, &self.custody, log.to_owned())
+            .map_err(|error| StepTransportError::Start { cause: format!("{error:#}") })?;
+        let ended = self
+            .exchange(&mut session, cancelled, request, idempotency_key)
+            .await;
+        let closed = session.close().await;
+        match (ended, closed) {
+            (Ok(receipt), Ok(())) => Ok(receipt),
+            (Ok(_), Err(error)) => Err(StepTransportError::Exited { status: format!("{error:#}") }),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    fn admission_progress(&mut self, label: &str) -> Result<(), StepTransportError> {
+        self.sink
+            .event(StepEvent::Progress { label: label.to_owned() })
+            .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })
+    }
+
+    async fn exchange(
+        &mut self,
+        session: &mut ProviderSession,
+        cancelled: &mut watch::Receiver<bool>,
+        request: &RawValue,
+        idempotency_key: &str,
+    ) -> Result<StepReceipt, StepTransportError> {
+        // Raw JSON in a tool schema can retain physical newlines. The adapter
+        // reads one NDJSON line, so normalize the full envelope before framing it.
+        let framed = crate::provider_receipt::canonical(&request)
+            .map_err(|error| StepTransportError::Protocol { cause: format!("step_request_frame: {error}") })?;
+        let mut line = Vec::with_capacity(framed.get().len() + 1);
+        line.extend_from_slice(framed.get().as_bytes());
+        line.push(b'\n');
+        time::timeout(REQUEST_WRITE_TIMEOUT, session.input.write_all(&line))
+            .await
+            .map_err(|_| StepTransportError::Write { cause: "stdin write timed out".to_owned() })?
+            .map_err(|error| StepTransportError::Write { cause: error.to_string() })?;
+        let mut reader = StepReader::default();
+        let mut accepted_response = None;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                changed = cancelled.changed() => {
+                    if changed.is_err() || *cancelled.borrow() {
+                        return Err(match accepted_response {
+                            Some(response_id) => cancel_shoal(session, &mut reader, response_id).await,
+                            None if self.provider == crate::roles::DispatchProvider::Inkling =>
+                                StepTransportError::ShoalCancellationUnknown { response_id: None },
+                            None => StepTransportError::Cancelled,
+                        });
+                    }
+                    continue;
+                }
+                () = time::sleep(self.idle) => {
+                    return Err(StepTransportError::IdleTimeout { seconds: self.idle.as_secs() });
+                }
+                frame = reader.next(&mut session.output) => frame?,
+            };
+            let Some(frame) = frame else {
+                let status = session
+                    .child
+                    .wait()
+                    .await
+                    .map_err(|error| StepTransportError::Exited { status: error.to_string() })?;
+                return Err(if status.success() {
+                    StepTransportError::Incomplete
+                } else {
+                    StepTransportError::Exited { status: status.to_string() }
+                });
+            };
+            let event = match frame {
+                StepFrame::ShoalAccepted { response_id } => {
+                    if self.provider != crate::roles::DispatchProvider::Inkling
+                        || accepted_response.is_some()
+                        || !crate::step_receipt::valid_shoal_response_id(&response_id)
+                    {
+                        return Err(StepTransportError::Protocol {
+                            cause: "invalid_shoal_acceptance_identity".to_owned(),
+                        });
+                    }
+                    accepted_response = Some(response_id);
+                    continue;
+                }
+                StepFrame::StepReceipt(receipt) => {
+                    if receipt.disposition.is_some()
+                        && accepted_response.as_deref().is_some_and(|id| id != receipt.turn.as_str())
+                    {
+                        return Err(StepTransportError::Protocol {
+                            cause: "completed_empty_shoal_response_id_mismatch".to_owned(),
+                        });
+                    }
+                    if receipt.request_idempotency_key != idempotency_key {
+                        return Err(StepTransportError::IdempotencyKeyMismatch {
+                            expected: idempotency_key.to_owned(),
+                            actual: receipt.request_idempotency_key,
+                        });
+                    }
+                    return Ok(receipt);
+                }
+                StepFrame::Fault { fault, partial_receipt } => {
+                    let partial = match partial_receipt.as_ref().map(PartialStepReceipt::from_partial) {
+                        None => None,
+                        Some(Ok(partial)) => Some(partial),
+                        Some(Err(refusal)) => {
+                            return Err(StepTransportError::PartialRefused { fault, refusal });
+                        }
+                    };
+                    return Err(StepTransportError::Fault {
+                        fault,
+                        partial,
+                        output_observed: self.streamed,
+                    });
+                }
+                StepFrame::MessageDelta { message_id, phase, offset, text } => {
+                    self.streamed = true;
+                    StepEvent::MessageDelta { message_id, phase, offset, text }
+                }
+                StepFrame::MessageCompleted(message) => {
+                    self.streamed = true;
+                    StepEvent::MessageCompleted(message)
+                }
+                StepFrame::ReasoningDelta { item, offset, text } => {
+                    self.streamed = true;
+                    StepEvent::ReasoningDelta { item, offset, text }
+                }
+                StepFrame::ReasoningSummary { item, text } => {
+                    self.streamed = true;
+                    StepEvent::ReasoningSummary { item, text }
+                }
+                StepFrame::Progress { label } => StepEvent::Progress { label },
+                StepFrame::AgentTool { .. } => return Err(StepTransportError::AgentToolNotAvailable),
+                StepFrame::Retrying { fault, progress } => {
+                    if !fault.retryable {
+                        return Err(StepTransportError::Protocol {
+                            cause: "retry_notification_without_retry_authority".to_owned(),
+                        });
+                    }
+                    if progress.state == Some(crate::adapter_frames::RetryState::UpstreamThrottle) {
+                        accepted_response = None;
+                    }
+                    StepEvent::Retrying { fault, progress }
+                }
+            };
+            self.sink
+                .event(event)
+                .map_err(|error| StepTransportError::Surface { cause: format!("{error:#}") })?;
+        }
+    }
+}
+
+async fn cancel_shoal(
+    session: &mut ProviderSession,
+    reader: &mut StepReader,
+    response_id: String,
+) -> StepTransportError {
+    if let Ok(pid) = i32::try_from(session.pid) {
+        // SAFETY: the positive PID belongs to this unreaped, per-step adapter child.
+        if pid > 1 && unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 {
+            let result = time::timeout(Duration::from_secs(3), async {
+                while let Ok(Some(frame)) = reader.next(&mut session.output).await {
+                    match frame {
+                        StepFrame::Fault { fault, partial_receipt } => return Some((fault, partial_receipt)),
+                        StepFrame::StepReceipt(_) | StepFrame::ShoalAccepted { .. } | StepFrame::Retrying { .. } => break,
+                        _ => {}
+                    }
+                }
+                None
+            }).await;
+            if let Ok(Some((fault, partial_receipt))) = result {
+                if fault.code == FaultCode::CancelRequested
+                    && fault.shoal_response_id.as_deref() == Some(response_id.as_str())
+                {
+                    let partial = match partial_receipt.as_ref().map(PartialStepReceipt::from_partial) {
+                        None => None,
+                        Some(Ok(partial)) => Some(partial),
+                        Some(Err(refusal)) => return StepTransportError::PartialRefused { fault, refusal },
+                    };
+                    return StepTransportError::Fault { fault, partial, output_observed: true };
+                }
+            }
+        }
+    }
+    StepTransportError::ShoalCancellationUnknown { response_id: Some(response_id) }
+}
+
+impl<S: StepSink> StepTransport for AdapterStepTransport<S> {
+    fn set_role(&mut self, role: StepRole) {
+        self.role = role;
+        self.priority = match role {
+            StepRole::Core | StepRole::Delegate => Priority::Foreground,
+            StepRole::Side => Priority::Side,
+        };
+    }
+
+    fn set_core_model(&mut self, model: Option<&str>) {
+        self.core_model = model.map(str::to_owned);
+    }
+
+    async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
+        self.run(request, idempotency_key).await
+    }
+}
+
+fn elapsed_ms(began: time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Line framing under the shared adapter budgets. The pending line lives
+/// outside the read future so a cancelled select loses no bytes.
+#[derive(Default)]
+struct StepReader {
+    line: Vec<u8>,
+    output_bytes: usize,
+}
+
+impl StepReader {
+    async fn next(
+        &mut self,
+        output: &mut (impl AsyncBufRead + Unpin),
+    ) -> Result<Option<StepFrame>, StepTransportError> {
+        loop {
+            let bytes = output
+                .fill_buf()
+                .await
+                .map_err(|error| StepTransportError::Protocol { cause: error.to_string() })?;
+            if bytes.is_empty() {
+                if !self.line.is_empty() {
+                    return Err(StepTransportError::Protocol {
+                        cause: "truncated_step_frame".to_owned(),
+                    });
+                }
+                return Ok(None);
+            }
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let length = newline.map_or(bytes.len(), |position| position + 1);
+            self.output_bytes += length;
+            if self.output_bytes > LIMITS.adapter_stdout_bytes {
+                return Err(StepTransportError::Budget {
+                    budget: "adapter_stdout_bytes",
+                    limit: LIMITS.adapter_stdout_bytes,
+                    actual: self.output_bytes,
+                });
+            }
+            let actual = self.line.len() + length;
+            if actual > LIMITS.adapter_line_bytes {
+                return Err(StepTransportError::Budget {
+                    budget: "adapter_line_bytes",
+                    limit: LIMITS.adapter_line_bytes,
+                    actual,
+                });
+            }
+            self.line.extend_from_slice(&bytes[..length]);
+            output.consume(length);
+            if newline.is_some() {
+                let frame = StepFrame::decode(&self.line)
+                    .map_err(|error| StepTransportError::Protocol { cause: format!("{error:#}") })?;
+                self.line.clear();
+                return Ok(Some(frame));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "step_transport_tests.rs"]
+mod tests;

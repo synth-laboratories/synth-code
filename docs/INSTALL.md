@@ -1,142 +1,235 @@
-# Install and start Synth Code v0.01
+# Install
 
-The registry version is **0.0.1**. Check [official releases](https://github.com/synth-laboratories/synth-code/releases)
-for availability, qualified artifacts and exact checksums. Do not install a
-similarly named unverified package. The wheel targets macOS ARM64 on macOS 15
-and 26; Intel macOS, Linux and Windows distributions are unsupported.
-Python 3.12.16+ (or another security-patched Python) and uv 0.13.4+ are needed; installing a wheel requires no Rust compiler.
+**Build** `0.0.8.dev1`
 
-Stable registry commands, once the selected release is published:
+Official releases and docs live at [www.usesynth.ai/synth-code](https://www.usesynth.ai/synth-code).
+
+## Platforms
+
+Synth Code ships wheels for two platforms:
+
+- Apple Silicon (arm64) on macOS 15 or later.
+- Linux x86_64 with glibc 2.39 or later (for example Ubuntu 24.04 or later). Ubuntu 22.04, Debian 12 and RHEL 9 ship older glibc and are not supported.
+
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
+
+### Commands on Linux
+
+Approved commands, scripts and local MCP servers run inside [Bubblewrap](https://github.com/containers/bubblewrap) on Linux. Synth Code does not include it, and refuses to run them without it.
 
 ```sh
-uv tool install --no-build 'synth-code==0.0.1'
-uvx --no-build --from 'synth-code==0.0.1' synth-code --version
+sudo apt-get install bubblewrap   # Fedora: sudo dnf install bubblewrap
+synth-code readiness              # the row "Command sandbox"
 ```
 
-For a downloaded, verified release wheel:
+- `script_sandbox_bwrap_missing`: `/usr/bin/bwrap` is not there.
+- `script_sandbox_bwrap_unusable`: the system does not let Bubblewrap make a sandbox. Containers usually forbid it. Ubuntu 24.04 also needs a profile from the package `apparmor-profiles`:
 
 ```sh
-uv tool install --from /absolute/path/to/synth_code-0.0.1-py3-none-macosx_11_0_arm64.whl synth-code
-synth-code --version
-synth-code --workspace /absolute/path/to/project --env-file /absolute/path/to/provider.env
+sudo apt-get install apparmor-profiles
+sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-The provider file contains your separate `REFLECTION_API_KEY`. It is read by the
-Rust daemon and is not written into the journal or passed to command children.
-The default model is Beam 1.0 through Reflection's first-party API. Its account
-must have actual access; Synth login does not provide that access or credits.
+`synth-code serve-mcp --confined` needs the same Bubblewrap for its reviewers. Without it, `--confined` is refused with `advisor_sandbox_platform_unsupported` and nothing starts. It never runs them outside the sandbox.
 
-Optional Synth identity uses the existing Clerk-backed account journey:
+Docker's usual settings forbid Bubblewrap. A container that should use it needs both of these options. The first one lifts Docker's own system call filter from everything in the container:
+
+```sh
+docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined ...
+```
+
+## What is included
+
+Synth Code runs a core agent alongside default-on side agents (**Manager**, **Advisor**, and **Visualizer**). Inkling runs through your Synth account (`/login synth`) and GPT runs through your ChatGPT sign-in (`/login codex`); side agents default to Inkling through your Synth plan, and you can switch routes with `/providers set synth|codex core|side|both` or toggle side agents off with `synth-code side-agents off`. Every workspace write, paid launch, and MCP server write tool waits for your approval.
+
+Public releases include bundled plugin packs (`core`, `glyph`, `subagents`, `harbor`, `hillclimb`, `containers`, `jobs`, `econ`, `pressure`, `tanha`, `tracepress`, `dspy`, and `gepa-ai`), Glyph visual views (targeting `synth-glyph` 0.0.6), Rex Lua pane controls, memory and research records, saved Temper review workflows, local resource review (pause and dispute), hosted artifact sharing, and MCP support (see [MCP servers](MCP.md) and [Customize](CUSTOMIZE.md)).
+
+`synth-code desktop install` builds the macOS Desktop companion from the Python package. The local speech model is separate. Use the matching companion version to share a session with the terminal. Keyboard input works with microphone access denied. Local dictation processes audio on the Mac. Sending a transcript to Manager sends the text to Inkling 2 Mini through Synth.
+
+For DSPy and gepa-ai workflows, Core can propose confined Python jobs using `script_launch`. Approval binds the script and input bytes by SHA-256. The job waits for your approval, and Core can read the results with `script_result`.
+
+Hosted Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`), and MCP approval grants are outside the public edition. See the [changelog](../CHANGELOG.md). For the optional Rex integration and research lab, see [Rex Lua setup](CUSTOMIZE.md#rex-lua-setup).
+
+## Install
+
+### Install with uv
+
+```sh
+uv tool install synth-code
+```
+
+This installs the `synth-code` CLI and the `synth-code-daemon` background runtime launcher into your `uv` tool bin directory.
+
+Synth sign-in is part of the base install. The `synth` extra (`synth-code[synth]`) remains an empty compatibility alias and is not needed.
+
+### Install with the hosted bootstrap script
+
+```sh
+curl -fsSL https://www.usesynth.ai/synth-code/install.sh | sh
+```
+
+To check the script first, compare our site's copy with the one on GitHub. It runs only if they match:
+
+```sh
+curl -fsSLO https://www.usesynth.ai/synth-code/install.sh
+curl -fsSL https://raw.githubusercontent.com/synth-laboratories/synth-code/main/install.sh | cmp - install.sh &&
+  sh install.sh
+```
+
+If they differ, a release may be going up: try again in an hour, or put the release's tag, such as `synth-code-v0.0.7`, in place of `main`. The script lists the SHA-256 of every installer file it fetches and refuses any other.
+
+Installing and updating need no sign-in.
+
+The installer and `synth-code update` use a release only when all of this holds:
+
+- PyPI's attestation shows that the wheel was published by `publish.yml` in `synth-laboratories/synth-code`, from `main`, in the `pypi` environment. Nightlies need `nightly.yml`, the `nightly` branch and `pypi-nightly`.
+- Every dependency matches a checksum in the list inside that wheel.
+- The release is not older than the installed one, or you named it with `--version`.
+
+Otherwise they stop with the reason and leave the installed version as it was. The same holds when an install is interrupted, the disk fills up or the network fails: run the same command again. No option skips the check. `uv tool install` checks neither the attestation nor the list.
+
+### Update from v0.0.6 or earlier
+
+Run `synth-code update`, or the install command again. The older updater does not check who published v0.0.7; the install command does. If `synth-code update` stops with `install_io_failed`, or v0.0.6 does not start at all (it does not on Python 3.11), use the install command. Your sessions stay.
+
+### Check a release by hand
+
+To rely on neither our site nor the installer, check a wheel with tools you already trust, from another machine if you like. You need `uv` and the wheel's name.
+
+```sh
+VERSION=0.0.7
+WHEEL=synth_code-$VERSION-py3-none-macosx_15_0_arm64.whl   # Linux: manylinux_2_39_x86_64
+uvx --from pypi-attestations==0.0.30 pypi-attestations verify pypi \
+  --repository https://github.com/synth-laboratories/synth-code "pypi:$WHEEL"
+```
+
+`OK` means that a workflow of that repository published the wheel. The command does not check which workflow or environment. To see both, open `https://pypi.org/integrity/synth-code/VERSION/WHEEL/provenance` with your version and wheel name, and look for `"workflow":"publish.yml"` and `"environment":"pypi"`. The same page on PyPI, under **Download files**, shows the wheel's SHA-256.
+
+After that check, `uv tool install synth-code==0.0.7` installs from PyPI without our site.
+
+### Install the macOS Desktop app (macOS 15+ Apple Silicon)
+
+Install the matching native `Synth Code.app` companion from the installed package. There is no app to download:
+
+```sh
+synth-code desktop install
+synth-code desktop open
+synth-code desktop doctor
+```
+
+Update or remove the local desktop companion at any time with `synth-code desktop update` and `synth-code desktop uninstall`.
+
+### Research notebook in the macOS app
+
+`synth-code desktop install` builds the research notebook into the app. It needs Python 3.11 or later, which the CLI already uses.
+
+- Lean checks need your own Lean 4 installation.
+- Paper builds need TeX Live or MacTeX.
+- A copy of a built paper that is safe to hand off needs nothing more. The app carries the PDF library it uses.
+
+The app keeps notebooks in `~/.local/share/synth-code/notebook/library`, or under `$XDG_DATA_HOME` if you set it. `synth-code desktop uninstall` leaves that folder in place.
+
+Licences for the third-party code in the package and the app are in `THIRD_PARTY_NOTICES.txt`, in the `synth_code` package folder and in the app under `Contents/Resources/Notebook`.
+
+### PATH for Rex and external hosts
+
+External hosts such as Rex and MCP clients often start commands without loading an interactive shell profile. Check where `uv` places `synth-code` and `synth-code-daemon`, and add that directory to your `PATH`:
+
+```sh
+uv tool dir --bin
+uv tool update-shell
+```
+
+If your host still cannot resolve `synth-code`, add `export PATH="$(uv tool dir --bin):$PATH"` to your login profile (`~/.zprofile`, `~/.zshrc`, or `~/.profile`) and open a new terminal.
+
+The macOS command-line runtime uses an ad hoc signature and is not notarized.
+
+## Sign in
 
 ```sh
 synth-code login
-synth-code auth status --json
-synth-code account limits --json
-synth-code logout
 ```
 
-The browser can sign in to an existing Synth account or open its signup route.
-Account creation/terms and consent remain explicit user actions. The requested
-CLI grant is limited to account read, organization membership and a refreshable
-session. Device login is not advertised. `login --no-browser` retains a private
-login URL file for a browser on the same machine; it does not implement a remote
-headless callback. Model credentials remain separate.
+This opens your browser to finish the sign-in and sets up Inkling. On a machine without a browser, run `synth-code login --device`: it prints a device code and a URL to open elsewhere. You can also authenticate ChatGPT inside the app with `/login codex` (never an API key).
 
-Submit a task, inspect the edit diff/command, and choose Allow or Deny. Tab and
-Shift+Tab navigate. Alt+Enter inserts a newline. Ctrl+C interrupts active work or
-clears idle input; it never exits. Ctrl+D with empty input or Ctrl+Q detaches. The
-daemon continues after detach. `/resume` opens a searchable session picker;
-`synth-code --list-sessions` and `--resume UUID` also reattach.
+- `synth-code account` shows your account, plan and balance.
+- `synth-code logout` signs out.
 
-On wide terminals, the last operation's diff or output appears beside the
-conversation. Ctrl+B toggles that pane. Inline tool cards retain diffs and output
-at narrow widths; click a card or press Ctrl+O to expand it. `/output UUID` reads
-completed command output.
-The composer stays at the bottom; `--no-color` disables colors.
+Inside Synth Code, `/login synth` signs in through your browser and falls back to a device code; `/login synth device` forces the device code. `/login status` shows what is signed in.
 
-`/host` shows the actual workspace, host platform, home directory and available
-command tools. `/containers craftax` searches the existing Docker context by
-container name, image or image tags, including Created/stopped states. The
-observed Docker context is pinned for the snapshot. Listing
-never starts, execs into, pulls, or stops a container. The model has equivalent
-`host_info` and `list_containers` tools. Host commands can work with explicitly
-requested projects and containers outside the built-in file-tool workspace;
-they use a standard command PATH and the host's allowlisted HOME value for ordinary
-CLI context/configuration. Provider/account environment secrets remain stripped.
-Shared container ownership must be checked before lifecycle changes.
+See [SECURITY.md](../SECURITY.md) and [Data and network](NETWORK.md) for what the sign-in allows and what is sent.
 
-The activity line shows Thinking, Responding, approval waiting, or the running
-command with its elapsed time and timeout. “Last event” age measures the last
-durable runtime transition; it is not a heartbeat or a model progress estimate.
-Command output is buffered until completion. Each finished turn retains one
-wall-clock elapsed-time/local-clock summary in history (including approval wait).
-Clock reversals report timing unavailable. Interrupted recovery without an
-observed finish reports duration unavailable. The footer sums provider-reported
-session tokens; a ≥ marker means usage is partial.
+## Run
 
-Each agent response has a small `⧉` button beneath it. Click to copy its Markdown,
-including code and offscreen text, to the local macOS clipboard; `Copied` confirms
-success. With the transcript focused, Ctrl+Y copies the response under the cursor.
-Copying is read-only and preserves composer/approval focus and task state.
+```sh
+synth-code --workspace "$PWD"
+```
 
-Slash-command matches appear while typing; Tab completes or cycles matches. `/help` lists commands; `/exit` and `/quit`
-detach just like Ctrl+Q, preserving the daemon and any pending work. `/stop`
-interrupts the active task. `/status` shows the session, workspace, provider and
-daemon. `/details` toggles the operation pane. `/clear` clears only the visible
-conversation and is unavailable while an approval is pending; durable history
-is preserved.
+When Inkling wants to create or replace a file, the turn pauses and shows the proposed change. Approve it and the file is written; deny it and the file is left untouched and Inkling is told the change was denied. Approved changes are journaled, so detaching and reattaching (`synth-code --workspace "$PWD" attach`) shows the committed history without sending the turn again.
 
-`/effort`, `/provider` and `/model` open selectors; arguments apply directly,
-for example `/effort high`, `/provider reflection` and `/model beam`.
-v0.01 supports Reflection with Beam 1.0 and effort levels `low`, `medium`,
-`high`, `xhigh` and `max`. Selections are journaled per session, survive reconnects
-and restarts. During a turn, `/settings-apply compaction` (the default) queues
-model/effort changes durably until the next successful automatic or `/compact`
-compaction, including across turn completion and daemon/client restart.
-`/settings-apply turn-end` holds changes in the current client until the turn
-ends; detaching that client before completion loses this frontend-held queue.
-Pending approvals and unknown effects must settle before immediate settings
-changes. Concurrent stale changes are refused.
+## Privacy
 
-The application preference persists per user in
-`$XDG_CONFIG_HOME/synth-code/preferences.json` (default
-`~/.config/synth-code/preferences.json`). Queued and applied changes appear in
-the transcript; failed compaction preserves the previous model context and queue.
+<!-- model-privacy:begin (generated from python/synth_code/model_privacy.py) -->
 
-`/permissions` opens the permissions selector. `/permissions manual` prompts for
-file edits and commands (the default); `/permissions auto-edit` allows file edits
-and prompts for commands; `/permissions yolo` allows both. Read/search access is
-unchanged. The footer shows the selected mode. Modes are journaled per session,
-survive reconnects/restarts, and apply to new operations, including direct edit
-proposals. Active work, pending approvals and unknown effects must settle before
-changing modes. Auto authorization retains workspace/file-version checks,
-command limits and the rule against repeating unknown effects. Host commands
-remain host execution, without an OS sandbox.
+**Inkling 2 Mini**. Shoal keeps Free-plan prompts and outputs temporarily in memory. Served by Synth or Prime Intellect via OpenRouter. Shoal requests zero retention and no data collection on OpenRouter. OpenRouter's policy and exceptions apply. [OpenRouter retention policy](https://openrouter.ai/docs/guides/features/zdr) (read 2026-12-11).
 
-Older development binaries cannot read the new session-configuration events.
-Before adopting this runtime, stop the previous daemon and retain an inactive
-store backup; do not downgrade that store to an older development binary.
+Shoal may retain usage metadata. Synth Code saves run history locally.
 
-Default state is `$XDG_STATE_HOME/synth-code/v1` (otherwise
-`~/.local/state/synth-code/v1`); the runtime socket is under
-`~/.cache/synth-code/run`. `--store` and `--runtime-dir` select explicit private
-locations. `--status` reads a live daemon and `--stop` shuts it down. Back up an
-inactive store including its artifact directory; do not copy only the SQLite
-file while its owner is running.
+<!-- model-privacy:end -->
 
-Before upgrading, finish or interrupt active work and stop the daemon. Install
-only the selected stable wheel/version. An existing client refuses native-byte
-mismatch instead of silently replacing a live owner. Reinstalling the same bytes
-preserves the v1 store. Downgrade to older development builds is not supported;
-future release migrations must explicitly qualify forward/rollback behavior.
-Nightly packages will be opt-in prereleases, never an automatic stable update.
+## Usage and billing
 
-If a command/edit is unknown, inspect actual workspace state, retain the receipt,
-then use `/resolve UUID observation` to record the reconciliation. No command is
-repeated by that action. Context/storage-cap errors require a new session or an
-explicit offline archival decision; `/compact` requests a context summary while
-retaining earlier messages in the journal. Never delete an active journal.
+Each Inkling turn records a usage receipt: the model, the Synth receipt id for each step, and the accounting fields as Synth reported them. A field Synth did not report is shown as unreported, not as zero. Synth enforces the included allowance on the server.
 
-Publication gate: exact registry install/upgrade/rollback and uvx commands must be
-verified after immutable upload. A local-wheel install is not proof of a PyPI or
-public installation-page launch. See [qualification](QUALIFICATION.md).
+## Upgrade
+
+For an unpinned `uv` installation:
+
+```sh
+uv tool upgrade synth-code
+```
+
+For an installation managed by the hosted bootstrap installer:
+
+```sh
+synth-code update
+synth-code update --rollback   # restore the previous release if needed
+```
+
+If you use Rex, run `synth-code rex enable` after upgrading to refresh `~/.config/rex/synth_code.lua`.
+
+## Uninstall
+
+After `uv tool install`:
+
+```sh
+synth-code runtimes stop --all
+uv tool uninstall synth-code
+```
+
+After the hosted bootstrap script:
+
+```sh
+synth-code runtimes stop --all
+rm "$(uv tool dir --bin)/synth-code" "$(uv tool dir --bin)/synth-code-daemon"
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/synth-code/install"
+```
+
+Upgrade and uninstall leave these in place:
+
+- Run history: one directory per workspace under `~/.local/state/synth-code/` (or `$XDG_STATE_HOME/synth-code/`).
+- Synth credentials: `~/.config/synth/credentials.json`.
+- Optional Rex module: run `synth-code rex uninstall` first. It removes `~/.config/rex/synth_code.lua` and its line in `init.lua`.
+
+Delete them yourself if you want them gone.
+
+## Convert v0.01 history
+
+Save a v0.01 run as a read-only HTML transcript:
+
+```sh
+synth-code convert-v0.01-history STORE DEST
+```
+
+`STORE` is the v0.01 store directory. `DEST` is where the transcript is written.

@@ -1,0 +1,3 @@
+# Pinned toolchain for the public workspace (docs/engine-v2 packaging plan, Phase B).
+[toolchain]
+channel = "1.97.1"

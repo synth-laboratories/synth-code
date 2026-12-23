@@ -1,0 +1,10 @@
+[automaton]
+name = "tool"
+states = ["started", "finished"]
+initial = "started"
+allow_indefinite_states = ["started"]
+
+[[action]]
+name = "finish"
+from = ["started"]
+to = "finished"

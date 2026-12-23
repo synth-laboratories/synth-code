@@ -1,0 +1,185 @@
+"""The signed-in account's model list, for the runtime's `model/list` refresh (SUB-614).
+
+The runtime starts this as a provider process: one JSON request on stdin, one JSON reply on
+stdout. It reads with the saved session only. It never signs in, renews or spends.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+
+from . import account, codex_sub, enrollment
+from .account_http import AdapterError, FreeUsageRefusal, api
+from .auth_session.schema import ReasonCategory
+from .core_eligibility_probe import LocalAccount, managed_route, read_local_account, renewal_due
+from .limits import LIMITS
+from .model_catalog_schema import FundingSource
+from .model_list_rows import InvalidList, Listed, chatgpt_rows, eligibility_rows, synth_rows
+from .shoal import ShoalError
+
+__all__ = ["CHATGPT_MODELS_URL", "SOURCES", "ChatGpt", "Refusal", "Refused", "Source", "Synth", "discover", "main"]
+
+_SPENT_CODES = (FreeUsageRefusal.ALLOWANCE_EXHAUSTED, "shoal_allowance_exhausted")
+_REQUEST_BYTES_MAX = LIMITS.model_discovery_request_bytes_max
+# https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference
+CHATGPT_MODELS_URL = "https://api.openai.com/v1/models"
+
+
+class Refusal(StrEnum):
+    """Why there is no fresh list. The runtime's `ListFault` has the same names."""
+
+    SIGNED_OUT = "signed_out"
+    NOT_ELIGIBLE = "not_eligible"
+    ALLOWANCE_EXHAUSTED = "allowance_exhausted"
+    # Signed in, and the short access token has run out. The next turn renews it.
+    RENEWAL_DUE = "renewal_due"
+    # An explicit key or grant is in use, and nothing here has checked its list.
+    UNVERIFIED_ROUTE = "unverified_route"
+    ACCOUNT_CHANGED = "account_changed"
+    UNREACHABLE = "unreachable"
+    INVALID_LIST = "invalid_list"
+
+
+class Refused(Exception):
+    def __init__(self, reason: Refusal, account_key: str | None = None) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+        self.account_key = account_key
+
+
+class _NoModels(Exception):
+    """The provider answered that this account may use none."""
+
+    def __init__(self, reason: Refusal) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    """The signed-in account. `key` stays the same while tokens are renewed; `fence` does not."""
+
+    key: str
+    fence: object
+
+
+def _key(*identity: object) -> str:
+    """An opaque name for an account: nothing about the account can be read back from it."""
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+class Synth:
+    def __init__(
+        self, local: Callable[[str], LocalAccount | None] = read_local_account,
+        call: Callable[..., object] = api, waiting: Callable[[], int | None] = renewal_due,
+    ) -> None:
+        self._local, self._call, self._waiting = local, call, waiting
+        self._provider = codex_sub.shoal.STEP_MODEL
+        self._account: LocalAccount | None = None
+
+    def session(self) -> Session | None:
+        if not managed_route(self._provider):
+            raise Refused(Refusal.UNVERIFIED_ROUTE)
+        self._account = found = self._local(self._provider)
+        if found is None:
+            if (generation := self._waiting()) is not None:
+                raise Refused(Refusal.RENEWAL_DUE, _key("synth", generation))
+            return None
+        return Session(_key("synth", found.scope.account_generation), found.scope)
+
+    def read(self) -> tuple[Listed, ...]:
+        found = self._account
+        if found is None:
+            raise Refused(Refusal.SIGNED_OUT)
+        if found.lease is None:
+            facts = enrollment.check_free_eligibility(account.PRODUCTION, found.oauth.access_token, query=self._call)
+            allowed = facts.get("allowed_models")
+            if facts["eligible"] is not True:
+                spent = facts["reason_category"] == ReasonCategory.WAIT_FOR_RESET or facts["code"] in _SPENT_CODES
+                raise _NoModels(Refusal.ALLOWANCE_EXHAUSTED if spent else Refusal.NOT_ELIGIBLE)
+            if not allowed:
+                raise InvalidList("no allowed models")
+            return eligibility_rows(allowed)
+        _, terms = enrollment.stored_lease(found.lease)
+        funding = FundingSource.SYNTH_FREE if enrollment.is_server_free(terms) else FundingSource.UNKNOWN
+        payload, _ = self._call(
+            enrollment.SHOAL + "/v1/models", found.lease.access_token, method="GET", typed_core_errors=True,
+        )
+        return synth_rows(payload, funding)
+
+
+class ChatGpt:
+    def __init__(
+        self, auth: Callable[[], codex_sub.CodexAuth] = codex_sub.read_auth, call: Callable[..., object] = api,
+    ) -> None:
+        self._auth, self._call = auth, call
+        self._token = ""
+
+    def session(self) -> Session | None:
+        try:
+            found = self._auth()
+        except ShoalError:
+            return None  # Both codes mean that no usable sign-in is saved.
+        self._token = found.access_token
+        key = _key("chatgpt", found.account_id or found.access_token)
+        return Session(key, key)
+
+    def read(self) -> tuple[Listed, ...]:
+        try:
+            payload, _ = self._call(CHATGPT_MODELS_URL, self._token, method="GET")
+        except AdapterError as error:
+            if error.kind.status == 401:
+                raise _NoModels(Refusal.SIGNED_OUT) from error
+            raise
+        return chatgpt_rows(payload)
+
+
+Source = Synth | ChatGpt
+SOURCES: Mapping[str, Callable[[], Source]] = {
+    codex_sub.shoal.STEP_MODEL: Synth,
+    codex_sub.PROVIDER_ID: ChatGpt,
+}
+
+
+def discover(source: Source) -> tuple[str, tuple[Listed, ...]]:
+    """The account's key and every model its provider lists for it."""
+    before = source.session()
+    if before is None:
+        raise Refused(Refusal.SIGNED_OUT)
+    try:
+        listed = source.read()
+    except AdapterError as error:
+        raise Refused(Refusal.UNREACHABLE, before.key) from error
+    except _NoModels as answer:
+        raise Refused(answer.reason, before.key) from answer
+    except InvalidList as error:
+        raise Refused(Refusal.INVALID_LIST, before.key) from error
+    after = source.session()
+    if after is None or after.fence != before.fence:
+        # The list belongs to an account that is no longer signed in.
+        raise Refused(Refusal.ACCOUNT_CHANGED)
+    return before.key, listed
+
+
+def main(sources: Mapping[str, Callable[[], Source]] = SOURCES) -> int:
+    raw = sys.stdin.buffer.read(_REQUEST_BYTES_MAX + 1)
+    request = json.loads(raw) if len(raw) <= _REQUEST_BYTES_MAX else None
+    if not isinstance(request, Mapping) or set(request) != {"provider"} or request["provider"] not in sources:
+        return 2
+    try:
+        key, listed = discover(sources[request["provider"]]())
+        reply: dict[str, object] = {"kind": "listed", "account": key, "models": [model.to_wire() for model in listed]}
+    except Refused as refused:
+        reply = {"kind": "refused", "reason": refused.reason.value, "account": refused.account_key}
+    json.dump(reply, sys.stdout, separators=(",", ":"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

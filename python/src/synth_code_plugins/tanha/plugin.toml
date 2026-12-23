@@ -1,0 +1,68 @@
+id = "tanha"
+version = "0.1.0"
+synth_api = 1
+activation = "default_on"
+permissions = ["ui_slots"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "tanha"
+dialect = "tanha-state"
+dialect_version = 1
+schema_ref = "tanha-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "tanha-panel"
+sources = ["tanha"]
+
+[[views]]
+id = "tanha-pill"
+panel = "tanha-panel"
+density = "compact"
+primitive = "pill"
+
+[tool]
+name = "tanha_manage"
+
+[[tool.verbs]]
+id = "retrieve"
+approval = "read"
+input_schema_ref = "tanha-retrieve-input"
+output_schema_ref = "tanha-retrieve-output"
+
+[[tool.verbs]]
+id = "propose"
+approval = "mutate"
+input_schema_ref = "tanha-propose-input"
+output_schema_ref = "tanha-propose-output"
+
+[[tool.verbs]]
+id = "adopt"
+approval = "mutate"
+input_schema_ref = "tanha-effect-input"
+output_schema_ref = "tanha-receipt-output"
+
+[[tool.verbs]]
+id = "supersede"
+approval = "mutate"
+input_schema_ref = "tanha-effect-input"
+output_schema_ref = "tanha-receipt-output"
+
+[[tool.verbs]]
+id = "propose-withdrawal"
+approval = "mutate"
+input_schema_ref = "tanha-withdrawal-input"
+output_schema_ref = "tanha-propose-output"
+
+[[tool.verbs]]
+id = "withdraw"
+approval = "mutate"
+input_schema_ref = "tanha-effect-input"
+output_schema_ref = "tanha-receipt-output"

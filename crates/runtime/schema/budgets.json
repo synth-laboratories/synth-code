@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "adapter_line_bytes": 2097152,
+  "adapter_receipt_bytes": 2097152,
+  "adapter_stdout_bytes": 33554432,
+  "provider_line_bytes": 2097152,
+  "text_bytes": 1048576,
+  "output_bytes": 1048576,
+  "activity_bytes": 262144,
+  "steer_bytes": 2048,
+  "live_frames": 1024,
+  "live_retained_bytes": 2097152,
+  "live_delta_bytes": 16384,
+  "inline_text_bytes": 98304,
+  "adapter_timeout_seconds": 250,
+  "core_turn_timeout_seconds": 900
+}

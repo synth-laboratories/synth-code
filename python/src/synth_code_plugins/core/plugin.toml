@@ -1,0 +1,44 @@
+id = "core"
+version = "1.0.0"
+synth_api = 1
+activation = "always"
+permissions = ["ui_slots"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "core"
+dialect = "core-state"
+dialect_version = 1
+schema_ref = "core-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "core-panel"
+sources = ["core"]
+
+[[views]]
+id = "core-pill"
+panel = "core-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "core-status"
+panel = "core-panel"
+density = "full"
+primitive = "card"
+
+[tool]
+name = "core_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "core-status-input"
+output_schema_ref = "core-status-output"

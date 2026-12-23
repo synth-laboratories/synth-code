@@ -1,0 +1,14 @@
+{
+  "protocol": 1,
+  "core": "inkling-2-mini",
+  "side": "inkling-2-mini",
+  "wake": "decision",
+  "attention": {
+    "min_delta": 0,
+    "limit": 6,
+    "notify": false
+  },
+  "advisor": true,
+  "subagents": "on",
+  "machines": []
+}

@@ -1,0 +1,31 @@
+{
+  "op": "create",
+  "actor": "manager",
+  "owner": "manager",
+  "id": "p1",
+  "command": "git status --short",
+  "spec": {
+    "source": {
+      "type": "probe",
+      "command": "git status --short"
+    },
+    "condition": {
+      "type": "changed"
+    },
+    "every": {
+      "type": "interval",
+      "ms": 60000
+    },
+    "debounce_ms": 0,
+    "cooldown_ms": 0,
+    "on_fire": {
+      "badge": {
+        "type": "none"
+      }
+    },
+    "expires": {
+      "type": "run_end"
+    },
+    "retention": "run_scoped"
+  }
+}

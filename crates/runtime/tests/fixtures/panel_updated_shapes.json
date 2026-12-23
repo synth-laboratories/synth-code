@@ -1,0 +1,107 @@
+{
+  "hidden": {
+    "call": "77bf447055ce073b2b3db349babae82b8725dae6e8621c529a7efefb0f770e99",
+    "focus": false,
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "hidden",
+    "panel_id": "progress",
+    "source": "jobs",
+    "stalled": false,
+    "view_spec": {
+      "focus": false,
+      "kind": "glyph",
+      "stale_after_ms": 5001,
+      "view": "timeline",
+      "visibility": "hidden_warm"
+    },
+    "visibility": "hidden_warm"
+  },
+  "mounted": {
+    "call": "49f83dd7c6084acd868f5a12856fd727dd1c0e5d6e880a87f31b5ebaa55d1f8c",
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "mounted",
+    "panel_id": "progress",
+    "source": "jobs",
+    "stalled": false,
+    "view_spec": {
+      "focus": false,
+      "kind": "glyph",
+      "stale_after_ms": 5000,
+      "view": "timeline",
+      "visibility": "visible"
+    }
+  },
+  "mounted_restored": {
+    "actor": "owner",
+    "call": "0571a9e30ab9e40be3e1281631076a3ffb31a622c5bcd63071144854c6a24610",
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "mounted",
+    "panel_id": "progress",
+    "restored": true,
+    "source": "jobs",
+    "stalled": false,
+    "view_spec": {
+      "focus": false,
+      "kind": "glyph",
+      "stale_after_ms": 5001,
+      "view": "timeline",
+      "visibility": "visible"
+    }
+  },
+  "retired": {
+    "call": "77ace915798c31baf2dc1ada9ee0fe83af4f026eee294384cab451944255d7cb",
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "retired",
+    "panel_id": "progress"
+  },
+  "revised": {
+    "call": "8c10d9e554afde0a534504a4509ab3ff255b3643b6ec3bb32378c259ee8c9e4b",
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "revised",
+    "panel_id": "progress",
+    "source": "jobs",
+    "stalled": false,
+    "view_spec": {
+      "focus": false,
+      "kind": "glyph",
+      "stale_after_ms": 5001,
+      "view": "timeline",
+      "visibility": "visible"
+    }
+  },
+  "shown": {
+    "call": "0571a9e30ab9e40be3e1281631076a3ffb31a622c5bcd63071144854c6a24610",
+    "focus": false,
+    "monitors": [
+      "panel.progress.stale",
+      "panel.progress.shape"
+    ],
+    "op": "shown",
+    "panel_id": "progress",
+    "source": "jobs",
+    "stalled": false,
+    "view_spec": {
+      "focus": false,
+      "kind": "glyph",
+      "stale_after_ms": 5001,
+      "view": "timeline",
+      "visibility": "visible"
+    },
+    "visibility": "visible"
+  }
+}

@@ -1,0 +1,44 @@
+id = "pressure"
+version = "0.1.0"
+synth_api = 1
+activation = "default_on"
+permissions = ["ui_slots"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "pressure"
+dialect = "pressure-state"
+dialect_version = 1
+schema_ref = "pressure-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "pressure-panel"
+sources = ["pressure"]
+
+[[views]]
+id = "pressure-pill"
+panel = "pressure-panel"
+density = "compact"
+primitive = "pill"
+
+[tool]
+name = "pressure_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "pressure-status-input"
+output_schema_ref = "pressure-status-output"
+
+[[tool.verbs]]
+id = "list"
+approval = "read"
+input_schema_ref = "pressure-list-input"
+output_schema_ref = "pressure-list-output"

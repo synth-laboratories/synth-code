@@ -1,0 +1,3 @@
+disallowed-types = [
+    { path = "serde_json::Value", reason = "Use a typed domain value and project it at the wire boundary." },
+]

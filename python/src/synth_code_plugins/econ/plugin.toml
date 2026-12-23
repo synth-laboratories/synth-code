@@ -1,0 +1,142 @@
+# Optional first-party Econ pack (`activation = "explicit"`).
+# Zero credentials are required to explore public results, bring a new question,
+# or resume a local session.
+#
+# Declared surfaces:
+# - Live studio views: econ-research, econ-proof-review, econ-learn-publish, econ-arrivals
+# - Workbench views (`views.toml`): research, proof_review, learn_publish, econ-pill
+# - Domain skills (`skills/*.md` & `skills/econ-*/SKILL.md`): 8 staged workflow guides
+
+id = "econ"
+version = "1.0.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "workspace_read"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "econ"
+dialect = "econ-research"
+dialect_version = 1
+schema_ref = "econ-dashboard"
+transport = "latest_value"
+bounds = {max_payload_bytes = 16384}
+
+[[sources]]
+id = "econ-workbench"
+dialect = "econ-state"
+dialect_version = 1
+schema_ref = "econ-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 65536}
+producer = "glyph"
+
+[[panels]]
+id = "econ-research-panel"
+sources = ["econ"]
+
+[[panels]]
+id = "econ-proof-panel"
+sources = ["econ"]
+
+[[panels]]
+id = "econ-learning-panel"
+sources = ["econ"]
+
+[[panels]]
+id = "econ-panel"
+sources = ["econ-workbench"]
+
+[[cursors]]
+id = "target"
+schema_ref = "target-key"
+
+[[views]]
+id = "econ-research"
+panel = "econ-research-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "econ-proof-review"
+panel = "econ-proof-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "econ-learn-publish"
+panel = "econ-learning-panel"
+density = "full"
+primitive = "table"
+
+[[views]]
+id = "econ-arrivals"
+panel = "econ-proof-panel"
+density = "full"
+primitive = "scatter"
+
+[[views]]
+id = "econ-pill"
+panel = "econ-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "research"
+emits = ["target"]
+panel = "econ-panel"
+density = "full"
+primitive = "card"
+
+[[views]]
+id = "proof_review"
+emits = ["target"]
+consumes = ["target"]
+panel = "econ-panel"
+density = "full"
+primitive = "card"
+
+[[views]]
+id = "learn_publish"
+consumes = ["target"]
+panel = "econ-panel"
+density = "full"
+primitive = "card"
+
+[tool]
+name = "econ_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "econ-status-input"
+output_schema_ref = "econ-status-output"
+
+[[tool.verbs]]
+id = "catalog"
+approval = "read"
+input_schema_ref = "econ-catalog-input"
+output_schema_ref = "econ-catalog-output"
+
+[[tool.verbs]]
+id = "explore"
+approval = "read"
+input_schema_ref = "econ-explore-input"
+output_schema_ref = "econ-explore-output"
+
+[[tool.verbs]]
+id = "intake"
+approval = "read"
+input_schema_ref = "econ-intake-input"
+output_schema_ref = "econ-intake-output"
+
+[[tool.verbs]]
+id = "resume"
+approval = "read"
+input_schema_ref = "econ-resume-input"
+output_schema_ref = "econ-resume-output"

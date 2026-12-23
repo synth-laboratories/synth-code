@@ -1,0 +1,45 @@
+[automaton]
+name = "turn"
+states = ["reserved", "running", "stopping", "finished"]
+initial = "reserved"
+allow_indefinite_states = ["reserved", "running"]
+
+# Observations supplied when evaluating an attempted transition.
+
+[[state]]
+name = "at"
+type = "counter"
+initial = 0
+
+[[state]]
+name = "deadline"
+type = "counter"
+initial = 0
+
+[[action]]
+name = "start"
+from = ["reserved"]
+to = "running"
+
+[[action]]
+name = "stop"
+from = ["running"]
+to = "stopping"
+
+[[action]]
+name = "finish"
+from = ["running", "stopping"]
+to = "finished"
+
+[[action]]
+name = "force_cancel"
+guard = "at >= deadline"
+kind = "internal"
+from = ["stopping"]
+to = "finished"
+
+# The actor supplies the policy deadline. This is the local-spec default.
+[[state_timeout]]
+state = "stopping"
+after_seconds = 5
+on_timeout = "force_cancel"

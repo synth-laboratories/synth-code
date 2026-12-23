@@ -1,0 +1,66 @@
+[automaton]
+name = "view_state"
+states = ["committed", "preview", "writing", "undoing"]
+initial = "committed"
+# Justification: neither the committed workspace nor a transaction-local
+# candidate owns a wall-clock timer. Dropping a transaction discards its candidate.
+allow_indefinite_states = ["committed", "preview", "writing", "undoing"]
+
+[[state]]
+name = "revision"
+type = "counter"
+initial = 0
+
+# The command supplies expected_revision. The store supplies undo_available.
+[[state]]
+name = "expected_revision"
+type = "counter"
+initial = 0
+
+[[state]]
+name = "undo_available"
+type = "counter"
+initial = 0
+
+[[action]]
+name = "observe"
+from = ["committed"]
+to = "committed"
+
+[[action]]
+name = "preview"
+from = ["committed"]
+guard = "expected_revision == revision"
+to = "preview"
+
+[[action]]
+name = "discard_preview"
+kind = "internal"
+from = ["preview"]
+to = "committed"
+
+[[action]]
+name = "stage_write"
+from = ["committed"]
+guard = "expected_revision == revision"
+to = "writing"
+
+[[action]]
+name = "commit_write"
+kind = "internal"
+from = ["writing"]
+to = "committed"
+effect = ["revision += 1"]
+
+[[action]]
+name = "stage_undo"
+from = ["committed"]
+guard = "expected_revision == revision && undo_available > 0"
+to = "undoing"
+
+[[action]]
+name = "commit_undo"
+kind = "internal"
+from = ["undoing"]
+to = "committed"
+effect = ["revision += 1"]

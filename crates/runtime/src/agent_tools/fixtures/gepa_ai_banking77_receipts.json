@@ -1,0 +1,3081 @@
+{
+ "dataset": {
+  "dataset": "https://huggingface.co/datasets/PolyAI/banking77",
+  "dataset_revision": "1846984189f2bc0ac51c6fc3a600fa9e1714e0c6",
+  "license": "CC-BY-4.0"
+ },
+ "heldout": {
+  "best_candidate_idx": 2,
+  "best_scores": {
+   "b77-test-1264": 1.0,
+   "b77-test-2141": 0.0,
+   "b77-test-24": 1.0,
+   "b77-test-2486": 1.0,
+   "b77-test-2955": 1.0,
+   "b77-test-297": 1.0,
+   "b77-test-525": 1.0
+  },
+  "origin": "runner",
+  "seed_scores": {
+   "b77-test-1264": 0.0,
+   "b77-test-2141": 0.0,
+   "b77-test-24": 1.0,
+   "b77-test-2486": 0.0,
+   "b77-test-2955": 0.0,
+   "b77-test-297": 0.0,
+   "b77-test-525": 0.0
+  },
+  "split": "final_test"
+ },
+ "receipts": [
+  {
+   "callback": "on_optimization_start",
+   "cursor": 0,
+   "dropped": [],
+   "event": {
+    "config": {
+     "perfect_score": 1.0,
+     "seed": 77,
+     "track_best_outputs": true
+    },
+    "seed_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation."
+    },
+    "trainset_size": 7,
+    "valset_size": 7
+   }
+  },
+  {
+   "callback": "on_valset_evaluated",
+   "cursor": 1,
+   "dropped": [],
+   "event": {
+    "average_score": 0.14285714285714285,
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation."
+    },
+    "candidate_idx": 0,
+    "is_best_program": true,
+    "iteration": 0,
+    "num_examples_evaluated": 7,
+    "outputs_by_val_id": null,
+    "parent_ids": [],
+    "scores_by_val_id": {
+     "0": 0.0,
+     "1": 0.0,
+     "2": 0.0,
+     "3": 0.0,
+     "4": 0.0,
+     "5": 1.0,
+     "6": 0.0
+    },
+    "total_valset_size": 7
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 2,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 0
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 3,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 1
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 4,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation."
+    },
+    "candidate_idx": 0,
+    "iteration": 1,
+    "score": 0.14285714285714285
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 5,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "minibatch_ids": [
+     3,
+     5,
+     0
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 6,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 0,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-9598",
+     "b77-train-128",
+     "b77-train-1722"
+    ],
+    "is_seed_candidate": true,
+    "iteration": 1,
+    "parent_ids": []
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 7,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 0,
+    "has_trajectories": true,
+    "is_seed_candidate": true,
+    "iteration": 1,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-1722"
+     }
+    ],
+    "parent_ids": [],
+    "scores": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "pin_blocked",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 8,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 190,
+    "metric_calls_used": 10
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 9,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 0,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected card_about_to_expire",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Is it possible to track the card you sent me?"
+      },
+      {
+       "Feedback": "expected pin_blocked",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How do I unblock my PIN?"
+      }
+     ]
+    },
+    "iteration": 1,
+    "iteration_id": "bde1aebd"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 10,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 1,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation."
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected card_about_to_expire",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Is it possible to track the card you sent me?"
+      },
+      {
+       "Feedback": "expected pin_blocked",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How do I unblock my PIN?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 11,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected card_about_to_expire\n\n\n\n# Example 2\n## Inputs\nIs it possible to track the card you sent me?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow do I unblock my PIN?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected pin_blocked\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "1-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected card_about_to_expire\n\n\n\n# Example 2\n## Inputs\nIs it possible to track the card you sent me?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow do I unblock my PIN?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected pin_blocked\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 12,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-9598",
+     "b77-train-128",
+     "b77-train-1722"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 1,
+    "parent_ids": [
+     0
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 13,
+   "dropped": [],
+   "event": {
+    "candidate_idx": null,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 1,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722"
+     }
+    ],
+    "parent_ids": [
+     0
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "pin_blocked",
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 14,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 187,
+    "metric_calls_used": 13
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 15,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "metric_calls_delta": 7,
+    "metric_calls_remaining": 180,
+    "metric_calls_used": 20
+   }
+  },
+  {
+   "callback": "on_pareto_front_updated",
+   "cursor": 16,
+   "dropped": [],
+   "event": {
+    "displaced_candidates": [],
+    "iteration": 1,
+    "new_front": [
+     0,
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_valset_evaluated",
+   "cursor": 17,
+   "dropped": [],
+   "event": {
+    "average_score": 0.42857142857142855,
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked"
+    },
+    "candidate_idx": 1,
+    "is_best_program": true,
+    "iteration": 1,
+    "num_examples_evaluated": 7,
+    "outputs_by_val_id": {
+     "0": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-1057"
+     },
+     "1": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-6912"
+     },
+     "2": {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9539"
+     },
+     "3": {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1774"
+     },
+     "4": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-4048"
+     },
+     "5": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-97"
+     },
+     "6": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-8113"
+     }
+    },
+    "parent_ids": [
+     0
+    ],
+    "scores_by_val_id": {
+     "0": 0.0,
+     "1": 0.0,
+     "2": 1.0,
+     "3": 1.0,
+     "4": 0.0,
+     "5": 1.0,
+     "6": 0.0
+    },
+    "total_valset_size": 7
+   }
+  },
+  {
+   "callback": "on_candidate_accepted",
+   "cursor": 18,
+   "dropped": [],
+   "event": {
+    "iteration": 1,
+    "new_candidate_idx": 1,
+    "new_score": 3.0,
+    "parent_ids": [
+     0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 19,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 1,
+    "proposal_accepted": true
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 20,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 1
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 21,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 2
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 22,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked"
+    },
+    "candidate_idx": 1,
+    "iteration": 2,
+    "score": 0.42857142857142855
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 23,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "minibatch_ids": [
+     4,
+     1,
+     6
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 24,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 1,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-4059",
+     "b77-train-8111",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 2,
+    "parent_ids": [
+     0
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 25,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 1,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 2,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-4059"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-8111"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-1100"
+     }
+    ],
+    "parent_ids": [
+     0
+    ],
+    "scores": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "trajectories": [
+     {
+      "label": "get_physical_card",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-4059",
+      "text": "Where is my pin? I don't have it yet"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 26,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 177,
+    "metric_calls_used": 23
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 27,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 1,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected get_physical_card",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Where is my pin? I don't have it yet"
+      },
+      {
+       "Feedback": "expected order_physical_card",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How to order my card?"
+      },
+      {
+       "Feedback": "expected card_delivery_estimate",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    },
+    "iteration": 2,
+    "iteration_id": "4d738aa1"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 28,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 2,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked"
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected get_physical_card",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Where is my pin? I don't have it yet"
+      },
+      {
+       "Feedback": "expected order_physical_card",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How to order my card?"
+      },
+      {
+       "Feedback": "expected card_delivery_estimate",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 29,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nWhere is my pin? I don't have it yet\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected get_physical_card\n\n\n\n# Example 2\n## Inputs\nHow to order my card?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected order_physical_card\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected card_delivery_estimate\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "2-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nWhere is my pin? I don't have it yet\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected get_physical_card\n\n\n\n# Example 2\n## Inputs\nHow to order my card?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected order_physical_card\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\nexpected card_delivery_estimate\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 30,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-4059",
+     "b77-train-8111",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 2,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 31,
+   "dropped": [],
+   "event": {
+    "candidate_idx": null,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 2,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059"
+     },
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "get_physical_card",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059",
+      "text": "Where is my pin? I don't have it yet"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 32,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 174,
+    "metric_calls_used": 26
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 33,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "metric_calls_delta": 7,
+    "metric_calls_remaining": 167,
+    "metric_calls_used": 33
+   }
+  },
+  {
+   "callback": "on_pareto_front_updated",
+   "cursor": 34,
+   "dropped": [],
+   "event": {
+    "displaced_candidates": [],
+    "iteration": 2,
+    "new_front": [
+     0,
+     1,
+     2
+    ]
+   }
+  },
+  {
+   "callback": "on_valset_evaluated",
+   "cursor": 35,
+   "dropped": [],
+   "event": {
+    "average_score": 0.8571428571428571,
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "is_best_program": true,
+    "iteration": 2,
+    "num_examples_evaluated": 7,
+    "outputs_by_val_id": {
+     "0": {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1057"
+     },
+     "1": {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6912"
+     },
+     "2": {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9539"
+     },
+     "3": {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1774"
+     },
+     "4": {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4048"
+     },
+     "5": {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-97"
+     },
+     "6": {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8113"
+     }
+    },
+    "parent_ids": [
+     1
+    ],
+    "scores_by_val_id": {
+     "0": 1.0,
+     "1": 0.0,
+     "2": 1.0,
+     "3": 1.0,
+     "4": 1.0,
+     "5": 1.0,
+     "6": 1.0
+    },
+    "total_valset_size": 7
+   }
+  },
+  {
+   "callback": "on_candidate_accepted",
+   "cursor": 36,
+   "dropped": [],
+   "event": {
+    "iteration": 2,
+    "new_candidate_idx": 2,
+    "new_score": 3.0,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 37,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 2,
+    "proposal_accepted": true
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 38,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 2
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 39,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 3
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 40,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 3,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 41,
+   "dropped": [],
+   "event": {
+    "iteration": 3,
+    "minibatch_ids": [
+     2,
+     2,
+     6
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 42,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-6938",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 3,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 43,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 3,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 44,
+   "dropped": [],
+   "event": {
+    "iteration": 3,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 164,
+    "metric_calls_used": 36
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 45,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    },
+    "iteration": 3,
+    "iteration_id": "2fb96168"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 46,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 3,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 47,
+   "dropped": [],
+   "event": {
+    "iteration": 3,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "3-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: card, pin\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: card, pin"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: card, pin\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 48,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-6938",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 3,
+    "parent_ids": [
+     2
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 49,
+   "dropped": [],
+   "event": {
+    "candidate_idx": null,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 3,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     }
+    ],
+    "parent_ids": [
+     2
+    ],
+    "scores": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 50,
+   "dropped": [],
+   "event": {
+    "iteration": 3,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 161,
+    "metric_calls_used": 39
+   }
+  },
+  {
+   "callback": "on_candidate_rejected",
+   "cursor": 51,
+   "dropped": [],
+   "event": {
+    "iteration": 3,
+    "new_score": 1.0,
+    "old_score": 1.0,
+    "reason": "New subsample score 1.0 not better than old score 1.0"
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 52,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 3,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 53,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 3
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 54,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 4
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 55,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 4,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 56,
+   "dropped": [],
+   "event": {
+    "iteration": 4,
+    "minibatch_ids": [
+     2,
+     3,
+     6
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 57,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-9598",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 4,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 58,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 4,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     0.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 59,
+   "dropped": [],
+   "event": {
+    "iteration": 4,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 158,
+    "metric_calls_used": 42
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 60,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_about_to_expire",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    },
+    "iteration": 4,
+    "iteration_id": "982618e6"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 61,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 4,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_about_to_expire",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 62,
+   "dropped": [],
+   "event": {
+    "iteration": 4,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_about_to_expire\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "4-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- refund_request: refund\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- refund_request: refund"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_about_to_expire\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- refund_request: refund\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 63,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-9598",
+     "b77-train-1100"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 4,
+    "parent_ids": [
+     2
+    ]
+   }
+  },
+  {
+   "callback": "on_error",
+   "cursor": 64,
+   "dropped": [],
+   "event": {
+    "exception": {
+     "message": "rule names non-canonical label 'refund_request'",
+     "type": "InvalidCandidate"
+    },
+    "iteration": 4,
+    "will_continue": true
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 65,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 4,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 66,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 4
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 67,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 5
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 68,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 5,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 69,
+   "dropped": [],
+   "event": {
+    "iteration": 5,
+    "minibatch_ids": [
+     0,
+     5,
+     1
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 70,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-1722",
+     "b77-train-128",
+     "b77-train-8111"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 5,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 71,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 5,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "pin_blocked",
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 72,
+   "dropped": [],
+   "event": {
+    "iteration": 5,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 155,
+    "metric_calls_used": 45
+   }
+  },
+  {
+   "callback": "on_evaluation_skipped",
+   "cursor": 73,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "is_seed_candidate": false,
+    "iteration": 5,
+    "reason": "all_scores_perfect",
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 74,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 5,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 75,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 5
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 76,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 6
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 77,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 6,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 78,
+   "dropped": [],
+   "event": {
+    "iteration": 6,
+    "minibatch_ids": [
+     4,
+     4,
+     1
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 79,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-4059",
+     "b77-train-4059",
+     "b77-train-8111"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 6,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 80,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 6,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059"
+     },
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "get_physical_card",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059",
+      "text": "Where is my pin? I don't have it yet"
+     },
+     {
+      "label": "get_physical_card",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059",
+      "text": "Where is my pin? I don't have it yet"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 81,
+   "dropped": [],
+   "event": {
+    "iteration": 6,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 152,
+    "metric_calls_used": 48
+   }
+  },
+  {
+   "callback": "on_evaluation_skipped",
+   "cursor": 82,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "is_seed_candidate": false,
+    "iteration": 6,
+    "reason": "all_scores_perfect",
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 83,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 6,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 84,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 6
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 85,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 7
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 86,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 7,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 87,
+   "dropped": [],
+   "event": {
+    "iteration": 7,
+    "minibatch_ids": [
+     2,
+     5,
+     0
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 88,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-128",
+     "b77-train-1722"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 7,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 89,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 7,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     0.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "pin_blocked",
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 90,
+   "dropped": [],
+   "event": {
+    "iteration": 7,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 149,
+    "metric_calls_used": 51
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 91,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Is it possible to track the card you sent me?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "pin_blocked",
+       "Inputs": "How do I unblock my PIN?"
+      }
+     ]
+    },
+    "iteration": 7,
+    "iteration_id": "52c0a716"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 92,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 7,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_arrival",
+       "Inputs": "Is it possible to track the card you sent me?"
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "pin_blocked",
+       "Inputs": "How do I unblock my PIN?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 93,
+   "dropped": [],
+   "event": {
+    "iteration": 7,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nIs it possible to track the card you sent me?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow do I unblock my PIN?\n\n## Generated Outputs\npin_blocked\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "7-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n\n# Example 2\n## Inputs\nIs it possible to track the card you sent me?\n\n## Generated Outputs\ncard_arrival\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nHow do I unblock my PIN?\n\n## Generated Outputs\npin_blocked\n\n## Feedback\ncorrect\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 94,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-6938",
+     "b77-train-128",
+     "b77-train-1722"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 7,
+    "parent_ids": [
+     2
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 95,
+   "dropped": [],
+   "event": {
+    "candidate_idx": null,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 7,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722"
+     }
+    ],
+    "parent_ids": [
+     2
+    ],
+    "scores": [
+     0.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "pin_blocked",
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 96,
+   "dropped": [],
+   "event": {
+    "iteration": 7,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 146,
+    "metric_calls_used": 54
+   }
+  },
+  {
+   "callback": "on_candidate_rejected",
+   "cursor": 97,
+   "dropped": [],
+   "event": {
+    "iteration": 7,
+    "new_score": 2.0,
+    "old_score": 2.0,
+    "reason": "New subsample score 2.0 not better than old score 2.0"
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 98,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 7,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 99,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 7
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 100,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 8
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 101,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 8,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 102,
+   "dropped": [],
+   "event": {
+    "iteration": 8,
+    "minibatch_ids": [
+     3,
+     4,
+     1
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 103,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-9598",
+     "b77-train-4059",
+     "b77-train-8111"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 8,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 104,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 8,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059"
+     },
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "get_physical_card",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-4059",
+      "text": "Where is my pin? I don't have it yet"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 105,
+   "dropped": [],
+   "event": {
+    "iteration": 8,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 143,
+    "metric_calls_used": 57
+   }
+  },
+  {
+   "callback": "on_evaluation_skipped",
+   "cursor": 106,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "is_seed_candidate": false,
+    "iteration": 8,
+    "reason": "all_scores_perfect",
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 107,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 8,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 108,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 8
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 109,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 9
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 110,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 9,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 111,
+   "dropped": [],
+   "event": {
+    "iteration": 9,
+    "minibatch_ids": [
+     6,
+     6,
+     1
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 112,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-1100",
+     "b77-train-1100",
+     "b77-train-8111"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 9,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 113,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 9,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     },
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     },
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 114,
+   "dropped": [],
+   "event": {
+    "iteration": 9,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 140,
+    "metric_calls_used": 60
+   }
+  },
+  {
+   "callback": "on_evaluation_skipped",
+   "cursor": 115,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "is_seed_candidate": false,
+    "iteration": 9,
+    "reason": "all_scores_perfect",
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 116,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 9,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 117,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 9
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 118,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 10
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 119,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 10,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 120,
+   "dropped": [],
+   "event": {
+    "iteration": 10,
+    "minibatch_ids": [
+     1,
+     5,
+     0
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 121,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-8111",
+     "b77-train-128",
+     "b77-train-1722"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 10,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 122,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 10,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111"
+     },
+     {
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128"
+     },
+     {
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "trajectories": [
+     {
+      "label": "order_physical_card",
+      "prediction": "order_physical_card",
+      "row_id": "b77-train-8111",
+      "text": "How to order my card?"
+     },
+     {
+      "label": "card_arrival",
+      "prediction": "card_arrival",
+      "row_id": "b77-train-128",
+      "text": "Is it possible to track the card you sent me?"
+     },
+     {
+      "label": "pin_blocked",
+      "prediction": "pin_blocked",
+      "row_id": "b77-train-1722",
+      "text": "How do I unblock my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 123,
+   "dropped": [],
+   "event": {
+    "iteration": 10,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 137,
+    "metric_calls_used": 63
+   }
+  },
+  {
+   "callback": "on_evaluation_skipped",
+   "cursor": 124,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "is_seed_candidate": false,
+    "iteration": 10,
+    "reason": "all_scores_perfect",
+    "scores": [
+     1.0,
+     1.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 125,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 10,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_state_saved",
+   "cursor": 126,
+   "dropped": [
+    "run_dir"
+   ],
+   "event": {
+    "iteration": 10
+   }
+  },
+  {
+   "callback": "on_iteration_start",
+   "cursor": 127,
+   "dropped": [
+    "state",
+    "trainset_loader"
+   ],
+   "event": {
+    "iteration": 11
+   }
+  },
+  {
+   "callback": "on_candidate_selected",
+   "cursor": 128,
+   "dropped": [],
+   "event": {
+    "candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "candidate_idx": 2,
+    "iteration": 11,
+    "score": 0.8571428571428571
+   }
+  },
+  {
+   "callback": "on_minibatch_sampled",
+   "cursor": 129,
+   "dropped": [],
+   "event": {
+    "iteration": 11,
+    "minibatch_ids": [
+     3,
+     6,
+     2
+    ],
+    "trainset_size": 7
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 130,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": 2,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-9598",
+     "b77-train-1100",
+     "b77-train-6938"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 11,
+    "parent_ids": [
+     1
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 131,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 11,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     }
+    ],
+    "parent_ids": [
+     1
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     0.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     },
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 132,
+   "dropped": [],
+   "event": {
+    "iteration": 11,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 134,
+    "metric_calls_used": 66
+   }
+  },
+  {
+   "callback": "on_reflective_dataset_built",
+   "cursor": 133,
+   "dropped": [],
+   "event": {
+    "candidate_idx": 2,
+    "components": [
+     "system_prompt"
+    ],
+    "dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_about_to_expire",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      },
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      }
+     ]
+    },
+    "iteration": 11,
+    "iteration_id": "e05f3cb4"
+   }
+  },
+  {
+   "callback": "on_proposal_start",
+   "cursor": 134,
+   "dropped": [],
+   "event": {
+    "components": [
+     "system_prompt"
+    ],
+    "iteration": 11,
+    "parent_candidate": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect"
+    },
+    "reflective_dataset": {
+     "system_prompt": [
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_about_to_expire",
+       "Inputs": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+      },
+      {
+       "Feedback": "correct",
+       "Generated Outputs": "card_delivery_estimate",
+       "Inputs": "How long does it take for a card to arrive?"
+      },
+      {
+       "Feedback": "expected change_pin",
+       "Generated Outputs": "get_physical_card",
+       "Inputs": "Can you tell me where can change my PIN?"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "callback": "on_proposal_end",
+   "cursor": 135,
+   "dropped": [],
+   "event": {
+    "iteration": 11,
+    "metadata": {
+     "prompt:system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_about_to_expire\n\n## Feedback\ncorrect\n\n\n\n# Example 2\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks.",
+     "proposal_id": "11-0",
+     "raw_lm_output:system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin\n```"
+    },
+    "new_instructions": {
+     "system_prompt": "Classify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin"
+    },
+    "prompts": {
+     "system_prompt": "I provided an assistant with the following instructions to perform a task for me:\n```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n```\n\nThe following are examples of different task inputs provided to the assistant along with the assistant's response for each of them, and some feedback on how the assistant's response could be better:\n```\n# Example 1\n## Inputs\nI want to get a new card before my current one expires, how much will it cost me and how long will it take to get here.\n\n## Generated Outputs\ncard_about_to_expire\n\n## Feedback\ncorrect\n\n\n\n# Example 2\n## Inputs\nHow long does it take for a card to arrive?\n\n## Generated Outputs\ncard_delivery_estimate\n\n## Feedback\ncorrect\n\n\n\n# Example 3\n## Inputs\nCan you tell me where can change my PIN?\n\n## Generated Outputs\nget_physical_card\n\n## Feedback\nexpected change_pin\n\n\n```\n\nYour task is to write a new instruction for the assistant.\n\nRead the inputs carefully and identify the input format and infer detailed task description about the task I wish to solve with the assistant.\n\nRead all the assistant responses and the corresponding feedback. Identify all niche and domain specific factual information about the task and include it in the instruction, as a lot of it may not be available to the assistant in the future. The assistant may have utilized a generalizable strategy to solve the task, if so, include that in the instruction as well.\n\nProvide the new instructions within ``` blocks."
+    },
+    "raw_lm_outputs": {
+     "system_prompt": "```\nClassify the customer's primary intent. Return exactly one canonical Banking77 label from the provided list, with no explanation.\n- card_about_to_expire: expire\n- pin_blocked: unblock, wrong pin, blocked\n- get_physical_card: my pin, pin number, card pin\n- order_physical_card: order, actual card, physical card\n- card_delivery_estimate: how long, expect\n- change_pin: change my pin\n```"
+    }
+   }
+  },
+  {
+   "callback": "on_evaluation_start",
+   "cursor": 136,
+   "dropped": [],
+   "event": {
+    "batch_size": 3,
+    "candidate_idx": null,
+    "capture_traces": true,
+    "inputs": [
+     "b77-train-9598",
+     "b77-train-1100",
+     "b77-train-6938"
+    ],
+    "is_seed_candidate": false,
+    "iteration": 11,
+    "parent_ids": [
+     2
+    ]
+   }
+  },
+  {
+   "callback": "on_evaluation_end",
+   "cursor": 137,
+   "dropped": [],
+   "event": {
+    "candidate_idx": null,
+    "has_trajectories": true,
+    "is_seed_candidate": false,
+    "iteration": 11,
+    "objective_scores": null,
+    "outputs": [
+     {
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598"
+     },
+     {
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100"
+     },
+     {
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938"
+     }
+    ],
+    "parent_ids": [
+     2
+    ],
+    "scores": [
+     1.0,
+     1.0,
+     0.0
+    ],
+    "trajectories": [
+     {
+      "label": "card_about_to_expire",
+      "prediction": "card_about_to_expire",
+      "row_id": "b77-train-9598",
+      "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+     },
+     {
+      "label": "card_delivery_estimate",
+      "prediction": "card_delivery_estimate",
+      "row_id": "b77-train-1100",
+      "text": "How long does it take for a card to arrive?"
+     },
+     {
+      "label": "change_pin",
+      "prediction": "get_physical_card",
+      "row_id": "b77-train-6938",
+      "text": "Can you tell me where can change my PIN?"
+     }
+    ]
+   }
+  },
+  {
+   "callback": "on_budget_updated",
+   "cursor": 138,
+   "dropped": [],
+   "event": {
+    "iteration": 11,
+    "metric_calls_delta": 3,
+    "metric_calls_remaining": 131,
+    "metric_calls_used": 69
+   }
+  },
+  {
+   "callback": "on_candidate_rejected",
+   "cursor": 139,
+   "dropped": [],
+   "event": {
+    "iteration": 11,
+    "new_score": 2.0,
+    "old_score": 2.0,
+    "reason": "New subsample score 2.0 not better than old score 2.0"
+   }
+  },
+  {
+   "callback": "on_iteration_end",
+   "cursor": 140,
+   "dropped": [
+    "state"
+   ],
+   "event": {
+    "iteration": 11,
+    "proposal_accepted": false
+   }
+  },
+  {
+   "callback": "on_optimization_end",
+   "cursor": 141,
+   "dropped": [
+    "final_state"
+   ],
+   "event": {
+    "best_candidate_idx": 2,
+    "total_iterations": 10,
+    "total_metric_calls": 69
+   }
+  }
+ ],
+ "recording": {
+  "engine": "real upstream gepa.optimize",
+  "evaluator": "scripted keyword classifier (offline, no model calls)",
+  "invalid_control": "proposal 4 names a non-card7 label; evaluator refuses",
+  "lever": "system_prompt",
+  "proposer": "scripted reflection LM (offline, no model calls)",
+  "rejected_control": "proposal 3 adds a rule that does not improve the reflection minibatch (a tie; upstream requires strict improvement)",
+  "seed": 77
+ },
+ "schema": "synth-code.gepa-ai-callback-receipts.v1",
+ "splits": {
+  "final_test": {
+   "b77-test-1264": {
+    "label": "get_physical_card",
+    "source_index": 1264,
+    "text": "Please help in finding my card PIN, thank you!"
+   },
+   "b77-test-2141": {
+    "label": "change_pin",
+    "source_index": 2141,
+    "text": "I am travelling for two more weeks but really need to change my PIN asap. What do I do?"
+   },
+   "b77-test-24": {
+    "label": "card_arrival",
+    "source_index": 24,
+    "text": "My card has not arrived yet, where is it?"
+   },
+   "b77-test-2486": {
+    "label": "order_physical_card",
+    "source_index": 2486,
+    "text": "Send me a physical card"
+   },
+   "b77-test-2955": {
+    "label": "card_about_to_expire",
+    "source_index": 2955,
+    "text": "What would the price be for an expired card replacement and how long will it take me to get it?"
+   },
+   "b77-test-297": {
+    "label": "card_delivery_estimate",
+    "source_index": 297,
+    "text": "When should I expect my card?"
+   },
+   "b77-test-525": {
+    "label": "pin_blocked",
+    "source_index": 525,
+    "text": "I used the wrong ping too many times and now the account is blocked. How do I unblock?"
+   }
+  },
+  "train_reflect": {
+   "b77-train-1100": {
+    "label": "card_delivery_estimate",
+    "source_index": 1100,
+    "text": "How long does it take for a card to arrive?"
+   },
+   "b77-train-128": {
+    "label": "card_arrival",
+    "source_index": 128,
+    "text": "Is it possible to track the card you sent me?"
+   },
+   "b77-train-1722": {
+    "label": "pin_blocked",
+    "source_index": 1722,
+    "text": "How do I unblock my PIN?"
+   },
+   "b77-train-4059": {
+    "label": "get_physical_card",
+    "source_index": 4059,
+    "text": "Where is my pin? I don't have it yet"
+   },
+   "b77-train-6938": {
+    "label": "change_pin",
+    "source_index": 6938,
+    "text": "Can you tell me where can change my PIN?"
+   },
+   "b77-train-8111": {
+    "label": "order_physical_card",
+    "source_index": 8111,
+    "text": "How to order my card?"
+   },
+   "b77-train-9598": {
+    "label": "card_about_to_expire",
+    "source_index": 9598,
+    "text": "I want to get a new card before my current one expires, how much will it cost me and how long will it take to get here."
+   }
+  },
+  "val_pareto": {
+   "b77-train-1057": {
+    "label": "card_delivery_estimate",
+    "source_index": 1057,
+    "text": "How long will it take my card to get here?"
+   },
+   "b77-train-1774": {
+    "label": "pin_blocked",
+    "source_index": 1774,
+    "text": "How do I unlock my account after typing in the wrong PIN too many times?"
+   },
+   "b77-train-4048": {
+    "label": "get_physical_card",
+    "source_index": 4048,
+    "text": "What's my pin number?"
+   },
+   "b77-train-6912": {
+    "label": "change_pin",
+    "source_index": 6912,
+    "text": "Do I need to go to an office to change my pin?"
+   },
+   "b77-train-8113": {
+    "label": "order_physical_card",
+    "source_index": 8113,
+    "text": "How much for an actual card?"
+   },
+   "b77-train-9539": {
+    "label": "card_about_to_expire",
+    "source_index": 9539,
+    "text": "After my card expires what should I do?"
+   },
+   "b77-train-97": {
+    "label": "card_arrival",
+    "source_index": 97,
+    "text": "Is there a reason my new card hasn't arrived?"
+   }
+  }
+ },
+ "upstream": {
+  "commit": "3f160c295000dd31db3d438c3d17553c23cc5f81",
+  "package": "gepa",
+  "source": "https://github.com/gepa-ai/gepa.git",
+  "version": "0.1.4"
+ }
+}

@@ -1,0 +1,50 @@
+id = "dspy"
+version = "1.1.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots", "subprocess"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "dspy"
+dialect = "dspy-state"
+dialect_version = 1
+schema_ref = "dspy-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+producer = "glyph"
+
+[[panels]]
+id = "dspy-panel"
+sources = ["dspy"]
+
+[[cursors]]
+id = "trial"
+schema_ref = "trial-key"
+
+[[views]]
+id = "dspy-pill"
+panel = "dspy-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "dspy-compile"
+emits = ["trial"]
+panel = "dspy-panel"
+density = "full"
+primitive = "card"
+
+[tool]
+name = "dspy_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "dspy-status-input"
+output_schema_ref = "dspy-status-output"

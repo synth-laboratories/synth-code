@@ -1,0 +1,52 @@
+id = "jobs"
+version = "1.1.0"
+synth_api = 1
+activation = "explicit"
+permissions = ["ui_slots"]
+
+[entrypoints]
+skill = "skill"
+context = "context"
+renderer = "present"
+tool = "manage"
+
+[[sources]]
+id = "jobs"
+dialect = "jobs-state"
+dialect_version = 2
+schema_ref = "jobs-state-v2"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[sources]]
+id = "jobs-v1"
+dialect = "jobs-state"
+dialect_version = 1
+schema_ref = "jobs-state"
+transport = "latest_value"
+bounds = {max_payload_bytes = 32768}
+
+[[panels]]
+id = "jobs-panel"
+sources = ["jobs", "jobs-v1"]
+
+[[views]]
+id = "jobs-pill"
+panel = "jobs-panel"
+density = "compact"
+primitive = "pill"
+
+[[views]]
+id = "jobs-status"
+panel = "jobs-panel"
+density = "full"
+primitive = "card"
+
+[tool]
+name = "jobs_manage"
+
+[[tool.verbs]]
+id = "status"
+approval = "read"
+input_schema_ref = "jobs-status-input"
+output_schema_ref = "jobs-status-output"

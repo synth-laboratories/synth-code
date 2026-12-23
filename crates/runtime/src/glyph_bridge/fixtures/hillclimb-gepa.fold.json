@@ -1,0 +1,300 @@
+{
+ "aggregate": {
+  "coverage": {
+   "ended": 3,
+   "judged": 2,
+   "means": {
+    "score": 0.375
+   },
+   "planned": 3,
+   "queued": 0,
+   "running": 0,
+   "termination": {
+    "completed": 2,
+    "error": 1
+   },
+   "unavailable": {
+    "no_judgment:error": 1
+   }
+  },
+  "id": "0b393cd5-c500-5730-ab73-64d7df4b2b19",
+  "metric": "coverage.v1",
+  "population": [
+   "34037158-e0e3-550b-b6b4-f45bd7e800ed",
+   "9726a67a-1202-5cd9-b704-708b2bfb9c6c",
+   "d9b670cb-7166-51fc-844f-b6b97260017f"
+  ],
+  "watermark": 18
+ },
+ "board": {
+  "ended": 3,
+  "judged": 2,
+  "means": {
+   "score": 0.375
+  },
+  "planned": 3,
+  "queued": 0,
+  "running": 0,
+  "termination": {
+   "completed": 2,
+   "error": 1
+  },
+  "unavailable": {
+   "no_judgment:error": 1
+  }
+ },
+ "claims": [],
+ "extensions": [
+  {
+   "body": {
+    "best_score": null,
+    "cursor": 0,
+    "lifecycle": "running"
+   },
+   "cause": null,
+   "delivery": "authoritative",
+   "epoch": "64886276-a08e-4057-9ed8-89222f6d457e",
+   "event_id": "11d0b386-2696-44d4-9b7a-dc43faf9a4dc",
+   "kind": "hillclimb:progress",
+   "producer_id": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "run_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+   "schema": "synth.trace-stream-event.v2",
+   "seq": 1,
+   "subject": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+  },
+  {
+   "body": {
+    "best_score": 0.5,
+    "cursor": 3,
+    "lifecycle": "completed"
+   },
+   "cause": null,
+   "delivery": "authoritative",
+   "epoch": "64886276-a08e-4057-9ed8-89222f6d457e",
+   "event_id": "72df9eb1-9697-4341-8003-f75e1cb4e098",
+   "kind": "hillclimb:progress",
+   "producer_id": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "run_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+   "schema": "synth.trace-stream-event.v2",
+   "seq": 16,
+   "subject": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+  }
+ ],
+ "records": {
+  "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": {
+   "body": {
+    "target": "craftax",
+    "workload": "gepa"
+   },
+   "execution": null,
+   "finality": "sealed",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "run",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "1283302f-072a-55db-b2c3-18f5586469c4": {
+   "body": {
+    "request": "34037158-e0e3-550b-b6b4-f45bd7e800ed"
+   },
+   "execution": "ended",
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "attempt",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": "completed",
+   "waiting_on": null
+  },
+  "286ee9b6-3b01-5418-9bf0-105504601a7f": {
+   "body": {
+    "attempt": "43edfcc8-ed49-51e4-8cbd-050bbe546556",
+    "value": {
+     "kind": "measured",
+     "unit": "score",
+     "value": 0.25
+    }
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "judgment",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "34037158-e0e3-550b-b6b4-f45bd7e800ed": {
+   "body": {
+    "operation": "expand",
+    "policy": null
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "request",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "4347f3b3-9e8e-580b-9b85-06e320192d17": {
+   "body": {
+    "name": "reward",
+    "subject_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    "value": {
+     "kind": "measured",
+     "unit": "reward",
+     "value": 2.0
+    }
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "measurement",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "43edfcc8-ed49-51e4-8cbd-050bbe546556": {
+   "body": {
+    "request": "d9b670cb-7166-51fc-844f-b6b97260017f"
+   },
+   "execution": "ended",
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "attempt",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": "completed",
+   "waiting_on": null
+  },
+  "556b5fd4-8de9-5e57-90ac-93e13c997564": {
+   "body": {
+    "name": "reward",
+    "subject_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    "value": {
+     "kind": "measured",
+     "unit": "reward",
+     "value": 1.0
+    }
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "measurement",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "91218b76-7dd8-5f9f-886d-266cd0e96c9f": {
+   "body": {
+    "name": "reward",
+    "subject_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    "value": {
+     "kind": "measured",
+     "unit": "reward",
+     "value": 0.0
+    }
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "measurement",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "9726a67a-1202-5cd9-b704-708b2bfb9c6c": {
+   "body": {
+    "operation": "expand",
+    "policy": null
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "request",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "c5802cae-f7a2-5bcc-9e05-84a7d87194fd": {
+   "body": {
+    "attempt": "1283302f-072a-55db-b2c3-18f5586469c4",
+    "value": {
+     "kind": "measured",
+     "unit": "score",
+     "value": 0.5
+    }
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "judgment",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  },
+  "d3ebf4db-1153-5538-bcaf-13e27b331216": {
+   "body": {
+    "request": "9726a67a-1202-5cd9-b704-708b2bfb9c6c"
+   },
+   "execution": "ended",
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "attempt",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": "error",
+   "waiting_on": null
+  },
+  "d9b670cb-7166-51fc-844f-b6b97260017f": {
+   "body": {
+    "operation": "expand",
+    "policy": null
+   },
+   "execution": null,
+   "finality": "provisional",
+   "incarnation": [
+    "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+    "64886276-a08e-4057-9ed8-89222f6d457e"
+   ],
+   "kind": "request",
+   "owner": "6558be20-f5e7-4503-93d2-1bd2968afa0c",
+   "termination": null,
+   "waiting_on": null
+  }
+ },
+ "run_id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+ "schema": "synth.glyph.fold.v1",
+ "watermark": 18
+}

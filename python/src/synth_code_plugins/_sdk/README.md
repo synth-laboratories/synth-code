@@ -1,0 +1,18 @@
+# Engine-v2 fixture plugin SDK
+
+The SDK implements the fixture boundary from the engine's plugin architecture and visual engine specifications. The host supplies TOML text, a catalog of JSON Schema Draft 2020-12 objects, and explicit Python callback bindings. It can exercise a plugin without a daemon or a terminal. The SDK is an in-process fixture host with trusted callbacks.
+
+- Call `PluginRegistry({"job": 1}).register(toml, schemas, entrypoints)` to validate a fixture. Unknown TOML fields, dialects, versions, schemas, and callback names produce `ContractError.refusal`. Source, panel, view and cursor IDs are scoped by plugin ID.
+- Mount the plugin with explicit permission grants and activate it with its declared trigger. Skills and context are absent while inactive. The context callback returns a typed health report and a summary of at most 512 characters after sanitization.
+- Push facts, frames, and health through the registered source. A fixture retains the latest fact across its own mount cycle. A latest-value frame replaces its predecessor at a strictly increasing sequence. An offset-append frame contains a nonempty `text` field and starts at exactly the next UTF-8 byte offset. The bounded tail exposes its retained start and the next expected offset. Invalid updates leave prior data and offsets intact and mark the affected source as errored. Explicit connected health clears a recovered source's refusal.
+- Views declare a panel, primitive, density, and typed cursor inputs and outputs. A renderer receives only that view's bound sources and consumed cursor values. The returned abstract lines contain no terminal control sequences. Source health is available alongside the lines for the host to render.
+- The tool callback receives a declared verb and schema-validated JSON arguments. Mutating and paid verbs require the corresponding approval. Tool receipts carry schema-checked results and an optional typed pin that joins a view to one of its bound sources.
+- Use `compliance.check_render` for exact null, zero, health, and hostile-text witnesses, and `compliance.check_isolation` to prove a fault leaves another surface usable. The SDK fixture tests (`test_plugin_sdk.py`) exercise a complete bundle.
+
+The engine owns durable source storage, transport, and workspace view state in later implementation steps. This fixture maintains projections only within its registry instance.
+
+For paint, call `plugin.render(view_id)` and consume `CallbackState.latest`. Read `pending` to distinguish a refresh in progress from a settled result, and `refresh_refusal` to distinguish temporary dispatch pressure from a callback fault. The same input revision reuses its last result, including a refusal. A host can call `plugin.context(turn_revision)` to start or collect a bounded context refresh. Use `await_render` and `await_context` in fixture assertions outside paint.
+
+Bind read-only renderer and context functions that are importable by a Python spawn worker. The registry holds at most four callback workers, with at most two per plugin and one per surface. It enforces deadlines and an output byte budget, samples worker resident memory on macOS and Linux, and kills and reaps workers after timeout or explicit cancellation. Close the registry when the fixture is finished. The fixture tool dispatch still runs synchronously with explicit approvals and sends each authorized invocation once.
+
+Source admission bounds manifest size, JSON depth and node count, schema size, and encoded payload bytes. The fixture JSON Schema vocabulary excludes references, regular expressions, unique-item scans, and unevaluated-keyword passes.

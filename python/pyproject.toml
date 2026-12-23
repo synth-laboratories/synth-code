@@ -1,29 +1,152 @@
+# Public-edition Python project. Exported to python/pyproject.toml (public/** -> ""); the
+# public pure wheel is built from the exported tree with `uv build --wheel python/`, so it
+# holds exactly the exported modules (docs/engine-v2/PUBLIC_WHEEL_BUILD.md).
 [build-system]
-requires = ["hatchling>=1.27,<2"]
-build-backend = "hatchling.build"
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.2.dev20261029"
-description = "Durable local coding agent with a Rust Temper runtime"
+version = "0.0.8.dev1"
+description = "A terminal coding agent for researchers with default-on side agents (Inkling via Synth, GPT via ChatGPT), Glyph visual views, Rex Lua pane controls, plugin packs, research records, MCP server support, and approval-gated changes."
 readme = "README.md"
-license = "Apache-2.0"
-requires-python = ">=3.12"
-dependencies = ["prompt-toolkit>=3.0.52,<4", "rich>=14.3,<15", "synth-ai==0.23.9", "pydantic==2.14.1", "certifi>=2026.10.19"]
-
-[dependency-groups]
-dev = ["pyte>=0.8.2,<1"]
+requires-python = ">=3.11"
+# httpx and pydantic: oauth.py imports them at module scope (versions synth-ai==0.44.2 resolves).
+# synth-ai and mcp are base dependencies: Synth (Inkling) and Codex (ChatGPT) subscriptions
+# are both first-class providers, and Synth sign-in (a Shoal grant) is installed out of the
+# box so default Inkling runs work without optional extras (TEMPER_TOOL_LOOP.md section 8).
+dependencies = [
+    "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
+    "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
+    "anyio==4.16.0",  # mcp_host imports it directly; already locked through mcp and httpx
+    "synth-glyph>=0.0.6,<0.1", "zstandard==0.26.0"]
 
 [project.urls]
-Source = "https://github.com/synth-laboratories/synth-code"
+Documentation = "https://www.usesynth.ai/docs/synth-code/install"
+Homepage = "https://www.usesynth.ai/synth-code"
+Repository = "https://github.com/synth-laboratories/synth-code"
+Changelog = "https://github.com/synth-laboratories/synth-code/blob/main/CHANGELOG.md"
 Issues = "https://github.com/synth-laboratories/synth-code/issues"
-Documentation = "https://github.com/synth-laboratories/synth-code/blob/main/docs/INSTALL.md"
 
 [project.scripts]
+synth-portal = "synth_code.portals.__main__:main"
+synth-trajectory = "synth_code.portals.trajectory_host:main"
 synth-code = "synth_code.cli:main"
+synth-code-daemon = "synth_code.daemon:main"
+synth-econ = "synth_code_plugins.econ.cli:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/synth_code"]
+[project.entry-points."synth_code.bundled_packs"]
+containers = "synth_code_plugins.containers:PACK"
+core = "synth_code_plugins.core:PACK"
+dspy = "synth_code_plugins.dspy:PACK"
+econ = "synth_code_plugins.econ:PACK"
+gepa-ai = "synth_code_plugins.gepa_ai:PACK"
+glyph = "synth_code_plugins.glyph:PACK"
+harbor = "synth_code_plugins.harbor:PACK"
+hillclimb = "synth_code_plugins.hillclimb:PACK"
+jobs = "synth_code_plugins.jobs:PACK"
+tracepress = "synth_code_plugins.tracepress:PACK"
+# Release-scoped packs: the exporter drops each line whose feature the release scope
+# (beta release/v<version>.toml) leaves out.
+pressure = "synth_code_plugins.pressure:PACK"  # release:memory
+subagents = "synth_code_plugins.subagents:PACK"  # release:subagents
+tanha = "synth_code_plugins.tanha:PACK"  # release:memory
 
-[tool.hatch.build.hooks.custom]
-path = "hatch_build.py"
+# The subagents pack's terminal panel and status snapshot, as in the beta wheel.
+[project.entry-points."synth_code.agent_panel"]  # release:subagents
+panel = "synth_code_plugins.subagents.agents:AgentPanels"  # release:subagents
+status = "synth_code_plugins.subagents.source:subagent_snapshot"  # release:subagents
+
+[project.optional-dependencies]
+speech = ["mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "numpy==2.5.5; python_version >= '3.12'", "scipy==1.18.1; python_version >= '3.12'"]  # release:side_agents_mcp
+trajectories = ["synth-containers[atif2]>=0.4.2.dev20260903; python_version >= '3.12'", "atif[pydantic]==2.0.0; python_version >= '3.12'"]
+# Deprecated empty alias retained for compatibility; its packages are now base dependencies.
+synth = []
+glyph = []
+tracepress = ["tracepress==0.2.7", "dspy==3.5.1"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = [
+    "synth_code",
+    "synth_code.acp",
+    "synth_code.auth_session",
+    "synth_code.block_examples",
+    "synth_code.lite_plugins",
+    "synth_code.marketplace",
+    "synth_code.model_runtime",
+    "synth_code.model_ui",
+    "synth_code.plugin_authoring",
+    "synth_code.plugin_events",
+    "synth_code.plugin_platform",
+    "synth_code.plugin_runtime",
+    "synth_code.plugin_sdk",
+    "synth_code.plugins_ui",
+    "synth_code.provider_discovery",
+    "synth_code.research_env",
+    "synth_code.research_platform",
+    "synth_code.research_runs",
+    "synth_code.role_definitions",
+    "synth_code.session_client",
+    "synth_code.step_services",
+    "synth_code.temper",
+    "synth_code.views",
+    "synth_code.portals",
+    "synth_code.memory",  # release:memory
+    "synth_code.companion",  # release:side_agents_mcp
+    "synth_code.mcp_host",  # release:mcp
+    "synth_code_plugins._sdk",
+    "synth_code_plugins.containers",
+    "synth_code_plugins.core",
+    "synth_code_plugins.dspy",
+    "synth_code_plugins.econ",
+    "synth_code_plugins.gepa_ai",
+    "synth_code_plugins.glyph",
+    "synth_code_plugins.harbor",
+    "synth_code_plugins.hillclimb",
+    "synth_code_plugins.jobs",
+    "synth_code_plugins.tracepress",
+    "synth_code_plugins.pressure",  # release:memory
+    "synth_code_plugins.subagents",  # release:subagents
+    "synth_code_plugins.tanha",  # release:memory
+]
+
+[tool.setuptools.package-data]
+"synth_code.block_examples" = ["*.lua"]
+"synth_code.portals" = ["*.swift", "*.cjs"]
+synth_code = [
+    "desktop_src/*",  # release:side_agents_mcp
+    "desktop_src/NotebookStudio/*",  # release:notebook
+    "desktop_src/NotebookScripts/*",  # release:notebook
+    "desktop_src/NotebookExamples/*/*", "desktop_src/NotebookExamples/*/*/*",  # release:notebook
+    "starter.json", "agents.default.json", "schema/*.json", "schema/*.lock", "synth_code.lua", "synth_code_blocks.lua", "THIRD_PARTY_NOTICES.txt",
+    "requirements.lock", "release_check.lock",
+    "guides/*/SKILL.md",  # release:subagents
+    "advisor_profiles.toml",  # release:side_agents_mcp
+]
+"synth_code.lite_plugins" = ["source/**/*"]
+"synth_code.mcp_host" = ["catalog/*.toml"]  # release:mcp
+"synth_code_plugins.containers" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_containers_backend.py"]
+"synth_code_plugins.core" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
+"synth_code_plugins.dspy" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
+"synth_code_plugins.econ" = ["plugin.toml", "SKILL.md", "README.md", "RUNE-TUTOR.md", "views.toml", "skills/*.md", "skills/*/SKILL.md", "backend/*.py", "backend/pyproject.toml", "backend/uv.lock", "backend/src/synth_econ/*.py", "reader/*", "rune_assets/*", "rune_assets/vendor/*", "rune_assets/vendor/socratic-tutor/*"]
+"synth_code_plugins.gepa_ai" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
+"synth_code_plugins.glyph" = ["plugin.toml", "SKILL.md", "views.toml", "skills/*/SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_glyph_backend.py"]
+"synth_code_plugins.harbor" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_harbor_backend.py"]
+"synth_code_plugins.hillclimb" = [
+    "plugin.toml",
+    "SKILL.md",
+    "skills/*/SKILL.md",
+    "backend/pyproject.toml",
+    "backend/uv.lock",
+    "backend/synth_hillclimb_ar.py",
+    "backend/synth_hillclimb_backend.py",
+    "backend/synth_hillclimb_harbor.py",
+    "backend/synth_hillclimb_temper_control.py",
+    "backend/synth_hillclimb_temper_run.py",
+]
+"synth_code_plugins.jobs" = ["plugin.toml", "SKILL.md"]
+"synth_code_plugins.tracepress" = ["plugin.toml", "SKILL.md"]
+"synth_code_plugins.pressure" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_pressure_backend.py"]  # release:memory
+"synth_code_plugins.subagents" = ["plugin.toml", "SKILL.md", "playbooks/*.md", "skills/*/SKILL.md"]  # release:subagents
+"synth_code_plugins.tanha" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_tanha_backend.py"]  # release:memory

@@ -1,0 +1,62 @@
+# Typed Glyph view profiles and pack metadata for the optional first-party Econ pack.
+
+[pack]
+id = "econ"
+activation = "explicit"
+credentials_required = false
+views = ["research", "proof_review", "learn_publish"]
+skills = [
+  "skills/intake_novelty.md",
+  "skills/resumable_nl.md",
+  "skills/statement_review.md",
+  "skills/lean_formalization.md",
+  "skills/independent_audit.md",
+  "skills/manuscript_explanation.md",
+  "skills/didactic_review.md",
+  "skills/submission_prep.md",
+]
+
+[research]
+name = "Research"
+icon = "◈"
+role = "brand"
+overview = true
+pill = ["question", "novelty", "public results"]
+[research.tiers]
+48 = ["question", "novelty", "assumptions"]
+80 = ["question", "novelty", "public results", "assumptions", "counterexamples"]
+96 = ["question", "novelty", "public results", "assumptions", "counterexamples", "session"]
+[research.widgets]
+48 = []
+80 = ["novelty-matrix", "public-explorer"]
+96 = ["novelty-matrix", "public-explorer", "assumption-tracker"]
+
+[proof_review]
+name = "Proof & Review"
+icon = "◇"
+role = "brand"
+overview = true
+pill = ["target sha", "compilation", "audit"]
+[proof_review.tiers]
+48 = ["target sha", "compilation", "stale"]
+80 = ["target sha", "compilation", "semantic audit", "witness risk", "stale"]
+96 = ["target sha", "compilation", "semantic audit", "witness risk", "invalidation graph", "stale"]
+[proof_review.widgets]
+48 = []
+80 = ["approval-binding", "witness-inspector"]
+96 = ["approval-binding", "witness-inspector", "invalidation-graph"]
+
+[learn_publish]
+name = "Learn & Publish"
+icon = "❖"
+role = "brand"
+overview = true
+pill = ["math reader", "didactic", "approval"]
+[learn_publish.tiers]
+48 = ["math reader", "didactic", "human approval"]
+80 = ["math reader", "explanation", "didactic", "timed credit", "human approval"]
+96 = ["math reader", "explanation", "manuscript diff", "didactic", "timed credit", "human approval"]
+[learn_publish.widgets]
+48 = []
+80 = ["local-math-reader", "didactic-checklist"]
+96 = ["local-math-reader", "didactic-checklist", "publication-gates"]

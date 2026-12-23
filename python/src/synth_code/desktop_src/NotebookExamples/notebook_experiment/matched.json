@@ -1,0 +1,46 @@
+{
+  "schema": "synth.craftax-comparison.v1",
+  "run_id": "synthetic-craftax",
+  "trial_id": "trial-1",
+  "objective": "Mean reward",
+  "policy_revision": "candidate-1",
+  "evaluator_revision": "eval-1",
+  "protocol": "fixed-v1",
+  "budget": {
+    "episodes": 4
+  },
+  "elapsed_seconds": null,
+  "cost": null,
+  "baseline": {
+    "slice": "held-out",
+    "protocol": "fixed-v1",
+    "observations": [
+      {
+        "seed": 1,
+        "score": 1,
+        "status": "ok"
+      },
+      {
+        "seed": 2,
+        "score": 3,
+        "status": "ok"
+      }
+    ]
+  },
+  "candidate": {
+    "slice": "held-out",
+    "protocol": "fixed-v1",
+    "observations": [
+      {
+        "seed": 1,
+        "score": 2,
+        "status": "ok"
+      },
+      {
+        "seed": 2,
+        "score": 4,
+        "status": "ok"
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+[automaton]
+name = "run"
+states = ["active", "paused", "finished"]
+initial = "active"
+allow_indefinite_states = ["active", "paused"]
+
+[[action]]
+name = "pause"
+from = ["active"]
+to = "paused"
+
+[[action]]
+name = "resume"
+from = ["paused"]
+to = "active"
+
+[[action]]
+name = "finish"
+from = ["active", "paused"]
+to = "finished"

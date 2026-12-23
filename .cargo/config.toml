@@ -1,0 +1,4 @@
+# Release builds target the macOS the wheel tag names (macosx_15_0_arm64): rustc and cc
+# read this for the LC_BUILD_VERSION minos. Ignored off macOS.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "15.0"

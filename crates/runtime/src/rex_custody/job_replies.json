@@ -1,0 +1,13 @@
+{"block_id":"block:parent","host_id":"host","session_id":"session:owner"}
+{"anchor":{"block_id":"block:parent","host_id":"host","session_id":"session:owner"},"instance_id":"instance:1"}
+{"block_id":"block:job","session_id":"session:owner"}
+{"block_id":"block:job"}
+{"layer_id":"layer:one","revision":7,"state":"minimized"}
+{"layer_id":"layer:one","revision":null,"state":"normal"}
+{"ports":[8080]}
+{"error":{"code":"rex_job_not_floating","service":"rex","stage":"minimize"}}
+{"flavor":"com.superlogical.terminal.shell","label":"synth-job-0","options":{"command":["/usr/bin/python3","-m","synth_code.research_job_worker","/tmp/job","--rex"],"cwd":"/work","exit":{"on_completion":false},"shell":"none"}}
+{"focus":false,"layer_id":"layer:one","state":"normal"}
+{"anchor_block_id":"block:parent","block_id":"block:job"}
+{"block_id":"block:job","bounds":[0.1,0.1,0.8,0.8]}
+{"args":{},"block_id":"block:job","method":"ports"}
