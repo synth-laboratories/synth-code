@@ -35,7 +35,7 @@ extension NotebookWorkspace {
       return
     }
     let changes = !Self.reads.contains(action)
-    if changes, asksFirst(before: action, { [weak self] in
+    if changes, asksFirst(before: action, note: text, { [weak self] in
       self?.request(action, pageID: pageID, blockID: blockID, text: text, suffix: suffix, navigateTo: navigateTo, html: html)
     }) { return }
     let currentGeneration = generation
@@ -52,6 +52,7 @@ extension NotebookWorkspace {
       ? "page"
       : ["undo", "redo"].contains(action) ? "restore" : action
     let change = changes ? UUID().uuidString : nil
+    if action == "page-delete" { noteDeletion(of: pageID, change: change) }
     let payload = NotebookRequest(
       action: actualAction,
       project: project,
@@ -74,7 +75,7 @@ extension NotebookWorkspace {
       let moves = ["split", "join"].contains(action) && blockID == state.blockID
       state.sent = NotebookSentChange(
         id: change, action: action, text: sends || moves ? editor.string : nil, into: action == "join" ? suffix : nil,
-        note: action == "capture" ? text : nil)
+        note: ["capture", "capture-at"].contains(action) ? text : nil)
       remember()
     }
     onRequest(payload) { [weak self] result in
@@ -106,7 +107,7 @@ extension NotebookWorkspace {
             return
           }
           if case NotebookBridge.Failure.refused("missing_outline_target") = error,
-            action == "page", self.response == nil || ["undo", "redo"].contains(self.state.sent?.action ?? "")
+            action == "page", self.response == nil || ["undo", "redo", "page-delete"].contains(self.state.sent?.action ?? "")
           {
             if self.state.dirty { self.putAside(self.state.draft) }
             self.state.blockID = nil
@@ -115,7 +116,8 @@ extension NotebookWorkspace {
             self.request("today")
             return
           }
-          if inDoubt {
+          // The person sees the page as it is now before it can be deleted.
+          if inDoubt || action == "page-delete" && NotebookBridge.Failure.isStale(error) {
             if self.state.dirty, ["append", "edit", "split", "join"].contains(action) {
               self.saving.failure = error.localizedDescription
               self.saving.last = ProcessInfo.processInfo.systemUptime
@@ -367,7 +369,7 @@ extension NotebookWorkspace {
     }
     updating = true
     // The first line of a day makes the page of that day, which is the page already open.
-    let turned = state.pageID != value.pageID && !["append", "capture", "template"].contains(action)
+    let turned = state.pageID != value.pageID && !["append", "capture", "capture-at", "template"].contains(action)
     let (before, left) = (state.revision, state.pageID)
     if ["today", "page"].contains(action) { settleSave(value) }
     switchPage(value, action: action)
@@ -380,7 +382,7 @@ extension NotebookWorkspace {
       "append", "edit", "promote", "split", "indent", "outdent", "page-create", "page-from-link",
       "page-rename", "collapse", "expand", "merge", "join", "paste", "move", "move-block", "delete",
       "bulk-indent", "bulk-outdent", "bulk-delete", "bulk-move", "question-details", "capture", "undo", "redo",
-      "template",
+      "template", "page-delete", "page-restore", "capture-at",
     ].contains(action)
     let latest = value.blocks.first(where: { $0.id == state.blockID })
     let comparing =

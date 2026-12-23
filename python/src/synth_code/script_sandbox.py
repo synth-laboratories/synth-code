@@ -46,6 +46,7 @@ from .credential_files import (
     seatbelt_rename_rules,
 )
 from .credential_links import with_links
+from .known_notebooks import NotebookPlaces, known_stores, notebook_places, owner_folders
 from .limits import LIMITS
 from .plugin_envs import plugin_envs_root
 from .seatbelt import CONFINED_PROGRAM, HOMEBREW_LIBRARIES, OWN_SIGNALS, OWN_TERMINALS
@@ -476,6 +477,7 @@ class CommandConfinement:
     credentials: CredentialHomes
     private: tuple[Path, ...]
     outputs: Path | None
+    notebooks: NotebookPlaces
     surface: Surface = Surface()
 
 
@@ -521,7 +523,8 @@ def command_confinement(workspace: Path, cwd: str, writes: list[str], tmp: Path,
     return CommandConfinement(real, directory, tuple(command_path(real, path) for path in writes),
                               tmp.resolve(strict=True), owner, network, credentials,
                               _private_state(owner, variables, state),
-                              None if state is None else state.resolve() / _JOB_OUTPUTS)
+                              None if state is None else state.resolve() / _JOB_OUTPUTS,
+                              notebook_places(owner, variables))
 
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -614,7 +617,9 @@ def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[st
     params: dict[str, Path] = {"tmp": confinement.tmp}
     params.update({f"w{i}": path for i, path in enumerate(confinement.writes)})
     params.update({f"s{i}": path for i, path in enumerate(confinement.private)})
-    above = dict.fromkeys(path for place in confinement.private for path in place.parents
+    owners = owner_folders(confinement.notebooks, confinement.private, confinement.workspace, confinement.home)
+    params.update({f"n{i}": path for i, path in enumerate(owners)})
+    above = dict.fromkeys(path for place in (*confinement.private, *owners) for path in place.parents
                           if any(path.is_relative_to(write) for write in confinement.writes))
     params.update({f"a{i}": path for i, path in enumerate(above)})
     if confinement.outputs is not None:
@@ -647,7 +652,7 @@ def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[st
                + OWN_TERMINALS
                + (_COMMAND_MAC_NETWORK if confinement.network else "")
                + surface
-               + private_notes.seatbelt_rules())
+               + private_notes.seatbelt_rules([f"n{i}" for i in range(len(owners))]))
     defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
     return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *program]
 
@@ -660,15 +665,21 @@ def _command_linux(confinement: CommandConfinement, program: list[str]) -> list[
     argv = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
     if confinement.network:
         argv.append("--share-net")
-    argv.extend(command_mounts(confinement))
+    argv.extend(command_mounts(confinement, program))
     return [*argv, "--chdir", str(confinement.cwd), "--", *program]
 
 
-def command_mounts(confinement: CommandConfinement, *, sockets: Path = bubblewrap.SOCKET_TABLE) -> list[str]:
+def command_mounts(confinement: CommandConfinement, program: Sequence[str] = (), *,
+                   sockets: Path = bubblewrap.SOCKET_TABLE) -> list[str]:
     """What an approved command sees on Linux. A later mount covers an earlier one, so the order is the rule:
     the disk, the card's writes, everything closed, then only what a card or the job itself opens again.
+    Notebook stores come last: no card opens one. Raises SandboxRefused and CredentialScanLimit.
     """
     closed = bubblewrap.hidden(confinement.home, confinement.workspace, confinement.credentials, confinement.writes)
+    stores = dict.fromkeys((*closed.stores, *known_stores(
+        confinement.notebooks, confinement.private, confinement.workspace, confinement.cwd, confinement.home, program)))
+    if len(stores) + len(closed.files) + len(closed.directories) > LIMITS.command_credential_hidden_max:
+        raise bubblewrap.CredentialScanLimit
     argv = [*bubblewrap.host_view((confinement.workspace,), network=confinement.network, table=sockets),
             *_bind(confinement.writes), *closed.masks()]
     for place in confinement.private:
@@ -678,7 +689,7 @@ def command_mounts(confinement: CommandConfinement, *, sockets: Path = bubblewra
         argv.extend(("--ro-bind", str(confinement.outputs), str(confinement.outputs)))
     shared = (path for path in (confinement.surface.socket, confinement.surface.frame) if path is not None)
     return [*argv, *_bind((*_opened(confinement), confinement.tmp)), *closed.closed_files(confinement.writes),
-            *_bind(shared), *private_notes.bubblewrap_masks(closed.stores)]
+            *_bind(shared), *private_notes.bubblewrap_masks(stores)]
 
 
 def command_run_argv(confinement: CommandConfinement, program: list[str]) -> list[str]:

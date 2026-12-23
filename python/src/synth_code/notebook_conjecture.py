@@ -5,24 +5,30 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, replace
+from enum import StrEnum
 
 from .limits import LIMITS
 from .notebook_outline import block_metadata
 from .notebook_project import NotebookProject
 from .notebook_theory_source import TheoryError, locate, read_sources
 
-__all__ = ("handle", "validate_notes")
+__all__ = ("DeclarationRole", "handle", "validate_notes")
 
 _FIELDS = ("scope", "quantifiers", "definitions", "sketch", "obligations")
-_ROLES = (
-    "target",
-    "restriction",
-    "lemma",
-    "definition",
-    "witness",
-    "counterexample",
-    "alternative",
-)
+
+
+class DeclarationRole(StrEnum):
+    """What a linked Lean declaration is to its claim."""
+
+    TARGET = "target"
+    RESTRICTION = "restriction"
+    LEMMA = "lemma"
+    DEFINITION = "definition"
+    WITNESS = "witness"
+    COUNTEREXAMPLE = "counterexample"
+    ALTERNATIVE = "alternative"
+
+
 _MAX_LINKS = LIMITS.notebook_conjecture_max_links
 _MAX_NOTES = LIMITS.notebook_conjecture_max_notes
 
@@ -46,7 +52,7 @@ def _resolve(project, link):
 
 
 def _link(project, reference):
-    if not isinstance(reference, dict) or reference.get("role") not in _ROLES:
+    if not isinstance(reference, dict) or reference.get("role") not in tuple(DeclarationRole):
         raise TheoryError("unknown declaration role")
     declaration = _resolve(project, reference)
     if declaration.statement != reference.get(
@@ -105,7 +111,7 @@ def handle(project: NotebookProject, action: str, params: dict) -> dict:
         or len(links) > _MAX_LINKS
         or any(
             not isinstance(link, dict)
-            or link.get("role") not in _ROLES
+            or link.get("role") not in tuple(DeclarationRole)
             or not all(
                 isinstance(link.get(k), str)
                 for k in ("id", "file", "name", "statement", "source_digest")

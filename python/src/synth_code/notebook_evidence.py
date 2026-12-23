@@ -34,12 +34,27 @@ from .notebook_project import (
     new_id,
 )
 
-__all__ = ["EvidenceError", "EvidencePin", "EvidenceStatus", "EvidenceStore"]
+__all__ = [
+    "EvidenceError",
+    "EvidencePin",
+    "EvidenceRelation",
+    "EvidenceStatus",
+    "EvidenceStore",
+    "claim_digest",
+]
 
 _LEDGER = "revisions.json"
 _MAX_ENTRIES = LIMITS.notebook_evidence_max_entries
 _MAX_BYTES = LIMITS.notebook_evidence_max_bytes
 _MAX_INPUTS = LIMITS.notebook_evidence_max_inputs
+
+
+class EvidenceRelation(StrEnum):
+    """What a pin says about its claim."""
+
+    SUPPORTING = "supporting"
+    CONTRARY = "contrary"
+    FAILED = "failed"
 
 
 class EvidenceStatus(StrEnum):
@@ -130,7 +145,7 @@ class EvidenceStore:
         outcome: str,
         kind: str = "informal",
         inputs: Sequence[str] = (),
-        relation: str = "supporting",
+        relation: str = EvidenceRelation.SUPPORTING,
         evidence_id: str | None = None,
         expected_revision: str | None = None,
         run_id: str = "",
@@ -146,7 +161,7 @@ class EvidenceStore:
     ) -> EvidencePin:
         if kind not in {"informal", "experiment", "formal"}:
             raise EvidenceError("unknown evidence kind")
-        if relation not in {"supporting", "contrary", "failed"}:
+        if relation not in tuple(EvidenceRelation):
             raise EvidenceError("unknown evidence relation")
         said = {"author": author, "locator": locator, "method": method, "outcome": outcome}
         missing = [name for name, value in said.items() if not isinstance(value, str) or not value.strip()]
@@ -172,7 +187,7 @@ class EvidenceStore:
         input_digests = tuple((path, self.measure(path).digest) for path in inputs)
         if expected_inputs is not None and tuple(expected_inputs) != input_digests:
             raise EvidenceError("inputs differ from reviewed revisions")
-        block_digests = tuple((anchor, _block_digest(blocks[anchor])) for anchor in anchors)
+        block_digests = tuple((anchor, claim_digest(blocks[anchor])) for anchor in anchors)
         with self._directory(write=True) as directory:
             revisions = self._load(directory)
             identifier = evidence_id or new_id()
@@ -310,7 +325,7 @@ class EvidenceStore:
         for anchor, digest in pin.block_digests:
             if anchor not in blocks:
                 return EvidenceStatus.MISSING
-            changed |= _block_digest(blocks[anchor]) != digest
+            changed |= claim_digest(blocks[anchor]) != digest
         for path, digest in ((pin.source_path, pin.source_digest), *pin.inputs):
             try:
                 changed |= self.measure(path).digest != digest
@@ -527,7 +542,8 @@ def _revision_digest(pin: EvidencePin) -> str:
     return _digest(_json(record))
 
 
-def _block_digest(block: Block) -> str:
+def claim_digest(block: Block) -> str:
+    """Identity of what BLOCK claims: its words and the domain and hypotheses they hold under."""
     # Preserve anchors across moves, collapse, new links and editorial proof sketches.
     # A changed mathematical domain or hypothesis changes what the evidence supports.
     payload = [block.text, block.references]

@@ -93,7 +93,7 @@ Without tools, the prompt says so and the turn is one completion.
 
 **Grants.** Reads use a grant of their own, for `tool_scope` and nothing else. It ends with the turn, on `agent/stop`, or after 180 seconds. The edit grant names only the selected target and stays while its proposal is open. A model never sees a grant, and no argument can name one.
 
-**Revision.** Block reads and searches return the approved revision even if you keep editing. Other tools refuse once the project changes. The selected file must still match its approved digest.
+**Revision.** Block reads and searches return the approved revision even if you keep editing. A block that you delete can no longer be read, at any revision. Other tools refuse once the project changes. The selected file must still match its approved digest.
 
 **Record.** `threads/get` returns `tool_calls` for each turn: tool, outcome (`read`, `proposed` or `refused`), targets, query, revision, result size and digest, and a refusal code. Each call is recorded before its result leaves the Mac, so a stopped or failed turn still shows what it read. The renderer cannot write this record.
 

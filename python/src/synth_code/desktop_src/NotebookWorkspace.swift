@@ -147,6 +147,8 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   var onAddToChat: ((NotebookQuote) -> Void)? {
     didSet { family.forEach { $0.nameAsk() } }
   }
+  /// The pasteboard type of words from the conversation, where there is one beside the notebook.
+  var answerType: NSPasteboard.PasteboardType?
 
   var onProjectReady: ((String, String) -> Void)?
 
@@ -351,7 +353,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     table.usesAlternatingRowBackgroundColors = false
     table.selectionHighlightStyle = .none
     table.allowsMultipleSelection = true
-    table.registerForDraggedTypes([Self.blockDragType])
+    registerDrops()
     table.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
     table.onMenu = { [weak self] row in self?.lineMenu(row: row) }
     editor.onMenu = { [weak self] menu in self?.chatMenu(over: menu) ?? menu }

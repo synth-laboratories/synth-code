@@ -411,12 +411,15 @@ fn read_external_bytes(canonical_path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// A notebook's own store, in any project. An agent gets the pages that a person shared, through
-/// Agent access, and never the store itself. `python/synth_code/private_notes.py` has the same names.
-const NOTEBOOK_STORES: [&str; 2] = [".synth-notebook", ".synth-evidence"];
-
-fn in_notebook_store(path: &Path) -> bool {
-    path.iter().any(|part| NOTEBOOK_STORES.iter().any(|store| part.eq_ignore_ascii_case(store)))
+/// Refuse a direct read of a person's notebooks. PATH may be relative; one that is not there is left
+/// to the read itself.
+pub(crate) fn refuse_notebook(path: &Path) -> Result<()> {
+    match std::fs::canonicalize(path) {
+        Ok(real) if crate::notebook_privacy::is_private(&real) => {
+            Err(DomainRefusalCode::HiddenTargetRefused.required(None, "target_not_hidden").into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Resolve an explicit absolute path for `read_file` / `count_bytes`. A missing file refuses as
@@ -425,6 +428,7 @@ fn in_notebook_store(path: &Path) -> bool {
 pub(crate) fn resolve_external(raw: &str) -> Result<ExternalReadTarget> {
     validate_external_path(raw)?;
     let canonical = std::fs::canonicalize(raw).map_err(path_error)?;
+    refuse_notebook(&canonical)?;
     let canonical_str = canonical
         .to_str()
         .ok_or_else(|| DomainRefusalCode::InvalidTarget.required(None, "external_path_utf8"))?
@@ -435,9 +439,6 @@ pub(crate) fn resolve_external(raw: &str) -> Result<ExternalReadTarget> {
         && validate_target(rel_str, DomainRefusalCode::InvalidTarget, None).is_ok()
     {
         return Ok(ExternalReadTarget::InsideWorkspace(rel_str.to_owned()));
-    }
-    if in_notebook_store(&canonical) {
-        return Err(DomainRefusalCode::HiddenTargetRefused.required(None, "target_not_hidden").into());
     }
     Ok(ExternalReadTarget::OutsideWorkspace(canonical_str))
 }

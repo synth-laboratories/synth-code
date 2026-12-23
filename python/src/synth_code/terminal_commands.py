@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from . import slash
+from .client import Rejected
 from .commands import OpenRun, RunOpening, RunRefusal, RunRefused, StatusRow, SwitchRun
 from .fault_words import notice
 from .operator import preview
@@ -38,9 +39,16 @@ def switch_run(opening: OpenRun, client, client_type) -> SwitchRun | RunRefused:
     names = slash.run_names(client)
     if opening.opening is RunOpening.RESUME and opening.run not in names:
         return RunRefused(RunRefusal.UNKNOWN_RUN, opening.run)
+    if opening.opening is not RunOpening.RESUME and opening.run in names:
+        return RunRefused(RunRefusal.RUN_EXISTS, opening.run)
+    if opening.opening is RunOpening.FORK:
+        try:
+            client.send("fork", into=opening.run)
+        except Rejected as error:
+            if (error.refusal or {}).get("code") != "fork_history_empty":
+                raise
+            return RunRefused(RunRefusal.NOTHING_TO_FORK, opening.run)
     if opening.opening is RunOpening.NEW:
-        if opening.run in names:
-            return RunRefused(RunRefusal.RUN_EXISTS, opening.run)
         with client_type(client.state, opening.run, client.version) as fresh:
             fresh.send("start")
             profile = apply_to_starter_profile(

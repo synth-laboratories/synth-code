@@ -69,6 +69,7 @@ class OutlineErrorCode(StrEnum):
     MOVE_PLACE = "unknown_place_for_a_move"
     NO_SELECTION = "no_blocks_selected"
     NO_HISTORY = "no_edit_to_restore"
+    DAY_TAKEN = "the_day_has_another_page"
     PASTED_LEVEL = "pasted_line_skips_a_level"
     PASTED_SCRIPT = "pasted_text_has_a_script"
     PASTED_ACTIVE = "pasted_text_has_active_content"
@@ -317,6 +318,22 @@ class OutlineEditor:
         self._save(pages)
         return self.page(page_id)
 
+    def delete_page(self, page_id: str) -> None:
+        """Take a page out of the project. Its revision keeps it, and the change that did it can be taken back.
+
+        A link to it is bound to it first, so it reads as missing and never leads to a later page of that name.
+        """
+        self.page(page_id)
+        links = NotebookLinks(self.snapshot)
+        sources = {link.source.block_id for link in links.backlinks(page_id)}
+        self._save(
+            tuple(
+                replace(page, blocks=tuple(self._bind(links, b) if b.id in sources else b for b in page.blocks))
+                for page in self.snapshot.pages
+                if page.id != page_id
+            )
+        )
+
     def page(self, page_id: str) -> Page:
         for page in self.snapshot.pages:
             if page.id == page_id:
@@ -338,6 +355,19 @@ class OutlineEditor:
             index = _subtree_end(page.blocks, self._index(page, parent_id))
         self._replace_page(
             replace(page, blocks=(*page.blocks[:index], block, *page.blocks[index:]))
+        )
+        return block
+
+    def capture_at(
+        self, page_id: str, text: str, *, target_id: str | None, position: MovePosition | str
+    ) -> Block:
+        """TEXT as one new block at a place of a page, in one save. Without a target it is the last block."""
+        if target_id is None:
+            return self.append_block(page_id, text)
+        page = self.page(page_id)
+        block = _capture(text, None)
+        self._replace_page(
+            replace(page, blocks=compute_move_block((*page.blocks, block), block.id, target_id, position))
         )
         return block
 

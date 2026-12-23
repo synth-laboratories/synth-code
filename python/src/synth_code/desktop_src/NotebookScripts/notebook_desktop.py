@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +16,14 @@ from synth_code.notebook_links import SHOWN_LINKS, Anchor, Link, LinkState, Note
 from synth_code.notebook_outline import (
     OutlineEditor,
     OutlineError,
+    OutlineErrorCode,
     block_metadata,
     today_title,
 )
 from synth_code.notebook_outline_html import with_html_levels
-from synth_code.notebook_outline_ops import rank_autocomplete
-from synth_code.notebook_project import NotebookProject, ProjectError
+from synth_code.notebook_outline_ops import MovePosition, rank_autocomplete
+from synth_code.notebook_page_access import end_page_access
+from synth_code.notebook_project import NotebookProject, Page, ProjectError
 from synth_code.notebook_step import StepChanged, take_back
 from synth_code.notebook_templates import insert_template, templates
 from synth_code.notebook_transport import offline
@@ -196,7 +198,40 @@ def _save_question(
     )
 
 
-def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
+def _restored(project: NotebookProject, editor: OutlineEditor, page_id: str, deletion: str) -> tuple[Page, ...]:
+    """The pages with the one that the change DELETION took away. What was written since stays."""
+    made = project.change(deletion)
+    if made is None or not made.made or made.before is None or made.revision is None:
+        raise RequestError("page_deletion_unknown")
+    before = project.revision(made.before)
+    gone = next((page for page in before.pages if page.id == page_id), None)
+    if gone is None:
+        raise RequestError("page_deletion_unknown")
+    try:
+        pages = take_back(editor.snapshot, before, project.revision(made.revision))
+    except StepChanged as error:
+        raise RequestError("step_changed") from error
+    _one_page_a_day(pages, editor.snapshot.pages)
+    return pages
+
+
+def _one_page_a_day(pages: tuple[Page, ...], now: tuple[Page, ...]) -> None:
+    """A day has one page. One that comes back does not stand beside a page made for that day since."""
+    held, titles = {page.id for page in now}, [page.title for page in pages]
+    for page in pages:
+        if page.id not in held and titles.count(page.title) > 1 and _is_day(page.title):
+            raise OutlineError(OutlineErrorCode.DAY_TAKEN, "daily page")
+
+
+def _is_day(title: str) -> bool:
+    try:
+        return today_title(date.fromisoformat(title)) == title
+    except ValueError:
+        return False
+
+
+def respond(request: dict[str, Any], root: Path, owner: Path | None = None) -> dict[str, Any]:
+    """Answer one request. Without an OWNER store a page cannot be deleted, because agents would keep it."""
     if not isinstance(request, dict) or request.keys() - _FIELDS:
         raise RequestError("invalid_request")
     if any(v is not None and not isinstance(v, str) for v in request.values()):
@@ -288,6 +323,8 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         "page-create",
         "page-from-link",
         "page-rename",
+        "page-delete",
+        "page-restore",
         "collapse",
         "expand",
         "merge",
@@ -302,6 +339,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         "move-block",
         "restore",
         "capture",
+        "capture-at",
         "question-details",
         "template",
     }:
@@ -325,6 +363,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                     title, pages = current.title, take_back(current, historical, project.revision(after))
                 except StepChanged as error:
                     raise RequestError("step_changed") from error
+            _one_page_a_day(pages, current.pages)
             project.save(current.revision, title=title, pages=pages, change_id=change_id)
             editor = OutlineEditor(project)
             # An undone page is gone. The page before it is shown again. A day stays open with its page or without it:
@@ -340,6 +379,29 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                 source, _required(request, "blockID"), _required(request, "text")
             )
             page_id = source if request.get("suffix") == "beside" else opened.id
+        elif action == "capture-at":
+            if page_id is None:
+                focus = editor.capture_today(_required(request, "text"), day=day).id
+                page_id = editor.today(day).id
+            else:
+                focus = editor.capture_at(
+                    page_id, _required(request, "text"),
+                    target_id=request.get("blockID"), position=request.get("suffix") or MovePosition.AFTER,
+                ).id
+        elif action == "page-delete":
+            gone = editor.page(_required(request, "pageID"))
+            if owner is None:
+                raise RequestError("missing_owner_store")
+            # First, so that a write that fails leaves an agent with less and never with more.
+            end_page_access(project, owner, gone)
+            editor.delete_page(gone.id)
+            known = {page.id for page in editor.snapshot.pages}
+            page_id = next(iter({request.get("suffix")} & known), None) or days_page()
+        elif action == "page-restore":
+            page_id = _required(request, "pageID")
+            pages = _restored(project, editor, page_id, _required(request, "text"))
+            project.save(current.revision, title=current.title, pages=pages, change_id=change_id)
+            editor = OutlineEditor(project)
         elif action == "page-rename":
             editor.rename_page(_required(request, "pageID"), _required(request, "text"))
         elif action == "paste":

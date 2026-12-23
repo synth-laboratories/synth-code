@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 from enum import StrEnum
 
+from synth_code.notebook_evidence import claim_digest
 from synth_code.notebook_lean_check import CheckRefusal, warns_of_placeholder
 from synth_code.notebook_outline import block_metadata
-from synth_code.notebook_project import NotebookProject, ProjectSnapshot
+from synth_code.notebook_project import Block, NotebookProject, ProjectSnapshot
 from synth_code.notebook_theory_source import TheoryError, read_sources
 
 __all__ = [
@@ -16,7 +17,10 @@ __all__ = [
     "CompileState",
     "CorrespondenceState",
     "QuestionScopeState",
+    "claim_block",
+    "claim_changed",
     "epistemic_summary",
+    "review_stale",
     "source_freshness",
 ]
 
@@ -48,6 +52,7 @@ class CorrespondenceState(StrEnum):
     AGREES = "agrees"
     DISAGREES = "disagrees"
     UNCERTAIN = "uncertain"
+    STALE = "stale"
 
 
 class QuestionScopeState(StrEnum):
@@ -207,7 +212,36 @@ def _axioms_state(record: dict | None, *, compiled_ok: bool, stale: bool) -> dic
     }
 
 
-def _correspondence_state(record: dict | None, *, project_changed: bool) -> dict:
+def claim_block(snapshot: ProjectSnapshot, block_id: str | None) -> Block | None:
+    blocks = (block for page in snapshot.pages for block in page.blocks)
+    return next((block for block in blocks if block.id == block_id), None)
+
+
+def claim_changed(snapshot: ProjectSnapshot, preview: dict) -> bool:
+    """Whether the checked claim now says something else, or holds under other assumptions.
+
+    A receipt from before 0.0.8 has no claim digest, so any change of its notebook counts.
+    """
+    block = claim_block(snapshot, preview["block_id"])
+    if block is None:
+        return True
+    if "claim_digest" not in preview:
+        return preview["project_revision"] != snapshot.revision
+    return preview["claim_digest"] != claim_digest(block)
+
+
+def review_stale(snapshot: ProjectSnapshot, record: dict) -> bool:
+    """Whether the recorded judgment is about an earlier claim."""
+    reviewed = record["review"].get("claim_digest")
+    if reviewed is None:
+        return claim_changed(snapshot, record["preview"])
+    block = claim_block(snapshot, record["preview"]["block_id"])
+    return block is None or claim_digest(block) != reviewed
+
+
+def _correspondence_state(
+    snapshot: ProjectSnapshot, record: dict | None, *, project_changed: bool
+) -> dict:
     review = record.get("review") if record is not None else None
     history = record.get("review_history") if record is not None else None
     review_count = len(history) if isinstance(history, list) else 0
@@ -217,8 +251,9 @@ def _correspondence_state(record: dict | None, *, project_changed: bool) -> dict
         "uncertain",
     }:
         judgment = CorrespondenceState(review["correspondence"])
+        state = CorrespondenceState.STALE if review_stale(snapshot, record) else judgment
         return {
-            "state": judgment.value,
+            "state": state.value,
             "reviewed": True,
             "judgment": judgment.value,
             "author": review.get("author"),
@@ -248,11 +283,7 @@ def _question_scope_state(
     link_role: str | None,
     project_changed: bool,
 ) -> dict:
-    block = (
-        next((item for page in snapshot.pages for item in page.blocks if item.id == block_id), None)
-        if block_id
-        else None
-    )
+    block = claim_block(snapshot, block_id)
     if block is None:
         return {
             "state": QuestionScopeState.UNAVAILABLE.value,
@@ -349,7 +380,9 @@ def epistemic_summary(
         {
             "compiles": compiles,
             "axioms": _axioms_state(record, compiled_ok=compiled_ok, stale=sources_changed),
-            "correspondence": _correspondence_state(record, project_changed=project_changed),
+            "correspondence": _correspondence_state(
+                snapshot, record, project_changed=project_changed
+            ),
             "question_scope": _question_scope_state(
                 snapshot,
                 block_id=resolved_block_id,

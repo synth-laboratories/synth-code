@@ -209,6 +209,7 @@ struct NotebookViewState: Codable {
   /// The texts put aside as 0.0.6 has them, in one, and each with its page. Read and set `putAside`.
   var recoveredDraft: String?
   var recoveredDrafts: [NotebookKeptText]?
+  var deletedPages: [NotebookDeletedPage]?
   var sidebarHidden: Bool?
   var foldedGroups: [String]?
   var expandedTasks: Set<String>?

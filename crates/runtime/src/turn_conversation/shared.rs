@@ -134,11 +134,12 @@ pub(crate) fn core_for_side(tx: &Transaction<'_>, run: &str, before: i64) -> Res
     let Some(oldest) = conversation.exchanges.first().map(|exchange| exchange.cause) else {
         return Ok(None);
     };
-    let earlier_exchanges_left_out = tx.query_row(
+    let own_left_out: usize = tx.query_row(
         "SELECT count(*) FROM turns WHERE run=? AND role=? AND cause<?",
         params![run, CORE_ROLE, oldest],
         |row| row.get(0),
     )?;
+    let earlier_exchanges_left_out = own_left_out + super::forked::count_before(tx, run, oldest)?;
     let mut exchanges = Vec::with_capacity(conversation.exchanges.len());
     for Exchange { turn, cause, prompt, reply } in conversation.exchanges {
         let (asked_by, question) = match prompt {

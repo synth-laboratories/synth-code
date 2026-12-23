@@ -32,9 +32,10 @@ function epistemicStrip(h, status, summary, said = "") {
   })();
   const correspondenceBadge = (() => {
     if (correspondence.state === "agrees") {
-      return ["Correspondence: agrees", correspondence.project_changed ? "warn" : "good"];
+      return ["Correspondence: agrees", "good"];
     }
     if (correspondence.state === "disagrees") return ["Correspondence: disagrees", "bad"];
+    if (correspondence.state === "stale") return ["Correspondence: stale", "warn"];
     if (correspondence.state === "uncertain") return ["Correspondence: uncertain", "warn"];
     return ["Correspondence: unreviewed", "warn"];
   })();
@@ -590,8 +591,10 @@ Studio.register('theory', async function render(ui) {
     const original=claims.find(item=>item.id===receipt.preview.block_id);
     const matches=receipt.preview.target.source_digest===target?.source_digest &&
       receipt.preview.target.name===target?.name && receipt.preview.target.file===target?.file &&
-      receipt.preview.block_id===claim?.id && !receipt.project_changed && receipt.source_state==="current";
+      receipt.preview.block_id===claim?.id && !receipt.claim_changed && receipt.source_state==="current";
     const exactPin=(project.evidence || []).findLast(pin=>pin.kind==="formal" && pin.run_id===receipt.receipt_id);
+    // A pin that says the opposite of the declaration's role can be put right.
+    const pinned=exactPin && exactPin.relation===receipt.evidence_relation;
     const askTarget = receipt.source_state === 'current'
       ? receipt.preview.target
       : (target && target.file === receipt.preview.target.file && target.name === receipt.preview.target.name ? target : null);
@@ -622,10 +625,10 @@ Studio.register('theory', async function render(ui) {
       receipt.status === 'checked' ? button('Promote', () => show('review', {promotion: {
         source: 'proof:' + receipt.receipt_id, text: receipt.verified_statement || receipt.preview.target.statement,
         author: state.author || ''}}), 'quiet') : null,
-      receipt.status === 'checked' && matches && !exactPin ?
+      receipt.status === 'checked' && matches && !pinned ?
         field('Evidence author', input(state.author || '', 'Name', value => state.author = value)) : null,
-      receipt.status === 'checked' && matches && !exactPin ?
-        button('Pin formal evidence', async () => {
+      receipt.status === 'checked' && matches && !pinned ?
+        button(exactPin ? 'Update pin' : 'Pin formal evidence', async () => {
           const author = state.author || '';
           await call('theory/pin', {receipt_id: receipt.receipt_id, author});
           notice('Formal evidence pinned');

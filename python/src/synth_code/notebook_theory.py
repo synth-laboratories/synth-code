@@ -15,7 +15,8 @@ from enum import StrEnum
 from pathlib import Path
 
 from synth_code import notebook_conjecture, notebook_runtime
-from synth_code.notebook_evidence import EvidenceStore
+from synth_code.notebook_conjecture import DeclarationRole
+from synth_code.notebook_evidence import EvidenceRelation, EvidenceStore, claim_digest
 from synth_code.notebook_lean_check import (
     CheckOutcome,
     CheckRequest,
@@ -42,7 +43,9 @@ from synth_code.notebook_lean_toolchain import (
 )
 from synth_code.notebook_lean_worker import runtime_digest as _runtime_digest
 from synth_code.notebook_lock import let_go
+from synth_code.notebook_outline import block_metadata
 from synth_code.notebook_project import (
+    Block,
     NotebookProject,
     ProjectSnapshot,
     _read,
@@ -54,7 +57,10 @@ from synth_code.notebook_theory_epistemic import (
     CompileState,
     CorrespondenceState,
     QuestionScopeState,
+    claim_block,
+    claim_changed,
     epistemic_summary,
+    review_stale,
 )
 from synth_code.notebook_theory_nav import handle_nav
 from synth_code.notebook_theory_source import (
@@ -124,6 +130,15 @@ def _owner(project: NotebookProject, owner: Path) -> Path:
     ):
         raise TheoryError("expected private owner directory")
     return owner
+
+
+def _relation(claim: Block | None, target: dict) -> EvidenceRelation:
+    """What a check of TARGET says about CLAIM: a linked counterexample speaks against it."""
+    links = block_metadata(claim).get("declaration_links", []) if claim is not None else []
+    against = (target["file"], target["name"], DeclarationRole.COUNTEREXAMPLE)
+    if any((link["file"], link["name"], link["role"]) == against for link in links):
+        return EvidenceRelation.CONTRARY
+    return EvidenceRelation.SUPPORTING
 
 
 def _tool(owner: Path, selected: str | None) -> tuple[Path, str] | None:
@@ -229,9 +244,7 @@ def _preview(
 ) -> tuple[dict, LeanInputs, Path | None]:
     snapshot = project.read()
     block = _require(params, "block_id")
-    claim = next(
-        (item.text for page in snapshot.pages for item in page.blocks if item.id == block), None
-    )
+    claim = claim_block(snapshot, block)
     if claim is None:
         raise TheoryError("unknown claim block")
     file, name = _require(params, "file"), _require(params, "name")
@@ -273,7 +286,8 @@ def _preview(
         "project_id": snapshot.project_id,
         "project_revision": snapshot.revision,
         "block_id": block,
-        "claim": claim,
+        "claim": claim.text,
+        "claim_digest": claim_digest(claim),
         "target": {**asdict(declaration), "dependencies": list(declaration.dependencies)},
         "source_digests": {path: _digest(data) for path, data in inputs.files.items()},
         "dependencies": list(inputs.order[:-1]),
@@ -430,7 +444,11 @@ def _enrich(
     epistemic, source_state, sources_changed = epistemic_summary(
         project, snapshot, record, source_cache=source_cache
     )
-    item["project_changed"] = record["preview"]["project_revision"] != snapshot.revision
+    preview = record["preview"]
+    item["project_changed"] = preview["project_revision"] != snapshot.revision
+    item["claim_changed"] = claim_changed(snapshot, preview)
+    claim = claim_block(snapshot, preview["block_id"])
+    item["evidence_relation"] = _relation(claim, preview["target"])
     item["sources_changed"] = sources_changed
     item["source_state"] = source_state
     item["epistemic_summary"] = epistemic
@@ -594,8 +612,8 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 raise TheoryError("only a checked target may be pinned as formal evidence")
             selected = record["preview"]
             target = selected["target"]
-            if selected["project_revision"] != snapshot.revision:
-                raise TheoryError("claim revision changed since the check")
+            if claim_changed(snapshot, selected):
+                raise TheoryError("claim changed since the check")
             sources = read_sources(project.root, target["file"], selected["dependencies"])
             if any(
                 _digest(data) != selected["source_digests"][path] for path, data in sources.items()
@@ -604,7 +622,11 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             pins = EvidenceStore(project)
             author = _require(params, "author")
             review = record.get("review")
-            judgment = _json(review).decode() if review else "Correspondence review pending"
+            judgment = "Correspondence review pending"
+            if review and not review_stale(snapshot, record):
+                said = {key: value for key, value in review.items() if key != "claim_digest"}
+                judgment = _json(said).decode()
+            relation = _relation(claim_block(snapshot, selected["block_id"]), target)
             method = f"{record['compiler_version']}, receipt {identifier}"
             previous = next(
                 (
@@ -620,7 +642,11 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             )
             if previous and previous.withdrawn:
                 raise TheoryError("prior evidence withdrawn")
-            if previous and previous.review == judgment and previous.author == author:
+            if previous and (previous.review, previous.author, previous.relation) == (
+                judgment,
+                author,
+                relation,
+            ):
                 return asdict(previous)
             evidence = pins.promote(
                 selected["block_id"],
@@ -633,13 +659,14 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 expected_revision=previous.revision if previous else None,
                 outcome="Checked selected declaration; parent question independent",
                 inputs=selected["dependencies"],
+                relation=relation,
                 run_id=identifier,
                 review=judgment,
                 expected_inputs=tuple(
                     (path, selected["source_digests"][path]) for path in selected["dependencies"]
                 ),
                 expected_source_digest=target["source_digest"],
-                expected_project_revision=selected["project_revision"],
+                expected_project_revision=snapshot.revision,
             )
             if any(digest != selected["source_digests"][path] for path, digest in evidence.inputs):
                 pins.withdraw(evidence.evidence_id, evidence.revision)
@@ -651,11 +678,15 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             correspondence = _require(params, "correspondence")
             if correspondence not in {"agrees", "disagrees", "uncertain"}:
                 raise TheoryError("unknown correspondence judgment")
+            claim = claim_block(snapshot, record["preview"]["block_id"])
+            if claim is None:
+                raise TheoryError("unknown claim block")
             record["review"] = {
                 "author": _require(params, "author"),
                 "correspondence": correspondence,
                 "rationale": _require(params, "rationale"),
                 "reviewed_at": datetime.now(UTC).isoformat(),
+                "claim_digest": claim_digest(claim),
             }
             record.setdefault("review_history", []).append(record["review"])
             _store(owner, identifier, record)

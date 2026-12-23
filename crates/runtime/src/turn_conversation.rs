@@ -23,6 +23,7 @@ use crate::budgets::LIMITS;
 use crate::delegation::bounded;
 use crate::turn_facts::StoredText;
 
+pub(crate) mod forked;
 pub(crate) mod shared;
 
 /// Exchanges carried: enough to reach the turn that delegated or scheduled the wake.
@@ -130,8 +131,36 @@ pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -
 }
 
 /// As [`recent`], but after the turn whose rowid is `covered`: a reader without the role's recap passes 0.
-/// A request that waited out a provider pause is one exchange: its last turn.
+/// A fork goes on from the exchanges it carries while it has too few of its own.
 fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64) -> Result<Conversation> {
+    let mut exchanges = own(tx, run, role, before, covered, i64::from(EXCHANGES))?;
+    let oldest_own = exchanges.first().map(|exchange| exchange.cause);
+    if role == crate::side_digest::CORE_ROLE && covered == 0 && exchanges.len() < EXCHANGES as usize {
+        exchanges.splice(0..0, forked::exchanges(tx, run, EXCHANGES as usize - exchanges.len())?);
+    }
+    let anchor = match exchanges.first() {
+        Some(oldest) if !exchanges.iter().any(|exchange| matches!(exchange.prompt, Prompt::Owner(_))) => {
+            let asked = match oldest_own {
+                Some(oldest) => latest_owner_request(tx, run, role, oldest, covered)?,
+                None => None,
+            };
+            match asked {
+                None if role == crate::side_digest::CORE_ROLE && covered == 0 => {
+                    forked::latest_owner_request(tx, run, oldest.cause)?
+                }
+                asked => asked,
+            }
+        }
+        _ => None,
+    };
+    Ok(Conversation { anchor, exchanges })
+}
+
+/// The last `limit` exchanges of `role` in this run itself, oldest first; -1 is all of them.
+/// A request that waited out a provider pause is one exchange: its last turn.
+fn own(
+    tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64, limit: i64,
+) -> Result<Vec<Exchange>> {
     let rows = tx
         .prepare(&format!(
             "SELECT t.id,t.result,e.kind,e.payload,t.cause FROM turns t
@@ -140,7 +169,7 @@ fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64)
              ORDER BY t.cause DESC LIMIT ?5",
             replaced = crate::input_queue::pause::replaced_turns_sql()
         ))?
-        .query_map(params![run, role, before, covered, EXCHANGES], |row| {
+        .query_map(params![run, role, before, covered, limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -150,7 +179,6 @@ fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64)
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let oldest = rows.last().map(|row| row.4);
     let mut exchanges = Vec::with_capacity(rows.len());
     for (turn, result, kind, payload, cause) in rows.into_iter().rev() {
         let prompt = match crate::input_queue::admitted_text(tx, run, &turn)? {
@@ -168,13 +196,7 @@ fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64)
         let reply = reply(tx, run, &turn, result.as_deref())?;
         exchanges.push(Exchange { turn, cause, prompt, reply });
     }
-    let anchor = match oldest {
-        Some(oldest) if !exchanges.iter().any(|exchange| matches!(exchange.prompt, Prompt::Owner(_))) => {
-            latest_owner_request(tx, run, role, oldest, covered)?
-        }
-        _ => None,
-    };
-    Ok(Conversation { anchor, exchanges })
+    Ok(exchanges)
 }
 
 impl Conversation {

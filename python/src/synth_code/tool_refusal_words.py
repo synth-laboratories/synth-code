@@ -167,6 +167,7 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "turn not found": "unknown_turn",
     "turn takes no messages now": "turn_not_steerable active_provider_turn_required",
     "session not found": "unknown_run",
+    "nothing to fork yet": "fork_history_empty",
     "session has ended": "run_already_ended run_ended",
     "too many agents at once": "worker_capacity",
     "earlier summary not found": "compaction_summary_missing",

@@ -337,6 +337,14 @@ fn context_docs(db: &Connection, run: &str) -> Result<Vec<ContextDoc>> {
 struct ContextUsage {
     reserved_context_bytes: Option<u64>,
     last_report: Option<ContextReport>,
+    /// The answer after `last_report` whose use nobody reported, as when it was cut off.
+    unreported: Option<UnreportedAnswer>,
+}
+
+#[derive(Serialize)]
+struct UnreportedAnswer {
+    seq: u64,
+    outcome: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -399,10 +407,34 @@ fn context_usage(db: &Connection, run: &str) -> Result<ContextUsage> {
             },
         )
         .optional()?;
+    let unreported = unreported_answer(db, run)?
+        .filter(|answer| last_report.as_ref().is_none_or(|report| answer.seq > report.seq));
     Ok(ContextUsage {
         reserved_context_bytes,
         last_report,
+        unreported,
     })
+}
+
+/// Core's newest ended turn, when its last request has no count. A refused turn asked nothing.
+fn unreported_answer(db: &Connection, run: &str) -> Result<Option<UnreportedAnswer>> {
+    let newest = db
+        .query_row(
+            "SELECT seq,json_extract(payload,'$.outcome.kind'),
+                    json_type(payload,'$.usage')='object' OR json_type(payload,'$.usage_ref')='object'
+                    OR json_extract(payload,'$.completed_step_usage.failed_attempt_usage')=?2
+             FROM events WHERE run=?1 AND kind='turn.finished' AND json_extract(payload,'$.role')='core'
+             ORDER BY seq DESC LIMIT 1",
+            params![run, crate::turn_settlement::FailedAttemptUsage::RetainedInCompletedSteps.as_str()],
+            |row| {
+                let answer = UnreportedAnswer { seq: row.get(0)?, outcome: row.get(1)? };
+                Ok((answer, row.get::<_, Option<bool>>(2)?.unwrap_or(false)))
+            },
+        )
+        .optional()?;
+    Ok(newest.and_then(|(answer, counted)| {
+        (!counted && answer.outcome.as_deref() != Some("refused")).then_some(answer)
+    }))
 }
 
 pub(crate) fn read(

@@ -1,4 +1,4 @@
-"""Open `/new` and `/resume RUN` off the UI thread; drain a typed switch or refusal (SYN-6442).
+"""Open `/new`, `/resume RUN` and `/fork` off the UI thread; drain a typed switch or refusal (SYN-6442).
 
 The loop shows the pending row the moment Enter lands, the worker reads the daemon's run
 list and creates the run, and `drain` hands back either the run to switch to or one status
@@ -15,7 +15,7 @@ from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
 
 __all__ = ["PENDING_ROW", "RunSwitch", "SwitchInFlight"]
 
-PENDING_ROW = {RunOpening.NEW: "Creating run…", RunOpening.RESUME: "Resuming…"}
+PENDING_ROW = {RunOpening.NEW: "Creating run…", RunOpening.RESUME: "Resuming…", RunOpening.FORK: "Forking…"}
 
 
 class SwitchInFlight(ValueError):

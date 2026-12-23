@@ -674,6 +674,27 @@ fn owner_view_context_usage_preserves_report_source_and_unknown_counts() -> Resu
     assert_eq!(report["cached_tokens"], 0);
     assert_eq!(report["output_tokens"], 9);
     assert!(report["reasoning_tokens"].is_null());
+
+    // A later answer that was cut off has no count, and the older count is not its own.
+    let finish = |offset: i64, payload: &str| -> Result<_> {
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,?2,'turn.finished',0,?3)",
+            rusqlite::params![RUN, seq + offset, payload],
+        )?;
+        Ok(view()?["context_usage"].clone())
+    };
+    assert!(stepped["context_usage"]["unreported"].is_null(), "the last answer has its count");
+    let refused = finish(5, r#"{"role":"core","outcome":{"kind":"refused"}}"#)?;
+    assert!(refused["unreported"].is_null(), "a refused turn asked nothing");
+    let cut = finish(6, r#"{"role":"core","outcome":{"kind":"cancelled"},
+        "completed_step_usage":{"failed_attempt_usage":"unavailable"}}"#)?;
+    assert_eq!(cut["last_report"]["seq"], seq + 4);
+    assert_eq!((&cut["unreported"]["seq"], &cut["unreported"]["outcome"]), (&(seq + 6).into(), &"cancelled".into()));
+    let kept = finish(7, r#"{"role":"core","outcome":{"kind":"failed"},
+        "completed_step_usage":{"failed_attempt_usage":"retained_in_completed_steps"}}"#)?;
+    assert!(kept["unreported"].is_null(), "the failed request itself was counted");
+    let counted = finish(8, r#"{"role":"core","outcome":{"kind":"completed"},"usage":{"input_tokens":80}}"#)?;
+    assert!(counted["unreported"].is_null() && counted["last_report"]["input_tokens"] == 80);
     Ok(())
 }
 

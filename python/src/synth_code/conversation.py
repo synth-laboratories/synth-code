@@ -23,6 +23,7 @@ from .agent_labels import AGENT_NAMES
 from .agent_messages import MESSAGE_LABELS
 from .agent_progress import without_handoff_markers, without_live_handoff_markers
 from .agent_stall import Stall
+from .carried_history import carried_row, forked_words
 from .cells import cell_width, fit_cells, graphemes, sanitize_text
 from .codex_turn_notes import STALE, TurnNote, TurnNotes
 from .effect_words import EffectEnd, EffectWords
@@ -1003,6 +1004,11 @@ class ConversationProjection:
         ):
             before, after = data["estimated_tokens_before"], data["estimated_tokens_after"]
             self._add("divider", "", f"Context compacted · {before:,}→{after:,} tokens")
+        elif kind == EventKind.HISTORY_CARRIED:
+            if (carried := carried_row(data)) is not None:
+                self._add(*carried)
+        elif kind == EventKind.RUN_FORKED:
+            self._add("divider", "", forked_words(data))
         elif is_file_edit(event):
             if kind == EventKind.EFFECT_PROPOSED:
                 self._add("user", "You", data.get("summary"))

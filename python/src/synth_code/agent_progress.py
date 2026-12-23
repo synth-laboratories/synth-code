@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .accounting import cut_without_count
 from .agent_incidents import AgentIncidents
 from .agent_labels import (
     CHECK_LABELS,
@@ -85,6 +86,8 @@ class _Turn:
     reads: list[str] = field(default_factory=list)
     check: _Check | None = None
     finished: bool = False
+    # The answer was cut off and has no count: what is known is from the requests before it.
+    cut: bool = False
     tokens: TokenCounts | None = None
     receipts: Usage | None = None
 
@@ -96,6 +99,8 @@ class _Turn:
         if not self.finished:
             return ""
         label = TOKENS_UNAVAILABLE if self.tokens is None else _tokens_label(self.tokens)
+        if self.cut:
+            return f"{label} · cut answer not counted" if self.tokens is not None else label
         # A price is shown only when every step of the turn was seen and carried one.
         if self.whole and self.receipts is not None and self.receipts.kind is UsageKind.REPORTED:
             label += f" · {format_decimal_usd(self.receipts.cost_usd)}"
@@ -198,8 +203,9 @@ class AgentProgress:
         elif kind == "side_digest.skipped_unchanged":
             turn.check = _Check(Check.UNCHANGED, _instant(event.get("at")))
         elif kind == "turn.finished":
-            turn.finished = True
-            turn.tokens = TokenCounts.from_mapping(data.get("usage"))
+            turn.finished, turn.cut = True, cut_without_count(data)
+            before = (data.get("completed_step_usage") or {}) if turn.cut else data
+            turn.tokens = TokenCounts.from_mapping(before.get("usage"))
 
     def _delivered(self, events: Iterable[int]) -> None:
         included = set(events)

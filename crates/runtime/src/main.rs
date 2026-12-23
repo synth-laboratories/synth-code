@@ -63,6 +63,7 @@ mod context_selected;
 mod journal_reply;
 mod lifecycle;
 mod messaging;
+mod notebook_privacy;
 mod review_handoff;
 mod review_standing;
 mod figures;

@@ -521,6 +521,15 @@ pub(crate) enum FailedAttemptUsage {
     RetainedInCompletedSteps,
 }
 
+impl FailedAttemptUsage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::RetainedInCompletedSteps => "retained_in_completed_steps",
+        }
+    }
+}
+
 /// Aggregated measured usage and reported charges from stepped-turn steps answered prior to
 /// failure. Missing token counts or charges stay `None` (`null`) and are never coerced to zero.
 /// An unreceipted failed attempt is excluded and marked explicitly via

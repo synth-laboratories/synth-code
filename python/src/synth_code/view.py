@@ -1063,6 +1063,12 @@ def _view_basename(run: str, name: str) -> str:
     return hashlib.sha256(json.dumps([run, name]).encode()).hexdigest()
 
 
+def saved_view_exists(state: Path, run: str, name: str) -> bool:
+    """Whether RUN was ever opened in the view NAME."""
+    lock = state / "views" / (_view_basename(run, name) + ".lock")
+    return lock.is_file() and not lock.is_symlink()
+
+
 def desktop_panels_enabled(state: Path, run: str) -> bool:
     # Ask needs a live terminal to handle the prompt. Never self-confirm on the Mac pipe.
     path = state / "views" / (_view_basename(run, "main") + ".json")

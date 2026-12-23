@@ -400,6 +400,8 @@ def _agent(connection, project, snapshot, action, params):
             }
         if grant.targets[target] != "block":
             raise AccessError(AccessCode.BLOCK_UNAVAILABLE)
+        # A line that its owner deleted is gone from the approved revision too. Undo brings it back.
+        _block(snapshot, target)
         block = _block(selected, target)
         if action == "agent/read":
             return _block_view(block, selected)

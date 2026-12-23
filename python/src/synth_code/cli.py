@@ -1485,7 +1485,8 @@ def _global_options() -> argparse.ArgumentParser:
     runs.add_argument("--rex-run-hex", dest="run", nargs=2, action=_RexResumeRun,
                       default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     options.add_argument("--wire-version", dest="version", type=int, default=2)
-    options.add_argument("--resume", dest="resume_view", metavar="VIEW")
+    options.add_argument("--resume", dest="resume_view", metavar="THREAD",
+                         help="Open a thread of this workspace again, by its id")
     options.add_argument("--viewer-key", type=Path)
     options.add_argument("--offline", action="store_true", help="Disable release network checks")
     options.add_argument("--profile", dest="profile_override", type=Path, default=None, help="Profile JSON path override")
@@ -2404,6 +2405,8 @@ def _dispatch(args, *, launcher, offline, parser, research, export_ui_trace=None
             raise CliInputError(error.code, str(error)) from error
     workspace = _resolve_workspace(args.pop("workspace"))
     state = args.pop("state")
+    if args["resume_view"] is not None and args["op"] is None:
+        _choose_resumed(args, state.resolve() if state else state_for(workspace))
     client_type = Client
     if args.get("op") == "side-angel" and args.get("angel_action") == "app":
         from .client import DesktopPanelClient
@@ -2425,6 +2428,26 @@ def _dispatch(args, *, launcher, offline, parser, research, export_ui_trace=None
         )
     finally:
         owner.reset(scope)
+
+
+def _choose_resumed(args: dict[str, object], state: Path) -> None:
+    """Turn `--resume NAME` into the run and view it means; refuse a name that means neither."""
+    from .resume_target import ResumeRefused, SavedView, resume_target
+    from .session_client.errors import SessionAttachError
+
+    try:
+        target = resume_target(state, args["run"], args["resume_view"])
+    except SessionAttachError as error:
+        raise CliInputError(error.code, str(error), ids={"stage": ResumeRefused.stage, "thread": args["resume_view"]}) from error
+    except ResumeRefused as error:
+        raise CliInputError(
+            error.code, error.detail, hint="/resume lists the threads of this workspace.",
+            ids={"stage": error.stage, "cause": error.cause.value, "thread": error.name},
+        ) from error
+    if isinstance(target, SavedView):
+        return
+    # A thread opens as its own run does, so its runtime starts where none is running.
+    args.update(run=target.run, resume_view=None, op="open")
 
 
 def _initial_profile(

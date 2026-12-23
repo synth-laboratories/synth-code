@@ -264,6 +264,8 @@ fn display_kind(kind: &str) -> bool {
             | crate::review_handoff::FINISHED
             | "run.started"
             | "run.finished"
+            | crate::turn_conversation::forked::CARRIED
+            | crate::turn_conversation::forked::FORKED
             | "user.message"
             | "user.steer"
             | "core.profile.active"

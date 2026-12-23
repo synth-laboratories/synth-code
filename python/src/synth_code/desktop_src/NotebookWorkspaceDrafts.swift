@@ -51,16 +51,17 @@ extension NotebookWorkspace {
 
   // Called only for a successful navigation after the project fence has matched.
   func switchPage(_ value: NotebookResponse, action: String) {
-    if state.pageID == nil, value.pageID != nil, action == "append" || action == "capture" {
+    if state.pageID == nil, value.pageID != nil, ["append","capture","capture-at"].contains(action) {
       // After a start, or another folder, there is no page yet to take the name of the day from.
       let key = activeTab?.key ?? "day:" + (value.pageTitle ?? "Today")
       state.tabs?.removeAll(where:{ $0.key == key })
       return
     }
     let steps = ["undo","redo"].contains(action)
-    guard steps || ["today","history","page","page-create","page-from-link"].contains(action) else { return }
+    guard steps || ["today","history","page","page-create","page-from-link","page-delete","page-restore"].contains(action) else { return }
+    let deleted = action == "page-delete" || state.sent?.action == "page-delete"
     if closingTab == nil { snapshotTab() }
-    if steps, let open = state.pageID, value.pages?.contains(where:{ $0.id == open }) == false { forget(page:open) }
+    if steps || deleted, let open = state.pageID, value.pages?.contains(where:{ $0.id == open }) == false { forget(page:open) }
     let key = value.pageID.map { "page:" + $0 } ?? "day:" + (value.pageTitle ?? "Today")
     // The day has its page now, and one tab.
     if value.pageID != nil {

@@ -117,7 +117,7 @@ def dispatch(
             raise ValueError("request_too_large")
         root = _check_outline_project(project_path, owner)
         desktop = _desktop_module()
-        result = desktop.respond(request, root)
+        result = desktop.respond(request, root, owner)
         return result, _OUTLINE_REPLY_BYTES_MAX
     raise ValueError("invalid_dispatch_kind")
 

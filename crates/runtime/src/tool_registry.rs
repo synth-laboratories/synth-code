@@ -894,6 +894,7 @@ fn read_file(args: &ReadArgs) -> Result<ToolDispatch> {
         Err(code) => return Ok(refused(code)),
     };
     if !path.starts_with('/') {
+        crate::files::refuse_notebook(std::path::Path::new(path))?;
         return read_workspace(path, path, mode);
     }
     match crate::files::resolve_external(path)? {
@@ -962,6 +963,7 @@ fn count_bytes(path: &str) -> Result<ToolDispatch> {
             }
         }
     } else {
+        crate::files::refuse_notebook(std::path::Path::new(path))?;
         let file = crate::files::read(path)?;
         (file.sha256, file.content.len())
     };
@@ -2498,6 +2500,58 @@ mod tests {
             ToolDispatch::Refused { code: ToolRefusalCode::ToolArgumentsInvalid }
         );
         let _ = std::fs::remove_dir_all(&external_dir);
+        Ok(())
+    }
+
+    /// The folders are found from HOME, and a relative path from the working folder, so the case runs
+    /// in a process of its own whose home folder is also its project.
+    #[test]
+    fn a_direct_read_opens_no_owners_notebook_folder() -> Result<()> {
+        const NAME: &str = "a_direct_read_opens_no_owners_notebook_folder";
+        let Some(home) = std::env::var_os("NOTEBOOK_READ_CHILD").map(std::path::PathBuf::from) else {
+            let home = std::env::temp_dir().join(format!("sc-owner-notes-{}", std::process::id()));
+            std::fs::create_dir_all(&home)?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &format!("tool_registry::tests::{NAME}")])
+                .current_dir(&home)
+                .env("HOME", &home)
+                .env("NOTEBOOK_READ_CHILD", &home)
+                .env("SYNTH_NOTEBOOK_STATE", home.join("moved"))
+                .status()?;
+            std::fs::remove_dir_all(&home)?;
+            anyhow::ensure!(status.success(), "{NAME} failed in its child");
+            return Ok(());
+        };
+        let support = "Library/Application Support/Synth Code";
+        let runs = home.join(".synth-code/mcp/state/notebook");
+        std::fs::create_dir_all(&runs)?;
+        let locator = serde_json::json!({"owner": home.join("connected"), "notes_root": home.join("notes")});
+        std::fs::write(runs.join("run-1.json"), locator.to_string())?;
+        std::fs::write(runs.join("run-2.json"), "damaged")?;
+        let owners = ["Notebook", "notebook-profile"].map(|name| format!("{support}/{name}"));
+        let closed = owners.iter().map(String::as_str).chain(["moved", "connected"]);
+        for folder in closed.clone().chain([support]) {
+            std::fs::create_dir_all(home.join(folder))?;
+            std::fs::write(home.join(folder).join("notes.json"), "{}\n")?;
+        }
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let read = |tool: &str, path: &std::path::Path| {
+            dispatch(&registry, tool, &serde_json::json!({"path": path}).to_string())
+        };
+        for tool in ["read_file", "count_bytes"] {
+            for folder in closed.clone() {
+                let name = std::path::Path::new(folder).join("notes.json");
+                for path in [home.join(&name), name] {
+                    assert_eq!(
+                        read(tool, &path)?,
+                        ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::HiddenTargetRefused) },
+                        "{tool} {path:?}"
+                    );
+                }
+            }
+            let beside = home.join(support).join("notes.json");
+            assert!(matches!(read(tool, &beside)?, ToolDispatch::Completed { .. }), "{tool} {beside:?}");
+        }
         Ok(())
     }
 

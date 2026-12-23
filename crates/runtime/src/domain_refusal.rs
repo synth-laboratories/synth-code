@@ -278,6 +278,7 @@ domain_refusal_codes! {
     TerminalConflict => ("terminal_conflict", Admission),
     TurnOutstanding => ("turn_outstanding", Admission),
     UnknownExperimentSource => ("unknown_experiment_source", Admission),
+    ForkHistoryEmpty => ("fork_history_empty", Admission),
     UnknownRun => ("unknown_run", Admission),
     UnknownViewer => ("unknown_viewer", Admission),
     UnsupportedModelProvider => ("unsupported_model_provider", Request),

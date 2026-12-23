@@ -25,6 +25,9 @@ pub const PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS: u8 = 2;
 /// Pause before re-sending a step the Gateway refused at call admission (its ~5 s admission budget ran out on a slow dependency).
 /// seconds, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS: u64 = 2;
+/// Bytes the runtime reads of a run's notebook record to find the owner's folder; same bound as notebook_run_locator_bytes_max. A longer one does not parse and names no folder.
+/// bytes, resource, at limit: drop_flagged. src/notebook_privacy.rs
+pub const NOTEBOOK_RUN_RECORD_BYTES_MAX: u64 = 16_384;
 /// Wall time one approved monitor probe may run before its process group is killed; two probes' worth is the ticker pass budget, kept under the 8 s journal timeout.
 /// seconds, resource, at limit: typed_refusal. src/monitors/probe_runner.rs
 pub const PROBE_TIMEOUT_SECONDS: u64 = 2;
