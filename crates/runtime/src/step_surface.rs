@@ -21,6 +21,7 @@ use crate::{
     adapter_frames::AdapterFrame,
     adapter_stream::{AdapterStream, Effect},
     budgets::LIMITS,
+    effort_policy::TurnEffort,
     fault::FaultCode,
     journal_reply::CommandReply,
     roles::ProviderDispatch,
@@ -97,7 +98,7 @@ pub(crate) fn step_turn_with(
     role: StepRole,
     provider: crate::roles::DispatchProvider,
     model: &str,
-    effort: Option<&str>,
+    effort: Option<TurnEffort>,
     instructions: &str,
     context: &str,
     reservation: i64,
@@ -132,12 +133,7 @@ pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Resul
         )
         .with_context(|| format!("step_turn_rebuild_missing_turn: {run}/{turn}"))?;
     let provider = crate::roles::DispatchProvider::from_assignment(&provider_raw)?;
-    let binding = crate::models::resolve_binding(db, run, &actor, provider.id())?;
-    let model = binding.model.ok_or_else(|| {
-        crate::domain_refusal::DomainRefusalCode::ModelTargetProviderRequired
-            .required(Some(run), "step_model_required")
-    })?;
-    let effort = binding.effort;
+    let (model, effort) = crate::effort_policy::reserved(db, run, reservation)?;
     let role = run_step_role(db, run, &actor)?;
     let body: Vec<u8> = db
         .query_row(
@@ -158,7 +154,7 @@ pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Resul
         role,
         provider,
         &model,
-        effort.as_deref(),
+        effort,
         &instructions,
         &context,
         reservation,
@@ -214,22 +210,13 @@ pub(crate) async fn run_steps<T: StepTransport>(
     let context = with_digest(dispatch.context(), section);
     let after = u64::try_from(started.reservation).context("step_turn_negative_reservation")?;
     turn.live.begin(turn.run, turn.id, after)?;
-    let (run, id, actor, provider) = (
-        turn.run.to_owned(),
-        turn.id.to_owned(),
-        dispatch.role().to_owned(),
-        dispatch.provider(),
-    );
+    let (run, id, reservation) = (turn.run.to_owned(), turn.id.to_owned(), started.reservation);
     let (instructions, model, effort) = turn
         .journal
         .transact(move |db| {
             let instructions = crate::turn_context::docs::instructions(db, &run, &id, role)?;
-            let binding = crate::models::resolve_binding(db, &run, &actor, provider.id())?;
-            let model = binding.model.ok_or_else(|| {
-                crate::domain_refusal::DomainRefusalCode::ModelTargetProviderRequired
-                    .required(Some(&run), "step_model_required")
-            })?;
-            Ok((instructions, model, binding.effort))
+            let (model, effort) = crate::effort_policy::reserved(db, &run, reservation)?;
+            Ok((instructions, model, effort))
         })
         .await?;
     let owned = step_turn_with(
@@ -239,7 +226,7 @@ pub(crate) async fn run_steps<T: StepTransport>(
         role,
         dispatch.provider(),
         &model,
-        effort.as_deref(),
+        effort,
         &instructions,
         &context,
         started.reservation,

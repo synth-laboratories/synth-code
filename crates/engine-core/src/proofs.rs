@@ -11,7 +11,7 @@ fn input_transition_reaches_one_terminal_state() {
     let phase: u8 = kani::any();
     let action: u8 = kani::any();
     kani::assume(phase <= 6);
-    kani::assume(action <= 5);
+    kani::assume(action <= 6);
     let turn = EntityId(String::new());
     let current = match phase {
         0 => Input::Received,
@@ -34,9 +34,10 @@ fn input_transition_reaches_one_terminal_state() {
         4 => InputChange::NotDeliver {
             reason: NonDelivery::Deadline,
         },
-        _ => InputChange::Quarantine {
+        5 => InputChange::Quarantine {
             fault: UpstreamRefusal::InvalidRequest,
         },
+        _ => InputChange::Requeue,
     };
 
     let result = current.advance(&change);
@@ -47,11 +48,13 @@ fn input_transition_reaches_one_terminal_state() {
         (1, 3) => Some("withdrawn"),
         (1, 4) => Some("not_delivered"),
         (1, 5) => Some("quarantined"),
+        (2, 6) => Some("queued"),
         _ => None,
     };
     assert_eq!(result.as_ref().ok().map(Input::phase), expected_phase);
 
-    if phase >= 2 {
+    // An admitted input leaves its turn only when the provider paused before the answer.
+    if phase >= 3 {
         assert!(result.is_err());
     }
 }

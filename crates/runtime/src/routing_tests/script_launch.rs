@@ -227,6 +227,14 @@ fn script_launch_settles_started_and_wakes_core_on_finished_and_failed() -> Resu
         let killed_fired: Vec<String> = pass(&mut db, 6_000)?.fired.into_iter().map(|fire| fire.key).collect();
         assert_eq!(killed_fired, [format!("monitor:{killed_id}")], "a timed-out script's in_doubt did not fire failed");
         assert_eq!(rejected(&mut db, &killed, 6_000)?, 0, "the bridge rejected the two-producer run");
+        // A failed script is never finalized; its supervisor's receipt says nothing more will come.
+        let state = |db: &Connection| -> Result<String> {
+            Ok(db.query_row("SELECT state FROM glyph_sources WHERE run=? AND stream=?", [RUN, killed.as_str()], |r| r.get(0))?)
+        };
+        assert_eq!(state(&db)?, "following");
+        std::fs::write(root.parent().context("effect root")?.join("exit.json"), "{}")?;
+        assert!(pass(&mut db, 7_000)?.fired.is_empty(), "the receipt fired a monitor again");
+        assert_eq!(state(&db)?, "ended");
         (finished_id, failed_id)
     };
     // Core's woken turns are queued: one woken input per fired monitor, and a claim dispatches
@@ -266,7 +274,7 @@ fn script_launch_refuses_typed_before_any_card() -> Result<()> {
     flag["packages"] = json!(["--index-url=https://example.invalid"]);
     assert!(refused(dispatch(&mut db, "r2", "script_launch", &flag)?)?.contains("script_arguments_invalid"));
     let mut repeated = launch_args(json!([]));
-    repeated["packages"] = json!(["dspy==3.5.0", "dspy==3.5.0"]);
+    repeated["packages"] = json!(["dspy==3.5.1", "dspy==3.5.1"]);
     assert!(refused(dispatch(&mut db, "r6", "script_launch", &repeated)?)?.contains("script_arguments_invalid"));
     let mut url = launch_args(json!([]));
     url["packages"] = json!(["dspy @ https://example.invalid/x.whl"]);
@@ -313,7 +321,7 @@ fn script_launch_refuses_typed_before_any_card() -> Result<()> {
     // A proposal shows presence, never the value.
     let mut present = launch_args(json!([{"name": "SCRIPT_TEST_API_KEY", "source": {"type": "dotenv", "path": dotenv}}]));
     // Package pins are admitted (the worker installs them); the card pins them.
-    present["packages"] = json!(["dspy==3.5.0"]);
+    present["packages"] = json!(["dspy==3.5.1"]);
     let ToolDispatch::AwaitingApproval { .. } = dispatch(&mut db, "p1", "script_launch", &present)? else {
         anyhow::bail!("script_launch with credentials did not propose");
     };
@@ -534,6 +542,10 @@ fn command_result_reads_exit_tail_and_written_files() -> Result<()> {
     std::fs::write(root.join("stderr.log"), collision.replace("'out'", "'out/run-1'"))?;
     let child = reply(&mut db, "r6", &operation.0)?;
     assert!(child["output"].get("recovery_hint").is_none());
+    std::fs::write(root.join("stderr.log"), "pdflatex: pdflatex33219.fls: Operation not permitted\n")?;
+    let refused = reply(&mut db, "r7", &operation.0)?;
+    let hint = &refused["output"]["recovery_hint"];
+    assert_eq!((&hint["code"], &hint["writable"]), (&json!("system_refusal_reported"), &json!(["out"])), "{refused}");
     let viewer_request = serde_json::from_value(json!({
         "version":crate::protocol::WIRE_VERSION,"run":RUN,"viewer":"test-viewer",
         "command":{"op":"command_log","job":operation.0,"offset":0,"stream":"stderr"},
@@ -544,6 +556,47 @@ fn command_result_reads_exit_tail_and_written_files() -> Result<()> {
     let refusal = denied.downcast_ref::<crate::fault::Refusal>().context("typed viewer refusal")?;
     assert_eq!(refusal.code, crate::fault::RefusalCode::Domain(crate::domain_refusal::DomainRefusalCode::ViewerAccessDenied));
     assert_eq!(refusal.failed_check, "viewer_scoped_read");
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Nothing expands `writes`, so a pattern would put a card in front of the owner that grants nothing useful.
+#[test]
+fn a_write_path_written_as_a_pattern_is_refused_before_a_card() -> Result<()> {
+    let dir = scratch("write-pattern")?;
+    let workspace = dir.join("workspace");
+    let mut db = configured(Connection::open(dir.join("journal.sqlite"))?, &workspace)?;
+    std::fs::create_dir_all(workspace.join("app/[id]"))?;
+    std::fs::write(workspace.join("what?.txt"), "kept\n")?;
+    let job = |path: &str| json!({"argv": ["latexmk", "-pdf", "odd.tex"], "command": null, "cwd": ".",
+        "timeout_seconds": 300, "writes": ["odd.pdf", path], "network": "off"});
+    let automation = |path: &str| json!({"action": "validate", "automation_id": null, "label": "Paper", "definition": {
+        "type": "dag", "then": {"type": "none"},
+        "steps": [{"id": "build", "needs": [], "job": job(path), "attempts_max": 1}]}});
+    let cards = |db: &Connection| Ok::<i64, anyhow::Error>(db.query_row("SELECT count(*) FROM effects", [], |row| row.get(0))?);
+
+    for (call, path) in ["pdflatex*.fls", "run?.log", "seed[12].csv", "app/[id]/page*.tsx", "app/[slug]/page.tsx"].into_iter().enumerate() {
+        for (tool, arguments, code) in [
+            ("command_run", job(path), "command_write_path_pattern"),
+            ("temper_automation", automation(path), "automation_command_invalid"),
+        ] {
+            let ToolDispatch::RefusedWith { refusal, .. } = dispatch(&mut db, &format!("{tool}-{call}"), tool, &arguments)? else {
+                anyhow::bail!("{tool} accepted {path}");
+            };
+            assert_eq!(refusal.code, code, "{path}: {}", refusal.cause);
+            assert!(refusal.cause.ends_with(path) && refusal.cause.contains("list a folder"), "{}", refusal.cause);
+        }
+    }
+    assert_eq!(cards(&db)?, 0);
+
+    for (call, path) in ["what?.txt", "app/[id]", "app/[id]/page.tsx"].into_iter().enumerate() {
+        let asked = dispatch(&mut db, &format!("real-{call}"), "command_run", &job(path))?;
+        assert!(matches!(asked, ToolDispatch::AwaitingApproval { .. }), "{path}: {asked:?}");
+        let valid = dispatch(&mut db, &format!("valid-{call}"), "temper_automation", &automation(path))?;
+        assert!(matches!(valid, ToolDispatch::Completed { .. }), "{path}: {valid:?}");
+    }
+    assert_eq!(cards(&db)?, 3);
+    drop(db);
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

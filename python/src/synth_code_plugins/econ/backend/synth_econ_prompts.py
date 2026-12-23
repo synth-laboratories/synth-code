@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .synth_econ_project import SHA, EconError, digest, encode
+from .synth_econ_trace_lineage import RunKind
 
 __all__ = [
     "ECON_TRACE_VERSION",
@@ -117,16 +118,6 @@ class AuthorRole(StrEnum):
     RUNNER = "runner"
     TOOL = "tool"
     UNKNOWN = "unknown"
-
-
-class RunKind(StrEnum):
-    """Closed run-kind enum aligned with ``econ-trace/1`` ``runs[].kind``."""
-
-    ROOT = "root"
-    RETRY = "retry"
-    RESUME = "resume"
-    FOLLOW_UP = "follow-up"
-    DOWNSTREAM = "downstream"
 
 
 _PARENT_REQUIRED_ARTIFACT_KINDS = frozenset(

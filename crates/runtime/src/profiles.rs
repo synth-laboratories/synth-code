@@ -431,6 +431,7 @@ pub(crate) fn configure_with_initial_models(
             previous,
             Some(candidate),
         )?;
+        let subagents_ended = crate::delegation::waiting_wake(&tx, run)?;
         crate::composition::install(
             &tx,
             run,
@@ -443,6 +444,9 @@ pub(crate) fn configure_with_initial_models(
             params![run, seq, revision, config],
         )?;
         crate::wakes::policy::configure_agents(&tx, run, &profile)?;
+        if let Some(after_pause_of) = subagents_ended {
+            crate::delegation::wake_under_profile(&tx, run, seq, after_pause_of.as_deref())?;
+        }
         crate::models::apply_initial_side_models(&tx, run, profile.side, initial_side_models)?;
         seq
     };

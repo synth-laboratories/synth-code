@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
@@ -19,9 +18,7 @@ from ..model_capabilities import (
     resolve_model_capabilities,
 )
 from ..model_catalog import (
-    AvailabilityReason,
     CatalogFreshness,
-    CatalogOrigin,
     FundingSource,
     Modality,
     ModelCatalogEntry,
@@ -35,15 +32,13 @@ from ..model_catalog import (
     SupportState,
 )
 from ..model_catalog import ReasoningEffort as CatalogEffort
+from ..model_list_view import Remedy, Unavailable, choosable, cost_label, unavailable
+from ..model_routes import model_route
 from ..model_runtime.reasoning_policy import (
-    ReasoningBinding,
     ReasoningEffort,
-    RouteReasoningCapabilities,
-    UpdateSupport,
     format_effort_label,
     parse_effort,
 )
-from ..model_runtime.reasoning_state import VERIFIED_PERSISTENT_MODELS
 
 __all__ = [
     "CapabilityBadges",
@@ -58,7 +53,6 @@ __all__ = [
     "RoleRouteConfig",
     "RoleSelectionBinding",
     "SelectionReceipt",
-    "format_cost_basis",
     "format_provider_label",
     "format_service_tier_label",
 ]
@@ -115,16 +109,6 @@ _PROVIDER_LABELS: Mapping[str, str] = {
     "codex": "ChatGPT",
 }
 
-_FUNDING_LABELS: Mapping[FundingSource, str] = {
-    FundingSource.SYNTH_FREE: "Synth Free",
-    FundingSource.SYNTH_ALLOWANCE: "Synth Allowance",
-    FundingSource.SYNTH_PAID: "Synth Paid",
-    FundingSource.CHATGPT_SUBSCRIPTION: "ChatGPT Subscription",
-    FundingSource.BYOK: "BYOK",
-    FundingSource.LOCAL: "Local",
-    FundingSource.UNKNOWN: "Unknown",
-}
-
 _TIER_LABELS: Mapping[ServiceTier, str] = {
     ServiceTier.STANDARD: "Standard",
     ServiceTier.FAST: "Fast",
@@ -159,31 +143,6 @@ def format_provider_label(provider_id: str) -> str:
 def format_service_tier_label(tier: ServiceTier) -> str:
     """Concise UI label for a service tier."""
     return _TIER_LABELS[tier]
-
-
-def _format_micros(micros: int, currency: str) -> str:
-    amount = (Decimal(micros) / Decimal(1_000_000)).quantize(Decimal("0.01"))
-    prefix = "$" if currency == "USD" else f"{currency} "
-    return f"{prefix}{amount}"
-
-
-def format_cost_basis(
-    funding_source: FundingSource,
-    price_units: PriceUnits | None,
-) -> str:
-    """Concise cost basis label; missing price measurements are never coerced to zero."""
-    base = _FUNDING_LABELS.get(funding_source, funding_source.value)
-    if price_units is None:
-        return base
-    parts: list[str] = []
-    if price_units.input_micros_per_unit is not None:
-        parts.append(f"in {_format_micros(price_units.input_micros_per_unit, price_units.currency)}")
-    if price_units.output_micros_per_unit is not None:
-        parts.append(f"out {_format_micros(price_units.output_micros_per_unit, price_units.currency)}")
-    if not parts:
-        return base
-    unit_label = price_units.unit.replace("per_", "/")
-    return f"{base} · {' '.join(parts)} {unit_label}"
 
 
 def to_runtime_effort(effort: CatalogEffort | ReasoningEffort | str) -> ReasoningEffort:
@@ -292,6 +251,7 @@ class PickerModelOption:
     retirement: RetirementMetadata | None
     selectable: bool
     disabled_reason: str | None
+    remedy: Remedy | None
     exclusion_reason: ExclusionReason | None
     sort_key: tuple[str, int, int, str]
 
@@ -334,6 +294,7 @@ class PickerModelOption:
             "lifecycle": self.lifecycle.value,
             "selectable": self.selectable,
             "disabled_reason": self.disabled_reason,
+            "remedy": self.remedy.value if self.remedy else None,
             "exclusion_reason": self.exclusion_reason.value if self.exclusion_reason else None,
         }
 
@@ -446,7 +407,7 @@ class PickerProjection:
     role_kind: PickerRoleKind
     target_label: str
     catalog_revision: str | None
-    catalog_origin: CatalogOrigin | None
+    source: str | None  # Where the list comes from. None: no list yet.
     catalog_freshness: CatalogFreshness | None
     account_id: str | None
     options: tuple[PickerModelOption, ...]
@@ -461,7 +422,7 @@ class PickerProjection:
             "role_kind": self.role_kind.value,
             "target_label": self.target_label,
             "catalog_revision": self.catalog_revision,
-            "catalog_origin": self.catalog_origin.value if self.catalog_origin else None,
+            "catalog_origin": self.source,
             "catalog_freshness": self.catalog_freshness.value if self.catalog_freshness else None,
             "account_id": self.account_id,
             "options": [opt.to_payload() for opt in self.options],
@@ -534,16 +495,20 @@ class PickerProjection:
         }
 
 
-def disabled_reason_label(
-    entry: ModelCatalogEntry, exclusion: ExclusionReason | None
-) -> str:
-    if entry.authorization.reason_detail:
-        return entry.authorization.reason_detail
-    if exclusion is not None:
-        return EXCLUSION_LABELS.get(exclusion, exclusion.value)
-    if entry.authorization.availability is not AvailabilityReason.AVAILABLE:
-        return entry.authorization.availability.value.replace("_", " ").capitalize()
-    return "Unavailable"
+# The list says nothing about the model yet. The runtime still takes the ones it knows.
+_UNCHECKED = (ExclusionReason.ACCOUNT_REQUIRED, ExclusionReason.NON_LIVE_CATALOG_ORIGIN)
+
+
+def refusal(entry: ModelCatalogEntry, resolved: ResolvedModelCapabilities) -> Unavailable | None:
+    """Why this role cannot use the model now: the runtime's reason first, then the role's own."""
+    if resolved.dispatch_authorized:
+        return None
+    if (reason := unavailable(entry)) is not None:
+        return reason
+    exclusion = resolved.exclusion_reason
+    if exclusion is None or (exclusion in _UNCHECKED and choosable(entry)):
+        return None
+    return Unavailable(EXCLUSION_LABELS[exclusion])
 
 
 def resolve_entry_for_route(
@@ -583,27 +548,26 @@ def build_picker_option(
     tiers = tuple(resolved.allowed_tiers or ())
     default_tier = resolved.default_tier or (tiers[0] if tiers else None)
 
-    is_astra = entry.identity.model_id in VERIFIED_PERSISTENT_MODELS
+    known = model_route(entry.identity.provider_id, entry.identity.model_id)
+    offered = known is None or known.persistent_reasoning.state is not SupportState.UNSUPPORTED
     persistent_ok = (
-        is_astra
+        offered
         and resolved.dispatch_authorized
         and resolved.affordances.persistent_reasoning is SupportState.SUPPORTED
         and route.role_permissions.allow_persistent_mode
     )
+    refused = refusal(entry, resolved)
     persistent_disabled: str | None = None
     if not persistent_ok:
-        if not is_astra:
-            persistent_disabled = "Only available on verified gpt-6.3-astra routes"
+        if not offered:
+            persistent_disabled = "Not supported"
         elif not route.role_permissions.allow_persistent_mode:
             persistent_disabled = "Role does not allow persistent reasoning"
         elif not resolved.dispatch_authorized:
-            persistent_disabled = disabled_reason_label(entry, resolved.exclusion_reason)
+            persistent_disabled = "Not checked" if refused is None else refused.label
         else:
-            persistent_disabled = "Persistent reasoning unverified on this route"
+            persistent_disabled = "Unverified route"
 
-    disabled_reason = (
-        None if resolved.dispatch_authorized else disabled_reason_label(entry, resolved.exclusion_reason)
-    )
     badges = CapabilityBadges(
         modalities=tuple(resolved.allowed_modalities or ()),
         streaming=resolved.streaming,
@@ -623,9 +587,7 @@ def build_picker_option(
         display_name=entry.display_name,
         snapshot_id=entry.identity.snapshot_id,
         description=entry.description,
-        cost_basis=format_cost_basis(
-            entry.commercial.funding_source, entry.commercial.price_units
-        ),
+        cost_basis=cost_label(entry.commercial.funding_source, entry.commercial.price_units),
         funding_source=entry.commercial.funding_source,
         price_units=entry.commercial.price_units,
         capabilities=badges,
@@ -641,41 +603,9 @@ def build_picker_option(
         is_current=is_current,
         lifecycle=entry.visibility.lifecycle,
         retirement=entry.visibility.retirement,
-        selectable=resolved.dispatch_authorized,
-        disabled_reason=disabled_reason,
+        selectable=refused is None,
+        disabled_reason=None if refused is None else refused.label,
+        remedy=None if refused is None else refused.remedy,
         exclusion_reason=resolved.exclusion_reason,
         sort_key=entry.sort_key,
-    )
-
-
-def build_route_reasoning_caps(
-    route: RoleRouteConfig,
-    response: ModelListResponse,
-    option: PickerModelOption,
-    resolved: ResolvedModelCapabilities,
-    *,
-    persistent_mode: bool,
-) -> RouteReasoningCapabilities:
-    update_support = (
-        UpdateSupport.VERIFIED_CACHE_SAFE
-        if resolved.affordances.cache_preserving_effort_change is SupportState.SUPPORTED
-        else (
-            UpdateSupport.UNSUPPORTED
-            if resolved.affordances.cache_preserving_effort_change is SupportState.UNSUPPORTED
-            else UpdateSupport.UNKNOWN
-        )
-    )
-    binding = ReasoningBinding(
-        account_id=response.scope.account or "anonymous",
-        role=route.role,
-        model_id=option.model_id,
-        mode="persistent" if persistent_mode else "standard",
-        transport=transport_to_reasoning_str(route.transport),
-    )
-    return RouteReasoningCapabilities(
-        binding=binding,
-        supported_efforts=frozenset(option.supported_efforts),
-        default_effort=option.default_effort,
-        update_support=update_support,
-        single_agent_responses=route.single_agent_responses,
     )

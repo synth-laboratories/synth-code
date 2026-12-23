@@ -37,6 +37,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from .labels import said_words
 from .limits import LIMITS
 from .panel_mux_runner import (
     PanelInvalidArgumentError,
@@ -1294,11 +1295,10 @@ def render_panel_status_png(
         exit_code = clean_panel.get("exit_code")
         last_pid = clean_panel.get("last_pid")
         restarts = clean_panel.get("restart_count", 0)
-        crash_text = (
-            f"✕ PROCESS CRASHED · EXIT CODE {exit_code if exit_code is not None else 'UNKNOWN'}"
-            f" · LAST PID {last_pid if last_pid is not None else '-'}"
-            f" · RESTARTS {restarts}"
-        )
+        crash_text = " · ".join(filter(None, (
+            "✕ PROCESS CRASHED", exit_code is not None and f"EXIT CODE {exit_code}",
+            last_pid is not None and f"LAST PID {last_pid}", f"RESTARTS {restarts}",
+        )))
         banner_h = 26
         canvas.stroke_rounded_rect(
             body_x,
@@ -1325,7 +1325,7 @@ def render_panel_status_png(
         reason = _scrub_text(clean_panel.get("invalidation_reason") or "target_changed")
         invalidated = clean_panel.get("invalidated_targets") or []
         stale_text = (
-            f"! STALE · RE-CHECK REQUIRED ({reason})"
+            f"! STALE · RE-CHECK REQUIRED · {said_words(reason)}"
             f" · {len(invalidated)} target file(s) drifted"
         )
         banner_h = 26
@@ -1862,7 +1862,7 @@ def _draw_overview_tile(
         canvas.draw_text(
             inner_x,
             cur_y,
-            f"! STALE ({reason})",
+            f"! STALE · {said_words(reason)}",
             _COLOR_RED,
             scale=1,
             max_width=inner_w,

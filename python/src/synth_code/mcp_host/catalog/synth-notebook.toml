@@ -1,0 +1,17 @@
+# The notebook server that ships with Synth Code (SUB-1144). It has no network.
+id = "synth-notebook"
+title = "Synth Notebook"
+url = "bundled:synth-notebook"
+transport = "stdio"
+scopes = ""
+always_show = ["notebook_scope", "notebook_search", "notebook_read_revision", "notebook_propose_edit"]
+
+[policy]
+# A proposal or a request changes no note, no file and starts nothing. It waits in the notebook's
+# review queue, so the owner decides there and not a second time on a card here.
+read_names = [
+    "notebook_scope", "notebook_search", "notebook_read_revision", "notebook_backlinks",
+    "notebook_propose_edit", "notebook_view_read", "notebook_view_preview", "notebook_view_propose",
+    "notebook_view_state", "notebook_view_point", "notebook_view_request_action",
+    "notebook_widget_read", "notebook_widget_propose", "notebook_writeup_draft", "notebook_writeup_check",
+]

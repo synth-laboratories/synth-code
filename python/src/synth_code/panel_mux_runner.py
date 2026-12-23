@@ -30,12 +30,13 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import IntFlag, auto
@@ -43,13 +44,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, Self
 
+from . import panel_lease
 from .limits import LIMITS
+from .panel_card import Network, PanelCardRefused
+from .panel_proposal import Launch, LaunchState, PanelPrograms, ProposalRefused, ProposedProgram
 from .redact import redact
 from .scoped_root_reader import (
     ReadOnlyRoot,
     ScopedReadError,
     ScopedRootReader,
 )
+from .script_sandbox import Surface
 
 __all__ = [
     "PANEL_INPUT_EVENT_TYPES",
@@ -86,6 +91,7 @@ __all__ = [
     "encode_bgra_to_png",
     "generate_panel_nonce",
     "is_sensitive_env_key",
+    "read_panel_records",
     "read_shm_bgra_frame",
     "write_shm_bgra_frame",
 ]
@@ -1029,7 +1035,7 @@ class PanelSurfaceChannel:
         self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server_sock.bind(str(self.sock_path))
         os.chmod(self.sock_path, 0o600)
-        self._server_sock.listen(1)
+        self._server_sock.listen()
         self._server_sock.settimeout(LIMITS.daemon_connect_retry_seconds)
 
         self._thread = threading.Thread(
@@ -1063,24 +1069,34 @@ class PanelSurfaceChannel:
                 if self._closed:
                     conn.close()
                     break
-                if self._peer_sock is not None:
-                    try:
-                        self._peer_sock.close()
-                    except OSError:
-                        pass
+            conn.settimeout(LIMITS.daemon_connect_retry_seconds)
+            buf = bytearray()
+            hello = self._read_hello(conn, buf)
+            if hello is None:
+                # Nothing was sent to it and nothing it sent was used.
+                conn.close()
+                continue
+            with self._lock:
+                self.peer_authenticated = True
                 self._peer_sock = conn
-                conn.settimeout(LIMITS.daemon_connect_retry_seconds)
                 pending = list(self._pending_messages)
                 self._pending_messages.clear()
             self._peer_connected.set()
+            self._handle_child_line(hello)
 
             for msg in pending:
                 self._write_json_line_locked_best_effort(conn, msg)
 
-            buf = bytearray()
             max_line = LIMITS.panel_request_frame_bytes_max
             try:
                 while not self._closed:
+                    while b"\n" in buf:
+                        nl = buf.index(b"\n")
+                        raw_line = bytes(buf[0:nl])
+                        del buf[0 : nl + 1]
+                        if not raw_line.strip():
+                            continue
+                        self._handle_child_line(raw_line)
                     try:
                         chunk = conn.recv(LIMITS.blob_read_page_bytes)
                     except TimeoutError:
@@ -1092,13 +1108,6 @@ class PanelSurfaceChannel:
                     buf.extend(chunk)
                     if len(buf) > max_line * (1 + 1):
                         break
-                    while b"\n" in buf:
-                        nl = buf.index(b"\n")
-                        raw_line = bytes(buf[0:nl])
-                        del buf[0 : nl + 1]
-                        if not raw_line.strip():
-                            continue
-                        self._handle_child_line(raw_line)
             finally:
                 with self._lock:
                     if self._peer_sock is conn:
@@ -1109,6 +1118,32 @@ class PanelSurfaceChannel:
                 except OSError:
                     pass
 
+    def _read_hello(self, conn: socket.socket, buf: bytearray) -> bytes | None:
+        """The peer's first line when it is a hello with this channel's nonce, else None. Later bytes stay in BUF."""
+        deadline = time.monotonic() + LIMITS.panel_mux_first_frame_seconds
+        while b"\n" not in buf:
+            if self._closed or time.monotonic() >= deadline or len(buf) > LIMITS.panel_request_frame_bytes_max:
+                return None
+            try:
+                chunk = conn.recv(LIMITS.blob_read_page_bytes)
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        line, _, rest = bytes(buf).partition(b"\n")
+        buf[:] = rest
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return None
+        nonce = message.get("nonce") if isinstance(message, dict) and message.get("type") == "hello" else None
+        if not isinstance(nonce, str) or not hmac.compare_digest(nonce.encode(), self._nonce.encode()):
+            return None
+        return line
+
     def _handle_child_line(self, raw_line: bytes) -> None:
         try:
             msg = json.loads(raw_line.decode("utf-8"))
@@ -1118,13 +1153,7 @@ class PanelSurfaceChannel:
             return
         msg_type = msg.get("type")
         with self._lock:
-            if msg_type == "hello":
-                supplied = msg.get("nonce")
-                if isinstance(supplied, str) and hmac.compare_digest(
-                    supplied, self._nonce
-                ):
-                    self.peer_authenticated = True
-            elif msg_type == "frame_ready":
+            if msg_type == "frame_ready":
                 seq = msg.get("seq")
                 if isinstance(seq, int) and seq > self.last_frame_seq:
                     self.last_frame_seq = seq
@@ -1372,6 +1401,10 @@ class PanelRecord:
     updated_at: str = field(default_factory=_utc_now)
     crashed_at: str | None = None
     retired_at: str | None = None
+    launch: Launch | None = None
+    server: str | None = None  # the running panel server that answers for this panel (`panel_lease`)
+    asked: int = 0  # counts the agent's show and hide calls, so that a repeated show is seen as a new one
+    output: str | None = None  # what an approved program prints
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1419,6 +1452,10 @@ class PanelRecord:
             "updated_at": self.updated_at,
             "crashed_at": self.crashed_at,
             "retired_at": self.retired_at,
+            "launch": self.launch,
+            "server": self.server,
+            "asked": self.asked,
+            "output": self.output,
         }
 
     @classmethod
@@ -1482,12 +1519,98 @@ class PanelRecord:
             retired_at=(
                 str(raw["retired_at"]) if raw.get("retired_at") is not None else None
             ),
+            launch=_read_launch(raw.get("launch")),
+            server=str(raw["server"]) if raw.get("server") is not None else None,
+            asked=int(raw.get("asked", 0)),
+            output=str(raw["output"]) if raw.get("output") is not None else None,
         )
+
+
+def _read_launch(raw: object) -> Launch | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) != Launch.__required_keys__:
+        raise ValueError("launch fields")
+    return Launch(state=LaunchState(raw["state"]).value, effect=str(raw["effect"]), digest=str(raw["digest"]),
+                  code=None if raw["code"] is None else str(raw["code"]))
+
+
+def read_panel_records(state_path: Path) -> dict[str, PanelRecord]:
+    """The saved panels of one run. The file is replaced, never written in place, so a reader needs no lock."""
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(state_path, read_flags)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PanelMuxError(
+                f"panel registry at {state_path} must not be a symlink",
+                code="panel_registry_symlink_refused",
+            ) from exc
+        raise PanelMuxError(
+            f"panel registry at {state_path} is unreadable: {exc}",
+            code="panel_registry_corrupt",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PanelMuxError(
+                f"panel registry at {state_path} must be a regular file",
+                code="panel_registry_corrupt",
+            )
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw_bytes = stream.read(LIMITS.image_attachment_bytes_max + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > LIMITS.image_attachment_bytes_max:
+        raise PanelMuxError(
+            f"panel registry at {state_path} exceeds maximum size",
+            code="panel_registry_corrupt",
+        )
+    try:
+        raw = json.loads(
+            raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant
+        )
+    except PanelMuxError:
+        raise
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PanelMuxError(
+            f"panel registry at {state_path} is unreadable or corrupt: {exc}",
+            code="panel_registry_corrupt",
+        ) from exc
+    panels = raw.get("panels") if isinstance(raw, Mapping) else None
+    if not isinstance(panels, Mapping):
+        raise PanelMuxError(
+            f"panel registry at {state_path} is missing panels map",
+            code="panel_registry_corrupt",
+        )
+    records: dict[str, PanelRecord] = {}
+    for pid, entry in panels.items():
+        if not isinstance(entry, Mapping):
+            raise PanelMuxError(
+                f"panel registry entry {pid!r} must be a mapping",
+                code="panel_registry_corrupt",
+            )
+        try:
+            records[str(pid)] = PanelRecord.from_dict(entry)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PanelMuxError(
+                f"panel registry entry {pid!r} is corrupt: {exc}",
+                code="panel_registry_corrupt",
+            ) from exc
+    return records
 
 
 @dataclass
 class _LiveChild:
-    proc: subprocess.Popen[bytes]
+    proc: subprocess.Popen[bytes] | ProposedProgram
     log_file: Any
     channel: PanelSurfaceChannel | None = None
 
@@ -1502,7 +1625,11 @@ class SupervisedPanelManager:
         workspace: Path | str | None = None,
         max_live_panels: int = SIDE_PANELS_LIVE_MAX,
         stop_grace_seconds: float | None = None,
+        programs: PanelPrograms | None = None,
     ) -> None:
+        """PROGRAMS is set for panels of an outside agent: their commands wait for a person's approval."""
+        self._programs = programs
+        self._lease = None
         if isinstance(max_live_panels, bool) or max_live_panels <= 0:
             raise PanelInvalidArgumentError("max_live_panels must be a positive integer")
         self.state_dir = Path(state_dir)
@@ -1523,6 +1650,8 @@ class SupervisedPanelManager:
         self._thread_lock = threading.RLock()
         self._children: dict[str, _LiveChild] = {}
         self._nonces: dict[str, str] = {}
+        if programs is not None:
+            self._lease = panel_lease.hold(self.state_dir)
         self._atexit_registered = False
         atexit.register(self.close_all)
         self._atexit_registered = True
@@ -1532,6 +1661,10 @@ class SupervisedPanelManager:
 
     def __exit__(self, *_exc: object) -> None:
         self.close_all()
+
+    @property
+    def _server(self) -> str | None:
+        return None if self._lease is None else self._lease.server
 
     @contextmanager
     def _state_lock(self) -> Iterator[None]:
@@ -1571,75 +1704,7 @@ class SupervisedPanelManager:
             os.close(fd)
 
     def _load_records_unlocked(self) -> dict[str, PanelRecord]:
-        read_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            fd = os.open(self.state_path, read_flags)
-        except FileNotFoundError:
-            return {}
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise PanelMuxError(
-                    f"panel registry at {self.state_path} must not be a symlink",
-                    code="panel_registry_symlink_refused",
-                ) from exc
-            raise PanelMuxError(
-                f"panel registry at {self.state_path} is unreadable: {exc}",
-                code="panel_registry_corrupt",
-            ) from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise PanelMuxError(
-                    f"panel registry at {self.state_path} must be a regular file",
-                    code="panel_registry_corrupt",
-                )
-            with os.fdopen(fd, "rb") as stream:
-                fd = -1
-                raw_bytes = stream.read(LIMITS.image_attachment_bytes_max + 1)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if len(raw_bytes) > LIMITS.image_attachment_bytes_max:
-            raise PanelMuxError(
-                f"panel registry at {self.state_path} exceeds maximum size",
-                code="panel_registry_corrupt",
-            )
-        try:
-            raw = json.loads(
-                raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant
-            )
-        except PanelMuxError:
-            raise
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise PanelMuxError(
-                f"panel registry at {self.state_path} is unreadable or corrupt: {exc}",
-                code="panel_registry_corrupt",
-            ) from exc
-        panels = raw.get("panels") if isinstance(raw, Mapping) else None
-        if not isinstance(panels, Mapping):
-            raise PanelMuxError(
-                f"panel registry at {self.state_path} is missing panels map",
-                code="panel_registry_corrupt",
-            )
-        records: dict[str, PanelRecord] = {}
-        for pid, entry in panels.items():
-            if not isinstance(entry, Mapping):
-                raise PanelMuxError(
-                    f"panel registry entry {pid!r} must be a mapping",
-                    code="panel_registry_corrupt",
-                )
-            try:
-                records[str(pid)] = PanelRecord.from_dict(entry)
-            except (KeyError, TypeError, ValueError) as exc:
-                raise PanelMuxError(
-                    f"panel registry entry {pid!r} is corrupt: {exc}",
-                    code="panel_registry_corrupt",
-                ) from exc
-        return records
+        return read_panel_records(self.state_path)
 
     def _save_records_unlocked(self, records: Mapping[str, PanelRecord]) -> None:
         payload = {
@@ -1678,7 +1743,8 @@ class SupervisedPanelManager:
         if record.kind == "rune_app":
             channel = PanelSurfaceChannel(
                 panel_id=record.panel_id,
-                state_dir=self.state_dir,
+                # An outside agent's program may write in the folder of its frame file, so it has its own.
+                state_dir=self.state_dir if self._programs is None else self.state_dir / "launched" / short_hash,
                 nonce=nonce,
                 width=record.width,
                 height=record.height,
@@ -1695,7 +1761,11 @@ class SupervisedPanelManager:
             mux_sock=channel.sock_path if channel is not None else None,
             shm_path=channel.shm_path if channel is not None else None,
             port=port,
+            base_env=None if self._programs is None else {},
         )
+        if self._programs is not None:
+            self._propose_child_unlocked(record, self._programs, channel, nonce, env)
+            return
 
         cwd = record.cwd or (str(self.workspace) if self.workspace is not None else str(self.state_dir))
         log_flags = (
@@ -1751,6 +1821,64 @@ class SupervisedPanelManager:
         record.shm_path = str(channel.shm_path) if channel is not None else None
         record.nonce_sha256 = _sha256_hex(nonce.encode("utf-8"))
 
+    def _propose_child_unlocked(self, record: PanelRecord, programs: PanelPrograms,
+                                channel: PanelSurfaceChannel | None, nonce: str, env: Mapping[str, str]) -> None:
+        port = env.get("SYNTH_PANEL_PORT")
+        surface = Surface(None if channel is None else channel.sock_path, None if channel is None else channel.shm_path,
+                          None if port is None else int(port))
+        # Linux gives a program without the network its own loopback, which its panel cannot reach.
+        network = Network.ON if surface.port is not None and sys.platform == "linux" else Network.OFF
+        try:
+            program = programs.propose(
+                panel_id=record.panel_id, title=record.title, kind=record.kind, program=record.launch_command or (),
+                snapshot=record.snap_command, environment=env, surface=surface, network=network,
+            )
+        except (PanelCardRefused, ProposalRefused) as refused:
+            if channel is not None:
+                channel.close()
+            raise PanelLaunchError(str(refused), code=str(refused.code), panel_id=record.panel_id) from refused
+        self._children[record.panel_id] = _LiveChild(proc=program, log_file=None, channel=channel)
+        self._nonces[record.panel_id] = nonce
+        record.launch = program.launch()
+        record.output = str(program.output)
+        record.status = record.launch["state"]
+        record.port = surface.port
+        record.endpoint = None if surface.port is None else f"http://127.0.0.1:{surface.port}"
+        record.mux_sock = str(channel.sock_path) if channel is not None else None
+        record.shm_path = str(channel.shm_path) if channel is not None else None
+        record.nonce_sha256 = _sha256_hex(nonce.encode("utf-8"))
+
+    def _poll_program_unlocked(self, record: PanelRecord, program: ProposedProgram) -> bool:
+        launch, before = program.launch(), (record.launch, record.pid)
+        record.pid = program.pid
+        record.last_pid = record.pid or record.last_pid
+        if (launch, record.pid) == before:
+            return False
+        record.launch = launch
+        record.updated_at = _utc_now()
+        if launch["state"] == LaunchState.RUNNING:
+            record.status = "stale" if record.stale else "active"
+        elif launch["state"] == LaunchState.ENDED:
+            record.status, record.exit_code, record.crashed_at = "crashed", program.poll(), record.updated_at
+        else:
+            record.status = launch["state"]
+        return True
+
+    def _asked_before_unlocked(self, record: PanelRecord, program: Sequence[str] | None,
+                               snapshot: Sequence[str] | None) -> bool:
+        """Whether RECORD already asks for this very program, so that a second call adds no second card.
+        A settled request is closed instead, and the caller may ask again."""
+        child = self._children.get(record.panel_id)
+        if child is None and record.status == LaunchState.EXPIRED:
+            record.visibility = "retired"
+        if child is None or not isinstance(child.proc, ProposedProgram):
+            return False
+        if child.proc.settled():
+            self._terminate_child_unlocked(record.panel_id)
+            record.visibility = "retired"
+            return False
+        return record.launch_command == program and record.snap_command == snapshot
+
     def _terminate_child_unlocked(self, panel_id: str, *, remove_files: bool = True) -> None:
         child = self._children.pop(panel_id, None)
         self._nonces.pop(panel_id, None)
@@ -1759,6 +1887,13 @@ class SupervisedPanelManager:
         if child.channel is not None:
             child.channel.send_shutdown()
         proc = child.proc
+        if isinstance(proc, ProposedProgram):
+            proc.terminate()
+            with suppress(subprocess.TimeoutExpired):  # Its own supervisor still stops it.
+                proc.wait(self.stop_grace_seconds + LIMITS.research_job_stop_grace_seconds)
+            if child.channel is not None and remove_files:
+                child.channel.close()
+            return
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -1791,6 +1926,15 @@ class SupervisedPanelManager:
             return False
         changed = False
         child = self._children.get(record.panel_id)
+        if child is not None and isinstance(child.proc, ProposedProgram):
+            return self._poll_program_unlocked(record, child.proc)
+        if child is None and self._programs is not None and record.launch is not None:
+            if record.status in {LaunchState.EXPIRED, "crashed"}:
+                return False
+            self._programs.abandon(record.launch["effect"])
+            record.launch = Launch(**{**record.launch, "state": LaunchState.EXPIRED.value})
+            record.status, record.pid, record.updated_at = LaunchState.EXPIRED.value, None, _utc_now()
+            return True
         if child is not None:
             rc = child.proc.poll()
             if rc is not None:
@@ -1874,6 +2018,8 @@ class SupervisedPanelManager:
         )
         clean_cmd = _validate_command(launch_command, label="launch_command")
         clean_snap_cmd = _validate_command(snap_command, label="snap_command")
+        if self._programs is not None and clean_snap_cmd is not None and clean_cmd is None:
+            raise PanelInvalidArgumentError("snap_command needs launch_command", panel_id=clean_id)
         norm_evidence = _normalize_evidence_identity(
             evidence_identity, workspace=self.workspace
         )
@@ -1891,8 +2037,16 @@ class SupervisedPanelManager:
             records = self._load_records_unlocked()
             for existing in records.values():
                 self._poll_record_health_unlocked(existing)
+                if self._lease is not None and not panel_lease.is_held(self.state_dir, existing.server):
+                    # Its server has gone, so its name and its place are free.
+                    existing.visibility = existing.status = "retired"
 
             existing_rec = records.get(clean_id)
+            if existing_rec is not None and existing_rec.visibility != "retired" and self._asked_before_unlocked(
+                existing_rec, clean_cmd, clean_snap_cmd
+            ):
+                self._save_records_unlocked(records)
+                return existing_rec.to_dict()
             if existing_rec is not None and existing_rec.visibility != "retired":
                 raise PanelInvalidArgumentError(
                     f"panel {clean_id!r} is already registered and live; use panel_update or panel_retire first",
@@ -1929,6 +2083,7 @@ class SupervisedPanelManager:
                 height=eff_height,
                 created_at=now,
                 updated_at=now,
+                server=self._server,
             )
 
             self._spawn_child_unlocked(record)
@@ -1974,6 +2129,8 @@ class SupervisedPanelManager:
             self._check_record_targets_unlocked(record)
 
             record.visibility = "visible"
+            record.server = self._server
+            record.asked += 1
             record.placement = clean_placement
             if clean_bounds is not None:
                 record.bounds = clean_bounds
@@ -2015,6 +2172,7 @@ class SupervisedPanelManager:
             self._check_record_targets_unlocked(record)
 
             record.visibility = target_vis
+            record.asked += 1
             record.focus = False
             record.updated_at = _utc_now()
 
@@ -2300,7 +2458,8 @@ class SupervisedPanelManager:
             record.restart_count += 1
             record.exit_code = None
             record.crashed_at = None
-            record.status = "stale" if record.stale else "active"
+            if record.launch is None:
+                record.status = "stale" if record.stale else "active"
             self._check_record_targets_unlocked(record)
             record.updated_at = _utc_now()
             self._save_records_unlocked(records)
@@ -2366,6 +2525,7 @@ class SupervisedPanelManager:
                 effective_snap = override_snap_cmd or record.snap_command
                 if (
                     record.kind == "rune_app"
+                    and (record.launch is None or record.launch["state"] == LaunchState.RUNNING)
                     and record.status != "crashed"
                     and record.visibility != "retired"
                     and record.shm_path is not None
@@ -2402,6 +2562,18 @@ class SupervisedPanelManager:
                         screenshot_sha256 = _sha256_hex(png_bytes)
                         source_mode = "rune_shm_raw"
                         frame_seq = frame.seq
+                elif self._programs is not None:
+                    if child is not None and isinstance(child.proc, ProposedProgram) and record.status in {"active", "stale"}:
+                        try:
+                            picture = child.proc.snapshot(self._snapshots_dir)
+                        except ProposalRefused as refused:
+                            raise PanelLaunchError(str(refused), code=refused.code, panel_id=clean_id) from refused
+                        if picture is not None:
+                            _atomic_write_bytes(png_path, picture)
+                            png_descriptor = self._describe_snapshot_png(png_path)
+                            snapshot_png_path = str(png_path)
+                            screenshot_sha256 = _sha256_hex(picture)
+                            source_mode = "snap_command_png"
                 elif effective_snap is not None and record.status != "crashed":
                     nonce = self._nonces.get(clean_id) or generate_panel_nonce()
                     env = build_scrubbed_panel_env(
@@ -2540,6 +2712,8 @@ class SupervisedPanelManager:
             panel_ids = list(self._children.keys())
             for pid in panel_ids:
                 self._terminate_child_unlocked(pid, remove_files=True)
+        if self._lease is not None:
+            self._lease.release()
         # Clean up any empty external temp socket dirs left behind.
         short_dir = _short_socket_directory(self.state_dir)
         if short_dir.exists():

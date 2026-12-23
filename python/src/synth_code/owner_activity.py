@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from .cells import sanitize_text
 from .job_tray import JobRow, job_title, readable_operation
 from .memory_labels import MEMORY_CHANGE_KINDS, memory_change_text
+from .project_file import ProjectFileRefusal
 from .redact import redact
 
 _MONITOR = {
@@ -101,6 +102,15 @@ def _exit_reason(state: str, exit_code: object) -> str:
 _STOP_REFUSED = {"already_finished": "already finished", "replaced": "was replaced"}
 
 
+def _project_file_refused(event: Mapping, data: Mapping, sequence: int) -> OwnerActivity | None:
+    file, code = data.get("file"), data.get("code")
+    if not isinstance(file, str) or code not in set(ProjectFileRefusal):
+        return None
+    detail = _details(event, File=file, Reason=code)
+    name = sanitize_text(file).strip()
+    return OwnerActivity("Project file", f"{name} not read · {ProjectFileRefusal(code).words}", sequence, detail)
+
+
 class OwnerActivityProjection:
     def __init__(self) -> None:
         self._jobs: dict[str, _JobActivity] = {}
@@ -140,6 +150,8 @@ class OwnerActivityProjection:
             detail = _details(event, Revision=data.get("revision"), Project=data.get("project_id"),
                               Entry=data.get("entry_id"))
             return OwnerActivity("Memory", text, sequence, detail)
+        if kind == "project_file.refused":
+            return _project_file_refused(event, data, sequence)
         if kind == "monitor.control":
             action, phase = data.get("action"), data.get("phase")
             if isinstance(action, str) and isinstance(phase, str) and (label := _MONITOR.get((action, phase))):

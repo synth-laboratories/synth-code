@@ -671,11 +671,17 @@ function render() {
       card.className = "catalog-row";
       card.append(external(result.url, result.title), el("p", result.summary),
         el("small", `${result.field} · ${result.version} · ${result.review}`));
+      if (result.fetch) {
+        const facts = rows([["Clone", result.fetch.clone], ["Folder", result.fetch.folder],
+          ["SHA-256", result.fetch.manifest_sha256]]);
+        facts.className = "fetch";
+        card.append(facts);
+      }
       view.append(card);
     }
     const footer = el("footer");
     footer.className = "catalog-meta";
-    footer.append(external("https://www.usesynth.ai/econ#research-results", "Synth Econ results"),
+    footer.append(external("https://github.com/synth-laboratories/econ/tree/80584937dbb43481f3a604efb89e5ff7467acde9/solutions", "Synth Econ results"),
       el("p", state.public.length ? `${state.public.length} public results` : "No archived results in this catalog"));
     view.append(footer);
     return;

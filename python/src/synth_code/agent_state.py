@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 
+from .agent_labels import ADVICE_LABELS, NO_REPLY, OUTCOME_LABELS, WATCH_LABELS, agent_name, wake_label
 from .limits import LIMITS
 from .side_panel import profile_side_agents
 
@@ -39,39 +40,6 @@ _TRIGGERS = {
     "index.observation": "Index observation",
     "node.closed": "Task closed",
 }
-_SIGNALS = {
-    "job.failed": "Job failure",
-    "approval.pending>10min": "Approval overdue",
-    "source.monitorable": "New source",
-    "glyph.source.registered": "New data stream",
-    "source.registered": "Source registered",
-    "glyph.paired_exception": "Paired exception",
-    "panel.stale": "Stale panel",
-    "turn.settled:core": "Core finished",
-}
-_HANDOFF = {
-    "accepted": "Core accepted",
-    "already_in_progress": "Core already working",
-    "declined": "Core declined",
-    "needs_evidence": "Core needs evidence",
-}
-_OUTCOMES = {
-    "quiet": "No chat reply",
-    "recommend": "Recommendation queued",
-    "no_change": "No change recommended",
-    "abstain": "Abstained",
-    "queued": "Queued for Core",
-    "delivered": "Delivered",
-    "suggest": "Suggested a change",
-    "completed": "Completed",
-    "cancelled": "Cancelled",
-    "failed": "Failed",
-    "refused": "Refused",
-    "timed_out": "Timed out",
-    "budget_exceeded": "Budget exceeded",
-}
-
-
 _CONTEXT = {
     "goal": "Owner requests",
     "journal_digest_since_last_review": "Journal updates",
@@ -84,6 +52,10 @@ _CONTEXT = {
     "width_tiers": "Widths",
     "glyph_skills": "Glyph skills",
 }
+
+
+# Where an agent's review limit is set (`LimitSource`, src/review_limit.rs).
+_LIMIT_SOURCES = {"runtime": "Default", "project": "Project", "profile": "Profile"}
 
 
 def _policy_rows(policy):
@@ -100,10 +72,12 @@ def _policy_rows(policy):
         rows.append(f"Cadence · {cadence}{suffix}")
     elif "cadence_seconds" in policy and seconds is None:
         rows.append("Cadence · Off")
+    if limit := _review_limit(policy.get("review_limit")):
+        rows.append(limit)
     context = [_CONTEXT[key] for key in policy.get("context", ()) if key in _CONTEXT]
     if context:
         rows.append("Context · " + " · ".join(context))
-    recipients = [_name(name).capitalize() for name in policy.get("recipients", ())]
+    recipients = [agent_name(_name(name)) for name in policy.get("recipients", ())]
     if recipients:
         rows.append("Can message · " + " · ".join(recipients))
     authority = {"own_only": "Own monitors", "cross_agent": "All monitors"}.get(policy.get("monitors"))
@@ -121,21 +95,26 @@ def _policy_rows(policy):
     return rows
 
 
+def _review_limit(limit):
+    """`Waiting reviews · 2 max · Profile`: the agent's limit and the setting it comes from."""
+    if not isinstance(limit, dict):
+        return ""
+    value, source = limit.get("value"), _LIMIT_SOURCES.get(limit.get("source"))
+    return f"Waiting reviews · {value} max · {source}" if type(value) is int and source else ""
+
+
 def _name(value):
     return " ".join(value.split())[:LIMITS.agent_wake_name_chars] if isinstance(value, str) else ""
 
 
 def _signal(key):
-    if key == "cadence":
-        return "Scheduled check"
-    signal = key.removeprefix("signal:")
-    if signal.startswith("user.asked:"):
-        return "Direct message"
-    return _SIGNALS.get(signal, _name(signal) if key.startswith("signal:") else "Scheduled wake")
+    if known := wake_label(key):
+        return known
+    return _name(key.removeprefix("signal:")) if key.startswith("signal:") else "Scheduled wake"
 
 
 def lifecycle_fields(kind, data, roles):
-    """Select scalar fields only. No prompts, message parts, fault details or tool output."""
+    """Select scalar fields only. No prompts, message parts or tool output, and of a fault only its code and sentence."""
     if kind == "agent_wakes.armed":
         return {"wakes": [
             {"role": row["role"], "key": _name(row.get("key"))}
@@ -155,7 +134,11 @@ def lifecycle_fields(kind, data, roles):
         return {"role": data["role"], "threshold_percent": threshold}
     result = {key: _name(data[key]) for key in _FACTS[kind] if key in data}
     if kind == "turn.finished":
-        result["outcome"] = {"kind": _name((data.get("outcome") or {}).get("kind"))}
+        # A refusal, a time limit and a stop are told apart by the reason and the code, not by the kind.
+        outcome, fault = data.get("outcome") or {}, data.get("fault")
+        result["outcome"] = {key: _name(outcome[key]) for key in ("kind", "reason") if isinstance(outcome.get(key), str)}
+        if isinstance(fault, dict):
+            result["fault"] = {key: fault[key] for key in ("code", "label") if isinstance(fault.get(key), str)}
     return result
 
 
@@ -168,6 +151,7 @@ class AgentState:
         self.routes = {}
         self.policies = {}
         self.signals = {}
+        self._watches: dict[str, list[str]] = {}
         self.turns = {}
         self.history = {}
         self.machines = {}
@@ -206,7 +190,7 @@ class AgentState:
             for name in list(entries):
                 if role not in self.rules.get(name, ()):
                     del entries[name]
-        for store in (self.signals, self.history, self.machines, self.deadlines, self.policies):
+        for store in (self.signals, self._watches, self.history, self.machines, self.deadlines, self.policies):
             for role in store.keys() - set(keys.values()):
                 del store[role]
 
@@ -271,6 +255,7 @@ class AgentState:
         kind, data = event["kind"], event["payload"]
         if kind == "agent_wakes.armed":
             self.signals.clear()
+            self._watches.clear()
             self.deadlines.clear()
             self.partial = False
             for wake in data.get("wakes", ()):
@@ -278,6 +263,9 @@ class AgentState:
                 if role:
                     signals = self.signals.setdefault(role, [])
                     name = _signal(wake.get("key", ""))
+                    watched = self._watches.setdefault(role, [])
+                    if (looks_for := WATCH_LABELS.get(wake.get("key", ""))) and looks_for not in watched:
+                        watched.append(looks_for)
                     due = wake.get("due_ms")
                     if type(due) is int and 0 < due < 253402300800000:
                         self.deadlines[role] = min(self.deadlines.get(role, due), due)
@@ -354,21 +342,25 @@ class AgentState:
         if kind == "turn.cancel_requested":
             return "Stopping"
         if kind == "turn.finished":
-            return _OUTCOMES.get((data.get("outcome") or {}).get("kind"), "Ended")
+            return OUTCOME_LABELS.get((data.get("outcome") or {}).get("kind"), "Ended")
         if kind == "advisor.handoff_included" and data.get("recipient") == "core":
             return "Included in Core request"
         if kind == "advisor.handoff_resolved":
-            return _HANDOFF.get(data.get("disposition"))
+            return ADVICE_LABELS.get(data.get("disposition"))
         if kind in ("side.outcome", "advisor.review.finished"):
-            return _OUTCOMES.get(data.get("outcome"), "Review finished")
+            return OUTCOME_LABELS.get(data.get("outcome"), "Review finished")
         return None
 
     def recent_labels(self, role):
         """Keep the recommendation in a short timeline even when the review has no chat reply."""
         rows = [item["label"] for item in reversed(self.history.get(role, ()))]
-        if rows and rows[0] in {*_HANDOFF.values(), "Included in Core request"}:
-            rows = [label for label in rows if label not in {"Completed", "No chat reply", "Started"}]
+        if rows and rows[0] in {*ADVICE_LABELS.values(), "Included in Core request"}:
+            rows = [label for label in rows if label not in {"Completed", NO_REPLY, "Started"}]
         return rows[:LIMITS.agent_timeline_preview_rows]
+
+    def watches(self, role: str) -> tuple[str, ...]:
+        """What the agent's armed wakes look out for."""
+        return tuple(self._watches.get(role, ()))
 
     def detail(self, role):
         return {

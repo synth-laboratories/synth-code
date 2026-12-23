@@ -25,7 +25,6 @@ use crate::{
     Dispatch, Journal, call, composition,
     journal_reply::CommandReply,
     roles::TurnReservation,
-    surface::{LiveState, SourceTransport},
     fault::{CheckValue, EngineFault, FaultCode, FaultIds, Refusal, RefusalCode, Stage},
     hillclimb,
     journal_actor::CommitHints,
@@ -372,41 +371,6 @@ impl Gateway {
         Ok(Subscribed { after }.into())
     }
 
-    async fn checked_core_denial(
-        &self,
-        request: &Request,
-    ) -> Result<Option<crate::core_eligibility::CheckedDenial>> {
-        let Command::SubmitInput(submission) = &request.command else {
-            return Ok(None);
-        };
-        if submission.target.0 != "core" || !crate::core_eligibility::has_denial() {
-            return Ok(None);
-        }
-        let run = request.run.clone();
-        let route = self.actor.transact(move |db| {
-            let profile_exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM profiles WHERE run=?1)",
-                [&run],
-                |row| row.get(0),
-            )?;
-            if !profile_exists {
-                return Ok(None);
-            }
-            let (_, profile) = crate::profiles::load_active(db, &run)?;
-            let (provider, _) = profile.assignment(db, &run, "core")?;
-            let model = if crate::core_eligibility::applies_provider(provider) {
-                crate::models::selected(db, &run, "core", provider)?
-            } else {
-                None
-            };
-            Ok(model.map(|model| (provider, model)))
-        }).await?;
-        let Some((provider, model)) = route else {
-            return Ok(None);
-        };
-        Ok(crate::core_eligibility::recheck(provider, &model).await)
-    }
-
     async fn dispatch(&self, mut request: Request) -> Result<CommandReply> {
         match &mut request.command {
             Command::SourceRegister(registration) => {
@@ -457,22 +421,16 @@ impl Gateway {
             let mut wait = self.bootstrap_done.clone();
             let _ = wait.wait_for(|done| *done).await;
         }
-        if let Command::SourceSnapshot(lookup) = &request.command {
-            let source = lookup.source.clone();
+        if let Command::ModelList(list) = &request.command {
+            crate::model_discovery::refresh(&self.actor, &request.run, list).await?;
+        }
+        if let Command::SourceSnapshot(_) = &request.command {
             let run = request.run.clone();
             let reply = call(&self.actor, Dispatch::Request(request), false).await?;
             let CommandReply::SourceSnapshot(mut snapshot) = reply else {
                 anyhow::bail!("invalid_source_snapshot_reply");
             };
-            snapshot.live = Some(match snapshot.transport() {
-                SourceTransport::Journal => LiveState::Journal {
-                    health: "connected",
-                    streams: std::collections::BTreeMap::new(),
-                },
-                SourceTransport::Push => {
-                    LiveState::Push(self.actor.surfaces().snapshot(&run, &source)?)
-                }
-            });
+            snapshot.attach_live(&run, self.actor.surfaces())?;
             return Ok(snapshot.into());
         }
         if let Command::GetInputResult { .. } = &request.command {
@@ -496,7 +454,7 @@ impl Gateway {
         let retain_custody = turn.is_some()
             || wake.is_some()
             || (!crate::journal::is_read(&request) && crate::surface::is_command(&request.command));
-        let observed = self.checked_core_denial(&request).await?;
+        let observed = crate::core_eligibility::checked_denial(&self.actor, &request).await?;
         let reply = match observed {
             Some(denial) => {
                 let surfaces = self.actor.surfaces().clone();
@@ -698,7 +656,7 @@ fn describe(lifecycle: Option<crate::runtime_idle::Lifecycle>) -> Result<Command
         versions: [1, 2],
         retention: "local_until_removed",
         target: std::env::current_dir()?,
-        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","build_wake_authority","monitor.control","monitor.control_status","monitor.control_identity","job.launch.bind","job.launch.settle","job.stop.refused","memory.record","plugin.access.revoked"],
+        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","defer","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","panels.standing","build_wake_authority","monitor.control","monitor.control_status","monitor.control_identity","automation.list","automation.control","automation.link","job.launch.bind","job.launch.settle","job.stop.refused","memory.record","plugin.access.revoked"],
         plugins: &["research","memory","skills","swarms","hillclimb"],
         manifests: [hillclimb::manifest()],
         capabilities: composition::installed_capabilities(),

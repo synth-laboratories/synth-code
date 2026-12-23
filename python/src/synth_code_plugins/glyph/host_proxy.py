@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from synth_code.versioning import HOST_RELEASE
 from synth_code.view_intent import (
     INTENT_ACTION_TIERS,
     ApprovalGrant,
@@ -465,7 +466,7 @@ class GlyphHostMCPProxy:
         transport: TransportFn | None = None,
         intent_router: ViewIntentRouter | None = None,
         server_name: str = "synth-code-glyph-proxy",
-        version: str = "0.0.4",
+        version: str = HOST_RELEASE,
     ) -> None:
         if type(max_request_bytes) is not int or max_request_bytes < 1 or max_request_bytes > MAX_PROXY_REQUEST_BYTES:
             raise ValueError("invalid max_request_bytes")

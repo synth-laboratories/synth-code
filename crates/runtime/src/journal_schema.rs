@@ -57,7 +57,7 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
          SELECT r.run,COALESCE(e.phase,?) FROM runs r LEFT JOIN endings e ON e.run=r.run",
         [RunLifecycle::Active.phase()],
     )?;
-    tx.execute_batch(crate::monitor_control::SCHEMA)?;
+    crate::monitor_control::initialize(&tx)?;
     tx.execute_batch(crate::job_launch_custody::SCHEMA)?;
     crate::job_launch_custody::migrate_node(&tx)?;
     tx.execute_batch(crate::blobs::SCHEMA)?;
@@ -74,6 +74,7 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::compaction::SCHEMA)?;
     tx.execute_batch(crate::settings_boundary::SCHEMA)?;
     tx.execute_batch(crate::effect_delivery::SCHEMA)?;
+    crate::effect_delivery::supersede::migrate_phase(&tx)?;
     tx.execute_batch(crate::rex_custody::delivery::SCHEMA)?;
     tx.execute_batch(crate::run_facts::SCHEMA)?;
     tx.execute_batch(crate::provider_approval::SCHEMA)?;
@@ -89,6 +90,10 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::wakes::SCHEMA)?;
     // lane:monitors migration step `monitors_v1` (SYN-6424).
     tx.execute_batch(crate::monitors::SCHEMA)?;
+    // Migration step `rows_set_aside_v1`: rows a shared pass could not process.
+    tx.execute_batch(crate::set_aside::SCHEMA)?;
+    // Migration step `automations_v1` (SUB-634..640): automations, their history, commands and controls.
+    tx.execute_batch(crate::automations::SCHEMA)?;
     // lane:context migration step `context_v1` (SYN-6435): the docs each stepped turn used.
     tx.execute_batch(crate::turn_context::docs::SCHEMA)?;
     // Migration step `playbooks_v1` (lane:playbook, SYN-6432).
@@ -115,7 +120,7 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::mcp_bridge::servers_line::SCHEMA)?;
     // Migration step `step_inbox_v1` (lane:steerstep, SYN-6469): step-boundary inbox deliveries.
     tx.execute_batch(crate::step_inbox::SCHEMA)?;
-    tx.execute_batch(crate::step_steering::SCHEMA)?;
+    crate::step_steering::initialize(&tx)?;
     // Migration step `step_context_v1` (owner, 2026-12-11): each step's context plan.
     tx.execute_batch(crate::step_context::SCHEMA)?;
     tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)

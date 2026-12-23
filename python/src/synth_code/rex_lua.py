@@ -16,20 +16,25 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from difflib import get_close_matches
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from . import ui_trace
+from .cli_refusal import listed_choices
 from .client import Client, Rejected
+from .edition import Feature, feature_available
 from .limits import LIMITS
 from .omission import clip_chars
+from .rex_environment import rex_environment
 
 _MODULE = "synth_code.lua"
+# The plugin that `synth_code.lua` declares to a Rex that has blocks of other makers.
+BLOCKS_MODULE = "synth_code_blocks.lua"
 _ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _KEY = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
 _LINK = re.compile(rf"synth://trial/({_KEY})/({_KEY})@rev=([1-9][0-9]{{0,18}})")
@@ -37,11 +42,7 @@ _REQUEST_BYTES_MAX = LIMITS.rex_lua_request_bytes_max
 _SHIPPED_DIGEST_PREFIX = b"-- synth-code-shipped-sha256: "
 _SHIPPED_DIGEST_RE = re.compile(rb"^-- synth-code-shipped-sha256: ([0-9a-f]{64})\n")
 
-CUSTOM_ACTION_SCHEMA = "synth-code.rex-custom-action.v1"
-CUSTOM_ACTION_ALLOWLIST: frozenset[str] = frozenset(
-    {"open", "follow", "compare", "pin", "focus", "status", "snapshot"}
-)
-CUSTOM_ACTION_FORBIDDEN: frozenset[str] = frozenset(
+PRIVILEGED_ACTIONS: frozenset[str] = frozenset(
     {
         "approve",
         "approve_request",
@@ -62,14 +63,6 @@ CUSTOM_ACTION_FORBIDDEN: frozenset[str] = frozenset(
         "terminal_write",
     }
 )
-_CUSTOM_ACTION_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
-_CUSTOM_PARAM_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_CUSTOM_ACTION_KEYS = frozenset({"schema", "action", "name", "capability", "params", "token"})
-_CUSTOM_ACTION_REQUIRED_KEYS = frozenset({"schema", "action", "name", "capability"})
-_CUSTOM_ACTIONS_MAX = LIMITS.rex_pick_choices_max
-_CUSTOM_PARAMS_MAX = LIMITS.rex_pick_choices_max
-_CUSTOM_TITLE_CHARS_MAX = LIMITS.rex_pick_choice_chars_max
-
 MCP_EVENTS_BRIDGE_SCHEMA = "synth-code.mcp-events-rex-action.v1"
 MCP_EVENTS_BRIDGE_ACTIONS: frozenset[str] = frozenset(
     {"mcp_events_hooks", "mcp_events_dispatch"}
@@ -127,85 +120,42 @@ def _lookup_refusal(returncode: int, stderr: bytes | str | None) -> RexLuaRefuse
     )
 
 
+# Modes that need the native runtime or a listener. `rex_cli.LOCAL` holds the others.
+_MODES = ("setup", "listen", "bridge", "agent-tools", "lab-lua", "lab-install")
+
+
 def _mode(value: str) -> int | str:
-    if value in {
-        "setup",
-        "status",
-        "doctor",
-        "privacy",
-        "back",
-        "actions",
-        "recipes",
-        "hooks",
-        "listen",
-        "bridge",
-        "agent-tools",
-        "lab-lua",
-        "lab-install",
-    }:
+    from .rex_cli import LOCAL
+
+    if value in LOCAL or value in _MODES:
         return value
     try:
         sequence = int(value)
     except ValueError as error:
+        commands = sorted((*LOCAL, *_MODES))
+        near = get_close_matches(value, commands, n=1)
         raise argparse.ArgumentTypeError(
-            "Expected an event sequence, setup, status, doctor, privacy, back, actions, recipes, hooks, lab-install or listen"
+            f"Unknown command: {value} · " + (f"{near[0]}?" if near else listed_choices(commands))
         ) from error
     if sequence < 1:
-        raise argparse.ArgumentTypeError("Expected a positive event sequence")
+        raise argparse.ArgumentTypeError(f"Not an event number: {value}")
     return sequence
 
 
 def register_parser(parser: argparse.ArgumentParser) -> None:
-    help_text = (
-        "Event sequence, setup, status, doctor, privacy, back, actions, recipes, hooks, lab-install or listen"
-        if sys.platform == "darwin"
-        else "Event sequence, status, doctor, privacy, back, actions, recipes or hooks"
-    )
-    parser.add_argument("seq", type=_mode, help=help_text)
+    parser.add_argument("seq", type=_mode, metavar="COMMAND", help="An event sequence, or a command such as actions, run, "
+                        "preview, recipes, hooks, teach, project, enable, reload, safe, disable, uninstall, setup, doctor, privacy or back")
+    parser.add_argument("words", nargs="*", metavar="ARG", help="The command's own words")
     parser.add_argument("--session")
     parser.add_argument("--block")
-    parser.add_argument(
-        "--window",
-        default=None,
-        help="Optional Rex window:<id> filter (back)",
-    )
-    parser.add_argument(
-        "--dir",
-        dest="config_dir",
-        type=Path,
-        default=None,
-        help="Target Rex config directory (setup, status, doctor, and lab-install)",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Back up and overwrite an existing Rex Lua module (setup and lab-install)",
-    )
-    parser.add_argument(
-        "--json",
-        dest="as_json",
-        action="store_true",
-        help="Output machine-readable JSON (doctor, status, privacy, back, actions, recipes, hooks)",
-    )
-    parser.add_argument(
-        "--mcp-tools",
-        dest="mcp_tools",
-        action="store_true",
-        help="Export MCP tool schemas for the Rex action catalog (actions)",
-    )
-    parser.add_argument(
-        "--describe",
-        metavar="ACTION",
-        default=None,
-        help="Describe a single Rex catalog action schema (actions)",
-    )
-    parser.add_argument(
-        "--store",
-        dest="store_path",
-        type=Path,
-        default=None,
-        help="Override local JSON store path (recipes, hooks)",
-    )
+    parser.add_argument("--window", default=None, help="Rex window:<id> (back)")
+    parser.add_argument("--dir", dest="config_dir", type=Path, default=None, help="Rex configuration folder")
+    parser.add_argument("--force", action="store_true", help="Back up and replace a module with local edits")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
+    parser.add_argument("--args", dest="action_args", metavar="JSON", default=None, help="Action arguments (run, preview)")
+    parser.add_argument("--mcp-tools", dest="mcp_tools", action="store_true", help="Print the MCP tools (actions)")
+    parser.add_argument("--describe", metavar="ACTION", default=None, help="Print one action (actions)")
+    parser.add_argument("--store", dest="store_path", type=Path, default=None, help="Another hook store (hooks)")
     if sys.platform == "darwin":
         parser.add_argument(
             "--capture-selection",
@@ -250,56 +200,9 @@ def _synth_code_home() -> Path:
     return Path.home() / ".synth-code"
 
 
-def default_recipes_store_path() -> Path:
-    """Default local atomic 0o600 store path for named Rex workspace recipes."""
-    return _synth_code_home() / "rex" / "workspace-recipes.json"
-
-
 def default_hooks_store_path() -> Path:
     """Default local atomic 0o600 state store path for bounded Rex event hooks."""
     return _synth_code_home() / "rex" / "event-hooks.json"
-
-
-def list_workspace_recipes(store_path: Path | None = None) -> dict[str, Any]:
-    """List saved local Rex workspace recipes with secret-scrubbed output."""
-    from .readiness_snapshot import scrub_mapping
-    from .rex_workspace_recipes import (
-        WORKSPACE_RECIPE_STORE_SCHEMA,
-        WorkspaceRecipeStore,
-    )
-
-    resolved_path = Path(store_path) if store_path is not None else default_recipes_store_path()
-    recipes = WorkspaceRecipeStore(resolved_path).list_recipes()
-    entries = [scrub_mapping(recipe.to_dict()) for recipe in recipes]
-    return {
-        "schema": WORKSPACE_RECIPE_STORE_SCHEMA,
-        "store_path": str(resolved_path),
-        "count": len(entries),
-        "recipes": entries,
-    }
-
-
-def format_recipes_listing(payload: Mapping[str, Any]) -> str:
-    """Format a ``list_workspace_recipes`` payload for human-readable terminal output."""
-    recipes = payload.get("recipes") or ()
-    store_path = payload.get("store_path") or ""
-    if not recipes:
-        return f"No saved Rex workspace recipes found ({store_path})."
-    lines = [f"Rex workspace recipes ({len(recipes)}):"]
-    for item in recipes:
-        if not isinstance(item, Mapping):
-            continue
-        status = "disabled" if item.get("disabled") else "enabled"
-        panels = item.get("panels")
-        panel_count = len(panels) if isinstance(panels, list) else 0
-        lines.append(
-            f"  {item.get('name', '?')} [{status}] "
-            f"id={item.get('recipe_id', '?')} "
-            f"project={item.get('project_id', '?')} "
-            f"rev={item.get('revision', 1)} "
-            f"panels={panel_count}"
-        )
-    return "\n".join(lines)
 
 
 def inspect_event_hooks(store_path: Path | None = None) -> dict[str, Any]:
@@ -726,7 +629,7 @@ def setup(
 ) -> dict:
     """Install or cleanly upgrade the bundled module (`0o600`), preserving local edits unless `force=True`."""
     config_dir = Path(config_dir)
-    target = config_dir / _MODULE
+    plugin = files("synth_code").joinpath(BLOCKS_MODULE).read_bytes() if source_bytes is None else None
     if source_bytes is None:
         from .rex_selection import ENABLED
 
@@ -737,7 +640,6 @@ def setup(
             )
     else:
         raw = source_bytes
-    contents = _stamp_shipped_module(raw)
     try:
         dir_info = os.lstat(config_dir)
     except FileNotFoundError:
@@ -745,26 +647,41 @@ def setup(
         dir_info = os.lstat(config_dir)
     if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
         raise RexLuaRefused("config_conflict", "setup", "Rex config directory must be a real directory")
+    # A plugin that somebody edited is refused before anything is written.
+    if plugin is not None:
+        _refuse_edited(config_dir / BLOCKS_MODULE, plugin, force=force)
+    receipt = {"module": str(config_dir / _MODULE), "enable": 'require("synth_code")',
+               **_install(config_dir / _MODULE, raw, force=force)}
+    if plugin is not None:
+        _install(config_dir / BLOCKS_MODULE, plugin, force=force)
+    return receipt
+
+
+def _refuse_edited(target: Path, raw: bytes, *, force: bool) -> bytes | None:
+    """The module that is there now, unless it holds somebody's own edits."""
     existing = _read_regular_module(target)
-    receipt: dict[str, Any] = {"module": str(target), "enable": 'require("synth_code")'}
-    if existing is None:
-        _atomic_write_module(target, contents)
-        return receipt
-    if existing == contents:
-        return receipt
-    if _is_unmodified_shipped_module(existing) or force:
-        backup = target.with_name(f"{_MODULE}.bak")
-        _read_regular_module(backup)
-        _atomic_write_module(backup, existing)
-        _atomic_write_module(target, contents)
-        receipt["upgraded"] = True
-        receipt["backup"] = str(backup)
-        return receipt
+    if existing is None or force or existing == _stamp_shipped_module(raw) or _is_unmodified_shipped_module(existing):
+        return existing
     raise RexLuaRefused(
         "config_conflict",
         "setup",
         "Rex module already exists with local modifications; pass --force to back up and replace",
     )
+
+
+def _install(target: Path, raw: bytes, *, force: bool) -> dict[str, Any]:
+    contents = _stamp_shipped_module(raw)
+    existing = _refuse_edited(target, raw, force=force)
+    if existing is None:
+        _atomic_write_module(target, contents)
+        return {}
+    if existing == contents:
+        return {}
+    backup = target.with_name(f"{target.name}.bak")
+    _read_regular_module(backup)
+    _atomic_write_module(backup, existing)
+    _atomic_write_module(target, contents)
+    return {"upgraded": True, "backup": str(backup)}
 
 
 def _scope(session: str | None, block: str | None) -> tuple[str, str]:
@@ -777,7 +694,7 @@ def _scope(session: str | None, block: str | None) -> tuple[str, str]:
         raise RexLuaRefused(
             "scope_required",
             "scope",
-            "Explicit full Rex session and block IDs are required",
+            "This needs --session and --block, each with its full Rex ID",
         )
     return session, block
 
@@ -907,11 +824,10 @@ def listen(
             "Install the Synth Code Rex module with synth-code rex setup",
         )
     # Check both IDs using the scoped Rex terminal API before creating a binding.
-    from .rex_protocol import scrub_osc7577_env
-
-    environment = scrub_osc7577_env()
-    environment.pop("REX_SERVER", None)
-    environment.pop("REX_BLOCK", None)
+    environment = rex_environment()
+    # The listener's bridge runs inside `rex do`, and finds this person's files there.
+    if (home := os.environ.get("SYNTH_CODE_HOME")) is not None:
+        environment["SYNTH_CODE_HOME"] = home
     try:
         verified = subprocess.run(
             [
@@ -1122,13 +1038,7 @@ def _float_evidence(client, session, effect, block):
         raise RexLuaRefused(
             "foreign_block", "float_evidence", "Evidence pane ownership changed"
         )
-    from .rex_protocol import OSC7577_TOKEN_ENV
-
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
-    }
+    env = rex_environment()
     command = ["rex", "--autostart=false", "api", "call", "-s", session]
 
     def call(method, args):
@@ -1213,206 +1123,11 @@ def _blocked_blocks(session: str) -> dict:
     return {"blocks": blocks}
 
 
-def validate_custom_capability(capability: object) -> str:
-    """Validate that a custom Rex Lua action targets the closed read-only/navigation allowlist (SYN-6643)."""
-    if type(capability) is not str or not capability:
-        raise RexLuaRefused(
-            "invalid_custom_action",
-            "custom_action",
-            "Custom action capability must be a non-empty string (SYN-6643)",
-        )
-    lowered = capability.strip().lower()
-    if capability in CUSTOM_ACTION_FORBIDDEN or lowered in CUSTOM_ACTION_FORBIDDEN:
-        raise RexLuaRefused(
-            "privileged_action_forbidden",
-            "custom_action",
-            f"Action capability {capability!r} is forbidden across the Rex Lua bridge (SYN-6643)",
-        )
-    if capability not in CUSTOM_ACTION_ALLOWLIST:
-        raise RexLuaRefused(
-            "unsupported_custom_capability",
-            "custom_action",
-            f"Action capability {capability!r} is outside the read-only/navigation allowlist (SYN-6643)",
-        )
-    return capability
-
-
-@dataclass(frozen=True, slots=True)
-class CustomActionSpec:
-    """Registered user Rex Lua custom action bound to a read-only/navigation capability (SYN-6643)."""
-
-    name: str
-    capability: str
-    title: str = ""
-
-    def __post_init__(self) -> None:
-        if type(self.name) is not str or _CUSTOM_ACTION_NAME_RE.fullmatch(self.name) is None:
-            raise RexLuaRefused(
-                "invalid_custom_action",
-                "custom_action",
-                "Custom action name must be a lowercase identifier (SYN-6643)",
-            )
-        if self.name.strip().lower() in CUSTOM_ACTION_FORBIDDEN:
-            raise RexLuaRefused(
-                "privileged_action_forbidden",
-                "custom_action",
-                f"Custom action name {self.name!r} is forbidden (SYN-6643)",
-            )
-        validate_custom_capability(self.capability)
-        if type(self.title) is not str or len(self.title) > _CUSTOM_TITLE_CHARS_MAX:
-            raise RexLuaRefused(
-                "invalid_custom_action",
-                "custom_action",
-                "Custom action title is invalid (SYN-6643)",
-            )
-
-
-@dataclass(frozen=True, slots=True)
-class CustomActionRequest:
-    """Validated custom Rex Lua navigation/read-only invocation envelope (SYN-6643)."""
-
-    name: str
-    capability: str
-    params: dict[str, str | int | float | bool | None]
-    session: str
-    block: str
-
-
-CustomActionHandler = Callable[[CustomActionRequest], Mapping[str, Any]]
-
-
-class CustomActionRegistry:
-    """Bounded registry of opt-in read-only/navigation custom Rex Lua actions (SYN-6643)."""
-
-    def __init__(self) -> None:
-        self._entries: dict[str, tuple[CustomActionSpec, CustomActionHandler | None]] = {}
-
-    def register(
-        self,
-        spec: CustomActionSpec,
-        handler: CustomActionHandler | None = None,
-    ) -> CustomActionSpec:
-        if not isinstance(spec, CustomActionSpec):
-            raise RexLuaRefused("invalid_custom_action", "custom_action", "Expected CustomActionSpec (SYN-6643)")
-        validate_custom_capability(spec.capability)
-        if spec.name in self._entries:
-            raise RexLuaRefused(
-                "duplicate_custom_action",
-                "custom_action",
-                f"Custom action {spec.name!r} is already registered (SYN-6643)",
-            )
-        if len(self._entries) >= _CUSTOM_ACTIONS_MAX:
-            raise RexLuaRefused(
-                "custom_action_limit_exceeded",
-                "custom_action",
-                "Registered custom action count exceeds limit (SYN-6643)",
-            )
-        self._entries[spec.name] = (spec, handler)
-        return spec
-
-    def resolve(self, name: str) -> tuple[CustomActionSpec, CustomActionHandler | None]:
-        entry = self._entries.get(name)
-        if entry is None:
-            raise RexLuaRefused(
-                "unknown_custom_action",
-                "custom_action",
-                f"Custom action {name!r} is not registered (SYN-6643)",
-            )
-        return entry
-
-    def specs(self) -> tuple[CustomActionSpec, ...]:
-        return tuple(self._entries[name][0] for name in sorted(self._entries))
-
-
-def _validate_custom_params(raw: object) -> dict[str, str | int | float | bool | None]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Custom action params must be an object (SYN-6643)")
-    if len(raw) > _CUSTOM_PARAMS_MAX:
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Custom action params exceed field limit (SYN-6643)")
-    clean: dict[str, str | int | float | bool | None] = {}
-    for key, value in raw.items():
-        if type(key) is not str or _CUSTOM_PARAM_KEY_RE.fullmatch(key) is None:
-            raise RexLuaRefused("invalid_custom_action", "custom_action", f"Invalid custom action param key {key!r} (SYN-6643)")
-        if value is None or type(value) in (bool, int):
-            clean[key] = value
-        elif type(value) is float:
-            if not math.isfinite(value):
-                raise RexLuaRefused("invalid_custom_action", "custom_action", f"Param {key!r} must be finite (SYN-6643)")
-            clean[key] = value
-        elif type(value) is str:
-            if len(value.encode("utf-8")) > _REQUEST_BYTES_MAX or any(
-                ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value
-            ):
-                raise RexLuaRefused("invalid_custom_action", "custom_action", f"Param {key!r} contains disallowed text (SYN-6643)")
-            clean[key] = value
-        else:
-            raise RexLuaRefused("invalid_custom_action", "custom_action", f"Param {key!r} must be scalar (SYN-6643)")
-    return clean
-
-
-def dispatch_custom_action(
-    request: Mapping[str, Any],
-    registry: CustomActionRegistry,
-    *,
-    session: str,
-    block: str,
-    expected_token: str | None = None,
-) -> dict[str, Any]:
-    """Validate and dispatch a registered read-only/navigation custom Rex Lua action (SYN-6643)."""
-    if not isinstance(request, Mapping):
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Custom action request must be an object (SYN-6643)")
-    raw_capability = request.get("capability")
-    if isinstance(raw_capability, str) and raw_capability.strip().lower() in CUSTOM_ACTION_FORBIDDEN:
-        validate_custom_capability(raw_capability)
-    raw_name = request.get("name")
-    if isinstance(raw_name, str) and raw_name.strip().lower() in CUSTOM_ACTION_FORBIDDEN:
-        raise RexLuaRefused(
-            "privileged_action_forbidden",
-            "custom_action",
-            f"Custom action {raw_name!r} is forbidden across the Rex Lua bridge (SYN-6643)",
-        )
-    keys = set(request.keys())
-    if not (_CUSTOM_ACTION_REQUIRED_KEYS <= keys <= _CUSTOM_ACTION_KEYS):
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Unsupported custom action fields (SYN-6643)")
-    if request["schema"] != CUSTOM_ACTION_SCHEMA or request["action"] != "custom_action":
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Invalid custom action schema or envelope (SYN-6643)")
-    if expected_token is not None and request.get("token") != expected_token:
-        raise RexLuaRefused("stale_listener", "scope", "Stale Rex listener binding")
-    capability = validate_custom_capability(raw_capability)
-    if type(raw_name) is not str or _CUSTOM_ACTION_NAME_RE.fullmatch(raw_name) is None:
-        raise RexLuaRefused("invalid_custom_action", "custom_action", "Custom action name is invalid (SYN-6643)")
-    spec, handler = registry.resolve(raw_name)
-    if spec.capability != capability:
-        raise RexLuaRefused(
-            "capability_mismatch",
-            "custom_action",
-            f"Custom action {spec.name!r} is bound to {spec.capability!r}, not {capability!r} (SYN-6643)",
-        )
-    params = _validate_custom_params(request.get("params"))
-    envelope = CustomActionRequest(name=spec.name, capability=spec.capability, params=params, session=session, block=block)
-    base: dict[str, Any] = {
-        "schema": CUSTOM_ACTION_SCHEMA,
-        "action": "custom_action",
-        "name": spec.name,
-        "capability": spec.capability,
-        "session": session,
-        "block": block,
-        "params": dict(params),
-        "read_only": True,
-    }
-    if handler is not None:
-        base["result"] = dict(handler(envelope))
-    return base
-
-
 def bridge(
     session: str,
     block: str,
     request: dict,
     *,
-    custom_registry: CustomActionRegistry | None = None,
     binding_path: Path | None = None,
     mcp_home: Any | None = None,
     hooks_store_path: Path | None = None,
@@ -1420,26 +1135,26 @@ def bridge(
     dispatcher: Any | None = None,
 ) -> dict:
     raw_action = request.get("action")
-    if isinstance(raw_action, str) and raw_action.strip().lower() in CUSTOM_ACTION_FORBIDDEN:
+    if isinstance(raw_action, str) and raw_action.strip().lower() in PRIVILEGED_ACTIONS:
         raise RexLuaRefused(
             "privileged_action_forbidden",
-            "custom_action",
-            f"Action {raw_action!r} is forbidden across the Rex Lua bridge (SYN-6643)",
+            "decode",
+            f"Action {raw_action!r} is forbidden across the Rex Lua bridge",
         )
     if request == {"action": "blocked_blocks"}:
         return _blocked_blocks(session)
+    from .rex_actions import REQUEST_SCHEMA
+
+    if request.get("schema") == REQUEST_SCHEMA:
+        if not feature_available(Feature.SIDE_AGENTS_MCP):
+            raise RexLuaRefused("edition_unavailable", "decode", "Rex actions are not part of this Synth Code edition")
+        from .rex_action_run import serve
+
+        return serve(session, block, request)
     from .rex_selection import ACTIONS, dispatch, selection_path
 
     path = _binding_path(session, block) if binding_path is None else binding_path
     binding = _read_binding(path)
-    if request.get("schema") == CUSTOM_ACTION_SCHEMA or raw_action == "custom_action":
-        return dispatch_custom_action(
-            request,
-            CustomActionRegistry() if custom_registry is None else custom_registry,
-            session=session,
-            block=block,
-            expected_token=binding["token"] if "token" in request else None,
-        )
     if (
         request.get("schema") == MCP_EVENTS_BRIDGE_SCHEMA
         or raw_action in MCP_EVENTS_BRIDGE_ACTIONS
@@ -1573,38 +1288,13 @@ def run(
     capture_selection: bool = False,
     config_dir: Path | None = None,
     force: bool = False,
-    as_json: bool = False,
-    window: str | None = None,
-    server: str | None = None,
-    mcp_tools: bool = False,
-    describe: str | None = None,
-    store_path: Path | None = None,
+    words: list[str] | None = None,
 ):
+    if words:
+        raise RexLuaRefused("invalid_usage", "arguments", f"rex {seq} takes no further words")
     if capture_selection and seq != "listen":
         raise RexLuaRefused(
             "invalid_request", "scope", "Selection capture requires rex listen"
-        )
-    if as_json and seq not in {"doctor", "status", "privacy", "back", "actions", "recipes", "hooks"}:
-        raise RexLuaRefused(
-            "invalid_request",
-            "scope",
-            "--json requires rex doctor, status, privacy, back, actions, recipes, or hooks",
-        )
-    if (mcp_tools or describe is not None) and seq != "actions":
-        raise RexLuaRefused(
-            "invalid_request",
-            "scope",
-            "--mcp-tools and --describe require rex actions",
-        )
-    if store_path is not None and seq not in {"recipes", "hooks"}:
-        raise RexLuaRefused(
-            "invalid_request",
-            "scope",
-            "--store requires rex recipes or rex hooks",
-        )
-    if window is not None and seq != "back":
-        raise RexLuaRefused(
-            "invalid_request", "scope", "--window requires rex back"
         )
     if force and seq not in {"setup", "lab-install"}:
         raise RexLuaRefused(
@@ -1612,11 +1302,11 @@ def run(
             "scope",
             "--force requires rex setup or rex lab-install",
         )
-    if config_dir is not None and seq not in {"setup", "status", "doctor", "lab-install"}:
+    if config_dir is not None and seq not in {"setup", "lab-install"}:
         raise RexLuaRefused(
             "invalid_request",
             "scope",
-            "--dir requires rex setup, rex status, rex doctor, or rex lab-install",
+            "--dir requires rex setup or rex lab-install",
         )
     if isinstance(seq, int):
         if not session or not block:
@@ -1628,34 +1318,6 @@ def run(
         from .rex_view import show
 
         return show(client, seq, session, block)
-    if seq == "actions":
-        from .rex_action_catalog import default_action_catalog
-
-        catalog = default_action_catalog()
-        if mcp_tools:
-            return catalog.export_mcp_tools()
-        if describe is not None:
-            spec = catalog.describe_action(describe)
-            return {"schema_version": catalog.schema_version, "action": spec.to_dict()}
-        return catalog.export_cli_json()
-    if seq == "recipes":
-        return list_workspace_recipes(store_path)
-    if seq == "hooks":
-        return inspect_event_hooks(store_path)
-    if seq in {"doctor", "status"}:
-        from .rex_doctor import run_doctor
-
-        return run_doctor(config_dir=config_dir, server=server).to_dict()
-    if seq == "privacy":
-        from .rex_client_ops import get_apple_privacy_status
-
-        return get_apple_privacy_status(server=server)
-    if seq == "back":
-        from .rex_view import return_to_previous_block
-
-        return return_to_previous_block(
-            session_id=session, window_id=window, server=server
-        )
     if sys.platform != "darwin":
         raise RexLuaRefused(
             "unsupported_platform", "platform", "Rex integration is available on macOS"

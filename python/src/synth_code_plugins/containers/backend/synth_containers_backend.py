@@ -10,7 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-MIN_VERSION = "0.5.0"
+MIN_VERSION = "0.5.1"
 FRAME_BYTES = 32 * 1024
 MAX_CURSOR = 2**53 - 1
 MAX_CHECKPOINTS = 32

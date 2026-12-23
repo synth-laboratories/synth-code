@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .synth_econ_backend import PUBLIC_REPOSITORY
 from .synth_econ_project import SHA, EconError, Project, Role, digest, encode
 
 __all__ = [
@@ -36,7 +37,6 @@ FILES = {
     "figure": "figure.json",
 }
 REQUIRED = FILES.keys() - {"witness", "figure"}
-PUBLIC_ORIGIN = "https://www.usesynth.ai/econ"
 PUBLIC_FIELDS = {"id", "title", "summary", "field", "date", "version", "url", "review"}
 
 
@@ -338,7 +338,7 @@ def build(project: Project, roles: list[str], output: Path) -> dict:
                 encoding="utf-8",
             )
         summary = {field: result[field] for field in PUBLIC_FIELDS - {"url"}}
-        summary["url"] = f"{PUBLIC_ORIGIN}/results/{key}/{version}/"
+        summary["url"] = f"{PUBLIC_REPOSITORY}/tree/main/solutions/{key}/{version}"
         catalog = {"schema": CATALOG, "results": [summary] if approved else []}
         (folder / "catalog.json").write_bytes(encode(catalog))
         (folder / "preview.json").write_bytes(

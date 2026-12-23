@@ -292,7 +292,7 @@ fn a_workspace_outside_the_repo_still_seeds_from_the_runtime_pack() -> Result<()
     bind(&tx, &outside)?;
     let seed = crate::turn_context::docs::playbook_seed(&tx, "manager")?;
     assert!(
-        matches!(&seed, crate::turn_context::docs::DocLookup::Found { origin: crate::turn_context::docs::DocOrigin::Pack, .. }),
+        matches!(&seed.lookup, crate::turn_context::docs::DocLookup::Found { origin: crate::turn_context::docs::DocOrigin::Pack, .. }),
         "{seed:?}"
     );
     let at = ReadAt { run: RUN, cause: journal.cause, turn: None };

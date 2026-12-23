@@ -5,7 +5,7 @@ Nightlies pass the public build, source checks, and installed-wheel smoke tests.
 Install a specific published nightly by version.
 
 ```sh
-uv tool install synth-code==0.0.6.dev2026121800
+uv tool install synth-code==0.0.7.dev2026121800
 ```
 
 The hosted installer accepts `--channel nightly`. A default installation follows the stable channel. A nightly installation can update to a newer nightly or stable release. Use `synth-code update --channel stable` to return to stable.

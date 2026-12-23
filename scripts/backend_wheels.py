@@ -11,7 +11,14 @@ from zipfile import ZipFile
 
 PACKS = ("containers", "glyph", "harbor", "hillclimb")
 PREFIX = "synth_code_plugins/"
-LOCKS = {pack: f"{PREFIX}{pack}/backend/uv.lock" for pack in PACKS}
+# The macOS app's PDF wheel is locked in the same format; `synth-code desktop install` reads
+# it from the installed package, so its place is fixed there rather than at the prefix.
+APP = "desktop"
+APP_WHEELS = "synth_code/desktop_src/NotebookVendor/"
+LOCKS = {
+    **{pack: f"{PREFIX}{pack}/backend/uv.lock" for pack in PACKS},
+    APP: "synth_code/schema/pdf_wheel.lock",
+}
 WHEELHOUSE = ".data/data/share/synth-code/wheelhouse/"
 SHA256 = re.compile(r"sha256:([0-9a-f]{64})\Z")
 WHEEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\.whl\Z")
@@ -31,6 +38,8 @@ class Companion:
     sha256: str
 
     def member(self, distribution: str) -> str:
+        if APP in self.packs:
+            return f"{APP_WHEELS}{self.filename}"
         return f"{distribution}{WHEELHOUSE}{self.filename}"
 
     def verify(self, data: bytes) -> None:
@@ -39,7 +48,11 @@ class Companion:
 
 
 def is_companion(member: str) -> bool:
-    return WHEELHOUSE in member or (member.startswith(PREFIX) and "/backend/wheelhouse/" in member)
+    return (
+        WHEELHOUSE in member
+        or member.startswith(APP_WHEELS)
+        or (member.startswith(PREFIX) and "/backend/wheelhouse/" in member)
+    )
 
 
 def _platform_matches(filename: str, platform: str) -> bool:
@@ -56,6 +69,8 @@ def _platform_matches(filename: str, platform: str) -> bool:
 
 
 def _locked_wheel(pack: str, package: dict, platform: str) -> Companion | None:
+    if pack == APP and MACOS_ARM64.fullmatch(platform) is None:
+        return None
     source = package["source"]
     direct = source.get("path")
     if source.get("registry") != "wheelhouse" and not (

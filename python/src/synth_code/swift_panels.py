@@ -8,16 +8,29 @@ import math
 import re
 import sqlite3
 import time
+from dataclasses import dataclass
 from html import escape
+from typing import Final
 
+from . import block_standing
+from .block_store import CORE_PANEL, BlockStore, SurfaceId, block_id, first_payload, is_core_panel, is_current
 from .limits import LIMITS
-from .paused_measurement import PausedMeasurements, owner_workspace, registration_digest
+from .paused_measurement import PausedMeasurements, SnapshotReader, inline
 from .rex_layers import Bounds
 from .source_measurement import SourceMeasurement
+from .source_standing import Shown, Standing
 from .surface_graph import (
-    ActorKind, SurfaceGraphStore, SurfaceIntent, SurfaceKind, SurfaceRole,
-    SurfaceVisibility, TrustState,
+    ActorKind,
+    SurfaceGraphStore,
+    SurfaceIntent,
+    SurfaceKind,
+    SurfaceRecord,
+    SurfaceRole,
+    SurfaceVisibility,
+    TrustState,
 )
+
+_CHANGED: Final = "agent.ui.changed"
 
 _STYLE = """
 html,body{padding:0;margin:0;background:#fff;color:#323836;color-scheme:light}
@@ -33,6 +46,23 @@ dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
 .metrics dt{font-size:13px;color:var(--muted)}.metrics dd{font-size:23px;text-align:left;margin-top:6px}
 i,b{display:block;height:7px;border-radius:6px}i{background:var(--line);grid-column:1/-1}b{background:var(--accent)}
 """
+
+
+# Points in the Mac panel (BlockPanel.swift): the bars, filter and heading above the first row with the
+# edge below the last one, then the height of one row, or of one line of three numbers.
+_PANEL_FRAME = 144
+_LINE_HEIGHT = {"bars": 50, "table": 36, "metrics": 76}
+_NUMBERS_IN_A_LINE = 3
+# The runtime does not know the display, so a panel is measured against a small one.
+_SMALL_DISPLAY = 870
+_SLOT_STEP = .44
+_LOWEST, _HIGHEST = .24, .42
+
+
+def _panel_height(style: str, rows: int) -> float:
+    """The part of the display that shows every row, up to the panel below. More rows scroll."""
+    lines = math.ceil(rows / _NUMBERS_IN_A_LINE) if style == "metrics" else rows
+    return min(_HIGHEST, max(_LOWEST, (_PANEL_FRAME + lines * _LINE_HEIGHT[style]) / _SMALL_DISPLAY))
 
 
 def read_panels(db: sqlite3.Connection, run: str) -> dict:
@@ -51,6 +81,27 @@ def read_panels(db: sqlite3.Connection, run: str) -> dict:
     ):
         raise ValueError("invalid_swift_panels")
     return panels
+
+
+@dataclass(frozen=True, slots=True)
+class RowsAt:
+    """Where `read_journal` finds the rows a panel draws now."""
+
+    seq: int
+    name: str
+
+    def to_json(self) -> dict[str, object]:
+        return {"tool": "read_journal", "kinds": [_CHANGED], "since": self.seq - 1,
+                "at": f"state.presentation.swift_panels.{self.name}.rows"}
+
+
+def rows_at(db: sqlite3.Connection, run: str, record: SurfaceRecord) -> RowsAt | None:
+    """The event `read_panels` draws RECORD from, or None for a panel whose rows are not in the journal."""
+    name = block_id(SurfaceId(record.surface_id))
+    if not is_core_panel(record) or record.payload["managed_by"] != CORE_PANEL or name not in read_panels(db, run):
+        return None
+    (seq,) = db.execute("SELECT max(seq) FROM events WHERE run=? AND kind=?", (run, _CHANGED)).fetchone()
+    return RowsAt(seq, name)
 
 
 def read_owner_measurement_mounts(db: sqlite3.Connection, run: str) -> list[dict]:
@@ -173,14 +224,11 @@ def render_panel(panel: dict) -> str:
     )
 
 
-def sync_panels(store: SurfaceGraphStore, panels: dict) -> None:
+def sync_panels(blocks: BlockStore, panels: dict) -> None:
+    store = blocks.graph
     desired = {f"swift-{key}": (panel, render_panel(panel)) for key, panel in panels.items()}
     records = {r.surface_id: r for r in store.list_surfaces(include_retired=True)}
-    owned = {
-        sid: r for sid, r in records.items()
-        if sid.startswith("swift-") and r.owner_role == "core" and r.kind is SurfaceKind.LOCAL_APP
-        and r.payload.get("managed_by") == "core_swift"
-    }
+    owned = {sid: r for sid, r in records.items() if is_core_panel(r) and r.payload["managed_by"] == CORE_PANEL}
     for sid, record in owned.items():
         if sid not in desired and record.is_live:
             store.retire_surface(sid, reason="core_swift_removed")
@@ -191,48 +239,55 @@ def sync_panels(store: SurfaceGraphStore, panels: dict) -> None:
             continue
         if old and not old.is_live and "retired:core_swift_removed" not in old.diagnostics:
             continue
-        digest = hashlib.sha256(markup.encode()).hexdigest()
-        if old and old.is_live and old.payload.get("digest") == digest and "native_panel" in old.payload:
+        native = {k: v for k, v in panel.items() if k != "title"}
+        # The drawing shows label and value only, so a change in a named column has to count by itself.
+        seen = markup if "columns" not in panel else json.dumps([markup, native], sort_keys=True)
+        digest = hashlib.sha256(seen.encode()).hexdigest()
+        if old and old.is_live and old.payload.get("digest") == digest and is_current(old):
             continue
         slot = old.payload["slot"] if old and old.is_live else next(i for i in range(4) if i not in taken)
         taken.add(slot)
         payload = {
-            "managed_by": "core_swift", "inline_html": markup, "digest": digest, "slot": slot,
-            "native_panel": {k: panel[k] for k in ("subtitle", "unit", "style", "rows")},
+            "managed_by": CORE_PANEL, "inline_html": markup, "digest": digest, "slot": slot,
+            "native_panel": native,
         }
-        fields = dict(title=panel["title"], summary=panel["subtitle"], payload=payload,
-                      actor_kind=ActorKind.AGENT, trust_state=TrustState.COMPILED_ONLY)
         if old and old.is_live:
-            # Never override user placement, visibility or focus on a data refresh.
-            store.update_surface(sid, expected=old, **fields)
+            blocks.replace_panel(SurfaceId(sid), title=panel["title"], summary=panel["subtitle"], payload=payload)
         else:
             store.register_surface(
-                surface_id=sid, kind=SurfaceKind.LOCAL_APP, owner_role="core",
-                active_host="mac_pill", replace_retired=old is not None,
+                surface_id=sid, title=panel["title"], summary=panel["subtitle"], kind=SurfaceKind.LOCAL_APP,
+                owner_role="core", active_host="mac_pill", replace_retired=old is not None,
+                payload=first_payload(SurfaceId(sid), panel["title"], payload),
+                actor_kind=ActorKind.AGENT, trust_state=TrustState.COMPILED_ONLY,
                 intent=SurfaceIntent(
                     visibility=SurfaceVisibility.VISIBLE, role=SurfaceRole.POPUP, anchor="floating",
                     bounds=Bounds(
-                        .17 + .35 * (slot % 2), .09 + .44 * (slot // 2), .31,
-                        .24 if panel["style"] == "metrics" and len(panel["rows"]) <= 2
-                        else .30 if len(panel["rows"]) <= 4 else .40,
+                        .17 + .35 * (slot % 2), .09 + _SLOT_STEP * (slot // 2), .31,
+                        _panel_height(panel["style"], len(panel["rows"])),
                     ),
-                ), **fields,
+                ),
             )
 
 
+# The colours of the app's own panels (WorkspaceType and StateTone in macos/SideAngel, studio.css).
 _MEASUREMENT_STYLE = """
-html,body{margin:0;padding:0;color-scheme:light;background:#fff;color:#292c30}
+:root{color-scheme:light dark;--surface:#ffffff;--text:#292c30;--muted:#5f6266;--warn:#925611;--line:#eeeeee}
+@media(prefers-color-scheme:dark){
+:root{--surface:#1e1e1e;--text:#e3e4e6;--muted:#a7a9ac;--warn:#f0ba78;--line:#363636}}
+html,body{margin:0;padding:0;background:var(--surface);color:var(--text)}
 body{padding:20px;font:14px -apple-system,system-ui;overflow-wrap:anywhere}
-header,footer{color:#6c7177;font-size:12px;line-height:1.5}
+header,footer{color:var(--muted);font-size:12px;line-height:1.5}
 header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
-strong{font-weight:500;color:#844e18}
+strong{font-weight:500;color:var(--warn)}
 dl{margin:16px 0;font-variant-numeric:tabular-nums}
 div{display:flex;justify-content:space-between;align-items:baseline;gap:14px;
-padding:11px 0;border-bottom:1px solid #eee}
-dt{color:#595d62}dd{margin:0;font-weight:500;text-align:right}
+padding:11px 0;border-bottom:1px solid var(--line)}
+dt{color:var(--muted)}dd{margin:0;font-weight:500;text-align:right}
 div:first-child{display:block;padding:8px 0 18px}
-div:first-child dd{font-size:28px;font-weight:500;text-align:left;margin-top:5px}
+div:first-child dd{font-size:27px;font-weight:500;text-align:left;margin-top:5px}
 pre{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace}
+summary{cursor:pointer;white-space:pre-wrap;padding:4px 0;font:13px/1.6 ui-monospace,monospace}
+details{border-bottom:1px solid var(--line)}details pre{margin:4px 0 14px 14px;color:var(--muted)}
 """
 
 
@@ -267,6 +322,7 @@ def _glyph_document(client, window, payload, paused_measurements=None):
     """Use the same scoped snapshot and declared fields as the terminal."""
     from types import SimpleNamespace
 
+    from . import pack_view_document
     from .views.comparison import comparison_lines
 
     source, view = payload["source"], payload["view"]
@@ -275,25 +331,28 @@ def _glyph_document(client, window, payload, paused_measurements=None):
     # Manager can resolve a local panel reference with only a journal reader.
     # Missing live transport must not block ownership and evidence validation.
     if not callable(getattr(client, "send", None)):
-        raise ValueError("panel_source_unavailable")
+        raise ValueError("panel_source_unavailable")  # noqa: TRY004 - the panel maps a ValueError's code to its refusal
     snapshot = client.send("source.snapshot", source=source, view_id=view)
     mount = next((m for m in snapshot["view"]["mounts"] if m["id"] == window["surface_id"]), None)
     if (not mount or mount["source_id"] != source or mount["view_id"] != view
             or mount.get("comparison") != payload.get("comparison")):
         raise ValueError("panel_mount_changed")
-    head = snapshot["facts"]["state"]
     live = snapshot.get("live") or {}
+    # A runtime older than 0.0.7 sends only the feed's health.
+    shown = Shown.decode(snapshot) or Shown(Standing.LIVE if live.get("health") == "connected" else Standing.STALE)
+    if shown.standing is Standing.UNAVAILABLE:
+        return f"<header>{_text(source, 256)}<strong>Unavailable</strong></header>", True
+    head = snapshot["facts"]["state"]
     board = head["fact"]["payload"]
     if "measurement" in board:
-        digest = registration_digest(snapshot.get("registration") or {})
-        if paused_measurements is not None and digest is not None:
-            paused = paused_measurements().get(window["surface_id"], source, view, digest)
+        if paused_measurements is not None:
+            paused = paused_measurements().get(window["surface_id"], source, view)
             if paused is not None:
                 return _paused_document(source, payload, paused), False
         measurement = SourceMeasurement.from_fact(board["measurement"])
         fresh = measurement.is_fresh(
             connected=(
-                live.get("health") == "connected"
+                shown.standing is Standing.LIVE
                 and not window["header"].get("stale")
                 and payload.get("stalled_at_seq") is None
             ),
@@ -313,26 +372,28 @@ def _glyph_document(client, window, payload, paused_measurements=None):
             for label, value in measurement.rows(fresh=fresh)
         )
         return (
-            f"<header>{_text(source, 256)}</header><dl>{rows}</dl>"
-            f"<footer>Journal #{int(head['seq'])}</footer>",
+            f"<header>{_text(source, 256)}</header><dl>{rows}</dl><footer>Journal #{int(head['seq'])}</footer>",
             not fresh,
         )
     frame = live.get("streams", {}).get("status", {}).get("payload")
     if isinstance(frame, dict):
         board = board | frame
-    health = live.get("health")
-    stale = window["header"].get("stale") or payload.get("stalled_at_seq") is not None or health != "connected"
+    stalled = bool(window["header"].get("stale")) or payload.get("stalled_at_seq") is not None
+    stale = shown.standing is not Standing.FINISHED and (stalled or shown.standing is not Standing.LIVE)
     if stale:
-        badge = "<strong>Last reported · Stale</strong>" if health == "stale" or health == "connected" else "<strong>Last reported · Offline</strong>"
+        recorded = shown.recorded()
+        badge = f"<strong>Last reported · Stale{'' if recorded is None else f' · {recorded}'}</strong>"
     else:
-        badge = "<span>Connected</span>"
+        badge = "<span>Finished</span>" if shown.standing is Standing.FINISHED else "<span>Connected</span>"
     comparison = mount.get("comparison") or {}
     title = _text(source, 256)
-    if not comparison or (comparison["rows"] == ["metrics"] and comparison["episode"] == "name"
+    if not comparison and pack_view_document.draws_itself(snapshot.get("registration") or {}):
+        body = pack_view_document.body(snapshot, source, view, window["surface_id"])
+    elif not comparison or (comparison["rows"] == ["metrics"] and comparison["episode"] == "name"
                           and comparison["fields"] == ["value"] and not comparison.get("paired")):
         body = _measurements(board, comparison)
     else:
-        context = SimpleNamespace(columns=96, rows=LIMITS.swift_panel_rows, selected_key=None)
+        context = SimpleNamespace(columns=LIMITS.swift_panel_columns, rows=LIMITS.swift_panel_rows, selected_key=None)
         lines = list(comparison_lines(board, comparison, context))
         body = "<pre>" + "\n".join(escape(line.text) for line in lines[:context.rows]) + "</pre>"
         if len(lines) > context.rows:
@@ -443,6 +504,8 @@ def render_sources(client, projection, store: SurfaceGraphStore | None = None):
     as open ones, so the Panels list can tell projects apart, and job panels
     are named by their workflow node instead of the job hash.
     """
+    # Manager resolves panels with only a journal reader, which cannot ask the runtime.
+    block_standing.decorate(client if callable(getattr(client, "send", None)) else None, projection)
     if store is not None:
         _title_closed_measurements(client, projection, store)
         _title_job_panels(client, projection, store)
@@ -452,7 +515,7 @@ def render_sources(client, projection, store: SurfaceGraphStore | None = None):
     def paused_measurements():
         nonlocal paused
         if paused is None:
-            paused = PausedMeasurements(owner_workspace(client), client.run)
+            paused = PausedMeasurements(client, SnapshotReader(client), inline)
         return paused
 
     for window in projection.get("windows", ()):

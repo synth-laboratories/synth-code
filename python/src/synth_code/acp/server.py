@@ -10,25 +10,25 @@ Keeps the control path responsive during active prompt turns and full-history re
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .. import runtimes
 from ..edition import BUILD_EDITION, Edition
 from ..plugin_runtime.permissions import PermissionEnforcer
 from ..structured_approvals import ApprovalCoordinator
+from .approvals_bridge import emit_answer_refused
+from .host_questions import DecidedElsewhere, HostQuestions, QuestionEnd
 from .protocol import (
     MAX_ACP_FRAME_BYTES,
     AcpErrorCode,
     AcpMethod,
     AcpProtocolError,
     AuthorizedRoots,
-    JsonRpcError,
     JsonRpcNotification,
     JsonRpcRequest,
     JsonRpcResponse,
@@ -39,26 +39,23 @@ from .protocol import (
     encode_jsonrpc_result,
     parse_jsonrpc_line,
 )
-from .session_bridge import AcpSessionBridge, AcpSessionRuntime, LocalAcpRuntime
+from .refusals import as_protocol_error
+from .session_bridge import AcpSessionBridge, AcpSessionRuntime
+from .workspace_runtime import WORKSPACE_EXTENSIONS, WorkspaceAcpRuntime
 
 __all__ = [
-    "DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_MAX_WORKERS",
     "AcpStdioServer",
     "run_acp_stdio",
 ]
 
 DEFAULT_MAX_WORKERS = 8
-DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS = 30.0
-
-
-@dataclass(slots=True)
-class _PendingClientCall:
-    req_id: str
-    session_id: str | None
-    event: threading.Event = field(default_factory=threading.Event)
-    response: JsonRpcResponse | None = None
-    cancelled: bool = False
+# Why a late answer was refused, by what had ended its question.
+_LATE_ANSWER_CODES = {
+    QuestionEnd.ANSWERED: "approval_already_answered",
+    QuestionEnd.TURN_CANCELLED: "approval_cancelled",
+    QuestionEnd.DECIDED_ELSEWHERE: "approval_already_settled",
+}
 
 
 class AcpStdioServer:
@@ -71,7 +68,6 @@ class AcpStdioServer:
         stdin: BinaryIO,
         stdout: BinaryIO,
         max_workers: int = DEFAULT_MAX_WORKERS,
-        client_request_timeout_s: float = DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS,
     ) -> None:
         if type(max_workers) is not int or max_workers < 1:
             raise ValueError("max_workers must be a positive integer")
@@ -79,12 +75,10 @@ class AcpStdioServer:
         self._stdin = stdin
         self._stdout = stdout
         self._max_workers = max_workers
-        self._client_request_timeout_s = client_request_timeout_s
 
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._next_server_req_id = 0
-        self._pending_client_calls: dict[str, _PendingClientCall] = {}
+        self._questions = HostQuestions()
         self._closed = False
         self._worker_futures: set[Future[None]] = set()
 
@@ -95,69 +89,24 @@ class AcpStdioServer:
             try:
                 self._stdout.write(raw)
                 self._stdout.flush()
-            except (BrokenPipeError, OSError, ValueError):
+            except (OSError, ValueError):  # ValueError: the stream object was closed.
                 self._closed = True
+                self._questions.disconnect()
 
     def emit_notification(self, method: str, params: Mapping[str, Any]) -> None:
         """Emit a server -> client JSON-RPC notification line thread-safely."""
         self._write_frame(encode_jsonrpc_notification(method, params))
 
     def request_client(
-        self,
-        method: str,
-        params: Mapping[str, Any],
-        *,
-        timeout_s: float | None = None,
+        self, method: str, params: Mapping[str, Any], *, decided: DecidedElsewhere | None = None
     ) -> Mapping[str, Any]:
-        """Send a server -> client JSON-RPC request (e.g. ``session/request_permission``) and await reply."""
-        with self._state_lock:
-            if self._closed:
-                raise AcpProtocolError(
-                    AcpErrorCode.INTERNAL_ERROR,
-                    "connection_closed",
-                    "ACP stdio connection is closed",
-                )
-            self._next_server_req_id += 1
-            req_id = f"srv-{self._next_server_req_id}"
-            session_id = params.get("sessionId") if isinstance(params.get("sessionId"), str) else None
-            pending = _PendingClientCall(req_id=req_id, session_id=session_id)
-            self._pending_client_calls[req_id] = pending
-
-        self._write_frame(encode_jsonrpc_request(req_id, method, params))
-        wait_s = self._client_request_timeout_s if timeout_s is None else timeout_s
-        signalled = pending.event.wait(timeout=wait_s)
-
-        with self._state_lock:
-            self._pending_client_calls.pop(req_id, None)
-
-        if not signalled:
-            raise AcpProtocolError(
-                AcpErrorCode.DELIVERY_IN_DOUBT,
-                "client_request_timeout",
-                f"Timed out awaiting client response for {method} ({req_id})",
-                data={"requestId": req_id, "method": method},
-            )
-        if pending.cancelled or pending.response is None:
-            raise AcpProtocolError(
-                AcpErrorCode.INTERNAL_ERROR,
-                "client_request_cancelled",
-                f"Client request {method} ({req_id}) cancelled or disconnected",
-                data={"requestId": req_id, "method": method},
-            )
-        if pending.response.error is not None:
-            raise AcpProtocolError(
-                AcpErrorCode.INTERNAL_ERROR,
-                "client_request_error",
-                pending.response.error.message,
-                data={"requestId": req_id, "clientErrorCode": pending.response.error.code},
-            )
-        if not isinstance(pending.response.result, Mapping):
-            raise AcpProtocolError(
-                AcpErrorCode.INVALID_REQUEST,
-                "invalid_client_response_result",
-                f"Client response for {method} must return a JSON object result",
-            )
-        return pending.response.result
+        """Send ``session/request_permission`` and wait for the owner's answer, however long it takes."""
+        return self._questions.ask(
+            lambda request_id: self._write_frame(encode_jsonrpc_request(request_id, method, params)),
+            session_id=params["sessionId"],
+            tool_call_id=params["toolCall"]["toolCallId"],
+            decided=decided,
+        )
 
     def serve(self) -> int:
         """Read NDJSON frames from stdin until EOF, then detach cleanly without cancelling runs."""
@@ -197,24 +146,9 @@ class AcpStdioServer:
     def _shutdown_on_eof(self) -> None:
         with self._state_lock:
             self._closed = True
-            pending_calls = list(self._pending_client_calls.values())
-            self._pending_client_calls.clear()
-        for pending in pending_calls:
-            pending.cancelled = True
-            pending.event.set()
+        self._questions.disconnect()
         # Detach local attachments ONLY — leaves Synth runs alive!
         self._bridge.detach_all()
-
-    def _cancel_pending_client_calls(self, session_id: str | None) -> None:
-        with self._state_lock:
-            targets = [
-                pending
-                for pending in self._pending_client_calls.values()
-                if session_id is None or pending.session_id == session_id
-            ]
-        for pending in targets:
-            pending.cancelled = True
-            pending.event.set()
 
     def _handle_raw_line(self, line: bytes, pool: ThreadPoolExecutor) -> None:
         try:
@@ -236,8 +170,7 @@ class AcpStdioServer:
             self._execute_request(message)
             return
         if message.method == AcpMethod.SESSION_CANCEL.value:
-            session_id = message.params.get("sessionId")
-            self._cancel_pending_client_calls(session_id if isinstance(session_id, str) else None)
+            self._cancel_questions(message.params)
             self._execute_request(message)
             return
 
@@ -250,49 +183,55 @@ class AcpStdioServer:
         with self._state_lock:
             self._worker_futures.discard(future)
 
+    def _cancel_questions(self, params: Mapping[str, Any]) -> None:
+        session_id = params.get("sessionId")
+        if isinstance(session_id, str):
+            self._questions.cancel(session_id)
+
     def _deliver_client_response(self, response: JsonRpcResponse) -> None:
-        key = str(response.req_id) if response.req_id is not None else ""
-        with self._state_lock:
-            pending = self._pending_client_calls.get(key)
-        if pending is None:
+        try:
+            late = self._questions.answer(response)
+        except AcpProtocolError as exc:
+            self._write_frame(encode_jsonrpc_error(None, exc.to_jsonrpc_error()))
             return
-        pending.response = response
-        pending.event.set()
+        if late is not None:
+            emit_answer_refused(
+                late.session_id,
+                late.tool_call_id,
+                _LATE_ANSWER_CODES[late.end],
+                f"This request was already over: {late.end.value}",
+                self.emit_notification,
+            )
 
     def _handle_notification(self, notification: JsonRpcNotification) -> None:
-        if notification.method == AcpMethod.SESSION_CANCEL.value:
+        if notification.method != AcpMethod.SESSION_CANCEL.value:
+            return
+        self._cancel_questions(notification.params)
+        try:
+            self._bridge.cancel_session(notification.params)
+        except Exception as exc:  # noqa: BLE001 - the editor gets every failure as a typed refusal
+            refusal = as_protocol_error(exc, stage=notification.method)
             session_id = notification.params.get("sessionId")
-            self._cancel_pending_client_calls(session_id if isinstance(session_id, str) else None)
-            try:
-                self._bridge.cancel_session(notification.params)
-            except AcpProtocolError as exc:
-                self.emit_notification(
-                    AcpMethod.SESSION_UPDATE.value,
-                    {
-                        "sessionId": session_id if isinstance(session_id, str) else "",
-                        "update": {
-                            "sessionUpdate": "cancel_refused",
-                            "errorCode": exc.error_code,
-                            "message": exc.message,
-                        },
+            self.emit_notification(
+                AcpMethod.SESSION_UPDATE.value,
+                {
+                    "sessionId": session_id if isinstance(session_id, str) else "",
+                    "update": {
+                        "sessionUpdate": "cancel_refused",
+                        "errorCode": refusal.error_code,
+                        "message": refusal.message,
+                        "_meta": refusal.data,
                     },
-                )
+                },
+            )
 
     def _execute_request(self, request: JsonRpcRequest) -> None:
         try:
-            result = self._dispatch(request.method, request.params)
-        except AcpProtocolError as exc:
-            self._write_frame(encode_jsonrpc_error(request.req_id, exc.to_jsonrpc_error()))
-            return
-        except Exception as exc:
-            err = JsonRpcError(
-                code=int(AcpErrorCode.INTERNAL_ERROR),
-                message=f"Internal ACP adapter error ({type(exc).__name__}): {exc}",
-                data={"errorCode": "internal_error"},
-            )
-            self._write_frame(encode_jsonrpc_error(request.req_id, err))
-            return
-        self._write_frame(encode_jsonrpc_result(request.req_id, result))
+            frame = encode_jsonrpc_result(request.req_id, self._dispatch(request.method, request.params))
+        except Exception as exc:  # noqa: BLE001 - a request always gets its answer, with the failure's code
+            refusal = as_protocol_error(exc, stage=request.method)
+            frame = encode_jsonrpc_error(request.req_id, refusal.to_jsonrpc_error())
+        self._write_frame(frame)
 
     def _dispatch(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         if method == AcpMethod.INITIALIZE.value:
@@ -340,11 +279,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Authorized workspace root path (repeatable; defaults to current working directory).",
     )
-    parser.add_argument(
-        "--state-home",
-        default=None,
-        help="Local Synth Code state home directory for passive session discovery.",
-    )
+    state = parser.add_mutually_exclusive_group()
+    state.add_argument("--state-home", type=Path, default=None, help="Folder holding every workspace's state.")
+    state.add_argument("--state", type=Path, default=None, help="State folder of the single --root workspace.")
     parser.add_argument(
         "--edition",
         choices=[Edition.BETA.value, Edition.PUBLIC.value],
@@ -376,18 +313,12 @@ def run_acp_stdio(
     authorized_roots = AuthorizedRoots.from_paths(raw_roots)
 
     if runtime is None:
-        if args.state_home:
-            state_home = Path(args.state_home).expanduser()
-        else:
-            xdg_state = os.environ.get("XDG_STATE_HOME")
-            base = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
-            state_home = base / "synth-code"
-        resolved_runtime: AcpSessionRuntime = LocalAcpRuntime(state_home)
-    else:
-        resolved_runtime = runtime
+        state_home = runtimes.state_home() if args.state_home is None else args.state_home.expanduser()
+        runtime = WorkspaceAcpRuntime(state_home, authorized_roots, state=args.state)
+        server_extensions = WORKSPACE_EXTENSIONS
 
     bridge = AcpSessionBridge(
-        resolved_runtime,
+        runtime,
         authorized_roots=authorized_roots,
         approval_coordinator=approval_coordinator,
         permissions=permissions,

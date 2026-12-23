@@ -1,0 +1,8 @@
+[{"title":"Mechanism design","uid":"mechanism","children":[
+  {"uid":"question0","string":"When can randomized allocations improve revenue?","children":[
+   {"uid":"case00146","string":"Two-report case. On two equally likely types (1,1) and (0,3), the lottery earns 9/4 against a deterministic maximum of 2."},
+   {"uid":"case00040","string":"The general question remains open. The two-report inequality does not establish off-support payment monotonicity."}]},
+  {"uid":"follow001","string":"Check ((case00146)) against [[Assumptions]] before extending the result."}]},
+ {"title":"Assumptions","uid":"model0001","children":[
+  {"uid":"premise01","string":"Two equally likely reports, individual rationality, and incentive compatibility on the support."},
+  {"uid":"premise02","string":"Allocations and payments are doubled. Expected revenue divides the payment sum by four."}]}]

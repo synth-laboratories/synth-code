@@ -1,6 +1,7 @@
 //! Turn streaming updates, live steering, cancellation, settlement, and crash recovery.
 use crate::input_queue::TurnEnd;
 use crate::journal_reply::CommandReply;
+use crate::set_aside::{self, Row, RowKind};
 use crate::turn_actor::{AdapterStarted, ControlBatch, JobPhase};
 use crate::turn_facts::PulseUpdate;
 use anyhow::{Context, Result, ensure};
@@ -18,6 +19,7 @@ use crate::{
     blobs::BlobRef,
     effect_delivery::ProposalReceipt,
     provider_receipt::{ProviderReceipt, canonical},
+    settlement_cause::Left,
     turn_facts::{FailureSettlementFact, StoredMessage, StoredText, TurnFacts},
     worker::AdapterOutcome,
 };
@@ -244,18 +246,7 @@ pub fn steer(
         tx.commit()?;
         return Ok(SteeringReceipt { seq, outcome: state }.into());
     }
-    let (seq, role): (i64, String) = tx
-        .query_row(
-            "SELECT j.seq,t.role FROM jobs j JOIN turns t USING(run,id) \n             WHERE j.run=? AND j.id=? AND j.phase=?",
-            params![run, id, JobPhase::Running.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| {
-            DomainRefusalCode::ActiveProviderTurnRequired
-                .required(Some(run), "active_turn_exists")
-                .with_turn(id)
-        })?;
+    let target = crate::step_steering::target(&tx, run, id)?;
     let used: u64 = tx.query_row(
         "SELECT count(*) FROM steering WHERE run=? AND id=?",
         params![run, id],
@@ -273,10 +264,10 @@ pub fn steer(
         .into());
     }
     let control = steering::Steering { run, turn: id, operation };
-    let cursor = if crate::step_steering::admits(&tx, run, id, seq)? {
-        control.queue_for_step(&tx, seq, &role, message, steering::Author::Owner)?
+    let cursor = if target.next_step {
+        control.queue_for_step(&tx, target.reservation, &target.role, message, steering::Author::Owner)?
     } else {
-        control.queue(&tx, seq, &role, message, steering::Author::Owner)?
+        control.queue(&tx, target.reservation, &target.role, message, steering::Author::Owner)?
     };
     tx.commit()?;
     Ok(SteeringReceipt {
@@ -771,7 +762,7 @@ fn completed_step_usage(
         ensure!(
             receipts.last().is_some_and(|receipt| {
                 receipt.turn == response_id
-                    && receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty)
+                    && receipt.disposition.is_some()
                     && receipt.usage.is_some()
             }),
             "completed_empty_failure_receipt_mismatch"
@@ -936,7 +927,7 @@ pub(crate) fn finish_steps(
     let finished = facts.finish(&lifecycle, Some(&thin), None, false, edit_ref.as_ref(), None)?;
     let terminal = finished.seq;
     let final_text = crate::advice::final_text(&uncompacted);
-    crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, final_text.as_deref())?;
+    crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, Left::answer(final_text.as_deref()))?;
     crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
     let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
     tx.execute(
@@ -1256,7 +1247,7 @@ fn finish_inner(
             id,
             terminal,
             crate::topology::AgentStatus::Completed,
-            final_text.as_deref(),
+            Left::answer(final_text.as_deref()),
         )?;
         crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
         let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
@@ -1306,6 +1297,12 @@ fn finish_inner(
             cancellation.stderr_log = fault.stderr_log;
             fault = cancellation;
         }
+        if phase != JobPhase::Stopping
+            && fault.detail.code == FaultCode::CancelRequested
+            && let Some(package) = crate::plugin_revocation::turn_revoked(&tx, run, id)?
+        {
+            fault.detail.cause = format!("owner revoked access of plugin {package}");
+        }
         let code = fault.detail.code;
         let partial_text: String = partial_receipt
             .iter()
@@ -1320,7 +1317,10 @@ fn finish_inner(
         if upstream_acceptance == UpstreamAcceptance::Unknown {
             fault.in_doubt = true;
         }
-        let observed_failed_response = if code == FaultCode::EmptyStepOutputRecoveryExhausted {
+        let observed_failed_response = if matches!(
+            code,
+            FaultCode::EmptyStepOutputRecoveryExhausted | FaultCode::OutputLimitReached
+        ) {
             Some(fault.detail.shoal_response_id.as_deref().context("completed_empty_failure_identity_missing")?)
         } else {
             None
@@ -1365,8 +1365,8 @@ fn finish_inner(
         } else {
             crate::topology::AgentStatus::Errored
         };
-        let failure = format!("{} ({})", partial_text.trim(), code.name());
-        crate::topology::turn_settled(&tx, run, &role, id, terminal, node_outcome, Some(failure.trim()))?;
+        let left = Left::Unfinished { said: &partial_text, fault: Some(code) };
+        crate::topology::turn_settled(&tx, run, &role, id, terminal, node_outcome, left)?;
         crate::advice::fail(&tx, run, id, terminal, &fault)?;
         if code.pauses_provider() {
             let pause = append_explicit(
@@ -1387,6 +1387,7 @@ fn finish_inner(
                 "INSERT OR REPLACE INTO provider_pauses VALUES(?,?,?)",
                 params![run, provider, pause],
             )?;
+            crate::input_queue::pause::wait_out(&tx, run, id)?;
         }
         tx.execute(
             "UPDATE jobs SET phase=? WHERE run=? AND id=?",
@@ -1615,45 +1616,43 @@ pub fn recover(db: &mut Connection) -> Result<()> {
         .prepare("SELECT run,id,phase,provider FROM jobs WHERE phase IN (?1,?2)")?
         .query_map(
             params![JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
         )?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (run, id, phase, provider) in jobs {
-        let (code, cause, step_usage_read) = match classify_interrupted(db, &run, &id, &phase, &provider) {
-            Interrupted::Resume => {
-                db.execute(
-                    "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
-                    params![run, id, JobPhase::AwaitingApproval.as_str(), JobPhase::Running.as_str()],
-                )?;
-                continue;
-            }
-            Interrupted::Cancel => (
-                FaultCode::DaemonRestarted,
-                "daemon restarted before adapter settlement".to_owned(),
-                StepUsageRead::Required,
-            ),
-            Interrupted::InputGone(refusal) => (
-                FaultCode::DaemonRestarted,
-                format!("daemon restarted and the stepped turn's input no longer rebuilds: {refusal}"),
-                StepUsageRead::Required,
-            ),
-            Interrupted::StepCheckFailed(failure) => (
-                FaultCode::DaemonRestarted,
-                format!("daemon restarted and whether the turn ever stepped could not be read: {failure}"),
-                StepUsageRead::UnavailableIfUnreadable,
-            ),
-        };
-        let fault = EngineFault::new("engine", Stage::Settlement, code, cause, FaultIds::turn(&run, &id));
-        finish_inner(db, &run, &id, AdapterOutcome::failure(fault), step_usage_read)?;
+        .collect::<Result<Vec<[String; 4]>, _>>()?;
+    for [run, id, phase, provider] in jobs {
+        let row = Row::new(RowKind::InterruptedTurn, &run, &id);
+        set_aside::guard_startup(db, row, |db| settle_interrupted(db, &run, &id, &phase, &provider))?;
     }
     Ok(())
+}
+
+fn settle_interrupted(db: &mut Connection, run: &str, id: &str, phase: &str, provider: &str) -> Result<()> {
+    let (code, cause, step_usage_read) = match classify_interrupted(db, run, id, phase, provider) {
+        Interrupted::Resume => {
+            db.execute(
+                "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
+                params![run, id, JobPhase::AwaitingApproval.as_str(), JobPhase::Running.as_str()],
+            )?;
+            return Ok(());
+        }
+        Interrupted::Cancel => (
+            FaultCode::DaemonRestarted,
+            "daemon restarted before adapter settlement".to_owned(),
+            StepUsageRead::Required,
+        ),
+        Interrupted::InputGone(refusal) => (
+            FaultCode::DaemonRestarted,
+            format!("daemon restarted and the stepped turn's input no longer rebuilds: {refusal}"),
+            StepUsageRead::Required,
+        ),
+        Interrupted::StepCheckFailed(failure) => (
+            FaultCode::DaemonRestarted,
+            format!("daemon restarted and whether the turn ever stepped could not be read: {failure}"),
+            StepUsageRead::UnavailableIfUnreadable,
+        ),
+    };
+    let fault = EngineFault::new("engine", Stage::Settlement, code, cause, FaultIds::turn(run, id));
+    finish_inner(db, run, id, AdapterOutcome::failure(fault), step_usage_read).map(|_| ())
 }
 
 #[cfg(test)]

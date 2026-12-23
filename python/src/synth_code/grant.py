@@ -53,6 +53,11 @@ def read(origin, *, side=False, session_credential=None, force_side_refresh=Fals
         raise ShoalError("inference_grant_origin_mismatch", status=403)
     if not token:
         if side:
+            from . import side_grant
+
+            granted = side_grant.current(origin)
+            if granted is not None:
+                return granted.token, granted.organization
             if force_side_refresh:
                 from .side_enrollment import recover_side_route_credential
 

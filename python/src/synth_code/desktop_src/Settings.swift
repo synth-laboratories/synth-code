@@ -49,7 +49,7 @@ final class Settings: NSObject, NSWindowDelegate {
   private let updateState: AppUpdateState
   private let activeShortcut: Shortcut.Choice?
   private let shortcut = Setup.menu("Show Synth Code", Shortcut.Choice.allCases.map(\.rawValue))
-  private let remember = NSSwitch()
+  private let remember = AccentSwitch()
   enum Scope: Int, CaseIterable {
     case project, interaction, userDefault
 
@@ -84,11 +84,11 @@ final class Settings: NSObject, NSWindowDelegate {
   private var edits: [String: String] = [:]
   private let fields = [
     Field("timing", "Interruptions", ["quiet", "batch", "ask_now"]),
-    Field("length", "Detail", ["brief", "full"]),
-    Field("order", "Order", ["source", "regressions_first"]),
+    Field("length", "Detail", ["concise", "standard", "detailed"]),
+    Field("ordering", "Order", ["summary_first", "comparison_first", "evidence_first"]),
     Field("density", "Density", ["compact", "comfortable"]),
-    Field("placement", "Destination", ["floating", "rex", "tui", "text"]),
-    Field("format", "Format", ["text", "chart"]),
+    Field("placement", "Destination", ["floating", "rex", "tiled", "inline"]),
+    Field("display_mode", "Format", ["text", "chart", "paired"]),
     Field("reporting_units", "Reporting units", ["original", "thousands", "millions"]),
   ]
   private var result: Change?
@@ -100,11 +100,12 @@ final class Settings: NSObject, NSWindowDelegate {
 
   nonisolated private static func readable(_ value: String) -> String {
     switch value {
-    case "tui": return "Terminal"
-    case "rex": return "Rex"
-    case "user_default": return "User default"
+    case "tiled": return "Terminal"
+    case "inline": return "Text"
     case "ask_now": return "Ask now"
-    case "regressions_first": return "Regressions first"
+    case "summary_first": return "Summary first"
+    case "comparison_first": return "Regressions first"
+    case "evidence_first": return "Evidence first"
     default: return value.capitalized
     }
   }
@@ -125,6 +126,7 @@ final class Settings: NSObject, NSWindowDelegate {
     panel.isReleasedWhenClosed = false
     panel.hidesOnDeactivate = false
     panel.isFloatingPanel = false
+    panel.autorecalculatesKeyViewLoop = true
     panel.level = .normal
     panel.delegate = self
     tabs.frame = NSRect(x: 0, y: 0, width: 224, height: 28)
@@ -170,6 +172,7 @@ final class Settings: NSObject, NSWindowDelegate {
         page.leadingAnchor.constraint(equalTo: pages.leadingAnchor),
         page.trailingAnchor.constraint(equalTo: pages.trailingAnchor),
         page.topAnchor.constraint(equalTo: pages.topAnchor),
+        page.bottomAnchor.constraint(lessThanOrEqualTo: pages.bottomAnchor),
       ])
     }
     let cancel = Button("Cancel") { [weak self] in self?.cancel() }
@@ -196,50 +199,53 @@ final class Settings: NSObject, NSWindowDelegate {
       row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
     }
     update()
+    // The panel is as tall as its taller page, so no row ever meets the buttons.
+    parent.layoutSubtreeIfNeeded()
+    panel.setContentSize(NSSize(width: 508, height: ceil(content.fittingSize.height) + 34))
   }
 
-  private func row(_ name: String, _ symbol: String, _ trailing: NSView, detail: String? = nil)
-    -> NSView
-  {
-    let icon = NSImageView()
-    icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-    icon.setAccessibilityElement(false)
-    icon.contentTintColor = .secondaryLabelColor
-    icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+  private func row(_ name: String, _ trailing: NSView, detail: String? = nil) -> NSView {
     let text = label(name)
-    text.font = .systemFont(ofSize: 13, weight: .medium)
+    text.font = .systemFont(ofSize: 13)
     var labels = [text]
     if let detail { labels.append(label(detail, secondary: true)) }
-    let line = stack(
-      [icon, stack(labels, vertical: true, spacing: 1), NSView(), trailing], spacing: 8)
-    line.heightAnchor.constraint(equalToConstant: detail == nil ? 30 : 39).isActive = true
+    let line = stack([stack(labels, vertical: true, spacing: 1), NSView(), trailing], spacing: 8)
+    line.heightAnchor.constraint(equalToConstant: detail == nil ? 34 : 46).isActive = true
     return line
   }
 
+  /// Rows that belong together, on one ground, with a hairline between them as in System Settings.
   private func group(_ rows: [NSView]) -> NSView {
     let box = NSBox(frame: NSRect(x: 0, y: 0, width: 464, height: 48))
     box.boxType = .custom
-    box.cornerRadius = 10
-    box.borderColor = .separatorColor
-    box.borderWidth = 1
-    box.fillColor = .controlBackgroundColor.withAlphaComponent(0.6)
+    box.cornerRadius = 9
+    box.borderWidth = 0
+    box.fillColor = NSColor(name: nil) {
+      $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.055) : NSColor(white: 0, alpha: 0.035)
+    }
     box.contentViewMargins = .zero
-    let list = stack(rows, vertical: true, spacing: 3)
+    let lines = rows.enumerated().flatMap { index, row -> [NSView] in
+      guard index > 0 else { return [row] }
+      let rule = NSBox()
+      rule.boxType = .separator
+      return [rule, row]
+    }
+    let list = stack(lines, vertical: true, spacing: 0)
     list.translatesAutoresizingMaskIntoConstraints = false
     guard let content = box.contentView else { return box }
     content.addSubview(list)
-    for child in rows { child.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true }
+    for child in lines { child.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true }
     NSLayoutConstraint.activate([
       list.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
       list.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-      list.topAnchor.constraint(equalTo: content.topAnchor, constant: 7),
-      list.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -7),
+      list.topAnchor.constraint(equalTo: content.topAnchor, constant: 1),
+      list.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -1),
     ])
     return box
   }
 
   private func page(_ items: [NSView]) -> NSView {
-    let column = stack(items, vertical: true, spacing: 10)
+    let column = stack(items, vertical: true, spacing: 16)
     for item in items { item.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true }
     return column
   }
@@ -272,7 +278,6 @@ final class Settings: NSObject, NSWindowDelegate {
 
   private func accountRow(for provider: AuthProviderKind) -> NSView {
     let snap = authSnapshots[provider] ?? .signedOut(provider)
-    let symbol = provider == .synth ? "person.crop.circle" : "bubble.left.and.bubble.right"
     var buttons = [NSView]()
     if snap.needsRecovery, let title = snap.effectiveRecoveryTitle {
       let btn = Button(title) { [weak self] in
@@ -295,19 +300,18 @@ final class Settings: NSObject, NSWindowDelegate {
       buttons.append(btn)
     }
     let controls = buttons.count == 1 ? buttons[0] : stack(buttons, spacing: 6)
-    return row(provider.displayName, symbol, controls, detail: snap.conciseSummaryLine)
+    return row(provider.displayName, controls, detail: snap.conciseSummaryLine)
   }
 
   private func cliRow() -> NSView {
     switch cliState {
     case .installed(let resolved) where resolved.source == .managed:
-      return row("CLI", "terminal", label(cliState.statusLabel, secondary: true))
+      return row("Command line", label(cliState.statusLabel, secondary: true))
     case .installed:
       let button = Button(cliState.actionLabel) { [weak self] in self?.triggerInstallCLI() }
-      return row("CLI", "terminal", button, detail: cliState.statusLabel)
+      return row("Command line", button, detail: cliState.statusLabel)
     case .missing:
-      let button = Button(cliState.actionLabel) { [weak self] in self?.triggerInstallCLI() }
-      return row("CLI", "terminal", button, detail: cliState.statusLabel)
+      return row("Command line", Button(cliState.actionLabel) { [weak self] in self?.triggerInstallCLI() })
     }
   }
 
@@ -315,9 +319,10 @@ final class Settings: NSObject, NSWindowDelegate {
     switch updateState {
     case .updateAvailable(let latest, let url):
       let button = Button("Update \(latest)") { [weak self] in self?.triggerOpenUpdate(url) }
-      return row("Updates", "arrow.down.circle", button)
+      button.toolTip = url
+      return row("Updates", button)
     case .disabled, .checking, .upToDate, .unavailable:
-      return row("Updates", "arrow.down.circle", label(updateState.statusLabel, secondary: true))
+      return row("Updates", label(updateState.statusLabel, secondary: true))
     }
   }
 
@@ -327,17 +332,17 @@ final class Settings: NSObject, NSWindowDelegate {
       accountRow(for: .chatgpt),
     ])
     let shortcuts = group([
-      row("Show pill", "waveform", shortcut),
-      row("Attach", "link", keys(["⌘", "O"])),
-      row("Dictate", "mic", keys(["⇧", "⌘", "R"])),
-      row("Send", "paperplane", keys(["⌘", "↩"])),
-      row("Hide", "eye.slash", keys(["Esc"])),
-      row("Settings", "gearshape", keys(["⌘", ","])),
+      row("Show pill", shortcut),
+      row("Attach", keys(["⌘", "O"])),
+      row("Dictate", keys(["⇧", "⌘", "R"])),
+      row("Send", keys(["⌘", "↩"])),
+      row("Hide", keys(["Esc"])),
+      row("Settings", keys(["⌘", ","])),
     ])
     let privacy = group([
-      row("Speech", "waveform", label("Local only", secondary: true), detail: availability),
-      row("Remember connections", "clock.arrow.circlepath", remember),
-      row("Plugins", "puzzlepiece.extension", pluginsButton),
+      row("Speech", label("Local only", secondary: true), detail: availability),
+      row("Remember connections", remember),
+      row("Plugins", pluginsButton),
       cliRow(),
       updateRow(),
     ])
@@ -346,20 +351,17 @@ final class Settings: NSObject, NSWindowDelegate {
 
   private func reviewPage() -> NSView {
     let effective = source["effective"] as? Object ?? [:]
-    let origins = source["source"] as? Object ?? [:]
-    let icons = [
-      "bell", "text.alignleft", "arrow.up.arrow.down", "line.3.horizontal.decrease",
-      "rectangle.on.rectangle", "chart.bar", "number",
-    ]
-    let rows = zip(fields, icons).map { field, icon -> NSView in
+    let origins = source["origin"] as? Object ?? [:]
+    let rows = fields.map { field -> NSView in
       field.control.widthAnchor.constraint(equalToConstant: 168).isActive = true
       field.control.target = self
       field.control.action = #selector(edit(_:))
       let value = Self.readable(effective[field.key] as? String ?? "")
-      let origin = Self.readable(origins[field.key] as? String ?? "")
-      return row(field.title, icon, field.control, detail: value + " · " + origin)
+      let origin = origins[field.key] as? String ?? ""
+      // The menu shows the value itself; what is worth a word is a value that some layer set.
+      return row(field.title, field.control, detail: origin == "Default" || origin.isEmpty ? nil : value + " · " + origin)
     }
-    return page([group([row("Apply to", "scope", scope)]), group(rows)])
+    return page([group([row("Apply to", scope)]), group(rows)])
   }
 
   private var stored: [String: String] {
@@ -418,11 +420,11 @@ final class Settings: NSObject, NSWindowDelegate {
         let request = Self.request(source, scope: selectedScope, operation: operation, edits: edits)
       else { return }
       if operation == .reset {
-        let alert = NSAlert()
+        let alert = Dialog()
         alert.messageText = "Reset review settings?"
         alert.informativeText =
           selectedScope == .project
-          ? "This project · Preferences, learning and undo history" : selectedScope.title
+          ? "This project" : selectedScope.title
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Reset")
         guard alert.runModal() == .alertSecondButtonReturn else { return }

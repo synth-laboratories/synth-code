@@ -28,6 +28,7 @@ use crate::{
     files::Action,
     journal::ProposalInput,
     pack_activation::{self, PackEligibility},
+    pack_offer::StandingAnswer,
     tool_registry::{
         FunctionTool, StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, effect_id,
         refused, refused_with,
@@ -79,7 +80,7 @@ const EVALUATE_SCHEMA: &str = r#"{
 
 const LAUNCH_SCHEMA: &str = r#"{"type":"object","properties":{"algorithm":{"enum":["gepa","ar-single","ar-swarm"]},"request":{"type":"string"},"request_sha256":{"type":"string"},"cost_usd_max":{"type":"string"},"review":{"type":"object","properties":{"run":{"type":"string"},"source":{"type":"string"},"event":{"type":"integer","minimum":1},"rows":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":4},"identity":{"type":"string"},"episode":{"type":"string"}},"required":["run","source","event","rows","identity","episode"],"additionalProperties":false}},"required":["algorithm","request","request_sha256","cost_usd_max"],"additionalProperties":false}"#;
 const MOUNT_SCHEMA: &str = r#"{"type":"object","properties":{"request_sha256":{"type":"string"},"view_spec_sha256":{"type":"string"},"review_criterion":{"type":"string","maxLength":256,"description":"The researcher’s current-run decision rule to show beside the evidence."},"review_checks":{"type":"object","properties":{"positive_mean_gain":{"type":"boolean"},"preserve_achievement":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,96}$"},"positive_ci_lower_bound":{"type":"boolean"}},"required":["positive_mean_gain","preserve_achievement","positive_ci_lower_bound"],"additionalProperties":false}},"required":["request_sha256","view_spec_sha256"],"additionalProperties":false}"#;
-const ENABLE_PACK_SCHEMA: &str = r#"{"type":"object","properties":{"pack":{"type":"string"}},"required":["pack"],"additionalProperties":false}"#;
+const ENABLE_PACK_SCHEMA: &str = r#"{"type":"object","properties":{"pack":{"type":"string"},"again":{"type":["string","null"],"enum":["owner_asked","inputs_changed",null],"description":"null for a first offer. After the owner answered Later: why you ask again."}},"required":["pack","again"],"additionalProperties":false}"#;
 
 #[derive(Serialize)]
 pub(crate) struct Capability {
@@ -171,10 +172,12 @@ pub(crate) fn definitions() -> Result<Vec<FunctionTool>> {
     })).collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnablePackArgs {
     pack: String,
+    #[serde(default)]
+    again: Option<crate::pack_offer::AskAgain>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -444,6 +447,29 @@ fn propose_enable_pack(
             "enabled": true,
             "already_enabled": true,
         }));
+    }
+    match crate::pack_offer::standing_answer(tx, step.run, &args.pack, args.again)? {
+        None => (),
+        Some(StandingAnswer::Declined) => {
+            return Ok(refused_with(
+                ToolRefusalCode::PackOfferDeclined,
+                EffectRefusal {
+                    code: "pack_offer_declined".to_owned(),
+                    stage: "enable".to_owned(),
+                    cause: format!("the owner declined pack '{}'; go on without it", args.pack),
+                },
+            ));
+        }
+        Some(StandingAnswer::Later) => {
+            return Ok(refused_with(
+                ToolRefusalCode::PackOfferDeferred,
+                EffectRefusal {
+                    code: "pack_offer_deferred".to_owned(),
+                    stage: "enable".to_owned(),
+                    cause: format!("the owner answered Later to pack '{}'; go on without it", args.pack),
+                },
+            ));
+        }
     }
     let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| {
         row.get(0)
@@ -888,6 +914,17 @@ pub(crate) fn retained_output(
     Ok(Some(
         serde_json::from_slice(&bytes).context("decode_research_effect_receipt")?,
     ))
+}
+
+/// Whether a launcher claimed `operation`'s directory, which it creates exclusively before it
+/// starts anything. Read this after [`retained_output`]: unclaimed proves nothing was started.
+pub(crate) fn launch_claimed(state: &Path, operation: &OperationId) -> Result<bool> {
+    ensure!(hex_digest(&operation.0, 64), "invalid_research_operation");
+    match std::fs::symlink_metadata(state.join("research-effects").join(&operation.0)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("read_research_effect_claim"),
+    }
 }
 
 pub(crate) fn deliver(

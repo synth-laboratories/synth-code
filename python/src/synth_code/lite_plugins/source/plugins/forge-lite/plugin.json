@@ -1,0 +1,20 @@
+{
+  "id": "forge-lite",
+  "name": "Forge Lite",
+  "group": "Research",
+  "version": "0.0.7",
+  "command": "/forge",
+  "cli": [
+    "synth-research",
+    "forge"
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "args": [
+      "forge",
+      "mcp"
+    ]
+  },
+  "requires": [],
+  "network": false
+}

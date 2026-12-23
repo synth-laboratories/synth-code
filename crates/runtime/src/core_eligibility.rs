@@ -15,7 +15,13 @@ use tokio::{
     time,
 };
 
-use crate::{domain_refusal::DomainRefusalCode, fault::Refusal, step_receipt::STEP_MODEL};
+use crate::{
+    domain_refusal::DomainRefusalCode,
+    fault::Refusal,
+    protocol,
+    step_loop::StepJournal,
+    step_receipt::STEP_MODEL,
+};
 
 const PROVIDER: &str = "inkling-2-mini";
 const INTEREST_TTL: Duration = Duration::from_secs(45);
@@ -192,6 +198,39 @@ pub(crate) async fn recheck(provider: &str, model: &str) -> Option<CheckedDenial
         return None;
     }
     Some(CheckedDenial(observed))
+}
+
+/// The current denial, rechecked, when `request` would send to the Core route it covers.
+pub(crate) async fn checked_denial(journal: &crate::journal_actor::Journal, request: &protocol::Request) -> Result<Option<CheckedDenial>> {
+    let protocol::Command::SubmitInput(submission) = &request.command else {
+        return Ok(None);
+    };
+    if submission.target.0 != "core" || !has_denial() {
+        return Ok(None);
+    }
+    let run = request.run.clone();
+    let route = journal.transact(move |db| {
+        let profile_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE run=?1)",
+            [&run],
+            |row| row.get(0),
+        )?;
+        if !profile_exists {
+            return Ok(None);
+        }
+        let (_, profile) = crate::profiles::load_active(db, &run)?;
+        let (provider, _) = profile.assignment(db, &run, "core")?;
+        let model = if applies_provider(provider) {
+            crate::models::selected(db, &run, "core", provider)?
+        } else {
+            None
+        };
+        Ok(model.map(|model| (provider, model)))
+    }).await?;
+    let Some((provider, model)) = route else {
+        return Ok(None);
+    };
+    Ok(recheck(provider, &model).await)
 }
 
 /// Owned by the daemon supervisor. There is one read in flight per supported route.

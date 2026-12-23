@@ -1,7 +1,7 @@
-"""Rex API 37 native floating layers, detached background blocks, and target resolution.
+"""Rex native floating layers, detached background blocks, and target resolution.
 
 Provides strict input validation, deterministic idempotency keys with bounded retry on
-uncertain transport failures, typed capability gating (API >= 37), and typed target
+uncertain transport failures, capability from the server's own method list, and typed target
 resolution over Rex's control API (`rex api call`).
 """
 
@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -21,9 +20,11 @@ from uuid import uuid4
 
 from .limits import LIMITS
 from .omission import clip_chars
+from .rex_client_ops import RexSchemaCapabilities, parse_help_all_capabilities
+from .rex_environment import Reach, rex_environment
 
 __all__ = [
-    "FLOATING_LAYERS_API_REVISION",
+    "FLOATING_LAYER_METHODS",
     "TERMINAL_SHELL_FLAVOR",
     "BlockDescription",
     "BlockInfo",
@@ -60,7 +61,6 @@ __all__ = [
     "lower_floating_layer",
     "open_floating_layer",
     "raise_floating_layer",
-    "require_floating_layers_supported",
     "resize_floating_layer",
     "resolve_one_target",
     "resolve_target",
@@ -72,7 +72,14 @@ __all__ = [
     "validate_idempotency_key",
 ]
 
-FLOATING_LAYERS_API_REVISION: Final[int] = int("37")
+# The server's own schema decides. Stable Rex 1.0.1 reports API 31 and offers all of these.
+FLOATING_LAYER_METHODS: Final[tuple[str, ...]] = (
+    "session.new_layer",
+    "session.float_block",
+    "session.resize_layer",
+    "session.set_layer_state",
+    "session.close_layer",
+)
 TERMINAL_SHELL_FLAVOR: Final[str] = "com.superlogical.terminal.shell"
 
 _MAX_LABEL_CHARS: Final[int] = LIMITS.rex_pick_choice_chars_max
@@ -171,32 +178,23 @@ class RexLayerValidationError(RexLayerError, ValueError):
 
 
 class RexUnsupportedCapabilityError(RexLayerError):
-    """Raised when the Rex server API revision does not support floating layers (< 37)."""
+    """Raised when this Rex server's own schema does not offer a method."""
 
-    def __init__(
-        self,
-        api_revision: int,
-        *,
-        required_revision: int = FLOATING_LAYERS_API_REVISION,
-        capability: str = "floating_layers",
-        stage: str = "capability",
-        detail: str | None = None,
-    ) -> None:
-        message = detail or (
-            f"Rex server API revision {api_revision} does not support {capability} "
-            f"(requires API revision >= {required_revision})."
+    def __init__(self, method: str, *, version: ServerVersion) -> None:
+        super().__init__(
+            "unsupported_capability",
+            "capability",
+            f"Rex {version.rex_version or 'unknown'} does not offer {method}.",
         )
-        super().__init__("unsupported_capability", stage, message, retryable=False)
-        self.api_revision = api_revision
-        self.required_revision = required_revision
-        self.capability = capability
+        self.method = method
+        self.version = version
 
     def payload(self) -> dict[str, Any]:
-        body = super().payload()
-        body["api_revision"] = self.api_revision
-        body["required_revision"] = self.required_revision
-        body["capability"] = self.capability
-        return body
+        return super().payload() | {
+            "method": self.method,
+            "rex_version": self.version.rex_version,
+            "api_revision": self.version.api_revision,
+        }
 
 
 class RexTransportError(RexLayerError):
@@ -799,7 +797,7 @@ class TargetResolveEntry:
             raise RexTransportError(
                 "invalid_response", "target.resolve", "Result entry missing string 'status'."
             )
-        # Per Rex API 37 spec: treat an unknown status as 'not_found'.
+        # Per the Rex API: treat an unknown status as 'not_found'.
         normalized_status = (
             status if status in {"resolved", "not_found", "ambiguous"} else "not_found"
         )
@@ -844,7 +842,7 @@ def build_terminal_block_layout(
     keep_open: bool | None = None,
     initial_input: str | None = None,
 ) -> dict[str, Any]:
-    """Construct a Rex API 37 single-block `layout` object for `session.new_layer`."""
+    """Construct a Rex single-block `layout` object for `session.new_layer`."""
     if not isinstance(flavor, str) or not flavor.strip() or _has_control_chars(flavor):
         raise RexLayerValidationError(
             "invalid_flavor",
@@ -993,16 +991,8 @@ class RexCliTransport:
         self.server = server
         self.rex_bin = rex_bin
         self.timeout_seconds = float(timeout_seconds)
-        base_env = os.environ if environ is None else environ
-        if server is not None:
-            # Never inherit ambient desktop REX_SERVER / REX_BLOCK when targeting an explicit server.
-            self._env = {
-                key: value
-                for key, value in base_env.items()
-                if key not in {"REX_SERVER", "REX_BLOCK"}
-            }
-        else:
-            self._env = dict(base_env)
+        # Never inherit the desktop's own server or pane when an explicit server is named.
+        self._env = rex_environment(environ, reach=Reach.PANE if server is None else Reach.NAMED)
 
     def build_argv(
         self,
@@ -1243,7 +1233,7 @@ def _normalize_context(context: Mapping[str, str] | None) -> dict[str, str] | No
 
 
 class RexLayerClient:
-    """High-level typed client for Rex API 37 floating layers and detached blocks."""
+    """High-level typed client for Rex floating layers and detached blocks."""
 
     def __init__(
         self,
@@ -1281,6 +1271,7 @@ class RexLayerClient:
         self.retry_delay_seconds = float(retry_delay_seconds)
         self._sleep = sleep
         self._cached_version: ServerVersion | None = None
+        self._cached_schema: RexSchemaCapabilities | None = None
 
     def call(
         self,
@@ -1299,17 +1290,25 @@ class RexLayerClient:
         self._cached_version = version
         return version
 
-    def require_floating_layers_supported(
-        self,
-        *,
-        required_revision: int = FLOATING_LAYERS_API_REVISION,
-        refresh: bool = False,
-    ) -> int:
-        version = self.server_version(refresh=refresh)
-        return require_floating_layers_supported(
-            version,
-            required_revision=required_revision,
-        )
+    def schema(self) -> RexSchemaCapabilities:
+        """What this server lists in its own ``help.all`` schema."""
+        if self._cached_schema is None:
+            schema = parse_help_all_capabilities(self.call("help.all", None))
+            if not schema.methods:
+                raise RexTransportError(
+                    "invalid_response", "help.all", "help.all response missing list 'methods'."
+                )
+            self._cached_schema = schema
+        return self._cached_schema
+
+    def require_methods(self, *methods: str) -> None:
+        offered = self.schema().methods
+        for method in methods:
+            if method not in offered:
+                raise RexUnsupportedCapabilityError(method, version=self.server_version())
+
+    def require_floating_layers_supported(self) -> None:
+        self.require_methods(*FLOATING_LAYER_METHODS)
 
     def session_view(self, session_id: str) -> dict[str, Any]:
         sid = _validate_prefixed_id(session_id, "session:", "session_id", stage="session.view")
@@ -1421,7 +1420,7 @@ class RexLayerClient:
             )
 
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.new_layer")
 
         payload: dict[str, Any] = {
             "session_id": sid,
@@ -1478,7 +1477,7 @@ class RexLayerClient:
         bid = _validate_prefixed_id(block_id, "block:", "block_id", stage="session.float_block")
         valid_bounds = Bounds.from_any(bounds)
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.float_block")
         reply = self.call(
             "session.float_block",
             {"session_id": sid, "block_id": bid, "bounds": valid_bounds.to_list()},
@@ -1503,7 +1502,7 @@ class RexLayerClient:
         lid = _validate_prefixed_id(layer_id, "layer:", "layer_id", stage="session.resize_layer")
         valid_bounds = Bounds.from_any(bounds)
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.resize_layer")
         reply = self.call(
             "session.resize_layer",
             {"session_id": sid, "layer_id": lid, "bounds": valid_bounds.to_list()},
@@ -1569,7 +1568,7 @@ class RexLayerClient:
                 )
             payload["relative_layer_id"] = rel
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods(method)
         reply = self.call(method, payload, session_id=sid)
         return RevisionResult(revision=_require_int_field(reply, "revision", stage=method))
 
@@ -1606,7 +1605,7 @@ class RexLayerClient:
                 "focus=True is only allowed when state == 'normal'.",
             )
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.set_layer_state")
         payload: dict[str, Any] = {
             "session_id": sid,
             "layer_id": lid,
@@ -1630,7 +1629,7 @@ class RexLayerClient:
         )
         lid = _validate_prefixed_id(layer_id, "layer:", "layer_id", stage="session.close_layer")
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.close_layer")
         reply = self.call(
             "session.close_layer",
             {"session_id": sid, "layer_id": lid},
@@ -1652,7 +1651,7 @@ class RexLayerClient:
         )
         bid = _validate_prefixed_id(block_id, "block:", "block_id", stage="session.detach_block")
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.detach_block")
         reply = self.call(
             "session.detach_block",
             {"session_id": sid, "block_id": bid},
@@ -1718,7 +1717,7 @@ class RexLayerClient:
             payload["ratio"] = ratio_val
 
         if check_capability:
-            self.require_floating_layers_supported()
+            self.require_methods("session.move_block")
         reply = self.call("session.move_block", payload, session_id=sid)
         return MoveBlockResult(
             created_split_id=_require_str_field(
@@ -1868,48 +1867,6 @@ def get_server_version(
     return _resolve_client(client=client, server=server, caller=caller).server_version(
         refresh=True
     )
-
-
-def require_floating_layers_supported(
-    source: ServerVersion | Mapping[str, Any] | int | None = None,
-    *,
-    required_revision: int = FLOATING_LAYERS_API_REVISION,
-    client: RexLayerClient | None = None,
-    server: str | None = None,
-    caller: RexApiCaller | None = None,
-) -> int:
-    """Verify the Rex server supports API >= 37 floating layers or raise `RexUnsupportedCapabilityError`."""
-    if source is None:
-        api_revision = _resolve_client(
-            client=client, server=server, caller=caller
-        ).server_version().api_revision
-    elif isinstance(source, ServerVersion):
-        api_revision = source.api_revision
-    elif isinstance(source, Mapping):
-        raw_rev = source.get("api_revision", 0)
-        if type(raw_rev) is not int or raw_rev < 0:
-            raise RexLayerValidationError(
-                "invalid_api_revision",
-                "capability",
-                f"Expected non-negative integer api_revision (got {raw_rev!r}).",
-            )
-        api_revision = raw_rev
-    elif type(source) is int and source >= 0:
-        api_revision = source
-    else:
-        raise RexLayerValidationError(
-            "invalid_api_revision",
-            "capability",
-            f"Unsupported capability source: {type(source).__name__}.",
-        )
-
-    if api_revision < required_revision:
-        raise RexUnsupportedCapabilityError(
-            api_revision=api_revision,
-            required_revision=required_revision,
-            capability="floating_layers",
-        )
-    return api_revision
 
 
 def open_floating_layer(

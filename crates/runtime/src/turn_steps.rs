@@ -6,7 +6,7 @@
 //! functions; the step loop in `turn_actor.rs` (lane L1b) is the caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::adapter_frames::{Tool, ToolOutcome};
+use crate::adapter_frames::{CommandAction, Tool, ToolOutcome};
 use crate::journal::append_explicit;
 use crate::turn_facts::{AdapterFact, TurnFacts};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -106,6 +106,8 @@ pub(crate) const STEP_CLOSED: &str = "step.closed";
 pub(crate) const TOOL_APPROVAL_PENDING: &str = "tool.approval_pending";
 /// The `turn_step_calls.state` of a call whose effect waits for approval.
 pub(crate) const CALL_AWAITING_APPROVAL: &str = CallState::AwaitingApproval.as_str();
+/// The `turn_step_calls.state` of a call whose output the journal holds.
+pub(crate) const CALL_SETTLED: &str = CallState::Settled.as_str();
 pub(crate) const TOOL_SETTLED: &str = "tool.settled";
 
 /// Typed step-loop faults; each is a stable wire code plus the step it names.
@@ -258,12 +260,11 @@ pub(crate) struct Answered {
 }
 
 /// Project real workspace calls through the same durable tool history used by the terminal.
+/// `provider` is the turn's own: the facts name who asked for the calls.
 pub(crate) fn record_workspace_tools_started(
-    tx: &Transaction, key: &StepKey<'_>, role: &str, reservation: i64, calls: &[StepCall],
+    tx: &Transaction, key: &StepKey<'_>, provider: &str, role: &str, reservation: i64, calls: &[StepCall],
 ) -> Result<()> {
-    let facts = TurnFacts {
-        tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role,
-    };
+    let facts = TurnFacts { tx, run: key.run, turn: key.turn, reservation, provider, role };
     for call in calls {
         let (kind, target) = match call.name.as_str() {
             crate::core_plugin::DISCOVER | crate::core_plugin::READ => {
@@ -280,9 +281,26 @@ pub(crate) fn record_workspace_tools_started(
         if !crate::adapter_frames::identity(&call.call_id) {
             continue;
         }
-        facts.adapter_update(AdapterFact::ToolStarted(workspace_tool(&call.call_id, kind, &target)))?;
+        let mut tool = workspace_tool(&call.call_id, kind, &target);
+        tool.actions = named_file(&call.arguments).into_iter().collect();
+        facts.adapter_update(AdapterFact::ToolStarted(tool))?;
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct CallFileArg {
+    #[serde(alias = "file", alias = "file_path", alias = "target_file")]
+    path: String,
+}
+
+/// The file a call's own arguments name. The start fact carries it because a client that
+/// attaches later replays tool facts, never `step.answered` (q6149c23 05B: `Read file` lost its name).
+fn named_file(arguments: &str) -> Option<CommandAction> {
+    let CallFileArg { path } = serde_json::from_str(arguments).ok()?;
+    Some(CommandAction {
+        action_type: None, command: None, name: None, path: Some(sanitize_preview_path(&path)?), query: None,
+    })
 }
 
 fn workspace_tool(call_id: &str, kind: &str, target: &str) -> Tool {
@@ -299,6 +317,8 @@ struct WorkspaceToolStart {
     kind: String,
     target: String,
     role: String,
+    #[serde(default)]
+    actions: Vec<CommandAction>,
 }
 
 #[derive(Deserialize)]
@@ -316,6 +336,7 @@ struct RefusalSummary {
 enum WorkspaceToolResult {
     Complete,
     Denied,
+    Deferred,
     /// `{"status":"superseded","replaced_by":…}`: a newer proposal replaced it.
     Superseded {
         #[serde(default)]
@@ -383,6 +404,21 @@ fn call_path_preview(tx: &Transaction, key: &StepKey<'_>, call_id: &str) -> Opti
     sanitize_preview_path(parsed.path.as_deref()?)
 }
 
+/// Why the automation authority refused, in a few words: the rejected spec field, else the
+/// refusal's own code. Never echoes the spec, a digest, or the list of accepted fields.
+fn automation_refusal_reason(refusal: &RefusalSummary) -> Option<String> {
+    let code = refusal.code.as_deref().filter(|code| crate::journal::identifier(code))?;
+    if code != "automation_arguments_invalid" {
+        return Some(code.strip_prefix("automation_").unwrap_or(code).replace('_', " "));
+    }
+    let cause = refusal.cause.as_deref().unwrap_or_default();
+    let field = ["unknown field", "missing field"].into_iter().find_map(|fault| {
+        let (name, _) = cause.strip_prefix(fault)?.strip_prefix(" `")?.split_once('`')?;
+        crate::journal::identifier(name).then(|| format!("{fault} {name}"))
+    });
+    Some(field.unwrap_or_else(|| "request not valid".to_owned()))
+}
+
 fn classify_workspace_refusal(
     code: Option<&str>,
     refusal: Option<&RefusalSummary>,
@@ -398,9 +434,6 @@ fn classify_workspace_refusal(
         Some("json_item_too_large") => (ToolOutcome::Failed, "JSON item exceeded the read limit".to_owned()),
         Some("file_grew") => (ToolOutcome::Failed, "File exceeded size limit".to_owned()),
         Some("target_already_exists") => (ToolOutcome::Failed, "File already exists".to_owned()),
-        Some("target_revision_conflict") => {
-            (ToolOutcome::Failed, "File changed since last read".to_owned())
-        }
         Some("recorded_revision_unavailable") => {
             (ToolOutcome::Failed, "File revision is unavailable in this run".to_owned())
         }
@@ -416,6 +449,7 @@ fn classify_workspace_refusal(
         Some("invalid_target" | "invalid_target_or_effect") => {
             (ToolOutcome::Declined, "Path outside workspace or invalid".to_owned())
         }
+        Some("hidden_target_refused") => (ToolOutcome::Declined, "Hidden file or folder".to_owned()),
         Some("target_access_denied") => (ToolOutcome::Declined, "File access denied".to_owned()),
         Some("target_symlink_denied") => {
             (ToolOutcome::Declined, "Symlink target denied".to_owned())
@@ -425,16 +459,8 @@ fn classify_workspace_refusal(
         Some("tool_unavailable") => (ToolOutcome::Failed, "Tool unavailable".to_owned()),
         Some("monitor_control_missing") => (ToolOutcome::Failed, "Automation removed".to_owned()),
         Some("temper_automation_refused") => {
-            // Show the rejected field, without echoing the spec or a list of accepted fields.
-            let field = refusal
-                .filter(|summary| summary.code.as_deref() == Some("invalid_spec_json"))
-                .and_then(|summary| summary.cause.as_deref())
-                .and_then(|cause| cause.strip_prefix("unknown field `"))
-                .and_then(|rest| rest.split_once('`'))
-                .map(|(name, _)| name)
-                .filter(|name| crate::journal::identifier(name));
-            let preview = match field {
-                Some(name) => format!("Automation refused · unknown field {name}"),
+            let preview = match refusal.and_then(automation_refusal_reason) {
+                Some(reason) => format!("Automation refused · {reason}"),
                 None => "Refused (temper_automation_refused)".to_owned(),
             };
             (ToolOutcome::Failed, preview)
@@ -520,20 +546,23 @@ fn finish_workspace_tool(
     tx: &Transaction, key: &StepKey<'_>, call_id: &str, output_json: &str,
 ) -> Result<()> {
     let start = tx.query_row(
-        "SELECT e.cause, e.payload FROM fact_metadata f JOIN events e USING(run,seq)
+        "SELECT e.cause, e.payload, json_extract(f.actor,'$.id') FROM fact_metadata f JOIN events e USING(run,seq)
          WHERE f.run=?1 AND f.turn=?2 AND e.kind='tool.started'
          AND json_extract(e.payload,'$.tool_id')=?3
-         AND json_extract(f.actor,'$.id')='inkling-2-mini'",
+         AND json_extract(f.actor,'$.kind')='provider'",
         params![key.run, key.turn, call_id],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
     ).optional()?;
     // Journals written before tool history was added have no anchor for pending effects.
-    let Some((reservation, start)) = start else { return Ok(()) };
+    // The finish takes its identity from the start, never from the turn: 0.0.6 started every
+    // stepped call as `inkling-2-mini`, and one may still be waiting when the owner updates.
+    let Some((reservation, start, provider)) = start else { return Ok(()) };
     if already_inferred_finished_on_aborted_turn(tx, key, reservation, call_id)? {
         return Ok(());
     }
     let start: WorkspaceToolStart = serde_json::from_str(&start)?;
     let mut tool = workspace_tool(call_id, &start.kind, &start.target);
+    tool.actions = start.actions;
     // Every tool's output is the dispatch envelope; one this reader cannot place is unknown.
     let (outcome, preview) = match serde_json::from_str(output_json).unwrap_or(WorkspaceToolResult::Unknown) {
         WorkspaceToolResult::Complete if start.target == "panel_update" => {
@@ -555,6 +584,7 @@ fn finish_workspace_tool(
         }
         WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed".to_owned()),
         WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change".to_owned()),
+        WorkspaceToolResult::Deferred => (ToolOutcome::Completed, "Owner answered Later".to_owned()),
         WorkspaceToolResult::Superseded { replaced_by } => {
             tool.replaced_by = replaced_by;
             tool.path = call_path_preview(tx, key, call_id);
@@ -573,7 +603,7 @@ fn finish_workspace_tool(
     tool.outcome = Some(outcome);
     tool.preview.push(preview);
     TurnFacts {
-        tx, run: key.run, turn: key.turn, reservation, provider: "inkling-2-mini", role: &start.role,
+        tx, run: key.run, turn: key.turn, reservation, provider: &provider, role: &start.role,
     }.adapter_update(AdapterFact::ToolFinished(tool))
 }
 
@@ -592,8 +622,11 @@ pub(crate) enum NextAction {
     AwaitApproval { step: u32, effect_ids: Vec<String> },
     /// The last step returned no function calls.
     Finished,
-    /// A confirmed-empty step has no authority for another continuation.
-    EmptyOutputExhausted { response_id: String, reason: crate::completed_empty_step::Continuation },
+    /// A step without an answer has no authority for another continuation.
+    UnansweredExhausted {
+        unanswered: crate::completed_empty_step::Unanswered,
+        reason: crate::completed_empty_step::Continuation,
+    },
 }
 
 #[derive(Serialize)]
@@ -601,6 +634,9 @@ struct RequestedFact<'a> {
     step: u32,
     idempotency_key: &'a str,
     request_digest: &'a str,
+    /// The queued messages this request carries, so that a client can say that they arrived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inbox_events: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -665,7 +701,12 @@ pub(crate) fn record_requested(
         key.run,
         STEP_REQUESTED,
         cause,
-        RequestedFact { step: key.step, idempotency_key: &idempotency_key, request_digest: &digest },
+        RequestedFact {
+            step: key.step,
+            idempotency_key: &idempotency_key,
+            request_digest: &digest,
+            inbox_events: crate::step_inbox::delivered(tx, key)?,
+        },
         key.metadata(SubjectId::Turn(key.turn)),
     )?;
     tx.execute(
@@ -844,13 +885,13 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
         return Ok(NextAction::SendStep { step, request_needs_resend: true });
     }
     let key = StepKey { run, turn, step };
-    if let Some(response_id) = crate::completed_empty_step::response_id(tx, &key, step)? {
+    if let Some(unanswered) = crate::completed_empty_step::unanswered(tx, &key, step)? {
         use crate::completed_empty_step::Continuation;
         return Ok(match crate::completed_empty_step::continuation(tx, &key)? {
             Continuation::Allowed => NextAction::BuildNextStep {
                 step: step.checked_add(1).context("completed_empty_next_step_overflow")?,
             },
-            reason => NextAction::EmptyOutputExhausted { response_id, reason },
+            reason => NextAction::UnansweredExhausted { unanswered, reason },
         });
     }
     let calls = calls(tx, &key)?;
@@ -909,7 +950,7 @@ pub(crate) enum InputItem {
         #[serde(rename = "type")]
         kind: &'static str,
         call_id: String,
-        output: String,
+        output: crate::call_output::CallOutput,
     },
 }
 
@@ -973,9 +1014,9 @@ pub(crate) fn rebuild_input(
         for row in calls {
             if let Some(output) = row.output {
                 let output = if plan.hides(step, output.len()) {
-                    crate::step_context::stub(step, output.len())
+                    crate::call_output::CallOutput::Text(crate::step_context::stub(step, output.len()))
                 } else {
-                    output
+                    crate::side_angel::call_output(tx, run, &row.call.name, output)?
                 };
                 items.push(InputItem::FunctionCallOutput {
                     kind: "function_call_output",
@@ -1436,10 +1477,59 @@ mod tests {
     #[test]
     fn automation_refusal_names_only_the_invalid_field() -> Result<()> {
         let summary = serde_json::from_str(
-            r#"{"code":"invalid_spec_json","cause":"unknown field `id`, expected one of `automation_id`"}"#,
+            r#"{"code":"automation_arguments_invalid","cause":"unknown field `id`, expected one of `automation_id`"}"#,
         )?;
         let (_, preview) = classify_workspace_refusal(Some("temper_automation_refused"), Some(&summary));
         assert_eq!(preview, "Automation refused · unknown field id");
+        Ok(())
+    }
+
+    /// 09B: every refusal the automation authority types reaches the row; a digest or spec never does.
+    #[test]
+    fn automation_refusal_always_says_its_recorded_reason() -> Result<()> {
+        for (refusal, expected) in [
+            (r#"{"code":"automation_arguments_invalid","cause":"missing field `label` at line 1 column 9"}"#, "missing field label"),
+            (r#"{"code":"automation_arguments_invalid","cause":"expected value at line 1 column 1"}"#, "request not valid"),
+            (r#"{"code":"automation_states_invalid","cause":"state done is not reachable"}"#, "states invalid"),
+            (r#"{"code":"owner_approval_required","cause":"owner approval_digest=abc123 required"}"#, "owner approval required"),
+        ] {
+            let summary = serde_json::from_str(refusal)?;
+            let (outcome, preview) = classify_workspace_refusal(Some("temper_automation_refused"), Some(&summary));
+            assert!(matches!(outcome, ToolOutcome::Failed));
+            assert_eq!(preview, format!("Automation refused · {expected}"));
+        }
+        Ok(())
+    }
+
+    /// q6149c7 02B: a ChatGPT turn's tool facts all named `inkling-2-mini`.
+    #[test]
+    fn tool_facts_name_the_turn_provider_and_the_file() -> Result<()> {
+        let mut journal = journal("tool-provider")?;
+        let tx = journal.db.transaction()?;
+        let calls = [call("c1", "read_file")];
+        answer(&tx, journal.cause, 0, &calls)?;
+        record_workspace_tools_started(&tx, &key(0), "chatgpt-subscription", "core", journal.cause, &calls)?;
+        record_call_settled(&tx, &key(0), "c1", r#"{"status":"complete"}"#)?;
+        let named: Vec<Option<String>> = tx
+            .prepare(
+                "SELECT json_extract(payload,'$.actions[0].path') FROM events
+                 WHERE run=? AND kind IN ('tool.started','tool.finished') ORDER BY seq",
+            )?
+            .query_map([RUN], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        // The start alone tells an attaching client which file the call read (q6149c23 05B).
+        assert_eq!(named, [Some("c1.txt".to_owned()), Some("c1.txt".to_owned())]);
+        let actors: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT e.kind,json_extract(f.actor,'$.id') FROM events e JOIN fact_metadata f USING(run,seq)
+                 WHERE e.run=? AND e.kind IN ('tool.started','tool.finished') ORDER BY e.seq",
+            )?
+            .query_map([RUN], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(actors, [
+            ("tool.started".to_owned(), "chatgpt-subscription".to_owned()),
+            ("tool.finished".to_owned(), "chatgpt-subscription".to_owned()),
+        ]);
         Ok(())
     }
 
@@ -1468,9 +1558,14 @@ mod tests {
                 name: "panel_update".to_owned(),
                 arguments: r#"{"op":"mount"}"#.to_owned(),
             },
+            StepCall {
+                call_id: "c5".to_owned(),
+                name: "create_file".to_owned(),
+                arguments: r#"{"path":".latexmkrc","content":"x"}"#.to_owned(),
+            },
         ];
         answer(&tx, journal.cause, 0, &calls)?;
-        record_workspace_tools_started(&tx, &key(0), "core", journal.cause, &calls)?;
+        record_workspace_tools_started(&tx, &key(0), "inkling-2-mini", "core", journal.cause, &calls)?;
         record_call_settled(&tx, &key(0), "c1", r#"{"status":"refused","code":"target_not_found"}"#)?;
         record_call_settled(&tx, &key(0), "c2", r#"{"status":"refused","code":"invalid_target"}"#)?;
         record_call_settled(
@@ -1483,6 +1578,7 @@ mod tests {
             &tx, &key(0), "c4",
             r#"{"status":"complete","output":{"status":"refused","refusal":{"code":"already_mounted"}}}"#,
         )?;
+        record_call_settled(&tx, &key(0), "c5", r#"{"status":"refused","code":"hidden_target_refused"}"#)?;
         let rows: Vec<(String, String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT json_extract(payload,'$.tool_id'),
@@ -1506,6 +1602,7 @@ mod tests {
                 ),
                 ("c3".to_owned(), "failed".to_owned(), "Not a bounded regular file · src".to_owned()),
                 ("c4".to_owned(), "failed".to_owned(), "View already mounted".to_owned()),
+                ("c5".to_owned(), "declined".to_owned(), "Hidden file or folder · .latexmkrc".to_owned()),
             ]
         );
         Ok(())
@@ -1522,7 +1619,12 @@ mod tests {
                 params![RUN, TURN, j.cause, phase],
             )?;
             answer(&tx, j.cause, 0, &calls)?;
-            record_workspace_tools_started(&tx, &key(0), "core", j.cause, &calls)?;
+            record_workspace_tools_started(&tx, &key(0), "inkling-2-mini", "core", j.cause, &calls)?;
+            // A ChatGPT turn's start as 0.0.6 wrote it: Inkling's name, no file.
+            tx.execute(
+                "UPDATE events SET payload=json_set(payload,'$.actions',json('[]')) WHERE run=?1 AND kind='tool.started'",
+                [RUN],
+            )?;
             record_awaiting_approval(&tx, &key(0), "c1", "eff-1")?;
             if inferred {
                 let facts = TurnFacts {

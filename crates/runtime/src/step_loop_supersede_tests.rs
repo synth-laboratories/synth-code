@@ -27,7 +27,7 @@ async fn a_replacing_proposal_resolves_the_parked_call_as_superseded() -> Result
 
     let superseded = serde_json::json!({"status": "superseded", "replaced_by": "owner-broader"}).to_string();
     assert_eq!(call_state(&journal, &effect_ids[0])?, ("settled".to_owned(), Some(superseded)));
-    assert_eq!(effect_phase(&journal, &effect_ids[0])?, "denied");
+    assert_eq!(effect_phase(&journal, &effect_ids[0])?, "superseded");
     // The tool row says replaced, not denied, and so does the reattach history block (qha31).
     let (finished, block): (String, String) = locked(&journal.db, |db| Ok(db.query_row(
         "SELECT e.payload,(SELECT b.block FROM history_blocks b WHERE b.run=e.run

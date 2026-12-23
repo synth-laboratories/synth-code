@@ -11,6 +11,7 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from synth_code.labels import said_words
 from synth_code.views import (
     CellLine,
     Point,
@@ -139,7 +140,7 @@ def present(view, fact, frame, _selected):
                 (_LABELS["didactic"], checks["didactic"]),
                 ("Timed benchmark credit", data["timed_credit"]),
                 (_LABELS["publication"], checks["publication"]),
-                ("Visibility", data["visibility"]),
+                ("Visibility", said_words(data["visibility"])),
             ),
         )
     if view == "econ-research":
@@ -322,7 +323,7 @@ def _rows(data, view, ctx):
     if ctx.rows <= 4 and view == "econ-learn-publish":
         yield pair("Reader / objections", f"{data['understanding']} / {data['objections']}")
         yield pair("Timed credit", data["timed_credit"])
-        yield pair("Publication", f"{data['checks']['publication']} · {data['visibility']}")
+        yield pair("Publication", f"{said_words(data['checks']['publication'])} · {said_words(data['visibility'])}")
         return
     if view == "econ-research" and cursor:
         if ctx.rows > 4:

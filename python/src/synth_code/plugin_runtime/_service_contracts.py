@@ -45,7 +45,7 @@ __all__ = (
 
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-_COMPARATOR_RE = re.compile(r"^(>=|<=|>|<|=|\^|~)?(\S+)$")
+_COMPARATOR_RE = re.compile(r"^(>=|<=|!=|>|<|=|\^|~)?(\S+)$")
 
 
 class ServiceScope(StrEnum):
@@ -198,6 +198,8 @@ class _Comparator:
     def matches(self, version: SemVer) -> bool:
         if self.op == "=":
             return version == self.target
+        if self.op == "!=":
+            return version != self.target
         if self.op == ">=":
             return version >= self.target
         if self.op == "<=":
@@ -603,6 +605,11 @@ def resolve_service_graph(specs: Mapping[str, ServicePluginSpec]) -> ResolutionP
 
             if req.preferred_provider is not None:
                 preferred = [(pid, p) for pid, p in matched if pid == req.preferred_provider]
+                if not preferred and not req.required:
+                    unresolved_optional.append(
+                        OptionalResolution(consumer_id, req.interface_name, req.scope, "missing_provider")
+                    )
+                    continue
                 if not preferred:
                     issues.append(
                         ResolutionIssue(

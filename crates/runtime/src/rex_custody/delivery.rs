@@ -4,6 +4,7 @@ use super::{Observation, Refusal, ScopedGrant, SourceView, ViewerLaunch, grant_v
 use crate::domain_refusal::DomainRefusalCode as Code;
 use crate::journal::{append_explicit, identifier};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::set_aside::{self, Row, RowKind};
 use anyhow::{Context, Result, ensure};
 use engine_core::effect_delivery::{
     Attempt, DispatchOutcome, LookupOutcome, LookupReceipt, dispatch_result, lookup_result,
@@ -434,8 +435,10 @@ pub(crate) fn recover(database: &mut Connection) -> Result<()> {
             return Ok(());
         }
         for (run, id) in page {
-            let step = crate::effect_worker::Step::rex(lookup(database, &run, &id)?);
-            crate::effect_worker::settle_inline(database, step, &|| {})?;
+            set_aside::guard_startup(database, Row::new(RowKind::RexEffect, &run, &id), |db| {
+                let step = crate::effect_worker::Step::rex(lookup(db, &run, &id)?);
+                crate::effect_worker::settle_inline(db, step, &|| {}).map(|_| ())
+            })?;
             after = (run, id);
         }
     }

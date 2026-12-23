@@ -13,6 +13,19 @@ The four workspace tools are `read_file`, `count_bytes`, `create_file`, and `rep
 - Core can run a confined shell command. A read-only command runs without an approval card when it requests no writable workspace paths and no network access. It can write to its private temporary directory.
 - Commands that request workspace writes or network access require approval. The card shows the command, working directory, timeout, writable paths and network setting.
 
+### What the command sandbox does not cover
+
+A confined command can read most of your disk. Synth Code hides credential files from it: it knows them by name and place, such as `.env`, `*.pem`, `~/.ssh` and `~/.aws`, and by the variables that move them. These cases are not covered:
+
+- **A credential file with another name.** A copy, or a file whose name does not say that it holds a secret, is readable.
+- **Other programs' files under your account.** Anything that is not a known credential file is readable, in every folder that you can read.
+- **Hard links on macOS.** Synth Code finds hard links in the workspace to the credential files of your home folder and of the workspace's top folder. It does not find hard links outside the workspace, or to a credential file in a deeper folder. On Linux it finds those in the workspace, for every credential file in it.
+- **Credential files elsewhere on Linux.** They are hidden in your home folder's usual places, in the workspace and where a variable moved them. In any other folder they stay readable. On macOS the names are hidden everywhere.
+- **Local sockets on Linux.** `/run` and `/tmp` are replaced by empty folders, so a program cannot use files there. A socket elsewhere that its program opened by a relative name is not found and stays reachable.
+- **A path that changes before the start.** Synth Code checks the writable paths on the card, then starts the command. Another program running under your account could replace a path with a link in between.
+
+Approve writable paths and network access with this in mind, and keep secrets that a command must not read out of the account that runs Synth Code.
+
 File contents and command output can reach the model provider assigned to that role. See [Data and network](docs/NETWORK.md).
 
 ## Sign-in and spending

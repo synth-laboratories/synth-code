@@ -40,6 +40,7 @@ const BASELINE_ADVISOR_TOOLS: &[&str] = &[
     "schedule_wake",
     "cancel_wake",
     "finish_review",
+    "compute_figures",
     "monitor_create",
     "monitor_update",
     "monitor_delete",

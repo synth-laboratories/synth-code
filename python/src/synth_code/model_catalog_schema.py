@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
 from .limits import LIMITS
 
@@ -38,6 +38,8 @@ _IDENTIFIER_MAX = LIMITS.wire_identifier_max
 _DESCRIPTION_MAX = 4096
 _CURSOR_BYTES_MAX = 2048
 _ABSENT = object()
+# The package supports Python 3.11, which has no `def f[E]` syntax.
+E = TypeVar("E", bound=StrEnum)
 
 
 class ModelCatalogErrorCode(StrEnum):
@@ -96,6 +98,23 @@ class AvailabilityReason(StrEnum):
     ALLOWANCE_EXHAUSTED = "allowance_exhausted"
     DEPRECATED = "deprecated"
     SHUT_DOWN = "shut_down"
+    SIGN_IN_NEEDED = "sign_in_needed"
+    # The list is built in or kept: nobody has asked the provider about this model now.
+    NOT_CHECKED = "not_checked"
+
+
+class ListFault(StrEnum):
+    """Why the runtime has no fresh list from the provider."""
+
+    SIGNED_OUT = "signed_out"
+    NOT_ELIGIBLE = "not_eligible"
+    ALLOWANCE_EXHAUSTED = "allowance_exhausted"
+    RENEWAL_DUE = "renewal_due"
+    UNVERIFIED_ROUTE = "unverified_route"
+    ACCOUNT_CHANGED = "account_changed"
+    UNREACHABLE = "unreachable"
+    INVALID_LIST = "invalid_list"
+    DAMAGED = "damaged"
 
 
 class AuthoritySource(StrEnum):
@@ -210,7 +229,7 @@ def check_timestamp(value: str | None, path: str) -> str | None:
         return None
     checked = check_nonempty_str(value, path, limit=LIMITS.wire_timestamp_chars_max)
     try:
-        datetime.fromisoformat(checked.replace("Z", "+00:00"))
+        datetime.fromisoformat(checked)
     except ValueError as exc:
         raise ModelCatalogError(
             ModelCatalogErrorCode.INVALID_VALUE, path, "invalid ISO-8601 timestamp"
@@ -244,7 +263,7 @@ def opt_int(raw: Mapping[str, Any], key: str, path: str, *, min_value: int = 1) 
     return value
 
 
-def req_enum[E: StrEnum](
+def req_enum(
     raw: Mapping[str, Any], key: str, path: str, enum_cls: type[E], *, default: object = _ABSENT
 ) -> E:
     value = raw.get(key, default)
@@ -264,13 +283,13 @@ def req_enum[E: StrEnum](
         ) from exc
 
 
-def opt_enum[E: StrEnum](
+def opt_enum(
     raw: Mapping[str, Any], key: str, path: str, enum_cls: type[E]
 ) -> E | None:
     return None if raw.get(key) is None else req_enum(raw, key, path, enum_cls)
 
 
-def opt_enum_tuple[E: StrEnum](
+def opt_enum_tuple(
     raw: Mapping[str, Any], key: str, path: str, enum_cls: type[E]
 ) -> tuple[E, ...] | None:
     value = raw.get(key)

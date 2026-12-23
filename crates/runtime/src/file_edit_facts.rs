@@ -9,7 +9,7 @@ use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const PROPOSED: &str = "effect.proposed";
+pub(crate) const PROPOSED: &str = "effect.proposed";
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

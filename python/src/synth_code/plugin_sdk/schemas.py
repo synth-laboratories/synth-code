@@ -22,7 +22,9 @@ from .contracts import (
     PluginManifest,
     SdkErrorCode,
     SdkValidationError,
+    ServiceContract,
 )
+from .harness_interfaces import HARNESS_PREFIX, StepInterface, step_interface
 
 __all__ = (
     "RpcCallReceipt",
@@ -368,6 +370,30 @@ def assert_no_private_sdk_imports(plugin_dir: Path, *, plugin_id: str = "<unknow
 
 
 
+def _check_harness_service(manifest: PluginManifest, service: ServiceContract) -> None:
+    """A ``harness.*`` service replaces a part of the agent, so it is named, whole and asked for."""
+    if not service.interface.startswith(HARNESS_PREFIX):
+        return
+    field = f"services.{service.id}"
+    interface = step_interface(service.interface)
+    if interface is None:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, manifest.id, f"{field}.interface",
+            f"unknown harness interface {service.interface!r}; expected one of {', '.join(StepInterface)}",
+            actual=service.interface,
+        )
+    if service.methods != (interface.method,):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, manifest.id, f"{field}.methods",
+            f"{service.interface} has the one method {interface.method!r}",
+        )
+    if Capability.HARNESS_SERVICE not in manifest.grants.capabilities:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, manifest.id, "grants.capabilities",
+            f"{service.interface} must request the harness_service capability",
+        )
+
+
 def validate_manifest_semantics(manifest: PluginManifest) -> None:
     pid = manifest.id
     catalog = SchemaCatalog(pid, manifest.schemas)
@@ -395,6 +421,7 @@ def validate_manifest_semantics(manifest: PluginManifest) -> None:
     for svc in manifest.services:
         catalog.require(svc.input_schema_ref, f"services.{svc.id}.input_schema_ref")
         catalog.require(svc.output_schema_ref, f"services.{svc.id}.output_schema_ref")
+        _check_harness_service(manifest, svc)
     for tool in manifest.tools:
         catalog.require(tool.input_schema_ref, f"tools.{tool.id}.input_schema_ref")
         catalog.require(tool.output_schema_ref, f"tools.{tool.id}.output_schema_ref")

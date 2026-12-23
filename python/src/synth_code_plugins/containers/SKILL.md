@@ -2,6 +2,7 @@
 name: synth-containers
 description: Manage a Synth Containers rollout and read its execution and reward journal.
 audience: operator
+offer: synth-containers; a rollout in a containerized environment
 ---
 
 Use the rollout panel for completed attempts, judgments and measured rewards.

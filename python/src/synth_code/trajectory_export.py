@@ -13,6 +13,7 @@ from synth_glyph import Writer
 from .history import completed_receipt, events
 from .history_wire import input_text, message_text, turn_steps
 from .native import product_version
+from .redact import redact
 from .side_quiet import is_quiet_side_message
 
 __all__ = ["JournalProjector", "export_atif", "export_glyph", "sync_parent"]
@@ -162,7 +163,7 @@ def export_glyph(client, destination: Path) -> dict:
 
 
 def export_atif(client) -> dict:
-    """Render committed user and agent messages to Harbor ATIF v1.8."""
+    """Render committed user and agent messages to Harbor ATIF v1.8, with known secrets masked."""
     cursor = _cursor(client)
     steps = []
     for event in events(client, until=cursor):
@@ -179,7 +180,7 @@ def export_atif(client) -> dict:
                 "step_id": len(steps) + 1,
                 "source": role,
                 "timestamp": event["at"],
-                "message": text,
+                "message": redact(text)[0],
                 "extra": {"journal_sequence": event["seq"]},
             }
         )

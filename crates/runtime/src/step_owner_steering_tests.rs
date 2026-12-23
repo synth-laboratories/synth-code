@@ -34,8 +34,8 @@ fn reserve(journal: &Journal, provider: DispatchProvider, capable: bool) -> Resu
         )?;
         tx.execute("INSERT OR IGNORE INTO turns VALUES(?1,?2,'core',?3,NULL)",
             params![RUN,TURN,journal.cause])?;
-        tx.execute("INSERT OR REPLACE INTO jobs VALUES(?1,?2,?3,'r1',?4,'running')",
-            params![RUN,TURN,reservation,provider.id()])?;
+        tx.execute("INSERT OR REPLACE INTO jobs VALUES(?1,?2,?3,'r1',?4,?5)",
+            params![RUN,TURN,reservation,provider.id(),crate::turn_actor::JobPhase::Running.as_str()])?;
         tx.commit()?;
         Ok(reservation)
     })

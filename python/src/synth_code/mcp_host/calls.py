@@ -12,7 +12,7 @@ import jsonschema
 from mcp import ClientSession
 
 from ..limits import LIMITS
-from .catalog import build, list_tools, pinned
+from .catalog import build, forget_latest, list_tools, pinned
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef
 
@@ -40,9 +40,10 @@ def check_arguments(entry: dict[str, Any], arguments: object) -> dict[str, Any]:
     return arguments
 
 
-async def check_live_digest(session: ClientSession, server: ServerDef, instructions: str, digest: str) -> None:
+async def check_live_digest(home: Home, session: ClientSession, server: ServerDef, instructions: str, digest: str) -> None:
     live = build(server, instructions, await list_tools(session))
     if live["digest"] != digest:
+        forget_latest(home, server)  # or every later turn would pin the same stale catalog
         raise McpRefusal(Code.CATALOG_DRIFT, Stage.CATALOG, f"server catalog is now {live['digest']}; re-pin before calling")
 
 
@@ -77,6 +78,9 @@ def shape(home: Home, server: ServerDef, entry: dict[str, Any], result: Any) -> 
     return response
 
 
-async def call(session: ClientSession, entry: dict[str, Any], arguments: dict[str, Any], timeout: float) -> Any:
+async def call(
+    session: ClientSession, entry: dict[str, Any], arguments: dict[str, Any], timeout: float, meta: dict[str, Any] | None
+) -> Any:
+    """`meta` is the host's own word on who is asking (`bundled.caller_meta`), never the model's."""
     with anyio.fail_after(timeout):
-        return await session.call_tool(entry["name"], arguments)
+        return await session.call_tool(entry["name"], arguments, meta=meta)

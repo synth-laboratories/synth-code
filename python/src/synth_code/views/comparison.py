@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from fractions import Fraction
 
 from synth_code.cells import cell_width, wrap_cells
+from synth_code.fault_words import failed_line
 from synth_code.limits import LIMITS
 from synth_code.transcript_wrap import wrap_line
 from synth_code.view import fit_cells, sanitize_text
@@ -393,7 +394,7 @@ def _fmt_signed_metric(value, unit: str) -> str:
 def _fmt_measurement_cell(cell, unit: str) -> str:
     if not isinstance(cell, dict) or cell.get("state") != "measured":
         reason = cell.get("reason") if isinstance(cell, dict) else None
-        return f"unavailable ({reason})" if isinstance(reason, str) and reason else "unavailable"
+        return failed_line("unavailable", reason if isinstance(reason, str) else "")
     num = _number(cell.get("value"))
     if num is None:
         return "unavailable"
@@ -410,8 +411,7 @@ def render_bounded_comparison_lines(payload, columns: int):
     cls_key = str(payload.get("classification") or "insufficient_evidence")
     badge, badge_style = _CLASSIFICATION_LABELS.get(cls_key, ("Unknown", Style.WARNING))
     reason = payload.get("reason")
-    status_line = f"{badge} · {reason}" if isinstance(reason, str) and reason else badge
-    yield line(status_line, badge_style)
+    yield line(failed_line(badge, reason if isinstance(reason, str) else ""), badge_style)
     mode_key = str(payload.get("execution_mode") or "")
     mode_label = _MODE_LABELS.get(mode_key, mode_key or "unavailable")
     yield line(f"Mode · {mode_label}", Style.MUTED)
@@ -455,15 +455,15 @@ def render_cross_source_lines(payload, columns: int):
     r_rev = str(right.get("revision_sha256") or "")[:short]
     yield line(f"{left.get('metric', 'left')} vs {right.get('metric', 'right')}", Style.HEADING)
     jk = payload.get("join_key") or {}
-    yield line(f"Join key · {jk.get('entity_field', '?')} × {jk.get('replicate_field', '?')}", Style.MUTED)
+    yield line(" × ".join(("Join key · " + str(jk.get("entity_field") or "none"), str(jk.get("replicate_field") or "none"))), Style.MUTED)
     yield line(f"Revisions · {left.get('source_id', 'left')}@{l_rev} · {right.get('source_id', 'right')}@{r_rev}", Style.MUTED)
     if payload.get("comparability") != "comparable":
         yield line(f"Incomparable · {payload.get('incomparable_reason') or 'incompatible sources'}", Style.WARNING)
         return
     den = payload.get("denominators") or {}
     inc, tot = den.get("included", 0), den.get("total", 0)
-    exc, unav = den.get("excluded", 0), den.get("unavailable", 0)
-    yield line(f"Coverage · {inc}/{tot} included · {exc} excluded · {unav} unavailable", Style.WARNING if inc != tot else Style.NORMAL)
+    left_out, unav = den.get("excluded", 0), den.get("unavailable", 0)
+    yield line(f"Coverage · {inc}/{tot} included · {left_out} excluded · {unav} unavailable", Style.WARNING if inc != tot else Style.NORMAL)
     l_unit = str(left.get("unit") or "")
     r_unit = str(right.get("unit") or "")
     for row in payload.get("rows") or ():

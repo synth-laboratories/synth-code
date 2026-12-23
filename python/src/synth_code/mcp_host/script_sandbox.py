@@ -13,6 +13,9 @@ import sys
 from pathlib import Path
 from typing import Final
 
+from .. import bubblewrap
+from ..seatbelt import HOMEBREW_LIBRARIES
+
 # Same rules as workspace_evaluator._MAC_PROFILE, without the snapshot: the child reads nothing but
 # the interpreter. Network is denied by `(deny default)`.
 _MAC_PROFILE: Final = """(version 1)
@@ -134,7 +137,14 @@ def killed_by(status: int, signals: frozenset[int]) -> bool:
 
 
 class SandboxUnsupported(Exception):
-    """No offline sandbox exists for this platform; `run` refuses rather than run unsandboxed."""
+    """This host has no working offline sandbox; `run` refuses rather than run unsandboxed."""
+
+
+def _bubblewrap() -> str:
+    try:
+        return bubblewrap.require()
+    except bubblewrap.SandboxRefused as error:
+        raise SandboxUnsupported(f"{sys.platform} ({error})") from error
 
 
 def command(rpc_in: int, rpc_out: int) -> list[str]:
@@ -143,9 +153,9 @@ def command(rpc_in: int, rpc_out: int) -> list[str]:
     prefix = Path(sys.base_prefix).resolve(strict=True)
     entry = [str(python), "-I", "-S", "-B", "-c", BOOTSTRAP, str(rpc_in), str(rpc_out)]
     if sys.platform == "darwin":
-        return ["/usr/bin/sandbox-exec", "-D", f"python={prefix}", "-p", _MAC_PROFILE, *entry]
+        return ["/usr/bin/sandbox-exec", "-D", f"python={prefix}", "-p", _MAC_PROFILE + HOMEBREW_LIBRARIES, *entry]
     if sys.platform == "linux":
-        wrapped = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+        wrapped = [_bubblewrap(), "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
                    "--dev", "/dev", "--proc", "/proc", "--chdir", "/", "--clearenv", "--setenv", "LC_ALL", "C"]
         system = ("/usr", "/bin", "/lib", "/lib64")
         for path in system:

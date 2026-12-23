@@ -18,6 +18,7 @@ from .contracts import (
     Density,
     EntrypointSpec,
     Manifest,
+    ObserverSpec,
     PanelSpec,
     Permission,
     PrimitiveKind,
@@ -35,6 +36,8 @@ from .contracts import (
 __all__ = ("load_manifest",)
 
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_PACK_MODULE = re.compile(r"synth_code_plugins\.([a-z][a-z0-9_]*)\.[a-z][a-z0-9_]*")
+_OPTION = re.compile(r"[a-z-]{1,64}")
 _VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 _MAX_MANIFEST_CHARS = 64 * 1024
 _MAX_DECLARATIONS = 64
@@ -164,6 +167,24 @@ class _ManifestReader:
         )
 
 
+    def observer(self, value: object, field: str) -> ObserverSpec:
+        row = self.table(value, field, "algorithm module options")
+        module = row["module"]
+        match = _PACK_MODULE.fullmatch(module) if isinstance(module, str) else None
+        if match is None or match[1] != self.plugin.replace("-", "_"):
+            raise self.fail(field + ".module", "expected a module of this pack")
+        return ObserverSpec(
+            self.identifier(row["algorithm"], field + ".algorithm"),
+            match[0],
+            self.items(row["options"], field + ".options", self.option),
+        )
+
+    def option(self, value: object, field: str) -> str:
+        if not isinstance(value, str) or _OPTION.fullmatch(value) is None:
+            raise self.fail(field, "expected a lowercase option word")
+        return value
+
+
 def load_manifest(toml: str) -> Manifest:
     """Parse a fixture plugin manifest, refusing unknown fields and closed-enum values."""
     reader = _ManifestReader()
@@ -179,7 +200,7 @@ def load_manifest(toml: str) -> Manifest:
         document,
         "plugin.toml",
         "id version synth_api activation permissions entrypoints",
-        "sources panels cursors views tool",
+        "sources panels cursors views tool observers",
     )
     version = data["version"]
     if not isinstance(version, str) or _VERSION.fullmatch(version) is None:
@@ -237,6 +258,7 @@ def load_manifest(toml: str) -> Manifest:
         reader.items(data.get("cursors", []), "cursors", reader.cursor),
         reader.items(data.get("views", []), "views", reader.view),
         tool,
+        reader.items(data.get("observers", []), "observers", reader.observer),
     )
     _validate_links(manifest)
     return manifest
@@ -249,6 +271,7 @@ def _validate_links(manifest: Manifest) -> None:
     panels = set(reader.unique(tuple(panel.id for panel in manifest.panels), "panels"))
     cursors = set(reader.unique(tuple(cursor.id for cursor in manifest.cursors), "cursors"))
     reader.unique(tuple(view.id for view in manifest.views), "views")
+    reader.unique(tuple(row.algorithm for row in manifest.observers), "observers")
     for panel in manifest.panels:
         unknown_sources = set(panel.sources) - sources
         if unknown_sources:

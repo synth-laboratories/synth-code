@@ -1,5 +1,6 @@
 //! A grade may reserve exactly one advisory turn. Advice may steer, revise a panel or request attention.
 use crate::run_facts::ActorRef;
+use crate::set_aside::{self, Row, RowKind};
 use crate::surface::native;
 use crate::{domain_refusal::DomainRefusalCode, profiles};
 use anyhow::{Context, Result, ensure};
@@ -15,9 +16,14 @@ mod evidence;
 pub(crate) mod facts;
 pub(crate) mod jobs;
 pub(crate) mod measurements;
+mod newer;
 
 pub(crate) use evidence::Cohort;
+pub(crate) use newer::newer_grade;
 use evidence::{GradeEvidence, PairIdentity, ProviderReply, Wake};
+
+/// The reason of a grade review that ended without a typed outcome.
+pub(crate) const REVIEW_INCOMPLETE: &str = "advisor_review_incomplete";
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS advice(run TEXT REFERENCES runs,grade INTEGER,wake INTEGER,revision TEXT,id TEXT,state TEXT,PRIMARY KEY(run,grade),UNIQUE(run,id));
@@ -563,7 +569,7 @@ fn settle_agent(
 ) -> Result<()> {
     let completion = match agent_reply::classify(final_text) {
         agent_reply::AgentReply::Acted if incomplete => jobs::Completion::Failed {
-            code: "advisor_review_incomplete",
+            code: REVIEW_INCOMPLETE,
             detail: "Advisor ended the grade review without a committed outcome",
             fault: (),
         },
@@ -643,47 +649,45 @@ pub(crate) fn recover(db: &mut Connection) -> Result<()> {
         "SELECT run FROM advice WHERE state=?1 UNION SELECT run FROM module_jobs WHERE state=?1 ORDER BY run",
     )?.query_map(params![JobLifecycle::Ready.phase()], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
     for run in runs {
-        let tx = db.transaction()?;
-        let source: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [&run], |r| {
-            r.get(0)
-        })?;
-        let mut last = source;
-        for queue in jobs::Queue::ALL {
-            let table = queue.table();
-            let source = queue.source_column();
-            let grade = match queue {
-                jobs::Queue::Advice => "grade,revision",
-                jobs::Queue::Module => "NULL,NULL",
-            };
-            let rows = tx
-                .prepare(&format!(
-                    "SELECT id,{source},{grade} FROM {table} WHERE run=?1 AND state=?2 ORDER BY rowid"
-                ))?
-                .query_map(params![&run, JobLifecycle::Ready.phase()], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, wake, grade, rev) in rows {
-                // An unfired advice wake delivers its row after the restart.
-                if let (Some(grade), Some(rev)) = (grade, rev.as_deref())
-                    && delivery::wake_live(&tx, &run, grade, rev)?
-                {
-                    continue;
-                }
-                last = jobs::pause(&tx, queue, &run, &id, wake, "daemon_restart", false)?;
-            }
-        }
-        if last != source {
-            crate::lifecycle::scheduler_restart(&tx, &run, last)?;
-        }
-        tx.commit()?;
+        let row = Row::new(RowKind::PausedReviews, &run, &run);
+        set_aside::guard_startup(db, row, |db| pause_after_restart(db, &run))?;
     }
     Ok(())
+}
+
+fn pause_after_restart(db: &mut Connection, run: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    let source: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [run], |r| r.get(0))?;
+    let mut last = source;
+    for queue in jobs::Queue::ALL {
+        let table = queue.table();
+        let source = queue.source_column();
+        let grade = match queue {
+            jobs::Queue::Advice => "grade,revision",
+            jobs::Queue::Module => "NULL,NULL",
+        };
+        let rows = tx
+            .prepare(&format!(
+                "SELECT id,{source},{grade} FROM {table} WHERE run=?1 AND state=?2 ORDER BY rowid"
+            ))?
+            .query_map(params![run, JobLifecycle::Ready.phase()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, wake, grade, rev) in rows {
+            // An unfired advice wake delivers its row after the restart.
+            if let (Some(grade), Some(rev)) = (grade, rev.as_deref())
+                && delivery::wake_live(&tx, run, grade, rev)?
+            {
+                continue;
+            }
+            last = jobs::pause(&tx, queue, run, &id, wake, "daemon_restart", false)?;
+        }
+    }
+    if last != source {
+        crate::lifecycle::scheduler_restart(&tx, run, last)?;
+    }
+    Ok(tx.commit()?)
 }
 
 #[derive(Serialize)]

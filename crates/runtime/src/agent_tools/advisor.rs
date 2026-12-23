@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 
 use super::panel::{self, MountedPanel};
 use super::{LaneTool, once};
+use crate::surface::retained_measurement::{self, RetainedMeasurement};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused};
 
 /// Rows one read returns (limits.toml `read_journal_rows_max`, shared with `read_journal`).
@@ -238,6 +239,9 @@ enum GlyphSummary {
         mounted_panels: Vec<MountedPanel>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         owner_mounts: Vec<OwnerMount>,
+        /// The source's current reading, also when `fact_seq` cites an older one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measurement: Option<RetainedMeasurement>,
     },
     Unregistered { source: String },
 }
@@ -411,6 +415,9 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
             let mut sources = Vec::with_capacity(rows.len());
             for (source, dialect, plugin, kind, seq, payload) in rows {
                 let mut entry = serde_json::json!({"source":source, "dialect":dialect});
+                if let Some(measurement) = measurement(tx, step.run, &source)? {
+                    entry["measurement"] = serde_json::to_value(measurement)?;
+                }
                 if let (Some(kind), Some(seq), Some(raw)) = (kind, seq, payload) {
                     let head = FactHead { kind, seq, payload: RawValue::from_string(raw)? };
                     let fields: std::collections::BTreeSet<_> = episode_tables(&[head], plugin.as_deref() == Some("glyph"))?
@@ -485,6 +492,15 @@ fn glyph_summarize(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>
     })
 }
 
+/// This tool sees the journal only, so a reading inside its validity is `unknown`, never `fresh`.
+fn measurement(tx: &Transaction, run: &str, source: &str) -> Result<Option<RetainedMeasurement>> {
+    let stalled = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM side_panels_v1 WHERE run=? AND source=? AND stalled_at_seq IS NOT NULL)",
+        params![run, source], |row| row.get(0),
+    )?;
+    retained_measurement::read(tx, run, source, retained_measurement::now_ms()?, stalled, || Ok(None))
+}
+
 fn folded(
     tx: &Transaction, run: &str, source: String, registration: String, heads: Vec<FactHead>,
     truncated: bool, include_reviews: bool,
@@ -505,10 +521,11 @@ fn folded(
         }
     }
     let mounted_panels = panel::list_mounted(tx, run, Some(&source))?;
+    let measurement = measurement(tx, run, &source)?;
     let registered: serde_json::Value = serde_json::from_str(&registration)?;
     let episode_tables = episode_tables(&heads, registered["plugin"] == "glyph")?;
     complete(&GlyphSummary::Folded {
-        reviews, mounted_panels, owner_mounts, source, registration: RawValue::from_string(registration)?, episode_tables, heads, truncated,
+        reviews, mounted_panels, owner_mounts, measurement, source, registration: RawValue::from_string(registration)?, episode_tables, heads, truncated,
     })
 }
 

@@ -12,7 +12,7 @@ from importlib.metadata import (
 from itertools import islice
 from pathlib import Path
 
-_PACK_LIMIT = 16
+_PACK_LIMIT = 24
 _DISTRIBUTION = "synth-code"
 
 

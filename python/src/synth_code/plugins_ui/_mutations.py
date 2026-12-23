@@ -8,14 +8,23 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from synth_code_plugins._sdk.backend_environment import DEFAULT_ON_PACKS, PUBLIC_PACKS
+from synth_code_plugins._sdk.backend_process import BackendRefused
+
 from .. import plugin_registry
+from ..default_pack_seals import bootstrap_default_on_packs, read_default_on_seal
+from ..labels import refusal_words
 from ..plugin_config import ConfigLayer, resolve_layered_config
 from ..plugin_discovery import hash_directory_metadata, load_layer_configs
+from ..plugin_envs import plugins_root
+from ..plugin_packages import AWAITS_OWNER
 from ..plugin_registry_types import (
-    EligibilityState,
+    ActivationPreference,
+    PackagingKind,
     PluginNotFoundError,
     PluginRecord,
     PluginRegistryError,
+    ReadinessState,
     RegistryContext,
 )
 from ..plugin_runtime.permissions import (
@@ -27,13 +36,20 @@ from ..plugin_runtime.permissions import (
     PermissionScope,
     RuntimeGrant,
     build_consent_preview,
-    find_widening_changes,
 )
-from ..plugin_sdk.bundle_models import PackageError, TrustDecision
-from ..plugin_sdk.contracts import Capability
+from ..plugin_sdk.approvals import NOT_APPROVED_WORDS, approves
+from ..plugin_sdk.bundle_models import (
+    GrantDiff,
+    InstalledPackageRecord,
+    PackageError,
+    TrustDecision,
+)
+from ..plugin_sdk.contracts import Capability, ComputeMode, WorkspaceAccess
 from ..side_agents_preference import default_preference_state_dir
 from . import plain_words
-from ._projections import atomic_write_toml_table, canonical_digest, remove_toml_table
+from ._blockers import disable_blocker, enable_blocker
+from ._package_undo import preview_undo, undo_package
+from ._projections import atomic_write_toml_table, canonical_digest, granted_changes, remove_toml_table
 from .models import (
     PENDING_APPROVAL,
     ActiveJobImpact,
@@ -43,8 +59,10 @@ from .models import (
     PluginsUiError,
     RoleImpact,
 )
+from .package_review import PackageReview, review_package
 
 if TYPE_CHECKING:
+    from ..companion.storage import Local
     from .controller import PluginsUIController
 
 __all__ = (
@@ -53,6 +71,8 @@ __all__ = (
     "execute_plugin_mutation",
     "matching_active_grants",
 )
+
+LOCAL_INDEX_ID = "local-index"
 
 
 def build_permission_scope(ctx: RegistryContext, args: Mapping[str, Any]) -> PermissionScope:
@@ -86,8 +106,8 @@ def matching_active_grants(
     if enforcer is None:
         return []
     matched: list[RuntimeGrant] = []
-    for gid, grant in enforcer._grants.items():  # noqa: SLF001
-        if gid in enforcer._revoked_grants or grant.binding.package_id != plugin_id:  # noqa: SLF001
+    for gid, grant in enforcer._grants.items():
+        if gid in enforcer._revoked_grants or grant.binding.package_id != plugin_id:
             continue
         if grant_id is not None and gid != grant_id:
             continue
@@ -106,10 +126,61 @@ def _package_access(ctrl: PluginsUIController, plugin_id: str) -> tuple[str, ...
     return tuple(sorted(c.value for c in installed.approved_grants))
 
 
+def _first_request(asks: GrantDiff) -> tuple[str, ...]:
+    """What a package that has no approval here yet asks for."""
+    workspace, compute = asks.workspace_access_after, asks.compute_mode_after
+    return (
+        *(f"+capability:{name}" for name in sorted(item.value for item in asks.added_capabilities)),
+        *((f"workspace:{workspace.value}",) if workspace is not WorkspaceAccess.NONE else ()),
+        *(("network:enabled",) if asks.network_after else ()),
+        *((f"compute:{compute.value}",) if compute is not ComputeMode.DISABLED else ()),
+    )
+
+
+def _approve_shown(ctrl: PluginsUIController, plugin_id: str, shown: str | None) -> None:
+    """Approve a package that lies here without this person's approval, as the preview showed it."""
+    store = ctrl.package_manager
+    installed = None if store is None else store.get_installed(plugin_id)
+    if store is None or installed is None or approves(installed):
+        return
+    try:
+        wanted = store.verify_installed(plugin_id).metadata
+        if wanted.content_digest != shown:
+            raise PluginsUiError("preview_stale", "commit", "the package changed since the preview")
+        store.approve_installed(plugin_id, TrustDecision(
+            approved=True, expected_digest=wanted.content_digest,
+            approved_capabilities=wanted.requested_grants.capabilities, reviewer="owner",
+        ))
+    except PackageError as exc:
+        raise PluginsUiError(exc.code.value, "commit", exc.detail) from exc
+    if ctrl.permission_enforcer is not None:
+        ctrl.permission_enforcer.set_active_package_revision(plugin_id, wanted.content_digest)
+
+
 def _prior_grant_for(ctrl: PluginsUIController, binding: GrantBinding) -> RuntimeGrant | None:
     if ctrl.permission_enforcer is None:
         return None
-    return ctrl.permission_enforcer._find_prior_grant(binding)  # noqa: SLF001
+    return ctrl.permission_enforcer._find_prior_grant(binding)
+
+
+def _index_store(ctx: RegistryContext) -> Local:
+    if ctx.local is None:
+        raise PluginsUiError("local_context_required", "preview", "missing_local_store")
+    return ctx.local
+
+
+def _show_local_index(ctx: RegistryContext) -> dict[str, Any] | str:
+    """What turning the Local Index on would read, or the code of the reason it cannot."""
+    from synth_code_plugins.hillclimb.local_index import IndexRefused
+
+    from ..companion.index_setup import IndexSetupRefused, preview
+
+    if ctx.local is None:
+        return "client_required"
+    try:
+        return preview(ctx.local, {})
+    except (IndexSetupRefused, IndexRefused) as refused:
+        return refused.code
 
 
 def build_blast_radius_preview(
@@ -133,6 +204,7 @@ def build_blast_radius_preview(
     current_rev = record.identity.revision if record is not None else None
     candidate_rev = current_rev
     resolved_plugin_id = plugin_id
+    review: PackageReview | None = None
 
     if action is PluginMutationAction.INSTALL_LOCAL:
         raw_source = args.get("source")
@@ -146,6 +218,8 @@ def build_blast_radius_preview(
                 inst = ctrl.package_manager.preview_install(
                     source_path, registry=ctrl.private_registry, expected_digest=args.get("expected_digest")
                 )
+                prior = ctrl.package_manager.get_installed(inst.plugin_id)
+                review = review_package(source_path, None if prior is None else Path(prior.install_dir))
             except PackageError as exc:
                 blocked, blocker_reason = True, f"{exc.code.value}: {exc.detail}"
             else:
@@ -168,9 +242,8 @@ def build_blast_radius_preview(
                     dep_impacts.append(DependentImpact(dep.package_id, not dep.optional, status, f"requires {dep.version_range}"))
                     if not dep.satisfied and not dep.optional:
                         blocked, blocker_reason = True, f"dependency_missing:{dep.package_id}"
-                for cap in sorted(c.value for c in inst.grant_diff.added_capabilities):
-                    perm_changes.append(f"+capability:{cap}")
                 if is_upgrade:
+                    perm_changes.extend(f"+capability:{cap}" for cap in sorted(c.value for c in inst.grant_diff.added_capabilities))
                     if inst.grant_diff.workspace_access_after != inst.grant_diff.workspace_access_before:
                         perm_changes.append(
                             f"workspace:{inst.grant_diff.workspace_access_before.value}->{inst.grant_diff.workspace_access_after.value}"
@@ -182,12 +255,7 @@ def build_blast_radius_preview(
                             f"compute:{inst.grant_diff.compute_mode_before.value}->{inst.grant_diff.compute_mode_after.value}"
                         )
                 else:
-                    if inst.grant_diff.workspace_access_after.value != "none":
-                        perm_changes.append(f"workspace:{inst.grant_diff.workspace_access_after.value}")
-                    if inst.grant_diff.network_after:
-                        perm_changes.append("network:enabled")
-                    if inst.grant_diff.compute_mode_after.value != "disabled":
-                        perm_changes.append(f"compute:{inst.grant_diff.compute_mode_after.value}")
+                    perm_changes.extend(_first_request(inst.grant_diff))
         elif not (source_path / "plugin.toml").is_file():
             blocked, blocker_reason = True, "plugin_manifest_missing"
         else:
@@ -201,17 +269,35 @@ def build_blast_radius_preview(
         live_jobs = ctrl._collect_active_jobs({plugin_id, *(pid for pid, _ in dependents)})
 
         if action is PluginMutationAction.ENABLE:
-            if record.eligibility is EligibilityState.EDITION_UNAVAILABLE:
-                blocked, blocker_reason = True, "edition_unavailable"
-            elif not record.effective_config.valid:
-                blocked, blocker_reason = True, "plugin_config_invalid"
-            affected_roles.extend(RoleImpact(r, "gain_access", f"enable {plugin_id}") for r in record.roles)
-            dep_impacts.extend(DependentImpact(d, req, "may_resume", f"depends on {plugin_id}") for d, req in dependents)
-            perm_changes.extend(f"activate:{p}" for p in record.permissions)
+            blocker_reason = enable_blocker(ctrl, record)
+            if blocker_reason is None and record.refusal_reason in AWAITS_OWNER and ctrl.package_manager is not None:
+                # The exact bytes that are approved with the switch, and what they ask for.
+                folder = Path(str(record.owner_metadata["install_dir"]))
+                try:
+                    wanted = ctrl.package_manager.preview_install(folder, expected_digest=current_rev)
+                    review = review_package(folder, None)
+                except PackageError as exc:
+                    blocker_reason = f"{exc.code.value}: {exc.detail}"
+                else:
+                    candidate_rev = wanted.content_digest
+                    affected_roles.append(RoleImpact("owner", "grant_review", NOT_APPROVED_WORDS))
+                    perm_changes.extend(_first_request(wanted.grant_diff))
+            if blocker_reason is None and record.identity.packaging is PackagingKind.LOCAL_INDEX:
+                shown = _show_local_index(ctx)
+                if isinstance(shown, str):
+                    blocker_reason = shown
+                else:
+                    candidate_rev = shown["confirmation"]
+                    perm_changes.append(f"reads:{shown['path']}")
+            blocked = blocker_reason is not None
+            if not _waits_for_environment(record):  # Else it is on already, so nothing new is allowed.
+                affected_roles.extend(RoleImpact(r, "gain_access", f"enable {plugin_id}") for r in record.roles)
+                dep_impacts.extend(DependentImpact(d, req, "may_resume", f"depends on {plugin_id}") for d, req in dependents)
+                perm_changes.extend(f"activate:{p}" for p in record.permissions)
 
         elif action is PluginMutationAction.DISABLE:
-            if not record.can_disable:
-                blocked, blocker_reason = True, "plugin_cannot_disable"
+            blocker_reason = disable_blocker(ctrl, record)
+            blocked = blocker_reason is not None
             affected_roles.extend(RoleImpact(r, "lose_access", f"disable {plugin_id}") for r in record.roles)
             for dep_id, req in dependents:
                 dep_impacts.append(
@@ -230,6 +316,14 @@ def build_blast_radius_preview(
             for job in live_jobs:
                 job_impacts.append(ActiveJobImpact(job.job_id, job.plugin_id, job.operation, job.state, "cancel_and_unload", job.subject))
             cfg_changes.append(f"user_data:{'preserve' if bool(args.get('preserve_user_data', True)) else 'delete'}")
+
+        elif action is PluginMutationAction.UNDO:
+            undo = preview_undo(ctrl.package_manager, plugin_id)
+            blocked, blocker_reason, review = undo.blocker is not None, undo.blocker, undo.review
+            candidate_rev = undo.revision
+            perm_changes.extend(undo.permission_changes)
+            cfg_changes.extend(undo.version_change)
+            affected_roles.append(RoleImpact("owner", "upgrade_review", f"undo {plugin_id}"))
 
         elif action is PluginMutationAction.CONFIGURE:
             layer = ConfigLayer(str(args.get("layer", ConfigLayer.PROJECT.value)))
@@ -281,9 +375,12 @@ def build_blast_radius_preview(
             prior_grant = _prior_grant_for(ctrl, binding)
             consent: ConsentPreview = build_consent_preview(binding, scope, previous=prior_grant)
             consent_digest = consent.preview_digest
-            widening = find_widening_changes(prior_grant.scope, scope) if prior_grant is not None else ()
+            if record.refusal_reason in AWAITS_OWNER:
+                # A role can use nothing of a package that its owner did not approve.
+                blocked, blocker_reason = True, record.refusal_reason
             affected_roles.append(RoleImpact(target_role, "grant_permission", f"{target_action} ({consent.preview_digest[:10]})"))
-            perm_changes.extend(f"+{w}" for w in widening) if widening else perm_changes.append(f"grant:{target_action}")
+            prior_scope = None if prior_grant is None else prior_grant.scope
+            perm_changes.extend(granted_changes(target_action, scope, prior_scope, Path(ctx.workspace)))
 
         elif action is PluginMutationAction.REVOKE_PERMISSION:
             matched_grants = matching_active_grants(ctrl, plugin_id, grant_id=args.get("grant_id"), role=args.get("role"))
@@ -340,7 +437,51 @@ def build_blast_radius_preview(
         requires_confirmation=not blocked,
         consent_digest=consent_digest,
         summary_label=f"{action.value} {resolved_plugin_id}",
+        review=review,
     )
+
+
+def _is_on(ctrl: PluginsUIController, ctx: RegistryContext, plugin_id: str) -> bool:
+    _, project_map, session_map, _, _ = load_layer_configs(ctx)
+    configured = session_map.get(plugin_id, {}).get("enabled", project_map.get(plugin_id, {}).get("enabled", False))
+    return bool(ctrl._managed_enabled.get(plugin_id, configured))
+
+
+def _keep_on(
+    ctrl: PluginsUIController, ctx: RegistryContext, installed: InstalledPackageRecord, *,
+    was_enabled: bool, next_enabled: bool,
+) -> None:
+    """After the version changed: a package that may do more than before is off until enabled again."""
+    ctrl._managed_enabled[installed.plugin_id] = next_enabled
+    if was_enabled and not next_enabled and ctrl._config_writer is None and Path(ctx.workspace).is_dir():
+        atomic_write_toml_table(Path(ctx.workspace) / ".synth" / "plugins.toml", installed.plugin_id, {"enabled": False})
+    if ctrl.permission_enforcer is not None:
+        ctrl.permission_enforcer.set_active_package_revision(installed.plugin_id, installed.content_digest)
+
+
+def _waits_for_environment(record: PluginRecord) -> bool:
+    """On and allowed, and only the environment of its program is missing."""
+    return record.enabled and record.readiness is ReadinessState.AWAITING_ENVIRONMENT and record.id in PUBLIC_PACKS
+
+
+def _prepare_again(ctx: RegistryContext, record: PluginRecord) -> tuple[str, bool, str | None, dict[str, Any]]:
+    """Ask for the environment once more, as the start of the runtime did. It proposes and allows nothing."""
+    pid, code = record.id, None
+    if record.activation_preference is ActivationPreference.DEFAULT_ON:
+        state = Path(ctx.state_dir if ctx.state_dir is not None else ctx.client.state)
+        # The receipts are written as one file, so the packs that already have one are asked for with it.
+        packs = [pack for pack in DEFAULT_ON_PACKS if pack == pid or read_default_on_seal(state, pack) is not None]
+        code = bootstrap_default_on_packs(state, envs_root=ctx.envs_root, packs=packs).get(pid, {"code": "awaiting_environment"}).get("code")
+    else:
+        try:
+            asked = plugin_registry.enable_plugin(ctx, pid)
+            if not asked.enabled:
+                return asked.status, False, asked.effect_id, dict(asked.receipt)
+        except BackendRefused as refusal:
+            code = refusal.code
+    if code is None:
+        return "active", True, None, {"plugin_id": pid, "enabled": True}
+    return "awaiting_environment", True, None, {"plugin_id": pid, "enabled": True, "waits_for": refusal_words(code)}
 
 
 def execute_plugin_mutation(
@@ -356,12 +497,24 @@ def execute_plugin_mutation(
 
     if action is PluginMutationAction.ENABLE:
         if ctrl.package_manager is not None and ctrl.package_manager.get_installed(pid) is not None:
+            _approve_shown(ctrl, pid, preview.candidate_revision)
             ctrl._managed_enabled[pid] = True
             if ctrl._config_writer is None and Path(ctx.workspace).is_dir():
                 atomic_write_toml_table(Path(ctx.workspace) / ".synth" / "plugins.toml", pid, {"enabled": True})
             if ctrl.service_registry is not None and ctrl._service_state(pid) is not None:
                 ctrl.service_registry.restore_provider(pid)
             return "active", True, None, {"plugin_id": pid, "enabled": True}
+        if pid == LOCAL_INDEX_ID:
+            from ..companion.index_setup import enable_shown
+
+            return "active", True, None, enable_shown(_index_store(ctx), preview.candidate_revision)
+        try:
+            ctrl.access.require(pid, "activate")
+        except BackendRefused as exc:
+            raise PluginsUiError(exc.code, exc.stage, exc.cause) from exc
+        record = plugin_registry.inspect_plugin(ctx, pid, agent_facing=False).plugin
+        if _waits_for_environment(record):
+            return _prepare_again(ctx, record)
         try:
             res = plugin_registry.enable_plugin(ctx, pid)
         except PluginRegistryError as exc:
@@ -460,8 +613,10 @@ def execute_plugin_mutation(
     if action is PluginMutationAction.INSTALL_LOCAL:
         source_path = Path(str(args["source"])).expanduser().resolve()
         if ctrl.package_manager is not None:
+            # The bytes the owner was shown, whatever the folder holds by now.
+            shown = preview.candidate_revision
             inst_preview = ctrl.package_manager.preview_install(
-                source_path, registry=ctrl.private_registry, expected_digest=args.get("expected_digest")
+                source_path, registry=ctrl.private_registry, expected_digest=shown
             )
             eff_trust = trust_decision
             if eff_trust is None and inst_preview.requires_trust_decision:
@@ -474,34 +629,16 @@ def execute_plugin_mutation(
                 )
             prior = ctrl.package_manager.get_installed(inst_preview.plugin_id)
             if prior is not None:
-                _, project_map, session_map, _, _ = load_layer_configs(ctx)
-                was_enabled = bool(
-                    ctrl._managed_enabled.get(
-                        prior.plugin_id,
-                        session_map.get(prior.plugin_id, {}).get(
-                            "enabled", project_map.get(prior.plugin_id, {}).get("enabled", False)
-                        ),
-                    )
-                )
+                was_enabled = _is_on(ctrl, ctx, prior.plugin_id)
                 installed = ctrl.package_manager.upgrade(
                     inst_preview.plugin_id,
                     source_path,
                     trust=eff_trust,
                     registry=ctrl.private_registry,
-                    expected_digest=args.get("expected_digest"),
+                    expected_digest=shown,
                 )
                 next_enabled = was_enabled and not inst_preview.grant_diff.widens_grants
-                ctrl._managed_enabled[installed.plugin_id] = next_enabled
-                if was_enabled and not next_enabled and ctrl._config_writer is None and Path(ctx.workspace).is_dir():
-                    atomic_write_toml_table(
-                        Path(ctx.workspace) / ".synth" / "plugins.toml",
-                        installed.plugin_id,
-                        {"enabled": False},
-                    )
-                if ctrl.permission_enforcer is not None:
-                    ctrl.permission_enforcer.set_active_package_revision(
-                        installed.plugin_id, installed.content_digest
-                    )
+                _keep_on(ctrl, ctx, installed, was_enabled=was_enabled, next_enabled=next_enabled)
                 return "upgraded", next_enabled, None, {
                     "plugin_id": installed.plugin_id,
                     "version": installed.version,
@@ -512,7 +649,7 @@ def execute_plugin_mutation(
                     "widens_grants": inst_preview.grant_diff.widens_grants,
                 }
             installed = ctrl.package_manager.install(
-                source_path, trust=eff_trust, registry=ctrl.private_registry, expected_digest=args.get("expected_digest")
+                source_path, trust=eff_trust, registry=ctrl.private_registry, expected_digest=shown
             )
             ctrl._managed_enabled[installed.plugin_id] = False
             if ctrl.permission_enforcer is not None:
@@ -533,6 +670,16 @@ def execute_plugin_mutation(
         shutil.copytree(source_path, dest)
         return "installed", False, None, {"plugin_id": dest.name, "install_dir": str(dest)}
 
+    if action is PluginMutationAction.UNDO:
+        was_enabled = _is_on(ctrl, ctx, pid)
+        restored, widens = undo_package(ctrl.package_manager, pid, expected=preview.candidate_revision)
+        next_enabled = was_enabled and not widens
+        _keep_on(ctrl, ctx, restored, was_enabled=was_enabled, next_enabled=next_enabled)
+        return "undone", next_enabled, None, {
+            "plugin_id": pid, "version": restored.version, "digest": restored.content_digest,
+            "previous_digest": preview.current_revision, "widens_grants": widens,
+        }
+
     if action is PluginMutationAction.REMOVE:
         if ctrl.service_registry is not None and ctrl._service_state(pid) is not None:
             ctrl.service_registry.unload_provider(pid)
@@ -552,7 +699,7 @@ def execute_plugin_mutation(
             }
         for candidate_root in (
             Path(ctx.workspace) / ".synth" / "plugins",
-            Path(ctx.user_plugins_dir) if ctx.user_plugins_dir is not None else Path.home() / ".synth-code" / "plugins" / "user",
+            Path(ctx.user_plugins_dir) if ctx.user_plugins_dir is not None else plugins_root() / "user",
         ):
             target_dir = candidate_root / pid
             if target_dir.is_dir() and not target_dir.is_symlink():

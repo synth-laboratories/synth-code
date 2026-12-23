@@ -1,0 +1,11 @@
+# The one wheel the macOS app carries. scripts/backend_wheels.py places it in the platform
+# wheel; synth_code/pdf_wheel.py checks its bytes before any build or PDF use.
+version = 1
+
+[[package]]
+name = "pypdf"
+version = "7.4.2"
+source = { registry = "wheelhouse" }
+wheels = [
+    { path = "pypdf-7.4.2-py3-none-any.whl", hash = "sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7" },
+]

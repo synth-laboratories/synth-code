@@ -11,19 +11,19 @@ when the text stops being a plain extension of what was seen, it recomputes in f
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
-from markdown_it import MarkdownIt
-
-from .cells import sanitize_text
+from .cells import cell_width, sanitize_text
 from .render_types import Row
+from .row_provenance import LineSource, SourcedText
+from .transcript_markdown import CODE_INDENT, parser
 from .transcript_wrap import wrap_sourced
 
 __all__ = ["MARKDOWN_PARSER", "LiveMarkdown", "TailPart", "settled_markdown"]
 
 _BLANK_LINE = re.compile(r"^[ \t]*\n", re.MULTILINE)
-MARKDOWN_PARSER = MarkdownIt().enable("strikethrough").enable("table")
+MARKDOWN_PARSER = parser()
 _FENCE_MARKERS = ("```", "~~~")
 # Longest fence marker minus one: a marker split across deltas is still found.
 _MARKER_OVERLAP = max(map(len, _FENCE_MARKERS)) - 1
@@ -184,6 +184,7 @@ class _WrappedLines:
 
     style: str
     width: int
+    indent: str = ""
     done: str = ""
     rows: tuple[Row, ...] = ()
 
@@ -201,11 +202,20 @@ class _WrappedLines:
 
     def _rows(self, text: str, start: int, end: int, gutter: str) -> tuple[Row, ...]:
         """Rows of `text[start:end]`; `gutter` leads the whole text and is never copied."""
+        width = max(1, self.width - cell_width(self.indent))
         if start == 0 and gutter and text.startswith(gutter):
-            rows = wrap_sourced(text[len(gutter) : end], self.width, gutter)
+            rows = wrap_sourced(text[len(gutter) : end], width, gutter)
         else:
-            rows = wrap_sourced(text[start:end], self.width)
-        return tuple(Row(self.style, line) for line in rows)
+            rows = wrap_sourced(text[start:end], width)
+        return tuple(Row(self.style, _indented(line, self.indent) if self.indent else line) for line in rows)
+
+
+def _indented(row: SourcedText, indent: str) -> SourcedText:
+    """ROW moved right by INDENT, which paints but is never copied."""
+    source = row.source
+    if not isinstance(source, LineSource):
+        raise TypeError("only a wrapped source line can be indented")
+    return SourcedText(indent + row, replace(source, gutter=source.gutter + cell_width(indent)))
 
 
 @dataclass(slots=True)
@@ -267,6 +277,12 @@ class LiveMarkdown:
         (a speaker prefix), which paints but is never copied (SYN-6455)."""
         lines = self._wrapped.get((style, part))
         if lines is None:
-            width = self.code_width if part is TailPart.CODE else self.width
-            lines = self._wrapped[style, part] = _WrappedLines(style, width)
+            code = part is TailPart.CODE
+            width, indent = (self.code_width, CODE_INDENT) if code else (self.width, "")
+            lines = self._wrapped[style, part] = _WrappedLines(style, width, indent)
         return lines.wrap(text, gutter)
+
+    def code(self, style: str, fence: str) -> tuple[Row, ...]:
+        """The code of an open fence, indented as the finished block is; its opening line never paints."""
+        _, opened, code = fence.partition("\n")
+        return self.wrap(style, code.removesuffix("\n"), TailPart.CODE) if opened and code.strip() else ()

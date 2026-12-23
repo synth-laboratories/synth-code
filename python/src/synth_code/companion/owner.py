@@ -3,11 +3,18 @@ from __future__ import annotations
 
 from . import (
     CONTEXT_OPERATIONS,
+    MEASUREMENT,
+    MEASUREMENT_OPERATIONS,
     SOURCE_CONTEXT,
     catalog,
+    codex_turn_view,
+    codex_turns,
+    decision_outcomes,
     display,
     evidence,
     foreground,
+    harbor_pair,
+    index_setup,
     manager,
     memory,
     pairing,
@@ -17,6 +24,7 @@ from . import (
     readiness,
     registration,
     review_context,
+    study,
 )
 from .state import Session, summarize
 from .storage import Local, key
@@ -59,6 +67,9 @@ def snapshot(session: Session, owner, *, surface=None):
         gate = intent.window_gate(session, head) if SOURCE_CONTEXT and surface == "floating" else None
     except (OSError, ValueError, KeyError, TypeError):
         gate = None
+    turns = codex_turn_view.frame(session, data, cursor=progress["cursor"], checkpoint=bound.get("checkpoint_seq") or 0)
+    if turns is not None:
+        result["codex_turns"] = turns
     return result | {"epoch": head.epoch, "session": head.scope, "revision": head.revision,
                      "observation_gate": gate,
                      "selection": _selection(session, head, data), "views": reports,
@@ -97,16 +108,14 @@ def _act(session, owner, action, args):
         return catalog.catalog(local, action == "experimental")
     if action == "plugin":
         return catalog.manage(local, **args)
-    if action == "index-preview":
-        return catalog.preview_index(local, catalog.IndexSource.model_validate(args))
-    if action == "index-enable":
-        return catalog.enable_index(local, catalog.IndexSource.model_validate(args["source"]), args["confirmation"])
     if action == "search":
         return {"hits": catalog.index(local).search(**args)}
     if action == "results":
         return evidence.return_to_results(session)
     if action == "compare":
         return evidence.register_pair(local, **args)
+    if action == "compare-harbor":
+        return harbor_pair.register(local, harbor_pair.Jobs.model_validate(args))
     if action == "open":
         return evidence.open_ref(local, args["ref"])
     if action == "show":
@@ -161,13 +170,19 @@ def _act(session, owner, action, args):
     if action == "guidance-permit":
         return guidance.permit(session, guidance.Selection.model_validate(args["selection"]), args["confirmation"])
     if action == "preferences":
+        preferences.adopt_session_settings(session)
         return preferences.current(session, interaction=args.get("interaction"))
     if action == "preference":
+        preferences.adopt_session_settings(session)
         return preferences.choose(session, **args)
     if action == "measure":
-        return preferences.measure(local, preferences.Trial.model_validate(args))
+        return study.measure(local, study.Trial.model_validate(args))
     if action == "study":
-        return preferences.assess(local.get("preferences").get("observations", []))
+        return study.report(local) | {"sessions": decision_outcomes.report(local)}
+    if action == "outcome":
+        request = decision_outcomes.Settle.model_validate(args, strict=False)
+        content = None if request.ref is None else evidence.open_ref(local, request.ref)
+        return decision_outcomes.settle(local, request, content)
     if action == "history-preview":
         return review_context.preview(session, review_context.Review.model_validate(args))
     if action == "history-permit":
@@ -192,6 +207,13 @@ def execute(local: Local, action: str, args: dict):
         raise ValueError("owner_required")
     if not SOURCE_CONTEXT and (action in CONTEXT_OPERATIONS or action == "window-review"):
         raise ValueError("unsupported_operation")
+    if not MEASUREMENT and action in MEASUREMENT_OPERATIONS:
+        raise ValueError("unsupported_operation")
+    # The Local Index grant is the owner's own file in this project's state; it needs no session.
+    if action == "index-preview":
+        return index_setup.preview(local, args)
+    if action == "index-enable":
+        return index_setup.enable(local, args)
     # Owner-local inspection and withdrawal remain available after disconnection.
     if action == "index-disable":
         return catalog.disable_index(local)
@@ -203,7 +225,7 @@ def execute(local: Local, action: str, args: dict):
         return memory.configure(local, **args)
     if action == "edit-note" and args.get("action") in {"exclude", "forget", "erase_all"}:
         return memory.edit(local, **args)
-    if action == "preference" and args.get("action") in {"pause", "learning_off", "measurement_off"}:
+    if action == "preference" and args.get("action") == preferences.PreferenceAction.MEASUREMENT_OFF:
         return preferences.change(local, **args)
     if action == "intent":
         return intent.inspect(Session(local))
@@ -227,6 +249,8 @@ def execute(local: Local, action: str, args: dict):
         return pairing.preview(local, pairing.Agreement.model_validate(args))
     if action == "bind":
         return pairing.bind(local, pairing.Agreement.model_validate(args["agreement"]), args["confirmation"])
+    if action == "codex-turns":
+        return codex_turn_view.command(local, codex_turns.Change.model_validate(args))
     if action in {"disable", "enable", "disconnect"}:
         return pairing.lifecycle(local, action)
     if action == "uninstall":

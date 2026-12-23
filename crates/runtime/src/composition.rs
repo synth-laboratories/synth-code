@@ -654,6 +654,9 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<jobs::Claim>> {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (run, id, role, cause) in candidates {
+        if crate::delegation::drop_read_wake(db, &run, &id, &role, cause)? {
+            continue;
+        }
         match crate::roles::turn(db, &run, &id, &role, cause) {
             Err(error) if crate::journal_contention(&error) => return Err(error),
             Err(error)

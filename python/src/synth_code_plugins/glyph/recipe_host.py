@@ -52,6 +52,7 @@ from ._recipe_eval import (
     validate_recipe_v1,
     validate_studio_view,
 )
+from .studio_views import studio_available
 
 SAVED_VIEW_SCHEMA = "synth.glyph-saved-view.v1"
 _SAVED_VIEW_KEYS = frozenset({"schema", "view", "view_sha256", "provenance", "envelope_sha256"})
@@ -894,7 +895,7 @@ def verify_authored_view(
             spec, recording, cursor=cursor, widths=widths, surface=surfaces[0],
             selected_key=None, studio_loader=studio_loader,
         )
-        if studio_spec and not anchor.visible_rows and any("studio_unavailable" in txt for txt in anchor.plain_by_width.values()):
+        if studio_spec and not studio_available(studio_loader=studio_loader):
             raise RecipeHostError("studio_unavailable", "synth_glyph.studio unavailable")
         checks.append(VerificationCheck("unit_safety", True, "ok", f"units={dict(anchor.units)}"))
     except RecipeHostError as exc:

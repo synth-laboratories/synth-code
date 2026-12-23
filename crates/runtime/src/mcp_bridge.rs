@@ -17,7 +17,7 @@ pub(crate) mod events;
 pub(crate) mod host;
 pub(crate) mod servers_line; // lane:mcpinteg
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -28,7 +28,7 @@ use serde_json::{
 };
 use sha2::{Digest, Sha256};
 
-use self::host::{HostOp, HostRefusal, McpHost, McpRefusalCode};
+use self::host::{Caller, HostOp, HostRefusal, McpHost, McpRefusalCode};
 use crate::{
     approval_summary::{self, ApprovalSummary},
     effect_delivery::{ProposalOrigin, file_authority::ApplyFailure},
@@ -325,8 +325,7 @@ pub(crate) fn awaiting_host(tx: &Transaction, key: &StepKey<'_>) -> Result<Vec<S
 struct HostRequest {
     call_id: String,
     intent: Intent,
-    workspace: PathBuf,
-    role: String,
+    caller: Caller,
     actor: String,
 }
 
@@ -423,10 +422,10 @@ pub(crate) async fn run_host_step<J: StepJournal>(
     let requests = journal.transact(move |db| load_requests(db, &owned_run, &owned_turn, step)).await?;
     for request in requests {
         let resolution = if matches!(request.intent, Intent::PluginDiscover { .. } | Intent::PluginRead { .. }) {
-            resolve_plugin(run, &request).await?
+            resolve_plugin(&request).await?
         } else {
             match source.resolve() {
-                Ok(host) => resolve(journal, host, run, turn, &request).await?,
+                Ok(host) => resolve(journal, host, turn, &request).await?,
                 Err(refusal) => Resolution::Settled {
                     output: refusal_output(&refusal),
                     server: request.intent.server().map(str::to_owned),
@@ -472,7 +471,7 @@ pub(crate) async fn run_host_step<J: StepJournal>(
 }
 
 
-async fn resolve_plugin(run: &str, request: &HostRequest) -> Result<Resolution> {
+async fn resolve_plugin(request: &HostRequest) -> Result<Resolution> {
     let settle = |output: String| Resolution::Settled {
         output,
         server: request.intent.server().map(str::to_owned),
@@ -486,11 +485,11 @@ async fn resolve_plugin(run: &str, request: &HostRequest) -> Result<Resolution> 
         Intent::PluginRead { arguments } => &arguments.package,
         _ => unreachable!("non-plugin operation entered plugin host"),
     };
-    if request.role != "core" || request.actor != "core" {
+    if request.caller.role != "core" || request.actor != "core" {
         return Ok(refuse(ToolRefusalCode::ToolNotGranted));
     }
-    let (workspace, run, query) = (request.workspace.clone(), run.to_owned(), query.clone());
-    let result = tokio::task::spawn_blocking(move || crate::core_plugin::discover(&workspace, &run, &query)).await;
+    let (caller, query) = (request.caller.clone(), query.clone());
+    let result = tokio::task::spawn_blocking(move || crate::core_plugin::discover(&caller.workspace, &caller.run, &query)).await;
     let Ok(Ok(tools)) = result else {
         return Ok(refuse(ToolRefusalCode::PluginUnavailable));
     };
@@ -539,7 +538,7 @@ fn propose_plugin(
         arguments: preview(arguments.get()),
     };
     let body = crate::core_plugin::Body {
-        workspace: request.workspace.to_str().context("plugin_workspace_invalid")?.to_owned(),
+        workspace: request.caller.workspace.to_str().context("plugin_workspace_invalid")?.to_owned(),
         binding,
         arguments,
         summary: approval_summary::to_value(&summary)?,
@@ -580,8 +579,7 @@ fn load_requests(db: &mut Connection, run: &str, turn: &str, step: u32) -> Resul
         requests.push(HostRequest {
             call_id,
             intent: serde_json::from_str(&request).context("mcp_host_request_invalid")?,
-            workspace: PathBuf::from(workspace),
-            role,
+            caller: Caller { run: run.to_owned(), workspace: PathBuf::from(workspace), role },
             actor,
         });
     }
@@ -590,13 +588,13 @@ fn load_requests(db: &mut Connection, run: &str, turn: &str, step: u32) -> Resul
 }
 
 /// Run the host op off the async executor.
-async fn host_op(host: McpHost, op: HostOp, workspace: PathBuf, role: String, request: Box<RawValue>) -> Result<Result<Box<RawValue>, HostRefusal>> {
-    tokio::task::spawn_blocking(move || host.run(op, &workspace, &role, &request))
+async fn host_op(host: McpHost, op: HostOp, caller: Caller, request: Box<RawValue>) -> Result<Result<Box<RawValue>, HostRefusal>> {
+    tokio::task::spawn_blocking(move || host.run(op, &caller, &request, host::HOST_TIMEOUT))
         .await
         .context("mcp_host_task_failed")
 }
 
-async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &str, request: &HostRequest) -> Result<Resolution> {
+async fn resolve<J: StepJournal>(journal: &J, host: McpHost, turn: &str, request: &HostRequest) -> Result<Resolution> {
     let settled = |reply: Result<Box<RawValue>, HostRefusal>| -> Result<Resolution> {
         let (output, events) = match reply {
             Ok(reply) => {
@@ -614,25 +612,25 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &s
             events,
         })
     };
-    let (workspace, role) = (request.workspace.clone(), request.role.clone());
+    let caller = request.caller.clone();
     match &request.intent {
         Intent::PluginDiscover { .. } | Intent::PluginRead { .. } => anyhow::bail!("plugin_requires_confined_host"),
         Intent::Search { query, server } => {
             let servers: Vec<&str> = server.iter().map(String::as_str).collect();
             let body = to_raw_value(&json!({"query": query, "servers": servers, "limit": SEARCH_RESULTS_MAX}))?;
-            settled(host_op(host, HostOp::Search, workspace, role, body).await?)
+            settled(host_op(host, HostOp::Search, caller, body).await?)
         }
         Intent::Describe { server, tool } => {
-            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+            let pin = match pinned(journal, &host, &caller, turn, server).await? {
                 Ok(pin) => pin,
                 Err(refusal) => return settled(Err(refusal)),
             };
             let body = to_raw_value(&json!({"server": server, "tool": tool, "digest": pin.digest}))?;
-            settled(host_op(host, HostOp::Describe, workspace, role, body).await?)
+            settled(host_op(host, HostOp::Describe, caller, body).await?)
         }
         Intent::Call { server, tool, arguments } => {
             let arguments = RawValue::from_string(arguments.clone())?;
-            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+            let pin = match pinned(journal, &host, &caller, turn, server).await? {
                 Ok(pin) => pin,
                 Err(refusal) => return settled(Err(refusal)),
             };
@@ -640,10 +638,10 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &s
                 // Only a tool the pin classifies as a read reaches the host without a card.
                 Some(ToolClass::Read) => {
                     let body = to_raw_value(&json!({"server": server, "tool": tool, "arguments": arguments, "digest": pin.digest, "class": ToolClass::Read}))?;
-                    settled(host_op(host, HostOp::Call, workspace, role, body).await?)
+                    settled(host_op(host, HostOp::Call, caller, body).await?)
                 }
                 // SYN-6598 (MCP Phase 4): side agents may use read-only MCP tools only; never propose a write card.
-                Some(ToolClass::Write) if role == "sideagent" => settled(Err(HostRefusal {
+                Some(ToolClass::Write) if caller.role == "sideagent" => settled(Err(HostRefusal {
                     code: McpRefusalCode::McpToolNotGranted,
                     stage: "grant".into(),
                     cause: format!("side agents have read-only MCP access; write tool {tool} on {server} is refused"),
@@ -661,12 +659,12 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &s
         // lane:mcprun: the host binds only the pin's read tools and enforces class, grant and
         // trust per call inside the run; a write the script attempts refuses mcp_run_write_refused.
         Intent::Run { server, script } => {
-            let pin = match pinned(journal, &host, run, turn, server, &workspace, &role).await? {
+            let pin = match pinned(journal, &host, &caller, turn, server).await? {
                 Ok(pin) => pin,
                 Err(refusal) => return settled(Err(refusal)),
             };
             let body = to_raw_value(&json!({"server": server, "digest": pin.digest, "script": script}))?;
-            settled(host_op(host, HostOp::Run, workspace, role, body).await?)
+            settled(host_op(host, HostOp::Run, caller, body).await?)
         }
     }
 }
@@ -675,18 +673,16 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, run: &str, turn: &s
 async fn pinned<J: StepJournal>(
     journal: &J,
     host: &McpHost,
-    run: &str,
+    caller: &Caller,
     turn: &str,
     server: &str,
-    workspace: &Path,
-    role: &str,
 ) -> Result<Result<Pin, HostRefusal>> {
-    let (r, t, s) = (run.to_owned(), turn.to_owned(), server.to_owned());
+    let (r, t, s) = (caller.run.clone(), turn.to_owned(), server.to_owned());
     if let Some(pin) = journal.transact(move |db| read_pin(db, &r, &t, &s)).await? {
         return Ok(Ok(pin));
     }
     let body = to_raw_value(&json!({"server": server, "refresh": false}))?;
-    let reply = match host_op(host.clone(), HostOp::Catalog, workspace.to_owned(), role.to_owned(), body).await? {
+    let reply = match host_op(host.clone(), HostOp::Catalog, caller.clone(), body).await? {
         Ok(reply) => reply,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -697,7 +693,7 @@ async fn pinned<J: StepJournal>(
         Err(error) => return Ok(Err(HostRefusal::host_failed("catalog", format!("catalog_reply_invalid: {error}")))),
     };
     let pin = Pin { server: catalog.server, identity: catalog.identity, digest: catalog.digest, tools: catalog.tools };
-    let (r, t) = (run.to_owned(), turn.to_owned());
+    let (r, t) = (caller.run.clone(), turn.to_owned());
     let stored = journal.transact(move |db| record_pin(db, &r, &t, pin, &piggybacked)).await?;
     Ok(Ok(stored))
 }
@@ -831,8 +827,8 @@ fn propose_write(
         arguments,
         summary: approval_summary::to_value(&summary)?,
         catalog_digest: pin.digest.clone(),
-        role: request.role.clone(),
-        workspace: request.workspace.clone(),
+        role: request.caller.role.clone(),
+        workspace: request.caller.workspace.clone(),
     };
     let proposed = crate::effect_delivery::propose(
         tx,
@@ -871,7 +867,8 @@ fn preview(arguments: &str) -> String {
 /// Delivery of an approved `Action::McpCall`: the host `call` op with the pinned digest.
 /// A pre-send refusal settles refused; anything else leaves the write in doubt, and an
 /// in-doubt write is never retried automatically (delivery reconciles it as a lookup).
-pub(crate) fn deliver(source: &HostSource, body: &str) -> Result<Box<RawValue>, ApplyFailure> {
+/// `run` is the effect's own run, so a body cannot name another.
+pub(crate) fn deliver(source: &HostSource, run: &str, body: &str) -> Result<Box<RawValue>, ApplyFailure> {
     let body: WriteBody = serde_json::from_str(body)
         .context("mcp_write_body_invalid")
         .map_err(ApplyFailure::Refused)?;
@@ -880,7 +877,9 @@ pub(crate) fn deliver(source: &HostSource, body: &str) -> Result<Box<RawValue>, 
                                        "digest": body.catalog_digest, "class": ToolClass::Write}))
         .context("mcp_write_request")
         .map_err(ApplyFailure::Refused)?;
-    match host.run(HostOp::Call, &body.workspace, &body.role, &request) {
+    let timeout = host::write_timeout(&body.server);
+    let caller = Caller { run: run.to_owned(), workspace: body.workspace, role: body.role };
+    match host.run(HostOp::Call, &caller, &request, timeout) {
         Ok(reply) => Ok(reply),
         Err(refusal) if refusal.code.pre_send() => Err(ApplyFailure::Refused(refusal.into())),
         Err(refusal) => Err(ApplyFailure::InDoubt(refusal.into())),

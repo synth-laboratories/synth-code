@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ConfidenceIntervalArg, DecisionAdvice, EvidenceRef, FINISHED, MAX_LOCATOR_BYTES, Outcome,
     PairedWorldRef, ReviewArgs, ReviewDisposition, ReviewScope, STATE_FACT_KIND, VerifiedWorld,
-    bounded, review_refused,
+    bounded, review_refused, scope,
 };
 use crate::surface::paired::{
     Hillclimb, MEAN_DELTA_TOLERANCE, PAIRED_EVIDENCE_KIND, criterion_snapshot,
@@ -534,6 +534,28 @@ fn paired_scope_state_status(
         head_seq,
         latest_signal_seq,
     })
+}
+
+/// The newest result of the comparison that `turn` was asked to review, when that is not the one it
+/// was asked about. `None` for a turn that reviews no result.
+pub(crate) fn newer_result(tx: &Transaction<'_>, run: &str, turn: &str) -> Result<Option<i64>> {
+    match scope(tx, run, turn)? {
+        None => Ok(None),
+        Some(ReviewScope::NativeGrade(grade)) => {
+            crate::advice::newer_grade(tx, run, grade.grade_seq, &grade.policy_revision)
+        }
+        Some(ReviewScope::PairedProducer(paired)) => {
+            let state = paired_scope_state_status(
+                tx,
+                run,
+                &paired.source,
+                paired.signal_seq,
+                paired.source_fact_seq,
+                paired.fingerprint.as_deref(),
+            )?;
+            Ok(if state.is_current { None } else { state.latest_signal_seq.max(state.head_seq) })
+        }
+    }
 }
 
 #[derive(Deserialize)]

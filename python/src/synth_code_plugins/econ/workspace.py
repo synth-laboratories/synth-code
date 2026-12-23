@@ -5,9 +5,11 @@ from __future__ import annotations
 import curses
 import json
 import subprocess
+import tempfile
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 from synth_code.view import apply_composer_edit, composer_line_move
 
@@ -16,13 +18,17 @@ from .backend import synth_econ_archive as archive
 from .backend.synth_econ_backend import PUBLIC_EXAMPLES
 from .backend.synth_econ_project import (
     AUDITS,
+    ID,
     EconError,
     Project,
     Role,
     digest,
     encode,
 )
-from .backend.synth_econ_replay import replay
+from .backend.synth_econ_replay import IsolatedReplayRunner
+from .backend.synth_econ_trace_recorder import RunIdentity, RunRecorder
+from .journal_trace import trace_folder
+from .replay_checker import replay_checker
 
 DOCUMENTS = (
     (),
@@ -40,9 +46,22 @@ def clean(value):
 
 
 def intake(path, author, question):
-    project = Project.create(path, path.name, question, author)
-    project.put_bytes("source", question.encode(), author, expected=0)
-    return project
+    """Start a project whose source is its question. PATH appears complete or not at all."""
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".econ-start-") as staging:
+        staged = Project.create(Path(staging) / "project", path.name, question, author)
+        staged.put_bytes("source", question.encode(), author, expected=0)
+        staged.root.rename(path)
+    return Project(path)
+
+
+def participants(actor, agent, grader):
+    """Refuse a reader ID or a pair of programs that a desk cannot tell apart."""
+    if not ID.fullmatch(actor):
+        raise EconError("Invalid participant ID")
+    if agent and grader and agent.samefile(grader):
+        raise EconError("Grader and mentor need different executables")
+    if actor in {tutor.GUIDE, "local-mentor", "local-grader", "local-researcher"}:
+        raise EconError("Reserved participant ID")
 
 
 class Desk:
@@ -51,10 +70,7 @@ class Desk:
         self.actor = actor
         self.agent = agent
         self.grader = grader
-        if agent and grader and agent.samefile(grader):
-            raise EconError("Grader and mentor need different executables")
-        if actor in {tutor.GUIDE, "local-mentor", "local-grader", "local-researcher"}:
-            raise EconError("Reserved participant ID")
+        participants(actor, agent, grader)
         self.positions = [0] * 4
         self.gate = 0
         self.scroll = 0
@@ -66,6 +82,7 @@ class Desk:
         self.proposal = None
         self.job = None
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.session = f"desk-{uuid4().hex[:12]}"
         self.refresh()
 
     def refresh(self):
@@ -149,6 +166,11 @@ class Desk:
             self.message = f"{label} · {result}"
         return True
 
+    def check_proof(self, revision: int, *, compile_only: bool) -> str:
+        runner = IsolatedReplayRunner(replay_checker())
+        receipt = runner.verify_project(self.project, expected=revision, compile_only=compile_only)
+        return f"{receipt.verdict} · {receipt.finding.code}"
+
     def save(self, role, data, actor=None):
         self.project.put_bytes(role, data, actor or self.actor, expected=self.rev)
         self.message = f"Saved · {role}"
@@ -176,6 +198,12 @@ class Desk:
         )
         self.refresh()
 
+    def _recorder(self, task: str) -> RunRecorder:
+        """One bundle for this desk session, with one run for each kind of task."""
+        question = self.state["question"].encode()
+        run = RunIdentity(self.state["id"], question, f"{self.session}-{task}", task, "synth-econ-desk")
+        return RunRecorder(trace_folder(self.project, self.session), run)
+
     def consult(self, task, prompt="", action="discuss"):
         executable = self.grader if task == "grader" else self.agent
         if not executable:
@@ -195,9 +223,10 @@ class Desk:
                 self.proposal = (self.rev, task, result["body"])
                 self.show(f"Proposed {task} · Y Apply   N Discard\n\n" + result["body"])
 
+        recorder = self._recorder(task)
         self.start(
             task,
-            lambda: collaborator.run_local(executable, data, self.project.root),
+            lambda: collaborator.run_recorded(executable, data, self.project.root, recorder),
             done,
         )
 
@@ -454,22 +483,10 @@ class Desk:
                 lambda s: self.review(gate, verdict, s),
             )
         elif tab == 2 and key in ("f", "c"):
-            self.ask(
-                "Docker executable · " + ("compile" if key == "c" else "replay"),
-                lambda exe: self.ask(
-                    "Local socket",
-                    lambda sock: self.start(
-                        "Compile" if key == "c" else "Replay",
-                        lambda: replay(
-                            p,
-                            Path(exe),
-                            Path(sock),
-                            expected=rev,
-                            compile_only=key == "c",
-                        ),
-                        None,
-                    ),
-                ),
+            self.start(
+                "Compile" if key == "c" else "Replay",
+                lambda: self.check_proof(rev, compile_only=key == "c"),
+                None,
             )
         elif tab == 2 and key == "t":
             self.ask(

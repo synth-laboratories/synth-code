@@ -1,4 +1,6 @@
-"""`python -I -m synth_code.mcp_host <op> [--workspace DIR] [--role CLASS]`: JSON on stdin, JSON on stdout.
+"""`python -I -m synth_code.mcp_host <op> [--workspace DIR] [--role CLASS] [--run ID]`: JSON on stdin, JSON on stdout.
+
+The workspace, role and run come from Core as arguments. A request that names any of them changes nothing.
 
 Exit code 0 whenever JSON was written; stdout is capped at `mcp_host_stdout_bytes_max`.
 """
@@ -24,6 +26,7 @@ def run(argv: list[str], stdin: str, ctx: Context | None = None) -> str:
     parser.add_argument("op", choices=sorted((*OPS, "serve-broker")))
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--role")
+    parser.add_argument("--run")
     parser.add_argument("--via-broker", type=Path, default=None, help="Forward op to a running MCP broker Unix socket")
     parser.add_argument("--socket", type=Path, default=None, help="Unix socket path for serve-broker")
     parser.add_argument("--idle-seconds", type=float, default=None, help="Idle timeout for serve-broker")
@@ -50,10 +53,10 @@ def run(argv: list[str], stdin: str, ctx: Context | None = None) -> str:
         if args.via_broker is not None:
             from .broker import call_broker
 
-            response = call_broker(args.via_broker, args.op, request, workspace=args.workspace, role=args.role)
+            response = call_broker(args.via_broker, args.op, request, workspace=args.workspace, role=args.role, run=args.run)
         else:
             ctx = ctx or Context()
-            ctx.workspace = workspace(args.workspace, args.role)
+            ctx.workspace = workspace(args.workspace, args.role, args.run)
             response = anyio.run(OPS[args.op], ctx, request)
     except McpRefusal as refusal:
         response = refusal.payload()

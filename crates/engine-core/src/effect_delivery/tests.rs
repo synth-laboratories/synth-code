@@ -133,3 +133,27 @@ fn cancellation_releases_a_claim_only_before_dispatch() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[test]
+fn only_an_undecided_effect_is_deferred_and_nothing_follows() -> Result<(), Box<dyn std::error::Error>> {
+    let deferred = Effect::Proposed.advance(&EffectChange::Defer)?;
+    assert_eq!((&deferred, deferred.phase()), (&Effect::Deferred, "deferred"));
+    let claim = EffectChange::Claim { at: Timestamp(10), lease_until: Timestamp(20) };
+    for change in [EffectChange::Approve, EffectChange::Deny, EffectChange::Defer, EffectChange::Supersede, claim] {
+        assert!(deferred.advance(&change).is_err(), "{change:?} left the terminal phase");
+    }
+    assert!(Effect::Approved.advance(&EffectChange::Defer).is_err(), "an approval was put off");
+    Ok(())
+}
+
+#[test]
+fn only_an_undecided_effect_is_superseded_and_nothing_follows() -> Result<(), Box<dyn std::error::Error>> {
+    let superseded = Effect::Proposed.advance(&EffectChange::Supersede)?;
+    assert_eq!((&superseded, superseded.phase()), (&Effect::Superseded, "superseded"));
+    let claim = EffectChange::Claim { at: Timestamp(10), lease_until: Timestamp(20) };
+    for change in [EffectChange::Approve, EffectChange::Deny, EffectChange::Supersede, claim] {
+        assert!(superseded.advance(&change).is_err(), "{change:?} left the terminal phase");
+    }
+    assert!(Effect::Approved.advance(&EffectChange::Supersede).is_err(), "an approval was replaced");
+    Ok(())
+}

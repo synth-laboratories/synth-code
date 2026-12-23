@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
@@ -29,6 +28,7 @@ from pathlib import Path
 from .history import events
 from .history_wire import input_text
 from .native import product_version
+from .redact import redact, redact_value
 from .trajectory_export import _cursor, _run_id, sync_parent
 
 __all__ = [
@@ -259,12 +259,35 @@ def _atif(client, role: _Role, versions: dict) -> dict:
 
 def _write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, allow_nan=False, sort_keys=True, indent=1))
+    path.write_text(json.dumps(redact_value(value), allow_nan=False, sort_keys=True, indent=1))
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(row, allow_nan=False, sort_keys=True) + "\n" for row in rows))
+    path.write_text("".join(json.dumps(redact_value(row), allow_nan=False, sort_keys=True) + "\n" for row in rows))
+
+
+def _copy_screen(source: Path, target: Path) -> None:
+    """Copy one frame file, redacted when it is text. Links are left out: they can lead anywhere."""
+    if source.is_symlink() or not source.is_file():
+        return
+    data = source.read_bytes()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass  # An image: nothing to match, copied as it is.
+    else:
+        data = redact(text)[0].encode("utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+def _make_private(root: Path) -> None:
+    """Only this user may open the bundle, whatever the umask or the copied files' modes."""
+    for directory, _, files in os.walk(root):
+        os.chmod(directory, 0o700)
+        for name in files:
+            os.chmod(os.path.join(directory, name), 0o600)
 
 
 def write_bundle(client, destination: Path, *, ui_trace: Path | None = None) -> dict:
@@ -286,11 +309,12 @@ def write_bundle(client, destination: Path, *, ui_trace: Path | None = None) -> 
         _write_jsonl(root / "facts" / "unclassified.jsonl", folded.unclassified)
         screens = {"kind": "absent", "reason": "no_ui_trace"}
         if ui_trace is not None:
+            (root / "screen").mkdir()
             if ui_trace.is_dir():
-                shutil.copytree(ui_trace, root / "screen")
+                for source in sorted(ui_trace.rglob("*")):
+                    _copy_screen(source, root / "screen" / source.relative_to(ui_trace))
             else:
-                (root / "screen").mkdir()
-                shutil.copy2(ui_trace, root / "screen" / ui_trace.name)
+                _copy_screen(ui_trace, root / "screen" / ui_trace.name)
             screens = {"kind": "captured", "source": str(ui_trace)}
         manifest = {
             "schema": BUNDLE_SCHEMA,
@@ -301,8 +325,10 @@ def write_bundle(client, destination: Path, *, ui_trace: Path | None = None) -> 
                       for r in folded.roles.values()},
             "counts": folded.counts,
             "screens": screens,
+            "contents": "Full conversation: every model request, reply and tool result. Recognised secrets are masked.",
         }
         _write_json(root / "manifest.json", manifest)
+        _make_private(root)
         os.rename(root, destination)
         sync_parent(destination)
     return {"path": str(destination), "journal_cursor": folded.cursor, "roles": sorted(folded.roles)}

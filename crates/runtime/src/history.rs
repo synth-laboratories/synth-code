@@ -259,6 +259,9 @@ fn display_kind(kind: &str) -> bool {
             | "agent.panel_requested"
             | "agent.message"
             | "agent.message_refused"
+            | crate::worker_stall::STALLED
+            // The figures a review states, and the recommendation it queued, stay on a reopened session.
+            | crate::review_handoff::FINISHED
             | "run.started"
             | "run.finished"
             | "user.message"
@@ -279,6 +282,7 @@ fn display_kind(kind: &str) -> bool {
             | "effect.proposed"
             | "effect.approved"
             | "effect.denied"
+            | "effect.deferred"
             | "effect.superseded"
             | "effect.approval.refused"
             | "effect.invalidated"
@@ -289,6 +293,8 @@ fn display_kind(kind: &str) -> bool {
             | "effect.in_doubt"
             | "effect.reconciled"
             | crate::job_stop_refusal::KIND
+            // A project file that was not used says so once per run, on a reopened session too.
+            | crate::project_file_notice::KIND
             // The owner's Pause/Resume/Remove row (owner_activity.py) has no other replay path.
             | "monitor.control"
             | crate::monitor_control::REFUSED_KIND
@@ -849,8 +855,10 @@ mod tests {
         }
         // Guard: a reattached view still shows the owner's refused Stop (06B).
         assert!(display_kind("job.stop.refused"));
+        assert!(display_kind(crate::project_file_notice::KIND));
         assert!(display_kind("monitor.control"));
         assert!(display_kind(crate::awaiting_wake::KIND));
+        assert!(display_kind(crate::review_handoff::FINISHED));
         for kind in crate::memory_record::KINDS {
             assert!(display_kind(kind), "{kind} is not replayed on reattach");
         }

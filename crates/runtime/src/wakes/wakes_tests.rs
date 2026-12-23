@@ -13,13 +13,17 @@ mod identity_tests {
 }
 
 mod register_after_tests {
-    use super::super::{Condition, SCHEMA, SignalSource, first_match, pending, register, register_after};
+    use super::super::{Condition, SCHEMA, SignalSource, first_match, pending::{self, Row}, register, register_after};
     use anyhow::{Result, ensure};
     use rusqlite::Connection;
 
     const GRADE: Condition = Condition::Signal {
         source: SignalSource::GradeRecorded,
     };
+
+    fn pending(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Row>> {
+        pending::keys(tx)?.iter().filter_map(|key| pending::load(tx, key).transpose()).collect()
+    }
 
     /// A minimal journal: run start at seq 1, the triggering paired grade at seq 2.
     fn journal_with_grade() -> Result<(Connection, i64)> {

@@ -1,14 +1,12 @@
 """The memory folder as a git repo: one commit per write, under a dedicated identity.
 
-Git runs with the global and system config disabled, so the user's identity, hooks,
-signing and aliases never apply. Writers serialise on an flock'd `.git/memory.lock`.
+Git runs through :class:`..project_git.OwnRepository`, so the user's identity, hooks, signing and
+aliases never apply. Writers serialise on an flock'd `.git/memory.lock`.
 """
 
 from __future__ import annotations
 
 import fcntl
-import os
-import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..limits import LIMITS
+from ..project_git import GitRefused, OwnRepository
 from .errors import MemoryGitFailed, MemoryLocked, MemoryStage
 
 __all__ = ["AUTHOR_EMAIL", "AUTHOR_NAME", "CommitId", "MemoryRepo"]
@@ -24,7 +23,8 @@ AUTHOR_NAME = "Synth Code Memory"
 AUTHOR_EMAIL = "memory@synth-code.local"
 _LOCK_FILE = "memory.lock"
 _LOCK_POLL_SECONDS = 0.05
-_GIT_PATH_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
+# `rev-parse --verify --quiet` exits 1 when HEAD names a branch without a commit.
+_UNBORN = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,37 +35,19 @@ class CommitId:
         return self.value
 
 
-def _git_env() -> dict[str, str]:
-    env = {key: os.environ[key] for key in _GIT_PATH_ENV if key in os.environ}
-    env.update({
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": AUTHOR_NAME,
-        "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
-        "GIT_COMMITTER_NAME": AUTHOR_NAME,
-        "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
-        "GIT_TERMINAL_PROMPT": "0",
-    })
-    return env
-
-
 @dataclass(frozen=True, slots=True)
 class MemoryRepo:
     root: Path
 
+    def _run(self, *args: str) -> str:
+        repository = OwnRepository(self.root, AUTHOR_NAME, AUTHOR_EMAIL)
+        return repository.run(*args, seconds=LIMITS.memory_git_timeout_seconds).decode("utf-8", errors="replace")
+
     def _git(self, *args: str, stage: MemoryStage) -> str:
         try:
-            done = subprocess.run(
-                ["git", "-C", str(self.root), "-c", "core.hooksPath=/dev/null",
-                 "-c", "commit.gpgsign=false", *args],
-                capture_output=True, text=True, env=_git_env(),
-                timeout=LIMITS.memory_git_timeout_seconds, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise MemoryGitFailed(stage, f"git {args[0]} timed out") from None
-        if done.returncode != 0:
-            raise MemoryGitFailed(stage, f"git {args[0]} exited {done.returncode}: {done.stderr.strip()}")
-        return done.stdout
+            return self._run(*args)
+        except GitRefused as refused:
+            raise MemoryGitFailed(stage, str(refused)) from refused
 
     def ensure(self) -> None:
         if (self.root / ".git").is_dir():
@@ -95,13 +77,13 @@ class MemoryRepo:
         """HEAD, or None in a repo with no commits yet (an unborn branch is not a failure)."""
         if not (self.root / ".git").is_dir():
             return None
-        done = subprocess.run(
-            ["git", "-C", str(self.root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            capture_output=True, text=True, env=_git_env(),
-            timeout=LIMITS.memory_git_timeout_seconds, check=False,
-        )
-        out = done.stdout.strip()
-        return CommitId(out) if done.returncode == 0 and out else None
+        try:
+            out = self._run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        except GitRefused as refused:
+            if refused.status == _UNBORN:
+                return None
+            raise MemoryGitFailed(MemoryStage.READ, str(refused)) from refused
+        return CommitId(out.strip())
 
     def last_commit(self, path: Path) -> CommitId | None:
         """The last commit that touched `path`; None when it was never committed."""

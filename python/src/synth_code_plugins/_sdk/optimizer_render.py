@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
+from synth_code.approval_marks import local_clock
 from synth_code.cells import wrap_cells
 from synth_code.limits import LIMITS
 from synth_code.view import fit_cells
@@ -33,7 +34,7 @@ _ROWS_WIDE = LIMITS.glyph_optimizer_rows_wide
 
 _POSITIVE_DISPOSITIONS = frozenset({"kept", "accept", "accepted", "approved", "promote", "promoted", "completed"})
 _NEGATIVE_DISPOSITIONS = frozenset({"rejected", "failed", "invalid", "blocked", "error", "denied"})
-_PENDING_DISPOSITIONS = frozenset({"queued_for_rerun", "needs_rerun", "pending", "awaiting_reply", "escalated", "quota_paused"})
+_PENDING_DISPOSITIONS = frozenset({"queued_for_rerun", "needs_rerun", "pending", "awaiting_reply", "escalated", "quota_paused", "stale"})
 
 
 def _row_budget(context) -> int:
@@ -88,6 +89,13 @@ def _format_label(raw: str | None, fallback: str = "unavailable") -> str:
     if not raw:
         return fallback
     return raw.replace("_", " ").capitalize()
+
+
+def _run_state(state: dict[str, Any]) -> str:
+    """The run's state, and for a run nobody hears from any more, since when."""
+    label = _format_label(state.get("lifecycle"), "Waiting")
+    heard = local_clock(state.get("heard_at"))
+    return f"{label} since {heard}" if heard else label
 
 
 def _wrap_line(line: StyledLine, columns: int) -> Iterator[StyledLine]:

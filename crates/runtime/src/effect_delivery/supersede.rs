@@ -94,6 +94,17 @@ pub(crate) fn settle_replaced(
     Ok(())
 }
 
+/// Migration step `effect_superseded_v1`: 0.0.6 journaled a replaced proposal as
+/// `effect.superseded` but stored its phase as `denied`. The effect's cursor is its closing fact.
+pub(crate) fn migrate_phase(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "UPDATE effects SET phase=?1 WHERE phase=?2 AND EXISTS(
+            SELECT 1 FROM events e WHERE e.run=effects.run AND e.seq=effects.cursor AND e.kind='effect.superseded')",
+        [EffectPhase::Superseded.as_str(), EffectPhase::Denied.as_str()],
+    )?;
+    Ok(())
+}
+
 /// The proposal that already superseded effect `id`, from its `effect.superseded` fact.
 pub(crate) fn superseded_by(tx: &Transaction, run: &str, id: &str) -> Result<Option<String>> {
     Ok(tx.query_row(

@@ -238,8 +238,11 @@ fn invoke(workspace: &Path, request: &Value) -> Result<Vec<u8>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(home) = std::env::var_os("HOME") {
-        command.env("HOME", home);
+    // The person's approvals of this project's packages lie in one of these two.
+    for name in ["HOME", "SYNTH_CODE_HOME"] {
+        if let Some(home) = std::env::var_os(name) {
+            command.env(name, home);
+        }
     }
     if let Some(temp) = std::env::var_os("TMPDIR").filter(|temp| Path::new(temp).is_absolute()) {
         command.env("TMPDIR", temp);

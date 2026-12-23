@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
 from importlib.resources import files
-from typing import cast
+from typing import Final, cast
 
 from jsonschema import Draft7Validator, ValidationError
 
@@ -18,6 +18,7 @@ from .blobs import read_blob
 from .history_generated import SCHEMA_SHA256, DurableEvent, HistorySnapshot, InputPart
 
 __all__ = [
+    "PANEL_READER",
     "OwnerSteerRecord",
     "OwnerSteerStatus",
     "StepReceiptInvalid",
@@ -29,8 +30,15 @@ __all__ = [
     "read_event",
     "read_history",
     "read_scoped_event",
+    "received_text",
+    "shown_input",
     "turn_steps",
+    "written_parts",
 ]
+
+
+# The one agent that is told which panel the person sees.
+PANEL_READER: Final = "manager"
 
 
 class StepReceiptInvalid(ValueError):
@@ -53,6 +61,29 @@ def input_text(parts: list[InputPart]) -> str:
         part["text"] if part["type"] == "text" else f"[Text attachment: {part['bytes']} bytes]"
         for part in parts
     )
+
+
+def written_parts(block: Mapping) -> list[InputPart]:
+    """The parts of an input that a person wrote, from its journal payload or its transcript block.
+
+    `companion/screen_panel.py` stores one part below a person's words to Manager: the panels that were on screen.
+    It is there for the model, so no client draws it. Every other stored part is a paste.
+    """
+    parts = block["parts"]
+    if block.get("target") == PANEL_READER and [part["type"] for part in parts] == ["text", "blob"]:
+        return parts[:1]
+    return parts
+
+
+def shown_input(block: Mapping) -> str:
+    """The words of an input as every client draws them."""
+    return input_text(written_parts(block))
+
+
+def received_text(event: Mapping) -> str:
+    """The words of an `input.received` row, from its transcript block where the page carries one."""
+    change = event.get("history_change")
+    return shown_input({**event["payload"], **((change and change["upsert"]) or {})})
 
 
 def message_text(client, payload: dict) -> str:

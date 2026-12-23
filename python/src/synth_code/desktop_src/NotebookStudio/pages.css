@@ -1,0 +1,169 @@
+/* What one page alone draws. Tokens, controls and containers are in studio.css. */
+
+/* Experiment */
+/* Every paired difference, the zero line, and the mean on its interval. */
+.paired-chart { position:relative; max-width:560px; margin-inline:7px }
+.paired-chart>span { position:absolute }
+.paired-chart .axis { inset-inline:-7px; bottom:38px; height:1px; background:var(--border-strong) }
+.paired-chart .zero { top:0; border-left:1px dashed var(--muted) }
+.paired-chart .dot { width:6px; height:6px; margin-left:-3px; border-radius:50%; background:var(--muted); cursor:pointer }
+.paired-chart .dot.gain { background:var(--ok) }
+.paired-chart .dot.loss { background:var(--err) }
+.paired-chart .dot.chosen { outline:2px solid var(--text); outline-offset:1px }
+.paired-chart .interval { height:2px; margin-bottom:-1px; background:var(--text) }
+.paired-chart .mean { width:9px; height:9px; margin:0 0 -4.5px -4.5px; border-radius:50%; background:var(--text); outline:2px solid var(--surface) }
+.paired-chart .tick { transform:translateX(-50%); width:max-content; white-space:nowrap; color:var(--muted); font-size:var(--text-xs); line-height:14px; font-variant-numeric:tabular-nums }
+.paired-chart .tick.first { transform:translateX(-7px) }
+.paired-chart .tick.last { transform:translateX(calc(-100% + 7px)) }
+
+/* Rows have one height, so the box ends between two rows and never through one. */
+.score-table { --line-row:30px; max-height:calc(var(--line-row)*9 + 2px); overflow:auto; border-block:1px solid var(--border) }
+.score-table.whole { max-height:none }
+.score-table table { border-collapse:separate; border-spacing:0 }
+.score-table :is(th,td) { height:var(--line-row); padding-block:0; white-space:nowrap; text-align:right; overflow-wrap:normal; font-variant-numeric:tabular-nums }
+.score-table th { position:sticky; top:0; background:var(--surface); z-index:1 }
+.score-table :is(th,td):first-child { text-align:left; padding-left:0 }
+.score-table :is(th,td):last-child { padding-right:0 }
+.score-table button { min-height:24px; padding-block:1px; font-size:var(--text-sm) }
+/* The change is the point of the row: it stays when the rest scrolls sideways. */
+.score-table.kept :is(th,td):last-child { position:sticky; right:0; padding-left:var(--space-3); background:var(--surface); font-weight:500 }
+.score-table.kept tr:hover td { background:var(--bg) }
+.score-table .row-name { font-weight:400; padding-inline:0; margin:0 }
+.score-table .row-name.selected { background:none; font-weight:600 }
+.score-table.pickable :is(th,td):nth-child(2) { text-align:left }
+.score-table.pickable :is(th,td):first-child { width:26px }
+.score-table tr:last-child td { border-bottom:0 }
+@media(max-width:320px) {
+  .score-table:is(.whole,.pickable) :is(th,td) { padding-inline:3px }
+  .score-table:is(.whole,.pickable) :is(th,td):first-child { padding-left:0 }
+  .score-table:is(.whole,.pickable) :is(th,td):last-child { padding-inline:6px 0 }
+  .score-table:is(.whole,.pickable) th { font-size:var(--text-xs) }
+}
+
+/* Evidence */
+.row.page-head>.status { margin-right:auto }
+/* One claim, then a row for each thing that speaks for or against it. */
+.claim { display:flex; flex-direction:column; gap:2px }
+.claim+.claim { border-top:1px solid var(--border); padding-top:var(--space-3) }
+.claim-text { margin:0; font-weight:500; line-height:1.42; display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden }
+.item>.row.pin { flex-wrap:nowrap; align-items:baseline; font-size:var(--text-base) }
+.row.pin>.status:first-child { flex:0 0 68px }
+.row.pin>.grow { flex:1 1 0; min-width:0; color:var(--text) }
+.pinned { padding:var(--space-2) 0 var(--space-3) var(--space-3); margin-left:2px; border-left:2px solid var(--accent-soft) }
+.pinned p { margin:0 }
+
+/* Ask and Paper */
+/* One row: what to add, which model, and the one button that sends. */
+.composer-bar { gap:var(--space-1) var(--space-2) }
+.composer-bar>.grow { flex:1 1 0 }
+.composer-bar>select { width:auto; flex:0 1 auto; border-color:transparent; background-color:transparent }
+button.model { max-width:210px; font-size:var(--text-sm); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+button.model::after { content:" ⌄" }
+button.model.warn { color:var(--warn) }
+.menu>.stack { padding:var(--space-2) }
+.menu>div { display:flex; flex-direction:column }
+.send { display:inline-flex; gap:1px }
+.send[hidden],.receipts[hidden] { display:none }
+.send>button:not(:last-child) { border-radius:var(--radius-md) 0 0 var(--radius-md) }
+.send .menu-host>button { border-radius:0 var(--radius-md) var(--radius-md) 0; padding-inline:7px }
+.edits { display:inline-flex; gap:var(--space-2) }
+.verdict { font-weight:600 }
+.edits[hidden],.source-editor>.row[hidden],.source-editor .list:empty { display:none }
+.row.problem { align-items:baseline }
+.row.problem>.problem-name { flex:0 1 auto }
+.mark { flex:none; align-self:center; width:6px; height:6px; border-radius:50%; background:none }
+.mark.bad { background:var(--err) }
+.mark.warn { background:var(--warn) }
+.row.problem>.grow { flex:1 1 72px; min-width:0; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.row.problem>.small { flex:none }
+/* An answer's actions wait until the answer is pointed at or has the keyboard. */
+.answer-actions { opacity:0; transition:opacity .12s; min-height:var(--control) }
+.response:is(:hover,:focus-within)>.answer-actions,.answer-actions:has(:popover-open) { opacity:1 }
+.review-state { display:inline-flex; align-items:center; flex-wrap:wrap; gap:0 var(--space-2) }
+
+/* Graph */
+button.graph-kind { display:inline-flex; align-items:center; gap:5px }
+button.graph-kind>.graph-dot { order:-1 }
+.graph-dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--accent) }
+.graph-dot.kind-question { background:var(--g-question) }
+.graph-dot.kind-claim { background:var(--g-claim) }
+.graph-dot.kind-assumption { background:var(--g-assumption) }
+.graph-dot.kind-evidence { background:var(--g-evidence) }
+.graph-dot.kind-experiment { background:var(--g-experiment) }
+.graph-dot.kind-proof { background:var(--g-proof) }
+.graph-dot.kind-paper { background:var(--g-paper) }
+.graph-dot.kind-page { background:var(--g-page) }
+.graph-dot.kind-thread { background:var(--g-thread) }
+
+/* Views and agent tools */
+.kind-mark { flex:none; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round }
+.outline-bullet .kind-mark { display:block; margin:0 auto; color:var(--accent) }
+.outline-open { flex:none }
+.outline-open>button.quiet { min-height:24px; padding-block:1px; font-size:var(--text-sm) }
+.outline-view { display:flex; flex-direction:column; gap:var(--space-2); margin:0 var(--space-2) var(--space-2) 31px }
+.outline-view:has(table) { max-height:280px; overflow:auto }
+.outline-view:empty { display:none }
+/* Mark, name and state in one line, then where it is. */
+.item.kind-row { display:grid; grid-template-columns:14px minmax(0,1fr) auto; gap:1px var(--space-2); align-items:center; padding-block:7px }
+.kind-row .kind-mark { color:var(--muted) }
+.kind-row:hover .kind-mark { color:var(--accent) }
+.kind-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.kind-where { grid-column:2 / -1; color:var(--muted); font-size:var(--text-sm); font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.pill.wanted { color:var(--accent); font-weight:600 }
+.status.live { color:var(--accent); font-weight:500 }
+
+/* Agent tools */
+.tool-top { gap:var(--space-2) }
+.tool-error { flex-wrap:nowrap; align-items:baseline; gap:0 var(--space-2) }
+.tool-error>button { flex:none; margin:0 }
+.tool-error>button:first-child { color:var(--err); font-weight:600 }
+.tool-error>.grow { flex:1 1 0; min-width:0 }
+button.quiet.tool-key { display:inline-flex; align-items:center; gap:6px }
+.tool-panel>.row { min-height:var(--control); flex-wrap:nowrap }
+.tool-panel h3 { flex:0 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.tool-panel>.row>.status { flex:none }
+.tool-panel>.row>:is(button,.tool-filter) { margin-left:auto; margin-right:0 }
+.tool-panel>.row>button.chip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:0 1 auto; max-width:50% }
+.tool-filter { flex:0 1 180px }
+.card.tool-panel { gap:var(--space-1) }
+.tool-panels { display:flex; flex-direction:column; gap:var(--space-4) }
+@media(min-width:760px) {
+  .tool-panels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-5) var(--space-6); align-items:start }
+  .tool-panels>.card+.card { border-top:0; padding-top:0 }
+}
+/* One grid for the heading and every row, so names, bars and values each have one edge. */
+.tool-rows { display:grid; grid-template-columns:minmax(0,1fr) max-content; column-gap:var(--space-3) }
+.tool-rows.bars { grid-template-columns:fit-content(38%) minmax(60px,1fr) max-content }
+.tool-rows>* { grid-column:1 / -1 }
+.tool-head,.tool-row { display:grid; grid-template-columns:subgrid; align-items:center; min-height:var(--control); border-bottom:1px solid var(--border) }
+.tool-head { color:var(--muted); font-size:var(--text-sm); font-weight:600 }
+.tool-head>.column { color:var(--muted); font-size:var(--text-sm); font-weight:600; justify-self:start; margin-inline:-7px 0; white-space:nowrap }
+.tool-head>.column:last-child { justify-self:end; margin-inline:0 -7px }
+.tool-head>span.column:is(:first-child,:last-child) { margin:0 }
+.tool-head>.column.sorted { color:var(--accent) }
+button.tool-row { width:auto; max-width:none; padding:0; border-width:0 0 1px; border-radius:0; background:none; text-align:left; font-weight:400 }
+button.tool-row:enabled:hover { background:var(--bg); border-color:var(--border); color:var(--text) }
+button.tool-row.selected { background:var(--accent-soft); color:var(--text); font-weight:500; box-shadow:-6px 0 var(--accent-soft),6px 0 var(--accent-soft) }
+.tool-row { font-size:var(--text-sm) }
+.tool-row>.name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.tool-row>.value { text-align:right; font-variant-numeric:tabular-nums }
+.tool-row>.track { position:relative; height:10px }
+.track>.bar { position:absolute; inset-block:0; min-width:2px; border-radius:2px; background:var(--accent) }
+.track>.bar.gain { background:var(--ok) }
+.track>.bar.loss { background:var(--err) }
+.track>.zero { position:absolute; inset-block:-10px; border-left:1px solid var(--edge) }
+.tool-rows>.more-rows { justify-self:start; margin-top:var(--space-1) }
+.tool-message { display:flex; flex-direction:column; gap:var(--space-2); margin-top:var(--space-2); padding:var(--space-3); border-radius:var(--radius-md); background:var(--bg) }
+/* Every line of a script can be read whole: long ones wrap under themselves, none runs out of sight. */
+.tool-script { max-height:min(60vh,560px); overflow:auto; padding:var(--space-2) 0; border-radius:var(--radius-md); background:var(--bg);
+  font:var(--text-sm)/1.55 var(--mono); tab-size:2 }
+.tool-script .line { --from:calc(3ch + 20px); position:relative; padding:0 var(--space-3) 0 calc(var(--from) + (var(--deep) + 2)*1ch); text-indent:calc((var(--deep) + 2)*-1ch); white-space:pre-wrap; overflow-wrap:anywhere; min-height:1.55em }
+.tool-script .line::before,.tool-script .line::after { text-indent:0 }
+.tool-script .line::before { content:attr(data-line); position:absolute; left:0; width:calc(3ch + 8px); text-align:right; color:var(--muted); user-select:none }
+.tool-script.compared .line { --from:calc(5ch + 20px) }
+.tool-script.compared .line::after { content:attr(data-sign); position:absolute; top:0; left:calc(3ch + 16px); user-select:none }
+.tool-script .plus { background:var(--diff-add) }
+.tool-script .minus { background:var(--diff-del) }
+.tool-script .failed { background:var(--err-soft); box-shadow:inset 2px 0 var(--err) }
+.hidden-character { padding:0 3px; border-radius:3px; background:var(--err); color:var(--surface); font-size:var(--text-xs) }
+.version { padding:var(--space-1) 0 var(--space-2) }

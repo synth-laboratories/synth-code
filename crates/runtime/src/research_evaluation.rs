@@ -14,7 +14,7 @@
 //! and the fault stays in the journal (the sim grader counts it). This is also how a new
 //! runtime degrades with an older effect process that writes no rows.
 use anyhow::{Context, Result, ensure};
-use engine_core::lifecycle::OperationId;
+use engine_core::lifecycle::{EffectPhase, OperationId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
@@ -137,10 +137,10 @@ pub(crate) fn record_saved_policy(
     let matched: Option<String> = tx.query_row(
         "SELECT json_extract(f.output,'$.evaluation.result') FROM file_actions f
          JOIN effects e USING(run,id)
-         WHERE e.run=? AND e.phase='succeeded' AND f.action=?
+         WHERE e.run=? AND e.phase=? AND f.action=?
            AND json_extract(f.output,'$.evaluation.policy_sha256')=?
          ORDER BY e.cursor DESC LIMIT 1",
-        params![run, serde_json::to_string(&crate::files::Action::WorkspaceEvaluate)?, digest],
+        params![run, EffectPhase::Succeeded.as_str(), serde_json::to_string(&crate::files::Action::WorkspaceEvaluate)?, digest],
         |row| row.get(0),
     ).optional()?.flatten();
     let score = matched.map(|raw| serde_json::from_str::<TrainingScore>(&raw)).transpose()?.unwrap_or_default();

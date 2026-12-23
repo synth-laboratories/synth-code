@@ -26,6 +26,8 @@ class Code(StrEnum):
     RESULT_TOO_LARGE = "mcp_result_too_large"
     CALL_IN_DOUBT = "mcp_call_in_doubt"
     WORKSPACE_UNTRUSTED = "mcp_workspace_untrusted"
+    CALLER_UNNAMED = "mcp_caller_unnamed"
+    WORKSPACE_CONFIG_REFUSED = "mcp_workspace_config_refused"
     # lane:mcprun: the `run` op (read-only code mode)
     RUN_TIMEOUT = "mcp_run_timeout"
     RUN_CALL_LIMIT = "mcp_run_call_limit"

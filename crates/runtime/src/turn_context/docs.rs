@@ -1,12 +1,12 @@
 //! The context documents of a stepped turn (SYN-6435 context docs, SYN-6432 inclusion).
 //!
 //! Which document a role reads is profile data: `[temper.roles.<role>] context_doc` and, for a
-//! side agent, `playbook` in `synth-code.toml` (the workspace copy beside the journal wins per
+//! side agent, `playbook` in `synth-code.toml` (the copy beside the journal wins per
 //! key; the shipped copy fills the rest). Rust holds only the mechanism: resolve, record, render.
 //!
 //! **Resolution order** for a relative doc path: the bound workspace target first (an owner can
 //! revise a doc for one workspace; read from disk at turn start, so a revision applies to the next
-//! turn), then the runtime's shipped pack ([`super::shipped_docs`]): the bodies compiled into the
+//! turn, and opened like every other project file, [`crate::project_file`]), then the runtime's shipped pack ([`super::shipped_docs`]): the bodies compiled into the
 //! runtime, so an installed runtime never reads the build checkout (SYN-6435).
 //!
 //! **Revisions.** `step_turn_started` records each doc the turn used (role, path, origin, content
@@ -21,11 +21,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use engine_core::limits::ROLE_DOCUMENT_BYTES_MAX;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain_refusal::DomainRefusalCode;
 use crate::playbooks::{JournalPlaybooks, PlaybookRefusal, PlaybookSource, ReadAt};
+use crate::profile_agents::PromptSource;
+use crate::project_file::{self, ProjectFileRefusal};
+use crate::project_file_notice;
 use crate::step_loop::StepRole;
 use crate::turn_context::agents_md::{self, SessionAgents};
 use crate::turn_context::memory_index::{self, MemoryRead, SessionIndex};
@@ -107,6 +111,8 @@ pub(crate) enum DocOrigin {
     Pack,
     /// A journal document revision (`agent.playbook`).
     Journal { revision: i64 },
+    /// The agent's own profile entry (`prompt.inline`).
+    Profile,
 }
 
 impl DocOrigin {
@@ -115,6 +121,7 @@ impl DocOrigin {
             Self::Workspace => "workspace",
             Self::Pack => "pack",
             Self::Journal { .. } => "journal",
+            Self::Profile => "profile",
         }
     }
 }
@@ -143,10 +150,8 @@ impl MissingReason {
 /// Why a found file could not be carried into the turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadFailure {
-    /// The file exists but reading it failed (permissions, a symlink loop, I/O).
-    Unreadable,
-    /// The file's bytes are not UTF-8 text.
-    NotUtf8,
+    /// A project file that was refused, unreadable or not text.
+    ProjectFile(ProjectFileRefusal),
     /// The research-record store or file path was rejected as a symlink (SYN-6638).
     ResearchRecordSymlinkRejected,
     /// The research-record JSONL log or index failed strict schema/digest checks (SYN-6638).
@@ -158,8 +163,9 @@ pub(crate) enum ReadFailure {
 impl ReadFailure {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Unreadable => "agents_md_unreadable",
-            Self::NotUtf8 => "agents_md_not_utf8",
+            Self::ProjectFile(ProjectFileRefusal::Unreadable) => "agents_md_unreadable",
+            Self::ProjectFile(ProjectFileRefusal::NotUtf8) => "agents_md_not_utf8",
+            Self::ProjectFile(refusal) => refusal.as_str(),
             Self::ResearchRecordSymlinkRejected => "research_record_symlink_rejected",
             Self::ResearchRecordCorrupt => "research_record_corrupt",
             Self::ResearchRecordUnreadable => "research_record_unreadable",
@@ -200,6 +206,22 @@ pub(crate) enum DocLookup {
     Missing { path: Option<String>, reason: MissingReason },
 }
 
+impl DocLookup {
+    pub(crate) fn path(&self) -> Option<&str> {
+        match self {
+            Self::Found { path, .. } => Some(path),
+            Self::Missing { path, .. } => path.as_deref(),
+        }
+    }
+}
+
+/// A lookup, and why the workspace's own copy was not the one used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocAnswer {
+    pub(crate) lookup: DocLookup,
+    pub(crate) refused: Option<ProjectFileRefusal>,
+}
+
 /// The roots a relative doc path resolves against: the bound workspace target on disk, then the
 /// shipped pack compiled into the runtime.
 pub(crate) struct DocRoots {
@@ -215,32 +237,45 @@ impl DocRoots {
     }
 
     /// The workspace copy of `path`, else the shipped one, else the named absence
-    /// `context_doc_missing`. Only a missing workspace file falls through; any other read
-    /// failure (permissions, invalid UTF-8) is an error, never a silent absence.
-    pub(crate) fn lookup(&self, path: Option<&str>) -> Result<DocLookup> {
+    /// `context_doc_missing`. A workspace copy that cannot be used is named in `refused` beside
+    /// the shipped document, never a silent absence.
+    pub(crate) fn lookup(&self, path: Option<&str>) -> DocAnswer {
         let Some(path) = path.filter(|path| !path.trim().is_empty()) else {
-            return Ok(DocLookup::Missing { path: None, reason: MissingReason::NotConfigured });
+            let lookup = DocLookup::Missing { path: None, reason: MissingReason::NotConfigured };
+            return DocAnswer { lookup, refused: None };
         };
-        if let Some(root) = &self.workspace {
-            let file = root.join(path);
-            match std::fs::read_to_string(&file) {
-                Ok(body) => return Ok(DocLookup::Found { path: path.to_owned(), origin: DocOrigin::Workspace, body }),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).with_context(|| format!("context_doc_unreadable: {}", file.display())),
+        let refused = match self.workspace_text(path) {
+            Ok(Some(body)) => {
+                let lookup = DocLookup::Found { path: path.to_owned(), origin: DocOrigin::Workspace, body };
+                return DocAnswer { lookup, refused: None };
             }
-        }
-        Ok(match super::shipped_docs::body(path) {
+            Ok(None) => None,
+            Err(refusal) => Some(refusal),
+        };
+        let lookup = match super::shipped_docs::body(path) {
             Some(body) => DocLookup::Found { path: path.to_owned(), origin: DocOrigin::Pack, body: body.to_owned() },
             None => DocLookup::Missing { path: Some(path.to_owned()), reason: MissingReason::NotFound },
-        })
+        };
+        DocAnswer { lookup, refused }
+    }
+
+    fn workspace_text(&self, path: &str) -> Result<Option<String>, ProjectFileRefusal> {
+        let path = Path::new(path);
+        // The person's own settings may name a file elsewhere; it belongs to the folder it is in.
+        let (folder, name) = match (path.is_absolute(), path.parent(), path.file_name(), &self.workspace) {
+            (true, Some(folder), Some(name), _) => (folder, Path::new(name)),
+            (false, _, _, Some(workspace)) => (workspace.as_path(), path),
+            _ => return Ok(None),
+        };
+        project_file::read_text(folder, name, ROLE_DOCUMENT_BYTES_MAX)
     }
 }
 
 /// The seed of `agent`'s playbook: its `[temper.roles.<agent>] playbook` path, resolved through
 /// the doc roots (bound workspace target, then the runtime's pack), never the process cwd.
-pub(crate) fn playbook_seed(db: &Connection, agent: &str) -> Result<DocLookup> {
+pub(crate) fn playbook_seed(db: &Connection, agent: &str) -> Result<DocAnswer> {
     let settings = RoleTables::of(db)?.settings(agent);
-    DocRoots::of(db)?.lookup(settings.playbook.as_deref())
+    Ok(DocRoots::of(db)?.lookup(settings.playbook.as_deref()))
 }
 
 /// The current playbook revision of side agent `agent` as a doc lookup.
@@ -264,6 +299,19 @@ fn playbook_doc(
         Err(PlaybookRefusal::AgentUnknown) => DocLookup::Missing { path, reason: MissingReason::AgentUnknown },
         Err(PlaybookRefusal::SeedMissing) => DocLookup::Missing { path, reason: MissingReason::NotFound },
         Err(other) => anyhow::bail!("playbook_read_refused agent={agent}: {other}"),
+    })
+}
+
+/// The prompt a profile entry carries inline, for a side agent that names no document. Such an
+/// agent has no `[temper.roles.<agent>]` table, so this is the only place its purpose is written.
+fn inline_prompt(tx: &Transaction, run: &str, actor: &str) -> Result<Option<DocLookup>> {
+    let entry = crate::profile_agents::store::active(tx, run)?
+        .and_then(|set| set.agents.into_iter().find(|entry| entry.name == actor));
+    Ok(match entry.map(|entry| entry.prompt) {
+        Some(PromptSource::Inline { text }) => {
+            Some(DocLookup::Found { path: format!("profile.agents/{actor}"), origin: DocOrigin::Profile, body: text })
+        }
+        Some(PromptSource::Document { .. }) | None => None,
     })
 }
 
@@ -356,6 +404,8 @@ pub(crate) struct ResolvedDoc {
     pub(crate) kind: DocKind,
     pub(crate) role: String,
     pub(crate) lookup: DocLookup,
+    /// Why the workspace's own copy was not used.
+    pub(crate) refused: Option<ProjectFileRefusal>,
 }
 
 /// The typed context documents of a turn of `actor` stepped as `role`.
@@ -370,16 +420,17 @@ pub(crate) fn resolve(
     let key = tables.table_of(role_key(role, actor));
     let settings = tables.settings(key);
     let roots = DocRoots::of(tx)?;
-    let mut docs = vec![ResolvedDoc {
-        kind: DocKind::RoleDoc,
-        role: key.to_owned(),
-        lookup: roots.lookup(settings.context_doc.as_deref())?,
-    }];
+    let DocAnswer { lookup, refused } = roots.lookup(settings.context_doc.as_deref());
+    let mut docs = vec![ResolvedDoc { kind: DocKind::RoleDoc, role: key.to_owned(), lookup, refused }];
     if role == StepRole::Side {
         docs.push(ResolvedDoc {
             kind: DocKind::Playbook,
             role: key.to_owned(),
-            lookup: playbook_doc(tx, at, key, settings.playbook.as_deref(), playbooks)?,
+            lookup: match inline_prompt(tx, at.run, actor)? {
+                Some(prompt) => prompt,
+                None => playbook_doc(tx, at, key, settings.playbook.as_deref(), playbooks)?,
+            },
+            refused: None,
         });
     }
     let required = settings.context_doc_required.unwrap_or(false);
@@ -413,7 +464,11 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
     let role = crate::step_surface::run_step_role(tx, run, &actor)?;
     let at = ReadAt { run, cause, turn: Some(turn) };
     let docs = resolve(tx, at, role, &actor, &JournalPlaybooks)?;
+    let reader = project_file_notice::Reader { run, turn: Some(turn), cause };
     for (ord, doc) in docs.iter().enumerate() {
+        if let (Some(refusal), Some(path)) = (doc.refused, doc.lookup.path()) {
+            project_file_notice::record(tx, reader, path, refusal)?;
+        }
         let (path, origin, sha, state) = match &doc.lookup {
             DocLookup::Found { path, origin, body } => {
                 if let DocOrigin::Journal { revision } = origin {
@@ -468,6 +523,9 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
                     None => None,
                 };
                 insert(DocKind::AgentsMd, &file.path, &file.origin, sha.as_deref(), file.state().as_str())?;
+                if let Some(refusal) = file.refusal() {
+                    project_file_notice::record(tx, reader, &file.origin, refusal)?;
+                }
             }
         }
     }
@@ -484,8 +542,9 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
             Some(MemoryRead::of_index(index.path, index.commit, blob.sha256))
         }
     };
-    // SYN-6628: the shipped guide index, last, so the model reads what `read_guide` offers.
-    let index = crate::blobs::put(tx, run, crate::guides::index().as_bytes())?;
+    // SYN-6628: the shipped guide index, last, so the model reads what `read_guide` offers
+    // and which packs that are off the request may call for.
+    let index = crate::blobs::put(tx, run, crate::guides::index(&crate::pack_offer::offerable(tx, run)?).as_bytes())?;
     insert(DocKind::GuideIndex, crate::guides::INDEX_PATH, PACK_ORIGIN, Some(&index.sha256), used)?;
     Ok(memory)
 }
@@ -662,3 +721,6 @@ fn record_advisor_memory_index(tx: &Transaction, run: &str, turn: &str, ord: i64
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod project_file_tests;

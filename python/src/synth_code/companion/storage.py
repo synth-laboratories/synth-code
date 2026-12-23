@@ -7,11 +7,16 @@ import json
 import os
 import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
+
+if TYPE_CHECKING:
+    from ..automation_session import TemperSessionController
 
 
 class Closed(BaseModel):
@@ -93,6 +98,37 @@ def sync(directory: Path) -> None:
         os.close(fd)
 
 
+@contextmanager
+def _pending(path: Path, value: bytes, mode: int):
+    """VALUE in a finished file beside PATH, removed again unless the caller renames it."""
+    if len(value) > 262144:
+        raise ValueError("settings_limit")
+    with NamedTemporaryFile(dir=path.parent, prefix=f".pending-{path.name}-", delete=False) as handle:
+        pending = Path(handle.name)
+        try:
+            handle.write(value)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+            yield pending
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def _discard_abandoned(path: Path) -> None:
+    """Remove the copies that killed writers of PATH left. The caller holds the lock of PATH, so
+    no live writer owns one."""
+    for copy in path.parent.glob(f".pending-{path.name}-*"):
+        copy.unlink()
+
+
+def _discard_unnamed(directory: Path) -> None:
+    """Remove the copies that killed 0.0.6 clients left. Those names do not say which store they
+    hold, so an erase removes all of them. Another erase may remove one first."""
+    for copy in directory.glob(".pending-????????"):
+        copy.unlink(missing_ok=True)
+
+
 def replace(path: Path, expected: bytes | None, value: bytes | None) -> None:
     directory(path.parent)
     if read(path) != expected:
@@ -102,24 +138,11 @@ def replace(path: Path, expected: bytes | None, value: bytes | None) -> None:
     if value is None:
         path.unlink()
     else:
-        if len(value) > 262144:
-            raise ValueError("settings_limit")
         mode = path.lstat().st_mode & 0o777 if expected is not None else 0o600
-        pending = None
-        try:
-            with NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as handle:
-                pending = Path(handle.name)
-                handle.write(value)
-                handle.flush()
-                os.fchmod(handle.fileno(), mode)
-                os.fsync(handle.fileno())
+        with _pending(path, value, mode) as pending:
             if read(path) != expected:
                 raise ValueError("concurrent_edit")
             os.replace(pending, path)
-            pending = None
-        finally:
-            if pending is not None:
-                pending.unlink(missing_ok=True)
     sync(path.parent)
 
 
@@ -136,6 +159,15 @@ def exclusive(root: Path, name: str):
         os.close(fd)
 
 
+@dataclass(frozen=True, slots=True)
+class AtRest:
+    """A session's saved state, read by the owner while no session is attached."""
+
+    state: Path
+    run: str
+    viewer: None = None
+
+
 class Local:
     """One per project. An alternate state directory cannot join different projects."""
 
@@ -145,6 +177,8 @@ class Local:
         self.project = digest(os.fsencode(self.workspace))
         self.root = client.state / "companion" / self.project
         self.binding_name = "pair-" + key(client.run)
+        # The session's automations reader, made on first use (automation_rpc.controller_for_local).
+        self.temper_controller: TemperSessionController | None = None
 
     @property
     def boundary(self) -> str:
@@ -157,6 +191,18 @@ class Local:
         from ..session import expected_runtime_sha256
 
         return expected_runtime_sha256(self.client.state)
+
+    def overwrite(self, name: str, values: dict) -> None:
+        """Keep only VALUES under NAME. What was there is not read, so a damaged file goes too."""
+        if not name.replace("-", "").isalnum() or self.root.parent.is_symlink():
+            raise ValueError("invalid_local_namespace")
+        with exclusive(self.root, name):
+            path = self.root / (name + ".json")
+            _discard_abandoned(path)
+            _discard_unnamed(self.root)
+            with _pending(path, canonical(values | {"schema": 1, "project": self.project}), 0o600) as pending:
+                os.replace(pending, path)
+            sync(self.root)
 
     def get(self, name: str) -> dict:
         if not name.replace("-", "").isalnum() or self.root.is_symlink() or self.root.parent.is_symlink():
@@ -175,6 +221,7 @@ class Local:
             raise ValueError("invalid_local_namespace")
         with exclusive(self.root, name):
             path = self.root / (name + ".json")
+            _discard_abandoned(path)
             before = read(path)
             data = self.get(name)
             data.update(schema=1, project=self.project)

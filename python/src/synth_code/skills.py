@@ -15,6 +15,7 @@ from . import downloaded_packs, downloaded_skills, edition
 from .edition import EditionUnavailable, Feature, require_skill_action
 from .limits import LIMITS
 from .omission import clip_chars
+from .rex_environment import rex_environment
 
 # Skills every edition offers, and the edition-gated ones with the feature they belong to.
 SHIPPED_SKILLS = ("synth-code", "rex")
@@ -29,6 +30,7 @@ _GLYPH_SKILLS = ("glyph-emit", "glyph-views", "glyph-sources", "tui-control")
 # Skills another bundled pack ships under `synth_code_plugins/<pack>/skills/<name>/SKILL.md`, by
 # name; offered while `/skills` offers the pack's own guide (`plugin_guides`).
 _PACK_SKILLS = {
+    "choose-integration": "core",
     "dspy-build": "dspy",
     "econ-explain": "econ",
     "econ-formalize": "econ",
@@ -207,6 +209,7 @@ def rex(args, workspace, *, run: Runner = subprocess.run):
         result = run(
             ["rex", "skill", *args],
             cwd=workspace,
+            env=rex_environment(),
             timeout=REX_TIMEOUT_S,
             text=True,
             check=False,

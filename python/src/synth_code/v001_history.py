@@ -34,6 +34,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TextIO
 
+from .fault_words import failed_line
 from .legacy_history import publish_archive, write_entry, write_header
 from .limits import LIMITS
 
@@ -415,7 +416,7 @@ def _render(rows: tuple[_Row, ...], artifacts: _Artifacts, title: str, output: T
             if isinstance(known, UnsupportedRecord):
                 unsupported.append(known)
                 entries: tuple[tuple[str, str], ...] = (
-                    (f"Unsupported record · {known.reason.value}", f"{known.label} at {position}"),
+                    (failed_line("Unsupported record", known.reason.value), f"{known.label} at {position}"),
                 )
             else:
                 entries = tuple(_RENDER[known.kind](known.data, artifacts))

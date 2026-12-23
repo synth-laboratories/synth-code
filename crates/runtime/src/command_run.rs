@@ -22,16 +22,17 @@
 //! supervisor owns the process group, kills it at the timeout and writes `exit.json`. The settle
 //! checks the `started` receipt and follows the job's Glyph directory ([`record_started`]); the
 //! supervisor's terminal row is the completion wake (slice 3).
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use engine_core::limits::{SCRIPT_LAUNCH_TIMEOUT_SECONDS_MAX, SCRIPT_LAUNCH_WINDOW_MS};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{
     effect_delivery::ProposalOrigin,
-    effect_refusal::EffectRefusal,
+    effect_refusal::{EffectRefusal, bounded_cause},
     files::Action,
     journal::ProposalInput,
     tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, effect_id, refused, refused_with},
@@ -57,7 +58,7 @@ pub(crate) const DESCRIPTION: &str = concat!(
     "Code Mode: argv=[\"synth-js\", source], command=null runs JavaScript with top-level await in the same sandbox (requires Node 18+). ",
     "Use text(value), await tools.read(path), await tools.write(path,string), await tools.run([program,...args]) for checked stdout. ",
     "Use cwd=. and include scratch in writes for store(key,jsonValue). load(key) reads saved run data. ",
-    "Run one shell command as a confined background job. A read-only command (writes=[] and network=\"off\") starts at once with no approval card; any other command waits for the owner to approve its card. Pass exactly one of argv (program and arguments, no shell) or command (one /bin/sh -c string); the other is null. cwd is workspace-relative (\".\" for the root). timeout_seconds is at most 1800. The workspace is read-only outside the paths listed in writes. See the writes field for outputs that must start absent. network is \"off\" unless the command itself must reach the network. The card shows each field and the owner approves exactly what it shows. Short jobs include result with redacted stdout, stderr and exit status. Use it directly. Call command_result only for a pending job or missing pages. Do not create monitors for completed work. Only if the job is still running and you need a later wake, use monitor_create for missing finished and failed conditions on the receipt Glyph stream (on_commit, after_fire, run_scoped). After a wake, fetch only unread results or missing pages. Check the ending (completed, command_timeout or command_cancelled), exit status, stderr and expected output before reporting success. Example (a benchmark): {\"argv\":[\"zig\",\"build\",\"bench\",\"-Doptimize=ReleaseFast\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":600,\"writes\":[\"zig-out\",\".zig-cache\"],\"network\":\"off\"}. Skip grade_record when the evaluator already records grades.",
+    "Run one shell command as a confined background job. A read-only command (writes=[] and network=\"off\") starts at once with no approval card; any other command waits for the owner to approve its card. Pass exactly one of argv (program and arguments, no shell) or command (one /bin/sh -c string); the other is null. cwd is workspace-relative (\".\" for the root). timeout_seconds is at most 1800. The workspace is read-only outside the paths listed in writes. A program that makes working files of its own beside its result needs an output folder: argv=[\"latexmk\",\"-pdf\",\"-outdir=build\",\"main.tex\"] with writes=[\"build\"]. See the writes field for outputs that must start absent. network is \"off\" unless the command itself must reach the network. The card shows each field and the owner approves exactly what it shows. Short jobs include result with redacted stdout, stderr and exit status. Use it directly. Call command_result only for a pending job or missing pages. Do not create monitors for completed work. Only if the job is still running and you need a later wake, use monitor_create for missing finished and failed conditions on the receipt Glyph stream (on_commit, after_fire, run_scoped). After a wake, fetch only unread results or missing pages. Check the ending (completed, command_timeout or command_cancelled), exit status, stderr and expected output before reporting success. Example (a benchmark): {\"argv\":[\"zig\",\"build\",\"bench\",\"-Doptimize=ReleaseFast\"],\"command\":null,\"cwd\":\".\",\"timeout_seconds\":600,\"writes\":[\"zig-out\",\".zig-cache\"],\"network\":\"off\"}. Skip grade_record when the evaluator already records grades.",
 );
 
 pub(crate) const SCHEMA: &str = r#"{
@@ -70,7 +71,7 @@ pub(crate) const SCHEMA: &str = r#"{
         "writes": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Workspace-relative paths the command may write. On Linux, missing entries are created as directories before the command starts. When an output must not exist at startup, list its dedicated parent directory in writes and pass a fresh child path to the program. For example, with cwd=\".\" and writes=[\"results\"], pass results/run-1 as the output path. Leave the child out of writes."
+            "description": "Workspace-relative paths the command may write. Each is a literal file or folder name, not a pattern. For a program that chooses its own file names, list a folder and pass it to the program as its output folder. On Linux, missing entries are created as directories before the command starts. When an output must not exist at startup, list its dedicated parent directory in writes and pass a fresh child path to the program. For example, with cwd=\".\" and writes=[\"results\"], pass results/run-1 as the output path. Leave the child out of writes."
         },
         "advisor_message_seq": {"type": ["integer", "null"], "minimum": 1, "description": "Only when testing an accepted Advisor recommendation, cite its original message sequence on the evaluation command. Otherwise omit or pass null."},
         "network": {"type": "string", "enum": ["off", "on"]}
@@ -138,6 +139,28 @@ fn relative_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// What a shell reads as a pattern. Nothing expands `writes`, so such a path would grant one file of that exact name.
+const PATTERN_CHARS: [char; 3] = ['*', '?', '['];
+
+/// Refuse a path written as a pattern, before a card shows it. A real name can hold such a character
+/// (`app/[id]/page.tsx`), so each part that has one must exist already.
+pub(crate) fn literal_writes(workspace: Option<&Path>, writes: &[String]) -> Result<(), EffectRefusal> {
+    let Some(path) = writes.iter().find(|path| is_pattern(workspace, path)) else { return Ok(()) };
+    Err(EffectRefusal {
+        code: "command_write_path_pattern".to_owned(),
+        stage: STAGE.to_owned(),
+        cause: bounded_cause(&format!(
+            "writes takes literal paths, not patterns. List each file, or list a folder and pass it to the program as its output folder. Not found in the workspace: {path}"
+        )),
+    })
+}
+
+fn is_pattern(workspace: Option<&Path>, path: &str) -> bool {
+    let Some(last) = path.rfind(PATTERN_CHARS) else { return false };
+    let named = path[last..].find('/').map_or(path, |end| &path[..last + end]);
+    !workspace.is_some_and(|root| root.join(named).symlink_metadata().is_ok())
+}
+
 fn command(args: &CommandArgs) -> Result<Command, EffectRefusal> {
     match (&args.argv, &args.command) {
         (Some(argv), None) => {
@@ -202,18 +225,25 @@ pub(crate) fn validated(raw: &str) -> Result<CommandCard, EffectRefusal> {
     })
 }
 
-/// The fields of a stored card the read-only rule reads; the rest are ignored here.
+/// The fields of a stored card that rules and views read; the rest are ignored here.
 #[derive(Deserialize)]
-struct Scope {
-    writes: Vec<String>,
-    network: Network,
+pub(crate) struct StoredCard {
+    pub(crate) command: Box<RawValue>,
+    pub(crate) writes: Vec<String>,
+    pub(crate) network: Network,
+}
+
+impl StoredCard {
+    pub(crate) fn read(body: &str) -> Result<Self> {
+        serde_json::from_str(body).context("command_run card body")
+    }
 }
 
 /// Whether a stored card (the effect body `propose` wrote) writes nothing and keeps the
 /// network off: the owner's read-only rule (2026-12-11).
 pub(crate) fn is_read_only(card: &str) -> Result<bool> {
-    let scope: Scope = serde_json::from_str(card).context("command_run card body")?;
-    Ok(scope.writes.is_empty() && scope.network == Network::Off)
+    let card = StoredCard::read(card)?;
+    Ok(card.writes.is_empty() && card.network == Network::Off)
 }
 
 /// Start approved read-only commands before the turn parks. The effect approval has
@@ -255,6 +285,10 @@ pub(crate) fn propose(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<
         Ok(card) => card,
         Err(refusal) => return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal)),
     };
+    let workspace = crate::monitors::store::bound_workspace(tx)?;
+    if let Err(refusal) = literal_writes(workspace.as_deref(), &card.writes) {
+        return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
+    }
     let id = effect_id(step.identity, step.step, call.call_id);
     let receipt = crate::effect_delivery::propose(
         tx,
@@ -292,6 +326,13 @@ pub(crate) fn stream_id(operation: &engine_core::lifecycle::OperationId) -> Stri
 
 /// Every command job's Glyph stream starts with this, then the operation's first hex characters.
 pub(crate) const STREAM_PREFIX: &str = "command-";
+
+/// Whether `stream` has the shape a launched command job registers.
+pub(crate) fn is_job_stream(stream: &str) -> bool {
+    stream.strip_prefix(STREAM_PREFIX).is_some_and(|id| {
+        id.len() == engine_core::limits::COMMAND_STREAM_PREFIX_CHARS && id.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
 
 pub(crate) fn stream_id_for_job(job: &str) -> String {
     format!("{STREAM_PREFIX}{}", &job[..engine_core::limits::COMMAND_STREAM_PREFIX_CHARS])

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .external_editor import EditorRunner, EditorStatus, curses_suspended, edit_draft
+from .fault_words import failed_line
 from .history_search import CTRL_S, HistoryFileInvalid, HistorySearch, PromptHistory
 from .notify import DEFAULT_NOTIFY_MODE, Notifier, NotifyChange, notify_mode
 from .paste_blob import PASTE_BYTES_MAX, DraftBlobs, PastedTextUnreadable, PasteRefusal
@@ -63,7 +64,7 @@ class TerminalUx:
             self.prompts = PromptHistory(history_file)
         except HistoryFileInvalid as error:
             # Keep the file for inspection; this session's prompts stay in memory.
-            self.prompts, self.warning = PromptHistory(None), f"{error}; history search uses this session only"
+            self.prompts, self.warning = PromptHistory(None), failed_line("History search uses this session only", error)
         self._journal_prompts = journal_prompts
         self._search = HistorySearch()
         self._screen = screen
@@ -72,6 +73,10 @@ class TerminalUx:
         self._write = write
         self._blobs = blobs
         self._suspend = suspend
+
+    def suspended(self) -> AbstractContextManager[None]:
+        """Another program has the terminal until the block ends."""
+        return self._suspend(self._screen, self._write)
 
     def set_notify(self, change: NotifyChange) -> str:
         """Apply ``/notify MODE``; the caller saves the view. Returns the status row."""
@@ -109,10 +114,10 @@ class TerminalUx:
         try:
             expanded = self._blobs.expand(draft)
         except PastedTextUnreadable as error:
-            return ComposerChange(draft, f"{error} · draft kept")
+            return ComposerChange(draft, failed_line("Draft kept", error))
         outcome = edit_draft(
             expanded, environ=self._environ, runner=self._runner,
-            suspend=lambda: self._suspend(self._screen, self._write),
+            suspend=self.suspended,
             byte_limit=PASTE_BYTES_MAX,
         )
         editor_ran = outcome.status is not EditorStatus.NO_EDITOR

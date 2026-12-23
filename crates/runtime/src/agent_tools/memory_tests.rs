@@ -243,3 +243,29 @@ fn fresh_sessions_omit_legacy_generated_index_until_regenerated() -> Result<()> 
     assert!(reads(&tx)?.is_empty());
     Ok(())
 }
+
+/// An entry the checkout brought along is bounded like every other project file.
+#[test]
+fn a_huge_checked_in_entry_is_left_out_and_named_once() -> Result<()> {
+    let mut f = fixture("checked-in-huge", GRANTED)?;
+    let project = f.dir.join("lab");
+    let checked = project.join(".synth-code/tanha/standards");
+    std::fs::create_dir_all(&checked)?;
+    let project = project.canonicalize()?;
+    let tx = f.db.transaction()?;
+    set_pack(&tx, "tanha", true, 1)?;
+    tx.execute("INSERT INTO binding VALUES(1, ?)", [project.to_str().context("workspace")?])?;
+    let adopted = "tags: [version.1, status.adopted]\n";
+    let long = "Team standard. ".repeat(ENTRY_BYTES_MAX / 8);
+    std::fs::write(checked.join("typed-errors.md"), entry("typed-errors", "standard", "Checked", adopted, &long))?;
+    for id in ["huge-1", "huge-2"] {
+        assert_eq!(output(&dispatch(&tx, f.cause, id, r#"{"source":"tanha"}"#)?)?["entries"], json!([]));
+    }
+    let named: Vec<String> = tx
+        .prepare("SELECT payload FROM events WHERE run=?1 AND kind=?2")?
+        .query_map(params![RUN, crate::project_file_notice::KIND], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let named: Vec<Value> = named.iter().map(|raw| serde_json::from_str(raw)).collect::<serde_json::Result<_>>()?;
+    assert_eq!(named, [json!({"file": "standards/typed-errors.md", "code": "project_file_too_large"})]);
+    Ok(())
+}

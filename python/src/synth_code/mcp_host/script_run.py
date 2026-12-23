@@ -20,6 +20,8 @@ from typing import IO, TYPE_CHECKING, Any, Final
 import anyio
 
 from ..limits import LIMITS
+from ..process_group import signal_group
+from .bundled import caller_meta, for_caller
 from .calls import call, check_arguments, check_live_digest, pinned_tool, shape, spill
 from .catalog import pinned
 from .refusal import Code, McpRefusal, Stage, redact
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
 # `McpToolError`, which it may catch.
 _FATAL: Final = frozenset({
     Code.SERVER_UNKNOWN, Code.SERVER_DISABLED, Code.WORKSPACE_UNTRUSTED, Code.TOOL_NOT_GRANTED,
-    Code.AUTH_REQUIRED, Code.AUTH_FAILED, Code.SCOPE_INSUFFICIENT, Code.CATALOG_DRIFT,
+    Code.CALLER_UNNAMED, Code.AUTH_REQUIRED, Code.AUTH_FAILED, Code.SCOPE_INSUFFICIENT, Code.CATALOG_DRIFT,
 })
 _KILLED_BY_LIMIT: Final = frozenset({signal.SIGXCPU, signal.SIGKILL})
 
@@ -86,7 +88,7 @@ class _Run:
             )
         checked = check_arguments(entry, arguments)
         try:
-            result = await call(live.session, entry, checked, self.ctx.call_timeout)
+            result = await call(live.session, entry, checked, self.ctx.call_timeout, caller_meta(self.server, self.ctx.workspace))
         except McpRefusal:
             raise
         except Exception as error:  # noqa: BLE001
@@ -100,10 +102,7 @@ class _Run:
 
 def _kill(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_group(process.pid, signal.SIGKILL)
     process.wait()
 
 
@@ -146,8 +145,8 @@ async def run_script(ctx: Context, server: ServerDef, digest: str, script: str,
     work = ctx.home.private_dir(ctx.home.state / "run")
     with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
         deadline = anyio.current_time() + ctx.run_timeout
-        async with connect(ctx.home, server, ctx.mode, **ctx.auth_options) as live:
-            await check_live_digest(live.session, server, live.instructions, digest)
+        async with connect(ctx.home, for_caller(ctx.home, server, ctx.workspace), ctx.mode, **ctx.auth_options) as live:
+            await check_live_digest(ctx.home, live.session, server, live.instructions, digest)
             # The wall clock is caught inside the session: `connect` maps anything else to a transport fault.
             with anyio.CancelScope(deadline=deadline) as wall:
                 status = await _drive(state, setup, live, out, err)

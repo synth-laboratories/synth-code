@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .. import codex_sub
-from ..account_http import EXPIRED_SESSION_CODES, INKLING, SERVICE_HTTP, AdapterCode
+from ..account_http import INKLING, SERVICE_HTTP, AdapterCode
+from ..shoal import EXPIRED_SESSION_CODES
 from .schema import (
     AuthProvider,
     FundingKind,

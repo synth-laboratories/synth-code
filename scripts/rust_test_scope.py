@@ -35,6 +35,7 @@ class RustSource:
     production_strings: tuple[tuple[int, str], ...]  # (line, decoded string) outside tests
     test_spans: tuple[tuple[int, int], ...]  # inclusive 1-based line spans of #[cfg(test)] items
     test_modules: tuple[Path, ...]  # files of out-of-line #[cfg(test)] modules
+    path_modules: tuple[Path, ...]  # files of other #[path] modules; test code when this file is
 
     def in_test_span(self, line: int) -> bool:
         return any(first <= line <= last for first, last in self.test_spans)
@@ -136,6 +137,7 @@ def scan(path: Path) -> RustSource:
     names = [item.text for item in items]
     spans: list[tuple[int, int]] = []
     modules: list[Path] = []
+    path_modules: list[Path] = []
     strings: list[tuple[int, str]] = []
     index = 0
     while index < len(items):
@@ -161,13 +163,21 @@ def scan(path: Path) -> RustSource:
                     index += 1
                     depth += (names[index] == "{") - (names[index] == "}")
             spans.append((first, line_of(items[index].offset)))
+        elif names[index : index + len(PATH_ATTRIBUTE)] == PATH_ATTRIBUTE:
+            index += len(PATH_ATTRIBUTE)
+            path_modules.append(path.parent / (items[index].body or ""))
         elif items[index].body is not None:
             strings.append((line_of(items[index].offset), items[index].body or ""))
         index += 1
-    return RustSource(path, tuple(strings), tuple(spans), tuple(modules))
+    return RustSource(path, tuple(strings), tuple(spans), tuple(modules), tuple(path_modules))
 
 
 def scope_of(paths: Iterable[Path]) -> TestScope:
     sources = {path: scan(path) for path in paths}
-    roots = frozenset(module for source in sources.values() for module in source.test_modules)
-    return TestScope(sources, roots)
+    roots = {module for source in sources.values() for module in source.test_modules}
+    while True:
+        scope = TestScope(sources, frozenset(roots))
+        inside = {module for path, source in sources.items() if scope.is_test_file(path) for module in source.path_modules}
+        if inside <= roots:
+            return scope
+        roots |= inside

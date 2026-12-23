@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from importlib import import_module
 from importlib.util import find_spec
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 
 __all__ = [
     "BETA_ENV_SWITCHES",
@@ -22,18 +22,22 @@ __all__ = [
     "FEATURE_MODULES",
     "FEATURE_SKILL_ACTIONS",
     "HILLCLIMB_AR_PANELS",
+    "MCP_APPROVALS",
     "PUBLIC_FEATURE_SLASH_COMMANDS",
     "PUBLIC_HIDDEN_COMMANDS",
     "PUBLIC_PACK_COMMANDS",
     "QUALIFY_TWIN_MARKER",
     "QUALIFY_TWIN_MARKER_VALUE",
     "QUALIFY_TWIN_SHOAL_ORIGIN",
+    "USEFULNESS_MEASUREMENT",
     "AutoApproveUnavailable",
     "Edition",
     "EditionUnavailable",
     "EditionUnknown",
     "Feature",
     "HillclimbArPanels",
+    "McpApprovals",
+    "Offer",
     "QualificationTwinRefused",
     "SubagentsPack",
     "auto_approve_available",
@@ -41,6 +45,7 @@ __all__ = [
     "command_available",
     "edition_from_initialize",
     "feature_available",
+    "offered",
     "qualification_shoal_origin",
     "require_feature",
     "require_skill_action",
@@ -160,6 +165,7 @@ class Feature(StrEnum):
 
     FEEDBACK = "feedback"
     RESEARCH = "research"
+    NOTEBOOK = "notebook"
     REVIEW_WORKFLOW = "review_workflow"
     CAMPAIGN = "campaign"
     ITERATION = "iteration"
@@ -171,6 +177,7 @@ class Feature(StrEnum):
     MEMORY = "memory"
     MCP = "mcp"  # lane:mcphost
     SIDE_AGENTS_MCP = "side_agents_mcp"
+    REX_REMOTE = "rex_remote"  # Rex on another computer; SUB-450 holds it
 
 
 # The only place the terminal names a module the public export excludes. Every use goes
@@ -178,6 +185,7 @@ class Feature(StrEnum):
 FEATURE_MODULES: dict[Feature, str] = {
     Feature.FEEDBACK: f"{__package__}.feedback",
     Feature.RESEARCH: f"{__package__}.research_cli",
+    Feature.NOTEBOOK: f"{__package__}.notebook_navigation",
     Feature.REVIEW_WORKFLOW: f"{__package__}.review_workflow",
     Feature.CAMPAIGN: f"{__package__}.campaign",
     Feature.ITERATION: f"{__package__}.iteration",
@@ -195,6 +203,7 @@ FEATURE_MODULES: dict[Feature, str] = {
     Feature.MEMORY: f"{__package__}.memory",
     Feature.MCP: f"{__package__}.mcp_host",  # lane:mcphost
     Feature.SIDE_AGENTS_MCP: f"{__package__}.side_agents_mcp",
+    Feature.REX_REMOTE: f"{__package__}.rex_remote",
 }
 
 
@@ -228,6 +237,7 @@ PUBLIC_FEATURES: frozenset[Feature] = frozenset(
         Feature.MCP,  # release:mcp
         Feature.SIDE_AGENTS_MCP,  # release:side_agents_mcp
         Feature.REVIEW_WORKFLOW,  # release:review_workflow
+        Feature.NOTEBOOK,  # release:notebook
     }
 )
 
@@ -274,10 +284,7 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
         "study",
         "trial",
         "panel",
-        "research",
-        "forge",
-        "rhodes",
-        "index",
+        "notebook",
     }
 )
 
@@ -287,6 +294,7 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
 # (edition_unavailable) before any of the feature's modules is imported.
 FEATURE_COMMANDS: dict[str, Feature] = {
     "feedback": Feature.FEEDBACK,
+    "notebook": Feature.NOTEBOOK,
     "swarm-start": Feature.HOSTED_SERVICES,
     "review-workflow": Feature.REVIEW_WORKFLOW,
     "review-selection": Feature.REVIEW_WORKFLOW,
@@ -334,6 +342,20 @@ FEATURE_JOB_ACTIONS: dict[str, Feature] = {
 }
 
 
+# `rex-view` actions that reach a Rex server on another computer. Omitted and refused the same way.
+FEATURE_REX_VIEW_ACTIONS: dict[str, Feature] = {
+    "remote-canvas": Feature.REX_REMOTE,
+    "remote-tunnel": Feature.REX_REMOTE,
+}
+
+
+def require_rex_view_action(verb: str | None) -> None:
+    """Refuse typed (edition_unavailable) a remote `rex-view` action this edition omits."""
+    feature = None if verb is None else FEATURE_REX_VIEW_ACTIONS.get(verb)
+    if feature is not None and not feature_available(feature):
+        raise EditionUnavailable(feature)
+
+
 def require_job_action(verb: str) -> None:
     """Refuse typed when this edition omits the feature a `job` action needs."""
     feature = FEATURE_JOB_ACTIONS.get(verb)
@@ -377,6 +399,34 @@ def auto_approve_available(edition: Edition) -> bool:
     return edition is not Edition.PUBLIC
 
 
+class Offer(StrEnum):
+    """Which builds offer a feature whose place in the public edition is the owner's to decide."""
+
+    SOURCE_EDITION = "source_edition"
+    EVERY_EDITION = "every_edition"
+
+
+# Off in the public edition until the owner decides whether it belongs there (SUB-303).
+USEFULNESS_MEASUREMENT = Offer.SOURCE_EDITION
+
+
+def offered(offer: Offer, edition: Edition) -> bool:
+    return offer is Offer.EVERY_EDITION or edition is Edition.BETA
+
+
+class McpApprovals(StrEnum):
+    """Whether programs connected over MCP may approve what a run's agent asks for."""
+
+    ON = "on"
+    OFF = "off"
+
+
+# What holds for a run until its person chooses (`mcp_answers`).
+MCP_APPROVALS: Mapping[Edition, McpApprovals] = MappingProxyType(
+    {Edition.BETA: McpApprovals.ON, Edition.PUBLIC: McpApprovals.OFF}
+)
+
+
 # The side-agent panel commands. The public edition shows them only for a run whose profile
 # turns the subagents pack on, in a build that ships it (SYN-6299); with the pack off the run
 # is single-agent and its runtime refuses delegation and the Advisor with
@@ -402,16 +452,15 @@ class SubagentsPack(StrEnum):
 
 
 # The Hillclimb AR panels (AR single, AR swarm, Temper strip and watchers, AR summary and
-# lanes) ship in v0.0.4, not v0.0.3 (owner ruling 12-07). Their code and tests stay; with the
-# switch off a build neither lists, renders, nor attaches them, while launches keep sending
-# `--experimental` for AR runs. A code constant, not an env or profile switch: flip it to ON
-# for v0.0.4. Tests pass the value as a typed argument (`synth_code_plugins.hillclimb.build_pack`).
+# lanes) stayed out of v0.0.3 (owner ruling 12-07) and ship in every release after it. With the
+# switch off a build neither lists, renders, nor attaches them. A code constant, not an env or
+# profile switch. Tests pass the value as a typed argument (`synth_code_plugins.hillclimb.build_pack`).
 class HillclimbArPanels(StrEnum):
     OFF = "off"
     ON = "on"
 
 
-HILLCLIMB_AR_PANELS = HillclimbArPanels.OFF
+HILLCLIMB_AR_PANELS = HillclimbArPanels.ON
 
 # Slash commands the public edition shows only where their release feature ships: a release
 # scope that drops the feature removes its PUBLIC_FEATURES line, which hides the command.
@@ -424,6 +473,7 @@ PUBLIC_FEATURE_SLASH_COMMANDS: dict[str, Feature] = {
     "feedback": Feature.FEEDBACK,
     "mcp": Feature.MCP,
     "memory": Feature.MEMORY,
+    "notebook": Feature.NOTEBOOK,  # release:notebook
     "save-workflow": Feature.REVIEW_WORKFLOW,
     "workflow": Feature.REVIEW_WORKFLOW,
 }

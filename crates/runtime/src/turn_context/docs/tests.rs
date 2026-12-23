@@ -1,16 +1,16 @@
 //! Context docs through the real step request builder (SYN-6435/SYN-6432).
 use super::*;
-use crate::step_loop::{StepJournal, StepTransport, drive_cancellable};
+use crate::step_loop::{StepTransport, drive_cancellable};
 use crate::step_receipt::StepReceipt;
 use crate::tool_registry::{ToolRegistry, ToolSurface};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
-const RUN: &str = "context-run";
+pub(super) const RUN: &str = "context-run";
 
-struct Fixture {
-    dir: PathBuf,
+pub(super) struct Fixture {
+    pub(super) dir: PathBuf,
     db: Mutex<Connection>,
     cause: i64,
 }
@@ -24,7 +24,7 @@ impl Drop for Fixture {
 #[derive(Serialize)]
 struct Empty {}
 
-fn fixture(label: &str) -> Result<Fixture> {
+pub(super) fn fixture(label: &str) -> Result<Fixture> {
     let dir = std::env::temp_dir().join(format!(
         "turn-context-{label}-{}-{}",
         std::process::id(),
@@ -43,13 +43,13 @@ fn fixture(label: &str) -> Result<Fixture> {
     Ok(Fixture { dir, db: Mutex::new(db), cause })
 }
 
-fn with<R>(fixture: &Fixture, work: impl FnOnce(&mut Connection) -> Result<R>) -> Result<R> {
+pub(super) fn with<R>(fixture: &Fixture, work: impl FnOnce(&mut Connection) -> Result<R>) -> Result<R> {
     let mut db = fixture.db.lock().map_err(|_| anyhow::anyhow!("test_journal_poisoned"))?;
     work(&mut db)
 }
 
 /// Open turn `turn` of `actor` and record its docs, as `step_turn_started` does.
-fn start(fixture: &Fixture, turn: &str, actor: &str) -> Result<()> {
+pub(super) fn start(fixture: &Fixture, turn: &str, actor: &str) -> Result<()> {
     with(fixture, |db| {
         let tx = db.transaction()?;
         tx.execute("INSERT INTO turns(run,id,role,cause) VALUES(?,?,?,?)", params![RUN, turn, actor, fixture.cause])?;
@@ -60,7 +60,7 @@ fn start(fixture: &Fixture, turn: &str, actor: &str) -> Result<()> {
 }
 
 /// Bind the workspace target to `<fixture>/workspace` and write `rel` there.
-fn workspace_doc(fixture: &Fixture, rel: &str, body: &str) -> Result<()> {
+pub(super) fn workspace_doc(fixture: &Fixture, rel: &str, body: &str) -> Result<()> {
     let root = fixture.dir.join("workspace");
     std::fs::create_dir_all(root.join(rel).parent().context("doc_parent")?)?;
     std::fs::write(root.join(rel), body)?;
@@ -129,7 +129,7 @@ fn section(kind: &str, role: &str, rel: &str) -> Result<String> {
 
 /// The guide index section every core turn ends with (SYN-6628).
 fn guide_index_section() -> String {
-    format!("\n\n<guide_index role=\"core\" path=\"{}\">\n{}\n</guide_index>", crate::guides::INDEX_PATH, crate::guides::index().trim_end())
+    format!("\n\n<guide_index role=\"core\" path=\"{}\">\n{}\n</guide_index>", crate::guides::INDEX_PATH, crate::guides::index(&crate::pack_activation::offered_packs()).trim_end())
 }
 
 /// A side agent's playbook section: the `agent.playbook/<agent>` document, seeded from the pack.
@@ -196,9 +196,43 @@ async fn each_role_gets_its_doc_and_side_agents_their_playbook() -> Result<()> {
         )
     );
     assert_eq!(side.tool_choice, "none");
-    assert_eq!(side.max_output_tokens, 12_288);
+    assert_eq!(side.max_output_tokens, 32_768);
     let aliased = with(&fixture, |db| recorded(db, RUN, "t-side"))?;
     assert_eq!(aliased.iter().map(|doc| (doc.role.as_str(), doc.state.as_str())).collect::<Vec<_>>(), [("advisor", "used"); 2]);
+    Ok(())
+}
+
+/// A user's own side agent has no `[temper.roles.<agent>]` table: the prompt in its profile entry
+/// is what its turn is told, and the turn records that it came from the profile.
+#[tokio::test]
+async fn an_inline_prompt_reaches_the_agents_step_request() -> Result<()> {
+    let fixture = fixture("inline-prompt")?;
+    with(&fixture, |db| {
+        let mut agents = crate::profile_agents::defaults().map_err(|refusal| anyhow::anyhow!(refusal.code()))?;
+        let mut own = agents[0].clone();
+        own.name = "statistician".into();
+        own.prompt = PromptSource::Inline { text: "Compare matched trials.\n".into() };
+        agents.push(own);
+        let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+        crate::profile_agents::store::apply_configured(
+            db, RUN, &agents, &catalog, &crate::profile_agents::store::ChangeActor::User,
+        )?;
+        Ok(())
+    })?;
+    let side = first_request(&fixture, "t-own", "statistician").await?;
+    assert_eq!(side.role, "side");
+    assert_eq!(
+        side.instructions,
+        format!(
+            "{SIDE_STEP_INSTRUCTIONS}\n\n<playbook role=\"statistician\" path=\"profile.agents/statistician\">\nCompare matched trials.\n</playbook>"
+        )
+    );
+    let docs = with(&fixture, |db| recorded(db, RUN, "t-own"))?;
+    assert_eq!(docs[1].path.as_deref(), Some("profile.agents/statistician"));
+    assert_eq!((docs[1].state.as_str(), docs[1].revision), ("used", None));
+    // A shipped agent in the same set still reads its journal playbook.
+    let manager = first_request(&fixture, "t-manager", "manager").await?;
+    assert!(manager.instructions.contains("path=\"agent.playbook/manager\""));
     Ok(())
 }
 
@@ -277,11 +311,11 @@ fn the_workspace_doc_wins_over_the_pack() -> Result<()> {
     let fixture = fixture("order")?;
     workspace_doc(&fixture, "agents/core.md", "workspace core\n")?;
     let roots = with(&fixture, |db| DocRoots::of(db))?;
-    let DocLookup::Found { origin, body, .. } = roots.lookup(Some("agents/core.md"))? else {
+    let DocLookup::Found { origin, body, .. } = roots.lookup(Some("agents/core.md")).lookup else {
         anyhow::bail!("core doc must resolve");
     };
     assert_eq!((origin, body.as_str()), (DocOrigin::Workspace, "workspace core\n"));
-    assert!(matches!(roots.lookup(Some("agents/manager.md"))?, DocLookup::Found { origin: DocOrigin::Pack, .. }));
+    assert!(matches!(roots.lookup(Some("agents/manager.md")).lookup, DocLookup::Found { origin: DocOrigin::Pack, .. }));
     Ok(())
 }
 
@@ -322,14 +356,14 @@ fn shipped_docs_resolve_without_the_source_checkout() -> Result<()> {
     })?;
     let roots = with(&fixture, |db| DocRoots::of(db))?;
     for path in super::super::shipped_docs::paths() {
-        let DocLookup::Found { origin, body, .. } = roots.lookup(Some(path))? else {
+        let DocLookup::Found { origin, body, .. } = roots.lookup(Some(path)).lookup else {
             anyhow::bail!("shipped doc {path} must resolve without the checkout");
         };
         assert_eq!(origin, DocOrigin::Pack, "{path}");
         assert!(!body.trim().is_empty(), "{path}");
     }
     assert_eq!(
-        roots.lookup(Some("agents/absent.md"))?,
+        roots.lookup(Some("agents/absent.md")).lookup,
         DocLookup::Missing { path: Some("agents/absent.md".into()), reason: MissingReason::NotFound }
     );
     Ok(())
@@ -466,7 +500,7 @@ fn advisor_reads_shared_memory_index_and_shares_pin_with_core() -> Result<()> {
 
 /// SYN-6628 fixture: `$HOME` is `<fixture>/home`, the bound workspace `~/repo/pkg`. A file above
 /// `$HOME` (`<fixture>/AGENTS.md`) is outside the search and must never be read.
-fn agents_workspace(fixture: &Fixture) -> Result<PathBuf> {
+pub(super) fn agents_workspace(fixture: &Fixture) -> Result<PathBuf> {
     let home = fixture.dir.join("home");
     let workspace = home.join("repo/pkg");
     std::fs::create_dir_all(&workspace)?;
@@ -479,11 +513,11 @@ fn agents_workspace(fixture: &Fixture) -> Result<PathBuf> {
     Ok(workspace)
 }
 
-fn clear_agents_home() {
+pub(super) fn clear_agents_home() {
     crate::turn_context::agents_md::TEST_HOME.with(|root| *root.borrow_mut() = None);
 }
 
-fn agents_rows(fixture: &Fixture, turn: &str) -> Result<Vec<(String, String, String, String)>> {
+pub(super) fn agents_rows(fixture: &Fixture, turn: &str) -> Result<Vec<(String, String, String, String)>> {
     with(fixture, |db| {
         let mut statement = db.prepare(
             "SELECT role,path,origin,state FROM turn_context_docs WHERE run=?1 AND turn=?2 AND kind='agents_md' ORDER BY ord",

@@ -13,6 +13,8 @@ import sys
 import time
 import tomllib
 from enum import StrEnum
+from functools import partial
+from importlib.resources import files
 from pathlib import Path
 from secrets import randbits
 from threading import Thread
@@ -27,6 +29,7 @@ from synth_code_plugins._sdk.backend_environment import (
 )
 from synth_code_plugins._sdk.backend_process import BackendRefused
 from synth_code_plugins._sdk.contracts import ContractError
+from synth_code_plugins._sdk.manifest import load_manifest
 from synth_code_plugins._sdk.public_adapter import owner
 
 from . import craftax_host, plugin_commands
@@ -34,6 +37,7 @@ from .client import Client, Rejected
 from .edition import Feature, feature_available
 from .history import events
 from .limits import LIMITS
+from .plugin_envs import plugins_root
 from .research_events import research_event
 
 __all__ = ["MountLiveness", "mount_liveness", "readback", "verify_dispatch"]
@@ -251,8 +255,7 @@ def _mount(client: Client, workspace: Path, arguments: dict, root: Path) -> dict
         )
     )
     scope = plugin_commands._scope(client, workspace, "hillclimb")
-    plugins = Path.home() / ".synth-code" / "plugins"
-    state = plugin_commands._state_directory(plugins, scope)
+    state = plugin_commands._state_directory(plugins_root(), scope)
     request = state / f"craftax-{request_sha256[:16]}.toml"
     if (not request.is_file() or request.is_symlink()) and not _stage_workspace_request(
         workspace, request, request_sha256
@@ -405,7 +408,7 @@ def resume_glyph_feeds(client: Client, workspace: Path) -> None:
                 if launch["effect"] == payload["effect"]:
                     confirmed[launch["run_id"]] = launch
 
-    plugins = Path.home() / ".synth-code" / "plugins"
+    plugins = plugins_root()
     for source, mounted in mounts.items():
         run_id = mounted["payload"]["producer_run"]
         if run_id not in confirmed:
@@ -544,10 +547,12 @@ def _observe_and_publish(
 
     request = _observer_request(dataset, source)
     algorithm = request.get("execution_override", {}).get("algorithm", "gepa")
-    ar_mode = {"autoresearch": "ar-single", "autoresearch-swarms": "ar-swarm"}.get(algorithm)
-    if ar_mode is not None:
-        module = "synth_code.temper_glyph"
-        options = ["--follow", "--mode", ar_mode]
+    declared = load_manifest(
+        files("synth_code_plugins.hillclimb").joinpath("plugin.toml").read_text(encoding="utf-8")
+    ).observers
+    observer_spec = next((row for row in declared if row.algorithm == algorithm), None)
+    if observer_spec is not None:
+        module, options = observer_spec.module, list(observer_spec.options)
     else:
         module = "synth_code.hillclimb_glyph"
         options = ["--hillclimb-cli", str(cli)]
@@ -628,7 +633,7 @@ def mount_liveness(snapshot: dict, producer_run: str) -> MountLiveness:
 
 def _revive_awaiting_mount(client: Client, mount: dict, operation: str) -> subprocess.Popen:
     workspace = Path(client.send("describe")["target"])
-    plugins = Path.home() / ".synth-code" / "plugins"
+    plugins = plugins_root()
     hillclimb = _hillclimb_executable()
     output = _retained(client.state, operation) / "glyph"
     if hillclimb is None or not output.is_dir():
@@ -757,7 +762,7 @@ def _deliver(
             )
         selected = None
         scope = None
-        plugins = Path.home() / ".synth-code" / "plugins"
+        plugins = plugins_root()
         if (pack, verb) == ("hillclimb", "launch"):
             scope = plugin_commands._state_directory(plugins, intent["scope"])
             selected = craftax_host.select(scope, workspace, args)
@@ -788,10 +793,11 @@ def _deliver(
                     if current_intent != intent or current_mount != mount:
                         raise BackendRefused("plugin_approval_invalid", "launch", "craftax_approval_changed")
 
-                launch = craftax_host.launch(
-                    selected, executable=executable, scope=scope, arguments=args, effect=effect,
+                start = partial(
+                    craftax_host.launch, selected, executable=executable, scope=scope, arguments=args, effect=effect,
                     run_id=mount["producer_run"], reconfirm=reconfirm,
                 )
+                launch = start()
             else:
                 launch = plugin_commands.run(
                     client,

@@ -24,40 +24,6 @@ enum VisualPanelKind: String, Codable, Equatable, CaseIterable, Sendable {
   }
 }
 
-enum VisualPanelTrust: String, Codable, Equatable, CaseIterable, Sendable {
-  case compiledOnly = "compiled_only"
-  case semanticallyVerified = "semantically_verified"
-  case provisionalUnderstanding = "provisional_understanding"
-  case timedCredit = "timed_credit"
-  case humanApproved = "human_approved"
-  case staleInvalidated = "stale_invalidated"
-
-  var badgeText: String {
-    switch self {
-    case .compiledOnly: return "COMPILED ONLY"
-    case .semanticallyVerified: return "VERIFIED"
-    case .provisionalUnderstanding: return "PROVISIONAL"
-    case .timedCredit: return "TIMED CREDIT"
-    case .humanApproved: return "APPROVED"
-    case .staleInvalidated: return "STALE · RE-CHECK"
-    }
-  }
-
-  var isInvalidatedOnTargetChange: Bool {
-    self == .humanApproved || self == .semanticallyVerified
-  }
-
-  @MainActor
-  var badgeTint: NSColor {
-    switch self {
-    case .compiledOnly: return Ink.color(0xf4c47a)
-    case .semanticallyVerified, .humanApproved: return Ink.mint
-    case .provisionalUnderstanding, .timedCredit: return Ink.lavender
-    case .staleInvalidated: return Ink.coral
-    }
-  }
-}
-
 enum VisualPanelVisibility: String, Codable, Equatable, Sendable {
   case visible
   case hiddenWarm = "hidden_warm"
@@ -95,7 +61,8 @@ struct VisualPanelDescriptor: Equatable, Sendable {
   var preferredSize: CGSize
   var privateContent = false
   var requestedBounds: PanelBounds?
-  fileprivate var dataPanel: NativeDataPanel?
+  var dataPanel: NativePanelContent?
+  var evidenceView: EvidenceContent?
 
   init(
     panelId: String,
@@ -337,6 +304,9 @@ enum InlinePanelIntent {
 @MainActor
 final class VisualPanelNavigationGuard: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
   var onControl: ((WKWebView, Any) -> Void)?
+  var onEnded: ((WKWebView) -> Void)?
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onEnded?(webView) }
 
   func userContentController(
     _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
@@ -883,61 +853,65 @@ final class SurfaceFrameView: NSView {
 
 // MARK: - Crash-Isolated Overlay Banner
 
+/// Says that a panel stopped, over what it last showed, with the one way on. What ended it is in the tooltip.
 @MainActor
 final class CrashOverlayBanner: NSView {
-  let heading = label("Crashed · Restart")
-  let detail = label("", secondary: true)
+  static let height: CGFloat = 44
+  static let words = "This panel stopped unexpectedly"
+  private let mark = NSImageView()
+  let heading = label(CrashOverlayBanner.words)
   let restartButton: Button
 
   override var isFlipped: Bool { true }
+  override var wantsUpdateLayer: Bool { true }
 
   init(onRestart: @escaping () -> Void) {
     restartButton = Button("Restart", onRestart)
     super.init(frame: .zero)
     wantsLayer = true
-    layer?.backgroundColor = Ink.color(0x1c1418, 0.92).cgColor
-    layer?.cornerRadius = 14
+    layer?.cornerRadius = 9
     layer?.cornerCurve = .continuous
     layer?.borderWidth = 1
-    layer?.borderColor = Ink.coral.withAlphaComponent(0.55).cgColor
-    heading.font = .systemFont(ofSize: 13, weight: .semibold)
-    heading.textColor = Ink.coral
-    detail.font = .systemFont(ofSize: 12)
-    detail.textColor = Ink.paper
-    detail.lineBreakMode = .byTruncatingTail
-    restartButton.controlSize = .small
-    restartButton.font = .systemFont(ofSize: 12, weight: .semibold)
-    restartButton.contentTintColor = Ink.paper
-    addSubview(heading)
-    addSubview(detail)
-    addSubview(restartButton)
+    mark.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+    mark.contentTintColor = StateTone.err.color
+    heading.font = .systemFont(ofSize: 13, weight: .medium)
+    heading.textColor = WorkspaceType.body
+    heading.lineBreakMode = .byTruncatingTail
+    restartButton.controlSize = .regular
+    restartButton.font = .systemFont(ofSize: 13)
+    for view in [mark, heading, restartButton] { addSubview(view) }
     isHidden = true
   }
 
   required init?(coder: NSCoder) { nil }
 
+  override func updateLayer() {
+    layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+    layer?.borderColor = NSColor.separatorColor.cgColor
+  }
+
   func show(reason: String) {
-    heading.stringValue = "Crashed · Restart"
-    detail.stringValue = reason
-    detail.toolTip = reason
+    toolTip = reason
+    heading.toolTip = reason
     isHidden = false
     needsLayout = true
   }
 
   func dismiss() {
     isHidden = true
-    detail.stringValue = ""
+    toolTip = nil
+    heading.toolTip = nil
   }
 
   override func layout() {
     super.layout()
-    let pad: CGFloat = 14
-    let buttonWidth: CGFloat = 78
-    let textWidth = max(40, bounds.width - pad * 3 - buttonWidth)
-    heading.frame = NSRect(x: pad, y: 12, width: textWidth, height: 18)
-    detail.frame = NSRect(x: pad, y: 32, width: textWidth, height: 16)
-    restartButton.frame = NSRect(
-      x: max(pad, bounds.width - pad - buttonWidth), y: 16, width: buttonWidth, height: 26)
+    let pad: CGFloat = 12, button = ceil(restartButton.intrinsicContentSize.width)
+    mark.frame = NSRect(x: pad, y: (bounds.height - 16) / 2, width: 16, height: 16)
+    restartButton.frame = NSRect(x: bounds.width - pad - button, y: (bounds.height - 24) / 2, width: button, height: 24)
+    let start = mark.frame.maxX + 8
+    heading.frame = NSRect(
+      x: start, y: (bounds.height - 17) / 2, width: max(0, restartButton.frame.minX - 8 - start), height: 17)
   }
 }
 
@@ -1029,7 +1003,12 @@ private final class PanelBrowser: WKWebView {
 @MainActor
 final class VisualPanelWindow: NSObject, NSWindowDelegate {
   private final class ShellView: NSView {
+    var onAppearance: (() -> Void)?
     override var isFlipped: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      onAppearance?()
+    }
   }
 
   static let cornerRadius: CGFloat = 23
@@ -1038,6 +1017,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   let window: UtilityWindow
   private(set) var state: VisualPanelState
   private(set) var isRetired = false
+  private var confirmed = true
 
   // Host-owned chrome (unspoofable provenance bar)
   private let backdrop: NSVisualEffectView
@@ -1053,6 +1033,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   let ownerRoleLabel = label("", secondary: true)
   let kindBadge = label("", secondary: true)
   let trustBadge = label("", secondary: true)
+  let standingMark = PanelStandingMark()
   private(set) lazy var arrangeButton = makeHeaderButton("Layout") { [weak self] in self?.layoutMenu() }
   private(set) lazy var dockButton = makeHeaderButton("Dock") { [weak self] in self?.toggleDock() }
   private(set) lazy var hideButton = makeHeaderButton("Hide") { [weak self] in self?.hideWarm() }
@@ -1062,7 +1043,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   private let contentContainer = ShellView()
   private let policyNotice = label("", secondary: true)
   let navigationGuard = VisualPanelNavigationGuard()
-  private var dataHost: NSHostingView<PanelReport>?
+  private var dataHost: PanelReportHost?
+  private var evidenceHost: EvidenceReportHost?
   private(set) var webView: WKWebView?
   private(set) var surfaceView: SurfaceFrameView?
   private var spv1Reader: SurfaceFrameFetcher?
@@ -1071,6 +1053,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   var framePollInterval: TimeInterval = 1.0 / 30.0
   private var terminalScroll: NSScrollView?
   private var terminalField: NSTextField?
+  private static let terminalMargin = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
   private(set) lazy var crashBanner = CrashOverlayBanner { [weak self] in
     guard let self else { return }
     self.onRestart?(self.state.descriptor.panelId)
@@ -1082,12 +1065,18 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   private var followsPill = false
   private weak var lastAnchor: NSWindow?
   private var settingFrame = false
-  private var userMoving = false
+  private(set) lazy var drag = WindowDrag { [weak self] in self?.rememberPosition() }
   var onDockChanged: ((String, Bool) -> Void)?
   var onContentIntent: ((String, String) -> Void)?
+  var onBlockCall: ((String, String) throws -> Void)?
+  /// The message box of the session that owns this panel, when there is one.
+  var messageBox: ((String) -> MessagePlacement)? {
+    didSet { dataHost?.model.messageBox = messageBox }
+  }
   var onHideWarm: ((String) -> Void)?
   var onRetire: ((String) -> Void)?
   var onRestart: ((String) -> Void)?
+  var onCrash: ((String) -> Void)?
 
   var panelId: String { state.descriptor.panelId }
   var isVisible: Bool { state.visibility == .visible && !isRetired }
@@ -1101,12 +1090,13 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   }
 
   var nativeDataRows: [NativeDataRowSummary] {
-    state.descriptor.dataPanel?.rows.map {
+    state.descriptor.dataPanel?.drawn.map {
       NativeDataRowSummary(label: $0.label, value: $0.value, failed: $0.failed)
     } ?? []
   }
 
   var hasNativeDataHost: Bool { dataHost != nil }
+  var blockModel: BlockPanelModel? { dataHost?.model }
   var headerFrame: NSRect { header.frame }
   var contentFrame: NSRect { contentContainer.frame }
 
@@ -1129,8 +1119,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     backdrop.state = .active
     backdrop.blendingMode = .behindWindow
     backdrop.wantsLayer = true
-    backdrop.layer?.cornerRadius = Self.cornerRadius
-    backdrop.layer?.cornerCurve = .continuous
+    backdrop.round(Self.cornerRadius)
     backdrop.layer?.masksToBounds = true
     backdrop.layer?.borderWidth = 0.85
     backdrop.layer?.borderColor = Ink.color(0xffffff, Ink.contrast ? 0.65 : 0.15).cgColor
@@ -1172,6 +1161,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     shell.addSubview(grip, positioned: .above, relativeTo: contentContainer)
 
     window.escape = { [weak self] in self?.hideWarm() }
+    shell.onAppearance = { [weak self] in self?.styleHeader() }
 
     configureContentHost(for: descriptor)
     refreshHeader()
@@ -1181,7 +1171,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   private func makeHeaderButton(_ title: String, action: @escaping () -> Void) -> Button {
     let button = Button(title, action)
     button.isBordered = false
-    button.font = .systemFont(ofSize: 11.5, weight: .medium)
+    button.font = .systemFont(ofSize: 11, weight: .medium)
     button.contentTintColor = Ink.lavender
     button.wantsLayer = true
     button.layer?.cornerRadius = 6
@@ -1195,22 +1185,22 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     divider.wantsLayer = true
     divider.layer?.backgroundColor = Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.1).cgColor
 
-    titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+    titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
     titleLabel.textColor = Ink.paper
     titleLabel.lineBreakMode = .byTruncatingTail
 
-    ownerRoleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+    ownerRoleLabel.font = .systemFont(ofSize: 11, weight: .regular)
     ownerRoleLabel.textColor = Ink.muted
     ownerRoleLabel.lineBreakMode = .byTruncatingTail
 
-    kindBadge.font = .systemFont(ofSize: 10, weight: .semibold)
+    kindBadge.font = .systemFont(ofSize: 11, weight: .semibold)
     kindBadge.textColor = Ink.lavender
     kindBadge.alignment = .center
     kindBadge.wantsLayer = true
     kindBadge.layer?.cornerRadius = 5
     kindBadge.layer?.backgroundColor = Ink.color(0xffffff, 0.08).cgColor
 
-    trustBadge.font = .monospacedSystemFont(ofSize: 9.5, weight: .bold)
+    trustBadge.font = .systemFont(ofSize: 11, weight: .medium)
     trustBadge.alignment = .center
     trustBadge.wantsLayer = true
     trustBadge.layer?.cornerRadius = 5
@@ -1223,11 +1213,11 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     dockButton.toolTip = "Dock or undock panel"
     hideButton.toolTip = "Hide panel (keeps warm · Esc)"
     retireButton.toolTip = "Close and retire panel"
-    retireButton.setAccessibilityLabel("Retire panel")
+    retireButton.setAccessibilityLabel("Close panel")
     retireButton.contentTintColor = Ink.coral
 
     for view: NSView in [
-      titleLabel, ownerRoleLabel, kindBadge, trustBadge, arrangeButton, dockButton, hideButton, retireButton,
+      titleLabel, ownerRoleLabel, kindBadge, trustBadge, standingMark, arrangeButton, dockButton, hideButton, retireButton,
     ] {
       header.addSubview(view)
     }
@@ -1241,13 +1231,27 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       return
     }
     policyNotice.isHidden = true
-    if let data = descriptor.dataPanel {
-      let report = PanelReport(data: data)
-      if let host = dataHost {
-        host.rootView = report
+    if let evidence = descriptor.evidenceView {
+      if let host = evidenceHost {
+        host.show(evidence)
       } else {
-        let host = NSHostingView(rootView: report)
-        host.sizingOptions = []
+        let host = EvidenceReportHost(evidence)
+        host.frame = contentContainer.bounds
+        contentContainer.addSubview(host, positioned: .below, relativeTo: policyNotice)
+        evidenceHost = host
+      }
+      return
+    }
+    if let data = descriptor.dataPanel {
+      if let host = dataHost {
+        host.model.show(data)
+      } else {
+        let model = BlockPanelModel(data) { [weak self] detail in
+          guard let self, let send = self.onBlockCall else { throw BlockCallRefusal.notConnected }
+          try send(self.panelId, detail)
+        }
+        model.messageBox = messageBox
+        let host = PanelReportHost(model: model)
         host.frame = contentContainer.bounds
         contentContainer.addSubview(host, positioned: .below, relativeTo: policyNotice)
         dataHost = host
@@ -1268,7 +1272,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       configureSPV1Reader(for: descriptor)
     case .terminal:
       ensureTerminalView()
-      terminalField?.stringValue = descriptor.terminalText ?? ""
+      changeTerminal { _, field in field.stringValue = descriptor.terminalText ?? "" }
     }
   }
 
@@ -1283,6 +1287,10 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
         let detail = InlinePanelIntent.detail(body, panel: self.state.descriptor)
       else { return }
       self.onContentIntent?(self.panelId, detail)
+    }
+    navigationGuard.onEnded = { [weak self] web in
+      guard let self, self.webView === web else { return }
+      self.onCrash?(self.panelId)
     }
     let view = PanelBrowser(frame: contentContainer.bounds, configuration: config)
     view.navigationDelegate = navigationGuard
@@ -1389,6 +1397,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
     scroll.scrollerStyle = .overlay
+    scroll.automaticallyAdjustsContentInsets = false
+    scroll.contentInsets = Self.terminalMargin
     let field = NSTextField(wrappingLabelWithString: "")
     field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     field.textColor = Ink.paper
@@ -1397,6 +1407,21 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     contentContainer.addSubview(scroll, positioned: .below, relativeTo: policyNotice)
     terminalScroll = scroll
     terminalField = field
+  }
+
+  /// The text is as tall as its lines. The newest line stays in view until the person scrolls up.
+  private func changeTerminal(_ change: (NSScrollView, NSTextField) -> Void) {
+    guard let scroll = terminalScroll, let field = terminalField else { return }
+    let clip = scroll.contentView
+    let following = clip.bounds.maxY >= field.frame.maxY
+    change(scroll, field)
+    let margin = Self.terminalMargin
+    let width = max(0, scroll.bounds.width - margin.left - margin.right)
+    let lines = field.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude)).height
+    field.frame = NSRect(x: 0, y: 0, width: width, height: lines)
+    guard following else { return }
+    clip.scroll(to: NSPoint(x: -margin.left, y: max(-margin.top, lines + margin.bottom - scroll.bounds.height)))
+    scroll.reflectScrolledClipView(clip)
   }
 
   private func loadWebContent(_ descriptor: VisualPanelDescriptor) {
@@ -1446,42 +1471,63 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
 
   private var isDocumentPanel: Bool {
     let descriptor = state.descriptor
-    return isInlinePanel || (descriptor.kind == .localApp && descriptor.url != nil)
-      || (descriptor.kind == .glyph && descriptor.url == nil
-        && descriptor.inlineHTML?.hasPrefix("<!--synth-measurements-->") == true)
+    return isInlinePanel || descriptor.evidenceView != nil
+      || (descriptor.kind == .localApp && descriptor.url != nil)
+      || isMeasurementPage
+  }
+
+  private var isMeasurementPage: Bool {
+    let descriptor = state.descriptor
+    return descriptor.kind == .glyph && descriptor.url == nil
+      && descriptor.inlineHTML?.hasPrefix("<!--synth-measurements-->") == true
   }
 
   private var provenance: String {
     let descriptor = state.descriptor
-    return [descriptor.kind.label, descriptor.ownerRole].filter { !$0.isEmpty }.joined(separator: " · ")
+    return [descriptor.kind.label, PanelOwner.name(descriptor.ownerRole), descriptor.trust.label]
+      .compactMap { $0 }.joined(separator: " · ")
   }
 
+  /// The app draws these itself or gives their page both looks. Another web page brings its own white paper.
+  private var hasAppLook: Bool {
+    state.descriptor.evidenceView != nil || state.descriptor.dataPanel != nil || isMeasurementPage
+  }
+
+  /// Nil: the look of the app, or of the pane that holds the panel.
+  private var look: NSAppearance? { hasAppLook ? nil : NSAppearance(named: .darkAqua) }
+
+  private var isDark: Bool { shell.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
   private func headerTint(_ trust: VisualPanelTrust) -> NSColor {
-    guard isDocumentPanel else { return trust.badgeTint }
+    guard isDocumentPanel, !(hasAppLook && isDark) else { return trust.badgeTint }
     switch trust {
     case .compiledOnly: return Ink.color(0x815311)
     case .semanticallyVerified, .humanApproved: return Ink.color(0x14604f)
     case .provisionalUnderstanding, .timedCredit: return Ink.color(0x524c80)
-    case .staleInvalidated: return Ink.color(0xa12e24)
+    case .staleInvalidated: return Ink.color(0x925611)
     }
   }
 
   // The host always paints trust and the window controls outside the web view.
   private func styleHeader() {
-    let paper = isDocumentPanel
+    let paper = isDocumentPanel, native = hasAppLook
+    if window.appearance != look { window.appearance = look }
+    if isEmbedded, backdrop.appearance != look { backdrop.appearance = look }
     grip.onPaper = paper
-    let controls = Ink.color(Ink.contrast ? 0x171916 : 0x555955)
-    header.appearance = NSAppearance(named: paper ? .aqua : .darkAqua)
-    header.layer?.backgroundColor = (paper ? NSColor.white : Ink.color(0x1f1f24, 0.72)).cgColor
-    divider.layer?.backgroundColor = (paper
-      ? Ink.color(Ink.contrast ? 0x787a76 : 0xe9e9e6)
-      : Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.1)).cgColor
-    titleLabel.textColor = paper ? Ink.color(0x222421) : Ink.paper
+    let controls = native ? WorkspaceType.sidebar : Ink.color(Ink.contrast ? 0x171916 : 0x555955)
+    header.appearance = native ? nil : NSAppearance(named: paper ? .aqua : .darkAqua)
+    crashBanner.appearance = header.appearance
+    shell.effectiveAppearance.performAsCurrentDrawingAppearance {
+      header.layer?.backgroundColor = (native ? .textBackgroundColor : paper ? NSColor.white : Ink.color(0x1f1f24, 0.72)).cgColor
+      divider.layer?.backgroundColor = (native ? .separatorColor : paper
+        ? Ink.color(Ink.contrast ? 0x787a76 : 0xe9e9e6)
+        : Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.1)).cgColor
+    }
+    titleLabel.textColor = native ? WorkspaceType.body : paper ? Ink.color(0x222421) : Ink.paper
     titleLabel.toolTip = [state.descriptor.title, provenance].joined(separator: " · ")
     titleLabel.setAccessibilityHelp(provenance)
     ownerRoleLabel.isHidden = paper
-    trustBadge.font = paper ? .systemFont(ofSize: 10, weight: .medium)
-      : .monospacedSystemFont(ofSize: 9.5, weight: .bold)
+    trustBadge.font = .systemFont(ofSize: 11, weight: .medium)
     trustBadge.layer?.borderWidth = paper ? 0 : 0.75
     let tint = headerTint(state.descriptor.trust)
     trustBadge.textColor = tint
@@ -1489,7 +1535,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     trustBadge.layer?.borderColor = tint.withAlphaComponent(0.45).cgColor
     for button in [hideButton, retireButton, arrangeButton, dockButton] {
       button.layer?.backgroundColor = Ink.color(0xffffff, paper ? 0 : 0.07).cgColor
-      button.contentTintColor = paper ? controls : (button === retireButton ? Ink.coral : Ink.lavender)
+      button.contentTintColor = paper ? controls : Ink.lavender
       if !paper { button.imagePosition = .noImage }
     }
     if paper {
@@ -1499,16 +1545,36 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func refreshHeader(confirmed: Bool) {
+    self.confirmed = confirmed
+    refreshHeader()
+  }
+
   func refreshHeader() {
     let descriptor = state.descriptor
     window.title = descriptor.title
     titleLabel.stringValue = descriptor.title
-    ownerRoleLabel.stringValue = descriptor.ownerRole.isEmpty ? "" : "· \(descriptor.ownerRole)"
+    ownerRoleLabel.stringValue = PanelOwner.name(descriptor.ownerRole).map { "· \($0)" } ?? ""
     kindBadge.stringValue = descriptor.kind.label
-    let trust = descriptor.trust
-    trustBadge.stringValue = isInlinePanel && trust == .compiledOnly ? "Compiled only" : trust.badgeText
-    trustBadge.toolTip = trust.badgeText
-    trustBadge.setAccessibilityLabel(trust.badgeText)
+    trustBadge.stringValue = descriptor.trust.label
+    trustBadge.toolTip = descriptor.trust.help
+    trustBadge.setAccessibilityLabel(descriptor.trust.help)
+    switch PanelHeaderMark(
+      trust: descriptor.trust, state: confirmed ? descriptor.dataPanel?.state : descriptor.dataPanel?.state?.lastReported, evidence: descriptor.evidenceView
+    ) {
+    case .none:
+      trustBadge.isHidden = true
+      standingMark.show(nil)
+    case .trust:
+      trustBadge.isHidden = false
+      standingMark.show(nil)
+    case .standing(let state):
+      trustBadge.isHidden = true
+      standingMark.show(state)
+    case .evidence(let content):
+      trustBadge.isHidden = true
+      standingMark.show(content)
+    }
     dockButton.title = isEmbedded ? "Float" : state.docked ? "Undock" : "Dock"
     dockButton.toolTip = isEmbedded ? "Open as a floating panel" : "Dock or undock panel"
     dockButton.setAccessibilityLabel(dockButton.title)
@@ -1527,8 +1593,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     header.frame = NSRect(x: 0, y: 0, width: width, height: Self.headerHeight)
     divider.frame = NSRect(x: 0, y: Self.headerHeight, width: width, height: 1)
 
-    let btnY: CGFloat = 9
-    let btnH: CGFloat = 22
+    let btnY: CGFloat = 8
+    let btnH: CGFloat = 24
     let retireW: CGFloat = 24
     hideButton.isHidden = isInlinePanel && !isEmbedded
     let hideW: CGFloat = hideButton.isHidden ? 0 : 44
@@ -1546,15 +1612,18 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     arrangeButton.frame = NSRect(x: edge - 6 - layoutW, y: btnY, width: layoutW, height: btnH)
 
     arrangeButton.isHidden = isEmbedded
-    let trustW = min(132, max(72, ceil(trustBadge.intrinsicContentSize.width) + 14))
-    let badgeEdge = isEmbedded ? dockButton.frame.minX : arrangeButton.frame.minX
-    trustBadge.frame = NSRect(x: badgeEdge - 8 - trustW, y: 11, width: trustW, height: 18)
+    let mark: NSView? = !trustBadge.isHidden ? trustBadge : standingMark.isHidden ? nil : standingMark
+    let markW = trustBadge.isHidden ? standingMark.width
+      : min(132, max(44, ceil(trustBadge.intrinsicContentSize.width) + 14))
+    let controlsEdge = isEmbedded ? dockButton.frame.minX : arrangeButton.frame.minX
+    let markEdge = mark == nil ? controlsEdge : controlsEdge - 8 - markW
+    mark?.frame = NSRect(x: markEdge, y: 11, width: markW, height: 18)
 
     let kindW = min(74, max(48, ceil(kindBadge.intrinsicContentSize.width) + 12))
-    kindBadge.frame = NSRect(x: trustBadge.frame.minX - 6 - kindW, y: 11, width: kindW, height: 18)
+    kindBadge.frame = NSRect(x: markEdge - 6 - kindW, y: 11, width: kindW, height: 18)
 
     kindBadge.isHidden = isDocumentPanel || width < 408
-    let leftLimit = max(0, (kindBadge.isHidden ? trustBadge : kindBadge).frame.minX - 20)
+    let leftLimit = max(0, (kindBadge.isHidden ? markEdge : kindBadge.frame.minX) - 20)
     let roleW = compact || ownerRoleLabel.stringValue.isEmpty
       ? 0 : min(leftLimit * 0.4, ceil(ownerRoleLabel.intrinsicContentSize.width) + 4)
     let available = max(0, leftLimit - roleW - (roleW > 0 ? 6 : 0))
@@ -1562,8 +1631,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     let cellWidth = titleLabel.cell?.cellSize.width ?? titleLabel.intrinsicContentSize.width
     let titleW = isDocumentPanel ? min(available, ceil(cellWidth) + 12) : available
     titleLabel.frame = NSRect(x: 14, y: 11, width: titleW, height: 18)
-    if isDocumentPanel {
-      trustBadge.frame.origin.x = min(trustBadge.frame.minX, titleLabel.frame.maxX + 1)
+    if isDocumentPanel, let mark {
+      mark.frame.origin.x = min(mark.frame.minX, titleLabel.frame.maxX + 1)
     }
     ownerRoleLabel.frame = NSRect(x: titleLabel.frame.maxX + 6, y: 12, width: roleW, height: 16)
 
@@ -1572,13 +1641,13 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     contentContainer.frame = NSRect(x: 0, y: bodyY, width: width, height: bodyH)
     grip.frame = NSRect(x: width - 31, y: height - 31, width: 28, height: 28)
     dataHost?.frame = contentContainer.bounds
+    evidenceHost?.frame = contentContainer.bounds
     webView?.frame = contentContainer.bounds
     surfaceView?.frame = contentContainer.bounds
-    terminalScroll?.frame = contentContainer.bounds
-    terminalField?.frame = NSRect(x: 12, y: 10, width: max(0, width - 24), height: max(0, bodyH - 20))
+    changeTerminal { scroll, _ in scroll.frame = contentContainer.bounds }
     policyNotice.frame = NSRect(
       x: 20, y: max(16, bodyH / 2 - 28), width: max(40, width - 40), height: 56)
-    crashBanner.frame = NSRect(x: 14, y: 14, width: max(120, width - 28), height: 60)
+    crashBanner.frame = NSRect(x: 12, y: 12, width: max(120, width - 24), height: CrashOverlayBanner.height)
   }
 
   /// Computes a clamped `PanelLayout` placing the panel cleanly beside or below the pill.
@@ -1706,13 +1775,11 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   }
 
   func windowWillMove(_ notification: Notification) {
-    userMoving = !settingFrame
+    if !settingFrame { drag.began() }
   }
 
   func windowDidMove(_ notification: Notification) {
-    guard userMoving, !settingFrame, !window.inLiveResize else { return }
-    userMoving = false
-    rememberPosition()
+    if !settingFrame, !window.inLiveResize { drag.stepped() }
   }
 
   func windowDidResize(_ notification: Notification) {
@@ -1733,9 +1800,9 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
 
   func place(
     beside pill: NSWindow?, area explicitArea: NSRect? = nil, display explicitDisplay: String? = nil,
-    slotIndex: Int = 0
+    slotIndex: Int = 0, others: [NSRect] = []
   ) {
-    guard !isEmbedded, !window.inLiveResize, !grip.dragging else { return }
+    guard !isEmbedded, !window.inLiveResize, !grip.dragging, !drag.isMoving else { return }
     lastAnchor = pill
     let placedScreen = detached.flatMap { layout in
       NSScreen.screens.first { $0.stableName == layout.display }
@@ -1751,7 +1818,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     if !followsPill, let requested = state.descriptor.requestedBounds?.layout(
       in: area, display: display, minimum: window.minSize)
     {
-      setLayout(requested)
+      setLayout(requested.clear(of: pill?.frame, others: others, title: Self.headerHeight))
       return
     }
     let preferred = NSSize(
@@ -1761,7 +1828,24 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       let layout = Self.computeLayout(
         beside: pill?.frame, preferred: preferred, area: area, display: display, slotIndex: slotIndex)
     else { return }
-    setLayout(layout)
+    setLayout(layout.clear(of: pill?.frame, others: others, title: Self.headerHeight))
+  }
+
+  /// True where the person chose the place, or holds the panel now.
+  var placedByPerson: Bool { detached != nil || window.inLiveResize || grip.dragging || drag.isMoving }
+
+  /// The size the session asked for, on a display of this AREA.
+  func wantedSize(in area: NSRect) -> NSSize {
+    if let asked = state.descriptor.requestedBounds?.layout(in: area, display: "", minimum: window.minSize) {
+      return asked.frame.size
+    }
+    return NSSize(
+      width: max(320, state.descriptor.preferredSize.width), height: max(220, state.descriptor.preferredSize.height))
+  }
+
+  func stand(at frame: NSRect, beside anchor: NSWindow, area: NSRect, display: String) {
+    lastAnchor = anchor
+    setLayout(.standing(at: frame, in: area, display: display))
   }
 
   func clampToDisplay(area: NSRect, display: String) {
@@ -1789,8 +1873,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     if workspacePane == nil {
       window.contentView = nil
       workspacePane = pane
-      backdrop.appearance = window.appearance
-      backdrop.layer?.cornerRadius = 0
+      backdrop.appearance = look
+      backdrop.round(0)
       backdrop.layer?.borderWidth = 0
       header.draggable = false
       grip.isHidden = true
@@ -1810,7 +1894,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     onLeaveWorkspace = nil
     workspacePane = nil
     backdrop.removeFromSuperview()
-    backdrop.layer?.cornerRadius = Self.cornerRadius
+    backdrop.round(Self.cornerRadius)
     backdrop.layer?.borderWidth = 0.85
     header.draggable = true
     grip.isHidden = false
@@ -1831,13 +1915,14 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     area: NSRect? = nil,
     display: String? = nil,
     slotIndex: Int = 0,
+    others: [NSRect] = [],
     orderWindow: Bool = true,
     userInitiated: Bool = false
   ) {
     guard !isRetired else { return }
     state.visibility = .visible
     state.unreadActivity = false
-    place(beside: pill, area: area, display: display, slotIndex: slotIndex)
+    place(beside: pill, area: area, display: display, slotIndex: slotIndex, others: others)
     if orderWindow && !isEmbedded {
       if userInitiated {
         window.orderFrontRegardless()
@@ -1962,6 +2047,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       descriptor.kind != state.descriptor.kind
       || descriptor.usesSPV1Surface != state.descriptor.usesSPV1Surface
       || (descriptor.dataPanel == nil) != (state.descriptor.dataPanel == nil)
+      || (descriptor.evidenceView == nil) != (state.descriptor.evidenceView == nil)
     let credentialChanged = descriptor.privateContent != state.descriptor.privateContent
       || (state.descriptor.privateContent && descriptor.nonce != state.descriptor.nonce)
     let contentChanged =
@@ -1969,6 +2055,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       || descriptor.evidence?.targetSha256 != state.descriptor.evidence?.targetSha256
       || descriptor.nonce != state.descriptor.nonce
       || descriptor.dataPanel != state.descriptor.dataPanel
+      || descriptor.evidenceView != state.descriptor.evidenceView
       || descriptor.inlineHTML != state.descriptor.inlineHTML
       || descriptor.terminalText != state.descriptor.terminalText
       || descriptor.shmPath != state.descriptor.shmPath
@@ -2043,6 +2130,8 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     navigationGuard.allowInlineAboutBlank = false
     dataHost?.removeFromSuperview()
     dataHost = nil
+    evidenceHost?.removeFromSuperview()
+    evidenceHost = nil
     if let web = webView {
       web.configuration.userContentController.removeScriptMessageHandler(
         forName: InlinePanelIntent.name, contentWorld: InlinePanelIntent.world)
@@ -2122,7 +2211,7 @@ struct VisualPanelScreenshotIndex: Codable, Equatable, Sendable {
   }
 }
 
-private enum VisualPanelFileIO {
+enum VisualPanelFileIO {
   static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
   static func hasValidPNGSignature(_ data: Data) -> Bool {
@@ -2301,7 +2390,7 @@ struct VisualPanelSyncSummary: Equatable, Sendable {
   let staleIds: [String]
 }
 
-private enum MacPillJSONValue: Decodable, Equatable, Sendable {
+enum MacPillJSONValue: Decodable, Equatable, Sendable {
   case string(String)
   case int(Int)
   case double(Double)
@@ -2351,186 +2440,6 @@ private enum MacPillJSONValue: Decodable, Equatable, Sendable {
   }
 }
 
-// Structured owner data never needs a WebKit navigation or a script bridge.
-private struct NativeDataPanel: Equatable, Sendable {
-  enum Style: String { case bars, metrics, table }
-  struct Row: Equatable, Sendable {
-    let label: String
-    let value: String
-    let number: Double?
-    let failed: Bool
-  }
-  let style: Style
-  let subtitle: String
-  let rows: [Row]
-  let scale: Double
-
-  private static let failedStatuses: Set<String> = [
-    "failed", "errored", "error", "timeout", "timed_out",
-    "cancelled", "canceled", "unscored", "refused",
-  ]
-
-  private static func failedSummary(
-    rawString: String?,
-    errorText: String?,
-    exitCode: Double?,
-    rawStatus: String
-  ) -> String {
-    if let value = rawString, !value.isEmpty, value.utf8.count <= 160 {
-      return value
-    }
-    if let err = errorText, !err.isEmpty {
-      let combined = "Failed · \(err)"
-      if combined.utf8.count <= 160 { return combined }
-      return String(combined.prefix(157)) + "…"
-    }
-    if let code = exitCode, code.isFinite, code != 0 {
-      return "Failed (exit \(Int64(code.rounded())))"
-    }
-    if !rawStatus.isEmpty {
-      return rawStatus.replacingOccurrences(of: "_", with: " ").capitalized
-    }
-    return "Failed"
-  }
-
-  init?(_ payload: [String: MacPillJSONValue]?) {
-    guard payload?["managed_by"]?.stringValue == "core_swift",
-      case .object(let data) = payload?["native_panel"],
-      let style = Style(rawValue: data["style"]?.stringValue ?? ""),
-      let subtitle = data["subtitle"]?.stringValue, subtitle.utf8.count <= 160,
-      let unit = data["unit"]?.stringValue, unit.utf8.count <= 16,
-      case .array(let items) = data["rows"], (1...24).contains(items.count) else { return nil }
-    let suffix = ["", "%", "°"].contains(unit) ? unit : " " + unit
-    var rows: [Row] = []
-    for item in items {
-      guard case .object(let fields) = item, let label = fields["label"]?.stringValue,
-        !label.isEmpty, label.utf8.count <= 80 else { return nil }
-      let rawStatus = (
-        fields["status"]?.stringValue
-        ?? fields["outcome"]?.stringValue
-        ?? fields["measurement"]?.stringValue
-        ?? fields["grade_kind"]?.stringValue
-        ?? ""
-      ).lowercased()
-      let exitCode = fields["exit_status"]?.doubleValue ?? fields["exit_code"]?.doubleValue
-      let hasFailedExit = exitCode.map { $0.isFinite && $0 != 0 } ?? false
-      let rawString = fields["value"]?.stringValue
-      let stringIndicatesFailure = rawString.map { value in
-        let lower = value.lowercased()
-        return lower.hasPrefix("fail") || lower.hasPrefix("err")
-          || lower.hasPrefix("exit ") || lower.hasPrefix("timeout")
-          || lower.hasPrefix("timed out") || lower == "unscored"
-      } ?? false
-      let isFailed =
-        Self.failedStatuses.contains(rawStatus)
-        || hasFailedExit
-        || (fields["failed"]?.boolValue == true)
-        || stringIndicatesFailure
-      let number = fields["value"]?.doubleValue
-      if let n = number, n.isFinite, abs(n) <= 1e15 {
-        let invalidBarNumber = style == .bars && (n < 0 || (unit == "%" && n > 100))
-        if invalidBarNumber && !isFailed { return nil }
-        let text = n.rounded() == n ? String(Int64(n)) : String(n)
-        if isFailed {
-          let badge = Self.failedSummary(
-            rawString: nil,
-            errorText: fields["error"]?.stringValue,
-            exitCode: exitCode,
-            rawStatus: rawStatus)
-          rows.append(
-            Row(
-              label: label,
-              value: "\(text)\(suffix) · \(badge)",
-              number: invalidBarNumber ? nil : n,
-              failed: true))
-        } else {
-          rows.append(Row(label: label, value: text + suffix, number: n, failed: false))
-        }
-      } else if isFailed {
-        let text = Self.failedSummary(
-          rawString: rawString,
-          errorText: fields["error"]?.stringValue,
-          exitCode: exitCode,
-          rawStatus: rawStatus)
-        rows.append(Row(label: label, value: text, number: nil, failed: true))
-      } else if style != .bars, let value = rawString, value.utf8.count <= 160 {
-        rows.append(Row(label: label, value: value + suffix, number: nil, failed: false))
-      } else {
-        return nil
-      }
-    }
-    self.style = style
-    self.subtitle = subtitle
-    self.rows = rows
-    let peak = rows.compactMap(\.number).max() ?? 0
-    self.scale = unit == "%" ? 100 : (peak > 0 ? peak : 1)
-  }
-}
-
-private struct PanelReport: SwiftUI.View {
-  let data: NativeDataPanel
-
-  var body: some SwiftUI.View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 16) {
-        if !data.subtitle.isEmpty {
-          Text(verbatim: data.subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
-        }
-        if data.style == .metrics {
-          LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 18)], spacing: 20) {
-            ForEach(data.rows.indices, id: \.self) { index in
-              let row = data.rows[index]
-              VStack(alignment: .leading, spacing: 6) {
-                Divider()
-                Text(verbatim: row.label).font(.system(size: 13)).foregroundStyle(.secondary)
-                Text(verbatim: row.value)
-                  .font(.system(size: 24, weight: .semibold))
-                  .monospacedDigit()
-                  .foregroundStyle(row.failed ? Color.red : Color.primary)
-              }.accessibilityElement(children: .combine)
-            }
-          }
-        } else {
-          ForEach(data.rows.indices, id: \.self) { index in
-            let row = data.rows[index]
-            VStack(spacing: 8) {
-              HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(verbatim: row.label)
-                Spacer(minLength: 0)
-                Text(verbatim: row.value)
-                  .fontWeight(.semibold)
-                  .monospacedDigit()
-                  .multilineTextAlignment(.trailing)
-                  .foregroundStyle(row.failed ? Color.red : Color.primary)
-              }
-              if data.style == .bars, let value = row.number {
-                let ratio = max(0, min(1, value / data.scale))
-                let fill = row.failed ? Color.red : Color(red: 0.26, green: 0.53, blue: 0.49)
-                GeometryReader { area in
-                  Capsule().fill(Color(white: 0.92))
-                    .overlay(alignment: .leading) {
-                      Capsule().fill(fill)
-                        .frame(width: area.size.width * ratio)
-                    }
-                }.frame(height: 7)
-              } else if data.style == .bars && row.failed {
-                Capsule().fill(Color.red.opacity(0.22)).frame(height: 4)
-              } else if index + 1 < data.rows.count {
-                Divider()
-              }
-            }.accessibilityElement(children: .combine)
-          }
-        }
-      }
-      .font(.system(size: 14))
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(20)
-    }
-    .background(Color.white)
-    .environment(\.colorScheme, .light)
-  }
-}
-
 private struct MacPillSurfacesSnapshot: Decodable, Sendable {
   static let expectedSchema = "synth.mac-pill-surfaces.v1"
 
@@ -2577,8 +2486,11 @@ private struct MacPillChipEntry: Decodable, Sendable {
   let invalidatedReason: String?
   let shortcutIndex: Int?
   let activeHost: String?
+  let evidence: EvidenceContent?
 
   enum CodingKeys: String, CodingKey {
+    case evidence = "evidence_view"
+    case evidenceRefused = "evidence_refused"
     case surfaceId = "surface_id"
     case title
     case kind
@@ -2594,6 +2506,26 @@ private struct MacPillChipEntry: Decodable, Sendable {
     case invalidatedReason = "invalidated_reason"
     case shortcutIndex = "shortcut_index"
     case activeHost = "active_host"
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    surfaceId = try c.decode(String.self, forKey: .surfaceId)
+    title = try c.decode(String.self, forKey: .title)
+    kind = try c.decode(String.self, forKey: .kind)
+    role = try c.decodeIfPresent(String.self, forKey: .role)
+    visibility = try c.decode(String.self, forKey: .visibility)
+    visibleOnPill = try c.decodeIfPresent(Bool.self, forKey: .visibleOnPill)
+    dot = try c.decodeIfPresent(String.self, forKey: .dot)
+    badged = try c.decodeIfPresent(Bool.self, forKey: .badged)
+    badgeReason = try c.decodeIfPresent(String.self, forKey: .badgeReason)
+    trustState = try c.decode(String.self, forKey: .trustState)
+    trustBadge = try c.decodeIfPresent(String.self, forKey: .trustBadge)
+    stale = try c.decodeIfPresent(Bool.self, forKey: .stale)
+    invalidatedReason = try c.decodeIfPresent(String.self, forKey: .invalidatedReason)
+    shortcutIndex = try c.decodeIfPresent(Int.self, forKey: .shortcutIndex)
+    activeHost = try c.decodeIfPresent(String.self, forKey: .activeHost)
+    evidence = try c.evidence(document: CodingKeys.evidence, refused: .evidenceRefused)
   }
 }
 
@@ -2631,6 +2563,7 @@ private struct MacPillWindowContent: Decodable, Sendable {
   let localUrl: String?
   let shmPath: String?
   let command: [String]?
+  let block: BlockField
 
   enum CodingKeys: String, CodingKey {
     case kind
@@ -2640,6 +2573,18 @@ private struct MacPillWindowContent: Decodable, Sendable {
     case localUrl = "local_url"
     case shmPath = "shm_path"
     case command
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try c.decodeIfPresent(String.self, forKey: .kind)
+    summary = try c.decodeIfPresent(String.self, forKey: .summary)
+    diagnostics = try c.decodeIfPresent([String].self, forKey: .diagnostics)
+    payload = try c.decodeIfPresent([String: MacPillJSONValue].self, forKey: .payload)
+    localUrl = try c.decodeIfPresent(String.self, forKey: .localUrl)
+    shmPath = try c.decodeIfPresent(String.self, forKey: .shmPath)
+    command = try c.decodeIfPresent([String].self, forKey: .command)
+    block = try c.decodeIfPresent(BlockEnvelope.self, forKey: .payload)?.field ?? .absent
   }
 }
 
@@ -2718,202 +2663,6 @@ private struct MacPillCompanionPanels: Decodable, Sendable {
   let targets: [String]?
 }
 
-// MARK: - Panel Chip Strip
-
-struct PanelChipItem: Equatable, Sendable {
-  let panelId: String
-  let title: String
-  let visible: Bool
-  let active: Bool
-  let crashed: Bool
-  let stale: Bool
-  let unreadActivity: Bool
-}
-
-@MainActor
-final class PanelChipStrip: NSView {
-  private final class ChipButton: NSView {
-    let item: PanelChipItem
-    let shortcutIndex: Int
-    private let onClick: () -> Void
-    private var hovered = false
-
-    override var isFlipped: Bool { true }
-
-    init(item: PanelChipItem, shortcutIndex: Int, onClick: @escaping () -> Void) {
-      self.item = item
-      self.shortcutIndex = shortcutIndex
-      self.onClick = onClick
-      super.init(frame: .zero)
-      setAccessibilityElement(true)
-      setAccessibilityRole(.button)
-      setAccessibilityLabel(item.title)
-      toolTip = shortcutIndex <= 9 ? "\(item.title) (⌘\(shortcutIndex))" : item.title
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var intrinsicWidth: CGFloat {
-      let textW = (item.title as NSString).size(withAttributes: [
-        .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-      ]).width
-      return min(150, max(54, ceil(textW) + 28))
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-      let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-      let radius = rect.height / 2
-      let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-      let fillAlpha: CGFloat = item.active ? 0.16 : item.visible ? 0.11 : hovered ? 0.08 : 0.05
-      Ink.fill(path, Ink.color(0xffffff, fillAlpha))
-      let borderColor: NSColor
-      if item.crashed || item.stale {
-        borderColor = Ink.coral.withAlphaComponent(0.65)
-      } else if item.active {
-        borderColor = Ink.mint.withAlphaComponent(0.7)
-      } else if item.visible {
-        borderColor = Ink.lavender.withAlphaComponent(0.35)
-      } else {
-        borderColor = Ink.color(0xffffff, Ink.contrast ? 0.45 : 0.12)
-      }
-      Ink.line(path, borderColor, 0.85)
-
-      let dotRect = NSRect(x: 9, y: (bounds.height - 6) / 2, width: 6, height: 6)
-      let dotPath = NSBezierPath(ovalIn: dotRect)
-      let dotColor: NSColor
-      if item.crashed || item.stale {
-        dotColor = Ink.coral
-      } else if item.visible || item.unreadActivity {
-        dotColor = Ink.mint
-      } else {
-        dotColor = Ink.muted
-      }
-      if item.visible || item.crashed || item.stale || item.unreadActivity {
-        Ink.fill(dotPath, dotColor)
-      } else {
-        Ink.line(dotPath, dotColor, 1.1)
-      }
-
-      let labelRect = NSRect(x: 20, y: 4, width: max(12, bounds.width - 28), height: bounds.height - 8)
-      let style = NSMutableParagraphStyle()
-      style.lineBreakMode = .byTruncatingTail
-      (item.title as NSString).draw(
-        in: labelRect,
-        withAttributes: [
-          .font: NSFont.systemFont(ofSize: 11.5, weight: item.active ? .semibold : .medium),
-          .foregroundColor: item.visible ? Ink.paper : Ink.lavender,
-          .paragraphStyle: style,
-        ])
-    }
-
-    override func mouseDown(with event: NSEvent) {
-      _ = activate()
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-      activate()
-    }
-
-    private func activate() -> Bool {
-      // A client can retain the old accessibility element after a panel refresh.
-      guard superview != nil, !isHiddenOrHasHiddenAncestor else { return false }
-      onClick()
-      return true
-    }
-  }
-
-  static let stripHeight: CGFloat = 26
-
-  private(set) var items: [PanelChipItem] = []
-  private var chips: [ChipButton] = []
-  var onSelect: (String) -> Void = { _ in }
-
-  override var isFlipped: Bool { true }
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.masksToBounds = true
-  }
-
-  required init?(coder: NSCoder) { nil }
-
-  var requiredHeight: CGFloat {
-    items.isEmpty ? 0 : Self.stripHeight
-  }
-
-  func update(_ newItems: [PanelChipItem]) {
-    guard items != newItems else { return }
-    items = newItems
-    chips.forEach { $0.removeFromSuperview() }
-    chips.removeAll()
-    for (idx, item) in items.enumerated() {
-      let chip = ChipButton(item: item, shortcutIndex: idx + 1) { [weak self] in
-        self?.onSelect(item.panelId)
-      }
-      addSubview(chip)
-      chips.append(chip)
-    }
-    isHidden = items.isEmpty
-    layoutChips()
-  }
-
-  override func layout() {
-    super.layout()
-    layoutChips()
-  }
-
-  private func layoutChips() {
-    guard !chips.isEmpty else { return }
-    let spacing: CGFloat = 6
-    let h = min(Self.stripHeight - 2, max(22, bounds.height))
-    let naturalWidths = chips.map(\.intrinsicWidth)
-    let totalSpacing = spacing * CGFloat(max(0, chips.count - 1))
-    let naturalTotal = naturalWidths.reduce(0, +) + totalSpacing
-    let available = bounds.width > 0 ? max(0, bounds.width - totalSpacing) : 0
-    let scale: CGFloat
-    if available > 0 && naturalTotal > bounds.width {
-      let sumNatural = max(1, naturalWidths.reduce(0, +))
-      scale = available / sumNatural
-    } else {
-      scale = 1.0
-    }
-    var x: CGFloat = 0
-    for (chip, naturalW) in zip(chips, naturalWidths) {
-      let w = scale < 1.0 ? max(44, floor(naturalW * scale)) : naturalW
-      chip.frame = NSRect(x: x, y: 1, width: w, height: h)
-      x += w + spacing
-    }
-  }
-
-  /// Extracts a 1-based `⌘1..9` panel chip shortcut digit, tolerating Caps Lock and numeric keypad flags.
-  static func shortcutIndex(for event: NSEvent) -> Int? {
-    let relevantModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-    guard relevantModifiers == [.command],
-      let chars = event.charactersIgnoringModifiers,
-      chars.count == 1,
-      let digit = Int(chars),
-      (1...9).contains(digit)
-    else { return nil }
-    return digit
-  }
-
-  /// Triggers the 1-based `⌘1..9` chip shortcut.
-  @discardableResult
-  func triggerShortcut(index: Int) -> Bool {
-    guard (1...9).contains(index), items.indices.contains(index - 1) else { return false }
-    onSelect(items[index - 1].panelId)
-    return true
-  }
-
-  override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    guard !isHidden, !items.isEmpty, let digit = Self.shortcutIndex(for: event) else {
-      return false
-    }
-    return triggerShortcut(index: digit)
-  }
-}
-
 // MARK: - Visual Panel Multiplexer Controller
 
 @MainActor
@@ -2936,11 +2685,23 @@ final class VisualPanelMux {
   var onRestartRequested: ((String) -> Void)?
   var onRetireRequested: ((String) -> Void)?
   var onViewIntentRequested: ((String, String) -> Void)?
+  var onBlockCallRequested: ((String, String) throws -> Void)?
+  var messageBox: ((String) -> MessagePlacement)? {
+    didSet { for panel in panels.values { panel.messageBox = messageBox } }
+  }
+
+  /// False while the session's stream is down: no panel may then say that its rows are current.
+  var confirmed = true {
+    didSet { if confirmed != oldValue { panels.values.forEach { $0.refreshHeader(confirmed: confirmed) } } }
+  }
 
   init(maxVisible: Int = 3) {
     self.maxVisible = max(1, maxVisible)
   }
 
+  weak var mainWindow: NSWindow?
+  /// The part of the main window that panels may cover, on the screen.
+  var mainRoom: () -> NSRect? = { nil }
   var registeredPanelIds: [String] { order }
 
   var visiblePanelIds: [String] {
@@ -2962,8 +2723,14 @@ final class VisualPanelMux {
         active: panel.isVisible && focusedPanelId == id,
         crashed: state.crashed,
         stale: state.descriptor.trust == .staleInvalidated,
-        unreadActivity: state.unreadActivity)
+        unreadActivity: state.unreadActivity,
+        evidence: state.descriptor.evidenceView)
     }
+  }
+
+  /// One request fetches the answers for every panel, so its failure concerns each one that waits.
+  func blockAnswersMissing(_ failure: BlockFetchFailure) {
+    for panel in panels.values { panel.blockModel?.answersMissing(failure) }
   }
 
   @discardableResult
@@ -2978,6 +2745,11 @@ final class VisualPanelMux {
       guard let self, !self.suppressNotifications, !self.suppressUserActions else { return }
       self.onViewIntentRequested?(id, detail)
     }
+    window.onBlockCall = { [weak self] id, detail in
+      guard let send = self?.onBlockCallRequested else { throw BlockCallRefusal.notConnected }
+      try send(id, detail)
+    }
+    window.messageBox = messageBox
     window.onDockChanged = { [weak self] id, docked in
       guard let self else { return }
       if !self.suppressNotifications && !self.suppressUserActions {
@@ -2991,6 +2763,12 @@ final class VisualPanelMux {
     window.onRetire = { [weak self] id in
       self?.handlePanelRetired(id)
     }
+    window.window.onUse = { [weak self] in
+      self?.attend(descriptor.panelId)
+    }
+    window.onCrash = { [weak self] id in
+      self?.markCrashed(id, reason: "The panel's web process ended")
+    }
     window.onRestart = { [weak self] id in
       self?.restart(id)
     }
@@ -3002,6 +2780,7 @@ final class VisualPanelMux {
       return self.toggleShortcut(index: index, orderWindow: false)
     }
     panels[descriptor.panelId] = window
+    if !confirmed { window.refreshHeader(confirmed: false) }
     if !order.contains(descriptor.panelId) {
       order.append(descriptor.panelId)
     }
@@ -3036,9 +2815,10 @@ final class VisualPanelMux {
     visibleHistory.append(panelId)
     let slot = max(0, visibleHistory.count - 1)
     panel.show(
-      beside: anchor, area: area, display: display, slotIndex: slot, orderWindow: orderWindow,
-      userInitiated: userInitiated)
-    focusedPanelId = panelId
+      beside: anchor, area: area, display: display, slotIndex: slot, others: frames(of: visibleHistory.dropLast()),
+      orderWindow: orderWindow, userInitiated: userInitiated)
+    if let anchor, anchor === mainWindow { standBesideMainWindow() }
+    if userInitiated { focusedPanelId = panelId }
     if !suppressNotifications && !suppressUserActions {
       onFocusRequested?(panelId)
     }
@@ -3213,20 +2993,71 @@ final class VisualPanelMux {
   }
 
   func placeVisible(beside anchor: NSWindow) {
-    for (slot, id) in visiblePanelIds.enumerated() {
-      panels[id]?.place(beside: anchor, slotIndex: slot)
+    guard anchor !== mainWindow else { return standBesideMainWindow() }
+    let visible = visiblePanelIds
+    for (slot, id) in visible.enumerated() {
+      panels[id]?.place(beside: anchor, slotIndex: slot, others: frames(of: visible.prefix(slot)))
     }
   }
 
-  /// Exports the currently focused/visible panel context so Pill prompts scope automatically.
-  func activeContext() -> VisualPanelContext? {
-    let activeId: String?
-    if let focused = focusedPanelId, panels[focused]?.isVisible == true {
-      activeId = focused
-    } else {
-      activeId = visiblePanelIds.last
+  /// Where the session's panels stand: beside the pill, or beside the main window while the pill is away.
+  func home(pill: NSWindow) -> NSWindow {
+    if !pill.isVisible, let main = mainWindow, main.isVisible, !main.isMiniaturized { return main }
+    return pill
+  }
+
+  /// One column for all panels that the person did not place, so that none hides the bar or the message box.
+  private func standBesideMainWindow() {
+    guard let main = mainWindow, let screen = main.screen ?? NSScreen.main else { return }
+    let area = screen.visibleFrame
+    let column = visiblePanelIds.compactMap { panels[$0] }.filter { !$0.isEmbedded && !$0.placedByPerson }
+    let places = PanelLayout.column(
+      column.map { $0.wantedSize(in: area) }, beside: main.frame, room: mainRoom() ?? main.frame, in: area,
+      title: VisualPanelWindow.headerHeight)
+    for (panel, place) in zip(column, places) {
+      panel.stand(at: place, beside: main, area: area, display: screen.stableName)
     }
-    guard let id = activeId, let panel = panels[id], panel.isVisible else { return nil }
+  }
+
+  /// Puts the panels on screen that the session opened while the pill was away. Those already there make room, unless
+  /// the person placed them. Only what the person ASKED for may come up over another app, and none takes the keyboard.
+  func presentWaiting(beside anchor: NSWindow, asked: Bool) {
+    let visible = visiblePanelIds, besideMain = anchor === mainWindow
+    let onScreen = { (id: String) in self.panels[id]?.window.isVisible == true }
+    if besideMain { standBesideMainWindow() }
+    for (slot, id) in visible.enumerated() {
+      guard let panel = panels[id], !panel.isEmbedded else { continue }
+      let waits = !onScreen(id)
+      if !besideMain, waits || panel.window.frame.intersects(anchor.frame) {
+        panel.place(beside: anchor, slotIndex: slot, others: frames(of: visible.filter { $0 != id && onScreen($0) }))
+      }
+      guard waits else { continue }
+      if asked { panel.window.orderFrontRegardless() } else { panel.window.presentUpdate() }
+    }
+  }
+
+  private func frames(of ids: some Sequence<String>) -> [NSRect] {
+    ids.compactMap { panels[$0] }.filter { $0.isVisible && !$0.isEmbedded }.map(\.window.frame)
+  }
+
+  /// The person used this panel. It keeps their attention while they write elsewhere, until it goes away or they use another.
+  func attend(_ panelId: String) {
+    guard focusedPanelId != panelId, panels[panelId]?.isVisible == true else { return }
+    focusedPanelId = panelId
+    notifyChange()
+  }
+
+  /// The panels on screen, and which one the person looks at where that is known.
+  var inView: PanelsInView? {
+    let visible = order.compactMap { panels[$0] }.filter { $0.isVisible && !$0.isRetired }
+      .map { PanelsInView.Name(id: $0.panelId, title: $0.state.descriptor.title) }
+    if let used = visible.first(where: { $0.id == focusedPanelId }) { return .focused(used) }
+    return visible.isEmpty ? nil : .visible(visible)
+  }
+
+  /// The one panel a prompt is about: the one the person used last, or the only one. Among several it is not guessed.
+  func activeContext() -> VisualPanelContext? {
+    guard let names = inView?.panels, names.count == 1, let id = names.first?.id, let panel = panels[id] else { return nil }
     let descriptor = panel.state.descriptor
     return VisualPanelContext(
       panelId: descriptor.panelId,
@@ -3286,7 +3117,7 @@ final class VisualPanelMux {
     let index = VisualPanelScreenshotIndex(
       schema: VisualPanelScreenshotIndex.schemaVersion,
       capturedAtEpochMs: nowMs,
-      focusedPanelId: focusedPanelId,
+      focusedPanelId: activeContext()?.panelId,
       receipts: receipts)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -3320,6 +3151,7 @@ final class VisualPanelMux {
   @discardableResult
   func applySurfaceGraphSnapshot(
     data: Data,
+    session: String? = nil,
     beside anchor: NSWindow? = nil,
     area: NSRect? = nil,
     display: String? = nil,
@@ -3504,9 +3336,11 @@ final class VisualPanelMux {
         shmPath: shmPath,
         preferredSize: preferredSize)
       descriptor.privateContent = launchGrant?.panel == chip.surfaceId
+      descriptor.evidenceView = chip.evidence?.shown(in: session)
       if kind == .localApp, ownerRole == "core", url == nil, !descriptor.privateContent {
         if let win {
-          descriptor.dataPanel = NativeDataPanel(win.content?.payload)
+          descriptor.dataPanel = NativePanelContent(
+            payload: win.content?.payload, block: win.content?.block ?? .absent)
         } else {
           descriptor.dataPanel = existing?.dataPanel
         }
@@ -3666,7 +3500,7 @@ final class VisualPanelMux {
       } else if let code = exitCode, code.isFinite, code != 0 {
         valueText = "Failed (exit \(Int64(code.rounded())))"
       } else if !status.isEmpty {
-        valueText = status.replacingOccurrences(of: "_", with: " ").capitalized
+        valueText = humanLabel(status)
       } else {
         continue
       }
@@ -3676,7 +3510,7 @@ final class VisualPanelMux {
       } else if !status.isEmpty,
         !valueText.lowercased().contains(status.lowercased().replacingOccurrences(of: "_", with: " "))
       {
-        extra = " · \(status.replacingOccurrences(of: "_", with: " ").capitalized)"
+        extra = " · \(humanLabel(status))"
       } else {
         extra = ""
       }
@@ -3720,9 +3554,7 @@ final class VisualPanelMux {
   private func handlePanelHiddenWarm(_ panelId: String) {
     let wasTracked = visibleHistory.contains(panelId) || focusedPanelId == panelId
     visibleHistory.removeAll { $0 == panelId }
-    if focusedPanelId == panelId {
-      focusedPanelId = visiblePanelIds.last
-    }
+    if focusedPanelId == panelId { focusedPanelId = nil }
     if wasTracked && !suppressNotifications && !suppressUserActions {
       onHideRequested?(panelId)
     }
@@ -3734,9 +3566,7 @@ final class VisualPanelMux {
     let removed = panels.removeValue(forKey: panelId) != nil
     order.removeAll { $0 == panelId }
     visibleHistory.removeAll { $0 == panelId }
-    if focusedPanelId == panelId {
-      focusedPanelId = visiblePanelIds.last
-    }
+    if focusedPanelId == panelId { focusedPanelId = nil }
     if removed {
       if !suppressNotifications && !suppressUserActions {
         onRetireRequested?(panelId)

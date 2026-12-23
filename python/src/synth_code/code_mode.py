@@ -19,19 +19,82 @@ import {randomUUID} from 'node:crypto';
 
 const text = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const invoke = promisify(execFile);
+const outputLimit = 1024 * 1024;
+const excerptLimit = 2000;
+const keysLimit = 256;
+const entriesLimit = 4096;
+// A failure a cell can branch on: `code` is stable and the other fields are its evidence.
+class ToolError extends Error {
+  constructor(code, message, fields = {}) {
+    super(message);
+    this.name = 'ToolError';
+    Object.assign(this, {code, ...fields});
+  }
+  toJSON() { return {...this, name: undefined, message: this.message}; }
+}
+const checkArgv = (tool, argv) => {
+  if (!Array.isArray(argv) || !argv.length || argv.some(arg => typeof arg !== 'string'))
+    throw new TypeError(tool + ' expects [program, ...stringArgs]');
+};
 const tools = Object.freeze({
   read: path => _codeFs.promises.readFile(path, 'utf8'),
   write: (path, data) => _codeFs.promises.writeFile(path, data, 'utf8'),
   async run(argv) {
-    if (!Array.isArray(argv) || !argv.length || argv.some(arg => typeof arg !== 'string'))
-      throw new TypeError('tools.run expects [program, ...stringArgs]');
+    checkArgv('tools.run', argv);
     const pending = invoke(argv[0], argv.slice(1), {
-      encoding: 'utf8', maxBuffer: 1024 * 1024
+      encoding: 'utf8', maxBuffer: outputLimit
     });
     pending.child.stdin.end();
     const {stdout, stderr} = await pending;
     if (stderr) process.stderr.write(stderr);
     return stdout;
+  },
+  async runJSON(argv) {
+    checkArgv('tools.runJSON', argv);
+    const pending = invoke(argv[0], argv.slice(1), {encoding: 'buffer', maxBuffer: outputLimit});
+    // A program that cannot start has no stdin to close; the await below reports it.
+    pending.child.stdin?.end();
+    let done;
+    try {
+      done = await pending;
+    } catch (error) {
+      const stderr = (error.stderr ?? '').toString('utf8').slice(-excerptLimit);
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+        throw new ToolError('output_too_large', 'output exceeded ' + outputLimit + ' bytes', {limit_bytes: outputLimit});
+      if (typeof error.code === 'string')
+        throw new ToolError('process_not_started', error.code + ': ' + argv[0], {cause_code: error.code});
+      throw new ToolError('process_failed', argv[0] + ' did not succeed',
+        {exit_status: error.code ?? null, signal: error.signal ?? null, stderr});
+    }
+    if (done.stderr.length) process.stderr.write(done.stderr);
+    try {
+      return JSON.parse(new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(done.stdout));
+    } catch (error) {
+      throw new ToolError('invalid_json', 'stdout is not one JSON value: ' + error.message,
+        {bytes: done.stdout.length, stdout: done.stdout.toString('utf8').slice(0, excerptLimit)});
+    }
+  },
+  keys() {
+    let directory;
+    try {
+      if (!_codeFs.lstatSync(stateRoot).isDirectory()) throw new ToolError('state_invalid', 'Code Mode state is not a directory');
+      directory = _codeFs.opendirSync(stateRoot);
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+    const names = [];
+    try {
+      for (let seen = 1, entry; (entry = directory.readSync()) !== null; seen++) {
+        const name = /^([A-Za-z0-9_-]{1,64})\.json$/.exec(entry.name);
+        if (name && entry.isFile()) names.push(name[1]);
+        if (names.length > keysLimit || seen > entriesLimit)
+          throw new ToolError('too_many_keys', 'more than ' + keysLimit + ' saved names', {limit: keysLimit});
+      }
+    } finally {
+      directory.closeSync();
+    }
+    return names.sort();
   }
 });
 

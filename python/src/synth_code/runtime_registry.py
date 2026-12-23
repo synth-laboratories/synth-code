@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
 from .limits import LIMITS
+from .synth_home import synth_home
 
 __all__ = [
     "Endpoint",
@@ -140,7 +141,7 @@ def _refuse(code: RuntimeCode, stage: str, cause: str) -> BackendRefused:
 
 
 def default_root() -> Path:
-    return Path.home() / ".synth-code" / "runtime-registry"
+    return synth_home() / "runtime-registry"
 
 
 def parse_endpoint(endpoint: str) -> Endpoint:

@@ -55,7 +55,7 @@ _INTERRUPT_UNWINDS = frozenset({
     InputOwner.TOOL_DETAIL, InputOwner.JOB_FOLLOW, InputOwner.PICKER, InputOwner.COMPLETIONS,
     InputOwner.OVERLAY, InputOwner.GLYPH_PREVIEW, InputOwner.TURN, InputOwner.DRAFT,
 })
-APPROVAL_KEYS = frozenset({"a", "d", "v", "t", "!"})  # t/! approve with a session grant (SYN-6659)
+APPROVAL_KEYS = frozenset({"a", "d", "l", "v", "t", "!"})  # t/! approve with a session grant (SYN-6659)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +92,7 @@ class InputStack:
         return self._first(_INTERRUPT_UNWINDS)
 
     def owns_approval_key(self, stroke: object) -> bool:
-        """The painted, focused card owns ``a``/``d``/``v`` only as the innermost owner."""
+        """The painted, focused card owns ``a``/``d``/``l``/``v`` only as the innermost owner."""
         return stroke in APPROVAL_KEYS and self.owners[0] is InputOwner.APPROVAL
 
 

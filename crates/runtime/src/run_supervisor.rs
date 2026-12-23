@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::{Id, JoinHandle, JoinSet},
-    time::{Instant, sleep_until},
 };
 
 use crate::{
@@ -23,6 +22,7 @@ use crate::{
     roles::ProviderDispatch,
     turn_actor::{self, TurnActor},
     turn_live::LiveRetries,
+    wakes::deadline::{Deadline, LOOK_AGAIN},
     worker::AdapterOutcome,
 };
 
@@ -36,6 +36,7 @@ pub struct RunSupervisors {
     routes: Routes,
     advice: Arc<Notify>,
     _task: Arc<DispatcherTask>,
+    _stalls: Arc<DispatcherTask>,
 }
 
 struct DispatcherTask(JoinHandle<()>);
@@ -122,6 +123,9 @@ impl CommitWake {
             | Command::SourceRegister(_)
             | Command::SourceFact(_)
             | Command::GlyphRegister(_)
+            | Command::AutomationControl(_)
+            // An approved automation starts when its card is applied, not at the next turn.
+            | Command::Execute { .. }
             | Command::HillclimbCampaign(_) => Some(Self::Admission), // lane:adv9: a campaign's first revision registers `native-hillclimb`
             // A committed layout edit that alters mounted review criteria emits
             // `glyph.paired_evidence` transactionally, so nudge idle admission.
@@ -136,8 +140,10 @@ impl RunSupervisors {
         let (admission, inbox) = mpsc::channel(ADMISSION_MAILBOX_CAPACITY);
         let routes = Routes::default();
         let advice = Arc::new(Notify::new());
+        let observer: Arc<dyn crate::wakes::ticker::Observe> = Arc::new(crate::wakes::ticker::SystemObserver);
+        let stalls = tokio::spawn(crate::worker_stall::watch(journal.clone(), live.clone(), observer.clone()));
         let dispatcher = Dispatcher {
-            observer: Arc::new(crate::wakes::ticker::SystemObserver),
+            observer,
             journal,
             directory,
             live,
@@ -151,6 +157,7 @@ impl RunSupervisors {
             routes,
             advice,
             _task: Arc::new(DispatcherTask(task)),
+            _stalls: Arc::new(DispatcherTask(stalls)),
         }
     }
 
@@ -241,7 +248,8 @@ impl Dispatcher {
     async fn run(self, mut inbox: mpsc::Receiver<Admission>) {
         let mut run_actors = JoinSet::new();
         let mut claims = JoinSet::new();
-        let mut deadline = None;
+        let mut launches = Launches::default();
+        let mut deadline: Option<Deadline> = None;
         let mut requested = false;
         loop {
             if requested && claims.is_empty() {
@@ -256,26 +264,27 @@ impl Dispatcher {
                     self.route_admission(admission, &mut run_actors).await;
                 }
                 _ = self.advice.notified() => requested = true,
-                _ = wait_until(deadline), if deadline.is_some() => {
+                () = wait_until(deadline, &*self.observer), if deadline.is_some() => {
                     deadline = None;
                     requested = true;
                 }
                 Some(result) = claims.join_next(), if !claims.is_empty() => {
                     let result = result.map(|pass| pass.map(|pass| {
-                        if let Some(due) = pass.wake_after(Instant::now()) {
-                            deadline = Some(deadline.map_or(due, |current: Instant| current.min(due)));
+                        if let Some(due) = pass.deadline() {
+                            deadline = Some(due.sooner(deadline));
                         }
                         if !pass.wakes.fired.is_empty() {
                             requested = true;
                         }
+                        launches.start(&self.journal, pass.wakes.launches);
                         pass.claim
                     }));
                     match result {
                         Ok(Ok(None)) => (),
                         Ok(Ok(Some(Claim::Retry { .. }))) => requested = true,
                         Ok(Ok(Some(Claim::Deadline { ready_after_ms }))) => {
-                            let due = Instant::now() + Duration::from_millis(ready_after_ms);
-                            deadline = Some(deadline.map_or(due, |current: Instant| current.min(due)));
+                            let wait = Duration::from_millis(ready_after_ms);
+                            deadline = Some(Deadline::after(wait, &*self.observer).sooner(deadline));
                         }
                         Ok(Ok(Some(Claim::Dispatch { run, id, work }))) => {
                             self.route_admission(Admission { run, id, work, receipt: None }, &mut run_actors).await;
@@ -284,12 +293,14 @@ impl Dispatcher {
                         Ok(Err(error)) => {
                             eprintln!("turn_admission_unavailable {error:#}");
                             if turn_actor::retryable_journal_error(&error) {
-                                deadline = Some(Instant::now() + JOURNAL_RETRY);
+                                deadline = Some(Deadline::after(JOURNAL_RETRY, &*self.observer));
                             }
                         }
                         Err(error) => eprintln!("turn_admission_task_failed {error}"),
                     }
                 }
+                // A launched automation command is followed from the next pass.
+                Some(()) = launches.finished(), if launches.any() => requested = true,
                 Some(completed) = run_actors.join_next(), if !run_actors.is_empty() => {
                     if let Err(error) = completed {
                         eprintln!("run_supervisor_task_failed {error}");
@@ -348,6 +359,45 @@ impl Dispatcher {
                 admission_space.notified().await;
             }
         }
+    }
+}
+
+/// Automation commands being handed to the effect authority. Each is held here until it answers,
+/// so a pass that still sees it unlaunched never starts a second lookup beside the first.
+#[derive(Default)]
+struct Launches {
+    tasks: JoinSet<Result<()>>,
+    held: HashMap<Id, crate::automations::jobs::Launch>,
+}
+
+impl Launches {
+    fn start(&mut self, journal: &Journal, due: Vec<crate::automations::jobs::Launch>) {
+        use crate::step_loop::StepJournal;
+        for launch in due {
+            if self.held.values().any(|held| *held == launch) {
+                continue;
+            }
+            let (journal, task) = (journal.clone(), launch.clone());
+            let handle = self.tasks.spawn(async move { journal.execute_effect(&task.run, &task.effect).await });
+            self.held.insert(handle.id(), launch);
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    async fn finished(&mut self) -> Option<()> {
+        let (task, error) = match self.tasks.join_next_with_id().await? {
+            Ok((task, result)) => (task, result.err()),
+            Err(error) => (error.id(), Some(error.into())),
+        };
+        let launch = self.held.remove(&task);
+        if let Some(error) = error {
+            // The effect keeps its own state; the next pass reads it and tries or settles it.
+            eprintln!("automation_command_launch_failed launch={launch:?}: {error:#}");
+        }
+        Some(())
     }
 }
 
@@ -533,9 +583,9 @@ impl RunSupervisor {
     }
 }
 
-async fn wait_until(deadline: Option<Instant>) {
+async fn wait_until(deadline: Option<Deadline>, observer: &dyn crate::wakes::ticker::Observe) {
     if let Some(deadline) = deadline {
-        sleep_until(deadline).await;
+        deadline.reached(observer, LOOK_AGAIN).await;
     }
 }
 

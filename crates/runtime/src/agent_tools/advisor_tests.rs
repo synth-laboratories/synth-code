@@ -353,3 +353,64 @@ fn glyph_summarize_exposes_only_matching_owner_views_before_mount() -> Result<()
     assert_eq!(crate::surface::view::load(&tx, RUN)?.revision, 1);
     Ok(())
 }
+
+/// q6149c19 04B: the retained value was past its validity and the tool said nothing about it.
+#[test]
+fn glyph_summarize_says_a_retained_value_is_stale_and_since_when() -> Result<()> {
+    const EXPIRED_MS: i64 = 1_766_283_845_250;
+    const FAR_FUTURE_MS: i64 = 4_102_444_800_000;
+    let mut journal = journal("retained", GRANTED)?;
+    let tx = journal.db.transaction()?;
+    let reading = |tx: &Transaction, value: i64, until: i64| -> Result<i64> {
+        let measurement = json!({"project":"evals","value":value,"source_cursor":value,
+                                 "source_time_ms":EXPIRED_MS - 15_000,"valid_until_ms":until});
+        let seq = crate::journal::append_test_fact(tx, RUN, "source.fact", journal.cause,
+            json!({"source":"queue","kind":"state","payload":{"measurement":measurement}}))?;
+        tx.execute(
+            "INSERT INTO surface_measurement_heads(run,source,seq) VALUES(?1,'queue',?2)
+             ON CONFLICT(run,source) DO UPDATE SET seq=excluded.seq",
+            params![RUN, seq],
+        )?;
+        Ok(seq)
+    };
+    tx.execute(
+        "INSERT INTO surface_sources(run,source,registration,seq) VALUES(?,'queue',?,?)",
+        params![RUN, r#"{"source":"queue","plugin":"rex"}"#, journal.cause],
+    )?;
+    let ask = |tx: &Transaction, call: &str, args: &serde_json::Value| -> Result<serde_json::Value> {
+        output(&dispatch(tx, journal.cause, call, "glyph_summarize", &args.to_string())?)
+    };
+    let unmeasured = ask(&tx, "none", &json!({"source":"queue"}))?;
+    assert!(unmeasured.get("measurement").is_none());
+
+    let expired = reading(&tx, 7, EXPIRED_MS)?;
+    let by_source = ask(&tx, "s1", &json!({"source":"queue"}))?["measurement"].clone();
+    let by_fact = ask(&tx, "f1", &json!({"fact_seq":expired}))?["measurement"].clone();
+    let listed = ask(&tx, "l1", &json!({}))?["sources"][0]["measurement"].clone();
+    for told in [&by_source, &by_fact, &listed] {
+        assert_eq!(told["journal_seq"], json!(expired));
+        assert_eq!(told["value"], json!(7));
+        assert_eq!(told["freshness"], "stale", "{told}");
+        assert_eq!(told["stale_since"], "2025-12-21T02:24:05.250Z", "{told}");
+        assert!(told["observed_at"].as_str().is_some_and(|at| at > "2026"), "{told}");
+    }
+
+    // A newer reading inside its validity is never called stale, nor fresh: no connection is known.
+    let current = reading(&tx, 5, FAR_FUTURE_MS)?;
+    let told = ask(&tx, "s2", &json!({"source":"queue"}))?["measurement"].clone();
+    assert_eq!((&told["journal_seq"], &told["freshness"]), (&json!(current), &json!("unknown")));
+    assert!(told.get("stale_since").is_none(), "{told}");
+    // A citation of the older fact still names the current reading.
+    assert_eq!(ask(&tx, "f2", &json!({"fact_seq":expired}))?["measurement"]["journal_seq"], json!(current));
+
+    // A stalled producer's reading is stale from its badge, inside its validity too.
+    tx.execute(
+        "INSERT INTO side_panels_v1(run,panel_id,owner_role,source,view_spec,stalled_at_seq) VALUES(?,'p','visualizer','queue','{}',?)",
+        params![RUN, current],
+    )?;
+    let badge = crate::journal::append_test_fact(&tx, RUN, "panel.stale", current, json!({"panel_id":"p","source":"queue"}))?;
+    let badged_at: String = tx.query_row("SELECT at FROM event_time WHERE run=? AND seq=?", params![RUN, badge], |row| row.get(0))?;
+    let told = ask(&tx, "s3", &json!({"source":"queue"}))?["measurement"].clone();
+    assert_eq!((&told["freshness"], &told["stale_since"]), (&json!("stale"), &json!(badged_at)));
+    Ok(())
+}

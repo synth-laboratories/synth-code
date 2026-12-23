@@ -3,7 +3,7 @@
 Promotes end-to-end economic research orchestration out of ad-hoc scripts into a reusable,
 atomic, exact-SHA-bound backend module that integrates directly with:
 - :mod:`synth_econ_project` (private revision-bound project store and audit gates)
-- :mod:`synth_econ_replay` (:class:`IsolatedReplayRunner` with mandatory positive + negative controls)
+- :mod:`synth_econ_replay` (:class:`IsolatedReplayRunner`: Lean with positive + negative controls)
 - :mod:`synth_econ_archive` (allowlisted public archive export and manifest verification)
 - :mod:`synth_code_plugins.econ.curves` (bounded rational policy curve compilation)
 - :mod:`synth_code_plugins.econ.research_rune` (cross-revision counterfactual novelty tracking)
@@ -28,6 +28,7 @@ from uuid import uuid4
 from . import synth_econ_archive as archive_mod
 from .synth_econ_project import (
     LESSON_ROLES,
+    RETIRED_VERIFIERS,
     SHA,
     EconError,
     Project,
@@ -35,7 +36,12 @@ from .synth_econ_project import (
     digest,
     encode,
 )
-from .synth_econ_replay import IsolatedReplayRunner, ReplayReceipt
+from .synth_econ_replay import (
+    IsolatedReplayRunner,
+    NotReplayedError,
+    ReplayReceipt,
+    ReplayVerdict,
+)
 
 __all__ = [
     "PIPELINE_SCHEMA",
@@ -414,7 +420,7 @@ class EconResearchPipeline:
     ) -> None:
         self.project = project
         self.statefile = self.project.root / "pipeline_state.json"
-        self.replay_runner = replay_runner or IsolatedReplayRunner()
+        self._replay_runner = replay_runner
         self._state = self._load_or_init_state()
         self.reconcile()
 
@@ -562,9 +568,12 @@ class EconResearchPipeline:
                 and current.target_sha256 is not None
                 and current.target_sha256 != target_sha
             )
-            if missing_required or upstream_invalid or inputs_changed or target_changed:
+            retired = current.verifier_id in RETIRED_VERIFIERS
+            if missing_required or upstream_invalid or inputs_changed or target_changed or retired:
                 reason = (
-                    "upstream stage invalidated"
+                    "its verifier only compared text"
+                    if retired
+                    else "upstream stage invalidated"
                     if upstream_invalid
                     else "target digest changed"
                     if target_changed
@@ -923,6 +932,17 @@ class EconResearchPipeline:
             )
         )
 
+    def _replay(self, revision: int, *, compile_only: bool) -> ReplayReceipt:
+        """A verdict from Lean. Without one the stage stays as it was."""
+        if self._replay_runner is None:
+            raise EconError("This pipeline was opened without a Lean replay runner")
+        receipt = self._replay_runner.verify_project(
+            self.project, expected=revision, compile_only=compile_only
+        )
+        if receipt.verdict is ReplayVerdict.NOT_REPLAYED:
+            raise NotReplayedError(receipt.finding.code, receipt.finding.detail)
+        return receipt
+
     def run_lean_formalize(
         self,
         *,
@@ -946,13 +966,9 @@ class EconResearchPipeline:
             assert existing is not None
             return existing, None
         project_state = self._require_stage_ready(ResearchStage.LEAN_FORMALIZE)
-        replay_receipt = self.replay_runner.verify_project(
-            self.project,
-            expected=project_state["revision"],
-            compile_only=True,
-        )
+        replay_receipt = self._replay(project_state["revision"], compile_only=True)
         updated = self.project.read()
-        status = StageStatus.PASSED if replay_receipt.passed else StageStatus.REJECTED
+        status = StageStatus.PASSED if replay_receipt.compiled else StageStatus.REJECTED
         stage_receipt = self._record_receipt(
             StageReceipt(
                 stage=ResearchStage.LEAN_FORMALIZE,
@@ -961,7 +977,7 @@ class EconResearchPipeline:
                 inputs_sha256=self._stage_inputs_digest(updated, ResearchStage.LEAN_FORMALIZE),
                 duration_ms=replay_receipt.duration_ms,
                 verifier_id=replay_receipt.verifier_id,
-                notes=f"compiled_only: {replay_receipt.target_check.output}",
+                notes=f"compiled_only: {replay_receipt.finding.code}",
             )
         )
         return stage_receipt, replay_receipt
@@ -978,11 +994,7 @@ class EconResearchPipeline:
             assert existing is not None
             return existing, None
         project_state = self._require_stage_ready(ResearchStage.ISOLATED_REPLAY)
-        replay_receipt = self.replay_runner.verify_project(
-            self.project,
-            expected=project_state["revision"],
-            compile_only=False,
-        )
+        replay_receipt = self._replay(project_state["revision"], compile_only=False)
         updated = self.project.read()
         status = StageStatus.PASSED if replay_receipt.passed else StageStatus.REJECTED
         stage_receipt = self._record_receipt(
@@ -995,7 +1007,7 @@ class EconResearchPipeline:
                 verifier_id=replay_receipt.verifier_id,
                 notes=(
                     f"isolated_replay ({len(replay_receipt.controls)} controls passed): "
-                    f"{replay_receipt.target_check.output}"
+                    f"{replay_receipt.finding.code}"
                 ),
             )
         )

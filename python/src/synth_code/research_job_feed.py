@@ -19,6 +19,7 @@ def start(client, job, turn, tool_id):
     register_glyph_source(client, source, glyph_root)
     command = [
         sys.executable,
+        "-P",
         "-m",
         __name__,
         str(client.state),

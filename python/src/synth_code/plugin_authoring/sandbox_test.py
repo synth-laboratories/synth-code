@@ -52,24 +52,35 @@ from .models import (
 )
 
 __all__ = (
-    "DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH",
-    "DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH",
+    "MISMATCH_RUNS",
+    "PUBLIC_PAIR",
     "build_missing_evidence_payload",
     "build_synthetic_positive_control_payload",
+    "recorded_fixture",
     "run_isolated_sandbox_tests",
 )
 
-def _default_craftax_fixture(relative: str) -> Path:
+PUBLIC_PAIR: Final = "app/Craftax/public-pair.json"
+MISMATCH_RUNS: Final = "mismatch27/Craftax/runs.json"
+
+
+def _readable_file(path: Path) -> bool:
+    """A file behind a folder that may not be read counts as absent."""
+    try:
+        return path.is_file()
+    except PermissionError:
+        return False
+
+
+def recorded_fixture(relative: str) -> Path:
+    """Where RELATIVE of the recorded Craftax runs is. Looked for when a test needs it, never at import: the Mac
+    app's bridge imports this module where a sandbox forbids the look."""
     subpath = Path("artifacts") / "synth-code-v0.0.6" / "research-1218" / relative
     for parent in Path(__file__).resolve().parents:
         candidate = parent / subpath
-        if candidate.is_file():
+        if _readable_file(candidate):
             return candidate
     return subpath
-
-
-DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH: Final[Path] = _default_craftax_fixture("app/Craftax/public-pair.json")
-DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH: Final[Path] = _default_craftax_fixture("mismatch27/Craftax/runs.json")
 
 
 def _sha256_json(payload: Any) -> str:
@@ -79,14 +90,16 @@ def _sha256_json(payload: Any) -> str:
 
 def _load_json_fixture(
     explicit_data: Mapping[str, Any] | None,
-    fixture_path: Path,
+    given_path: Path | None,
+    fixture: str,
     *,
     plugin_id: str,
     fixture_name: str,
 ) -> Mapping[str, Any]:
     if explicit_data is not None:
         return explicit_data
-    if not fixture_path.is_file():
+    fixture_path = recorded_fixture(fixture) if given_path is None else given_path
+    if not _readable_file(fixture_path):
         raise AuthoringError(
             AuthoringErrorCode.TEST_HARNESS_FAILED,
             plugin_id,
@@ -289,8 +302,8 @@ def run_isolated_sandbox_tests(
     review_packet: AuthoringReviewPacket,
     *,
     authorized: bool = True,
-    public_pair_path: Path = DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH,
-    mismatch_runs_path: Path = DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH,
+    public_pair_path: Path | None = None,
+    mismatch_runs_path: Path | None = None,
     public_pair_data: Mapping[str, Any] | None = None,
     mismatch_runs_data: Mapping[str, Any] | None = None,
 ) -> SandboxTestReport:
@@ -314,11 +327,12 @@ def run_isolated_sandbox_tests(
         )
 
     pub_raw = _load_json_fixture(
-        public_pair_data, public_pair_path, plugin_id=plugin_id, fixture_name="public-pair.json"
+        public_pair_data, public_pair_path, PUBLIC_PAIR, plugin_id=plugin_id, fixture_name="public-pair.json"
     )
     mismatch_raw = _load_json_fixture(
         mismatch_runs_data,
         mismatch_runs_path,
+        MISMATCH_RUNS,
         plugin_id=plugin_id,
         fixture_name="mismatch27/Craftax/runs.json",
     )

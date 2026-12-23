@@ -1,4 +1,4 @@
-"""The typed refusal for a surface that needs the optional ``synth`` extra on a base install."""
+"""The typed refusal for a surface that needs an optional extra on a base install."""
 
 from __future__ import annotations
 
@@ -15,18 +15,18 @@ class SynthExtraPayload(TypedDict):
 
 
 class SynthExtraMissing(ImportError):
-    """``synth_ai`` (the ``synth`` extra) is not installed.
+    """An optional extra is not installed: ``synth`` (``synth_ai``) unless another is named.
 
     An ``ImportError`` so callers that already treat an absent SDK as unavailable keep
     doing so; the CLI renders :meth:`payload` as ``{"error": {...}}`` with exit 2.
     """
 
     code = "synth_extra_missing"
-    extra = "synth"
 
-    def __init__(self, command: str) -> None:
+    def __init__(self, command: str, *, extra: str = "synth", module: str = "synth_ai") -> None:
         self.command = command
-        super().__init__(f"{command}: Install synth-code[synth] to use this command.", name="synth_ai")
+        self.extra = extra
+        super().__init__(f"{command}: Install synth-code[{extra}] to use this command.", name=module)
 
     def payload(self) -> SynthExtraPayload:
         return {"code": self.code, "command": self.command, "extra": self.extra, "detail": self.msg}

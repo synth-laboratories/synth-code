@@ -9,6 +9,8 @@ import os
 import re
 import sqlite3
 import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,7 +18,10 @@ from synth_code_plugins._sdk import runtime_ops
 from synth_code_plugins._sdk.backend_environment import (
     INLINE_APPROVAL_PACKS,
     PUBLIC_PACKS,
+    Backend,
+    builder_missing,
     bundled_backend,
+    cannot_start,
     ensure_environment,
     plugin_envs_root,
     verified_environment,
@@ -27,7 +32,11 @@ from synth_code_plugins._sdk.contracts import ApprovalTier, Permission
 from .client import Rejected
 from .default_pack_seals import read_default_on_seal
 from .history import events
+from .hosted_packs import HostedPack, action_refusal
+from .labels import refusal_words
 from .limits import LIMITS
+from .plugin_envs import plugins_root
+from .session_command import session_command
 from .side_agents_preference import (
     SideAgentsPreferenceError,
     default_manifest_activation,
@@ -36,8 +45,15 @@ from .side_agents_preference import (
 )
 
 _RUNTIME_PACKS = ("containers", "harbor")
+
 _EFFECT_HEX = 32
 _AR_ALGORITHMS = frozenset({"ar-single", "ar-swarm"})
+
+
+def refusal_fields(refusal: BackendRefused) -> dict[str, object]:
+    """What a refused `plugins` command reports: its code always comes with words, and with the next step it has."""
+    fields = {"detail": refusal_words(refusal.code)} | refusal.payload()
+    return fields if refusal.next_action is None else fields | {"hint": refusal.next_action}
 
 
 # These worker refusals are emitted before the Hillclimb CLI can accept a launch.
@@ -347,9 +363,15 @@ def parsers(sub):
     activity_cmd = actions.add_parser("activity", help="Inspect observed runtime and approval activity")
     activity_cmd.add_argument("pack", nargs="?", default=None)
     activity_cmd.add_argument("--limit", type=int, default=50)
+    for action, target in (("install", "source"), ("remove", "pack")):
+        command = actions.add_parser(action, help=f"{action.capitalize()} a plugin package in this project")
+        command.add_argument("pack", metavar=target.upper())
+        command.add_argument("--confirm", dest="digest", help="Digest of the change shown without this option")
     for action in ("enable", "disable", "undo", "status", "call"):
         command = actions.add_parser(action)
         command.add_argument("pack")
+        if action in ("enable", "disable", "undo"):
+            command.add_argument("--confirm", dest="digest", help="Digest of the change shown without this option")
         if action == "call":
             command.add_argument("verb")
             command.add_argument("--arguments", default="{}")
@@ -365,10 +387,10 @@ def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-_SETTING_PREFIX = "pack-setting-"
+SETTING_PREFIX = "pack-setting-"
 # An undo's effect id carries this marker, so the next undo steps further back instead of
 # toggling the undo itself (SYN-6451).
-_UNDO_PREFIX = _SETTING_PREFIX + "undo-"
+_UNDO_PREFIX = SETTING_PREFIX + "undo-"
 
 
 _DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
@@ -390,7 +412,7 @@ def _scan_setting_events(client, pack, *, rows=None):
     for order, row in enumerate(events(client) if rows is None else rows, start=1):
         payload = row["payload"]
         effect = payload.get("effect")
-        if not isinstance(effect, str) or not effect.startswith(_SETTING_PREFIX):
+        if not isinstance(effect, str) or not effect.startswith(SETTING_PREFIX):
             continue
         kind = row["kind"]
         if kind == "effect.proposed" and payload.get("target") == name:
@@ -421,7 +443,7 @@ def _scan_setting_events(client, pack, *, rows=None):
             if effect in owner_proposals or effect in approved_core:
                 committed.append(effect)
                 committed_order = order
-        elif kind in ("effect.denied", "effect.superseded", "effect.refused") or (
+        elif kind in ("effect.denied", "effect.deferred", "effect.superseded", "effect.refused") or (
             kind == "effect.reconciled" and payload.get("result") == "refused"
         ):
             terminal.add(effect)
@@ -472,6 +494,109 @@ def _setting(client, pack, effect):
     ):
         raise BackendRefused("plugin_approval_invalid", "activate", "invalid_setting")
     return preview
+
+
+def cannot_start_line(pack: str) -> str | None:
+    """Why PACK would not start on this computer once it is approved, with the step that helps."""
+    if pack not in PUBLIC_PACKS or (refusal := cannot_start(bundled_backend(pack))) is None:
+        return None
+    step = "" if refusal.next_action is None else f". {refusal.next_action}"
+    return f"{pack} cannot start here yet: {refusal_words(refusal.code)}{step}"
+
+
+@dataclass(frozen=True, slots=True)
+class PackInstall:
+    """What became of the pack that an applied approval switched on: installed, or REFUSED here."""
+
+    pack: str
+    environment: str | None = None
+    refused: BackendRefused | None = None
+
+    @property
+    def installed(self) -> dict[str, object] | None:
+        return None if self.refused else {"pack": self.pack, "enabled": True, "environment": self.environment}
+
+    @property
+    def fault(self) -> str:
+        """`econ cannot start: cannot find uv`; empty once the pack is installed."""
+        return "" if self.refused is None else f"{self.pack} cannot start: {refusal_words(self.refused.code)}"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedPack:
+    """A pack that the owner switched on, with the digest of the program that was approved."""
+
+    pack: str
+    digest: str
+
+
+def _wanted(setting: dict[str, object]) -> ApprovedPack | None:
+    pack, digest = setting.get("pack"), setting.get("digest")
+    if setting.get("enabled") is not True or pack not in PUBLIC_PACKS:
+        return None
+    return ApprovedPack(pack, digest if isinstance(digest, str) else "")
+
+
+def approved_pack(client, effect: str) -> ApprovedPack | None:
+    """The pack that the owner's applied EFFECT switched on. None: EFFECT switched on no such pack, or is not applied."""
+    if not effect.startswith(SETTING_PREFIX) or client.viewer is not None:
+        return None
+    preview = client.send("preview", effect=effect)
+    if preview.get("phase") != "succeeded" or preview.get("action") == "enable_pack":
+        return None  # The runtime installs the pack of Core's card itself.
+    return _wanted(json.loads(preview["content"]))
+
+
+def install_pack(approved: ApprovedPack) -> PackInstall:
+    """Install APPROVED. The approval stands either way, so what stops the installation is part of the answer."""
+    try:
+        backend = bundled_backend(approved.pack)
+        if approved.digest != backend.digest:
+            raise BackendRefused("plugin_approval_invalid", "activate", "backend_digest_mismatch")
+        ensure_environment(backend, plugin_envs_root())
+    except BackendRefused as refusal:
+        return PackInstall(approved.pack, refused=refusal)
+    except OSError as error:
+        return PackInstall(approved.pack, refused=BackendRefused("plugin_backend_unavailable", "build", type(error).__name__))
+    return PackInstall(approved.pack, backend.digest)
+
+
+def install_approved(client, effect: str) -> PackInstall | None:
+    """Install the pack that the owner's applied EFFECT switched on. None: EFFECT switched on no such pack."""
+    approved = approved_pack(client, effect)
+    return None if approved is None else install_pack(approved)
+
+
+def environment_sealed(approved: ApprovedPack) -> bool:
+    """Whether an install of APPROVED was finished. Each use verifies the files themselves."""
+    return (plugin_envs_root() / f"{approved.digest}.sha256").is_file()
+
+
+def unfinished_packs(client, shipped: Callable[[str], Backend] = bundled_backend) -> list[tuple[str, ApprovedPack]]:
+    """The packs that are switched on in this run and were never installed, each with its effect."""
+    if client.viewer is not None:
+        return []
+    rows, left = list(events(client)), []
+    for pack in PUBLIC_PACKS:
+        if not (committed := _scan_setting_events(client, pack, rows=rows)[0]):
+            continue
+        approved = _wanted(json.loads(_setting(client, pack, committed[-1])["content"]))
+        # A changed program needs a new approval, which the list of plugins asks for.
+        if approved is not None and not environment_sealed(approved) and shipped(pack).digest == approved.digest:
+            left.append((committed[-1], approved))
+    return left
+
+
+def _being_installed(backend, envs_root: Path) -> bool:
+    """Whether some session builds BACKEND now: `ensure_environment` holds this lock meanwhile."""
+    try:
+        with (envs_root / f"{backend.digest}.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        return False
+    return False
 
 
 def _latest(client, pack):
@@ -541,7 +666,7 @@ def _resume_pending_enable(client, pack, name, backend, new_setting, previous, e
         if preview.get("name") != name:
             continue
         phase = preview.get("phase")
-        if phase in ("denied", "refused", "succeeded"):
+        if phase in ("denied", "refused", "succeeded", "superseded"):
             continue
         digest = preview.get("digest")
         if origin == "owner":
@@ -618,7 +743,7 @@ def _default_on_status(state_dir, pack, envs_root):
     }
 
 
-def _propose(client, name, content, previous=None, prefix=_SETTING_PREFIX, *, fresh_name=False):
+def _propose(client, name, content, previous=None, prefix=SETTING_PREFIX, *, fresh_name=False):
     """Propose writing ``name``. ``fresh_name`` marks a per-proposal uuid name no checkout
     can already hold, so it is a create; a stable marker name replaces what is there."""
     arguments = {
@@ -663,6 +788,14 @@ def _verify_owner_effect(client, effect, intent, *, prefix, name_prefix, stage="
         or not grant["name"].startswith(name_prefix)
     ):
         raise BackendRefused("plugin_approval_invalid", stage, "committed_intent_required")
+
+
+def answer_text(result: dict[str, object], *, terminal: bool) -> str:
+    """What a `plugins` command prints: JSON, but on a terminal an empty job list is words."""
+    return "No jobs" if terminal and result == {"jobs": []} else json.dumps(result, ensure_ascii=True)
+
+
+
 
 
 def _scope(client, workspace, pack):
@@ -910,7 +1043,7 @@ class InlineApproval:
             self.cursor = row["seq"]
             if row["kind"] in ("effect.succeeded", "effect.reconciled") and str(
                 row["payload"].get("effect", "")
-            ).startswith(_SETTING_PREFIX):
+            ).startswith(SETTING_PREFIX):
                 if self._approved_effect() != original:
                     raise BackendRefused("plugin_disabled", "source", "approval_changed")
                 break
@@ -962,6 +1095,20 @@ def _inline_pack_action(client, pack, action, *, verb, arguments):
     return result
 
 
+def _not_allowed(client, workspace, plugin_action, pack) -> BackendRefused:
+    """An unknown name is not found; a known extension without this action is named."""
+    from . import plugin_registry
+
+    cause = "owner_and_bundled_pack_required"
+    if client.viewer is not None:
+        return BackendRefused("plugin_not_allowed", "dispatch", cause)
+    try:
+        plugin_registry.inspect_plugin(plugin_registry.RegistryContext(workspace=workspace, client=client), pack)
+    except plugin_registry.PluginNotFoundError as error:
+        return BackendRefused(error.code, error.stage, error.cause, error.detail)
+    return BackendRefused("plugin_not_allowed", "dispatch", cause, f"{pack} has no `plugins {plugin_action}`")
+
+
 def _status_from_registry(client, workspace, pack):
     """Project CLI `plugins status` from the unified registry while preserving legacy pack shapes."""
     from . import plugin_registry
@@ -1010,11 +1157,13 @@ def _status_from_registry(client, workspace, pack):
             if "seal_error" in record.owner_metadata:
                 payload["error"] = dict(record.owner_metadata["seal_error"])
             return payload
-        return {
+        shown = {
             "pack": pack,
             "enabled": record.ready,
             "status": "active" if record.ready else "awaiting_environment",
         }
+        missing = None if record.ready else builder_missing()
+        return shown if missing is None else shown | {"error": missing.payload()}
     return {"pack": pack, **record.to_dict(agent_facing=ctx.is_agent_facing)}
 
 
@@ -1064,7 +1213,23 @@ def run(
     edition_scope=None,
     experimental=None,
     limit=50,
+    digest=None,
 ):
+    if plugin_action in ("install", "remove", "enable", "disable", "undo"):
+        from .plugin_package_cli import change_package, is_package
+        from .plugins_ui.models import PluginMutationAction
+
+        if plugin_action == "install":
+            return change_package(client, workspace, PluginMutationAction.INSTALL_LOCAL, pack, digest=digest)
+        if plugin_action == "remove" or is_package(Path(workspace), pack):
+            return change_package(client, workspace, PluginMutationAction(plugin_action), pack, digest=digest)
+    if pack == "local-index" and plugin_action in ("enable", "disable"):
+        setup = "index-preview" if plugin_action == "enable" else "index-disable"
+        raise BackendRefused(
+            "local_index_own_command", plugin_action, "grant_names_one_file",
+            detail="Local Index reads one file of this project and has its own command",
+            next_action=session_command(client, workspace, "side-angel", setup),
+        )
     if plugin_action in ("list", "inspect", "permissions", "activity"):
         return _registry_query(
             client,
@@ -1096,10 +1261,10 @@ def run(
         return _status_from_registry(client, workspace, pack)
     if pack in INLINE_APPROVAL_PACKS and client.viewer is None:
         return _inline_pack_action(client, pack, plugin_action, verb=verb, arguments=arguments)
+    if pack in tuple(HostedPack) and client.viewer is None:
+        raise action_refusal(HostedPack(pack), verb or plugin_action)
     if pack not in PUBLIC_PACKS or client.viewer is not None:
-        raise BackendRefused(
-            "plugin_not_allowed", "dispatch", "owner_and_bundled_pack_required"
-        )
+        raise _not_allowed(client, workspace, plugin_action, pack)
     client.send("start")
     scan = _scan_setting_events(client, pack)
     committed = scan[0]
@@ -1115,8 +1280,7 @@ def run(
         )
     except SideAgentsPreferenceError as error:
         raise BackendRefused(error.code, "activate", error.detail) from error
-    root = Path.home() / ".synth-code" / "plugins"
-    envs_root = plugin_envs_root()
+    root, envs_root = plugins_root(), plugin_envs_root()
     if plugin_action == "stage-harbor":
         if not enabled:
             raise BackendRefused("plugin_disabled", "stage-harbor", "approved_enable_required")
@@ -1178,6 +1342,9 @@ def run(
         return {"pack": pack, "enabled": True, "environment": backend.digest}
     env = envs_root / backend.digest
     if not verified_environment(backend, envs_root):
+        if _being_installed(backend, envs_root):
+            raise BackendRefused("plugin_installing", "dispatch", "environment_installing",
+                                 next_action=f"Installing {pack}. Call it again when that is done.")
         raise BackendRefused("plugin_backend_absent", "dispatch", "environment_missing")
     declared = (
         next((v for v in backend.manifest.tool.verbs if v.id == verb), None)
@@ -1221,6 +1388,7 @@ def run(
         "arguments": values,
         "context": {"state_dir": str(state), "effect_id": None},
     }
+
     receipt_path = None
     launch_fence = None
     already_claimed = False

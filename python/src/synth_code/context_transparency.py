@@ -15,11 +15,11 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from . import downloaded_packs, downloaded_skills, skills
+from . import downloaded_packs, downloaded_skills, project_file, skills
 from .edition import EditionUnavailable, Feature, feature_available
 from .extension_downloads import DownloadRefused
 from .labels import code_label
@@ -40,6 +40,7 @@ __all__ = [
     "gather_memory_transparency",
     "gather_roles_summary",
     "plugin_tier",
+    "read_role_settings",
     "read_workspace_toml",
     "redact_text",
     "short_digest",
@@ -242,6 +243,8 @@ class RoleProfileView:
     binding: str = "unconfigured"
     effort: str | None = None
     context_doc: str | None = None
+    # Whose copy the last turn read, as the runtime recorded it; None before a turn read one.
+    context_doc_origin: str | None = None
     source: str = "default"
     override_sha256: str | None = None
 
@@ -257,10 +260,20 @@ class RoleProfileView:
             "binding": self.binding,
             "effort": self.effort,
             "context_doc": self.context_doc,
+            "context_doc_origin": self.context_doc_origin,
             "source": self.source,
             "override_sha256": self.override_sha256,
             "override_sha256_short": self.override_sha256_short,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RoleSettings:
+    """The `[temper.roles]` tables the person set, and the file they are in."""
+
+    roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    path: str | None = None
+    sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,14 +351,6 @@ def _synth_code_home() -> Path:
     return Path.home() / _DEFAULT_HOME_DIR
 
 
-def _read_bounded_bytes(path: Path, *, max_bytes: int) -> bytes:
-    with path.open("rb") as stream:
-        raw = stream.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        raise ValueError(f"file exceeds {max_bytes} bytes")
-    return raw
-
-
 def read_workspace_toml(workspace: Path | None) -> tuple[dict[str, Any], str | None, str | None]:
     """Read `<workspace>/synth-code.toml` freshly from disk.
 
@@ -354,11 +359,10 @@ def read_workspace_toml(workspace: Path | None) -> tuple[dict[str, Any], str | N
     """
     if workspace is None:
         return {}, None, None
-    config_path = workspace / _WORKSPACE_CONFIG
-    if not config_path.is_file() or config_path.is_symlink():
-        return {}, None, None
     try:
-        raw = _read_bounded_bytes(config_path, max_bytes=_CONFIG_MAX_BYTES)
+        raw = project_file.read(workspace, _WORKSPACE_CONFIG, limit=_CONFIG_MAX_BYTES)
+        if raw is None:
+            return {}, None, None
         digest = hashlib.sha256(raw).hexdigest()
         parsed = tomllib.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
@@ -368,15 +372,41 @@ def read_workspace_toml(workspace: Path | None) -> tuple[dict[str, Any], str | N
     return parsed, _WORKSPACE_CONFIG, digest
 
 
+def read_role_settings(state: Path | None) -> RoleSettings:
+    """The person's own role settings: `synth-code.toml` in the runtime's state folder.
+
+    The runtime reads `[temper.roles]` there and nowhere else (`RoleTables::of` in
+    `src/turn_context/docs.rs`); the same table in the opened folder has no effect.
+    """
+    if state is None:
+        return RoleSettings()
+    path = state / _WORKSPACE_CONFIG
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return RoleSettings()
+    except OSError:
+        return RoleSettings(path=_home_relative(path))
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        temper = tomllib.loads(raw.decode("utf-8")).get("temper")
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return RoleSettings(path=_home_relative(path), sha256=digest)
+    roles = temper.get("roles") if isinstance(temper, dict) else None
+    tables = {name: table for name, table in roles.items() if isinstance(table, dict)} if isinstance(roles, dict) else {}
+    return RoleSettings(tables, _home_relative(path), digest)
+
+
 def _read_workspace_profile(workspace: Path | None) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Read `<workspace>/.synth-code/profile.json` freshly from disk."""
     if workspace is None:
         return None, None, None
-    target = workspace / _PROFILE_REL
-    if not target.is_file() or target.is_symlink():
+    if (workspace / _PROFILE_REL).is_symlink():
         return None, None, None
     try:
-        raw = _read_bounded_bytes(target, max_bytes=_CONFIG_MAX_BYTES)
+        raw = project_file.read(workspace, _PROFILE_REL, limit=_CONFIG_MAX_BYTES)
+        if raw is None:
+            return None, None, None
         digest = hashlib.sha256(raw).hexdigest()
         parsed = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -472,7 +502,9 @@ def _scan_skill_dir(
             else _home_relative(skill_file)
         )
         try:
-            raw = _read_bounded_bytes(skill_file, max_bytes=_SKILL_MAX_BYTES)
+            raw = project_file.read(child, skill_file.name, limit=_SKILL_MAX_BYTES)
+            if raw is None:
+                continue
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             name = child.name
@@ -699,8 +731,6 @@ def _workspace_scope_key(workspace: Path | None) -> str:
 def gather_memory_transparency(
     workspace: Path | None,
     view: Mapping[str, Any],
-    *,
-    workspace_toml: Mapping[str, Any] | None = None,
 ) -> MemoryTransparencyView:
     """Gather workspace-scoped memory and research-record status, counts, and budget usage."""
     scope_key = _workspace_scope_key(workspace)
@@ -712,22 +742,9 @@ def gather_memory_transparency(
             research_record=ResearchRecordStatusView(available=False),
         )
 
-    # Check explicit opt-in / opt-out settings in active profile, workspace profile, or synth-code.toml.
+    # The opened folder has no say here: the runtime reads no memory setting from it.
     session_profile = view.get("profile") if isinstance(view.get("profile"), Mapping) else {}
-    ws_profile, _, _ = _read_workspace_profile(workspace)
-    mem_toml = (
-        workspace_toml.get("memory")
-        if isinstance(workspace_toml, Mapping) and isinstance(workspace_toml.get("memory"), Mapping)
-        else {}
-    )
-    explicit_flag: bool | None = None
-    if isinstance(session_profile.get("memory"), bool):
-        explicit_flag = session_profile["memory"]
-    elif isinstance((ws_profile or {}).get("memory"), bool):
-        explicit_flag = (ws_profile or {})["memory"]
-    elif isinstance(mem_toml.get("enabled"), bool):
-        explicit_flag = mem_toml["enabled"]
-
+    explicit_flag = session_profile.get("memory")
     if explicit_flag is False:
         return MemoryTransparencyView(
             enabled=False,
@@ -947,196 +964,90 @@ def gather_roles_summary(
     workspace: Path | None,
     view: Mapping[str, Any],
     core_model: str,
-    *,
-    workspace_toml: Mapping[str, Any] | None = None,
-    workspace_toml_path: str | None = None,
-    workspace_toml_sha256: str | None = None,
+    settings: RoleSettings,
 ) -> RolesSummaryView:
-    """Gather effective role profiles and strictly redacted model bindings."""
+    """The roles as the runtime reports them, with the file each one's settings come from."""
     ws_profile, ws_profile_path, ws_profile_sha256 = _read_workspace_profile(workspace)
     session_profile = view.get("profile") if isinstance(view.get("profile"), Mapping) else None
-    effective_profile: Mapping[str, Any] = (
-        session_profile if session_profile is not None else (ws_profile or {})
-    )
-    if ws_profile is not None:
-        profile_source = "workspace"
-    elif session_profile is not None:
-        profile_source = "session"
-    else:
-        profile_source = "default"
+    # A session keeps the profile it was opened with; the folder's file is what the next one starts from.
+    profile: Mapping[str, Any] = session_profile if session_profile is not None else (ws_profile or {})
 
-    temper_roles: Mapping[str, Any] = {}
-    if isinstance(workspace_toml, Mapping):
-        temper = workspace_toml.get("temper")
-        roles_tbl = temper.get("roles") if isinstance(temper, Mapping) else None
-        if isinstance(roles_tbl, Mapping):
-            temper_roles = roles_tbl
+    def profile_source(key: str) -> str:
+        if ws_profile is not None and key in ws_profile and ws_profile[key] == profile.get(key):
+            return "workspace"
+        return "session" if session_profile is not None and key in session_profile else "default"
 
-    side_agents_by_name: dict[str, Mapping[str, Any]] = {
+    reported: dict[str, Mapping[str, Any]] = {
         str(agent["name"]): agent
         for agent in view.get("side_agents") or ()
         if isinstance(agent, Mapping) and agent.get("name")
     }
-    docs_by_role: dict[str, list[Mapping[str, Any]]] = {}
-    for doc in view.get("context_docs") or ():
-        if isinstance(doc, Mapping) and doc.get("role"):
-            docs_by_role.setdefault(str(doc["role"]), []).append(doc)
 
-    user_side_bindings = _load_user_side_bindings()
+    # Until a runtime reports its roles, the person's settings name the ones it will have.
+    in_effect = reported if "side_agents" in view else settings.roles
 
-    # Core role binding and provenance.
-    core_binding_raw = core_model if core_model and core_model != "unconfigured" else effective_profile.get("core")
-    core_binding = _format_binding(core_binding_raw)
-    core_toml = temper_roles.get("core") if isinstance(temper_roles.get("core"), Mapping) else {}
-    core_doc: str | None = None
-    for doc in docs_by_role.get("core", ()):
-        if doc.get("kind") == "role_doc" and doc.get("state") == "used" and doc.get("path"):
-            core_doc = redact_text(str(doc["path"]))
-            break
-    if core_doc is None and isinstance(core_toml.get("context_doc"), str):
-        core_doc = redact_text(core_toml["context_doc"])
-    core_effort = (
-        redact_text(str(core_toml["effort"]))
-        if isinstance(core_toml.get("effort"), str)
-        else (
-            redact_text(str(effective_profile["core_effort"]))
-            if isinstance(effective_profile.get("core_effort"), str)
-            else None
-        )
-    )
-    core_customized = bool(core_toml) or (ws_profile is not None and "core" in ws_profile)
-    core_override_sha = workspace_toml_sha256 if core_toml else (ws_profile_sha256 if core_customized else None)
-    roles: list[RoleProfileView] = [
-        RoleProfileView(
-            role="core",
-            label="Core",
-            enabled=True,
-            binding=core_binding,
-            effort=core_effort,
-            context_doc=core_doc,
-            source="workspace" if core_customized else ("session" if session_profile is not None else "default"),
-            override_sha256=core_override_sha,
-        )
-    ]
-
-    # Collect side / custom roles from runtime view, workspace synth-code.toml, profile, and side model bindings.
-    profile_roles = effective_profile.get("roles") if isinstance(effective_profile.get("roles"), Mapping) else {}
-    ws_profile_roles = (ws_profile or {}).get("roles") if isinstance((ws_profile or {}).get("roles"), Mapping) else {}
-    ordered_side_names: list[str] = []
-    for candidate in (
-        *_STANDARD_SIDE_ROLES,
-        *side_agents_by_name.keys(),
-        *(k for k in temper_roles if k not in ("core", "subagent")),
-        *(k for k in profile_roles if k not in ("core", "subagent")),
-        *(k for k in ws_profile_roles if k not in ("core", "subagent")),
-        *(k for k in user_side_bindings if k != "side"),
-    ):
-        if candidate not in ordered_side_names and (
-            candidate in side_agents_by_name
-            or candidate in temper_roles
-            or candidate in profile_roles
-            or candidate in ws_profile_roles
-            or candidate in user_side_bindings
-        ):
-            ordered_side_names.append(candidate)
-
-    side_default_raw = effective_profile.get("side")
-    side_default_binding = _format_binding(side_default_raw)
-    side_all_user = user_side_bindings.get("side")
-
-    for name in ordered_side_names:
-        runtime_cfg = side_agents_by_name.get(name, {})
-        toml_cfg = temper_roles.get(name) if isinstance(temper_roles.get(name), Mapping) else {}
-        prof_cfg = profile_roles.get(name) if isinstance(profile_roles.get(name), Mapping) else {}
-        ws_prof_cfg = ws_profile_roles.get(name) if isinstance(ws_profile_roles.get(name), Mapping) else {}
-        user_binding = user_side_bindings.get(name) or side_all_user
-
-        enabled = True
-        if isinstance(toml_cfg.get("enabled"), bool):
-            enabled = toml_cfg["enabled"]
-        elif isinstance(prof_cfg.get("enabled"), bool):
-            enabled = prof_cfg["enabled"]
-        elif runtime_cfg.get("enabled") is False or (
-            name == "advisor" and effective_profile.get("advisor") is False
-        ):
-            enabled = False
-
-        # Binding precedence: workspace role override -> profile role override -> user side binding -> side default.
-        binding_source = "default"
-        if "model" in toml_cfg or "provider" in toml_cfg or "binding" in toml_cfg:
-            binding_str = _format_binding(toml_cfg.get("binding") or toml_cfg)
-            binding_source = "workspace"
-        elif ws_prof_cfg and ("model" in ws_prof_cfg or "provider" in ws_prof_cfg or "binding" in ws_prof_cfg):
-            binding_str = _format_binding(ws_prof_cfg.get("binding") or ws_prof_cfg)
-            binding_source = "workspace"
-        elif prof_cfg and ("model" in prof_cfg or "provider" in prof_cfg or "binding" in prof_cfg):
-            binding_str = _format_binding(prof_cfg.get("binding") or prof_cfg)
-            binding_source = "session"
-        elif user_binding is not None:
-            binding_str = _format_binding(
-                {
-                    "provider": getattr(user_binding, "provider", None),
-                    "model": getattr(user_binding, "model", None),
-                    "effort": getattr(user_binding, "effort", None),
-                }
-            )
-            binding_source = "user"
-        else:
-            binding_str = side_default_binding
-            binding_source = "workspace" if (ws_profile is not None and "side" in ws_profile) else (
-                "session" if session_profile is not None and "side" in session_profile else "default"
-            )
-
-        effort_raw = (
-            toml_cfg.get("effort")
-            or ws_prof_cfg.get("effort")
-            or prof_cfg.get("effort")
-            or runtime_cfg.get("effort")
-            or (getattr(user_binding, "effort", None) if user_binding is not None else None)
-        )
-        effort = redact_text(str(effort_raw)) if isinstance(effort_raw, str) and effort_raw.strip() else None
-
-        doc_raw = toml_cfg.get("context_doc") or ws_prof_cfg.get("context_doc") or runtime_cfg.get("context_doc")
-        if doc_raw is None:
-            for doc in docs_by_role.get(name, ()):
-                if doc.get("kind") == "role_doc" and doc.get("state") == "used" and doc.get("path"):
-                    doc_raw = doc["path"]
-                    break
-        context_doc = redact_text(str(doc_raw)) if isinstance(doc_raw, str) and doc_raw.strip() else None
-
-        ws_overridden = bool(toml_cfg) or bool(ws_prof_cfg)
-        effective_source = "workspace" if ws_overridden else binding_source
-        override_sha = workspace_toml_sha256 if toml_cfg else (ws_profile_sha256 if ws_prof_cfg else None)
-        roles.append(
-            RoleProfileView(
-                role=redact_text(name),
-                label=_role_label(redact_text(name)),
-                enabled=enabled,
-                binding=binding_str,
-                effort=effort,
-                context_doc=context_doc,
-                source=effective_source,
-                override_sha256=override_sha,
-            )
+    def role_view(role: str, *, enabled: bool, binding: str, effort: object, source: str) -> RoleProfileView:
+        table = settings.roles.get(role)
+        document, origin = _role_document(view, role, in_effect.get(role, table or {}))
+        return RoleProfileView(
+            role=redact_text(role),
+            label="Core" if role == "core" else _role_label(redact_text(role)),
+            enabled=enabled,
+            binding=binding,
+            effort=redact_text(effort) if isinstance(effort, str) and effort.strip() else None,
+            context_doc=document,
+            context_doc_origin=origin,
+            source="settings" if table else source,
+            override_sha256=settings.sha256 if table else (ws_profile_sha256 if source == "workspace" else None),
         )
 
-    if not ordered_side_names and side_default_raw is not None:
-        roles.append(
-            RoleProfileView(
-                role="side",
-                label="Side",
-                enabled=effective_profile.get("advisor") is not False,
-                binding=side_default_binding,
-                source="workspace" if (ws_profile is not None and "side" in ws_profile) else "session",
-                override_sha256=ws_profile_sha256 if (ws_profile is not None and "side" in ws_profile) else None,
-            )
-        )
+    core_binding = core_model if core_model and core_model != "unconfigured" else profile.get("core")
+    roles = [role_view(
+        "core", enabled=True, binding=_format_binding(core_binding), effort=None, source=profile_source("core"),
+    )]
+
+    bindings = _load_user_side_bindings()
+    names = dict.fromkeys(name for name in _STANDARD_SIDE_ROLES if name in in_effect or name in bindings)
+    names.update(dict.fromkeys(name for name in (*in_effect, *bindings) if name not in ("core", "subagent", "side")))
+    for name in names:
+        agent = in_effect.get(name, {})
+        binding = bindings.get(name) or bindings.get("side")
+        off = agent.get("enabled") is False or (name == "advisor" and profile.get("advisor") is False)
+        roles.append(role_view(
+            name,
+            enabled=not off,
+            binding=_format_binding(
+                profile.get("side") if binding is None
+                else {"provider": binding.provider, "model": binding.model, "effort": binding.effort}
+            ),
+            effort=agent.get("effort") or (binding.effort if binding is not None else None),
+            source=profile_source("side") if binding is None else "user",
+        ))
+    if not names and profile.get("side") is not None:
+        roles.append(role_view(
+            "side", enabled=profile.get("advisor") is not False, binding=_format_binding(profile["side"]),
+            effort=None, source=profile_source("side"),
+        ))
 
     return RolesSummaryView(
-        profile_source=profile_source,
+        profile_source=profile_source("core"),
         profile_path=ws_profile_path,
         profile_sha256=ws_profile_sha256,
-        temper_config_path=workspace_toml_path,
-        temper_config_sha256=workspace_toml_sha256,
+        temper_config_path=settings.path,
+        temper_config_sha256=settings.sha256,
         roles=tuple(roles),
     )
+
+
+def _role_document(
+    view: Mapping[str, Any], role: str, settings: Mapping[str, Any]
+) -> tuple[str | None, str | None]:
+    """The document the role's last turn read and whose copy it was, else the one its settings name."""
+    for doc in view.get("context_docs") or ():
+        if not isinstance(doc, Mapping) or doc.get("role") != role or doc.get("kind") != "role_doc":
+            continue
+        if doc.get("state") == "used" and doc.get("path"):
+            origin = doc.get("origin")
+            return redact_text(str(doc["path"])), redact_text(origin) if isinstance(origin, str) else None
+    named = settings.get("context_doc")
+    return (redact_text(named) if isinstance(named, str) and named.strip() else None), None

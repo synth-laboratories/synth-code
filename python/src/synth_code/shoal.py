@@ -19,18 +19,25 @@ from functools import cache
 from time import monotonic, time
 from urllib import error, parse, request
 
-import certifi
+try:
+    import certifi
+except ImportError:
+    certifi = None  # type: ignore[assignment]
 
 from .accounting import receipt_accounting
 from .limits import LIMITS
+from .provider_problem import GRANT_ENDED
 from .shoal_stream import (
     PROGRESS_DELTAS,
+    IncompleteResponse,
     ResponseCursor,
     ShoalError,
     StreamInterrupted,
     require_served_model,
     response_body,
+    without_credential,
 )
+from .step_images import is_picture_output
 
 __all__ = [
     "CUSTODY_POLL_SECONDS",
@@ -201,8 +208,18 @@ class SameOrigin(request.HTTPRedirectHandler):
 
 @cache
 def tls_context() -> ssl.SSLContext:
-    """Verify servers against certifi's bundle, independent of the host's trust store."""
-    return ssl.create_default_context(cafile=certifi.where())
+    """Verify servers against certifi's bundle when installed, else system trust store.
+
+    SSL_CERT_FILE adds the certificates of an organization's own network. The installer names it
+    and sign-in reads it, so without it here a person could sign in and then reach nothing.
+    """
+    if certifi is None:
+        return ssl.create_default_context()
+    context = ssl.create_default_context(cafile=certifi.where())
+    own = os.environ.get("SSL_CERT_FILE")
+    if own and os.path.isfile(own):  # OpenSSL also passes over a name without a file.
+        context.load_verify_locations(cafile=own)
+    return context
 
 
 def opener() -> request.OpenerDirector:
@@ -755,7 +772,7 @@ def _resume_step_response(
                 response, None, on_event,
                 line_bytes=budgets.provider_line_bytes,
                 stream_bytes=budgets.adapter_stdout_bytes,
-                response_id=cursor.response_id, expected_model=expected_model, cursor=cursor,
+                response_id=cursor.response_id, expected_model=expected_model, cursor=cursor, credential=token,
             )
     except error.HTTPError as failure:
         with failure:
@@ -764,6 +781,9 @@ def _resume_step_response(
             ) from failure
     except StreamInterrupted as failure:
         raise _stream_disconnected(failure.code, cursor.response_id) from failure
+    except IncompleteResponse:
+        # The answer ended and was settled; `_post_once` binds it to the accepted response.
+        raise
     except AttemptCustodyLost as failure:
         raise _stream_disconnected("shoal_resume_custody_lost", cursor.response_id) from failure
     except OSError as failure:
@@ -774,6 +794,15 @@ def _resume_step_response(
         failure.response_started = True
         failure.shoal_response_id = cursor.response_id
         raise ProviderFault(exception_fault(failure)) from failure
+
+
+def _refused_grant(code: str, token: str) -> str | None:
+    """Which side grant the refusal is about. Only side agents have one, so other callers load nothing."""
+    if code not in GRANT_ENDED:
+        return None
+    from .side_grant import named_by
+
+    return named_by(token)
 
 
 def _post_once(
@@ -807,7 +836,7 @@ def _post_once(
                     response, on_delta, on_event,
                     line_bytes=budgets.provider_line_bytes,
                     stream_bytes=budgets.adapter_stdout_bytes,
-                    response_id=response_id, expected_model=data.get("model"), cursor=cursor,
+                    response_id=response_id, expected_model=data.get("model"), cursor=cursor, credential=token,
                 )
         except StreamInterrupted as failure:
             if not resume_stream:
@@ -831,16 +860,18 @@ def _post_once(
             raw = exc.read(ERROR_BODY_BYTES_MAX + 1)
             if len(raw) > ERROR_BODY_BYTES_MAX:
                 raise ValueError("HTTP error body exceeded byte limit")
-            payload = json.loads(raw)
+            payload = json.loads(without_credential(raw, token))
         except (OSError, ValueError) as decode_error:
             raise ShoalError(
                 "invalid_http_error_body", status=exc.code
             ) from decode_error
+        code = refusal_code(payload)
         raise ShoalError(
-            refusal_code(payload),
+            code,
             status=exc.code,
             stage=refusal_stage(payload),
             retry_after=_refusal_retry_after(payload, exc.headers),
+            detail=_refused_grant(code, token),
         ) from exc
     except error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
@@ -855,7 +886,7 @@ def _post_once(
         raise ProviderFault(fault) from failure
 
 
-def _served(result, *, organization, checkpoint, expected_model=STEP_MODEL):
+def _served(result, *, organization, checkpoint, expected_model=STEP_MODEL, ended="completed"):
     """Check the served envelope and return the receipt fields Shoal reported."""
     require_served_model(result, expected_model)
     shoal_meta = result.get("shoal") if isinstance(result.get("shoal"), dict) else {}
@@ -889,7 +920,7 @@ def _served(result, *, organization, checkpoint, expected_model=STEP_MODEL):
         and result["organization_id"] != organization
     ):
         raise ShoalError("account_org_mismatch", status=403)
-    if result.get("status") != "completed" or not result.get("id"):
+    if result.get("status") != ended or not result.get("id"):
         raise ShoalError("incomplete_response")
     return {
         "shoal_receipt_id": shoal_meta.get("receipt_id"),
@@ -968,6 +999,8 @@ class StepDisposition(StrEnum):
     """Additional terminal facts attached to a validated provider step receipt."""
 
     COMPLETED_EMPTY = "completed_empty"
+    # The answer reached the output limit before any text or whole tool call.
+    OUTPUT_LIMIT = "output_limit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1044,7 +1077,7 @@ def _check_grant_file_model(model: str) -> None:
         raise ShoalError("inference_grant_scope_mismatch", status=403)
 
 
-def _input_item(index: int, item: object) -> Mapping[str, object]:
+def _input_item(index: int, item: object, pictures: bool) -> Mapping[str, object]:
     if not isinstance(item, Mapping) or item.get("type") not in INPUT_ITEM_TYPES:
         raise _refuse_request(f"input[{index}] is not a message, function_call or function_call_output")
     match item["type"]:
@@ -1054,7 +1087,8 @@ def _input_item(index: int, item: object) -> Mapping[str, object]:
             ):
                 raise _refuse_request(f"input[{index}] function_call needs call_id, name and string arguments")
         case "function_call_output":
-            if not _nonempty(item.get("call_id")) or not isinstance(item.get("output"), str):
+            output = item.get("output")
+            if not _nonempty(item.get("call_id")) or not (isinstance(output, str) or (pictures and is_picture_output(output))):
                 raise _refuse_request(f"input[{index}] function_call_output needs call_id and string output")
     return item
 
@@ -1093,11 +1127,14 @@ DIRECT_MANAGER_INSTRUCTION = (
 )
 
 
-def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = None) -> dict[str, object]:
+def step_body(
+    step: Mapping[str, object], *, stream: bool, effort: str | None = None, pictures: bool = False
+) -> dict[str, object]:
     """The `/v1/responses` body for one step frame. Byte-identical across replays.
 
     `effort` is the admitted offer's reasoning effort on a catalog-bound Gateway session,
     which must repeat it (Gateway `validate_choice`); hosted Shoal sessions pass None.
+    `pictures` admits an inline PNG in a call output; Shoal itself answers `unsupported_modality`.
     """
     if effort is not None and effort not in GATEWAY_EFFORTS:
         raise _refuse_request(f"effort {effort!r} is not a Gateway effort")
@@ -1156,7 +1193,7 @@ def step_body(step: Mapping[str, object], *, stream: bool, effort: str | None = 
     body: dict[str, object] = {
         "model": _selected_model(step),
         "instructions": step["instructions"],
-        "input": [dict(_input_item(i, item)) for i, item in enumerate(items)],
+        "input": [dict(_input_item(i, item, pictures)) for i, item in enumerate(items)],
         "tools": [dict(_tool(i, tool)) for i, tool in enumerate(tools)],
         "tool_choice": tool_choice,
         "parallel_tool_calls": False,
@@ -1229,8 +1266,8 @@ def step_messages(result: Mapping[str, object]) -> list[dict[str, object]]:
     return [message for message in output_messages(result) if message["text"]]
 
 
-def _confirmed_empty_core_output(result: Mapping[str, object]) -> bool:
-    """Require a bounded completed response identity and usage with no visible tokens."""
+def _measured(result: Mapping[str, object]) -> bool:
+    """Require a bounded response identity and a consistent usage."""
     if _validated_response_id(result.get("id")) is None:
         return False
     usage = result.get("usage")
@@ -1243,8 +1280,25 @@ def _confirmed_empty_core_output(result: Mapping[str, object]) -> bool:
         input_tokens, output_tokens, total_tokens
     )):
         return False
-    if total_tokens != input_tokens + output_tokens:
+    return total_tokens == input_tokens + output_tokens
+
+
+def _cut_before_any_output(cut: IncompleteResponse) -> bool:
+    """The output limit ended a measured answer that had shown no text: no tool can have started from it."""
+    return (
+        cut.reason == "max_output_tokens"
+        and isinstance(cut.response.get("output"), list)
+        and _measured(cut.response)
+        and not step_messages(cut.response)
+    )
+
+
+def _confirmed_empty_core_output(result: Mapping[str, object]) -> bool:
+    """Require a measured completed response with no visible tokens."""
+    if not _measured(result):
         return False
+    usage = result["usage"]
+    output_tokens = usage["output_tokens"]
     details = usage.get("output_tokens_details")
     reasoning_tokens = 0 if details is None else (
         details.get("reasoning_tokens") if isinstance(details, dict) else None
@@ -1303,26 +1357,34 @@ def request_step(
     raw_fail_fast = step.get("fail_fast_single_flight", False)
     if type(raw_fail_fast) is not bool:
         raise _refuse_request("fail_fast_single_flight is not a bool")
-    result = _post(
-        body,
-        budget_resend_key(key, step.get("budget_resend")),
-        origin=origin,
-        token=token,
-        opener=opener,
-        budgets=budgets,
-        on_delta=None,
-        on_event=on_event,
-        fail_fast_single_flight=raw_fail_fast,
-        has_custody=has_custody,
-        resume_stream=on_event is not None,
-    )
+    disposition = {}
+    try:
+        result = _post(
+            body,
+            budget_resend_key(key, step.get("budget_resend")),
+            origin=origin,
+            token=token,
+            opener=opener,
+            budgets=budgets,
+            on_delta=None,
+            on_event=on_event,
+            fail_fast_single_flight=raw_fail_fast,
+            has_custody=has_custody,
+            resume_stream=on_event is not None,
+        )
+    except IncompleteResponse as cut:
+        if role is not StepRole.CORE or not enabled or not _cut_before_any_output(cut):
+            raise
+        result = cut.response
+        disposition["disposition"] = StepDisposition.OUTPUT_LIMIT
     served = _served(
-        result, organization=organization, checkpoint=checkpoint, expected_model=body["model"]
+        result, organization=organization, checkpoint=checkpoint, expected_model=body["model"],
+        ended="incomplete" if disposition else "completed",
     )
     messages = step_messages(result)
-    calls = function_calls(result, tools_enabled=enabled, maximum=SERIAL_TOOL_CALLS)
-    disposition = {}
-    if not messages and not calls and not empty_output_allowed(step):
+    # A call that was cut is no call: it is never parsed, reported or run.
+    calls = [] if disposition else function_calls(result, tools_enabled=enabled, maximum=SERIAL_TOOL_CALLS)
+    if not disposition and not messages and not calls and not empty_output_allowed(step):
         if role is not StepRole.CORE or body["model"] != STEP_MODEL or not _confirmed_empty_core_output(result):
             raise StepInvalid(StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")
         disposition["disposition"] = StepDisposition.COMPLETED_EMPTY

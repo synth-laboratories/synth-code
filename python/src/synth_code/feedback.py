@@ -8,6 +8,7 @@ from uuid import UUID
 
 from .account import authority
 from .account_http import AdapterError, api
+from .fault_words import notice
 from .limits import LIMITS
 from .synth_authority import AuthorityRefused, sdk_error
 
@@ -67,7 +68,7 @@ def submit(message: str, report_id: UUID) -> dict[str, str]:
         if error.kind.status == 429:
             raise FeedbackError("Feedback rate limit reached. Try again shortly.") from error
         if not error.uncertain:
-            raise FeedbackError(f"Feedback refused ({error.kind}).") from error
+            raise FeedbackError(f"Feedback refused. {notice(error)}.") from error
         raise FeedbackError(
             f"Feedback delivery unconfirmed. Report ID {identity}.", uncertain=True
         ) from error

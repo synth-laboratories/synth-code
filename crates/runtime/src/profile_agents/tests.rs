@@ -38,6 +38,7 @@ const TOOLS: &[&str] = &[
     "result_walkthrough_compile_and_file", // lane:memory (SYN-6647)
     "result_walkthrough_read", // lane:memory (SYN-6647)
     "finish_review",   // SYN-6624 typed Advisor review outcome
+    "compute_figures",
 ];
 
 fn catalog() -> ToolCatalog<'static> {
@@ -160,6 +161,7 @@ fn staged_change_applies_only_at_next_turn_boundary() -> Result<()> {
             cadence: Cadence::Every { seconds: 600 },
             signals: vec![],
             skip_when_unchanged: false,
+            review_limit: None,
         }),
         reason: "quieter".into(),
     };

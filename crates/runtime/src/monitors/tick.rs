@@ -7,6 +7,7 @@ use super::model::{
     Condition, Every, Monitor, Observation, ObservationRefused, ProbeObservationError, Source,
 };
 use super::store::{self, Approval, ProbeApprovalPin, StoredMonitor};
+use crate::set_aside::{self, Row, RowKind};
 use anyhow::Result;
 use engine_core::limits::MONITOR_BACKLOG_ROWS_MAX;
 use rusqlite::Transaction;
@@ -120,6 +121,16 @@ pub(crate) struct TickOutcome {
     pub(crate) quarantined: Vec<ProbeFailureNotice>,
 }
 
+impl TickOutcome {
+    fn absorb(&mut self, monitor: Self) {
+        self.fired.extend(monitor.fired);
+        self.refused.extend(monitor.refused);
+        self.truncated.extend(monitor.truncated);
+        self.first_probe_failures.extend(monitor.first_probe_failures);
+        self.quarantined.extend(monitor.quarantined);
+    }
+}
+
 /// The owner and diagnostic for a probe's first failure or quarantine transition.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct ProbeFailureNotice {
@@ -154,84 +165,103 @@ impl ProbeFailureNotice {
 }
 
 /// Evaluate every approved, due monitor of `run` at `observed_at_ms`, persist each
-/// monitor's state and drop expired ones. Pending probes are never observed.
+/// monitor's state and drop expired ones. Pending probes are never observed. A monitor that
+/// cannot be read or evaluated stands aside; the others go on.
 pub(crate) fn tick(tx: &Transaction, run: &str, observed_at_ms: u64, observe: &mut dyn Observe) -> Result<TickOutcome> {
     let mut outcome = TickOutcome::default();
-    for stored in store::list(tx, run)? {
-        if stored.approval != Approval::Approved {
-            continue;
-        }
-        let monitor = &stored.monitor;
-        if store::watches_mounted_snapshot(tx, run, &monitor.spec)? {
-            store::remove(tx, run, &monitor.id)?;
-            continue;
-        }
-        if expired(monitor, &stored.state, observed_at_ms) {
-            store::remove(tx, run, &monitor.id)?;
-            continue;
-        }
-        let control = super::control::state(tx, run, &monitor.id)?;
-        if control.paused || control.next_eligible_at_ms.is_some_and(|at| observed_at_ms < at)
-            || !due(monitor, &stored.state, observed_at_ms)
-        {
-            continue;
-        }
-        let is_probe = matches!(monitor.spec.source, Source::Probe { .. });
-        let pin = if is_probe { store::load_probe_pin(tx, run, &monitor.id)? } else { None };
-        let reading = match observe.observe_stored(&stored, pin.as_ref())? {
-            Ok(reading) => reading,
-            Err(refusal) => {
-                if is_probe {
-                    persist_probe_refusal(tx, run, &stored, observed_at_ms, &refusal, &mut outcome)?;
-                } else if let ObservationRefused::FileFailed { cause } = &refusal
-                    && stored.state.file_refusal.as_ref() != Some(cause)
-                {
-                    let mut state = stored.state.clone();
-                    state.file_refusal = Some(cause.clone());
-                    store::save_state(tx, run, &monitor.id, &state)?;
-                }
-                outcome.refused.push((monitor.id.clone(), refusal));
-                continue;
+    let observed_ms = i64::try_from(observed_at_ms)?;
+    for id in store::ids(tx, run)? {
+        let mut own = TickOutcome::default();
+        let done = set_aside::guard(tx, Row::new(RowKind::Monitor, run, &id), observed_ms, || {
+            match store::load(tx, run, &id)? {
+                Some(stored) => tick_one(tx, run, &stored, observed_at_ms, &mut *observe, &mut own),
+                None => Ok(()),
             }
-        };
-        if let Err(refusal) = reading.observation.check() {
-            if is_probe {
-                persist_probe_refusal(tx, run, &stored, observed_at_ms, &refusal, &mut outcome)?;
-            }
-            outcome.refused.push((monitor.id.clone(), refusal));
-            continue;
-        }
-        let mut state = stored.state.clone();
-        // Rows the observation folded since this monitor last looked: each is evaluated in
-        // order, as an uninterrupted daemon passing between them would have (lane:glyphdur2).
-        if control.next_eligible_at_ms.is_some() {
-            // The first post-resume sample compares against the retained baseline.
-            // Folded backlogs can contain transitions from the paused interval.
-            super::control::first_observation_after_resume(tx, run, &monitor.id)?;
-        } else {
-            for row in replayed(monitor, &state, &reading.observation, observe, &mut outcome)? {
-                match step(monitor, &state, &row, None, None, &BTreeMap::new(), observed_at_ms, &mut outcome) {
-                    Some(next) => state = next,
-                    None => break,
-                }
-            }
-        }
-        let observation = carried(&state, reading.observation);
-        match step(
-            monitor,
-            &state,
-            &observation,
-            reading.evidence_ref.as_deref(),
-            reading.cause_seq,
-            &reading.unavailable_fields,
-            observed_at_ms,
-            &mut outcome,
-        ) {
-            Some(next) => store::save_state(tx, run, &monitor.id, &next)?,
-            None => store::remove(tx, run, &monitor.id)?,
+        })?;
+        if done.is_some() {
+            outcome.absorb(own);
         }
     }
     Ok(outcome)
+}
+
+fn tick_one(
+    tx: &Transaction, run: &str, stored: &StoredMonitor, observed_at_ms: u64, observe: &mut dyn Observe,
+    outcome: &mut TickOutcome,
+) -> Result<()> {
+    if stored.approval != Approval::Approved {
+        return Ok(());
+    }
+    let monitor = &stored.monitor;
+    if store::watches_mounted_snapshot(tx, run, &monitor.spec)? {
+        store::remove(tx, run, &monitor.id)?;
+        return Ok(());
+    }
+    if expired(monitor, &stored.state, observed_at_ms) {
+        store::remove(tx, run, &monitor.id)?;
+        return Ok(());
+    }
+    let control = super::control::state(tx, run, &monitor.id)?;
+    if control.paused || control.next_eligible_at_ms.is_some_and(|at| observed_at_ms < at)
+        || !due(monitor, &stored.state, observed_at_ms)
+    {
+        return Ok(());
+    }
+    let is_probe = matches!(monitor.spec.source, Source::Probe { .. });
+    let pin = if is_probe { store::load_probe_pin(tx, run, &monitor.id)? } else { None };
+    let reading = match observe.observe_stored(stored, pin.as_ref())? {
+        Ok(reading) => reading,
+        Err(refusal) => {
+            if is_probe {
+                persist_probe_refusal(tx, run, stored, observed_at_ms, &refusal, outcome)?;
+            } else if let ObservationRefused::FileFailed { cause } = &refusal
+                && stored.state.file_refusal.as_ref() != Some(cause)
+            {
+                let mut state = stored.state.clone();
+                state.file_refusal = Some(cause.clone());
+                store::save_state(tx, run, &monitor.id, &state)?;
+            }
+            outcome.refused.push((monitor.id.clone(), refusal));
+            return Ok(());
+        }
+    };
+    if let Err(refusal) = reading.observation.check() {
+        if is_probe {
+            persist_probe_refusal(tx, run, stored, observed_at_ms, &refusal, outcome)?;
+        }
+        outcome.refused.push((monitor.id.clone(), refusal));
+        return Ok(());
+    }
+    let mut state = stored.state.clone();
+    // Rows the observation folded since this monitor last looked: each is evaluated in
+    // order, as an uninterrupted daemon passing between them would have (lane:glyphdur2).
+    if control.next_eligible_at_ms.is_some() {
+        // The first post-resume sample compares against the retained baseline.
+        // Folded backlogs can contain transitions from the paused interval.
+        super::control::first_observation_after_resume(tx, run, &monitor.id)?;
+    } else {
+        for row in replayed(monitor, &state, &reading.observation, observe, outcome)? {
+            match step(monitor, &state, &row, None, None, &BTreeMap::new(), observed_at_ms, outcome) {
+                Some(next) => state = next,
+                None => break,
+            }
+        }
+    }
+    let observation = carried(&state, reading.observation);
+    match step(
+        monitor,
+        &state,
+        &observation,
+        reading.evidence_ref.as_deref(),
+        reading.cause_seq,
+        &reading.unavailable_fields,
+        observed_at_ms,
+        outcome,
+    ) {
+        Some(next) => store::save_state(tx, run, &monitor.id, &next)?,
+        None => store::remove(tx, run, &monitor.id)?,
+    }
+    Ok(())
 }
 
 fn persist_probe_refusal(

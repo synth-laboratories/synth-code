@@ -8,9 +8,11 @@ from bisect import bisect_left
 from concurrent.futures import Future
 from typing import Any
 
+from .agent_messages import receipt_status, steering_line
 from .agent_panels import AgentPanelView
 from .client import Client
-from .history_wire import owner_steer_record, steering_receipt
+from .fault_words import failed_line, link_notice, notice
+from .history_wire import OwnerSteerStatus, owner_steer_record, steering_receipt
 from .live_turns import LiveTurns
 from .model_picker import model_binding
 from .protocol import Event
@@ -45,6 +47,7 @@ class TerminalJournal:
         self.connection = JournalConnection.CONNECTING
         self.live_revision = 0
         self.cursor = 0
+        self.heard_at: str | None = None  # the newest event's time
         self.history_at: int | None = None
         self.history_before: int | None = None
         self.inspected_event: Event | None = None
@@ -57,9 +60,11 @@ class TerminalJournal:
         self.workflow: dict[str, Any] | None = None
         self.profile: dict[str, Any] = {}
         self.profile_revision: str | None = None
+        self.paused_providers: set[str] = set()
         self.models: dict[tuple[str, str], dict[str, Any]] = {}
         self.service_tiers: dict[tuple[str, str, str], str] = {}
         self.notification_floor: int | None = None
+        self.automation_cursor = 0  # The newest event that says that an automation changed.
         # Persistent delivery-gap count for the footer status (`gaps N`).
         # One disconnect/resync episode counts once; backoff retries while
         # already down do not inflate it. `last_gap_after` is the durable
@@ -90,16 +95,14 @@ class TerminalJournal:
                     if kind is FrameType.RESYNCING
                     else JournalConnection.DISCONNECTED
                 )
+                # The footer alone says `Reconnecting…`; this line keeps only a reason of another kind.
                 self.connection_status = (
-                    (
-                        "Resyncing journal…"
-                        if self.last_gap_after is None
-                        else f"Resyncing journal… · gap after #{self.last_gap_after}"
-                    )
-                    if kind is FrameType.RESYNCING
-                    else f"Read journal after #{self.cursor} · {frame['error']}"
+                    "" if kind is FrameType.RESYNCING
+                    else link_notice(frame["error"]) if kind is FrameType.DISCONNECTED
+                    else notice(frame["error"])
                 )
                 self.live.reset_live()
+                self.panels.link_lost(self.heard_at)
                 self.live_revision += 1
             elif kind is FrameType.HISTORY:
                 history = frame["history"]
@@ -108,6 +111,7 @@ class TerminalJournal:
                     self.notification_floor = self.cursor
             elif kind is FrameType.CAUGHT_UP:
                 self.connection = JournalConnection.LIVE
+                self.panels.link_restored()
                 self.connection_status = ""
                 if self.client.viewer is None and self.notification_floor is None:
                     self.notification_floor = self.cursor
@@ -115,9 +119,9 @@ class TerminalJournal:
                 try:
                     self.live.observe_live(frame["frame"], self.cursor)
                     self.panels.observe_live(frame["frame"])
-                except (KeyError, TypeError, ValueError) as error:
+                except (KeyError, TypeError, ValueError):
                     self.live.reset_live()
-                    self.connection_status = f"Live transcript after #{self.cursor} · {error}"
+                    self.connection_status = "Live reply not readable"
                 self.live_revision += 1
             elif kind is FrameType.EVENT:
                 if frame["event"]["seq"] <= self.cursor:
@@ -151,26 +155,32 @@ class TerminalJournal:
             if revision == self._activity_revision:
                 self._activity_shown = revision
                 try:
-                    cursor, automation = request.result()
+                    cursor, automation, activity = request.result()
                 except JOURNAL_ERRORS as error:
-                    self.connection_status = f"Read agent activity · {error}"
+                    self.connection_status = failed_line("Agent activity not read", error)
                     return
                 if cursor >= revision and automation is not None:
-                    self.panels.restore_automation(automation, [])
+                    self.panels.restore_automation(automation, [], activity)
                     self.live_revision += 1
         if self._activity_shown != self._activity_revision:
             self._activity_read = self._activity_revision, submit(self._read_activity)
 
+    def refresh_totals(self, submit) -> None:
+        """What each side agent did in all, from the owner's record; the open panel asks for it."""
+        if self.client.viewer is None and self.connection is JournalConnection.LIVE \
+                and self.panels.refresh_totals(self.client, submit):
+            self.live_revision += 1
+
     def _read_activity(self):
         state = self.client.send("owner_view")
-        return state["cursor"], state.get("automation")
+        return state["cursor"], state.get("automation"), state.get("side_activity") or ()
 
     def _refuse(self, refusal: WireRefusal) -> str:
         """Show a refused frame as a timeline row; the stream continues past it."""
         if refusal.type is FrameType.LIVE:
             self.live.reset_live()
             self.live_revision += 1
-            self.connection_status = f"Live transcript after #{self.cursor} · {refusal.label}"
+            self.connection_status = refusal.words
             return self.connection_status
         sequence = refusal.sequence if refusal.sequence is not None else self.cursor
         self.cursor = max(self.cursor, sequence)
@@ -185,7 +195,7 @@ class TerminalJournal:
                 "event_kind": refusal.kind,
             },
         }))
-        return refusal.label
+        return refusal.words
 
     def _seed(self, history, state, status: str, steering_operation: tuple[str, str] | str | None) -> str:
         self.history_at = history["cursor"]
@@ -224,8 +234,10 @@ class TerminalJournal:
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
+        self.paused_providers = {pause["provider"] for pause in state.get("provider_pauses") or ()}
         self.panels.restore_snapshot(
-            self.profile, state.get("side_activity") or [], nodes=tuple(state.get("nodes") or ())
+            self.profile, state.get("side_activity") or [], nodes=tuple(state.get("nodes") or ()),
+            pauses=state.get("provider_pauses"),
         )
         earlier = state.get("earlier", ())
         for page in earlier:
@@ -246,13 +258,6 @@ class TerminalJournal:
             self.panels.observe(event)
         for target in state["model_targets"]:
             role, provider, model = target["role"], target["provider"], target["model"]
-            existing = self.models.get((role, provider))
-            if (
-                "effort" not in target
-                and existing is not None
-                and existing.get("effort") is not None
-            ):
-                target = {**target, "effort": existing["effort"]}
             self.models[role, provider] = target
             if tier := target.get("service_tier"):
                 self.service_tiers[role, provider, model] = tier
@@ -269,6 +274,7 @@ class TerminalJournal:
                 pass  # The owner can inspect the queued decision after recovery.
         typed = render_event(event)
         self.cursor = typed.sequence
+        self.heard_at = event.get("at") or self.heard_at
         kind, payload = typed.kind, event["payload"]
         if (
             kind in {EventKind.NOTIFICATION_REQUESTED, EventKind.CORE_NOTIFICATION_REQUESTED}
@@ -278,7 +284,7 @@ class TerminalJournal:
             try:
                 receipt = self.client.send("acknowledge", notice=self.cursor)
             except JOURNAL_ERRORS as error:
-                status = f"Acknowledge notification #{self.cursor} · {error}"
+                status = failed_line("Notification not marked as read", error)
             else:
                 if receipt["first"] and payload.get("summary") is not None:
                     status = payload["summary"]
@@ -294,7 +300,15 @@ class TerminalJournal:
             )
         self.live.observe(typed)
         self.panels.observe(event)
-        if event["kind"].startswith(("wake.", "monitor.", "agent_wakes.", "agent.profile.", "machine.")):
+        if kind is EventKind.PROVIDER_PAUSED:
+            self.paused_providers.add(payload["provider"])
+        elif kind is EventKind.PROVIDER_RESUMED:
+            self.paused_providers.discard(payload["provider"])
+        if event["kind"].startswith("automation."):
+            self.automation_cursor = self.cursor
+        # A turn of Core takes messages while it runs, and only the snapshot says so.
+        if event["kind"].startswith(("wake.", "monitor.", "agent_wakes.", "agent.profile.", "machine.")) \
+                or kind == EventKind.TURN_FINISHED and (payload.get("role") or event.get("actor")) == "core":
             self._activity_revision = self.cursor
         if self.workflow is not None and "watch" in self.workflow:
             if typed_monitor:
@@ -326,9 +340,9 @@ class TerminalJournal:
                 kind is EventKind.INPUT_STEER_STEP_INCLUDED
                 and owner_steer_record(event) is not None
             ):
-                status = "Steering · awaiting provider receipt"
+                status = steering_line(OwnerSteerStatus.CLAIMED)
             elif event["kind"] == "core.steer.receipt" and steering_receipt(event):
-                status = "Steering · " + payload["outcome"]
+                status = steering_line(receipt_status(payload["outcome"]))
             elif (
                 kind in {
                     EventKind.INPUT_STEERED, EventKind.INPUT_NOT_DELIVERED,
@@ -336,7 +350,7 @@ class TerminalJournal:
                 }
                 and (record := owner_steer_record(event)) is not None
             ):
-                status = "Steering · " + record.status.value.replace("_", " ")
+                status = steering_line(record.status)
         if kind == EventKind.CORE_PROFILE_ACTIVE:
             self.profile = payload["config"]
             self.profile_revision = payload["revision"]
@@ -347,7 +361,19 @@ class TerminalJournal:
             self.service_tiers[binding] = payload["service_tier"]
         elif kind == EventKind.CONFIG_CHANGED:
             self._configuration_changed(payload)
+        elif event["kind"] in ("settings.queued", "settings.applied"):
+            self._effort_reported(event["kind"], payload)
         return status
+
+    def _effort_reported(self, kind: str, payload) -> None:
+        """The runtime held a chosen effort, or a held one reached the model."""
+        key = payload["role"], payload["provider"]
+        row = {**self.models.get(key, {}), "model": payload["model"]}
+        if kind == "settings.applied":
+            self.models[key] = {**row, "effort": payload["effort"], "pending_effort": None}
+        elif "effort_in_use" in payload:
+            pending = {name: payload[name] for name in ("effort", "applies")}
+            self.models[key] = {**row, "effort": payload["effort_in_use"], "pending_effort": pending}
 
     def _observe_monitor_node(self, event: RenderEvent) -> None:
         if event.kind not in {EventKind.NODE_STATUS, EventKind.NODE_CLOSED} or event.node is None:
@@ -355,6 +381,11 @@ class TerminalJournal:
         agents = self.workflow["agents"]
         if event.node.name in agents:
             agents[event.node.name] = event.node.phase.monitor
+
+    @property
+    def core_paused(self) -> bool:
+        """Core's provider is paused: a message to Core waits."""
+        return self.profile.get("core") in self.paused_providers
 
     def model_bindings(self, capabilities) -> tuple[str, str]:
         if not self.profile:
@@ -419,7 +450,7 @@ class TerminalJournal:
                 self.prepend_history(self.earlier_history.result())
                 history_inserted = True
             except JOURNAL_ERRORS as error:
-                status = f"Read earlier transcript · {error}"
+                status = failed_line("Earlier messages not loaded", error)
             self.earlier_history = None
         if self.event_request is not None and self.event_request[1].done():
             sequence, future = self.event_request
@@ -428,7 +459,7 @@ class TerminalJournal:
                 try:
                     self.inspected_event = future.result()
                 except JOURNAL_ERRORS as error:
-                    status = f"Read event #{sequence} · {error}"
+                    status = failed_line(f"Event #{sequence} not loaded", error)
                     selected = 0
         return history_inserted, status, selected
 

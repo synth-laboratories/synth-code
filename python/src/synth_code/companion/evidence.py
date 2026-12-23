@@ -11,7 +11,7 @@ from synth_code_plugins.hillclimb.comparison import (
 )
 from synth_code_plugins.hillclimb.local_index import snapshot
 
-from . import catalog
+from . import catalog, decision_outcomes, preferences, study
 from .state import Session
 from .storage import Local, decode, digest, key
 
@@ -107,7 +107,7 @@ def show(session: Session, ref: dict, *, query=None, role="owner", expected=None
         raise ValueError("distinct_hits_required")
     scope = session.snapshot()[0]
 
-    def select(data, head, _now):
+    def select(data, head, now):
         if role != "owner" and data.get("focus"):
             raise ValueError("human_focus")
         content = open_ref(session.local, ref, role)
@@ -133,7 +133,10 @@ def show(session: Session, ref: dict, *, query=None, role="owner", expected=None
         data.pop("last_search", None)
         return content | {"epoch": head.epoch}
 
-    return session.apply(select, expected=expected if expected is not None else scope.epoch)
+    shown = session.apply(select, expected=expected if expected is not None else scope.epoch)
+    if role == "owner" and study.enabled(session.local):
+        decision_outcomes.opened(session.local, shown["epoch"], ref, int(session.clock()))
+    return shown
 
 
 def return_to_results(session: Session, role="owner"):
@@ -163,13 +166,26 @@ def decision(session: Session, ref: dict, action: str, reason: str):
     if "comparison" not in content:
         raise ValueError("comparison_required")
     result = decide(content["comparison"], action, reason)
-    def record(data, head, _now):
+    measured = study.enabled(session.local)
+    shown = preferences.panel_style(preferences.current(session)["effective"]) if measured else None
+    seen = decision_outcomes.openings(session.local) if measured else ()
+    outcome = None
+
+    def record(data, head, now):
+        nonlocal outcome
         if data.get("selected", {}).get("ref") != ref or data["selected"]["epoch"] != head.epoch:
             raise ValueError("revision_changed")
         current = data.setdefault("decisions", {})
         existing = current.get(key(ref))
         if existing and existing["id"] != result["id"]:
             raise ValueError("decision_conflict")
-        current[key(ref)] = result | {"ref": ref}
+        # A repeat keeps the date of the first.
+        current.setdefault(key(ref), result | {"ref": ref, "decided_at": now})
+        if shown is not None:
+            outcome = decision_outcomes.observe(data, head.epoch, now, content, result, shown, seen)
         return current[key(ref)]
-    return session.apply(record)
+
+    recorded = session.apply(record)
+    if outcome is not None:
+        decision_outcomes.record(session.local, outcome)
+    return recorded

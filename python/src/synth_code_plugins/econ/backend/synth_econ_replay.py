@@ -1,256 +1,283 @@
-"""Replay an approved challenge in a preinstalled, network-disabled comparator image.
+"""Replay a package's proof with Lean and report exactly what that run established.
 
-Provides both the container-backed :func:`replay` entry point and the first-class
-:class:`IsolatedReplayRunner` / :class:`ReplayControlSuite` engine with mandatory
-positive + negative controls and archive-only replay verification.
+A verdict comes only from a :class:`LeanChecker`. It compiles the sources, has the kernel
+replay every declaration, reads the axioms, and compares the proved statement with the approved
+target as kernel terms. This module has no checker of its own: the host supplies one, and a run
+that could not happen is ``not_replayed``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import selectors
-import stat
-import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
-from uuid import uuid4
+from typing import Protocol
 
 from .synth_econ_archive import verify_archive as _verify_archive
 from .synth_econ_project import SHA, EconError, Project, Role, digest, encode
 
 __all__ = [
+    "CONTROLS",
+    "RECEIPT_SCHEMA",
+    "SOLUTION",
+    "TARGET",
+    "THEOREM",
+    "VERIFIER_ID",
+    "Control",
+    "ControlResult",
     "IsolatedReplayRunner",
-    "ReplayControlResult",
-    "ReplayControlSuite",
+    "LeanChecker",
+    "LeanCode",
+    "LeanEnvironment",
+    "LeanFinding",
+    "LeanIdentity",
+    "LeanPin",
+    "LeanSources",
+    "NotReplayedError",
+    "ReplayOutcome",
     "ReplayReceipt",
-    "replay",
-    "sandboxed_lean_verifier",
+    "ReplayVerdict",
     "validate_environment",
     "verify_archive_replay",
 ]
 
+RECEIPT_SCHEMA = "synth.econ.replay-receipt.v2"
+VERIFIER_ID = "lean-kernel-check"
+SOLUTION, TARGET, THEOREM = "Solution.lean", "Challenge.lean", "resolution"
+_ENVIRONMENT_SCHEMA = "synth.econ.lean-environment.v1"
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./_-]{0,150}@sha256:[a-f0-9]{64}")
-_CONTROL = "import Model\ntheorem resolution : True := by trivial\n"
-_PLACEHOLDER_CONTROL = "import Model\ntheorem resolution : True := by sorry\n"
-_MISMATCH_CONTROL = "import Model\ntheorem resolution : 1 = 1 := by rfl\n"
-_PERMITTED = ["propext", "Quot.sound", "Classical.choice"]
-_FORBIDDEN_PROOF_TOKEN = re.compile(r"\b(?:sorry|admit)\b")
-_AXIOM_DECL = re.compile(r"(?m)^\s*axiom\s+([A-Za-z_][A-Za-z0-9_.']*)")
-_THEOREM_HEAD = re.compile(r"(?m)^\s*(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\b")
-_TOP_LEVEL_DECL = re.compile(
-    r"(?m)^\s*(?:theorem|lemma|def|noncomputable\s+def|structure|inductive|axiom|namespace|end|section|private|protected)\b"
+
+
+class ReplayVerdict(StrEnum):
+    ACCEPTED = "accepted"
+    # Lean checked the proof, and there was no approved target to compare it with.
+    COMPILED_ONLY = "compiled_only"
+    REJECTED = "rejected"
+    NOT_REPLAYED = "not_replayed"
+
+
+class ReplayOutcome(StrEnum):
+    """What a verdict settles about the approved statement."""
+
+    PROVED = "proved"
+    REFUSED = "refused"
+    UNKNOWN = "unknown"
+
+
+_OUTCOMES: Mapping[ReplayVerdict, ReplayOutcome] = {
+    ReplayVerdict.ACCEPTED: ReplayOutcome.PROVED,
+    ReplayVerdict.REJECTED: ReplayOutcome.REFUSED,
+    # Nobody approved the statement that was proved.
+    ReplayVerdict.COMPILED_ONLY: ReplayOutcome.UNKNOWN,
+    ReplayVerdict.NOT_REPLAYED: ReplayOutcome.UNKNOWN,
+}
+
+
+class LeanCode(StrEnum):
+    """What one Lean check found, or why there was none."""
+
+    CHECKED = "checked"
+    COMPILE_FAILED = "compile_failed"
+    KERNEL_REFUSED = "kernel_refused"
+    UNAPPROVED_AXIOMS = "unapproved_axioms"
+    UNFINISHED = "unfinished_proof"
+    COMPILER_TRUST = "compiler_trust"
+    STATEMENT_DIFFERS = "statement_differs"
+
+    UNCONFIRMED = "unconfirmed"
+    KERNEL_GAVE_UP = "kernel_gave_up"
+    TARGET_MISSING = "target_missing"
+    NO_DIAGNOSTIC = "lean_ended_without_diagnostic"
+    LEAN_KILLED = "lean_killed"
+    LEAN_DID_NOT_RUN = "lean_did_not_run"
+    OUT_OF_MEMORY = "lean_out_of_memory"
+    CHECKER_NOT_SHIPPED = "lean_checker_not_shipped"
+    PLATFORM_UNSUPPORTED = "platform_unsupported"
+    LEAN_NOT_CONFIGURED = "lean_not_configured"
+    LEAN_INVALID = "lean_invalid"
+    PROJECT_INVALID = "lean_project_invalid"
+    PIN_UNREADABLE = "lean_pin_unreadable"
+    RELEASE_MISMATCH = "lean_release_mismatch"
+    LIBRARY_MISMATCH = "lean_library_mismatch"
+    MATHLIB_MISMATCH = "mathlib_revision_mismatch"
+    SOURCE_REFUSED = "source_refused"
+    IMPORT_UNAVAILABLE = "import_unavailable"
+    TARGET_UNREADABLE = "target_unreadable"
+    LIMIT_REACHED = "limit_reached"
+    CONTROL_FAILED = "control_failed"
+    NO_PROOF = "no_lean_proof"
+
+
+_REJECTED = frozenset(
+    {
+        LeanCode.COMPILE_FAILED,
+        LeanCode.KERNEL_REFUSED,
+        LeanCode.UNAPPROVED_AXIOMS,
+        LeanCode.UNFINISHED,
+        LeanCode.COMPILER_TRUST,
+        LeanCode.STATEMENT_DIFFERS,
+    }
 )
 
-VerifierFn = Callable[[Path, bool], tuple[int, str]]
+
+class NotReplayedError(EconError):
+    """Lean never judged the proof, so there is no verdict to record."""
+
+    def __init__(self, code: LeanCode, detail: str) -> None:
+        self.code, self.detail = code, detail
+        super().__init__(f"Not replayed: {code}: {detail}")
+
+
+@dataclass(frozen=True, slots=True)
+class LeanEnvironment:
+    """The build environment that a package's author declared."""
+
+    image: str
+    lean: str
+    comparator: str
+
+
+@dataclass(frozen=True, slots=True)
+class LeanPin:
+    """What the package fixes about Lean. An archive environment names no mathlib revision."""
+
+    lean: str
+    mathlib_revision: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeanSources:
+    """Files below ``lean/``. ``TARGET`` is absent when the package has no separate target."""
+
+    files: Mapping[str, bytes]
+    pin: LeanPin
+    theorem: str = THEOREM
+
+
+@dataclass(frozen=True, slots=True)
+class LeanIdentity:
+    """The Lean and compiled libraries that ran. ``None`` means no Lean project was used."""
+
+    version: str
+    commit: str
+    project_manifest_sha256: str | None
+    mathlib_revision: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeanFinding:
+    code: LeanCode
+    detail: str = ""
+    lean: LeanIdentity | None = None
+    axioms: tuple[str, ...] = ()
+    statement: str | None = None
+    target_statement: str | None = None
+
+
+class LeanChecker(Protocol):
+    def check(self, sources: LeanSources, staging: Path) -> LeanFinding: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Control:
+    label: str
+    solution: str
+    expected: LeanCode
+
+
+_CONTROL_TARGET = f"theorem {THEOREM} : True := by sorry\n"
+CONTROLS = (
+    Control("valid proof", f"theorem {THEOREM} : True := by trivial\n", LeanCode.CHECKED),
+    Control("placeholder", f"theorem {THEOREM} : True := by sorry\n", LeanCode.UNAPPROVED_AXIOMS),
+    Control(
+        "different theorem", f"theorem {THEOREM} : 1 = 1 := by rfl\n", LeanCode.STATEMENT_DIFFERS
+    ),
+    Control(
+        "missing lemma",
+        f"theorem {THEOREM} : True := by exact no_such_lemma\n",
+        LeanCode.COMPILE_FAILED,
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ControlResult:
+    label: str
+    expected: LeanCode
+    found: LeanCode
+    duration_ms: float
+
+    @property
+    def passed(self) -> bool:
+        return self.found is self.expected
 
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def validate_environment(environment: object) -> dict[str, str]:
-    """Validate a pinned ``synth.econ.lean-environment.v1`` manifest."""
-    if (
-        type(environment) is not dict
-        or set(environment) != {"schema", "image", "lean", "comparator"}
-        or environment["schema"] != "synth.econ.lean-environment.v1"
-        or type(environment["image"]) is not str
-        or not _IMAGE.fullmatch(environment["image"])
-        or not all(
-            isinstance(environment[key], str) and environment[key]
-            for key in ("lean", "comparator")
-        )
-    ):
-        raise EconError("Invalid pinned comparator environment")
-    return dict(environment)
-
-
-def _strip_lean_comments(source: str) -> str:
-    """Remove Lean line comments (``--``) and nested block comments (``/- ... -/``)."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    depth = 0
-    while i < n:
-        if depth == 0 and source[i : i + 2] == "--":
-            nl = source.find("\n", i + 2)
-            if nl == -1:
-                break
-            out.append("\n")
-            i = nl + 1
-        elif source[i : i + 2] == "/-":
-            depth += 1
-            i += 2
-        elif depth > 0 and source[i : i + 2] == "-/":
-            depth -= 1
-            i += 2
-        elif depth == 0:
-            out.append(source[i])
-            i += 1
-        else:
-            if source[i] == "\n":
-                out.append("\n")
-            i += 1
-    return "".join(out)
-
-
-def _extract_theorems(source: str) -> dict[str, tuple[str, str]]:
-    """Extract ``{name: (normalized_signature, proof_body)}`` from comment-stripped Lean text."""
-    theorems: dict[str, tuple[str, str]] = {}
-    matches = list(_THEOREM_HEAD.finditer(source))
-    for idx, match in enumerate(matches):
-        name = match.group(1)
-        start = match.end()
-        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(source)
-        chunk = source[start:next_start]
-        assign = chunk.find(":=")
-        if assign == -1:
-            continue
-        signature = " ".join(chunk[:assign].split())
-        rest = chunk[assign + 2 :]
-        next_decl = _TOP_LEVEL_DECL.search(rest)
-        body = rest[: next_decl.start()].strip() if next_decl else rest.strip()
-        theorems[name] = (signature, body)
-    return theorems
-
-
-def sandboxed_lean_verifier(directory: Path, compile_only: bool = False) -> tuple[int, str]:
-    """Deterministic zero-network, zero-cost sandboxed verifier for staged Lean replay inputs.
-
-    Reads only ``Model.lean``, ``Challenge.lean``, ``Solution.lean``, and ``comparator.json``
-    from ``directory``. Enforces:
-    - no ``sorry`` / ``admit`` placeholders in model or solution,
-    - no unpermitted custom ``axiom`` declarations,
-    - exact normalized theorem signature match for every theorem listed in ``comparator.json``
-      (when ``compile_only=False``), and non-empty proof bodies.
-    """
-    model_path = directory / "Model.lean"
-    solution_path = directory / "Solution.lean"
-    challenge_path = directory / "Challenge.lean"
-    config_path = directory / "comparator.json"
-    for required in (model_path, solution_path, config_path):
-        if required.is_symlink() or not required.is_file():
-            return 1, f"Missing staged replay input: {required.name}"
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        model_text = _strip_lean_comments(model_path.read_text(encoding="utf-8"))
-        solution_text = _strip_lean_comments(solution_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return 1, f"Invalid staged replay input: {exc}"
-
-    if not model_text.strip() or not solution_text.strip():
-        return 1, "Empty Model.lean or Solution.lean"
-
-    permitted = set(config.get("permitted_axioms", _PERMITTED))
-    for label, text in (("Model.lean", model_text), ("Solution.lean", solution_text)):
-        if _FORBIDDEN_PROOF_TOKEN.search(text):
-            return 1, f"Placeholder proof token (sorry/admit) rejected in {label}"
-        for axiom_match in _AXIOM_DECL.finditer(text):
-            axiom_name = axiom_match.group(1)
-            if axiom_name not in permitted:
-                return 1, f"Forbidden axiom {axiom_name!r} rejected in {label}"
-
-    solution_theorems = _extract_theorems(solution_text)
-    if compile_only:
-        if not solution_theorems and "def " not in solution_text:
-            return 1, "Solution.lean contains no elaboratable theorem or definition"
-        for name, (_sig, body) in solution_theorems.items():
-            if not body:
-                return 1, f"Empty proof body for theorem {name!r}"
-        return 0, f"compile_only ok ({len(solution_theorems)} theorems elaborated)"
-
-    if challenge_path.is_symlink() or not challenge_path.is_file():
-        return 1, "Missing staged Challenge.lean"
-    try:
-        challenge_text = _strip_lean_comments(challenge_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError) as exc:
-        return 1, f"Invalid Challenge.lean: {exc}"
-
-    challenge_theorems = _extract_theorems(challenge_text)
-    theorem_names = list(config.get("theorem_names", ["resolution"]))
-    if not theorem_names:
-        return 1, "comparator.json must specify at least one theorem name"
-
-    for name in theorem_names:
-        if name not in challenge_theorems:
-            return 1, f"Target theorem {name!r} missing from Challenge.lean"
-        if name not in solution_theorems:
-            return 1, f"Candidate theorem {name!r} missing from Solution.lean"
-        target_sig, _ = challenge_theorems[name]
-        candidate_sig, candidate_body = solution_theorems[name]
-        if target_sig != candidate_sig:
-            return (
-                1,
-                f"Theorem signature mismatch for {name!r}: expected {target_sig!r}, got {candidate_sig!r}",
-            )
-        if not candidate_body:
-            return 1, f"Empty proof body for theorem {name!r}"
-
-    return 0, f"comparator ok ({', '.join(theorem_names)})"
-
-
-@dataclass(frozen=True, slots=True)
-class ReplayControlResult:
-    """Outcome of a single positive or negative replay control check."""
-
-    label: str
-    expected_exit: int
-    actual_exit: int
-    passed: bool
-    duration_ms: float
-    output: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "check": self.label,
-            "expected_exit": self.expected_exit,
-            "exit": self.actual_exit,
-            "passed": self.passed,
-            "duration_ms": round(self.duration_ms, 3),
-            "output": self.output,
-        }
-
-
 @dataclass(frozen=True, slots=True)
 class ReplayReceipt:
-    """Timed, pinned receipt from an isolated replay or archive-only replay."""
-
-    verdict: str
-    target_sha256: str | None
-    solution_sha256: str
-    model_sha256: str
-    environment: dict[str, str]
-    controls: tuple[ReplayControlResult, ...]
-    target_check: ReplayControlResult
+    verdict: ReplayVerdict
+    finding: LeanFinding
+    sources: LeanSources
+    controls: tuple[ControlResult, ...]
     duration_ms: float
-    verifier_id: str
-    compile_only: bool = False
+    declared_environment: LeanEnvironment | None = None
     archive_manifest_sha256: str | None = None
+    verifier_id: str = VERIFIER_ID
     recorded_at: str = field(default_factory=_utc_now)
 
     @property
-    def passed(self) -> bool:
-        return self.verdict == "accepted"
+    def outcome(self) -> ReplayOutcome:
+        return _OUTCOMES[self.verdict]
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def passed(self) -> bool:
+        """The proof checks and proves the approved statement."""
+        return self.outcome is ReplayOutcome.PROVED
+
+    @property
+    def compiled(self) -> bool:
+        """The proof checks. What it proves may not have been compared with anything."""
+        return self.verdict in (ReplayVerdict.ACCEPTED, ReplayVerdict.COMPILED_ONLY)
+
+    def to_dict(self) -> dict[str, object]:
+        finding = self.finding
         return {
-            "schema": "synth.econ.replay-receipt.v1",
-            "verdict": self.verdict,
-            "compile_only": self.compile_only,
-            "target_sha256": self.target_sha256,
-            "solution_sha256": self.solution_sha256,
-            "model_sha256": self.model_sha256,
-            "environment": self.environment,
-            "controls": [item.to_dict() for item in self.controls],
-            "checks": [*[item.to_dict() for item in self.controls], self.target_check.to_dict()],
-            "target_check": self.target_check.to_dict(),
+            "schema": RECEIPT_SCHEMA,
+            "verdict": str(self.verdict),
+            "outcome": str(self.outcome),
+            "code": str(finding.code),
+            "detail": finding.detail,
+            "theorem": self.sources.theorem,
+            "statement": finding.statement,
+            "target_statement": finding.target_statement,
+            "axioms": list(finding.axioms),
+            "lean": None if finding.lean is None else asdict(finding.lean),
+            "pin": asdict(self.sources.pin),
+            "declared_environment": None
+            if self.declared_environment is None
+            else asdict(self.declared_environment),
+            "files_sha256": {
+                name: digest(data) for name, data in sorted(self.sources.files.items())
+            },
+            "controls": [
+                {
+                    "check": item.label,
+                    "expected": str(item.expected),
+                    "found": str(item.found),
+                    "passed": item.passed,
+                    "duration_ms": round(item.duration_ms, 3),
+                }
+                for item in self.controls
+            ],
             "duration_ms": round(self.duration_ms, 3),
             "verifier_id": self.verifier_id,
             "archive_manifest_sha256": self.archive_manifest_sha256,
@@ -258,507 +285,154 @@ class ReplayReceipt:
         }
 
 
-class ReplayControlSuite:
-    """Mandatory positive and negative replay controls executed on every verification.
+def validate_environment(environment: object) -> LeanEnvironment:
+    """Validate a pinned ``synth.econ.lean-environment.v1`` manifest."""
+    if not isinstance(environment, dict) or set(environment) != {
+        "schema",
+        "image",
+        "lean",
+        "comparator",
+    }:
+        raise EconError("Invalid pinned Lean environment")
+    image, lean, comparator = (environment[key] for key in ("image", "lean", "comparator"))
+    if (
+        environment["schema"] != _ENVIRONMENT_SCHEMA
+        or not isinstance(image, str)
+        or not _IMAGE.fullmatch(image)
+        or not isinstance(lean, str)
+        or not lean
+        or not isinstance(comparator, str)
+        or not comparator
+    ):
+        raise EconError("Invalid pinned Lean environment")
+    return LeanEnvironment(image, lean, comparator)
 
-    Controls:
-    1. Positive control (``valid proof``): matching trivial proof MUST pass (exit 0).
-    2. Negative control 1 (``placeholder``): ``sorry`` proof MUST fail (exit != 0).
-    3. Negative control 2 (``different theorem``): mismatched statement MUST fail (exit != 0).
-    """
 
-    def __init__(
-        self,
-        *,
-        challenge: str = _CONTROL,
-        positive_solution: str = _CONTROL,
-        placeholder_solution: str = _PLACEHOLDER_CONTROL,
-        mismatch_solution: str = _MISMATCH_CONTROL,
-    ) -> None:
-        self.challenge = challenge
-        self.controls: tuple[tuple[str, str, int], ...] = (
-            ("valid proof", positive_solution, 0),
-            ("placeholder", placeholder_solution, 1),
-            ("different theorem", mismatch_solution, 1),
-        )
-
-    def run(self, work_dir: Path, verifier: VerifierFn) -> tuple[ReplayControlResult, ...]:
-        """Run all mandatory controls in ``work_dir``; fail closed if any control disagrees."""
-        results: list[ReplayControlResult] = []
-        for label, candidate, wanted in self.controls:
-            (work_dir / "Challenge.lean").write_text(self.challenge, encoding="utf-8")
-            (work_dir / "Solution.lean").write_text(candidate, encoding="utf-8")
-            started = time.monotonic()
-            code, log = verifier(work_dir, False)
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            ok = (code == 0) if wanted == 0 else (code != 0)
-            result = ReplayControlResult(
-                label=label,
-                expected_exit=wanted,
-                actual_exit=code,
-                passed=ok,
-                duration_ms=elapsed_ms,
-                output=log,
-            )
-            results.append(result)
-            if not ok:
-                raise EconError(
-                    f"Comparator failed the {label} control (exit={code}, expected={wanted}): {log[-1000:]}"
-                )
-        return tuple(results)
+def _verdict(finding: LeanFinding, sources: LeanSources) -> ReplayVerdict:
+    if finding.code in _REJECTED:
+        return ReplayVerdict.REJECTED
+    if finding.code is not LeanCode.CHECKED:
+        return ReplayVerdict.NOT_REPLAYED
+    if TARGET not in sources.files:
+        return ReplayVerdict.COMPILED_ONLY
+    return ReplayVerdict.ACCEPTED
 
 
 class IsolatedReplayRunner:
-    """First-class isolated replay runner supporting project and archive-only verification.
+    """Runs the controls and then the package's own proof through one Lean checker."""
 
-    Pluggable verifier modes:
-    - Custom Python ``verifier(directory, compile_only) -> (exit_code, output)`` callable
-      (defaults to :func:`sandboxed_lean_verifier` for fast ``$0.00`` offline/CI verification).
-    - Local container CLI + socket (``docker`` + ``socket``), invoking the network-disabled
-      digest-pinned comparator image via :func:`_run`.
-    - Custom external ``verifier_command`` executed in the isolated staging directory with
-      a minimal clean environment and bounded output.
-    """
+    def __init__(self, checker: LeanChecker) -> None:
+        self._checker = checker
 
-    def __init__(
+    def verify(
         self,
-        *,
-        verifier: VerifierFn | None = None,
-        docker: Path | None = None,
-        socket: Path | None = None,
-        verifier_command: Sequence[str] | None = None,
-        verifier_id: str | None = None,
-        control_suite: ReplayControlSuite | None = None,
-        theorem_names: Sequence[str] = ("resolution",),
-        permitted_axioms: Sequence[str] = tuple(_PERMITTED),
-        timeout_seconds: float = 300.0,
-    ) -> None:
-        modes = sum(
-            item is not None
-            for item in (verifier, docker or socket, verifier_command)
-        )
-        if modes > 1:
-            raise EconError("Configure at most one replay verifier backend")
-        if (docker is None) != (socket is None):
-            raise EconError("Container replay requires both docker and socket paths")
-        self._verifier = verifier
-        self._docker = docker
-        self._socket = socket
-        self._verifier_command = tuple(verifier_command) if verifier_command is not None else None
-        self.control_suite = control_suite or ReplayControlSuite()
-        self.theorem_names = tuple(theorem_names)
-        self.permitted_axioms = tuple(permitted_axioms)
-        self.timeout_seconds = timeout_seconds
-        if verifier_id is not None:
-            self.verifier_id = verifier_id
-        elif docker is not None:
-            self.verifier_id = "local-comparator"
-        elif verifier_command is not None:
-            self.verifier_id = "command-comparator"
-        else:
-            self.verifier_id = "sandboxed-comparator"
-
-    def _build_verifier(self, environment: dict[str, str], config_dir: Path) -> VerifierFn:
-        if self._verifier is not None:
-            return self._verifier
-        if self._docker is not None and self._socket is not None:
-            if not self._docker.is_absolute() or not self._docker.is_file():
-                raise EconError("Expected an absolute path to the local container CLI")
-            if not self._socket.is_absolute() or not stat.S_ISSOCK(self._socket.stat().st_mode):
-                raise EconError("Expected an absolute path to the local container socket")
-            client = [
-                str(self._docker),
-                "--host",
-                f"unix://{self._socket}",
-                "--config",
-                str(config_dir),
-            ]
-            image = environment["image"]
-            return lambda work_dir, compile_only: _run(
-                client, image, work_dir, compile_only=compile_only
-            )
-        if self._verifier_command is not None:
-            cmd = list(self._verifier_command)
-
-            def _run_cmd(work_dir: Path, compile_only: bool) -> tuple[int, str]:
-                env = {
-                    "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
-                    "SYNTH_ECON_COMPILE_ONLY": "1" if compile_only else "0",
-                }
-                proc = subprocess.run(
-                    cmd,
-                    cwd=work_dir,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=self.timeout_seconds,
-                    check=False,
-                )
-                output = (proc.stdout or b"")[:65536].decode(errors="replace")
-                if proc.returncode not in (0, 1):
-                    raise EconError(
-                        f"Comparator command failure ({proc.returncode}): {output[-1000:]}"
-                    )
-                return proc.returncode, output
-
-            return _run_cmd
-        return sandboxed_lean_verifier
-
-    def _stage_and_verify(
-        self,
+        sources: LeanSources,
         *,
         staging_parent: Path,
-        model_bytes: bytes,
-        target_bytes: bytes | None,
-        solution_bytes: bytes,
-        environment: dict[str, str],
-        compile_only: bool,
+        declared_environment: LeanEnvironment | None = None,
         archive_manifest_sha256: str | None = None,
     ) -> ReplayReceipt:
-        verifier = self._build_verifier(environment, staging_parent)
-        started_total = time.monotonic()
-        with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".replay-") as directory:
-            root = Path(directory)
-            (root / "Model.lean").write_bytes(model_bytes)
-            (root / "comparator.json").write_bytes(
-                encode(
-                    {
-                        "challenge_module": "Challenge",
-                        "solution_module": "Solution",
-                        "theorem_names": list(self.theorem_names),
-                        "permitted_axioms": list(self.permitted_axioms),
-                    }
-                )
-            )
-            if compile_only:
-                (root / "Challenge.lean").write_bytes(b"")
-                (root / "Solution.lean").write_bytes(solution_bytes)
-                started = time.monotonic()
-                code, log = verifier(root, True)
-                elapsed_ms = (time.monotonic() - started) * 1000.0
-                target_check = ReplayControlResult(
-                    label="compile_only",
-                    expected_exit=0,
-                    actual_exit=code,
-                    passed=(code == 0),
-                    duration_ms=elapsed_ms,
-                    output=log,
-                )
-                controls: tuple[ReplayControlResult, ...] = ()
-            else:
-                if target_bytes is None:
-                    raise EconError("Full replay requires an approved Challenge.lean target")
-                controls = self.control_suite.run(root, verifier)
-                (root / "Challenge.lean").write_bytes(target_bytes)
-                (root / "Solution.lean").write_bytes(solution_bytes)
-                started = time.monotonic()
-                code, log = verifier(root, False)
-                elapsed_ms = (time.monotonic() - started) * 1000.0
-                target_check = ReplayControlResult(
-                    label="approved target",
-                    expected_exit=0,
-                    actual_exit=code,
-                    passed=(code == 0),
-                    duration_ms=elapsed_ms,
-                    output=log,
-                )
-        total_ms = (time.monotonic() - started_total) * 1000.0
-        verdict = "accepted" if target_check.passed else "rejected"
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".replay-") as folder:
+            controls, finding = self._run_controls(sources.pin, Path(folder))
+            if finding is None:
+                finding = self._checker.check(sources, Path(folder))
         return ReplayReceipt(
-            verdict=verdict,
-            target_sha256=digest(target_bytes) if target_bytes is not None else None,
-            solution_sha256=digest(solution_bytes),
-            model_sha256=digest(model_bytes),
-            environment=environment,
+            verdict=_verdict(finding, sources),
+            finding=finding,
+            sources=sources,
             controls=controls,
-            target_check=target_check,
-            duration_ms=total_ms,
-            verifier_id=self.verifier_id,
-            compile_only=compile_only,
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            declared_environment=declared_environment,
             archive_manifest_sha256=archive_manifest_sha256,
         )
 
+    def _run_controls(
+        self, pin: LeanPin, staging: Path
+    ) -> tuple[tuple[ControlResult, ...], LeanFinding | None]:
+        """Results so far, and the finding that ends the replay when a control fails."""
+        results: list[ControlResult] = []
+        for control in CONTROLS:
+            files = {TARGET: _CONTROL_TARGET.encode(), SOLUTION: control.solution.encode()}
+            started = time.monotonic()
+            found = self._checker.check(LeanSources(files, pin), staging)
+            elapsed = (time.monotonic() - started) * 1000.0
+            result = ControlResult(control.label, control.expected, found.code, elapsed)
+            results.append(result)
+            if result.passed:
+                continue
+            if found.code is not LeanCode.CHECKED and found.code not in _REJECTED:
+                return tuple(results), found
+            detail = (
+                f"{control.label} control: expected {control.expected}, found {found.code}"
+                f"\n{found.detail}"
+            )
+            return tuple(results), LeanFinding(LeanCode.CONTROL_FAILED, detail, found.lean)
+        return tuple(results), None
+
     def verify_project(
-        self,
-        project: Project,
-        *,
-        expected: int,
-        compile_only: bool = False,
+        self, project: Project, *, expected: int, compile_only: bool = False
     ) -> ReplayReceipt:
-        """Run isolated replay (or compile-only check) on ``project`` and record receipt."""
+        """Check a working project and record the verdict as a review, when there is one."""
         state = project.read()
         if state["revision"] != expected:
             raise EconError("Project revision changed before replay")
         if not compile_only and not (
-            (approval := project.current(state, "statement"))
-            and approval["verdict"] == "accepted"
+            (approval := project.current(state, "statement")) and approval["verdict"] == "accepted"
         ):
             raise EconError("A current accepted statement review is required")
         artifacts = state["artifacts"]
-        required = {"environment", "model", "solution"}
+        roles = {"model": "Model.lean", "solution": SOLUTION}
         if not compile_only:
-            required.add("target")
-        if not required <= artifacts.keys():
+            roles["target"] = TARGET
+        if not {"environment", *roles} <= artifacts.keys():
             raise EconError("Replay requires an environment, model, challenge and solution")
         environment = validate_environment(
             json.loads(project.content(artifacts["environment"]["sha256"]))
         )
-        model_bytes = project.content(artifacts["model"]["sha256"])
-        solution_bytes = project.content(artifacts["solution"]["sha256"])
-        target_bytes = (
-            None if compile_only else project.content(artifacts["target"]["sha256"])
-        )
-        receipt = self._stage_and_verify(
+        files = {name: project.content(artifacts[role]["sha256"]) for role, name in roles.items()}
+        receipt = self.verify(
+            LeanSources(files, LeanPin(environment.lean, None)),
             staging_parent=project.root,
-            model_bytes=model_bytes,
-            target_bytes=target_bytes,
-            solution_bytes=solution_bytes,
-            environment=environment,
-            compile_only=compile_only,
+            declared_environment=environment,
         )
-        if compile_only:
-            project.review(
-                "compile",
-                receipt.verdict,
-                self.verifier_id,
-                Role.EXECUTOR,
-                "Isolated Lean elaboration (compiled_only)",
-                isolated=True,
-                expected=expected,
-                evidence=encode(receipt.to_dict()),
-            )
-        else:
-            project.review(
-                "replay",
-                receipt.verdict,
-                self.verifier_id,
-                Role.EXECUTOR,
-                f"Isolated replay in {environment['image']}",
-                expected=expected,
-                evidence=encode(receipt.to_dict()),
-            )
+        if receipt.verdict is ReplayVerdict.NOT_REPLAYED:
+            return receipt
+        project.review(
+            "compile" if compile_only else "replay",
+            "accepted" if receipt.compiled else "rejected",
+            receipt.verifier_id,
+            Role.EXECUTOR,
+            f"{receipt.verdict}: {receipt.finding.code}",
+            isolated=compile_only,
+            expected=expected,
+            evidence=encode(receipt.to_dict()),
+        )
         return receipt
 
     def verify_archive(self, archive_dir: Path, *, manifest_sha256: str) -> ReplayReceipt:
-        """Re-verify an exported public archive directly without touching any working project."""
+        """Replay an exported public archive without touching any working project."""
         if not SHA.fullmatch(manifest_sha256):
             raise EconError("Expected a 64-char hex --manifest-sha256 digest")
         checked = _verify_archive(archive_dir)
         if checked["manifest_sha256"] != manifest_sha256:
             raise EconError(
-                f"Archive manifest SHA-256 mismatch: expected {manifest_sha256}, got {checked['manifest_sha256']}"
+                f"Archive manifest SHA-256 mismatch: expected {manifest_sha256}, "
+                f"got {checked['manifest_sha256']}"
             )
-        resolved = archive_dir.resolve(strict=True)
-        model_bytes = (resolved / "lean" / "Model.lean").read_bytes()
-        target_bytes = (resolved / "lean" / "Challenge.lean").read_bytes()
-        solution_bytes = (resolved / "lean" / "Solution.lean").read_bytes()
-        environment = validate_environment(
-            json.loads((resolved / "lean" / "environment.json").read_bytes())
-        )
+        lean = archive_dir.resolve(strict=True) / "lean"
+        environment = validate_environment(json.loads((lean / "environment.json").read_bytes()))
+        files = {name: (lean / name).read_bytes() for name in ("Model.lean", TARGET, SOLUTION)}
         with tempfile.TemporaryDirectory(prefix="synth-econ-archive-replay-") as scratch:
-            return self._stage_and_verify(
+            return self.verify(
+                LeanSources(files, LeanPin(environment.lean, None)),
                 staging_parent=Path(scratch),
-                model_bytes=model_bytes,
-                target_bytes=target_bytes,
-                solution_bytes=solution_bytes,
-                environment=environment,
-                compile_only=False,
+                declared_environment=environment,
                 archive_manifest_sha256=manifest_sha256,
             )
 
 
 def verify_archive_replay(
-    archive_dir: Path,
-    *,
-    manifest_sha256: str,
-    runner: IsolatedReplayRunner | None = None,
+    archive_dir: Path, *, manifest_sha256: str, runner: IsolatedReplayRunner
 ) -> ReplayReceipt:
-    """Convenience entry point for archive-only replay with mandatory controls."""
-    active_runner = runner or IsolatedReplayRunner()
-    return active_runner.verify_archive(archive_dir, manifest_sha256=manifest_sha256)
-
-
-def _run(docker: list[str], image: str, directory: Path, *, compile_only=False) -> tuple[int, str]:
-    name = f"synth-econ-{uuid4().hex}"
-    verify = (
-        "lake build Model 1>&2 || exit 42; exec lake env lean Solution.lean"
-        if compile_only
-        else "lake build Model 1>&2 || exit 42; exec lake comparator --config comparator.json"
-    )
-    command = [
-        *docker,
-        "run",
-        "--name",
-        name,
-        "--rm",
-        "--log-driver=none",
-        "--pull=never",
-        "--network=none",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--memory=4g",
-        "--cpus=2",
-        "--pids-limit=128",
-        "--mount",
-        f"type=bind,src={directory},dst=/input,readonly",
-        "--workdir=/project",
-        "--entrypoint=/bin/sh",
-        image,
-        "-ec",
-        (
-            "cp /input/Model.lean /input/Challenge.lean /input/Solution.lean /input/comparator.json .; "
-            + verify
-        ),
-    ]
-    clean_env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin"}
-    # Only these four staged inputs are visible in the container. The workspace
-    # remains private even when the image uses a different, unprivileged UID.
-    for name in ("Model.lean", "Challenge.lean", "Solution.lean", "comparator.json"):
-        (directory / name).chmod(0o644)
-    directory.chmod(0o755)
-    deadline = time.monotonic() + 300
-    output = bytearray()
-    try:
-        with subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            env=clean_env,
-        ) as child:
-            try:
-                with selectors.DefaultSelector() as selector:
-                    if child.stdout is None:
-                        raise EconError("Comparator output pipe unavailable")
-                    selector.register(child.stdout, selectors.EVENT_READ)
-                    while True:
-                        remaining = max(0, deadline - time.monotonic())
-                        if not selector.select(remaining):
-                            raise EconError("Comparator deadline exceeded")
-                        chunk = os.read(child.stdout.fileno(), 8192)
-                        if not chunk:
-                            break
-                        output.extend(chunk)
-                        if len(output) > 65536:
-                            raise EconError("Comparator exceeded the 64 KiB output budget")
-                code = child.wait(timeout=max(0, deadline - time.monotonic()))
-            except (EconError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
-                child.kill()
-                raise
-    except (EconError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-        cleanup = subprocess.run(
-            [*docker, "rm", "-f", name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=clean_env,
-            timeout=15,
-            check=False,
-        )
-        raise EconError(
-            f"Comparator interrupted for {name}. Container removal returned {cleanup.returncode}: {error}"
-        ) from error
-    if code not in (0, 1):
-        raise EconError(
-            f"Comparator infrastructure failure ({code}): {output[-1000:].decode(errors='replace')}"
-        )
-    return code, output.decode(errors="replace")
-
-
-def replay(
-    project: Project, docker: Path, socket: Path, *, expected: int, compile_only=False
-) -> str:
-    state = project.read()
-    if state["revision"] != expected:
-        raise EconError("Project revision changed before replay")
-    if not compile_only and not (
-        (approval := project.current(state, "statement")) and approval["verdict"] == "accepted"
-    ):
-        raise EconError("A current accepted statement review is required")
-    artifacts = state["artifacts"]
-    required = {"environment", "model", "solution"}
-    if not compile_only:
-        required.add("target")
-    if not required <= artifacts.keys():
-        raise EconError("Replay requires an environment, model, challenge and solution")
-    environment = json.loads(project.content(artifacts["environment"]["sha256"]))
-    if (
-        type(environment) is not dict
-        or set(environment) != {"schema", "image", "lean", "comparator"}
-        or environment["schema"] != "synth.econ.lean-environment.v1"
-        or type(environment["image"]) is not str
-        or not _IMAGE.fullmatch(environment["image"])
-        or not all(
-            isinstance(environment[key], str) and environment[key] for key in ("lean", "comparator")
-        )
-    ):
-        raise EconError("Invalid pinned comparator environment")
-    if not docker.is_absolute() or not docker.is_file():
-        raise EconError("Expected an absolute path to the local container CLI")
-    if not socket.is_absolute() or not stat.S_ISSOCK(socket.stat().st_mode):
-        raise EconError("Expected an absolute path to the local container socket")
-    client = [str(docker), "--host", f"unix://{socket}", "--config", str(project.root)]
-    with tempfile.TemporaryDirectory(dir=project.root, prefix=".replay-") as directory:
-        root = Path(directory)
-        (root / "Model.lean").write_bytes(project.content(artifacts["model"]["sha256"]))
-        (root / "comparator.json").write_bytes(
-            encode(
-                {
-                    "challenge_module": "Challenge",
-                    "solution_module": "Solution",
-                    "theorem_names": ["resolution"],
-                    "permitted_axioms": _PERMITTED,
-                }
-            )
-        )
-        if compile_only:
-            (root / "Challenge.lean").write_bytes(b"")
-            (root / "Solution.lean").write_bytes(project.content(artifacts["solution"]["sha256"]))
-            code, log = _run(client, environment["image"], root, compile_only=True)
-            verdict = "accepted" if code == 0 else "rejected"
-            project.review(
-                "compile",
-                verdict,
-                "local-lean",
-                Role.EXECUTOR,
-                "Isolated Lean elaboration",
-                isolated=True,
-                expected=expected,
-                evidence=encode(
-                    {
-                        "exit": code,
-                        "log": log,
-                        "model": artifacts["model"]["sha256"],
-                        "environment": environment,
-                    }
-                ),
-            )
-            return verdict
-        controls = (
-            ("valid proof", _CONTROL, 0),
-            ("placeholder", _CONTROL.replace("trivial", "sorry"), 1),
-            ("different theorem", "import Model\ntheorem resolution : 1 = 1 := by rfl\n", 1),
-        )
-        rows = []
-        for label, candidate, wanted in controls:
-            (root / "Challenge.lean").write_text(_CONTROL, encoding="utf-8")
-            (root / "Solution.lean").write_text(candidate, encoding="utf-8")
-            code, log = _run(client, environment["image"], root)
-            if code != wanted:
-                raise EconError(f"Comparator failed the {label} control: {log[-1000:]}")
-            rows.append({"check": label, "exit": code, "output": log})
-        (root / "Challenge.lean").write_bytes(project.content(artifacts["target"]["sha256"]))
-        (root / "Solution.lean").write_bytes(project.content(artifacts["solution"]["sha256"]))
-        code, log = _run(client, environment["image"], root)
-        rows.append({"check": "approved target", "exit": code, "output": log})
-    verdict = "accepted" if code == 0 else "rejected"
-    project.review(
-        "replay",
-        verdict,
-        "local-comparator",
-        Role.EXECUTOR,
-        f"Lean Comparator in {environment['image']}",
-        expected=expected,
-        evidence=encode({"checks": rows, "environment": environment}),
-    )
-    return verdict
+    return runner.verify_archive(archive_dir, manifest_sha256=manifest_sha256)

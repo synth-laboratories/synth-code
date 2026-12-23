@@ -7,26 +7,34 @@ typealias Object = [String: Any]
 
 struct Refusal: LocalizedError {
   let code: String
-  init(_ code: String) { self.code = code }
+  /// The runtime's own words for the code, which every surface shares.
+  let words: String?
+  init(_ code: String, words: String? = nil) { self.code = code; self.words = words }
   var errorDescription: String? {
     switch code {
     case "model_dispatch_authorized": return "Model unavailable for this account"
     case "model_not_shut_down": return "Model retired"
-    default: return humanLabel(code)
+    default:
+      guard let words, let first = words.first else { return humanLabel(code) }
+      return first.uppercased() + words.dropFirst()
     }
   }
 }
 
 /// Same table as the terminal's `code_label` so both surfaces show one label per code.
 private let humanLabels: [String: String] = [
-  "already_paused": "Already paused", "already_active": "Already active",
-  "already_running": "Already running", "already_terminal": "Ended",
-  "automation_failed": "Failed", "failed_requires_retry": "Failed",
-  "limit_reached": "Limit reached", "stream_passive_subscription": "Passive stream",
-  "paused_resume_first": "Paused", "no_active_execution": "Not running",
-  "edit_locked": "Locked", "remove_protected": "Protected", "not_owner": "Not owner",
-  "cleaned_up": "Cleaned up", "guard_false": "Guard not met", "no_match": "No match",
-  "deduplicated": "Duplicate", "refused_inactive": "Inactive", "partially_failed": "Partly failed",
+  "already_paused": "Already paused", "already_active": "Already active", "limit_reached": "Limit reached",
+  "not_owner": "Not owner", "cleaned_up": "Cleaned up", "no_match": "No match", "deduplicated": "Duplicate",
+  "partially_failed": "Partly failed",
+  "event_unreadable": "Event not readable",
+  "command_worker_lost": "Interrupted",
+  "command_exit_unreadable": "Result not readable",
+  "time_zone_directory_missing": "Time zone files missing",
+  "time_zone_file_invalid": "File not complete", "time_zone_file_unreadable": "File not readable",
+  "alpha_sign_in_required": "Sign in required",
+  "alpha_policy_not_offered": "Access requests unavailable",
+  "alpha_policy_unreachable": "Synth not reachable",
+  "alpha_policy_refused": "Access request refused",
 ]
 
 /// One place to turn runtime state and refusal codes into short labels.
@@ -93,17 +101,34 @@ struct Destination: Codable, Hashable, Sendable {
     args += ["side-angel", "app"]
     if reopenSavedThread && privateConversation { args.append("--reopen-saved-thread") }
     process.arguments = args
-    let retained = ["HOME", "LANG", "TMPDIR", "USER", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
-    var environment = ProcessInfo.processInfo.environment.filter { retained.contains($0.key) }
-    environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     // No CODEX_HOME: the helper resolves the ChatGPT sign-in as the terminal does
     // (owner's choice, then the app profile when signed in, then the owner's own Codex sign-in).
-    environment["PYTHONNOUSERSITE"] = "1"
-    environment["PYTHONDONTWRITEBYTECODE"] = "1"
     // The speech pack belongs to dictation only. The owner pipe uses Synth Code.
-    process.environment = environment
+    process.environment = ClientEnvironment.child(of: ProcessInfo.processInfo.environment)
     process.standardError = FileHandle.nullDevice
     return process
+  }
+}
+
+/// What the app hands to the client it starts. The home goes with it: approvals, removals and sign-ins
+/// lie there, and the runtime reads them from the same folder.
+enum ClientEnvironment {
+  static let kept: Set = ["HOME", "SYNTH_CODE_HOME", "LANG", "TMPDIR", "USER", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
+
+  /// An app opened from Finder gets the system's folders alone, and a plugin that builds its environment would not find `uv`.
+  /// The folders where a person's tools are installed come last, so none of them takes the place of a system program.
+  static func searchPath(home: String?) -> String {
+    let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"], installed = ["/opt/homebrew/bin", "/usr/local/bin"]
+    let own = home.flatMap { $0.hasPrefix("/") && !$0.contains(":") ? $0 + "/.local/bin" : nil }
+    return (system + installed + [own].compactMap { $0 }).joined(separator: ":")
+  }
+
+  static func child(of source: [String: String]) -> [String: String] {
+    var environment = source.filter { kept.contains($0.key) }
+    environment["PATH"] = searchPath(home: source["HOME"])
+    environment["PYTHONNOUSERSITE"] = "1"
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return environment
   }
 }
 
@@ -444,6 +469,7 @@ enum VisualPanelActionKind: String, Codable, Equatable, Sendable {
   case restart
   case focus
   case viewIntent = "view_intent"
+  case blockCall = "block_call"
 }
 
 struct VisualPanelActionEvent: Codable, Equatable, Sendable {
@@ -559,6 +585,8 @@ final class VisualPanelBridge {
   private var priorOnRestart: ((String) -> Void)?
   private var priorOnFocus: ((String) -> Void)?
   private var priorOnViewIntent: ((String, String) -> Void)?
+  private var priorOnBlockCall: ((String, String) throws -> Void)?
+  private var blockAnswers: BlockAnswerFetch?
 
   private(set) var isRunning = false
   private(set) var lastSummary: VisualPanelSyncSummary?
@@ -607,8 +635,18 @@ final class VisualPanelBridge {
     pollTimer.cancel()
     screenshotTimer.cancel()
     measurementExpiryTimer.cancel()
+    blockAnswers?.stop()
     uninstallMuxHooks()
     isRunning = false
+  }
+
+  /// `request` returns once the runtime has saved the answers in `paths`.
+  func fetchBlockAnswers(with request: @escaping BlockAnswerFetch.Request) {
+    blockAnswers?.stop()
+    blockAnswers = BlockAnswerFetch(
+      request: request,
+      arrived: { [weak self] in _ = self?.pollNow() },
+      failed: { [weak self] in self?.pill?.panelMux.blockAnswersMissing($0) })
   }
 
   /// Checks `mtime`/`size`/`inode` (rejecting symlinks) and applies `mac_pill_surfaces.json`
@@ -620,7 +658,7 @@ final class VisualPanelBridge {
       guard let data = try readSnapshotIfChanged() else { return nil }
       applyingSnapshot = true
       defer { applyingSnapshot = false }
-      let summary = try pill.applyVisualPanelSnapshot(data)
+      let summary = try pill.applyVisualPanelSnapshot(data, session: measurementRun)
       measurementExpiryTimer.cancel()
       if let run = measurementRun, let deadline = Self.measurementExpiry(in: data, run: run) {
         scheduleMeasurementRefresh(at: deadline)
@@ -732,6 +770,7 @@ final class VisualPanelBridge {
     priorOnRestart = mux.onRestartRequested
     priorOnFocus = mux.onFocusRequested
     priorOnViewIntent = mux.onViewIntentRequested
+    priorOnBlockCall = mux.onBlockCallRequested
 
     mux.onHideRequested = { [weak self] panelId in
       self?.priorOnHide?(panelId)
@@ -753,6 +792,13 @@ final class VisualPanelBridge {
       self?.priorOnViewIntent?(panelId, intent)
       self?.handleUserAction(.viewIntent, surfaceId: panelId, detail: intent)
     }
+    // The panel shows a call that could not be written, so this error goes back to it.
+    mux.onBlockCallRequested = { [weak self] panelId, detail in
+      guard let self else { throw BlockCallRefusal.notConnected }
+      try self.priorOnBlockCall?(panelId, detail)
+      try self.recordAction(.blockCall, surfaceId: panelId, detail: detail)
+      self.blockAnswers?.ask()
+    }
   }
 
   private func uninstallMuxHooks() {
@@ -764,12 +810,14 @@ final class VisualPanelBridge {
       mux.onRestartRequested = priorOnRestart
       mux.onFocusRequested = priorOnFocus
       mux.onViewIntentRequested = priorOnViewIntent
+      mux.onBlockCallRequested = priorOnBlockCall
     }
     priorOnHide = nil
     priorOnRetire = nil
     priorOnRestart = nil
     priorOnFocus = nil
     priorOnViewIntent = nil
+    priorOnBlockCall = nil
   }
 
   private func handleUserAction(
@@ -1012,14 +1060,9 @@ enum AuthSessionPipe {
     process.executableURL = cli
     process.currentDirectoryURL = cli.deletingLastPathComponent()
     process.arguments = ["--offline", "side-angel", "auth-session", "--input", "-"]
-    let retained = ["HOME", "LANG", "TMPDIR", "USER", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
-    var env = ProcessInfo.processInfo.environment.filter { retained.contains($0.key) }
-    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     // Status reads the same sign-in the helper uses; a desktop sign-in still lands in the app profile
     // and sign-out never touches the owner's own Codex sign-in (both enforced by the auth service).
-    env["PYTHONNOUSERSITE"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    process.environment = env
+    process.environment = ClientEnvironment.child(of: ProcessInfo.processInfo.environment)
     let inputPipe = Pipe()
     let outputPipe = Pipe()
     process.standardInput = inputPipe
@@ -1078,6 +1121,54 @@ enum AuthSessionPipe {
         }
       }
     }
+  }
+}
+
+/// One browser sign-in in a helper of its own. It lasts as long as the person takes, so it must not hold the
+/// thread's pipe, which gives an answer 25 seconds. Its events arrive while it waits, and Cancel reaches it.
+@MainActor
+final class SignInHelper {
+  private var process: Process?
+  private var input: FileHandle?
+  private var attempt: String?
+
+  var isWaiting: Bool { process != nil }
+
+  func begin(cli: URL, arguments: Object, onEvent: @escaping @MainActor (Object) -> Void) async throws -> Object {
+    cancel()
+    let (process, requests, replies) = try AuthSessionPipe.prepareProcess(cli: cli)
+    try process.run()
+    (self.process, input, attempt) = (process, requests.fileHandleForWriting, nil)
+    defer {
+      try? requests.fileHandleForWriting.close()
+      if self.process === process { (self.process, input, attempt) = (nil, nil, nil) }
+    }
+    try write(arguments, to: requests.fileHandleForWriting)
+    for try await line in replies.fileHandleForReading.bytes.lines {
+      guard let event = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object else { continue }
+      if event["event_type"] as? String == "final" {
+        // The answer to Cancel is not the end of the sign-in: its own comes next.
+        if event["operation"] as? String == AuthSessionOperation.cancel.rawValue { continue }
+        return event
+      }
+      if self.process === process, let id = event["attempt_id"] as? String { attempt = id }
+      onEvent(event)
+    }
+    throw Refusal("auth_session_failed")
+  }
+
+  /// Ends the sign-in that waits, also one that has not named itself yet.
+  func cancel() {
+    guard let process, let input else { return }
+    (self.process, self.input) = (nil, nil)
+    guard let attempt, (try? write(AuthSessionCoordinator.makeRequestPayload(
+      operation: .cancel, attemptId: attempt), to: input)) != nil else { return process.terminate() }
+  }
+
+  private func write(_ request: Object, to pipe: FileHandle) throws {
+    var packet = try JSONSerialization.data(withJSONObject: request)
+    packet.append(10)
+    try pipe.write(contentsOf: packet)
   }
 }
 

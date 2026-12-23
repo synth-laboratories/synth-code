@@ -1,0 +1,32 @@
+{
+ "schema": "synth.research-trials.v1",
+ "scoring": "687250e4a9626d4198b3dd1b093242dff8ff6c822ec002748462e0a24fdc0f63",
+ "environment": "da9624408aa7cf3a7dee903b3cc41bc41b0bd310cc9a9aaea8bf3aadbaa54d35",
+ "step_limit": 1200,
+ "trials": [
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000000, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 78, "achievements": 8, "score": 0.3227272727272727, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000001, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 539, "achievements": 12, "score": 0.5045454545454546, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000002, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 1158, "achievements": 12, "score": 0.5045454545454546, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000003, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 260, "achievements": 12, "score": 0.5045454545454545, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000004, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 724, "achievements": 12, "score": 0.5045454545454545, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000005, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 518, "achievements": 10, "score": 0.41363636363636364, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000006, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 244, "achievements": 10, "score": 0.41363636363636347, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000007, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 260, "achievements": 11, "score": 0.45909090909090905, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000008, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 451, "achievements": 12, "score": 0.5045454545454545, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000009, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 238, "achievements": 12, "score": 0.5045454545454544, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000010, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 522, "achievements": 11, "score": 0.45909090909090916, "invalid-actions": 0}},
+  {"revision": "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077", "seed": 7000011, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 541, "achievements": 8, "score": 0.3227272727272725, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000000, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 78, "achievements": 8, "score": 0.3227272727272727, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000001, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 477, "achievements": 12, "score": 0.5045454545454547, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000002, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 217, "achievements": 10, "score": 0.4136363636363638, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000003, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 300, "achievements": 11, "score": 0.45909090909090916, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000004, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 920, "achievements": 12, "score": 0.5045454545454544, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000005, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 518, "achievements": 10, "score": 0.41363636363636364, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000006, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 253, "achievements": 10, "score": 0.41363636363636347, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000007, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 260, "achievements": 11, "score": 0.45909090909090905, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000008, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 845, "achievements": 12, "score": 0.5045454545454544, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000009, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 271, "achievements": 12, "score": 0.5045454545454544, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000010, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 522, "achievements": 11, "score": 0.45909090909090916, "invalid-actions": 0}},
+  {"revision": "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4", "seed": 7000011, "outcome": "completed", "detail": null, "charge_microusd": 0, "metrics": {"steps": 509, "achievements": 8, "score": 0.3227272727272725, "invalid-actions": 0}}
+ ]
+}

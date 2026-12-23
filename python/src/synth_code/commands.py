@@ -17,6 +17,7 @@ __all__ = [
     "Action",
     "AgentUi",
     "AgentUiPolicy",
+    "AskFiles",
     "Cancel",
     "Command",
     "CommandResult",
@@ -188,6 +189,14 @@ class SelectEvent:
     seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class AskFiles:
+    """Ask Index Lite QUESTION in the Research panel; a model reads, so it runs on a worker."""
+
+    question: str
+    source: str | None = None
+
+
 class Link(Enum):
     CAUSE = "cause"
     GRADE = "grade"
@@ -225,6 +234,15 @@ class Withdraw:
 
 
 @dataclass(frozen=True, slots=True)
+class FillDraft:
+    """Put `text` in the composer as a new request. The person sends it, or not."""
+
+    text: str
+    status: str
+    overlay: str
+
+
+@dataclass(frozen=True, slots=True)
 class Failed:
     action: FailedAction
 
@@ -250,7 +268,8 @@ class Feedback:
 
 CommandResult: TypeAlias = (
     Overlay | Dock | StatusRow | View | Action | AgentUi | Layout | Panel | OpenRun | SelectEvent
-    | FollowLink | Research | Cancel | Steer | Withdraw | Failed | Skills | Operate | NotifyChange | Feedback
+    | FollowLink | Research | Cancel | Steer | Withdraw | Failed | Skills | Operate | NotifyChange | Feedback | AskFiles
+    | FillDraft
 )
 # The client is the attached `client.Client`; typed loosely here to keep this module import-light.
 Handler: TypeAlias = Callable[[Command, object], CommandResult]
@@ -269,6 +288,8 @@ class CommandSpec:
     # Arguments the single-agent public edition offers, where they differ from beta's.
     public_arguments: str | None = None
     retain_draft: bool = True
+    # First words that run another entry: `/approvals approve E` is `/approve E`.
+    verbs: tuple[tuple[str, str], ...] = ()
     # Every entry names its handler: no slash command is dispatched outside the registry.
     handler: Handler = field(kw_only=True)
 
@@ -298,7 +319,8 @@ def enter_completion(draft: str, spelling: str, spec: CommandSpec) -> EnterCompl
     """Enter runs a completion only if it cannot surprise: an exact or harmless spelling."""
     if spelling == draft:
         return EnterCompletion.RUN
-    if spec.destructive or spec.requires_argument:
+    # A match by description has not been spelled at all, so it runs only once the owner sees its name.
+    if spec.destructive or spec.requires_argument or not spelling.startswith(draft):
         return EnterCompletion.FILL
     return EnterCompletion.RUN
 

@@ -40,6 +40,7 @@ import anyio
 import httpx
 
 from ..limits import LIMITS
+from ..versioning import HOST_RELEASE
 from . import policy
 from .auth import Mode, has_tokens, provider
 from .events import (
@@ -771,7 +772,7 @@ class Sep3415Client:
         auth_options: Mapping[str, Any] | None = None,
         call_timeout: float = LIMITS.mcp_call_timeout_seconds,
         client_name: str = "synth-code",
-        client_version: str = "0.0.6",
+        client_version: str = HOST_RELEASE,
     ) -> None:
         policy.check(home, server)
         if server.transport != "streamable_http":

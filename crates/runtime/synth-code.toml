@@ -1,9 +1,11 @@
-# Synth Code Temper policy. A workspace copy next to the journal overrides this default.
+# Synth Code Temper policy. A copy next to the journal, in the private state folder, overrides this
+# default. The synth-code.toml of an opened repository is another file: its [temper] section has no
+# effect on the runtime.
 #
 # Everything specific about agents lives here or in profile data, never in code (SIDE_AGENTS_SPEC.md §0.1).
 # Keys marked "enforced" are read or mirrored by the runtime today. Keys marked "planned" are declared
 # for SYN-6422/6435 and are not enforced yet. The delegation limits under [temper.roles.core] and
-# [temper.roles.subagent] are read now; a workspace copy that leaves one out gets the value shipped here.
+# [temper.roles.subagent] are read now; a copy that leaves one out gets the value shipped here.
 
 # Agent-message permissions. Each target selector is scoped to the current run.  (enforced)
 [temper.permissions.core]
@@ -42,7 +44,7 @@ allow = ["delegate_subagents"]
 [temper.tools.sideagent]
 allow = [
   "advisor_list", "advisor_read", "advisor_count", "advisor_ask_owner", # Also require a live pairing and pinned manifest.
-  "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake", "finish_review",
+  "queue_to", "notify_user", "read_journal", "schedule_wake", "cancel_wake", "finish_review", "compute_figures",
   "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
   "set_workflow_status", "hide_monitor", "open_side_agent_panel",
   "playbook_append_lesson", "playbook_revise", "playbook_rollback", "playbook_strike",
@@ -55,7 +57,7 @@ allow = [
 ]
 
 # Runtime-wide limits (SYN-6435, src/temper_config.rs). The values here mirror the generated
-# ceilings in limits.toml; a workspace copy may set any key between 1 (0 for subagent counts) and
+# ceilings in limits.toml; a copy may set any key between 1 (0 for subagent counts) and
 # that ceiling. A value outside its bounds is the typed error `temper_config_out_of_bounds`; an
 # unknown key is `temper_config_invalid`.
 [temper.limits]

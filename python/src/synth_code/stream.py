@@ -6,22 +6,38 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import time
 from pathlib import Path
 
 from .limits import LIMITS
+from .terminal_output import print_text
 
 
-def follow(client, after=0, until=None):
+def say_no_runtime() -> None:
+    """`follow` waits without an end, so a person is told what for; a pipe gets events only."""
+    if sys.stderr.isatty():
+        print_text("No Synth Code runtime is running · waiting for one", file=sys.stderr)
+
+
+def follow(client, after=0, until=None, *, waiting=lambda: None):
+    """The events after AFTER. WAITING is told once for each time that no runtime answers."""
     if after < 0 or until is not None and until < after:
         raise ValueError("Invalid cursor range")
     if after == until:
         return
+    lost = False
     with client.subscribe(after) as subscription:
         for frame in subscription:
             kind = frame["type"]
             if kind == "refused":
                 raise frame["error"]
+            if kind == "disconnected":
+                if not lost:
+                    waiting()
+                lost = True
+                continue
+            lost = False
             if kind == "caught_up" and frame.get("terminal"):
                 return
             if kind != "event":

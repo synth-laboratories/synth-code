@@ -14,7 +14,10 @@ from pathlib import Path
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
+from . import bubblewrap
 from .limits import LIMITS
+from .process_group import signal_group
+from .seatbelt import HOMEBREW_LIBRARIES
 
 _INPUTS = (("evaluate.py", "evaluator_sha256"), ("policy.py", "policy_sha256"), ("task.json", "task_sha256"))
 _MAC_PROFILE = """(version 1)
@@ -53,9 +56,9 @@ def _command(snapshot: Path, split: str) -> list[str]:
     entrypoint = [str(python), "-I", "-S", "-B", "-c", _BOOTSTRAP, split]
     if sys.platform == "darwin":
         return ["/usr/bin/sandbox-exec", "-D", f"python={prefix}", "-D", f"snapshot={snapshot_real}",
-                "-p", _MAC_PROFILE, *entrypoint]
+                "-p", _MAC_PROFILE + HOMEBREW_LIBRARIES, *entrypoint]
     if sys.platform == "linux":
-        command = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+        command = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
                    "--dev", "/dev", "--proc", "/proc", "--ro-bind", str(snapshot_real), "/eval",
                    "--chdir", "/eval", "--clearenv", "--setenv", "LC_ALL", "C"]
         system = ("/usr", "/bin", "/lib", "/lib64")
@@ -124,13 +127,10 @@ def run_evaluator(workspace: Path, arguments: dict, receipt_root: Path, *,
                 try:
                     status = process.wait(timeout=LIMITS.workspace_evaluator_timeout_seconds)
                 except subprocess.TimeoutExpired:
-                    try:
-                        if comparison_split is None:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        else:
-                            process.kill()
-                    except ProcessLookupError:
-                        process.wait()
+                    if comparison_split is None:
+                        signal_group(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
                     raise ValueError("evaluator_timeout") from None
             output.seek(0)
             data = output.read(LIMITS.workspace_evaluator_output_bytes_max + 1)

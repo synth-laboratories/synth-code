@@ -5,20 +5,30 @@ from __future__ import annotations
 import curses
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import TypeAlias
+from time import monotonic
+from typing import TYPE_CHECKING, TypeAlias
 
-from . import commands, permission_mode, slash, subscriptions, terminal_layout, ui_trace
+from . import commands, model_refresh, permission_mode, slash, subscriptions, terminal_layout, ui_trace
 from .client import bound_workspace
 from .edition import EditionUnavailable, Feature, require_feature
+from .fault_words import failed_line, notice, why
+from .limits import LIMITS
 from .mention_completion import PathChoice, accept_mention
 from .model_picker import ModelPicker, ServiceTierPicker, refresh_picker
 from .permission_mode import PermissionMode
 from .render_types import Row
+from .terminal_blocks import Blocks, OpenBlocks
 from .terminal_journal import JOURNAL_ERRORS
+from .terminal_panel_script import PanelScript, entry
+from .terminal_plugins import OpenPlugins, Plugins
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker, WorkerBusy
+
+if TYPE_CHECKING:
+    from .account_usage import UsagePorts, UsageReading
+    from .terminal_mcp import McpPicker, ServerRow
 
 
 class Quiet(Enum):
@@ -60,7 +70,7 @@ def _apply(change: Callable[[], str]) -> Applied | PickerRefused:
     try:
         return Applied(change())
     except ValueError as error:
-        return PickerRefused(str(error))
+        return PickerRefused(why(error))
 
 
 def _begin(worker: UiWorker, label: str, change: Callable[[], str]) -> Decision:
@@ -86,14 +96,17 @@ def decision_rows(decision: Decision) -> list[Row]:
     if isinstance(decision, Applying):
         return [Row("detail", f"Applying {decision.label}…")]
     if isinstance(decision, PickerRefused):
-        return [Row("error", f"Not applied · {decision.cause}")]
+        return [Row("error", failed_line("Not applied", decision.cause))]
     return []
 
 
 @dataclass(slots=True)
 class Permissions:
+    """The workspace permission modes, then the project's panel script when there is one."""
+
     index: int
     decision: Decision = QUIET
+    script: PanelScript | None = None
 
 
 @dataclass(slots=True)
@@ -102,6 +115,15 @@ class Accounts:
     index: int = 0
     action: int = 0
     decision: Decision = QUIET
+
+
+@dataclass(slots=True)
+class Usage:
+    """`/usage`: one reading of every connected subscription. Enter reads again."""
+
+    request: Future[UsageReading]
+    submit: Callable[..., Future]
+    ports: UsagePorts
 
 
 AccountOutcome: TypeAlias = (
@@ -132,7 +154,7 @@ def account_check(check: AccountCheck) -> AccountOutcome:
 def _unavailable(
     fault: subscriptions.AccountCheckFault, error: BaseException
 ) -> subscriptions.AccountUnavailable:
-    return subscriptions.AccountUnavailable(fault, f"{type(error).__name__}: {error}")
+    return subscriptions.AccountUnavailable(fault, why(error))
 
 
 def _settled(request: Future) -> Future:
@@ -142,7 +164,7 @@ def _settled(request: Future) -> Future:
     settled = Future()
     settled.set_result(
         subscriptions.AccountUnavailable(
-            subscriptions.AccountCheckFault.CANCELED, "Account check canceled"
+            subscriptions.AccountCheckFault.CANCELED, "Not checked"
         )
         if request.cancelled()
         else _unavailable(subscriptions.AccountCheckFault.RAISED, request.exception())
@@ -166,19 +188,43 @@ def _mcp_module():
 class Mcp:
     """The `/mcp` server picker (`terminal_mcp.McpPicker`), reached only through the gate."""
 
-    picker: object
+    picker: McpPicker
+    read: Callable[[], list[ServerRow]]
+    approvals: Callable[[], str] = str
+    looked: float = field(default_factory=monotonic)
+    stale: str = ""
+
+    def look_again(self) -> None:
+        """Read the server files once a second. The rows stay when they cannot be read."""
+        if (now := monotonic()) - self.looked < LIMITS.journal_poll_seconds:
+            return
+        self.looked = now
+        try:
+            self.picker.show(self.read())
+            self.picker.approvals = self.approvals()
+            self.stale = ""
+        except (ValueError, OSError) as error:
+            self.stale = failed_line("Stale", error)
 
 
-UiMode: TypeAlias = Permissions | Accounts | ModelPicker | ServiceTierPicker | Mcp | None
+UiMode: TypeAlias = Permissions | Accounts | Usage | ModelPicker | ServiceTierPicker | Mcp | Plugins | Blocks | PanelScript | None
+Opened: TypeAlias = OpenPlugins | OpenBlocks
 
+
+def wait_ms(mode: UiMode) -> int | None:
+    """The longest the loop may sleep: these lists show what another process changed."""
+    return round(LIMITS.journal_poll_seconds * 1000) if isinstance(mode, (Blocks, Plugins, Mcp)) else None
 
 
 def _mode_name(mode):
     if isinstance(mode, ModelPicker):
         return f"model_{mode.step.value}"
+    if isinstance(mode, Plugins):
+        return "plugins_list" if mode.at_list else "plugins_page"
     return {
         type(None): "composer", Permissions: "permissions",
-        Accounts: "accounts", ServiceTierPicker: "service_tier", Mcp: "mcp",
+        Accounts: "accounts", Usage: "usage", ServiceTierPicker: "service_tier", Mcp: "mcp",
+        Blocks: "blocks", PanelScript: "panel_script",
     }[type(mode)]
 
 
@@ -207,11 +253,26 @@ def back(mode: UiMode, finish: Callable, *, cancel: bool = False) -> UiMode:
         finish({"outcome": "Unchanged"})
     elif isinstance(mode, Accounts):
         finish({"outcome": "Viewed accounts"})
+    elif isinstance(mode, Usage):
+        finish({"outcome": "Viewed usage"})
     elif isinstance(mode, Mcp):
         finish({"outcome": "Viewed MCP servers"})
+    elif isinstance(mode, Blocks):
+        if mode.by_command:
+            finish({"outcome": mode.outcome})
+    elif isinstance(mode, Plugins):
+        if not cancel and mode.back():
+            return _trace(source, action, mode)
+        mode.close()
+        finish({"outcome": mode.outcome})
     return _trace(source, action, None)
 
-def rows(mode: UiMode, client, profile, width, finish, status):
+def rows(mode: UiMode, client, profile, width, finish, status, *, height: int = 24):
+    if isinstance(mode, (Plugins, PanelScript)):
+        return mode.rows(width, height), mode, status
+    if isinstance(mode, Blocks):
+        shown = mode.rows(width, height)
+        return ([], back(mode, finish), status) if mode.finished else (shown, mode, status)
     if isinstance(mode, (ModelPicker, ServiceTierPicker)):
         source = _observe(mode)
         result = refresh_picker(mode, finish, status)
@@ -233,13 +294,18 @@ def rows(mode: UiMode, client, profile, width, finish, status):
         return (
             terminal_layout.account_rows(choices, width) + decision_rows(mode.decision), mode, status
         )
+    if isinstance(mode, Usage):
+        return terminal_layout.account_rows(_usage_lines(mode, client, profile), width), mode, status
     if isinstance(mode, Mcp):
-        lines = _mcp_module().picker_lines(mode.picker)
+        mode.look_again()
+        lines = _mcp_module().picker_lines(mode.picker) + ([mode.stale] if mode.stale else [])
         return terminal_layout.account_rows(lines, width), mode, status
     if isinstance(mode, Permissions):
         choices = slash.permission_modes(client.edition)
         return (
             terminal_layout.permission_rows(profile, mode.index, choices)
+            + ([] if mode.script is None else
+               [Row("selection" if mode.index == len(choices) else "detail", mode.script.label)])
             + decision_rows(mode.decision),
             mode, status,
         )
@@ -253,8 +319,10 @@ def permission_key(mode: Permissions, key, client, profile, revision, status, wo
     if isinstance(mode.decision, Applying):
         return _trace(source, "ignored", mode), status  # one decision in flight at a time
     if key in (curses.KEY_UP, curses.KEY_DOWN, 9):
-        mode.index = (mode.index + (-1 if key == curses.KEY_UP else 1)) % len(choices)
+        mode.index = (mode.index + (-1 if key == curses.KEY_UP else 1)) % (len(choices) + (mode.script is not None))
         mode.decision = QUIET
+    elif key in (10, 13) and mode.index == len(choices):
+        return _trace(source, "confirm", mode.script), status
     elif key in (10, 13):
         choice = choices[mode.index]
         mode.decision = _begin(
@@ -271,9 +339,11 @@ def model_key(mode, key, finish, status):
     elif key in (10, 13):
         try:
             result = mode.select()
-        except (ValueError, OSError) as error:
-            finish({"outcome": str(error)})
-            return _trace(source, "confirm", None), str(error)
+        except ValueError as error:  # refused: the choices stay open and nothing else changes
+            return _trace(source, "confirm", mode), notice(error)
+        except OSError as error:
+            finish({"outcome": notice(error)})
+            return _trace(source, "confirm", None), notice(error)
         if result:
             finish(result)
             return _trace(source, "confirm", None), ""
@@ -306,6 +376,31 @@ def account_key(mode: Accounts, key, client, profile, revision, finish, status, 
     return _trace(source, _key_action(key), mode), status, None
 
 
+def _usage_lines(mode: Usage, client, profile) -> list[str]:
+    """The reading for the provider Core uses now; the footer ring shows the same one."""
+    hint = "Enter read again · Esc close"
+    if not mode.request.done():
+        return ["Usage · Reading limits…", "Esc close"]
+    if (error := mode.request.exception()) is not None:
+        return [failed_line("Usage · Limits not read", error), hint]
+    reading, core = mode.request.result(), (profile or {}).get("core")
+    client.rate_limit_tracker = reading.tracker(core)
+    return [*reading.lines(core), hint]
+
+
+def _read_usage(submit: Callable[..., Future], ports: UsagePorts) -> Future[UsageReading]:
+    from .account_usage import UsageReading  # Lazy: the limit types are not needed at startup.
+
+    return submit(UsageReading.take, ports)
+
+
+def usage_key(mode: Usage, key, status):
+    source = _observe(mode)
+    if key in (10, 13) and mode.request.done():
+        mode.request = _read_usage(mode.submit, mode.ports)
+    return _trace(source, _key_action(key), mode), status, None
+
+
 def mcp_key(mode: Mcp, key, finish, status):
     """↑↓ server, ←→ action; Enter fills the draft with `/mcp ACTION ID`, as `/providers` does."""
     source = _observe(mode)
@@ -322,7 +417,39 @@ def mcp_key(mode: Mcp, key, finish, status):
     return _trace(source, _key_action(key), mode), status, None
 
 
-PICKER_COMMANDS = frozenset({"model", "service-tier", "permissions", "yolo", "providers", "mcp"})
+def open_mode(result: Opened, worker: UiWorker) -> Plugins | Blocks:
+    if isinstance(result, OpenBlocks):
+        result.pane.worker = worker
+        return _trace(_observe(None), "open_blocks", result.pane)
+    return _trace(_observe(None), "open_plugins", Plugins(result.panel))
+
+
+def mode_key(mode, key, client, profile, revision, finish, status, worker: UiWorker):
+    """Give KEY to the open mode: the mode after it, the status, and a replacement draft or None."""
+    if isinstance(mode, (ModelPicker, ServiceTierPicker)):
+        return *model_key(mode, key, finish, status), None
+    if isinstance(mode, Mcp):
+        return mcp_key(mode, key, finish, status)
+    if isinstance(mode, Usage):
+        return usage_key(mode, key, status)
+    if isinstance(mode, Accounts):
+        return account_key(mode, key, client, profile, revision, finish, status, worker)
+    source = _observe(mode)
+    if isinstance(mode, PanelScript):
+        try:
+            answered = mode.press(key)
+        except (OSError, ValueError) as error:
+            return _trace(source, "confirm", mode), notice(error), None
+        after, status = (None, mode.outcome) if answered else (mode, status)
+        return _trace(source, _key_action(key), after), status, None
+    if isinstance(mode, Blocks):
+        message = mode.press(key)
+        return _trace(source, _key_action(key), mode), status, message
+    mode.press(key)
+    return _trace(source, _key_action(key), mode), status, None
+
+
+PICKER_COMMANDS = frozenset({"model", "service-tier", "permissions", "yolo", "providers", "mcp", "usage"})
 
 
 def open_picker(command, client, submit, workspace, profile, revision, status):
@@ -339,22 +466,38 @@ def open_picker(command, client, submit, workspace, profile, revision, status):
 
 
 def _open_picker(command, client, submit, workspace, profile, revision, status):
-    if command.name in ("model", "service-tier"):
-        picker = ModelPicker if command.name == "model" else ServiceTierPicker
-        return picker(client, submit, command.rest, workspace), "", None
+    if command.name == "model":
+        read_models = partial(model_refresh.selectable_models, client)
+        return ModelPicker(client, submit, command.rest, workspace, read_models=read_models), "", None
+    if command.name == "service-tier":
+        return ServiceTierPicker(client, submit, command.rest, workspace), "", None
     if command.name in ("permissions", "yolo"):
         mode = PermissionMode.YOLO.value if command.name == "yolo" else command.rest
         if mode:
             return None, slash.permissions(client, profile, revision, mode), None
         choices = slash.permission_modes(client.edition)
         current = permission_mode.current(profile)
-        return Permissions(choices.index(current) if current in choices else 0), "", None
+        script = None if client.viewer is not None else entry(bound_workspace(client))
+        return Permissions(choices.index(current) if current in choices else 0,
+                           script=None if script is None else PanelScript(script)), "", None
     if command.name == "mcp":
         if client.viewer is not None:
             raise ValueError("MCP requires the owner terminal")
         terminal_mcp = _mcp_module()
         grants = terminal_mcp.WorkspaceGrants(bound_workspace(client))
-        return Mcp(terminal_mcp.McpPicker(terminal_mcp.rows(terminal_mcp.ModuleHost(), grants))), "", None
+        read = partial(terminal_mcp.rows, terminal_mcp.ModuleHost(), grants)
+        from .mcp_answers import AnswerChoice
+
+        choice = AnswerChoice.of_person(client.state, client.run)
+        picker = terminal_mcp.McpPicker(read(), approvals=choice.words)
+        return Mcp(picker, read, lambda: choice.words), "", None
+    if command.name == "usage":
+        if client.viewer is not None:
+            raise ValueError("Usage requires the owner terminal")
+        from .account_usage import UsagePorts
+
+        ports = UsagePorts.live()
+        return Usage(_read_usage(submit, ports), submit, ports), "", None
     if command.name != "providers":
         raise ValueError(f"Unknown picker: {command.name}")
     if client.viewer is not None:

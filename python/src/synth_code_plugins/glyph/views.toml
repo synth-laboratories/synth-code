@@ -169,10 +169,10 @@ icon = "❖"  # release:autoresearch
 role = "brand"  # release:autoresearch
 pill = ["incumbent", "awaiting researcher"]  # release:autoresearch
 [ar-swarm.tiers]  # release:autoresearch
-48 = ["incumbent", "blocked work", "awaiting researcher", "held-out"]  # release:autoresearch
-80 = ["incumbent", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
-96 = ["incumbent", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
+48 = ["incumbent", "next decision", "blocked work", "awaiting researcher", "reported spend", "held-out"]  # release:autoresearch
+80 = ["incumbent", "next decision", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
+96 = ["incumbent", "next decision", "blocked work", "awaiting researcher", "reported spend", "held-out", "meters"]  # release:autoresearch
 [ar-swarm.widgets]  # release:autoresearch
-48 = []  # release:autoresearch
-80 = ["swarm-dock", "report-feed"]  # release:autoresearch
-96 = ["swarm-dock", "cross-member-frontier", "report-feed", "provider-health"]  # release:autoresearch
+48 = ["worker-lanes", "swarm-conflicts"]  # release:autoresearch
+80 = ["worker-lanes", "swarm-conflicts", "swarm-dock", "report-feed"]  # release:autoresearch
+96 = ["worker-lanes", "swarm-conflicts", "swarm-dock", "cross-member-frontier", "report-feed", "provider-health"]  # release:autoresearch

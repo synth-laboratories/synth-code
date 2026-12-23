@@ -201,7 +201,7 @@ enum BridgeFrameCodec {
       }
       let id = strictInt(object["id"])
       if let errObj = object["error"] as? Object, let code = errObj["code"] as? String {
-        let message = (errObj["message"] as? String) ?? code.replacingOccurrences(of: "_", with: " ")
+        let message = (errObj["message"] as? String) ?? humanLabel(code)
         return .errorResponse(id: id, code: code, message: message)
       }
       if let id, let result = object["result"] as? Object {
@@ -219,6 +219,20 @@ enum BridgeFrameCodec {
       return .legacyResponse(id: id, result: result)
     }
     throw Refusal("invalid_receipt")
+  }
+}
+
+/// A whole number the runtime always sends. A missing field and a malformed one (`3.7`, `true`) are
+/// different refusals, and neither is drawn as 0.
+func integer(_ data: Object, _ key: String) throws -> Int {
+  guard let raw = data[key], !(raw is NSNull) else { throw Refusal("missing_\(key)") }
+  return try integers([raw], key)[0]
+}
+
+func integers(_ raw: Any?, _ key: String) throws -> [Int] {
+  try (raw as? [Any] ?? []).map { item in
+    guard let value = strictInt(item) else { throw Refusal("invalid_\(key)") }
+    return value
   }
 }
 
@@ -402,8 +416,8 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
       stateLock.unlock()
       return .legacy
 
-    case .errorResponse(_, let code, _):
-      throw Refusal(code)
+    case .errorResponse(_, let code, let words):
+      throw Refusal(code, words: words)
 
     default:
       throw Refusal("invalid_handshake")
@@ -657,9 +671,9 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
       continuation?.resume(returning: result)
       return true
 
-    case .errorResponse(let id, let code, _):
+    case .errorResponse(let id, let code, let words):
       if let id, let continuation = popPending(id) {
-        continuation.resume(throwing: Refusal(code))
+        continuation.resume(throwing: Refusal(code, words: words))
       }
       return true
 

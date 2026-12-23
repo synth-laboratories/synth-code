@@ -163,8 +163,18 @@ impl std::fmt::Display for ProviderInterpreterRequired {
 
 impl std::error::Error for ProviderInterpreterRequired {}
 
-/// The typed fault for a failed resume: transport faults keep their code, a
-/// factory refusal is `AdapterStart`, an engine fault passes through.
+/// How a failed resume ends: a transport fault keeps its code and its shown text.
+fn resume_failure(run: &str, turn: &str, error: anyhow::Error) -> AdapterOutcome {
+    if crate::turn_actor::core_dispatch_fault("engine", &error, FaultIds::turn(run, turn)).is_none()
+        && let Some(transport) = error.downcast_ref::<crate::step_transport::StepTransportError>()
+    {
+        return transport.turn_failure("engine", Stage::Settlement, FaultIds::turn(run, turn));
+    }
+    AdapterOutcome::failure(resume_fault(run, turn, error))
+}
+
+/// The typed fault for a failed resume without a transport fault: a factory
+/// refusal is `AdapterStart`, an engine fault passes through.
 fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
     let ids = FaultIds::turn(run, turn);
     if let Some(fault) = crate::turn_actor::core_dispatch_fault("engine", &error, ids.clone()) {
@@ -172,9 +182,6 @@ fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
     }
     if let Some(policy) = crate::messaging::policy_config_fault(&error, ids.clone()) {
         return policy;
-    }
-    if let Some(transport) = error.downcast_ref::<crate::step_transport::StepTransportError>() {
-        return transport.engine_fault("engine", Stage::Settlement, ids);
     }
     if error.downcast_ref::<ProviderInterpreterRequired>().is_some() {
         return EngineFault::new("engine", Stage::Settlement, FaultCode::AdapterStart, format!("{error:#}"), ids);
@@ -186,11 +193,11 @@ fn resume_fault(run: &str, turn: &str, error: anyhow::Error) -> EngineFault {
 
 /// Settle a resumed turn whose transport factory or drive failed.
 async fn settle_resume_failed<J: StepJournal>(journal: &J, run: &str, turn: &str, error: anyhow::Error) -> Result<()> {
-    let fault = resume_fault(run, turn, error);
+    let outcome = resume_failure(run, turn, error);
     let (run, turn) = (run.to_owned(), turn.to_owned());
     journal
         .transact(move |db| {
-            crate::turn_settlement::finish(db, &run, &turn, AdapterOutcome::failure(fault)).map(drop)
+            crate::turn_settlement::finish(db, &run, &turn, outcome).map(drop)
         })
         .await
 }

@@ -108,7 +108,7 @@ pub const BLOB_STORE_BYTES_MAX: usize = 4_194_304;
 pub const PENDING_GLOBAL_MAX: usize = 1_024;
 /// Output token budget for every step role.
 /// tokens, resource, at limit: typed_refusal. src/step_loop.rs
-pub const STEP_OUTPUT_TOKENS: u32 = 12_288;
+pub const STEP_OUTPUT_TOKENS: u32 = 32_768;
 /// Research action receipt size.
 /// bytes, resource, at limit: typed_refusal. src/research_actions.rs
 pub const RESEARCH_RECEIPT_BYTES_MAX: usize = 24_576;
@@ -121,6 +121,9 @@ pub const HISTORY_PAGE_BYTES_MAX: usize = 393_216;
 /// Approvals per history page.
 /// count, resource, at limit: paginate. src/history_views.rs
 pub const APPROVALS_PAGE_MAX: u64 = 200;
+/// How long a standing approval for one tool lasts before its cards wait for the owner again. The owner can end it sooner, and it never outlives the runtime process.
+/// seconds, product, at limit: typed_refusal. src/approval_grants.rs
+pub const STANDING_APPROVAL_SECONDS: u64 = 3_600;
 /// Highest attention limit a profile may set (default 8).
 /// count, product, at limit: typed_refusal. src/profiles.rs
 pub const ATTENTION_LIMIT_MAX: u8 = 32;
@@ -196,9 +199,45 @@ pub const GLYPH_METRIC_NAMES_MAX: usize = 12;
 /// Folded source rows (Glyph judgments) one monitor replays in order per ticker pass before its current observation, so a catch-up pass after a restart fires what an uninterrupted daemon would; each replayed fire queues one woken input, and the per-run pending bound is 128. The rest are skipped with a monitor.backlog.truncated fact.
 /// rows, resource, at limit: drop_flagged. src/monitors/tick.rs
 pub const MONITOR_BACKLOG_ROWS_MAX: usize = 8;
+/// Silence after which a running subagent, side agent or swarm member is stalled: more than three provider stream timeouts (provider_stream_progress_timeout_seconds), so an ordinary slow answer or one retry is not reported.
+/// seconds, product, at limit: poll_interval. src/worker_stall.rs
+pub const WORKER_STALL_SECONDS: u64 = 300;
+/// Time between looks at the running workers' last signs of life; a worker inside the limit costs no journal read.
+/// seconds, resource, at limit: poll_interval. src/worker_stall.rs
+pub const WORKER_STALL_CHECK_SECONDS: u64 = 10;
+/// The most waiting reviews one agent's profile may allow; each holds one journal row and one later model turn.
+/// count, resource, at limit: typed_refusal. src/review_limit.rs
+pub const REVIEW_LIMIT_MAX: u64 = 32;
 /// Side-agent panels mounted at once in a run (spec §3.3); the panel column stays readable at 48/80/96 columns.
 /// count, product, at limit: typed_refusal. src/agent_tools/panel.rs
 pub const SIDE_PANELS_LIVE_MAX: usize = 4;
+/// Rows of a panel Core saves; the Python readers refuse more.
+/// rows, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_ROWS_MAX: usize = 24;
+/// Named columns of a table Core saves; block_columns.py reads the same number.
+/// count, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_COLUMNS_MAX: usize = 4;
+/// States of one state column, a short closed list.
+/// count, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_COLUMN_STATES_MAX: usize = 8;
+/// Title of a panel Core saves.
+/// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_TITLE_BYTES_MAX: usize = 96;
+/// One text cell of a named column.
+/// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_TEXT_BYTES_MAX: usize = 160;
+/// A row's label, a column's title and a state.
+/// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_LABEL_BYTES_MAX: usize = 80;
+/// The unit of a panel or of a number column.
+/// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_UNIT_BYTES_MAX: usize = 16;
+/// The name of a column, which scripts and calls write.
+/// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_COLUMN_NAME_BYTES_MAX: usize = 32;
+/// Size of a number in a panel, which every client can draw exactly.
+/// count, product, at limit: typed_refusal. src/surface/swift_panel.rs
+pub const CORE_PANEL_NUMBER_MAX: u64 = 1_000_000_000_000_000;
 /// Longest launch-target slug a side agent's setup turn instantiates into templated monitor ids (a watch request text is slugged; characters past the bound are dropped and the setup names the full text).
 /// chars, resource, at limit: drop_flagged. src/side_judge/slug.rs
 pub const MONITOR_TARGET_SLUG_CHARS_MAX: usize = 48;
@@ -250,6 +289,9 @@ pub const MCP_BRIDGE_HOST_REPLY_BYTES_MAX: usize = 262_144;
 /// One MCP host subprocess, connect included; past it the op refuses mcp_timeout (a write is in doubt).
 /// seconds, resource, at limit: typed_refusal. src/mcp_bridge/host.rs
 pub const MCP_BRIDGE_HOST_TIMEOUT_SECONDS: u64 = 60;
+/// One MCP host subprocess for a paid synth-index call: mcp_index_call_timeout_seconds plus mcp_connect_timeout_seconds, so the host gives up first and its refusal is kept.
+/// seconds, resource, at limit: typed_refusal. src/mcp_bridge/host.rs
+pub const MCP_BRIDGE_INDEX_TIMEOUT_SECONDS: u64 = 150;
 /// Hits one mcp_search asks the host for (mirrors mcp_search_results_max).
 /// count, resource, at limit: drop_flagged. src/mcp_bridge.rs
 pub const MCP_BRIDGE_SEARCH_RESULTS_MAX: usize = 20;
@@ -346,3 +388,84 @@ pub const MCP_EVENT_PAYLOAD_BYTES_MAX: usize = 4_096;
 /// Maximum piggybacked MCP events journaled per host-step op so a noisy server cannot stall settlement.
 /// count, resource, at limit: drop_flagged. src/mcp_bridge/events.rs
 pub const MCP_STEP_EVENTS_MAX: usize = 32;
+/// Characters in the name of an automation an agent proposes; the approval card and the list show it whole on one line.
+/// chars, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_LABEL_CHARS_MAX: usize = 80;
+/// Characters in the name of a live view the owner puts on the automation list; a view's own title may be longer than an automation's name.
+/// chars, resource, at limit: typed_refusal. src/automations/control.rs
+pub const AUTOMATION_PANEL_LABEL_CHARS_MAX: usize = 160;
+/// Characters in the note an automation gives the agent it wakes.
+/// chars, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_NOTE_CHARS_MAX: usize = 500;
+/// States of one state machine.
+/// count, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_STATES_MAX: usize = 32;
+/// Transitions one state machine declares.
+/// count, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_TRANSITIONS_MAX: usize = 64;
+/// Transitions one state machine may take before it ends; its own limit is at most this.
+/// count, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_TRANSITION_LIMIT_MAX: u32 = 1_000;
+/// Steps of one DAG.
+/// count, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_STEPS_MAX: usize = 32;
+/// Times a failed step of a DAG is run.
+/// count, resource, at limit: typed_refusal. src/automations/model.rs
+pub const AUTOMATION_STEP_ATTEMPTS_MAX: u32 = 5;
+/// Figures one compute_figures call may ask for.
+/// count, resource, at limit: typed_refusal. src/figures.rs
+pub const FIGURES_PER_CALL_MAX: usize = 16;
+/// Operands of one computed figure.
+/// count, resource, at limit: typed_refusal. src/figures.rs
+pub const FIGURE_OPERANDS_MAX: usize = 16;
+/// Bytes in the name of a computed figure.
+/// bytes, resource, at limit: typed_refusal. src/figures.rs
+pub const FIGURE_NAME_BYTES_MAX: usize = 48;
+/// Wait for the provider's list of models. Longer than the adapter's own network timeout, so the adapter names what went wrong.
+/// seconds, resource, at limit: typed_refusal. src/model_discovery.rs
+pub const MODEL_DISCOVERY_TIMEOUT_SECONDS: u64 = 25;
+/// Output of one model listing held in memory.
+/// bytes, resource, at limit: typed_refusal. src/model_discovery.rs
+pub const MODEL_DISCOVERY_OUTPUT_BYTES_MAX: usize = 262_144;
+/// Models of one provider's list.
+/// count, resource, at limit: typed_refusal. src/model_discovery.rs
+pub const MODEL_DISCOVERY_MODELS_MAX: usize = 256;
+/// Size of one evaluator's grade record; a larger one is refused as evidence.
+/// bytes, resource, at limit: typed_refusal. src/evaluated_grade.rs
+pub const GRADE_RECORD_BYTES_MAX: u64 = 65_536;
+/// One read of the grade references a command wrote: about a hundred; the next read goes on from there.
+/// bytes, resource, at limit: paginate. src/evaluated_grade.rs
+pub const GRADE_CHANNEL_BYTES_MAX: u64 = 8_192;
+/// Candidates one result lists. All of them are recorded, and the rest are counted.
+/// count, display, at limit: drop_flagged. src/evaluated_grade.rs
+pub const GRADE_LISTED_CANDIDATES_MAX: usize = 16;
+/// How soon a pass looks again at a row it set aside, when nothing else asks for one.
+/// milliseconds, resource, at limit: poll_interval. src/set_aside.rs
+pub const SET_ASIDE_RETRY_MS: i64 = 60_000;
+/// A row set aside that no pass has tried for this long is gone: its owner removed it, or its session ended.
+/// milliseconds, resource, at limit: poll_interval. src/set_aside.rs
+pub const SET_ASIDE_GONE_MS: i64 = 600_000;
+/// Characters of the cause of a row set aside, for the list and the notice; a longer cause ends in an ellipsis.
+/// chars, display, at limit: drop_flagged. src/set_aside.rs
+pub const SET_ASIDE_CAUSE_CHARS_MAX: usize = 300;
+/// How soon a schedule reads its time-zone file again after it could not be read; the due time stays.
+/// milliseconds, resource, at limit: poll_interval. src/automations/tick.rs
+pub const AUTOMATION_ZONE_RETRY_MS: i64 = 60_000;
+/// The furthest new rules of a time zone move one reading of its clock; a due time that moved less is the same one.
+/// milliseconds, product, at limit: poll_interval. src/automations/tick.rs
+pub const AUTOMATION_ZONE_SHIFT_MAX_MS: i64 = 10_800_000;
+/// A checked-in memory entry the runtime reads; the same bound the memory store writes under (memory_entry_bytes_max).
+/// bytes, resource, at limit: typed_refusal. src/agent_tools/memory.rs
+pub const MEMORY_ENTRY_BYTES_MAX: usize = 65_536;
+/// A project's synth-code.toml as the runtime reads it; the client reads the same file under the same bound (context_config_bytes).
+/// bytes, resource, at limit: typed_refusal. src/mcp_bridge/servers_line.rs
+pub const CONTEXT_CONFIG_BYTES: usize = 524_288;
+/// Largest role document or playbook read from a workspace.
+/// bytes, resource, at limit: typed_refusal. src/turn_context/docs.rs
+pub const ROLE_DOCUMENT_BYTES_MAX: usize = 131_072;
+/// Accounts whose model lists a run keeps for one provider. The oldest goes first.
+/// count, resource, at limit: omit_decoration. src/model_lists.rs
+pub const MODEL_LIST_ACCOUNTS_KEPT_MAX: i64 = 8;
+/// A fetched model list is worth asking for again after this long.
+/// seconds, resource, at limit: poll_interval. src/model_lists.rs
+pub const MODEL_LIST_FRESH_SECONDS_MAX: i64 = 300;

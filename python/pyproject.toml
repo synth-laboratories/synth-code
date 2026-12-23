@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.6"
+version = "0.0.7"
 description = "A terminal coding agent for researchers with default-on side agents (Inkling via Synth, GPT via ChatGPT), Glyph visual views, Rex Lua pane controls, plugin packs, research records, MCP server support, and approval-gated changes."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,7 +19,7 @@ dependencies = [
     "rich==15.0.0", "markdown-it-py>=2.2.0", "jsonschema==4.26.0", "certifi>=2026.10.19",
     "httpx==0.29.0", "pydantic==2.14.4", "synth-ai==0.44.2", "mcp==1.30.0",
     "anyio==4.16.0",  # mcp_host imports it directly; already locked through mcp and httpx
-    "synth-glyph>=0.0.5,<0.1", "zstandard==0.26.0"]
+    "synth-glyph>=0.0.6,<0.1", "zstandard==0.26.0"]
 
 [project.urls]
 Documentation = "https://www.usesynth.ai/docs/synth-code/install"
@@ -63,7 +63,7 @@ trajectories = ["synth-containers[atif2]>=0.4.2.dev20260903; python_version >= '
 # Deprecated empty alias retained for compatibility; its packages are now base dependencies.
 synth = []
 glyph = []
-tracepress = ["tracepress==0.2.7", "dspy==3.5.0"]
+tracepress = ["tracepress==0.2.7", "dspy==3.5.1"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -71,20 +71,24 @@ packages = [
     "synth_code",
     "synth_code.acp",
     "synth_code.auth_session",
-    "synth_code.bundled_integrations",
-    "synth_code.harness_services",
+    "synth_code.block_examples",
+    "synth_code.lite_plugins",
     "synth_code.marketplace",
     "synth_code.model_runtime",
     "synth_code.model_ui",
     "synth_code.plugin_authoring",
+    "synth_code.plugin_events",
+    "synth_code.plugin_platform",
     "synth_code.plugin_runtime",
     "synth_code.plugin_sdk",
     "synth_code.plugins_ui",
     "synth_code.provider_discovery",
     "synth_code.research_env",
     "synth_code.research_platform",
+    "synth_code.research_runs",
     "synth_code.role_definitions",
     "synth_code.session_client",
+    "synth_code.step_services",
     "synth_code.temper",
     "synth_code.views",
     "synth_code.portals",
@@ -108,17 +112,24 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
+"synth_code.block_examples" = ["*.lua"]
 "synth_code.portals" = ["*.swift", "*.cjs"]
 synth_code = [
     "desktop_src/*",  # release:side_agents_mcp
-    "starter.json", "schema/*.json", "synth_code.lua",
+    "desktop_src/NotebookStudio/*",  # release:notebook
+    "desktop_src/NotebookScripts/*",  # release:notebook
+    "desktop_src/NotebookExamples/*/*", "desktop_src/NotebookExamples/*/*/*",  # release:notebook
+    "starter.json", "agents.default.json", "schema/*.json", "schema/*.lock", "synth_code.lua", "synth_code_blocks.lua", "THIRD_PARTY_NOTICES.txt",
+    "requirements.lock", "release_check.lock",
     "guides/*/SKILL.md",  # release:subagents
+    "advisor_profiles.toml",  # release:side_agents_mcp
 ]
+"synth_code.lite_plugins" = ["source/**/*"]
 "synth_code.mcp_host" = ["catalog/*.toml"]  # release:mcp
 "synth_code_plugins.containers" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_containers_backend.py"]
-"synth_code_plugins.core" = ["plugin.toml", "SKILL.md"]
+"synth_code_plugins.core" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
 "synth_code_plugins.dspy" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
-"synth_code_plugins.econ" = ["plugin.toml", "SKILL.md", "README.md", "RUNE-TUTOR.md", "views.toml", "panels.lua", "skills/*.md", "skills/*/SKILL.md", "backend/*.py", "backend/pyproject.toml", "backend/uv.lock", "backend/src/synth_econ/*.py", "reader/*", "rune_assets/*", "rune_assets/vendor/*", "rune_assets/vendor/socratic-tutor/*"]
+"synth_code_plugins.econ" = ["plugin.toml", "SKILL.md", "README.md", "RUNE-TUTOR.md", "views.toml", "skills/*.md", "skills/*/SKILL.md", "backend/*.py", "backend/pyproject.toml", "backend/uv.lock", "backend/src/synth_econ/*.py", "reader/*", "rune_assets/*", "rune_assets/vendor/*", "rune_assets/vendor/socratic-tutor/*"]
 "synth_code_plugins.gepa_ai" = ["plugin.toml", "SKILL.md", "skills/*/SKILL.md"]
 "synth_code_plugins.glyph" = ["plugin.toml", "SKILL.md", "views.toml", "skills/*/SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_glyph_backend.py"]
 "synth_code_plugins.harbor" = ["plugin.toml", "SKILL.md", "backend/pyproject.toml", "backend/uv.lock", "backend/synth_harbor_backend.py"]
@@ -131,6 +142,8 @@ synth_code = [
     "backend/synth_hillclimb_ar.py",
     "backend/synth_hillclimb_backend.py",
     "backend/synth_hillclimb_harbor.py",
+    "backend/synth_hillclimb_temper_control.py",
+    "backend/synth_hillclimb_temper_run.py",
 ]
 "synth_code_plugins.jobs" = ["plugin.toml", "SKILL.md"]
 "synth_code_plugins.tracepress" = ["plugin.toml", "SKILL.md"]

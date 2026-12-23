@@ -94,7 +94,7 @@ def compute_plugin_tree_digest(plugin_dir: Path) -> str:
             continue
         rel = path.relative_to(root).as_posix()
         file_digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        hasher.update(f"{rel}:{file_digest}\n".encode("utf-8"))
+        hasher.update(f"{rel}:{file_digest}\n".encode())
     return hasher.hexdigest()
 
 
@@ -409,7 +409,7 @@ class LocalPluginHost:
         for cb in reversed(ctx.cleanups):
             try:
                 cb()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin code; every cleanup runs, then all causes are raised
                 errors.append(str(exc))
         ctx.tools.clear()
         ctx.triggers.clear()
@@ -577,12 +577,13 @@ class LocalPluginHost:
             }
         return self._counts(self._active[plugin_id])
 
-    def get_manifest(self, plugin_id: str) -> PluginManifest:
+    def _loaded(self, plugin_id: str, field: str) -> _ActivePlugin:
         if plugin_id not in self._active:
-            raise SdkValidationError(
-                SdkErrorCode.EXECUTION_REFUSED, plugin_id, "plugin", "plugin is not loaded"
-            )
-        return self._active[plugin_id].manifest
+            raise SdkValidationError(SdkErrorCode.EXECUTION_REFUSED, plugin_id, field, "plugin is not loaded")
+        return self._active[plugin_id]
+
+    def get_manifest(self, plugin_id: str) -> PluginManifest:
+        return self._loaded(plugin_id, "plugin").manifest
 
     def invoke_tool(
         self,
@@ -592,11 +593,7 @@ class LocalPluginHost:
         *,
         approved_tiers: frozenset[ApprovalTier] = frozenset({ApprovalTier.READ}),
     ) -> RpcCallReceipt:
-        if plugin_id not in self._active:
-            raise SdkValidationError(
-                SdkErrorCode.EXECUTION_REFUSED, plugin_id, f"tools.{tool_id}", "plugin is not loaded"
-            )
-        active = self._active[plugin_id]
+        active = self._loaded(plugin_id, f"tools.{tool_id}")
         tool_spec = next((t for t in active.manifest.tools if t.id == tool_id), None)
         if tool_spec is None or tool_id not in active.ctx.tools:
             raise SdkValidationError(
@@ -615,38 +612,34 @@ class LocalPluginHost:
             )
         # Enforce narrowing policy constraints on limits/denials before calling tool handler.
         for policy in active.manifest.policies:
-            if policy.effect is PolicyEffect.DENY and policy.target_capability in active.approved_grants:
-                if (
-                    policy.target_capability is Capability.COMPUTE_REQUEST
-                    and tool_spec.approval is ApprovalTier.PAID_SPEND
-                ):
+            if (
+                policy.effect is PolicyEffect.DENY
+                and policy.target_capability in active.approved_grants
+                and policy.target_capability is Capability.COMPUTE_REQUEST
+                and tool_spec.approval is ApprovalTier.PAID_SPEND
+            ):
+                raise SdkValidationError(
+                    SdkErrorCode.PERMISSION_DENIED,
+                    plugin_id,
+                    f"policies.{policy.id}",
+                    f"denied by policy constraint: {policy.reason}",
+                )
+            if policy.effect is not PolicyEffect.LIMIT:
+                continue
+            seeds, steps = payload.get("seeds"), payload.get("steps")
+            for what, asked, allowed in (
+                ("seed count exceeds", len(seeds) if isinstance(seeds, list) else None, policy.max_seeds),
+                ("steps exceed", steps if isinstance(steps, int) else None, policy.max_steps),
+            ):
+                if asked is not None and allowed is not None and asked > allowed:
                     raise SdkValidationError(
                         SdkErrorCode.PERMISSION_DENIED,
                         plugin_id,
                         f"policies.{policy.id}",
-                        f"denied by policy constraint: {policy.reason}",
+                        f"{what} policy limit {allowed}",
+                        expected=allowed,
+                        actual=asked,
                     )
-            if policy.effect is PolicyEffect.LIMIT:
-                if policy.max_seeds is not None and isinstance(payload.get("seeds"), list):
-                    if len(payload["seeds"]) > policy.max_seeds:
-                        raise SdkValidationError(
-                            SdkErrorCode.PERMISSION_DENIED,
-                            plugin_id,
-                            f"policies.{policy.id}",
-                            f"seed count exceeds policy limit {policy.max_seeds}",
-                            expected=policy.max_seeds,
-                            actual=len(payload["seeds"]),
-                        )
-                if policy.max_steps is not None and isinstance(payload.get("steps"), int):
-                    if payload["steps"] > policy.max_steps:
-                        raise SdkValidationError(
-                            SdkErrorCode.PERMISSION_DENIED,
-                            plugin_id,
-                            f"policies.{policy.id}",
-                            f"steps exceed policy limit {policy.max_steps}",
-                            expected=policy.max_steps,
-                            actual=payload["steps"],
-                        )
         return active.rpc.call(
             subject=f"tool:{tool_id}",
             input_schema_ref=tool_spec.input_schema_ref,
@@ -658,20 +651,11 @@ class LocalPluginHost:
     def invoke_evaluator(
         self, plugin_id: str, evaluator_id: str, payload: JsonObject
     ) -> RpcCallReceipt:
-        if plugin_id not in self._active:
-            raise SdkValidationError(
-                SdkErrorCode.EXECUTION_REFUSED,
-                plugin_id,
-                f"evaluators.{evaluator_id}",
-                "plugin is not loaded",
-            )
-        active = self._active[plugin_id]
+        active = self._loaded(plugin_id, f"evaluators.{evaluator_id}")
         ev_spec = next((e for e in active.manifest.evaluators if e.id == evaluator_id), None)
         if ev_spec is None or evaluator_id not in active.ctx.evaluators:
             raise SdkValidationError(
-                SdkErrorCode.EXECUTION_REFUSED,
-                plugin_id,
-                f"evaluators.{evaluator_id}",
+                SdkErrorCode.EXECUTION_REFUSED, plugin_id, f"evaluators.{evaluator_id}",
                 f"evaluator {evaluator_id!r} is not registered",
             )
         return active.rpc.call(
@@ -681,6 +665,40 @@ class LocalPluginHost:
             payload=payload,
             handler=active.ctx.evaluators[evaluator_id],
         )
+
+    def call_service(self, plugin_id: str, service_id: str, method: str, payload: JsonObject) -> RpcCallReceipt:
+        active = self._loaded(plugin_id, f"services.{service_id}")
+        spec = next((s for s in active.manifest.services if s.id == service_id), None)
+        handler = active.ctx.services.get((service_id, method))
+        if spec is None or handler is None:
+            raise SdkValidationError(
+                SdkErrorCode.EXECUTION_REFUSED, plugin_id, f"services.{service_id}.{method}",
+                f"service method {service_id}.{method} is not registered",
+            )
+        return active.rpc.call(
+            subject=f"service:{service_id}.{method}",
+            input_schema_ref=spec.input_schema_ref,
+            output_schema_ref=spec.output_schema_ref,
+            payload=payload,
+            handler=handler,
+        )
+
+    def project(
+        self, plugin_id: str, projection_id: str, state: JsonObject | None, events: list[JsonObject]
+    ) -> JsonObject:
+        """``handler({"state": …, "events": […]})`` returns the next state, which must fit its schema."""
+        active = self._loaded(plugin_id, f"projections.{projection_id}")
+        spec = next((p for p in active.manifest.projections if p.id == projection_id), None)
+        handler = active.ctx.projections.get(projection_id)
+        if spec is None or handler is None:
+            raise SdkValidationError(
+                SdkErrorCode.EXECUTION_REFUSED, plugin_id, f"projections.{projection_id}", "not registered"
+            )
+        reduced = handler({"state": state, "events": events})
+        validated, _ = SchemaCatalog(plugin_id, active.manifest.schemas).validate_object(
+            spec.state_schema_ref, f"projection:{projection_id}", reduced, error_code=SdkErrorCode.OUTPUT_INVALID
+        )
+        return validated
 
     def dispatch_event(
         self,
@@ -781,9 +799,7 @@ class LocalPluginHost:
                 f"views.{view_id}",
                 f"unknown view {view_id!r}",
             )
-        safe_values = {
-            k: ("unavailable" if v is None else v) for k, v in measurement.items()
-        }
+        safe_values = {k: ("unavailable" if v is None else v) for k, v in measurement.items()}
         try:
             return view.text_fallback.format_map(_DefaultMissingMap(safe_values))
         except (KeyError, ValueError):

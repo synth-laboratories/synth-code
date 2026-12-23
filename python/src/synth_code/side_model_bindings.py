@@ -19,6 +19,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from .limits import LIMITS
+from .model_routes import all_provider_routes, provider_routes
 
 __all__ = [
     "DEFAULT_SIDE_PROVIDER",
@@ -40,6 +41,7 @@ __all__ = [
     "load_side_model_bindings",
     "read_regular_file",
     "read_side_role_usage_from_journal",
+    "require_built_in_model",
     "resolve_side_model_binding",
     "set_side_model_binding",
     "summarize_usage_cost",
@@ -56,6 +58,10 @@ SIDE_AGENT_ROLES: tuple[str, ...] = ("advisor", "manager", "visualizer")
 
 _BINDINGS_DOC_KEYS = frozenset({"schema", "bindings", "updated_at", "updated_by"})
 _BINDING_KEYS = frozenset({"scope", "provider", "model", "effort"})
+_UNREPORTED_WORDS = {
+    "invalid_usage_from_codex": "not readable",
+    "partial_unreported_cost": "partly reported",
+}
 _FINAL_PRICING_STATUSES = frozenset({"final", "reported", "settled"})
 _FILE_BYTES_MAX = LIMITS.runtime_registry_credential_bytes_max
 
@@ -242,9 +248,16 @@ class SideModelBinding:
         if not isinstance(self.scope, SideModelScope):
             raise SideAgentsPreferenceError("side_model_scope_invalid", "scope must be a SideModelScope")
         catalog = _provider_catalog(self.provider)
-        if type(self.model) is not str or self.model not in catalog:
+        if type(self.model) is not str or not self.model.strip() or not self.model.isprintable():
+            raise SideAgentsPreferenceError("side_model_invalid", f"model {self.model!r} is not a model id")
+        if any(self.model in route.models for route in all_provider_routes() if route.id != self.provider):
             raise SideAgentsPreferenceError("side_model_invalid", f"model {self.model!r} is unsupported for {self.provider}")
-        efforts = catalog[self.model].get("efforts", ())
+        # A model newer than this version came from the runtime's list. The runtime checks it, and
+        # its effort, again whenever it is used.
+        efforts = (
+            catalog[self.model].get("efforts", ()) if self.model in catalog
+            else provider_routes(self.provider).efforts.levels
+        )
         if self.effort is not None and (type(self.effort) is not str or self.effort not in efforts):
             raise SideAgentsPreferenceError("side_model_effort_invalid", f"effort {self.effort!r} is unsupported for {self.model}")
 
@@ -316,6 +329,12 @@ def _write_side_model_bindings(root: Path, bindings: Iterable[SideModelBinding])
     return ordered
 
 
+def require_built_in_model(provider: str, model: str) -> None:
+    """Refuse a mistyped id where no runtime can check it. `/model` offers the newer ones."""
+    if model not in _provider_catalog(provider):
+        raise SideAgentsPreferenceError("side_model_invalid", f"model {model!r} is unsupported for {provider}")
+
+
 def set_side_model_binding(
     state_dir: Path | None,
     scope: SideModelScope | str,
@@ -372,10 +391,9 @@ def resolve_side_model_binding(
 
 
 def format_decimal_usd(amount: Decimal) -> str:
-    normalized = amount.normalize()
+    """Money as every surface shows it: whole cents, and `<$0.01` for less. The receipt keeps the exact amount."""
     cent = Decimal("0.01")
-    rendered = f"{amount.quantize(cent):.2f}" if amount == amount.quantize(cent) else format(normalized, "f")
-    return f"${rendered}"
+    return "<$0.01" if 0 < amount < cent else f"${amount.quantize(cent)}"
 
 
 def _non_neg_int(value: Any) -> int | None:
@@ -503,7 +521,12 @@ class Usage:
             return f"{prefix}{format_decimal_usd(self.cost_usd)}"
         if self.kind is UsageKind.INCLUDED_IN_SUBSCRIPTION:
             return f"{prefix}included"
-        return f"{prefix}unreported ({self.reason})"
+        return f"{prefix}cost {unreported_words(self.reason)}"
+
+
+def unreported_words(reason: str | None) -> str:
+    """Why a cost has no number; the exact code stays in `to_payload`."""
+    return _UNREPORTED_WORDS.get(reason or "", "not reported")
 
 
 def _merge_tokens(left: TokenCounts | None, right: TokenCounts | None) -> TokenCounts | None:
@@ -534,7 +557,7 @@ def summarize_usage_cost(role_usage: Mapping[str, Usage]) -> tuple[str, str | No
     unreported = sorted({entry.reason for entry in entries if entry.kind is UsageKind.UNREPORTED and entry.reason})
     if unreported:
         reason = unreported[0] if len(unreported) == 1 else "mixed_unreported"
-        return f"unreported ({reason})", None
+        return unreported_words(reason), None
     reported = [entry.cost_usd for entry in entries if entry.kind is UsageKind.REPORTED and entry.cost_usd is not None]
     has_included = any(entry.kind is UsageKind.INCLUDED_IN_SUBSCRIPTION for entry in entries)
     if reported and not has_included:

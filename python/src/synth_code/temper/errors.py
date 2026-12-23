@@ -1,4 +1,4 @@
-"""Shared typed errors, limits, validation, and canonical hashing for Temper automations."""
+"""Shared typed errors, limits, validation, and canonical hashing for project-local DAGs."""
 
 from __future__ import annotations
 
@@ -8,31 +8,24 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, TypeVar
 
 __all__ = [
     "TEMPER_LIMITS",
-    "TemperConsentError",
-    "TemperControlRefusalError",
     "TemperDagError",
     "TemperError",
     "TemperLimits",
-    "TemperScheduleError",
-    "TemperStreamError",
-    "TemperTransitionError",
     "TemperValidationError",
     "canonical_json_bytes",
-    "ensure_utc_datetime",
     "freeze_json_value",
     "normalize_enum",
     "sha256_digest",
     "thaw_json_value",
     "validate_non_empty_text",
-    "validate_positive_int",
     "validate_non_negative_int",
+    "validate_positive_int",
     "validate_semantic_id",
     "validate_sha256",
     "validate_timestamp_ms",
@@ -46,26 +39,15 @@ _CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\
 
 @dataclass(frozen=True, slots=True)
 class TemperLimits:
-    """Single authoritative resource and complexity budget for Temper automations."""
+    """Single authoritative resource and complexity budget for project-local DAGs."""
 
     id_chars_max: int = 128
     label_chars_max: int = 160
     summary_chars_max: int = 512
-    states_max: int = 64
-    transitions_max: int = 256
-    transition_limit_cap: int = 10_000
-    history_entries_max: int = 512
-    stream_buffer_capacity_max: int = 1024
-    stream_stale_ms_min: int = 100
-    event_recursion_depth_max: int = 16
-    event_concurrency_cap_max: int = 64
     dag_nodes_max: int = 128
     dag_edges_max: int = 512
     dag_node_attempts_max: int = 16
     dag_concurrent_nodes_max: int = 32
-    cron_search_years_max: int = 5
-    linked_panels_max: int = 32
-    triggers_per_automation_max: int = 32
 
 
 TEMPER_LIMITS: Final[TemperLimits] = TemperLimits()
@@ -106,52 +88,8 @@ class TemperValidationError(TemperError, ValueError):
     """Raised when an automation spec, guard, action, or payload fails validation."""
 
 
-class TemperConsentError(TemperError):
-    """Raised when owner consent is missing, mismatched, stale, or unauthorized."""
-
-
-class TemperTransitionError(TemperError):
-    """Raised when a runtime state transition is invalid, stale-fenced, or disallowed."""
-
-
-class TemperStreamError(TemperError):
-    """Raised on stream subscription lookup, cursor, lifecycle, or backpressure faults."""
-
-
-class TemperScheduleError(TemperError):
-    """Raised when a cron schedule or event trigger specification/evaluation fails."""
-
-
 class TemperDagError(TemperError):
     """Raised when DAG validation, execution, or receipt-backed recovery fails."""
-
-
-class TemperControlRefusalError(TemperError):
-    """Raised when an operator control action is refused for the current automation state."""
-
-    def __init__(
-        self,
-        *,
-        automation_id: str,
-        action: str,
-        refusal_code: str,
-        reason: str,
-    ) -> None:
-        self.automation_id = automation_id
-        self.action = action
-        self.refusal_code = refusal_code
-        self.reason = reason
-        super().__init__(
-            refusal_code,
-            "control",
-            f"Control {action!r} refused for automation {automation_id!r}: {reason}",
-            context={
-                "automation_id": automation_id,
-                "action": action,
-                "refusal_code": refusal_code,
-                "reason": reason,
-            },
-        )
 
 
 def _has_control_chars(value: str) -> bool:
@@ -371,28 +309,3 @@ def canonical_json_bytes(value: Any) -> bytes:
 def sha256_digest(value: Any) -> str:
     """Return the lowercase 64-char SHA-256 hex digest of a canonical JSON structure."""
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
-
-
-def ensure_utc_datetime(value: datetime | int) -> datetime:
-    """Normalize an epoch-ms int or timezone-aware datetime to UTC."""
-    if type(value) is int:
-        if value < 0:
-            raise TemperValidationError(
-                "invalid_timestamp_ms",
-                "validation",
-                f"timestamp_ms must be >= 0 (got {value}).",
-            )
-        return datetime.fromtimestamp(value / 1000.0, tz=UTC)
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            raise TemperValidationError(
-                "naive_datetime",
-                "validation",
-                "Datetimes passed to Temper must be timezone-aware.",
-            )
-        return value.astimezone(UTC)
-    raise TemperValidationError(
-        "invalid_datetime",
-        "validation",
-        f"Expected timezone-aware datetime or epoch ms int (got {type(value).__name__}).",
-    )

@@ -42,8 +42,8 @@ def memory_state(project_id: str, stores: MemoryStores) -> dict[str, Any]:
     preferences = _open_preferences(stores)
     recall = _open_recall(stores)
     return {
-        "units": preference_row(preferences, project_id),
-        "units_value": preferences.resolve(project_id, UNITS_KEY).value,
+        "units": preference_row(preferences, project_id, stores.interaction),
+        "units_value": preferences.resolve(project_id, UNITS_KEY, interaction=stores.interaction).value,
         "units_choices": [[value, value_label(value)] for value in UNITS_VALUES],
         "can_undo": preferences.can_undo(project_id),
         "recall": recall_row(recall, project_id),
@@ -70,7 +70,9 @@ def desktop_memory(client: Any, args: Mapping[str, Any], *, stores: MemoryStores
         command = f"remember {note}"
     elif set(args) != {"epoch", "command"} or not isinstance(command, str) or command not in DESKTOP_MEMORY_COMMANDS:
         raise ValueError("invalid_memory_command")
-    stores = stores or MemoryStores.from_home()
+    from ..client import bound_workspace
+
+    stores = stores or MemoryStores.for_client(client, bound_workspace(client), state=client.state)
     project = _project_id(client) if project_id is None else project_id
     try:
         outcome = run_memory_command(command, project_id=project, client=client, stores=stores)

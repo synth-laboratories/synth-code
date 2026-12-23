@@ -1,0 +1,83 @@
+schema = "synth.research-workflow.v1"
+name = "craftax-policy"
+title = "Craftax policy change"
+
+[cohort]
+baseline = "f135b1fe11399c45af8b75e8c35626c869afc8cbad9ce51a8fcbda8053079077"
+candidate = "e06fa761dfe1fd07d5273101274253d2e76c2e01b7fcd7cde0ca0a2587810da4"
+seeds = [7000000, 7000001, 7000002, 7000003, 7000004, 7000005, 7000006, 7000007, 7000008, 7000009, 7000010, 7000011]
+scoring = "687250e4a9626d4198b3dd1b093242dff8ff6c822ec002748462e0a24fdc0f63"
+environment = "da9624408aa7cf3a7dee903b3cc41bc41b0bd310cc9a9aaea8bf3aadbaa54d35"
+step_limit = 1200
+
+[evaluator]
+id = "paired-t"
+version = 1
+confidence = 0.95
+
+[limits]
+parallel = 4
+attempts = 3
+spend_microusd = 5_000_000
+stall_seconds = 120
+
+[dataset]
+file = "trials.json"
+sha256 = "9de1954ff929b8e4b0b00d8ca937f07e414a417cc3718c40bd54e5726583fb66"
+
+[[metrics]]
+key = "steps"
+label = "Survival"
+unit = "steps"
+places = 0
+higher_is_better = true
+
+[[metrics]]
+key = "achievements"
+label = "Achievements"
+unit = "achievements"
+places = 0
+higher_is_better = true
+
+[[steps]]
+id = "parent"
+label = "Parent policy trials"
+kind = "trials"
+arm = "baseline"
+
+[[steps]]
+id = "changed"
+label = "Changed policy trials"
+kind = "trials"
+arm = "candidate"
+
+[[steps]]
+id = "survival-score"
+label = "Survival score"
+kind = "evaluate"
+metric = "steps"
+needs = ["parent", "changed"]
+
+[[steps]]
+id = "achievement-score"
+label = "Achievement score"
+kind = "evaluate"
+metric = "achievements"
+needs = ["parent", "changed"]
+
+[[steps]]
+id = "decision"
+label = "Keep or reject"
+kind = "decide"
+target = "survival-score"
+needs = ["survival-score", "achievement-score"]
+
+[[views]]
+id = "survival"
+title = "Steps survived"
+metric = "steps"
+
+[[views]]
+id = "achievements"
+title = "Achievements unlocked"
+metric = "achievements"

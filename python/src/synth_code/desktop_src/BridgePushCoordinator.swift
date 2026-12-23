@@ -19,61 +19,18 @@ final class BridgePushCoordinator {
   var onLiveChunk: ((BridgePushEvent) -> Void)?
   var onApprovalSettled: ((BridgePushEvent) -> Void)?
   var onPluginsChanged: ((Object) -> Void)?
-  var onAutomationsChanged: ((AutomationDrawerProjection?) -> Void)?
+  var onAutomationsChanged: ((AutomationDrawerProjection) -> Void)?
   var onPortalChanged: ((Object) -> Void)?
 
   static func hasAutomationPayload(_ payload: Object) -> Bool {
     payload["automations_projection"] != nil
-      || payload["projection"] != nil
-      || payload["automations"] != nil
   }
 
-  static func decodeAutomationProjection(from payload: Object) throws -> AutomationDrawerProjection? {
-    let rawProjection =
-      (payload["automations_projection"] as? Object)
-      ?? (payload["projection"] as? Object)
-      ?? (payload["automations"] as? Object)
-    if let rawProjection {
-      let data = try JSONSerialization.data(withJSONObject: rawProjection)
-      return try AutomationDrawerProjection.decode(from: data)
+  static func decodeAutomationProjection(from payload: Object) throws -> AutomationDrawerProjection {
+    guard let projection = payload["automations_projection"] as? Object else {
+      throw AutomationProjectionError.invalidPayload("automations_projection is not an object")
     }
-    if let rawRows = payload["automations"] as? [Any] {
-      if rawRows.isEmpty { return nil }
-      guard let rowObjects = rawRows as? [Object] else {
-        throw TemperProjectionError.invalidPayload("automations must be an array of objects")
-      }
-      let data = try JSONSerialization.data(withJSONObject: rowObjects)
-      let rows = try JSONDecoder().decode([AutomationDrawerRow].self, from: data)
-      var details: [String: AutomationDetailModel] = [:]
-      for row in rows {
-        details[row.id] = AutomationDetailModel(
-          row: row,
-          revision: 1,
-          specDigest: "",
-          ownerRole: "owner",
-          grants: [],
-          stateMachine: nil,
-          streamHealth: nil,
-          streamCursor: nil,
-          dagStatus: nil,
-          dagNodeStatuses: [:],
-          triggers: [],
-          nextWakeMs: row.nextWakeMs,
-          nextWakeLabel: nil,
-          history: [],
-          recentOutputs: [],
-          linkedPanels: [],
-          controls: []
-        )
-      }
-      return AutomationDrawerProjection(
-        schemaVersion: AutomationDrawerProjection.expectedSchemaVersion,
-        observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-        rows: rows,
-        detailsById: details
-      )
-    }
-    return nil
+    return try AutomationDrawerProjection.decode(from: JSONSerialization.data(withJSONObject: projection))
   }
 
   func markConnected(initialCursor: Int? = nil) {
@@ -186,9 +143,6 @@ final class BridgePushCoordinator {
       if let projection = try? Self.decodeAutomationProjection(from: payload) {
         lastAutomationProjection = projection
         onAutomationsChanged?(projection)
-      } else if (payload["automations"] as? [Any])?.isEmpty == true {
-        lastAutomationProjection = nil
-        onAutomationsChanged?(nil)
       }
 
     case .portalChanged:
@@ -275,16 +229,14 @@ extension Runtime {
     return try await transport.request("bridge.resync_ack", ["cursor": cursor])
   }
 
-  /// Invoke a bounded Desktop Temper automation control action over the active companion bridge.
+  /// Send one owner control; a refused or undecided one answers with its words and the current rows.
   func desktopAutomation(
     id: String,
     action: String,
-    epoch: String? = nil,
-    nodeId: String? = nil
+    epoch: String? = nil
   ) async throws -> Object {
     var params: Object = ["automation_id": id, "action": action]
     if let epoch, !epoch.isEmpty { params["epoch"] = epoch }
-    if let nodeId, !nodeId.isEmpty { params["node_id"] = nodeId }
     return try await request("desktop-automation", params)
   }
 }

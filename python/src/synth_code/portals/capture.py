@@ -215,8 +215,10 @@ def serve(portal, swift, rex, chrome, node, limit, native_rex=None, evidence=Non
 if __name__ == "__main__":
     import shutil
 
+    from synth_code.terminal_output import visible_text
+
     frame = json.loads(Path(sys.argv[1]).read_text())
     width, height = shutil.get_terminal_size()
     lines = glyph(frame, width - 1).splitlines()[: height - 2]
-    print("\033[2J\033[H" + "\n".join(lines) + "\n" + frame["digest"][:12], flush=True)
+    print("\033[2J\033[H" + visible_text("\n".join(lines) + "\n" + frame["digest"][:12]), flush=True)
     time.sleep(10)

@@ -1,5 +1,6 @@
 //! SQLite projection of the versioned effect journal.
 
+use super::decider::Decider;
 use super::file_authority::FileWitness;
 use serde_json::value::RawValue;
 use crate::domain_refusal::DomainRefusalCode;
@@ -10,7 +11,7 @@ use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use anyhow::{Context, Result, ensure};
 use engine_core::effect_delivery::{Attempt, operation_id};
 use engine_core::lifecycle::EffectPhase;
-use engine_core::lifecycle::{Effect, EffectChange, EntityId, OperationId, Timestamp};
+use engine_core::lifecycle::{Effect, EffectChange, EntityId, OperationId, Timestamp, UpstreamRefusal};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -132,6 +133,8 @@ impl FileEffect {
             "proposed" => Effect::Proposed,
             "approved" => Effect::Approved,
             "denied" => Effect::Denied,
+            "deferred" => Effect::Deferred,
+            "superseded" => Effect::Superseded,
             "claimed" => Effect::Claimed {
                 lease_until: Timestamp(row.lease_until.context("effect_missing_lease")?),
             },
@@ -209,6 +212,8 @@ impl FileEffect {
 
 pub enum ProposalOrigin<'a> {
     Owner,
+    /// A command on an automation the owner approved, started by the ticker.
+    Automation,
     Turn { id: &'a str, actor: &'a str },
 }
 
@@ -258,6 +263,15 @@ pub(crate) fn propose(
             code.required(Some(run), "plugin_effect_requires_core_turn")
         );
     }
+    ensure!(
+        !action.needs_a_turn() || matches!(&origin, ProposalOrigin::Turn { .. }),
+        code.required(Some(run), "effect_requires_agent_turn")
+    );
+    // One card that cannot be read would fail every later view of the session.
+    ensure!(
+        action != Action::CommandRun || crate::command_run::StoredCard::read(&content).is_ok(),
+        code.required(Some(run), "command_card_readable")
+    );
     let revision_required = matches!(action, Action::Replace | Action::CountBytes);
     let revision_provided = before.is_some();
     ensure!(
@@ -336,6 +350,7 @@ pub(crate) fn propose(
     let operation = operation_for(run, seq, &effect, &digest)?;
     let (actor, cause_ref, turn) = match origin {
         ProposalOrigin::Owner => (ActorRef::Owner, CauseRef::System("owner_proposal"), None),
+        ProposalOrigin::Automation => (ActorRef::Engine, CauseRef::System("automation"), None),
         ProposalOrigin::Turn { id, actor } => {
             (ActorRef::Agent(actor), CauseRef::Turn(id), Some(id))
         }
@@ -409,53 +424,39 @@ pub(super) fn append_change(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
 ) -> Result<u64> {
-    persist_change(transaction, previous, change, resolution, None, "local_owner")
+    persist_change(transaction, previous, change, resolution, None, Decider::Owner)
 }
 
-/// Approval by a standing owner policy (a session grant, or the read-only command rule), naming
-/// that policy as the actor. The fact keeps owner authority (`actor_ref` owner).
+/// Approval by a standing policy (a session grant, YOLO mode, or the read-only command rule),
+/// naming that policy as the decider.
 pub(super) fn append_policy_approve(
     transaction: &Transaction,
     previous: &FileEffect,
-    actor: &str,
+    decider: Decider,
 ) -> Result<u64> {
-    persist_change(transaction, previous, &EffectChange::Approve, None, None, actor)
-}
-
-#[cfg(not(feature = "public-edition"))]
-pub(super) fn append_yolo_approve(
-    transaction: &Transaction,
-    previous: &FileEffect,
-) -> Result<u64> {
-    persist_change(
-        transaction,
-        previous,
-        &EffectChange::Approve,
-        None,
-        None,
-        "yolo_policy",
-    )
+    persist_change(transaction, previous, &EffectChange::Approve, None, None, decider)
 }
 
 pub(super) fn append_denied_by_cancellation(
     transaction: &Transaction,
     previous: &FileEffect,
-    cause: i64,
-    operation: &str,
+    cancellation: Cancellation<'_>,
 ) -> Result<u64> {
     persist_change(
         transaction,
         previous,
         &EffectChange::Deny,
         None,
-        Some(Cancellation { cause, operation }),
-        "local_owner",
+        Some(cancellation),
+        Decider::Owner,
     )
 }
 
-struct Cancellation<'a> {
-    cause: i64,
-    operation: &'a str,
+pub(super) struct Cancellation<'a> {
+    pub(super) cause: i64,
+    pub(super) operation: &'a str,
+    /// The revoked package that ended the turn. `None`: the owner or the run stopped it.
+    pub(super) plugin: Option<&'a str>,
 }
 
 fn persist_change(
@@ -464,36 +465,37 @@ fn persist_change(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
     cancelled: Option<Cancellation<'_>>,
-    decision_actor: &str,
+    decider: Decider,
 ) -> Result<u64> {
-    persist_change_as(transaction, previous, change, resolution, cancelled, decision_actor, None)
+    persist_change_as(transaction, previous, change, resolution, cancelled, decider, None)
 }
 
-/// How a terminal Denied phase that nobody denied came about: the fact names it instead.
+/// What closed a card that nobody denied: the fact names it instead.
 #[derive(Clone, Copy)]
 pub(super) enum Closure<'a> {
     /// A newer proposal for the same file and base replaced it (`effect.superseded`).
     Superseded(&'a str),
-    /// The owner revoked the grant it needed (`effect.invalidated`); 10B.
-    Invalidated { reason: &'a str, package: &'a str },
+    /// The owner revoked the grant it needed (`effect.invalidated`); 10B. `failure` is the
+    /// refusal any later delivery of the read answers with.
+    Invalidated { reason: &'a str, package: &'a str, failure: &'a str },
 }
 
 /// The owner's revoke ends a still-undelivered read: terminal, as `effect.invalidated`.
-pub(super) fn append_invalidated(transaction: &Transaction, previous: &FileEffect, reason: &str, package: &str) -> Result<u64> {
+pub(super) fn append_invalidated(
+    transaction: &Transaction, previous: &FileEffect, reason: &str, package: &str, failure: &str,
+) -> Result<u64> {
     persist_change_as(
-        transaction, previous, &EffectChange::Deny, None, None, "owner",
-        Some(Closure::Invalidated { reason, package }),
+        transaction, previous, &EffectChange::Deny, None, None, Decider::OwnerRevoke,
+        Some(Closure::Invalidated { reason, package, failure }),
     )
 }
 
 /// A proposal replaced by a newer one for the same file and base (`replaced_by`) settles as
-/// `effect.superseded` by the runtime, never as the owner's denial. The state is the same
-/// terminal `Denied` phase, so nothing can apply it afterwards.
+/// `effect.superseded` by the runtime, never as the owner's denial. `Superseded` is terminal, so
+/// nothing can apply it afterwards.
 pub(super) fn append_superseded(transaction: &Transaction, previous: &FileEffect, replaced_by: &str) -> Result<u64> {
-    persist_change_as(transaction, previous, &EffectChange::Deny, None, None, SUPERSEDED_ACTOR, Some(Closure::Superseded(replaced_by)))
+    persist_change_as(transaction, previous, &EffectChange::Supersede, None, None, Decider::Runtime, Some(Closure::Superseded(replaced_by)))
 }
-
-pub(super) const SUPERSEDED_ACTOR: &str = "runtime";
 
 #[allow(clippy::too_many_arguments)]
 fn persist_change_as(
@@ -502,7 +504,7 @@ fn persist_change_as(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
     cancelled: Option<Cancellation<'_>>,
-    decision_actor: &str,
+    decider: Decider,
     closure: Option<Closure<'_>>,
 ) -> Result<u64> {
     let next = previous.state.advance(change)?;
@@ -515,7 +517,8 @@ fn persist_change_as(
     };
     let kind = match (reconciled, &next) {
         (Some(_), _) => "effect.reconciled",
-        (_, Effect::Denied) if matches!(closure, Some(Closure::Superseded(_))) => "effect.superseded",
+        (_, Effect::Superseded) => "effect.superseded",
+        (_, Effect::Deferred) => super::defer::DEFERRED,
         (_, Effect::Denied) if matches!(closure, Some(Closure::Invalidated { .. })) => "effect.invalidated",
         (_, Effect::Approved) => "effect.approved",
         (_, Effect::Denied) => "effect.denied",
@@ -527,7 +530,7 @@ fn persist_change_as(
             },
         ) => {
             ensure!(operation == dispatched, "effect_operation_mismatch");
-            "effect.dispatching"
+            super::DISPATCHING
         }
         (_, Effect::Succeeded { .. }) => "effect.succeeded",
         (_, Effect::Refused { .. }) => "effect.refused",
@@ -555,28 +558,30 @@ fn persist_change_as(
     if let Some(typed) = resolution.as_ref().and_then(|resolution| resolution.refusal.as_ref()) {
         payload["refusal"] = serde_json::to_value(typed)?; // lane:refusecause
     }
-    if matches!(change, EffectChange::Approve | EffectChange::Deny) {
+    if matches!(change, EffectChange::Approve | EffectChange::Deny | EffectChange::Defer | EffectChange::Supersede) {
         // Decision facts name who decided, when, and what, so history needs no join.
         let at: String = transaction.query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
             [],
             |row| row.get(0),
         )?;
-        let decider = if cancelled.is_some() { "engine" } else { decision_actor };
+        let name = if cancelled.is_some() { "engine" } else { decider.name() };
         let fields = payload
             .as_object_mut()
             .context("effect_payload_object_required")?;
-        fields.insert("actor".into(), json!(decider));
+        fields.insert("actor".into(), json!(name));
         fields.insert("at".into(), json!(at));
         fields.insert("digest".into(), json!(previous.digest));
         fields.insert("path".into(), json!(previous.name));
-        // The phase is the terminal Denied, but nobody denied it: the fact says what happened.
+        if let Some(package) = cancelled.as_ref().and_then(|cause| cause.plugin) {
+            fields.insert("plugin".into(), json!(package));
+        }
         match closure {
             Some(Closure::Superseded(replaced_by)) => {
                 fields.insert("replaced_by".into(), json!(replaced_by));
-                fields.insert("change".into(), json!("supersede"));
             }
-            Some(Closure::Invalidated { reason, package }) => {
+            Some(Closure::Invalidated { reason, package, failure: _ }) => {
+                // The phase is the terminal Denied, but nobody denied it: the fact says what happened.
                 fields.insert("change".into(), json!("invalidate"));
                 fields.insert("reason".into(), json!(reason));
                 fields.insert("package".into(), json!(package));
@@ -593,8 +598,7 @@ fn persist_change_as(
         ),
         None => {
             let actor = match change {
-                EffectChange::Deny if matches!(closure, Some(Closure::Superseded(_))) => ActorRef::Engine,
-                EffectChange::Approve | EffectChange::Deny => ActorRef::Owner,
+                EffectChange::Approve | EffectChange::Deny | EffectChange::Defer | EffectChange::Supersede => decider.actor(),
                 _ => ActorRef::Engine,
             };
             (
@@ -637,6 +641,12 @@ fn persist_change_as(
     let witness = match change {
         EffectChange::LookupDefinitelyAbsent { .. } => None,
         _ => previous.witness_json.as_deref(),
+    };
+    // 10B: an invalidated read keeps the refusal a delivery would have recorded, so the
+    // delivery record explains itself instead of ending denied with no reason.
+    let (refusal, failure) = match closure {
+        Some(Closure::Invalidated { failure, .. }) => (Some(UpstreamRefusal::Rejected), Some(failure)),
+        Some(Closure::Superseded(_)) | None => (refusal, failure),
     };
     let refusal = refusal
         .map(|fault| serde_json::to_string(&fault))
@@ -696,3 +706,7 @@ pub(super) fn record_witness(
     ensure!(changed == 1, "effect_witness_fence_changed");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "owner_proposal_tests.rs"]
+mod owner_proposal_tests;

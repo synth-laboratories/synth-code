@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Final
 
+from ..labels import refusal_words
 from ..limits import LIMITS
 from ..portals import SCHEMA, Portal, Refusal, request
 from .bridge_stream import BridgeProtocolError
@@ -151,7 +152,7 @@ def _handle_list(local: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     except Refusal as error:
         if str(error) in _UNATTACHED_REFUSALS:
             return {"portals": [], "schema": SCHEMA, "run": run, "attached": False}
-        raise PortalsBridgeError(str(error), str(error).replace("_", " ")) from error
+        raise PortalsBridgeError(str(error), refusal_words(str(error))) from error
     except (FileNotFoundError, ConnectionError, OSError, TimeoutError):
         return {"portals": [], "schema": SCHEMA, "run": run, "attached": False}
 
@@ -298,6 +299,6 @@ def dispatch_portals_rpc(local: Any, action: str, arguments: Mapping[str, Any]) 
         raise
     except Refusal as error:
         code = str(error)
-        raise PortalsBridgeError(code, code.replace("_", " ")) from error
+        raise PortalsBridgeError(code, refusal_words(code)) from error
     except (FileNotFoundError, ConnectionError, OSError, TimeoutError) as error:
         raise PortalsBridgeError("portal_daemon_unattached", "Portal daemon unattached.") from error

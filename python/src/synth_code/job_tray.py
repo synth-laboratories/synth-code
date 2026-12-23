@@ -12,6 +12,7 @@ from time import time_ns
 
 from . import edition
 from .cells import cell_width, fit_cells, sanitize_text
+from .labels import code_label
 from .limits import LIMITS
 
 __all__ = [
@@ -46,8 +47,7 @@ def job_title(operation: str, identity: str, node_id: str | None = None,
     if operation and not _OPAQUE_NAME.fullmatch(operation):
         return readable_operation(operation)
     digest = identity or operation
-    if digest.startswith("job-"):
-        digest = digest[4:]
+    digest = digest.removeprefix("job-")
     return f"{digest[:8]}…" if digest else "Job"
 
 
@@ -83,6 +83,9 @@ class JobRow:
     ordinal: int = 1
     # From the settled `job.failed`: a failed job's row keeps `exit code N` in every state (qib7).
     exit_code: int | None = None
+    # A run some pack launched: the pack to ask, and what its process accepts now.
+    control_pack: str | None = None
+    control_verbs: tuple[str, ...] = ()
 
     @property
     def title(self) -> str:
@@ -105,7 +108,7 @@ class JobRow:
 
     @property
     def stoppable(self) -> bool:
-        return self.source is None and self.active
+        return self.active and (self.source is None or "cancel" in self.control_verbs)
 
     def can_stop(self, client) -> bool:
         stop_feature = edition.FEATURE_JOB_ACTIONS.get("stop")
@@ -158,7 +161,9 @@ class JobRow:
                    glyph_run_id=data.get("glyph_run_id"),
                    node_id=node_id if isinstance(node_id, str) and node_id else None,
                    attempt=attempt if type(attempt) is int else None,
-                   exit_code=code if type(code := data.get("exit_code")) is int else None)
+                   exit_code=code if type(code := data.get("exit_code")) is int else None,
+                   control_pack=data.get("control_pack"),
+                   control_verbs=data.get("control_verbs", ()))
 
     @property
     def label(self):
@@ -210,14 +215,14 @@ class JobRow:
 
 _FAILED = frozenset({"failed", "launch_failed"})
 _FAILURE_REASONS = (
-    (re.compile(r"FileNotFoundError|No such file or directory|file not found", re.I), "missing file"),
-    (re.compile(r"ModuleNotFoundError|ImportError|No module named", re.I), "missing module"),
-    (re.compile(r"PermissionError|Permission denied", re.I), "permission denied"),
-    (re.compile(r"MemoryError|out of memory|\bOOM\b|Killed", re.I), "out of memory"),
-    (re.compile(r"TimeoutError|timed out", re.I), "timed out"),
-    (re.compile(r"ConnectionError|Connection refused|connection reset", re.I), "connection failed"),
-    (re.compile(r"\b401\b|Unauthorized|\b403\b|Forbidden", re.I), "access denied"),
-    (re.compile(r"command not found", re.I), "missing command"),
+    (re.compile(r"FileNotFoundError|No such file or directory|file not found", re.IGNORECASE), "missing file"),
+    (re.compile(r"ModuleNotFoundError|ImportError|No module named", re.IGNORECASE), "missing module"),
+    (re.compile(r"PermissionError|Permission denied", re.IGNORECASE), "permission denied"),
+    (re.compile(r"MemoryError|out of memory|\bOOM\b|Killed", re.IGNORECASE), "out of memory"),
+    (re.compile(r"TimeoutError|timed out", re.IGNORECASE), "timed out"),
+    (re.compile(r"ConnectionError|Connection refused|connection reset", re.IGNORECASE), "connection failed"),
+    (re.compile(r"\b401\b|Unauthorized|\b403\b|Forbidden", re.IGNORECASE), "access denied"),
+    (re.compile(r"command not found", re.IGNORECASE), "missing command"),
 )
 _EXCEPTION = re.compile(r"\b([A-Z][A-Za-z]{2,40}(?:Error|Exception))\b")
 
@@ -415,6 +420,10 @@ def job_notice(event):
 def stop_owned_job(client, row) -> str | dict:
     if not row.can_stop(client):
         raise ValueError("job_stop_read_only")
+    if row.control_pack is not None:
+        from .pack_controls import control_run
+
+        return f"{row.title} · {control_run(client, row.control_pack, 'cancel', row.identity)}"
     from .research_jobs import STOP_ALREADY_FINISHED, Job
 
     workspace = Path(client.send("describe")["target"])
@@ -431,7 +440,7 @@ def stop_owned_job(client, row) -> str | dict:
             record_stop_refused(client, job, row.operation)
             return {"refused": "already_finished"}
         raise
-    return f"{row.operation} · {result['state']}"
+    return f"{row.operation} · {code_label(result['state'])}"
 
 
 def refuse_outlived_stop(client, row) -> dict:

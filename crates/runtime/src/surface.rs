@@ -2,26 +2,25 @@
 
 pub(crate) mod agent_ui;
 pub(crate) mod portal;
-#[path = "agent_tools/temper_automation.rs"]
-pub(crate) mod temper_automation;
 mod activity;
 mod delegation;
 mod grants;
 pub(crate) mod native;
 mod schema;
 pub(crate) mod paired;
+mod panel_json;
+mod panel_receipt;
+pub(crate) mod panel_standing;
+pub(crate) mod retained_measurement;
 mod source;
+mod swift_panel;
 pub(crate) mod view;
 
 pub(crate) use delegation::{committed_tool_pins, delegation_node_changed};
-pub(crate) use temper_automation::{
-    TOOL_NAME as TEMPER_AUTOMATION_TOOL, definition as temper_automation_definition,
-    dispatch as temper_automation_dispatch,
-};
 pub(crate) use grants::{ViewGrant, authorize_view, grant_view};
 pub(crate) use source::index as source_index;
 pub(crate) use grants::GrantReceipt;
-pub(crate) use source::{LiveSource, SourceReceipt, Transport as SourceTransport};
+pub(crate) use source::{LiveSource, SourceReceipt};
 pub(crate) use source::FrameReceipt;
 pub(crate) use source::watch_liveness; // lane:glyphhealth
 pub(crate) use view::ViewReply;
@@ -78,7 +77,10 @@ pub(crate) struct SourceSnapshotReply {
     render_digest: Option<String>,
     /// Live transport state, attached by the gateway for owner snapshots.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) live: Option<LiveState>,
+    live: Option<LiveState>,
+    /// The one state the terminal, the Mac app and MCP show, attached with `live`.
+    #[serde(flatten)]
+    shown: Option<source::Shown>,
 }
 
 /// Live state of a source: journal-backed sources are always connected.
@@ -93,8 +95,11 @@ pub(crate) enum LiveState {
 }
 
 impl SourceSnapshotReply {
-    pub(crate) fn transport(&self) -> SourceTransport {
-        self.source.transport()
+    pub(crate) fn attach_live(&mut self, run: &str, feed: &Feed) -> Result<()> {
+        let (live, shown) = self.source.live(run, feed)?;
+        self.live = Some(live);
+        self.shown = Some(shown);
+        Ok(())
     }
 }
 
@@ -114,6 +119,7 @@ pub(crate) fn source_snapshot(
         view,
         render_digest: None,
         live: None,
+        shown: None,
     }))
 }
 

@@ -10,19 +10,26 @@ import base64
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib import error, request
 
 from . import dev_wire, shoal
+from .chatgpt_usage import UsageReply, read_usage
 from .limits import LIMITS
+from .model_catalog_schema import SupportState
+from .model_routes import provider_routes
+from .process_group import signal_group
 from .provider_frames import AdapterBudgets
+from .provider_problem import TRANSIENT, ProviderProblem
 
 __all__ = [
     "CHATGPT_CODEX_ORIGIN",
@@ -33,11 +40,10 @@ __all__ = [
     "MODELS",
     "MODEL_CATALOG",
     "PROVIDER_ID",
-    "TERMINAL_USAGE_LIMIT_CODES",
-    "TRANSIENT_THROTTLE_CODES",
     "CodexAuth",
     "ModelSpec",
     "SchemaIncompatibility",
+    "account_usage_reply",
     "audit_tool_schema_strictness",
     "audit_tool_schemas",
     "auth_path",
@@ -56,21 +62,11 @@ __all__ = [
 PROVIDER_ID = "chatgpt-subscription"
 CHATGPT_CODEX_ORIGIN = "https://chatgpt.com/backend-api/codex"
 CHATGPT_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-DEFAULT_MODEL = "gpt-6.2-sol"
-DEFAULT_EFFORT = "medium"
-EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_ROUTES = provider_routes(PROVIDER_ID)
+DEFAULT_MODEL = _ROUTES.default_model
+DEFAULT_EFFORT = _ROUTES.efforts.default.value
+EFFORTS: tuple[str, ...] = tuple(level.value for level in _ROUTES.efforts.levels)
 _CODEX_WIRE_CAP_REASON = "chatgpt_codex_responses_rejects_max_output_tokens"
-TRANSIENT_THROTTLE_CODES: frozenset[str] = frozenset(
-    {"rate_limit_exceeded", "upstream_rate_limit_exceeded", "too_many_requests"}
-)
-TERMINAL_USAGE_LIMIT_CODES: frozenset[str] = frozenset(
-    {
-        "usage_limit_reached",
-        "upstream_usage_limit_reached",
-        "weekly_allowance_exhausted",
-        "free_allowance_exhausted",
-    }
-)
 _OUTPUT_PROGRESS_EVENTS: frozenset[str] = frozenset(
     {
         "response.output_text.delta",
@@ -94,17 +90,23 @@ class ModelSpec:
     wire_max_tool_calls: bool = False
 
 
+# The adapter's output ceiling. Only the mini model has its own.
+_OUTPUT_CEILING = LIMITS.codex_output_tokens_max
+_OUTPUT_CEILINGS: Mapping[str, int] = {"gpt-5-mini": 16_384}
+
 MODEL_CATALOG: Mapping[str, ModelSpec] = {
-    "gpt-6.2-sol": ModelSpec("gpt-6.2-sol", max_output_tokens=32_768),
-    "gpt-6.3-astra": ModelSpec("gpt-6.3-astra", max_output_tokens=32_768),
-    "gpt-6.1-terra": ModelSpec("gpt-6.1-terra", max_output_tokens=32_768),
-    "gpt-6-luna": ModelSpec("gpt-6-luna", max_output_tokens=32_768),
-    "gpt-5.4": ModelSpec("gpt-5.4", max_output_tokens=32_768),
-    "gpt-5.3-codex": ModelSpec("gpt-5.3-codex", max_output_tokens=32_768),
-    "gpt-5.2-codex": ModelSpec("gpt-5.2-codex", max_output_tokens=32_768),
-    "gpt-5-mini": ModelSpec("gpt-5-mini", max_output_tokens=16_384),
+    model: ModelSpec(model, max_output_tokens=_OUTPUT_CEILINGS.get(model, _OUTPUT_CEILING))
+    for model in _ROUTES.models
 }
 MODELS: tuple[str, ...] = tuple(MODEL_CATALOG)
+
+
+def model_spec(model: str) -> ModelSpec:
+    """The wire contract for `model`. One this version has not seen gets the route's own limits.
+
+    The runtime decides which models may be sent; this adapter only shapes the request.
+    """
+    return MODEL_CATALOG.get(model) or ModelSpec(model, max_output_tokens=_OUTPUT_CEILING)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,13 +120,8 @@ class SchemaIncompatibility:
 
 
 def resolve_output_token_cap(model: str, requested: object = None) -> tuple[int, bool]:
-    """Return `(effective_ceiling, send_on_wire)` derived from `MODEL_CATALOG`."""
-    spec = MODEL_CATALOG.get(model)
-    if spec is None:
-        raise shoal.StepInvalid(
-            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
-            f"model {model!r} is not supported by {PROVIDER_ID}",
-        )
+    """Return `(effective_ceiling, send_on_wire)` from the model's `ModelSpec`."""
+    spec = model_spec(model)
     if requested is None:
         return spec.max_output_tokens, spec.wire_max_output_tokens
     if type(requested) is not int or requested <= 0:
@@ -296,7 +293,8 @@ def _format_plan(raw: object) -> str | None:
     return _KNOWN_PLANS.get(low, cleaned.title() if cleaned.islower() else cleaned)
 
 
-def _plan_from_jwt(token: object) -> str | None:
+def _jwt_claims(token: object) -> Mapping | None:
+    """The claims a token carries, unverified. A token of another form has none."""
     if not isinstance(token, str):
         return None
     parts = token.strip().split(".")
@@ -307,7 +305,18 @@ def _plan_from_jwt(token: object) -> str | None:
         claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return None
-    if not isinstance(claims, Mapping):
+    return claims if isinstance(claims, Mapping) else None
+
+
+def _ran_out(token: str) -> bool:
+    """Whether the token names an end that has passed. The provider would refuse each request with it."""
+    end = (_jwt_claims(token) or {}).get("exp")
+    return type(end) in (int, float) and end <= time.time()
+
+
+def _plan_from_jwt(token: object) -> str | None:
+    claims = _jwt_claims(token)
+    if claims is None:
         return None
     auth_claim = claims.get("https://api.openai.com/auth")
     if isinstance(auth_claim, Mapping):
@@ -366,6 +375,8 @@ def read_auth(path: Path | None = None) -> CodexAuth:
     )
     if access_token is None:
         raise shoal.ShoalError("codex_auth_missing")
+    if _ran_out(access_token):
+        raise shoal.ShoalError("codex_auth_expired")
     account_id = next(
         (
             cleaned
@@ -438,7 +449,7 @@ def _format_window(window: object, default_label: str) -> str | None:
     return f"{pct} {label}"
 
 
-def _usage_payload(auth: CodexAuth, *, opener=None):
+def account_usage_reply(auth: CodexAuth, *, opener=None) -> UsageReply:
     headers = {
         "Authorization": f"Bearer {auth.access_token}",
         "Accept": "application/json",
@@ -447,21 +458,13 @@ def _usage_payload(auth: CodexAuth, *, opener=None):
     if auth.account_id:
         headers["ChatGPT-Account-Id"] = auth.account_id
     req = request.Request(CHATGPT_WHAM_USAGE_URL, headers=headers, method="GET")
-    try:
-        with (opener or shoal.opener()).open(req, timeout=LIMITS.account_http_timeout_seconds) as response:
-            payload = json.loads(response.read(LIMITS.account_http_response_bytes_max + 1).decode("utf-8"))
-    except (OSError, ValueError, error.URLError):
-        return auth.plan, None
-    if not isinstance(payload, Mapping):
-        return auth.plan, None
-    plan = (
-        _format_plan(payload.get("plan_type") or payload.get("chatgpt_plan_type") or payload.get("plan"))
-        or auth.plan
-    )
-    rate_limit = payload.get("rate_limit")
-    if not isinstance(rate_limit, Mapping):
-        return plan, None
-    return plan, rate_limit
+    reply = read_usage(req, (opener or shoal.opener()).open)
+    return replace(reply, plan=_format_plan(reply.plan) or auth.plan)
+
+
+def _usage_payload(auth: CodexAuth, *, opener=None):
+    reply = account_usage_reply(auth, opener=opener)
+    return reply.plan, reply.rate_limit
 
 
 def _probe_usage(auth: CodexAuth, *, opener=None) -> tuple[str | None, str | None]:
@@ -573,6 +576,8 @@ def status(*, path: Path | None = None, probe_usage: bool = False):
     except shoal.ShoalError as exc:
         if exc.code == "codex_auth_missing":
             return AccountStatus("Signed out", (("Sign in", "Run /login codex (codex login)"),))
+        if exc.code == "codex_auth_expired":
+            return AccountStatus("Sign-in expired", (("Sign in", "Run /login codex (codex login)"),))
         return AccountStatus("Auth invalid", (("Cause", exc.code),))
     plan, windows = _probe_usage(auth) if probe_usage else (auth.plan, None)
     details: list[tuple[str, str]] = [("Plan", plan or "ChatGPT subscription")]
@@ -589,11 +594,60 @@ def _ensure_private_codex_dir(directory: Path) -> Path:
     return directory
 
 
-def login(*, codex_dir: Path | None = None) -> str:
-    """Run ``codex login`` against Synth Code's shared ChatGPT profile (or explicit target)."""
-    binary = shutil.which("codex")
+CODEX_MISSING = "Codex not installed"
+_CODEX_IN_APP = "Codex.app/Contents/Resources/codex"
+_CODEX_IN_HOME = (".local/bin/codex", ".npm-global/bin/codex", ".volta/bin/codex", ".bun/bin/codex", "Library/pnpm/codex",
+                  "Applications/" + _CODEX_IN_APP)
+CODEX_FOR_ALL = (Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex"), Path("/Applications") / _CODEX_IN_APP)
+
+
+def codex_binary(*, home: Path | None = None, for_all: tuple[Path, ...] = CODEX_FOR_ALL) -> str | None:
+    """The Codex program on PATH, else in the places its installers use: an app opened from Finder has a short PATH."""
+    if (found := shutil.which("codex")) is not None:
+        return found
+    home = home or Path.home()
+    by_nvm = sorted(home.glob(".nvm/versions/node/*/bin/codex"), key=lambda path: path.stat().st_mtime, reverse=True)
+    places = (*(home / place for place in _CODEX_IN_HOME), *by_nvm, *for_all)
+    return next((str(path) for path in places if path.is_file() and os.access(path, os.X_OK)), None)
+
+
+def _codex_environment(binary: str, codex_home: Path) -> dict[str, str]:
+    """The Codex of npm is a script for the `node` that lies beside it."""
+    from .rex_protocol import scrub_osc7577_env
+
+    env = scrub_osc7577_env()
+    return env | {"CODEX_HOME": str(codex_home),
+                  "PATH": os.pathsep.join(filter(None, (env.get("PATH"), str(Path(binary).parent))))}
+
+
+def _run_unattended(argv: list[str], env: Mapping[str, str], cwd: Path, cancelled: Callable[[], bool]) -> int | None:
+    """Run a sign-in that has no terminal. Its output must not reach the caller's pipe. None when CANCELLED ended it."""
+    child = subprocess.Popen(argv, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    while True:
+        try:
+            return child.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            if not cancelled():
+                continue
+        # The CLI may be a wrapper: the group holds the server that waits for the browser.
+        for stop in (signal.SIGTERM, signal.SIGKILL):
+            signal_group(child.pid, stop)
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=2)
+                break
+        return None
+
+
+def login(*, codex_dir: Path | None = None, cancelled: Callable[[], bool] | None = None) -> str:
+    """Run ``codex login`` against Synth Code's shared ChatGPT profile (or explicit target).
+
+    CANCELLED is given by a caller without a terminal; the sign-in then happens in the browser alone.
+    """
+    binary = codex_binary()
     if binary is None:
-        return "Install the Codex CLI (`codex login`) to connect your ChatGPT subscription"
+        return CODEX_MISSING if cancelled is not None else (
+            "Install the Codex CLI (`codex login`) to connect your ChatGPT subscription")
     from .auth_session.profiles import resolve_chatgpt_auth_path
 
     if codex_dir is None:
@@ -603,20 +657,10 @@ def login(*, codex_dir: Path | None = None) -> str:
         target_dir = Path(codex_dir).expanduser()
     _ensure_private_codex_dir(target_dir)
 
-    import curses
+    from .lent_terminal import lent_terminal
 
-    suspended = False
     try:
-        curses.def_prog_mode()
-        curses.endwin()
-        suspended = True
-    except curses.error:
-        suspended = False
-    try:
-        from .rex_protocol import scrub_osc7577_env
-
-        env = scrub_osc7577_env()
-        env["CODEX_HOME"] = str(target_dir)
+        env = _codex_environment(binary, target_dir)
         argv = [
             binary,
             "-c",
@@ -625,15 +669,18 @@ def login(*, codex_dir: Path | None = None) -> str:
             'forced_login_method="chatgpt"',
             "login",
         ]
-        done = subprocess.run(argv, env=env, cwd=str(target_dir), check=False)
-        if done.returncode != 0:
-            return f"Codex sign-in failed (exit {done.returncode})"
+        if cancelled is not None:
+            code = _run_unattended(argv, env, target_dir, cancelled)
+        else:
+            with lent_terminal():
+                code = subprocess.run(argv, env=env, cwd=str(target_dir), check=False).returncode
+        if code is None:
+            return "Codex sign-in canceled"
+        if code != 0:
+            return f"Codex sign-in failed (exit {code})"
         return status(path=target_dir / "auth.json", probe_usage=False).state
     except KeyboardInterrupt:
         return "Codex sign-in canceled"
-    finally:
-        if suspended:
-            curses.reset_prog_mode()
 
 
 def logout(*, codex_dir: Path | None = None) -> bool:
@@ -643,12 +690,9 @@ def logout(*, codex_dir: Path | None = None) -> bool:
     target_dir = (Path(codex_dir).expanduser() if codex_dir is not None else synth_profile_dir())
     if target_dir.resolve() == external_codex_dir().resolve():
         return True
-    binary = shutil.which("codex")
+    binary = codex_binary()
     if binary is not None and target_dir.is_dir() and not target_dir.is_symlink():
-        from .rex_protocol import scrub_osc7577_env
-
-        env = scrub_osc7577_env()
-        env["CODEX_HOME"] = str(target_dir)
+        env = _codex_environment(binary, target_dir)
         subprocess.run(
             [
                 binary,
@@ -671,32 +715,50 @@ def logout(*, codex_dir: Path | None = None) -> bool:
     return not auth_file.exists()
 
 
+def _effort(step: Mapping[str, object], field: str) -> str | None:
+    effort = step.get(field)
+    if effort is not None and (not isinstance(effort, str) or effort not in EFFORTS):
+        raise shoal.StepInvalid(
+            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
+            f"{field} {effort!r} is not supported by {PROVIDER_ID}",
+        )
+    return effort
+
+
+def _keeps_prefix(model: str) -> bool:
+    route = _ROUTES.models.get(model)
+    return route is not None and route.cache_preserving_effort_change.state is SupportState.SUPPORTED
+
+
 def step_body(step: Mapping[str, object]) -> dict[str, object]:
     """Validate a v3 step frame and produce the ChatGPT Codex Responses API request body."""
     if step.get("provider") != PROVIDER_ID:
         raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, f"provider is not {PROVIDER_ID}")
     model = step.get("model") or DEFAULT_MODEL
-    if not isinstance(model, str) or model not in MODELS:
+    if not isinstance(model, str) or not model.isprintable():
+        raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "model is not a model id")
+    effort, effort_update = _effort(step, "effort"), _effort(step, "effort_update")
+    if effort_update is not None and not _keeps_prefix(model):
         raise shoal.StepInvalid(
             shoal.StepInvalidCode.STEP_REQUEST_INVALID,
-            f"model {model!r} is not supported by {PROVIDER_ID}",
+            f"effort_update is not verified for {model!r} on {PROVIDER_ID}",
         )
-    effort = step.get("effort")
-    if effort is not None and (not isinstance(effort, str) or effort not in EFFORTS):
-        raise shoal.StepInvalid(
-            shoal.StepInvalidCode.STEP_REQUEST_INVALID,
-            f"effort {effort!r} is not supported by {PROVIDER_ID}",
-        )
-    spec = MODEL_CATALOG[model]
+    spec = model_spec(model)
     if "advisor_ceiling_micros" in step or step.get("version") == 4:
         raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "USD cap requires metered inference")
-    body = shoal.step_body({**step, "provider": shoal.STEP_MODEL}, stream=True, effort=None)
-    # On Astra 6.3 the subscription endpoint excludes top-level instructions
-    # from cached input. Keep the trusted text first, at developer authority.
-    if model == "gpt-6.3-astra" and body["instructions"]:
+    body = shoal.step_body({**step, "provider": shoal.STEP_MODEL}, stream=True, effort=None, pictures=True)
+    # The subscription endpoint leaves top-level instructions out of cached input (seen on Astra
+    # and Sol). Keep the trusted text first, at developer authority.
+    if _keeps_prefix(model) and body["instructions"]:
         directive = {"type": "message", "role": "developer", "content": body["instructions"]}
         body["input"] = [directive, *body["input"]]
         body["instructions"] = ""
+    if effort_update is not None:
+        # Request-level effort is part of the cached prefix, so a change travels as an input item
+        # before the user message and `reasoning.effort` keeps its first value.
+        update = {"type": "configuration_update", "reasoning": {"effort": effort_update}}
+        lead = 1 if body["input"][0].get("role") == "developer" else 0
+        body["input"] = [*body["input"][:lead], update, *body["input"][lead:]]
     body["model"] = model
     body["store"] = False
     body["stream"] = True
@@ -729,6 +791,7 @@ def _post_once(
     on_event=None,
 ) -> Mapping[str, object]:
     stream_usage: list[Mapping[str, object]] = []
+    credential = req.get_header("Authorization", "").removeprefix("Bearer ") or None
 
     def observe(event: object) -> None:
         if isinstance(event, Mapping):
@@ -756,22 +819,23 @@ def _post_once(
                 observe,
                 line_bytes=budgets.provider_line_bytes,
                 stream_bytes=budgets.adapter_stdout_bytes,
+                credential=credential,
             )
     except error.HTTPError as exc:
-        raw = exc.read(LIMITS.account_http_response_bytes_max)
-        code = shoal.refusal_code(raw)
-        retry_after = shoal._refusal_retry_after(_parse_error_payload(raw), exc.headers)
-        if exc.code in (401, 403) and code in (
-            None,
-            "untyped_http_error",
-            "unauthorized",
-            "invalid_token",
-            "token_expired",
+        raw = shoal.without_credential(exc.read(LIMITS.account_http_response_bytes_max), credential)
+        payload = _parse_error_payload(raw)
+        problem = ProviderProblem.from_http_body(payload, status=exc.code)
+        code = problem.code
+        retry_after = shoal._refusal_retry_after(payload, exc.headers)
+        if exc.code == 401 or (
+            exc.code == 403 and code in (None, "unauthorized", "invalid_token", "token_expired")
         ):
             code = "codex_auth_expired"
-        elif exc.code == 429 and code in (None, "untyped_http_error"):
+        elif exc.code == 429 and code is None:
             code = "rate_limit_exceeded" if retry_after is not None else "usage_limit_reached"
-        raise shoal.ShoalError(code or f"http_{exc.code}", status=exc.code, retry_after=retry_after) from exc
+        raise shoal.ShoalError(
+            code or f"http_{exc.code}", status=exc.code, retry_after=retry_after, detail=problem.message
+        ) from exc
     if not isinstance(result, Mapping):
         raise shoal.ShoalError("invalid_response")
     if result.get("usage") is None and stream_usage:
@@ -790,7 +854,7 @@ def _post(
     clock=None,
     sleep=None,
 ) -> Mapping[str, object]:
-    """POST to Codex Responses, retrying pre-output transient 429 throttles under a hard bound."""
+    """POST to Codex Responses, retrying throttles and overloads that precede output, under a hard bound."""
     from time import monotonic
     from time import sleep as default_sleep
 
@@ -824,12 +888,9 @@ def _post(
         try:
             return _post_once(req, opener=opener, budgets=budgets, on_event=track_output)
         except shoal.ShoalError as refusal:
-            if (
-                refusal.status != 429
-                or refusal.code not in TRANSIENT_THROTTLE_CODES
-                or refusal.code in TERMINAL_USAGE_LIMIT_CODES
-                or output_seen
-            ):
+            # The request is stateless (`store: false`), so before any output it can be sent again.
+            # The code decides, because a stream that already returned 200 carries no HTTP status.
+            if output_seen or refusal.code not in TRANSIENT:
                 raise
             backoff_table = shoal._UPSTREAM_BACKOFF_SECONDS
             fallback_delay = backoff_table[min(throttles, len(backoff_table) - 1)]

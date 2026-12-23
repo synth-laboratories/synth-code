@@ -16,14 +16,17 @@ more data will come). No pack-specific rendering happens here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
+from .answer_clock import AnswerClock
 from .limits import LIMITS
 from .paused_measurement import registration_digest
 from .source_measurement import SourceMeasurement
+from .source_standing import Shown, ShownSnapshot
 from .views import Health, SourceSnapshot
+from .views.engine import AFTER_ANSWER
 from .views.primitives import Metric, Metrics
 
 _METRICS_MAX = LIMITS.plugin_host_declared_metrics_max
@@ -40,7 +43,7 @@ def _scalar(value: object) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class DeclaredSnapshot(SourceSnapshot):
+class DeclaredSnapshot(ShownSnapshot):
     facts: dict = field(default_factory=dict)
 
 
@@ -59,6 +62,7 @@ class DeclaredSource:
     measurement_health: Health = Health.UNAVAILABLE
     measurement_health_revision: tuple[int, int] = (0, 0)
     registration_sha256: str | None = None
+    shown: Shown | None = None
 
     @classmethod
     def from_registration(cls, payload: dict[str, Any]) -> DeclaredSource | None:
@@ -99,6 +103,8 @@ class DeclaredSource:
         self.fact_sequence = sequence
         self.sequence = max(sequence, self.sequence)
         self.health = Health.CONNECTED
+        if self.shown is not None:
+            self.shown = self.shown.superseded()
 
     def glyph(self, payload: dict[str, Any], sequence: int) -> None:
         """One Glyph bridge fact for the stream of this source's id."""
@@ -114,28 +120,36 @@ class DeclaredSource:
             return
         self.sequence = max(self.sequence + 1, sequence)
 
-    def snapshot(self) -> SourceSnapshot:
+    def snapshot(self, answers: AnswerClock | None = None) -> SourceSnapshot:
         """Rows in first-seen order; no data yet is the engine's own ``No data`` row."""
         state = self.facts.get("state", {})
         if "measurement" in state:
-            return self._measurement_snapshot(state["measurement"])
+            return self._measurement_snapshot(state["measurement"], answers or AnswerClock())
         items = tuple(Metric(label, value) for label, value in self.metrics.items())
         if self.omitted:
             items += (Metric("metrics omitted", len(self.omitted)),)
-        return DeclaredSnapshot(self.sequence, Metrics(items) if items else None, self.health, dict(self.facts))
+        health = self.health
+        if self.shown is not None and self.facts and health is Health.CONNECTED:
+            health = self.shown.health(self.measurement_health)
+        return DeclaredSnapshot(
+            self.sequence, Metrics(items) if items else None, health, self.shown, dict(self.facts),
+        )
 
-    def source_health(self, health: Health, generation: int, revision: int) -> None:
+    def source_health(self, health: Health, generation: int, revision: int, shown: Shown | None) -> None:
         incoming = (generation, revision)
         if incoming > self.measurement_health_revision:
             self.measurement_health_revision = incoming
             self.measurement_health = health
+            self.shown = shown
 
-    def _measurement_snapshot(self, raw: object) -> DeclaredSnapshot:
+    def _measurement_snapshot(self, raw: object, answers: AnswerClock) -> DeclaredSnapshot:
         try:
             measurement = SourceMeasurement.from_fact(raw)
         except ValueError:
-            return DeclaredSnapshot(self.sequence, None, Health.ERROR, dict(self.facts))
+            return DeclaredSnapshot(self.sequence, None, Health.ERROR, None, dict(self.facts))
         health = self.health if self.journal_backed else self.measurement_health
+        if self.shown is not None:
+            health = self.shown.health(health)
         now_ms = time.time_ns() // 1_000_000
         fresh = measurement.is_fresh(connected=health is Health.CONNECTED, now_ms=now_ms)
         if health is Health.UNAVAILABLE:
@@ -145,6 +159,8 @@ class DeclaredSource:
         value_label = "Value · Fresh" if fresh else "Last value"
         # Local clock time, not the raw UTC ISO stamp (qft39 side pane).
         source_time = measurement.local_source_time(now_ms=now_ms)
+        if source_time and answers.precedes(measurement.source_time_ms):
+            source_time += AFTER_ANSWER
         cursor = str(measurement.source_cursor)
         # A one-line card shows two metrics. A stale value says when it was measured there
         # too (qha19: `View out of date · Queue · Last value 7 · Source cursor 42` had no time).
@@ -153,4 +169,5 @@ class DeclaredSource:
             Metric(f"{measurement.project} · {value_label}", measurement.value),
             Metric("Source cursor", f"{cursor} · Source time {source_time}" if source_time else cursor),
         )
-        return DeclaredSnapshot(self.sequence, Metrics(items), health, dict(self.facts))
+        # The card already says when it was measured, so the badge names no second time.
+        return DeclaredSnapshot(self.sequence, Metrics(items), health, None, dict(self.facts))

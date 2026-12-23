@@ -7,12 +7,15 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import plugin_registry
+from ..channels import AccessBook, Channel
 from ..plugin_config import ConfigLayer
 from ..plugin_discovery import load_layer_configs
+from ..plugin_packages import ACCESS_REVOKED, Layers, block_record, project_installed_package
 from ..plugin_registry_types import (
     CapabilityDescriptor,
     CapabilityKind,
@@ -23,19 +26,22 @@ from ..plugin_registry_types import (
     PluginRecord,
     RegistryContext,
 )
+from ..plugin_runtime.core_tools import core_access
 from ..plugin_runtime.permissions import PermissionEnforcer
-from ..plugin_runtime.services import EffectOutcome, ServiceLifecycleState, ServiceRegistry
+from ..plugin_runtime.services import ServiceLifecycleState, ServiceRegistry
+from ..plugin_sdk.approvals import EARLIER_APPROVAL_WORDS
 from ..plugin_sdk.bundle_models import TrustDecision
-from ..plugin_sdk.packaging import REVOKED_REVIEWER, PackageManager, PrivateRegistry
+from ..plugin_sdk.packaging import PackageManager, PrivateRegistry
 from ._mutations import build_blast_radius_preview, execute_plugin_mutation
-from ._revocation import access_withdrawn, notify_withdrawn_access
+from ._package_undo import undo_version
 from ._projections import (
     build_list_item,
     collect_recoverable_errors,
     compute_role_access,
     compute_tool_availability,
-    project_installed_package,
+    held_role_errors,
 )
+from ._revocation import access_withdrawn, notify_withdrawn_access
 from .models import (
     ActiveJob,
     BlastRadiusPreview,
@@ -44,12 +50,17 @@ from .models import (
     PluginDetailView,
     PluginListItem,
     PluginMutationAction,
-    PluginSourceFilter,
     PluginsChangedEvent,
+    PluginSourceFilter,
     PluginsSnapshot,
     PluginsUiError,
     ToolAvailability,
 )
+from .stored_plugins import OTHER_PROCESS, Listed, StoredPlugins, changes_between, stored_settings
+
+if TYPE_CHECKING:
+    from ..plugin_platform.roles import RoleRoster
+    from ..plugin_platform.services import InstalledServices
 
 __all__ = ("PluginsUIController",)
 
@@ -85,15 +96,21 @@ class PluginsUIController:
         context: RegistryContext | Callable[[], RegistryContext],
         *,
         service_registry: ServiceRegistry | None = None,
+        services: InstalledServices | None = None,
+        roles: RoleRoster | None = None,
         permission_enforcer: PermissionEnforcer | None = None,
         package_manager: PackageManager | None = None,
         private_registry: PrivateRegistry | None = None,
         active_jobs_provider: Callable[[], Sequence[ActiveJob]] | None = None,
         config_writer: Callable[[str, ConfigLayer, Mapping[str, Any]], None] | None = None,
         session_id: str = "session-local",
+        access: AccessBook | None = None,
     ) -> None:
+        self.access = AccessBook(None) if access is None else access
         self._context_source = context
         self.service_registry = service_registry
+        self.services = services
+        self.roles = roles
         self.permission_enforcer = permission_enforcer
         self.package_manager = package_manager
         self.private_registry = private_registry
@@ -109,6 +126,10 @@ class PluginsUIController:
         self._session_config_overrides: dict[str, dict[str, Any]] = {}
         self._managed_enabled: dict[str, bool] = {}
         self._active_jobs: dict[str, ActiveJob] = {}
+        self._stored = StoredPlugins(
+            self._effective_context, None if package_manager is None else package_manager.store_root)
+        # What the clients were last told; None until the first list or look.
+        self._told: Listed | None = None
 
     @property
     def revision(self) -> int:
@@ -226,12 +247,7 @@ class PluginsUIController:
     # ------------------------------------------------------------------
 
     def _service_state(self, plugin_id: str) -> ServiceLifecycleState | None:
-        if self.service_registry is None:
-            return None
-        try:
-            return self.service_registry.state(plugin_id)
-        except Exception:  # noqa: BLE001 - plugin may not be registered as a service
-            return None
+        return None if self.service_registry is None else self.service_registry.find_state(plugin_id)
 
     def _all_records(
         self, *, agent_facing: bool | None = None
@@ -241,27 +257,28 @@ class PluginsUIController:
         by_id: dict[str, PluginRecord] = {rec.id: rec for rec in listed.plugins}
 
         if self.package_manager is not None:
-            user_map, project_map, session_map, _, _ = load_layer_configs(ctx)
+            user, project, session, diagnostics, files = load_layer_configs(ctx)
+            layers = Layers(user, project, session, tuple(diagnostics), tuple(files))
             for installed in self.package_manager.list_installed():
                 existing_rec = by_id.get(installed.plugin_id)
-                if existing_rec is not None and existing_rec.last_error is None:
+                if existing_rec is not None and existing_rec.identity.origin is PluginOrigin.BUILT_IN:
                     continue
                 rec = project_installed_package(
                     installed,
-                    user_cfg=user_map.get(installed.plugin_id),
-                    project_cfg=project_map.get(installed.plugin_id),
-                    session_cfg=session_map.get(installed.plugin_id),
+                    layers,
                     enabled_override=self._managed_enabled.get(installed.plugin_id),
                 )
                 by_id[rec.id] = rec
 
-        return tuple(by_id[pid] for pid in sorted(by_id)), ctx, listed.edition.value
+        if self.services is not None:
+            # Another client can change the store; the page shows what is true now.
+            self.services.reconcile()
+            for plugin_id, rec in by_id.items():
+                blocked = self.services.blocked(plugin_id)
+                if blocked is not None:
+                    by_id[plugin_id] = block_record(rec, blocked)
 
-    def _access_revoked(self, plugin_id: str) -> bool:
-        """An installed package whose owner approval was withdrawn by `/plugins revoke`."""
-        installed = None if self.package_manager is None else self.package_manager.get_installed(plugin_id)
-        trust = None if installed is None else installed.trust_decision
-        return trust is not None and not trust.approved and trust.reviewer == REVOKED_REVIEWER
+        return tuple(by_id[pid] for pid in sorted(by_id)), ctx, listed.edition.value
 
     def _is_removable(self, record: PluginRecord) -> bool:
         if record.identity.origin is PluginOrigin.BUILT_IN:
@@ -276,18 +293,17 @@ class PluginsUIController:
             for job in self._active_jobs_provider():
                 jobs[job.job_id] = job
         if self.service_registry is not None:
-            for receipt in self.service_registry._effects.values():  # noqa: SLF001
-                if receipt.outcome is EffectOutcome.IN_FLIGHT:
-                    jobs.setdefault(
-                        receipt.receipt_id,
-                        ActiveJob(
-                            job_id=receipt.receipt_id,
-                            plugin_id=receipt.plugin_id,
-                            operation=receipt.operation,
-                            role="service",
-                            state=receipt.outcome.value,
-                        ),
-                    )
+            for receipt in self.service_registry.in_flight:
+                jobs.setdefault(
+                    receipt.receipt_id,
+                    ActiveJob(
+                        job_id=receipt.receipt_id,
+                        plugin_id=receipt.plugin_id,
+                        operation=receipt.operation,
+                        role="service",
+                        state=receipt.outcome.value,
+                    ),
+                )
         filtered = [job for job in jobs.values() if plugin_ids is None or job.plugin_id in plugin_ids]
         return tuple(sorted(filtered, key=lambda j: (j.plugin_id, j.job_id)))
 
@@ -327,7 +343,10 @@ class PluginsUIController:
     ) -> PluginsSnapshot:
         """Search and filter plugins across all sources (`bundled`, `local`, `user`, `project`, `community`, `mcp`)."""
         source_filter = _parse_source_filter(source)
+        whole = include_unavailable and experimental is None and capability is None and agent_facing is None
         with self._lock:
+            # Taken before the read: a change made during it is seen at the next look.
+            stamp = self._stored.stamp() if whole and self._told is None else None
             records, ctx, edition = self._all_records(agent_facing=agent_facing)
             counts: dict[str, int] = {bucket.value: 0 for bucket in PluginSourceFilter}
             all_items: list[tuple[PluginRecord, PluginListItem]] = []
@@ -335,7 +354,10 @@ class PluginsUIController:
             for rec in records:
                 if not include_unavailable and rec.eligibility is not EligibilityState.ELIGIBLE:
                     continue
-                if experimental is not None and rec.identity.experimental is not experimental:
+                shown = self.access.shown(rec.id)
+                if experimental is not None and experimental is not (
+                    rec.identity.experimental or shown[0] is not Channel.STANDARD
+                ):
                     continue
                 if capability is not None and not any(c.kind is capability for c in rec.capabilities):
                     continue
@@ -349,13 +371,16 @@ class PluginsUIController:
                     service_state=self._service_state(rec.id),
                     can_remove=self._is_removable(rec),
                     extra_error_count=extra_errs,
-                    revoked=self._access_revoked(rec.id),
+                    revoked=rec.refusal_reason == ACCESS_REVOKED,
+                    shown=shown,
                 )
                 counts[PluginSourceFilter.ALL.value] += 1
                 for bucket in item.source_buckets:
                     counts[bucket.value] += 1
                 all_items.append((rec, item))
 
+            if stamp is not None:
+                self._told = Listed(stamp, {item.id: item for _, item in all_items}, stored_settings(ctx))
             filtered = [
                 item
                 for rec, item in all_items
@@ -381,7 +406,7 @@ class PluginsUIController:
                 bucket = dependents.setdefault(dep.target, {})
                 bucket[rec.id] = bucket.get(rec.id, False) or req
         if self.service_registry is not None:
-            for binding in self.service_registry._bindings:  # noqa: SLF001
+            for binding in self.service_registry.bindings:
                 bucket = dependents.setdefault(binding.provider_id, {})
                 bucket[binding.consumer_id] = bucket.get(binding.consumer_id, False) or binding.required
         return {provider: sorted(deps.items(), key=lambda pair: pair[0]) for provider, deps in dependents.items()}
@@ -419,23 +444,29 @@ class PluginsUIController:
             try:
                 reg_detail = plugin_registry.inspect_plugin(ctx, plugin_id, agent_facing=strip)
                 perms = reg_detail.permissions
+                test_report = reg_detail.test_report
                 attempts = reg_detail.activity.entries
                 active_sources = reg_detail.activity.active_sources
             except PluginNotFoundError:
-                perms = plugin_registry._build_permissions(record, agent_facing=strip)  # noqa: SLF001
+                perms = plugin_registry._build_permissions(record, agent_facing=strip)
                 attempts, active_sources = (), ()
+                test_report = None
 
             grouped: dict[str, list[CapabilityDescriptor]] = {}
             for cap in record.capabilities:
                 grouped.setdefault(cap.kind.value, []).append(cap)
             dependents = tuple(dep_id for dep_id, _ in self._transitive_dependents(records, plugin_id))
-            role_access = compute_role_access(record, enforcer=self.permission_enforcer)
+            served = core_access(Path(ctx.workspace), record.id, plugin_registry._effective_edition(ctx))
+            role_access = compute_role_access(record, enforcer=self.permission_enforcer, core=served)
             tool_avail = compute_tool_availability(
-                record, role=inspect_role, enforcer=self.permission_enforcer, service_registry=self.service_registry
+                record, role=inspect_role, enforcer=self.permission_enforcer, service_registry=self.service_registry, core=served
             )
             rec_errors = collect_recoverable_errors(
                 record, service_registry=self.service_registry, enforcer=self.permission_enforcer
             )
+            if self.roles is not None and not strip:
+                self.roles.reconcile()
+                rec_errors += held_role_errors(self.roles.held, plugin_id)
             receipts = (
                 tuple(
                     {
@@ -462,7 +493,8 @@ class PluginsUIController:
                 service_state=self._service_state(plugin_id),
                 can_remove=self._is_removable(record),
                 extra_error_count=max(0, len(rec_errors) - (1 if record.last_error else 0)),
-                revoked=self._access_revoked(plugin_id),
+                revoked=record.refusal_reason == ACCESS_REVOKED,
+                shown=self.access.shown(plugin_id),
             )
             return PluginDetailView(
                 item=item,
@@ -482,7 +514,10 @@ class PluginsUIController:
                 recoverable_errors=rec_errors,
                 tool_availability=tool_avail,
                 active_jobs=jobs,
+                test_report=test_report,
                 last_error=record.last_error,
+                undo_version=undo_version(self.package_manager, plugin_id),
+                approval_note=EARLIER_APPROVAL_WORDS if record.owner_metadata.get("earlier_approval") is True else None,
             )
 
     def tool_availability(self, plugin_id: str, *, role: str = "owner") -> tuple[ToolAvailability, ...]:
@@ -510,6 +545,17 @@ class PluginsUIController:
             self._pending_previews[preview.preview_id] = (preview, args)
             return preview
 
+    def pending_previews(self) -> tuple[BlastRadiusPreview, ...]:
+        """Previews not yet confirmed or declined, oldest first."""
+        with self._lock:
+            return tuple(preview for preview, _args in self._pending_previews.values())
+
+    def _settle_previews_locked(self, digest: str) -> None:
+        """The change behind DIGEST is made or declined: no preview of it may be confirmed again."""
+        for preview_id, (preview, _args) in tuple(self._pending_previews.items()):
+            if preview.confirmation_digest == digest:
+                del self._pending_previews[preview_id]
+
     def decline_mutation(
         self,
         preview_id: str,
@@ -518,10 +564,11 @@ class PluginsUIController:
     ) -> dict[str, Any]:
         """Decline and discard a pending preview without mutating plugin state."""
         with self._lock:
-            entry = self._pending_previews.pop(preview_id, None)
+            entry = self._pending_previews.get(preview_id)
             if entry is None:
                 raise PluginsUiError("preview_not_found", "decline", f"unknown preview_id {preview_id!r}")
             preview, _args = entry
+            self._settle_previews_locked(preview.confirmation_digest)
             return {
                 "preview_id": preview.preview_id,
                 "plugin_id": preview.plugin_id,
@@ -555,25 +602,27 @@ class PluginsUIController:
             records, ctx, _ = self._all_records(agent_facing=False)
             fresh = build_blast_radius_preview(self, preview.action, preview.plugin_id, args, records, ctx)
             if not hmac.compare_digest(fresh.confirmation_digest, preview.confirmation_digest):
+                self._settle_previews_locked(preview.confirmation_digest)
                 raise PluginsUiError("preview_stale", "commit", "plugin state changed since preview; re-preview required")
 
             status, enabled, effect_id, receipt = execute_plugin_mutation(
                 self, preview, args, ctx, trust_decision=trust_decision
             )
+            if self.services is not None:
+                change = self.services.reconcile()
+                receipt["services_stopped"] = list(change.stopped)
+                receipt["services_started"] = list(change.started)
+                receipt["services_blocked"] = [entry.plugin_id for entry in change.blocked]
+            if self.roles is not None:
+                roster = self.roles.reconcile()
+                receipt["roles_added"] = list(roster.added)
+                receipt["roles_removed"] = list(roster.removed)
+                receipt["roles_held"] = [f"{role.name}: {role.code.value}: {role.detail}" for role in roster.held]
             if access_withdrawn(preview.action, preview.plugin_id, status, enabled, args, self.package_manager):
                 notify_withdrawn_access(ctx.client, preview.plugin_id, receipt)
-            self._pending_previews.pop(preview_id, None)
-            self._revision += 1
-            snapshot = self.list_plugins()
-            event = PluginsChangedEvent(
-                revision=self._revision,
-                plugin_id=preview.plugin_id,
-                action=preview.action,
-                snapshot=snapshot,
-                timestamp_s=time.time(),
-                source_client=source_client,
-            )
-            self._notify_subscribers_locked(event)
+            self._settle_previews_locked(preview.confirmation_digest)
+            self._told = None
+            event = self._tell_locked(preview.plugin_id, preview.action, self.list_plugins(), source_client)
             return MutationCommitResult(
                 revision=self._revision,
                 action=preview.action,
@@ -584,6 +633,39 @@ class PluginsUIController:
                 receipt=MappingProxyType(receipt),
                 event=event,
             )
+
+    def look_again(self) -> bool:
+        """Tell the clients what another process changed since they were last told. True if anything."""
+        with self._lock:
+            told, stamp = self._told, self._stored.stamp()
+            if told is not None and stamp == told.stamp:
+                return False
+            if self._config_writer is None:
+                # This process's own answers are on disk too, and the disk may have moved on.
+                self._managed_enabled.clear()
+            self._told = None
+            snapshot = self.list_plugins()
+            if told is None or self._told is None:
+                return False
+            changes = changes_between(told, self._told)
+            for change in changes:
+                self._tell_locked(change.plugin_id, change.action, snapshot, OTHER_PROCESS)
+            return bool(changes)
+
+    def _tell_locked(
+        self, plugin_id: str, action: PluginMutationAction, snapshot: PluginsSnapshot, source_client: str
+    ) -> PluginsChangedEvent:
+        self._revision += 1
+        event = PluginsChangedEvent(
+            revision=self._revision,
+            plugin_id=plugin_id,
+            action=action,
+            snapshot=replace(snapshot, revision=self._revision),
+            timestamp_s=time.time(),
+            source_client=source_client,
+        )
+        self._notify_subscribers_locked(event)
+        return event
 
     def _notify_subscribers_locked(self, event: PluginsChangedEvent) -> None:
         all_ids = {item.id for item in event.snapshot.items}

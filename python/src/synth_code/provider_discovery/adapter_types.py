@@ -46,6 +46,7 @@ from ..model_runtime.catalog_cache import (
     FetchStatus,
     RefreshDisposition,
 )
+from ..versioning import HOST_RELEASE
 
 __all__ = [
     "CHATGPT_PROVIDER_ID",
@@ -133,7 +134,7 @@ class ProviderAuthContext:
     workspace_id: str
     endpoint: str
     policy_rev: str = "policy-v1"
-    client_rev: str = "0.0.6"
+    client_rev: str = HOST_RELEASE
     plan: str | None = None
     funding_source: FundingSource = FundingSource.UNKNOWN
     active_grants: frozenset[str] = frozenset()

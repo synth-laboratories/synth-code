@@ -8,14 +8,16 @@ use sha2::{Digest, Sha256};
 
 use crate::domain_refusal::DomainRefusalCode;
 use crate::effect_refusal::EffectRefusal;
+use crate::figures::{Checked, Stated};
 use crate::journal::append_explicit;
+use crate::review_standing::NEWER_RESULT;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 pub(crate) use crate::surface::paired::ReviewDisposition;
 #[path = "review_handoff_verify.rs"]
 mod verify;
 
 use crate::surface::paired::PAIRED_EVIDENCE_KIND;
-pub(crate) use verify::is_paired_review_current;
+pub(crate) use verify::{is_paired_review_current, newer_result};
 #[cfg(test)]
 use verify::record_exists;
 use verify::{EvidenceOutcome, validate_scope_bindings, verify_evidence_ref, verify_paired_world_ref};
@@ -103,6 +105,9 @@ struct ReviewArgs {
     paired_worlds: Vec<PairedWorldRef>,
     #[serde(default)]
     confidence_interval: Option<ConfidenceIntervalArg>,
+    /// Left out of the request digest when empty, as it was before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    figures: Vec<Stated>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +149,8 @@ struct Receipt<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     disposition: Option<ReviewDisposition>,
     message_seq: Option<i64>,
+    #[serde(skip_serializing_if = "<[Checked]>::is_empty")]
+    figures: &'a [Checked],
 }
 
 struct VerifiedWorld {
@@ -323,48 +330,46 @@ fn bounded(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 
+/// The evidence as a person reads it. Its sequences go to the recipient beside the message (`review_standing`).
 fn format_citations(references: &[Value]) -> String {
     references
         .iter()
         .filter_map(|item| {
             let source = item.get("source")?.as_str()?;
-            let seq = item.get("seq")?.as_i64()?;
             let record = item.get("record")?.as_str()?;
             match (
                 item.get("seed_rollout").and_then(Value::as_str),
                 item.get("champion_rollout").and_then(Value::as_str),
             ) {
                 (Some(seed), Some(champion)) => {
-                    Some(format!("{source} #{seq} {record} ({seed}, {champion})"))
+                    Some(format!("{source} {record} ({seed}, {champion})"))
                 }
-                _ => Some(format!("{source} #{seq} {record}")),
+                _ => Some(format!("{source} {record}")),
             }
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn old_receipt(
-    tx: &Transaction<'_>,
-    run: &str,
-    turn: &str,
-) -> Result<Option<(i64, String, Option<i64>, Option<ReviewDisposition>)>> {
-    let row: Option<(i64, String, Option<i64>, Option<String>)> = tx
+/// The part of a recorded review that answers a repeated call.
+#[derive(Deserialize)]
+struct RecordedReview {
+    request_digest: String,
+    message_seq: Option<i64>,
+    disposition: Option<ReviewDisposition>,
+    #[serde(default)]
+    figures: Vec<Checked>,
+}
+
+fn old_receipt(tx: &Transaction<'_>, run: &str, turn: &str) -> Result<Option<(i64, RecordedReview)>> {
+    let row: Option<(i64, String)> = tx
         .query_row(
-            "SELECT seq,json_extract(payload,'$.request_digest'),json_extract(payload,'$.message_seq'),
-                    json_extract(payload,'$.disposition')
-             FROM events WHERE run=? AND kind=? AND json_extract(payload,'$.review_id')=?",
+            "SELECT seq,payload FROM events WHERE run=? AND kind=? AND json_extract(payload,'$.review_id')=?",
             params![run, FINISHED, turn],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    row.map(|(seq, digest, msg, disp)| {
-        let parsed = disp
-            .map(|raw| serde_json::from_value(Value::String(raw)))
-            .transpose()?;
-        Ok((seq, digest, msg, parsed))
-    })
-    .transpose()
+    row.map(|(seq, payload)| Ok((seq, serde_json::from_str(&payload)?))).transpose()
 }
 
 pub(crate) fn finish_review(
@@ -397,16 +402,17 @@ pub(crate) fn finish_review(
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
     }
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&args)?));
-    if let Some((review_seq, prior, message_seq, disposition)) = old_receipt(tx, step.run, step.turn)? {
-        if digest != prior {
+    if let Some((review_seq, prior)) = old_receipt(tx, step.run, step.turn)? {
+        if digest != prior.request_digest {
             return Ok(refused(ToolRefusalCode::Domain(DomainRefusalCode::IdentityConflict)));
         }
         return complete(&Receipt {
             review_id: step.turn,
             review_seq,
             outcome: args.outcome,
-            disposition,
-            message_seq,
+            disposition: prior.disposition,
+            message_seq: prior.message_seq,
+            figures: &prior.figures,
         });
     }
     if !crate::agent_tools::side_tools(tx, step.run, step.actor)?
@@ -460,7 +466,11 @@ pub(crate) fn finish_review(
         ReviewScope::PairedProducer(paired) => paired.signal_disposition,
         ReviewScope::NativeGrade(_) => None,
     });
-    commit_review(tx, step, &scope, &args, &digest, disposition, references, verified_worlds)
+    let figures = match crate::figures::check(tx, step.run, step.turn, &args.figures) {
+        Ok(figures) => figures,
+        Err(error) => return error.refusal("finish_review"),
+    };
+    commit_review(tx, step, &scope, &args, &digest, disposition, references, verified_worlds, &figures)
 }
 
 #[allow(clippy::too_many_arguments, reason = "keeps atomic savepoint write cohesive without extra wrapper allocation")]
@@ -473,6 +483,7 @@ fn commit_review(
     disposition: Option<ReviewDisposition>,
     references: Vec<Value>,
     verified_worlds: Vec<VerifiedWorld>,
+    figures: &[Checked],
 ) -> Result<ToolDispatch> {
     tx.execute_batch("SAVEPOINT advisor_review_outcome")?;
     let outcome = (|| -> Result<ToolDispatch> {
@@ -481,7 +492,8 @@ fn commit_review(
                 return Ok(refused(ToolRefusalCode::ToolNotGranted));
             }
             let citations = format_citations(&references);
-            let message = format!("Advisor review {}: {action} Evidence: {citations}", step.turn);
+            let figures = crate::figures::summary(figures).map_or_else(String::new, |line| format!(" {line}"));
+            let message = format!("{action}{figures} Evidence: {citations}");
             if message.len() > MAX_MESSAGE_BYTES {
                 return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
             }
@@ -510,7 +522,7 @@ fn commit_review(
             })
             .transpose()?;
         let paired_bindings: Vec<Value> = verified_worlds.iter().map(VerifiedWorld::to_binding_value).collect();
-        let payload = build_finished_payload(
+        let mut payload = build_finished_payload(
             step.turn,
             scope,
             args,
@@ -520,7 +532,11 @@ fn commit_review(
             references,
             paired_bindings,
             standard_snapshot,
+            figures,
         );
+        if let Some(newer) = newer_result(tx, step.run, step.turn)? {
+            payload[NEWER_RESULT] = json!(newer);
+        }
         let review_seq = append_explicit(
             tx,
             step.run,
@@ -541,6 +557,7 @@ fn commit_review(
             outcome: args.outcome,
             disposition,
             message_seq,
+            figures,
         })
     })();
     match outcome {
@@ -566,6 +583,7 @@ fn build_finished_payload(
     references: Vec<Value>,
     paired_worlds: Vec<Value>,
     standard_snapshot: Option<Value>,
+    figures: &[Checked],
 ) -> Value {
     match scope {
         ReviewScope::NativeGrade(grade) => json!({
@@ -573,7 +591,7 @@ fn build_finished_payload(
             "review_id": turn, "advisor_turn": turn, "recipient": "core",
             "outcome": args.outcome, "disposition": disposition, "message_seq": message_seq,
             "action": args.action, "reason": args.reason, "evidence": references,
-            "paired_worlds": paired_worlds, "confidence_interval": args.confidence_interval,
+            "paired_worlds": paired_worlds, "confidence_interval": args.confidence_interval, "figures": figures,
             "decision": args.decision, "decision_id": grade.decision_id,
             "candidate": grade.candidate, "grade_seq": grade.grade_seq,
             "project": grade.project, "policy_revision": grade.policy_revision,
@@ -584,7 +602,7 @@ fn build_finished_payload(
             "review_scope": paired, "review_id": turn, "advisor_turn": turn, "recipient": "core",
             "outcome": args.outcome, "disposition": disposition, "message_seq": message_seq,
             "action": args.action, "reason": args.reason, "evidence": references,
-            "paired_worlds": paired_worlds, "confidence_interval": args.confidence_interval,
+            "paired_worlds": paired_worlds, "confidence_interval": args.confidence_interval, "figures": figures,
             "decision": args.decision, "decision_id": Value::Null,
             "candidate": paired.candidate_policy, "baseline_policy": paired.baseline_policy,
             "grade_seq": Value::Null, "project": paired.project, "policy_revision": Value::Null,

@@ -7,9 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from .research_jobs import Job, Runner, encode
+from .research_jobs import Job, ResearchJobUnknown, Runner, encode
 
-__all__ = ["parse_jobs", "run_jobs"]
+__all__ = ["ResearchJobUnknown", "parse_jobs", "run_jobs"]
 
 
 def parse_jobs(parser: argparse.ArgumentParser, *, omit: frozenset[str] = frozenset()):

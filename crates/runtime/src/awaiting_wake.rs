@@ -18,6 +18,8 @@ pub(crate) const KIND: &str = "turn.awaiting_wake";
 /// when it settles. Delivered means its settlement message reached Core's inbox and a step
 /// consumed it (or this step drains it now); a refused settlement will never wake Core. Facts
 /// after this step's first request are ignored, so a replay re-derives the same request bytes.
+/// A row this step delivered is consumed at that request's own seq, so a resend, which drains
+/// nothing, still counts it as delivered.
 pub(crate) fn pending(tx: &Connection, key: &StepKey<'_>, drained: &Drained) -> Result<Vec<String>> {
     let bound: i64 = tx
         .query_row(
@@ -38,7 +40,7 @@ pub(crate) fn pending(tx: &Connection, key: &StepKey<'_>, drained: &Drained) -> 
                    AND json_extract(a.payload,'$.from')=json_extract(o.payload,'$.display_name')
                    AND json_extract(a.payload,'$.to')='core'
                    AND json_extract(a.payload,'$.settlement_cause') IS NOT NULL
-                   AND ((i.consumed IS NOT NULL AND i.consumed<?3)
+                   AND (i.consumed<=?3
                         OR a.seq IN (SELECT value FROM json_each(?4))))
             AND NOT EXISTS(
                 SELECT 1 FROM events r WHERE r.run=o.run AND r.kind='agent.message_refused'

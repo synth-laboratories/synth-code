@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from synth_code.labels import said_words
 from synth_code.views import PAIR_SEPARATOR, Card, Pill, Table, TableRow, pair_cursor
 
 __all__ = [
@@ -27,6 +28,13 @@ class CompareCode(StrEnum):
     UNKNOWN_CANDIDATE = "hillclimb_compare_unknown_candidate"
     SAME_CANDIDATE = "hillclimb_compare_same_candidate"
     INVALID_PAIR = "hillclimb_compare_invalid_pair"
+
+
+COMPARE_WORDS = {
+    CompareCode.UNKNOWN_CANDIDATE: "No such candidate",
+    CompareCode.SAME_CANDIDATE: "The same candidate twice",
+    CompareCode.INVALID_PAIR: "Not a pair of candidates",
+}
 
 
 class CompareError(ValueError):
@@ -72,11 +80,11 @@ def _experiments(data: dict) -> Table:
             TableRow(
                 (
                     f"{row['id']}{' ★' if row['id'] == best else ''}",
-                    row["decision"],
+                    said_words(row["decision"]),
                     row.get("score"),
                     row.get("parents") or "—",
                     "yes" if row.get("frontier") else "",
-                    row.get("reason") or row.get("evidence"),
+                    said_words(row.get("reason") or row.get("evidence") or ""),
                 ),
                 row["id"],
             )
@@ -151,7 +159,7 @@ def _compare(data: dict, selected: str | None) -> Table:
         # the table instead of failing the whole view.
         return Table(
             ("Case", "baseline", "candidate", "Δ", "Evaluator feedback"),
-            (TableRow(("—", None, None, "refused", f"{error.code.value}: {error.cause}")),),
+            (TableRow(("—", None, None, "refused", f"{COMPARE_WORDS[error.code]}: {error.cause}")),),
         )
     headers = ("Case", left or "baseline", right or "candidate", "Δ", "Evaluator feedback")
     if right is None or left is None:
@@ -200,7 +208,7 @@ def _frontier(data: dict) -> Table:
 def _ar_lanes(data: dict) -> Table:
     rows = [
         TableRow(
-            (row["lane"], row["state"], row.get("step"), row.get("score"), row.get("detail") or ""),
+            (row["lane"], said_words(row["state"]), row.get("step"), row.get("score"), row.get("detail") or ""),
             row["lane"],
         )
         for row in data.get("lanes", ())
@@ -211,7 +219,7 @@ def _ar_lanes(data: dict) -> Table:
             verdict["verdict"],
             None,
             None,
-            f"{verdict['policy']} · {verdict.get('reason') or ''}",
+            f"{verdict['policy']} · {said_words(verdict.get('reason') or '')}",
         )))
     for reply in data.get("replies", ()):
         rows.append(TableRow(("reply", "applied", None, None, reply)))
@@ -228,9 +236,9 @@ def _ar_summary(data: dict) -> Card:
     champion = data.get("champion")
     pause = data.get("pause", "running")
     lines = (
-        f"{data.get('mode', 'AR')} · {data.get('status', 'unknown')}",
+        f"{data.get('mode', 'AR')} · {said_words(data.get('status') or 'no status')}",
         "Champion: " + (f"{champion} ({data.get('champion_score')})" if champion else "none promoted"),
-        "Lanes: " + (" · ".join(f"{counts[state]} {state}" for state in _LANE_ORDER if state in counts) or "none"),
+        "Lanes: " + (" · ".join(f"{counts[state]} {said_words(state)}" for state in _LANE_ORDER if state in counts) or "none"),
         f"Critic verdicts: {len(data.get('verdicts', ()))} · replies applied: {len(data.get('replies', ()))}",
         "Budget: " + (f"paused ({data.get('pause_reason')})" if pause == "paused" else "running"),
     )
@@ -250,7 +258,7 @@ def _ar_single(data: dict) -> Card:
     lines.extend(f"Blocker: {blocker}" for blocker in _run_blockers(data))
     champion = data.get("champion")
     lines.append("Champion: " + (f"{champion} ({data.get('champion_score')})" if champion else "none promoted"))
-    return Card(f"{data.get('mode', 'AR')} · {data.get('status', 'unknown')}", tuple(lines))
+    return Card(f"{data.get('mode', 'AR')} · {said_words(data.get('status') or 'no status')}", tuple(lines))
 
 
 def _run_blockers(data: dict) -> list[str]:
@@ -259,7 +267,7 @@ def _run_blockers(data: dict) -> list[str]:
     if data.get("pause") == "paused":
         blockers.append(f"paused · {data.get('pause_reason') or 'no reason given'}")
     blockers.extend(
-        f"critic rejected {verdict['policy']} · {verdict.get('reason') or ''}".rstrip(" ·")
+        f"critic rejected {verdict['policy']} · {said_words(verdict.get('reason') or '')}".rstrip(" ·")
         for verdict in data.get("verdicts", ())
         if verdict["verdict"] == "reject"
     )
@@ -285,10 +293,10 @@ def _ar_swarm(data: dict) -> Table:
         rows.append(TableRow(
             (
                 worker,
-                " · ".join(f"{counts[state]} {state}" for state in _LANE_ORDER if state in counts),
-                f"{latest['lane']} {latest['state']}",
+                " · ".join(f"{counts[state]} {said_words(state)}" for state in _LANE_ORDER if state in counts),
+                f"{latest['lane']} {said_words(latest['state'])}",
                 max(scores) if scores else None,
-                (latest.get("detail") or latest["state"]) if latest["state"] in _BLOCKING else "—",
+                said_words(latest.get("detail") or latest["state"]) if latest["state"] in _BLOCKING else "—",
             ),
             worker,
         ))
@@ -308,7 +316,7 @@ def _temper_strip(data: dict) -> Pill:
         return strip.get(key, "?")
 
     return Pill(
-        f"Temper {strip['phase']} · {value('dispatched')} dispatched / {value('settled')} settled"
+        f"Temper {said_words(strip['phase'])} · {value('dispatched')} dispatched / {value('settled')} settled"
         f" · {value('active')} active · epoch {value('control_epoch')}",
         strip["phase"],
     )

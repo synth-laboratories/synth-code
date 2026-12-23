@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from enum import StrEnum
 from json import JSONDecodeError
-import os
 from typing import TYPE_CHECKING, Any
 
 from . import edition
@@ -40,6 +40,7 @@ __all__ = [
     "local_status",
     "reauthenticate",
     "signed_out_usage",
+    "usage_request_epoch",
     "usage_window",
 ]
 
@@ -448,6 +449,11 @@ def _parse_usage_request_epoch(raw: str | int | None) -> int | None:
     return int(text)
 
 
+def usage_request_epoch() -> int | None:
+    """The epoch the Mac app numbered this request with; None from a shell."""
+    return _parse_usage_request_epoch(os.environ.get("SYNTH_USAGE_REQUEST_EPOCH"))
+
+
 def _usage_reason(code: object, *, fallback: str) -> str:
     if isinstance(code, str) and code.strip():
         return code.strip()
@@ -539,7 +545,7 @@ def account_status(
     resolved_epoch = (
         _parse_usage_request_epoch(account_epoch)
         if account_epoch is not None
-        else _parse_usage_request_epoch(os.environ.get("SYNTH_USAGE_REQUEST_EPOCH"))
+        else usage_request_epoch()
     )
 
     def _with_epoch(payload: dict[str, Any]) -> dict[str, Any]:
@@ -557,9 +563,12 @@ def account_status(
         if error.kind.status == 401:
             return _with_epoch({**result, **signed_out_usage(), "authenticated": False})
         reason = _usage_reason(error.code, fallback="account_unavailable")
+        from .account_check import AccountCheck
+
         return _with_epoch(
             {
                 **result,
+                "account_check": AccountCheck.of(error.kind).value,
                 "usage_state": "denied_scope" if error.kind.status == 403 else "partial",
                 "usage_message": (
                     "Synth account access was denied."
@@ -642,7 +651,10 @@ def _refusal_code(error: Exception) -> str:
         return error.code.value
     if isinstance(error, AdapterError):
         return error.code
-    return "sdk_error"
+    from .oauth import SignInStop
+
+    code = getattr(error, "code", None)
+    return code if code in set(SignInStop) else "sdk_error"
 
 
 class IndexAccess(StrEnum):
@@ -795,9 +807,10 @@ def login_line(status: Mapping[str, Any], *, tz: tzinfo | None = None) -> str:
     if not status.get("authenticated"):
         return "Not signed in. Run `synth-code login` to try again."
     if status.get("account_state") != "verified":
-        return (
-            "Signed in to Synth, but the account could not be checked. "
-            "Run `synth-code login` again in a minute."
+        from .account_check import signed_in_unchecked_line
+
+        return signed_in_unchecked_line(
+            AdapterCode.parse(str(status.get("account_state"))), login="synth-code login"
         )
     signed_in = "Signed in to Synth as " + _account_display(status)
     grant = status.get("inference_grant")
@@ -827,6 +840,42 @@ def inference_login_hint(grant: str) -> str:
     if refusal is not None:
         return refusal.message
     return "Inkling isn't ready yet. Run `synth-code login` again to set it up."
+
+
+def _read_account(ports: LoginPorts) -> dict[str, Any]:
+    """The account receipt; a reply that is not JSON is a refusal, never a failed sign-in."""
+    try:
+        return ports.account_receipt(*ports.customer())
+    except JSONDecodeError as error:
+        raise AccountPayloadError("account_payload_invalid", uncertain=False) from error
+
+
+def _needs_sign_in(ports: LoginPorts, sdk: Any) -> bool:
+    """Whether ``login`` must open a sign-in: none is stored, or Synth no longer accepts it.
+
+    A check that failed for any other reason keeps the stored sign-in; it may still be good.
+    """
+    from .account_check import AccountCheck
+
+    if sdk.status().source != "oauth":
+        return True
+    if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+        return False
+    try:
+        _read_account(ports)
+    except AdapterError as error:
+        return not AccountCheck.of(error.kind).sign_in_holds
+    return False
+
+
+def _logout_credentials(sdk: Any, ports: LoginPorts) -> tuple[str | None, str | None]:
+    """Core's address and the person's own token, or `(None, None)` without a browser sign-in."""
+    if sdk.status().source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+        return None, None
+    try:
+        return ports.customer()
+    except AdapterError:
+        return None, None
 
 
 def lifecycle(
@@ -867,7 +916,7 @@ def lifecycle(
             if with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
                 raise ValueError("index_consent_requires_interactive_signin")
             sdk = ports.authority()
-            if renew or with_index or sdk.status().source != "oauth":
+            if renew or with_index or _needs_sign_in(ports, sdk):
                 # Keep browser/device user interaction strictly outside the credential write lock
                 # so concurrent clients never hit credential_store_busy while waiting on a browser.
                 use_device = device or not allow_browser_login or not ports.browser_available()
@@ -930,15 +979,12 @@ def _lifecycle(
         # Revoke the parent checkout key server-side while the OAuth grant is still
         # active so even a copied local Shoal session lease is invalidated immediately.
         if sdk.status().base_url == PRODUCTION:
-            logout_base = logout_bearer = None
-            if sdk.status().source == "oauth" and not beta_env(
-                "SYNTH_CODE_CUSTOMER_KEY"
-            ):
-                try:
-                    logout_base, logout_bearer = ports.customer()
-                except AdapterError:
-                    logout_base = logout_bearer = None
+            logout_base, logout_bearer = _logout_credentials(sdk, ports)
             removed = ports.forget(base=logout_base, bearer=logout_bearer)
+        from .side_grant_retire import retire
+
+        # Before the sign-in goes: Core revokes the grant only for a signed-in owner.
+        retired = retire(sdk.token_path(), lambda: _logout_credentials(sdk, ports))
         sdk.logout()
         if removed and removed.get("remote_revocation") == "awaiting_oauth_revocation":
             removed["remote_revocation"] = "revoked" if logout_bearer else "expires_independently"
@@ -950,17 +996,22 @@ def _lifecycle(
         status["inference_grant"] = "logged_out"
         if removed:
             status["inference_logout"] = removed
+        if retired is not None:
+            status["side_grant"] = retired.receipt()
         return status
     account: dict[str, Any] | AdapterError | None = None
     if not status["authenticated"]:
         status["account_state"] = "unauthenticated"
     else:
+        from .account_check import AccountCheck
+
         try:
-            account = status["account"] = ports.account_receipt(*ports.customer())
+            account = status["account"] = _read_account(ports)
             status["account_state"] = "verified"
         except AdapterError as error:
             account = error
             status["account_state"] = str(error)
+            status["account_check"] = AccountCheck.of(error.kind).value
     if with_index:
         from .oauth import INDEX_OAUTH_SCOPES
 

@@ -1,21 +1,29 @@
-"""Read the committed measurement for one verifiably paused native panel stream."""
+"""The value a paused panel stopped at, from the run's journal."""
 
 from __future__ import annotations
 
-import os
+import logging
 import re
-import stat
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass
-from pathlib import Path
+from functools import partial
+from typing import Final
 
+from .automation_model import AutomationState, HistoryEvent, PanelDefinition, Snapshot
+from .automation_session import READ_ERRORS, RuntimeClient
+from .automation_wire import decode_snapshot
 from .limits import LIMITS
-from .client import bound_workspace
 from .source_measurement import SourceMeasurement
-from .temper import sha256_digest
+from .temper.errors import sha256_digest
+from .ui_worker import WorkerBusy
 
-_STORE_BYTES_MAX = LIMITS.paused_measurement_store_bytes_max
 PANEL_POLL_MS = LIMITS.paused_measurement_panel_poll_ms
+_PAGE_EVENTS: Final = 50
+_WINDOW_EVENTS: Final = 256
+_WINDOW_GROWTH: Final = 8
+_LOG: Final = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,177 +93,109 @@ def registration_digest(registration: dict) -> str | None:
     return None
 
 
-def owner_workspace(client) -> Path | None:
-    if getattr(client, "viewer", None) is not None:
-        return None
-    try:
-        workspace = bound_workspace(client)
-    except (AttributeError, EOFError, KeyError, OSError, TypeError, ValueError):
-        return None
-    return workspace if workspace.is_absolute() else None
+class SnapshotReader:
+    """The run's automations, read again after `PANEL_POLL_MS`. For a client with no drawer of its own."""
+
+    def __init__(self, client: RuntimeClient, clock: Callable[[], float] = time.monotonic) -> None:
+        self._client = client
+        self._clock = clock
+        self._last: Snapshot | None = None
+        self._read_at: float | None = None
+
+    def __call__(self) -> Snapshot | None:
+        now = self._clock()
+        if self._client.viewer is None and (self._read_at is None or now - self._read_at >= PANEL_POLL_MS / 1000):
+            self._read_at = now
+            try:
+                self._last = decode_snapshot(self._client.send("automation.list"), self._client.run)
+            except READ_ERRORS as error:
+                # The panel keeps the state it last knew; the drawer reports the fault.
+                _LOG.warning("automations not read for a panel: error=%s: %s", type(error).__name__, error)
+        return self._last
 
 
 class PausedMeasurements:
-    def __init__(self, workspace: Path | str | None, run: str) -> None:
-        self._path = _store_path(workspace)
-        self._run = run
-        self._stamp: tuple[int, int, int, int] | None = None
-        self._streams: tuple[dict, ...] = ()
+    """What each paused panel showed when its automation was paused."""
 
-    def _read(self) -> tuple[dict, ...]:
-        if self._path is None:
-            return ()
+    def __init__(
+        self, client: RuntimeClient, automations: Callable[[], Snapshot | None],
+        submit: Callable[[Callable[[], PausedMeasurement]], Future[PausedMeasurement]],
+    ) -> None:
+        self._client = client
+        self._automations = automations
+        self._submit = submit
+        self._values: dict[tuple[str, int], Future[PausedMeasurement]] = {}
+
+    def get(self, panel: str, source: str, view: str) -> PausedMeasurement | None:
+        """The paused value of this mounted panel; `None` while it is live, or not read yet."""
+        paused_at = self._paused_at(panel, source, view)
+        if paused_at is None:
+            return None
+        key = panel, paused_at
+        value = self._values.get(key)
+        if value is None:
+            try:
+                value = self._submit(partial(last_measurement, self._client, source, view, paused_at))
+            except WorkerBusy:
+                return None  # asked again on the next frame
+            self._values = {**{old: kept for old, kept in self._values.items() if old[0] != panel}, key: value}
+        if not value.done():
+            return None
         try:
-            observed = self._path.lstat()
-            stamp = _file_stamp(observed)
-            if not stat.S_ISREG(observed.st_mode) or not 0 < observed.st_size <= _STORE_BYTES_MAX:
-                return ()
-            if stamp == self._stamp:
-                return self._streams
-            with os.fdopen(os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-                if _file_stamp(os.fstat(file.fileno())) != stamp:
-                    return ()
-                raw = file.read(_STORE_BYTES_MAX + 1)
-                if len(raw) != observed.st_size or _file_stamp(os.fstat(file.fileno())) != stamp:
-                    return ()
-                from .companion.storage import decode
-
-                data = decode(raw)
-        except (OSError, ValueError):
-            return ()
-        from .companion.temper_store_codec import TEMPER_STORE_SCHEMA
-
-        streams = data.get("streams")
-        if data.get("schema_version") != TEMPER_STORE_SCHEMA or not isinstance(streams, list):
-            return ()
-        self._stamp = stamp
-        self._streams = tuple(stream for stream in streams if isinstance(stream, dict))
-        return self._streams
-
-    def get(self, panel: str, source: str, view: str, digest: str | None) -> PausedMeasurement | None:
-        if digest is None:
-            return None
-        candidates = []
-        for stream in self._read():
-            binding = stream.get("native_binding")
-            if isinstance(binding, dict) and all(binding.get(key) == value for key, value in (
-                ("run", self._run), ("panel", panel), ("source", source), ("view", view),
-                ("registration_sha256", digest),
-            )):
-                candidates.append((stream, binding))
-        if len(candidates) != 1:
-            return None
-        stream, binding = candidates[0]
-        return _project(stream, binding, self._run, panel, source)
-
-
-def _store_path(workspace: Path | str | None) -> Path | None:
-    """The workspace Temper store; none when the release scope leaves the companion package out."""
-    if workspace is None:
-        return None
-    try:
-        from .companion.temper_store_codec import workspace_temper_store_path
-    except ModuleNotFoundError as error:
-        if error.name != f"{__package__}.companion":
-            raise
-        return None
-    return workspace_temper_store_path(Path(workspace))
-
-
-def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
-
-
-def _project(stream: dict, binding: dict, run: str, panel: str, source: str) -> PausedMeasurement | None:
-    spec, link, cursor = stream.get("spec"), binding.get("monitor_link"), stream.get("last_committed_cursor")
-    if (
-        stream.get("lifecycle") != "paused"
-        or not isinstance(spec, dict)
-        or spec.get("linked_panels") != [panel]
-        or spec.get("sink_kind") != "panel"
-        or spec.get("sink_target") != panel
-        or spec.get("source_id") != source
-        or spec.get("source_kind") != "journal_events"
-        or spec.get("owner_role") != "owner"
-        or not isinstance(link, dict)
-        or not _still_paused(link.get("pending"))
-        or type(cursor) is not int
-        or cursor < 0
-    ):
-        return None
-    receipt = link.get("receipt")
-    if not isinstance(receipt, dict) or receipt.get("action") != "pause":
-        return None
-    from .companion.temper_monitor_link import validate as validate_monitor_link
-    from .companion.temper_native_stream import validate_binding
-
-    try:
-        validate_binding(binding)
-        validate_monitor_link(link, spec.get("subscription_id"), run, "paused")
-    except ValueError:
-        return None
-    if cursor > binding["after"] or cursor >= receipt["seq"]:
-        return None
-    projection_cursor = binding.get("projection_cursor", cursor)
-    if type(projection_cursor) is not int or not 0 <= projection_cursor <= cursor:
-        return None
-    filtered = binding.get("filtered_since_projection")
-    if projection_cursor < cursor:
-        if (
-            not isinstance(filtered, dict)
-            or filtered.keys() != {"count", "through"}
-            or type(filtered["through"]) is not int
-            or filtered["through"] != cursor
-            or type(filtered["count"]) is not int
-            or not 0 < filtered["count"] <= cursor - projection_cursor
-        ):
+            return value.result()
+        except (*READ_ERRORS, KeyError, TypeError, ValueError) as error:
+            _LOG.warning("paused value not read: panel=%s error=%s: %s", panel, type(error).__name__, error)
             return PausedMeasurement(0, None)
-    elif filtered is not None:
-        return PausedMeasurement(0, None)
-    measurement = _committed_value(binding, run, projection_cursor)
-    return PausedMeasurement(projection_cursor if measurement is not None else 0, measurement)
 
-
-def _still_paused(pending: object) -> bool:
-    """A Resume that has not landed (refused or still in flight) leaves the stream paused: the row
-    keeps saying Paused, as the drawer does (qha39: it fell back to `View out of date`)."""
-    return pending is None or (isinstance(pending, dict) and pending.get("action") == "resume")
-
-
-def _committed_value(binding: dict, run: str, cursor: int) -> SourceMeasurement | None:
-    exact = None
-    for entry in binding["receipts"]:
-        item = entry.get("item") if isinstance(entry, dict) else None
-        seq = item.get("cursor") if isinstance(item, dict) else None
-        if type(seq) is not int:
-            return None
-        if seq == cursor:
-            if entry.get("outcome") != "committed" or exact is not None:
-                return None
-            exact = item
-        elif seq > cursor and entry.get("outcome") != "filtered":
-            return None
-    retained = binding.get("last_committed_item") if "projection_cursor" in binding else exact
-    if exact is not None and exact != retained:
+    def _paused_at(self, panel: str, source: str, view: str) -> int | None:
+        snapshot = self._automations()
+        rows = () if snapshot is None else snapshot.automations
+        for row in rows:
+            if (
+                row.state is AutomationState.PAUSED
+                and isinstance(row.definition, PanelDefinition)
+                and (row.definition.panel_id, row.definition.source, row.definition.view) == (panel, source, view)
+            ):
+                return next((entry.seq for entry in row.history if entry.event is HistoryEvent.PAUSED), None)
         return None
-    if (
-        cursor == 0
-        or not isinstance(retained, dict)
-        or type(retained.get("cursor")) is not int
-        or retained["cursor"] != cursor
-        or retained.get("event_kind") != "state"
-    ):
-        return None
-    envelope = retained.get("payload")
-    if (
-        not isinstance(envelope, dict)
-        or envelope.get("native_event_id") != f"{run}/{cursor}"
-        or not isinstance(envelope.get("fact_id"), str)
-        or not envelope["fact_id"]
-        or not isinstance(envelope.get("body"), dict)
-    ):
-        return None
+
+
+def inline(read: Callable[[], PausedMeasurement]) -> Future[PausedMeasurement]:
+    """Run a read on the caller's own thread, for a client that has no frame loop to hold up."""
+    done: Future[PausedMeasurement] = Future()
     try:
-        return SourceMeasurement.from_fact(envelope["body"].get("measurement"))
-    except ValueError:
-        return None
+        done.set_result(read())
+    except (*READ_ERRORS, KeyError, TypeError, ValueError) as error:
+        done.set_exception(error)
+    return done
+
+
+def last_measurement(client: RuntimeClient, source: str, view: str, through: int) -> PausedMeasurement:
+    """The source's newest state fact committed at or before `through`, read back from the journal."""
+    window = _WINDOW_EVENTS
+    head = _page(client, source, view, after=0, limit=1)["head"]
+    upper = min(through, head)
+    while True:
+        after = max(0, upper - window)
+        found: PausedMeasurement | None = None
+        cursor = after
+        while cursor < upper:
+            page = _page(client, source, view, after=cursor, limit=_PAGE_EVENTS)
+            for event in page["events"]:
+                fact = event["payload"]
+                if event["seq"] <= upper and event["kind"] == "source.fact" and fact["kind"] == "state":
+                    found = PausedMeasurement(
+                        event["seq"], SourceMeasurement.from_fact(fact["payload"].get("measurement")))
+            if page["cursor"] <= cursor:
+                break
+            cursor = page["cursor"]
+        if found is not None or after == 0:
+            return found or PausedMeasurement(0, None)
+        window *= _WINDOW_GROWTH
+
+
+def _page(client: RuntimeClient, source: str, view: str, *, after: int, limit: int) -> dict:
+    page = client.send("source.events", source=source, view_id=view, after=after, limit=limit)
+    if not isinstance(page, dict) or page.get("run") != client.run:
+        raise ValueError("source_page_invalid")
+    return page

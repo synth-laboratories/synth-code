@@ -184,7 +184,9 @@ pub(crate) fn validate_run_policy(db: &Connection, request: &Request) -> Result<
             | Command::OwnerView { .. }
             | Command::MonitorControlStatus { .. }
             | Command::MonitorControlIdentity { .. }
+            | Command::AutomationList
             | Command::ApprovalsList { .. }
+            | Command::PanelsStanding
             | Command::ActiveNodes
             | Command::HillclimbResults { .. }
             | Command::Trace { .. }
@@ -486,6 +488,14 @@ pub(crate) fn apply_writer_with_checked_denial(
     if let Command::MonitorControl(control) = &request.command {
         return crate::monitor_control::apply(db, &request, control);
     }
+    if let Command::AutomationControl(control) = &request.command {
+        use crate::wakes::ticker::{Observe, SystemObserver};
+        return crate::automations::control::apply(db, &request, control, SystemObserver.observed_ms());
+    }
+    if let Command::AutomationLink(link) = &request.command {
+        use crate::wakes::ticker::{Observe, SystemObserver};
+        return crate::automations::control::link(db, &request, link, SystemObserver.observed_ms());
+    }
     if let Command::JobLaunchBind(bind) = &request.command {
         return crate::job_launch_custody::bind(db, &request, bind);
     }
@@ -608,7 +618,9 @@ pub(crate) fn apply_writer_with_checked_denial(
             provider,
             model,
             effort,
+            mode,
         } => {
+            crate::models::admit_mode(run, provider, model.as_deref(), mode)?;
             return CommandReply::encoded(&crate::models::set_target(
                 db,
                 run,
@@ -648,7 +660,7 @@ pub(crate) fn apply_writer_with_checked_denial(
     // SYN-6659: a grant goes in force, a clear takes effect, and a new owner card meets the
     // grants only once this transaction commits.
     let proposing = matches!(request.command, Command::Propose { .. });
-    let clearing = matches!(request.command, Command::ClearGrants);
+    let mut cleared = None;
     let mut granted = None;
     let result = match request.command {
         Command::ReviewDecisionOpen(binding) => {
@@ -728,10 +740,14 @@ pub(crate) fn apply_writer_with_checked_denial(
         | Command::Snapshot { .. }
         | Command::OwnerView { .. }
         | Command::ApprovalsList { .. }
+        | Command::PanelsStanding
         | Command::BuildWakeAuthority { .. }
         | Command::MonitorControl(_)
         | Command::MonitorControlStatus { .. }
         | Command::MonitorControlIdentity { .. }
+        | Command::AutomationList
+        | Command::AutomationControl(_)
+        | Command::AutomationLink(_)
         | Command::ActiveNodes
         | Command::HillclimbResults { .. }
         | Command::ResumeProvider { .. }
@@ -830,6 +846,14 @@ pub(crate) fn apply_writer_with_checked_denial(
             }
             return Ok(CommandReply::from(receipt));
         }
+        Command::Defer { effect, digest } => {
+            let (receipt, wake) = crate::effect_delivery::defer::defer(&tx, run, &effect, &digest)?;
+            tx.commit()?;
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+            return Ok(CommandReply::from(receipt));
+        }
         Command::Approve { effect, digest, scope } => {
             let approved = match crate::effect_delivery::approve(&tx, run, &effect, &digest) {
                 Ok(approved) => approved,
@@ -848,7 +872,12 @@ pub(crate) fn apply_writer_with_checked_denial(
             granted = grant;
             reply
         }
-        Command::ClearGrants => CommandReply::encoded(&crate::approval_grants::clear(&tx, run)?)?,
+        Command::ClearGrants { grant } => {
+            let ended = crate::approval_grants::clear(&tx, run, grant)?;
+            let reply = CommandReply::encoded(&ended)?;
+            cleared = Some(ended);
+            reply
+        }
         Command::Execute { .. } => bail!("unexpected_effect_dispatch"),
     };
     tx.commit()?;
@@ -856,8 +885,8 @@ pub(crate) fn apply_writer_with_checked_denial(
     if let Some(grant) = granted {
         crate::approval_grants::activate(run, grant);
     }
-    if clearing {
-        crate::approval_grants::deactivate(run);
+    if let Some(cleared) = cleared {
+        crate::approval_grants::deactivate(run, &cleared);
     }
     if drain {
         crate::approval_grants::nudge(run);

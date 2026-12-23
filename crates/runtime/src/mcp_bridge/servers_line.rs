@@ -17,8 +17,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{json, value::to_raw_value};
 
-use super::host::{HostOp, HostRefusal};
+use super::host::{Caller, HostOp, HostRefusal};
 use super::{HostSource, SEARCH_RESULTS_MAX, host_op};
+use crate::project_file::{self, ProjectFileRefusal};
+use crate::project_file_notice;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use crate::step_loop::StepJournal;
 use crate::tool_registry::FunctionTool;
@@ -38,6 +40,9 @@ CREATE TABLE IF NOT EXISTS mcp_server_lines(
 
 /// Bytes one server's line may take (`limits.toml`).
 const LINE_BYTES_MAX: usize = engine_core::limits::MCP_BRIDGE_SERVER_LINE_BYTES_MAX;
+const CONFIG_FILE: &str = "synth-code.toml";
+/// `context_config_bytes` in limits.toml: the client reads the same file under the same bound.
+const CONFIG_BYTES_MAX: usize = engine_core::limits::CONTEXT_CONFIG_BYTES;
 const CUT_MARK: &str = " … (cut; mcp_search returns the rest)";
 
 /// How the turn's server line was decided. Closed; journaled with the turn.
@@ -63,10 +68,8 @@ impl LineOutcome {
 
 /// What the host phase needs to decide a turn's line; `None` when it is already journaled.
 pub(crate) struct LineRequest {
-    run: String,
+    caller: Caller,
     turn: String,
-    workspace: PathBuf,
-    role: String,
     cause: i64,
 }
 
@@ -85,7 +88,15 @@ pub(crate) fn pending(tx: &Transaction, run: &str, turn: &str, actor: &str, caus
     };
     // A workspace that enables no server journals `no_servers` here: no host spawn, no fact,
     // and a later config edit cannot change this turn's replays.
-    if !workspace_enables_servers(&workspace) {
+    let enabled = match workspace_enables_servers(&workspace) {
+        Ok(enabled) => enabled,
+        Err(refusal) => {
+            let reader = project_file_notice::Reader { run, turn: Some(turn), cause };
+            project_file_notice::record(tx, reader, CONFIG_FILE, refusal)?;
+            false
+        }
+    };
+    if !enabled {
         tx.execute(
             "INSERT OR IGNORE INTO mcp_server_lines(run,turn,outcome,line,seq) VALUES(?1,?2,'no_servers',NULL,NULL)",
             params![run, turn],
@@ -93,7 +104,8 @@ pub(crate) fn pending(tx: &Transaction, run: &str, turn: &str, actor: &str, caus
         return Ok(None);
     }
     let role = crate::messaging::role_class(tx, run, actor)?;
-    Ok(Some(LineRequest { run: run.to_owned(), turn: turn.to_owned(), workspace, role, cause }))
+    let caller = Caller { run: run.to_owned(), workspace, role };
+    Ok(Some(LineRequest { caller, turn: turn.to_owned(), cause }))
 }
 
 /// Between journal phases: ask the host and journal the outcome. A line journaled meanwhile wins.
@@ -102,7 +114,7 @@ pub(crate) async fn resolve<J: StepJournal>(journal: &J, source: &HostSource, re
         match source.resolve() {
             Ok(host) => {
                 let body = to_raw_value(&json!({"query": "", "servers": [], "limit": SEARCH_RESULTS_MAX}))?;
-                match host_op(host, HostOp::Search, request.workspace.clone(), request.role.clone(), body).await? {
+                match host_op(host, HostOp::Search, request.caller.clone(), body).await? {
                     Ok(reply) => match serde_json::from_str::<SearchReply>(reply.get()) {
                         Ok(reply) => render(&reply).map_or(LineOutcome::NoServers, LineOutcome::Listed),
                         Err(error) => LineOutcome::Refused(HostRefusal::host_failed("search", format!("search_reply_invalid: {error}"))),
@@ -113,7 +125,7 @@ pub(crate) async fn resolve<J: StepJournal>(journal: &J, source: &HostSource, re
             Err(refusal) => LineOutcome::Refused(refusal),
         }
     };
-    journal.transact(move |db| record(db, &request.run, &request.turn, request.cause, &outcome)).await
+    journal.transact(move |db| record(db, &request.caller.run, &request.turn, request.cause, &outcome)).await
 }
 
 /// The journaled line of this turn, for the step request (and its replays).
@@ -143,20 +155,20 @@ fn journaled_outcome(db: &Connection, run: &str, turn: &str) -> Result<Option<St
         .optional()?)
 }
 
-/// Whether `<workspace>/synth-code.toml` names any `[mcp.servers.*]` table. Unreadable or
-/// unparsable config is left to the host, which refuses it typed.
-fn workspace_enables_servers(workspace: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(workspace.join("synth-code.toml")) else {
-        return false;
+/// Whether `<workspace>/synth-code.toml` names any `[mcp.servers.*]` table. Unparsable config is
+/// left to the host, which refuses it typed.
+fn workspace_enables_servers(workspace: &Path) -> Result<bool, ProjectFileRefusal> {
+    let Some(text) = project_file::read_text(workspace, Path::new(CONFIG_FILE), CONFIG_BYTES_MAX)? else {
+        return Ok(false);
     };
-    match text.parse::<toml::Table>() {
+    Ok(match text.parse::<toml::Table>() {
         Ok(table) => table
             .get("mcp")
             .and_then(|mcp| mcp.get("servers"))
             .and_then(toml::Value::as_table)
             .is_some_and(|servers| !servers.is_empty()),
         Err(_) => true,
-    }
+    })
 }
 
 #[derive(Deserialize)]

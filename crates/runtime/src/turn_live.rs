@@ -4,6 +4,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, Weak},
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 
@@ -103,11 +104,24 @@ struct Feed {
     routes: BTreeMap<String, Weak<broadcast::Sender<LiveFrame>>>,
 }
 
-#[derive(Default)]
 struct Active {
     after: u64,
     streams: BTreeMap<StreamKey, Prefix>,
     retrying: Option<LiveRetryStatus>,
+    /// When the turn last produced output, or when it began.
+    heard: Instant,
+    output: bool,
+}
+
+/// How long an active turn has produced no output. A retry notice is not output.
+pub(crate) struct Quiet {
+    pub(crate) run: String,
+    pub(crate) turn: String,
+    pub(crate) silent: Duration,
+    /// Whether it produced any output since it began.
+    pub(crate) output: bool,
+    /// The retry it reported after its last output.
+    pub(crate) retry: Option<LiveRetryStatus>,
 }
 
 struct Prefix {
@@ -257,6 +271,8 @@ impl LiveRetries {
                 after,
                 streams: BTreeMap::new(),
                 retrying: None,
+                heard: Instant::now(),
+                output: false,
             },
         );
         Ok(())
@@ -267,6 +283,22 @@ impl LiveRetries {
             .active
             .remove(&(run.to_owned(), turn.to_owned()));
         Ok(())
+    }
+
+    pub(crate) fn quiet(&self) -> Result<Vec<Quiet>> {
+        let now = Instant::now();
+        Ok(self
+            .lock()?
+            .active
+            .iter()
+            .map(|((run, turn), active)| Quiet {
+                run: run.clone(),
+                turn: turn.clone(),
+                silent: now.saturating_duration_since(active.heard),
+                output: active.output,
+                retry: active.retrying.clone(),
+            })
+            .collect())
     }
 
     pub(crate) fn retry_status(&self, run: &str, turn: &str) -> Result<Option<LiveRetryStatus>> {
@@ -294,6 +326,9 @@ impl LiveRetries {
             .get_mut(&(run.to_owned(), turn.to_owned()))
             .context("missing_active_live_turn")?;
         active.after = active.after.max(after);
+        if !matches!(update, Update::Retrying { .. }) {
+            (active.heard, active.output) = (Instant::now(), true);
+        }
         active.retain_prefix(sequence, &update)?;
         feed.head = sequence;
         let mut body = update.wire();

@@ -8,6 +8,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from ..channels import AccessState, Channel
 from ..plugin_config import ResolvedConfig
 from ..plugin_registry_types import (
     ActivationPreference,
@@ -24,6 +25,8 @@ from ..plugin_registry_types import (
     ReadinessState,
     RuntimeActivityState,
 )
+from ..plugin_test_report import PluginTestReport
+from .package_review import PackageReview
 
 __all__ = (
     "ActiveJob",
@@ -69,6 +72,7 @@ class PluginMutationAction(StrEnum):
     REVOKE_PERMISSION = "revoke_permission"
     DISABLE = "disable"
     REMOVE = "remove"
+    UNDO = "undo"
 
 
 class PluginStatusBadge(StrEnum):
@@ -214,9 +218,23 @@ class PluginListItem:
     error_count: int
     refusal_reason: str | None = None
     revision: str | None = None
+    channel: Channel = Channel.STANDARD
+    access: AccessState = AccessState.OPEN
+    # Why a plugin that is on cannot run yet, in the words of its refusal, and where its cure is.
+    waits_for: str | None = None
+    waits_address: str | None = None
+
+    @property
+    def locked(self) -> bool:
+        """Closed to this organization now. The access state then stands in for the plugin's own."""
+        return self.access not in (AccessState.OPEN, AccessState.APPROVED)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "channel": self.channel.value,
+            "access": self.access.value,
+            "access_label": self.access.label,
+            "locked": self.locked,
             "id": self.id,
             "version": self.version,
             "origin": self.origin.value,
@@ -238,6 +256,8 @@ class PluginListItem:
             "error_count": self.error_count,
             "refusal_reason": self.refusal_reason,
             "revision": self.revision,
+            "waits_for": self.waits_for,
+            "waits_address": self.waits_address,
         }
 
 
@@ -262,7 +282,10 @@ class PluginDetailView:
     recoverable_errors: tuple[RecoverableError, ...]
     tool_availability: tuple[ToolAvailability, ...]
     active_jobs: tuple[ActiveJob, ...]
+    test_report: PluginTestReport | None
     last_error: PluginError | None = None
+    undo_version: str | None = None  # the version that undoing the last update restores
+    approval_note: str | None = None  # an approval that was given elsewhere and does not count here
 
     def to_dict(self, *, agent_facing: bool = False) -> dict[str, Any]:
         return {
@@ -288,6 +311,9 @@ class PluginDetailView:
             "recoverable_errors": [err.to_dict() for err in self.recoverable_errors],
             "tool_availability": [tool.to_dict() for tool in self.tool_availability],
             "active_jobs": [job.to_dict() for job in self.active_jobs],
+            "test_report": None if self.test_report is None else self.test_report.to_dict(),
+            "undo_version": self.undo_version,
+            "approval_note": self.approval_note,
             "last_error": (
                 self.last_error.to_dict(agent_facing=agent_facing)
                 if self.last_error is not None
@@ -368,9 +394,11 @@ class BlastRadiusPreview:
     requires_confirmation: bool = True
     consent_digest: str | None = None
     summary_label: str = ""
+    review: PackageReview | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "review": None if self.review is None else self.review.to_dict(),
             "preview_id": self.preview_id,
             "confirmation_digest": self.confirmation_digest,
             "action": self.action.value,

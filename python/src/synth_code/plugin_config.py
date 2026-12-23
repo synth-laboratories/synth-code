@@ -413,7 +413,8 @@ def load_plugin_config_file(
     Symlinks, non-regular files, oversized files, and corrupt TOML/JSON fail closed
     with explicit diagnostics instead of raising or silently returning defaults.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # Without O_NONBLOCK, opening a named pipe waits for a writer.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:

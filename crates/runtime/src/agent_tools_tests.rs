@@ -219,12 +219,19 @@ fn queue_to_forwards_only_an_inbound_message_and_preserves_its_citations() -> Re
         ("blank", json!({"role":"core","forward_message_seq":seq,"request":" "})),
         ("oversize", json!({"role":"core","forward_message_seq":seq,"request":"a".repeat(513)})),
         ("self-forward", json!({"role":"side","forward_message_seq":seq})),
-        ("outbound", json!({"role":"core","forward_message_seq":outgoing})),
-        ("unrelated", json!({"role":"core","forward_message_seq":journal.cause})),
         ("conflict", json!({"role":"core","forward_message_seq":seq,"message":"other"})),
     ] {
         assert_eq!(registry().dispatch(&tx, &context, &call(id, "queue_to", &args.to_string()))?,
             refused(ToolRefusalCode::ToolArgumentsInvalid));
+    }
+    // The call is well formed, but the number is no message to the caller: the refusal says what to send instead.
+    for (id, seq) in [("unrelated", journal.cause), ("outbound", outgoing)] {
+        let args = json!({"role":"core","forward_message_seq":seq}).to_string();
+        let ToolDispatch::RefusedWith { code, refusal } = registry().dispatch(&tx, &context, &call(id, "queue_to", &args))? else {
+            anyhow::bail!("{id} was not refused with a cause");
+        };
+        assert_eq!(code, ToolRefusalCode::MessageNotDelivered, "{id}");
+        assert!(refusal.cause.contains("send your own words in message"), "{}", refusal.cause);
     }
     assert_eq!(count(&tx, "agent.message")?, 3);
     Ok(())
@@ -959,3 +966,5 @@ fn notify_user_validates_structured_json_seq_and_placeholders() -> Result<()> {
 
 #[path = "agent_tools/revise_tests.rs"]
 mod revise; // lane:revise
+#[path = "agent_tools/review_after_pause_tests.rs"]
+mod review_after_pause;

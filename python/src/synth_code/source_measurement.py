@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .cells import sanitize_text
 from .limits import LIMITS
 
-__all__ = ["SourceMeasurement"]
+__all__ = ["SourceMeasurement", "local_clock"]
+
+
+def local_clock(moment: datetime, today: date) -> str:
+    """`3:00:51 PM`; `Dec 18 3:00:51 PM` when MOMENT is not today."""
+    clock = f"{moment.hour % 12 or 12}:{moment:%M:%S} {'AM' if moment.hour < 12 else 'PM'}"
+    return clock if moment.date() == today else f"{moment:%b %d} {clock}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,13 +66,11 @@ class SourceMeasurement:
         A 12-hour clock with its AM/PM: qha19's `15:00:51` sat next to the agent's
         `20:00:51 UTC` and read as a third time zone.
         """
-        moment = datetime.fromtimestamp(self.source_time_ms / 1000)
-        today = datetime.fromtimestamp(now_ms / 1000).date()
-        clock = f"{moment.hour % 12 or 12}:{moment:%M:%S} {'AM' if moment.hour < 12 else 'PM'}"
-        return clock if moment.date() == today else f"{moment:%b %d} {clock}"
+        moment = datetime.fromtimestamp(self.source_time_ms / 1000, UTC).astimezone()
+        return local_clock(moment, datetime.fromtimestamp(now_ms / 1000, UTC).astimezone().date())
 
     def rows(self, *, fresh: bool) -> tuple[tuple[str, Any], ...]:
-        source_time = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(
+        source_time = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
             milliseconds=self.source_time_ms
         )
         return (

@@ -25,7 +25,7 @@ const CREATE: &str =
 
 /// `(step, idempotency key)` of every request a transport received, across the
 /// killed process and the restarted one.
-type Sent = Arc<Mutex<Vec<(u32, String)>>>;
+pub(super) type Sent = Arc<Mutex<Vec<(u32, String)>>>;
 
 #[derive(serde::Deserialize)]
 struct Head {
@@ -53,7 +53,7 @@ impl StepTransport for Killed {
 }
 
 /// Step N answers with `script[N]` function calls.
-struct Answers {
+pub(super) struct Answers {
     script: Vec<&'static str>,
     sent: Sent,
 }
@@ -70,7 +70,7 @@ impl StepTransport for Answers {
 }
 
 /// The restarted node's resume: the production rebuild, a fresh transport per step.
-fn restarted(sent: &Sent, script: Vec<&'static str>) -> StepResume<Answers> {
+pub(super) fn restarted(sent: &Sent, script: Vec<&'static str>) -> StepResume<Answers> {
     let sent = Arc::clone(sent);
     StepResume {
         rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
@@ -87,7 +87,7 @@ fn dispatched(db: &Mutex<Connection>, turn: &str) -> Result<OwnedStepTurn> {
 
 /// Drive the turn in the "killed" process until its step is in flight, then drop
 /// it the way SIGKILL does: nothing settles the job.
-async fn kill_mid_step(db: &Mutex<Connection>, turn: &str, sent: &Sent) -> Result<String> {
+pub(super) async fn kill_mid_step(db: &Mutex<Connection>, turn: &str, sent: &Sent) -> Result<String> {
     let owned = dispatched(db, turn)?;
     let mut transport = Killed(Arc::clone(sent));
     let registry = ToolRegistry::new(ToolSurface::Workspace);
@@ -105,7 +105,7 @@ async fn kill_mid_step(db: &Mutex<Connection>, turn: &str, sent: &Sent) -> Resul
 }
 
 /// What node start does after a restart: recover, then wake the parked sweep.
-fn restart(db: &Mutex<Connection>) -> Result<Vec<String>> {
+pub(super) fn restart(db: &Mutex<Connection>) -> Result<Vec<String>> {
     locked(db, |db| {
         crate::turn_settlement::recover(db)?;
         Ok(crate::turn_settlement::sweep_settled_parked_turns(db)?.into_iter().map(|wake| wake.turn).collect())

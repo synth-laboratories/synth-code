@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from synth_code.client import Client
+from synth_code.terminal_output import print_text
 
 from . import Portal, migrate, request
 from .hosts import command, gallery, glyph, swift, terminal
@@ -155,13 +156,13 @@ def main():
             def lines(r):
                 return pretty(portal.inspect(r)["document"]).splitlines()
 
-            return print(
+            return print_text(
                 "\n".join(
                     difflib.unified_diff(lines(args.base), lines(args.rev), lineterm="")
                 )
             )
         elif action == "replay":
-            return print(glyph(portal.frame(args.rev)))
+            return print_text(glyph(portal.frame(args.rev)))
         elif action == "rex":
             return terminal(portal)
         elif action == "swift":
@@ -176,7 +177,7 @@ def main():
             with http:
                 print(url, flush=True)
                 return http.serve_forever()
-        print(pretty(reply))
+        print_text(pretty(reply))
 
 
 if __name__ == "__main__":

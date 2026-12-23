@@ -1,7 +1,7 @@
 """Synth Code release bootstrap, managed install and the shared startup screen.
 
-This module is also shipped as a standalone installer.py release asset. Keep
-its bootstrap path independent of the installed package and its dependencies.
+The files in STANDALONE_FILES are also release assets of their own. Keep their
+bootstrap path independent of the installed package and its dependencies.
 """
 
 from __future__ import annotations
@@ -26,20 +26,56 @@ import textwrap
 import time
 import tomllib
 import zipfile
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
-from uuid import uuid4
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+# The files install.sh fetches, all from this package's folder.
+STANDALONE_FILES = (
+    "installer.py", "install_errors.py", "install_generation.py", "release_check.py", "release_verifier.py", "release_check.lock",
+)
+if __package__:
+    from .install_errors import InstallRefused, connection_refusal, print_refusal, write_refusal
+    from .install_generation import (
+        ENTRYPOINTS, PACKAGE, PROBE_TIMEOUT_SECONDS, VERSION, activate, installed_release, lock, outcome, prepare,
+        stop_signals_raise, sweep, take_over, verify_launcher, withdraw,
+    )
+    from .release_check import (
+        NIGHTLY_PUBLISHER, PYPI, STABLE_PUBLISHER, PackageIndex, WheelIdentity, check_publisher, locked_environment,
+    )
+else:  # Run as a file. Its folder goes last, so nothing beside it can stand in for the library.
+    _folder = Path(__file__).resolve().parent
+    if not all((_folder / name).is_file() for name in STANDALONE_FILES):  # An install.sh saved before v0.0.7 fetches one.
+        raise SystemExit(
+            "This copy of install.sh is too old. Nothing was changed. Get the current one:\n"
+            "curl -fsSL https://www.usesynth.ai/synth-code/install.sh | sh"
+        )
+    sys.path.append(str(_folder))
+    from install_errors import InstallRefused, connection_refusal, print_refusal, write_refusal
+    from install_generation import (
+        ENTRYPOINTS, PACKAGE, PROBE_TIMEOUT_SECONDS, VERSION, activate, installed_release, lock, outcome, prepare,
+        stop_signals_raise, sweep, take_over, verify_launcher, withdraw,
+    )
+    from release_check import (
+        NIGHTLY_PUBLISHER, PYPI, STABLE_PUBLISHER, PackageIndex, WheelIdentity, check_publisher, locked_environment,
+    )
+
+# The release this installer ships with. The site cannot offer a new install anything older.
+INSTALLER_RELEASE = "0.0.7"
 RELEASES_URL = "https://www.usesynth.ai/synth-code"
+RELEASE_HOSTS = frozenset({"www.usesynth.ai", "usesynth.ai"})
+WHEEL_HOST = "files.pythonhosted.org"
 # The release host's CDN refuses urllib's default "Python-urllib" agent with 403.
 USER_AGENT = "synth-code-installer"
-PACKAGE = "synth-code"
-ENTRYPOINTS = ("synth-code", "synth-code-daemon")
 WHEEL_NATIVE = "synth_code/native/"
+WHEEL_LOCK = "synth_code/requirements.lock"
+REPOSITORY_URL = "https://github.com/synth-laboratories/synth-code"
+REPORT = f"Report it: {REPOSITORY_URL}/issues"
 RUNTIME = "synth-code-runtime"
 DAY_SECONDS = 86_400
 # The v2 journal header shared by the current runtime and the supported rollback baseline.
@@ -51,14 +87,13 @@ JOURNAL_APPLICATION_ID = 0x53594332
 # and tests/test_limits.py fails when they differ.
 INDEX_BYTES_MAX = 256 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 10
-PROBE_TIMEOUT_SECONDS = 20
 JOURNAL_TIMEOUT_SECONDS = 2
 DAEMON_SOCKET_TIMEOUT_SECONDS = 2
-CHANGELOG_CHARS_MAX = 480
+WHEEL_LOCK_BYTES_MAX = 512 * 1024
+UV_CAUSE_CHARS_MAX = 400
 PROGRESS_BAR_CELLS_MAX = 32
 STABLE_VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d{10}", re.ASCII)
-VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev\d{10})?", re.ASCII)
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GLYPH_WHEEL = re.compile(
     r"synth_glyph-\d+\.\d+\.\d+-py3-none-(macosx_11_0_arm64|linux_x86_64|manylinux_2_28_x86_64)\.whl",
@@ -83,22 +118,6 @@ class ReleaseChannel(StrEnum):
     NIGHTLY = "nightly"
 
 
-class InstallRefused(RuntimeError):
-    def __init__(self, code: str, stage: str, detail: str):
-        super().__init__(detail)
-        self.code = code
-        self.stage = stage
-
-    def payload(self) -> dict:
-        return {
-            "code": self.code, "service": "installer", "stage": self.stage, "detail": str(self),
-        }
-
-
-def print_refusal(refusal: InstallRefused) -> None:
-    print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-
-
 @dataclass(frozen=True)
 class Screen:
     tty: bool
@@ -119,7 +138,8 @@ class Screen:
 
     def line(self, message: str) -> None:
         for paragraph in message.splitlines():
-            for row in textwrap.wrap(paragraph, width=max(1, self.width)):
+            # An address broken across two rows cannot be opened or copied.
+            for row in textwrap.wrap(paragraph, width=max(1, self.width), break_long_words=False, break_on_hyphens=False):
                 print(row, flush=True)
 
     def progress(self, step: str, *, done: bool = False) -> None:
@@ -154,10 +174,34 @@ def _release_url(name: str) -> str:
     return f"{os.environ.get('SYNTH_CODE_RELEASES', RELEASES_URL).rstrip('/')}/{name}"
 
 
+class _ReleaseRedirects(HTTPRedirectHandler):
+    """Follow a redirect only over HTTPS, to the release site or, for a wheel, to PyPI's file host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        hosts = {*RELEASE_HOSTS, urlparse(_release_url("")).hostname}
+        if urlparse(req.full_url).path.endswith(".whl"):
+            hosts.add(WHEEL_HOST)
+        target = urlparse(newurl)
+        if target.scheme != "https" or target.hostname not in hosts:
+            raise InstallRefused("release_redirect_refused", "download", (
+                f"{urlparse(req.full_url).hostname} redirected the download to {target.hostname}, which this installer does not use. "
+                "A sign-in page on this network can do that. Open a web page to sign in, then try again."
+            ))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch(url: str):
     if urlparse(url).scheme not in ("https", "file"):
-        raise InstallRefused("release_url_invalid", "download", "A release URL must use HTTPS or a local file")
-    return urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=DOWNLOAD_TIMEOUT_SECONDS)
+        raise InstallRefused("release_url_invalid", "download", "SYNTH_CODE_RELEASES must be an https:// or file:// address.")
+    opener = build_opener(_ReleaseRedirects)
+    return opener.open(Request(url, headers={"User-Agent": USER_AGENT}), timeout=DOWNLOAD_TIMEOUT_SECONDS)
+
+
+def _unreached(stage: str, name: str, cause: OSError) -> InstallRefused:
+    source = urlparse(_release_url(name))
+    if source.scheme == "file":
+        return InstallRefused("release_file_missing", stage, f"{name} is not in the release folder {Path(source.path).parent}.")
+    return connection_refusal(stage, source.netloc, cause)
 
 
 def _index() -> dict:
@@ -178,9 +222,12 @@ def _index() -> dict:
             raise ValueError
         return result
     except OSError as cause:
-        raise InstallRefused("release_index_unavailable", "download", "Could not retrieve the release index") from cause
+        raise _unreached("index", "releases.json", cause) from cause
     except (ValueError, UnicodeError) as cause:
-        raise InstallRefused("release_index_invalid", "download", "The release index is invalid") from cause
+        raise InstallRefused("release_index_invalid", "index", (
+            f"{_release_url('releases.json')} did not return the release list. A sign-in page or proxy on this network "
+            "can change it. Try again from another network."
+        )) from cause
 
 
 def _platform() -> tuple[str, str]:
@@ -190,7 +237,36 @@ def _platform() -> tuple[str, str]:
         return "darwin/arm64", "macosx_15_0_arm64"
     if (system, machine) == ("Linux", "x86_64"):
         return "linux/x86_64", "manylinux_2_39_x86_64"
-    raise InstallRefused("unsupported_platform", "platform", f"{system}/{machine}")
+    raise InstallRefused("unsupported_platform", "platform", (
+        f"Synth Code runs on Apple silicon Macs and x86-64 Linux. This computer is {system}/{machine}."
+    ))
+
+
+# The systems the wheels are built for: macosx_15_0 (Darwin 24) and manylinux_2_39.
+DARWIN_MIN = 24
+GLIBC_MIN = (2, 39)
+
+
+def _check_system(system: str, kernel: str, libc: str | None) -> None:
+    """Refuse a system that is too old before anything is downloaded."""
+    if system == "Darwin":
+        if int(kernel.split(".")[0]) < DARWIN_MIN:
+            raise InstallRefused("macos_too_old", "platform", "Synth Code needs macOS 15 or later.")
+        return
+    found = re.fullmatch(r"glibc (\d+)\.(\d+).*", libc or "")
+    if found is None:
+        raise InstallRefused("glibc_missing", "platform", "Synth Code needs a Linux with glibc, such as Ubuntu 24.04. This one uses another C library.")
+    if (int(found[1]), int(found[2])) < GLIBC_MIN:
+        raise InstallRefused("glibc_too_old", "platform", f"Synth Code needs glibc 2.39 or later, as in Ubuntu 24.04. This computer has {libc}.")
+
+
+def _libc() -> str | None:
+    if "CS_GNU_LIBC_VERSION" not in os.confstr_names:
+        return None
+    try:
+        return os.confstr("CS_GNU_LIBC_VERSION")
+    except (OSError, ValueError):  # musl knows the name and has no value for it.
+        return None
 
 
 @dataclass(frozen=True)
@@ -217,8 +293,6 @@ class Release:
     filename: str
     wheel_sha256: str
     runtime_sha256: str
-    changelog: str
-    glyph: GlyphRelease | None = None
 
     @classmethod
     def select(
@@ -228,35 +302,24 @@ class Release:
         if version is None:
             version = index.get("latest_nightly") if channel is ReleaseChannel.NIGHTLY else index["latest"]
             if version is None:
-                raise InstallRefused("release_unavailable", "resolve", "No nightly release is available")
+                raise InstallRefused("release_unavailable", "resolve", "There is no nightly release now.")
         if not VERSION.fullmatch(version):
-            raise InstallRefused("release_version_invalid", "resolve", "Specify a release version (for example X.Y.Z)")
+            raise InstallRefused("release_version_invalid", "resolve", "Specify a release version such as 0.0.7.")
         try:
             entry = index["versions"][version]
             artifact = entry["platforms"][target]
             if not isinstance(artifact, dict):
                 raise TypeError
         except (KeyError, TypeError) as cause:
-            raise InstallRefused("release_unavailable", "resolve", f"v{version} for {target}") from cause
+            raise InstallRefused("release_unavailable", "resolve", f"There is no v{version} for {target}. Releases: {REPOSITORY_URL}/releases") from cause
         filename = f"synth_code-{version}-py3-none-{tag}.whl"
         wheel_hash, runtime_hash = artifact.get("wheel_sha256"), artifact.get("runtime_sha256")
-        changelog = entry.get("changelog", "")
         if (
             artifact.get("wheel") != filename
             or not all(isinstance(digest, str) and SHA256.fullmatch(digest) for digest in (wheel_hash, runtime_hash))
-            or not isinstance(changelog, str)
         ):
-            raise InstallRefused("release_index_invalid", "resolve", f"Invalid artifact record for v{version} on {target}")
-        changelog = _changelog(changelog)
-        glyph = GlyphRelease.select(artifact["glyph"], target) if "glyph" in artifact else None
-        return cls(version, target, filename, wheel_hash, runtime_hash, changelog, glyph)
-
-
-def _changelog(text: str) -> str:
-    """Printable release notes; past the cap a counted row says how much was left out."""
-    shown = "".join(char for char in text[:CHANGELOG_CHARS_MAX] if char.isprintable() or char == "\n")
-    omitted = len(text) - CHANGELOG_CHARS_MAX
-    return shown if omitted <= 0 else f"{shown}\n… {omitted} more characters in the release notes"
+            raise InstallRefused("release_index_invalid", "resolve", f"The release list has a faulty entry for v{version}. Try again later.")
+        return cls(version, target, filename, wheel_hash, runtime_hash)
 
 
 def _digest(stream) -> str:
@@ -280,121 +343,111 @@ def _download(release: Release, directory: Path, screen: Screen | None = None) -
                         screen.download_progress(percentage)
                         previous = percentage
                 screen.download_progress(100)
+            received = destination.tell()
+        if length.isascii() and length.isdigit() and received != int(length):
+            raise InstallRefused("download_incomplete", "download", (
+                f"The download stopped after {received} of {length} bytes. Check the network connection and try again."
+            ))
         with wheel.open("rb") as stream:
             if _digest(stream) != release.wheel_sha256:
-                raise InstallRefused("wheel_checksum_mismatch", "verify", "The wheel differs from the release manifest")
+                raise InstallRefused("wheel_checksum_mismatch", "verify", (
+                    f"The downloaded file is not v{release.version} as listed. A proxy on this network can change a download. "
+                    "Try again from another network."
+                ))
+    except OSError as cause:
+        if cause.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise write_refusal("download", cause) from cause
+        raise _unreached("download", release.filename, cause) from cause
+    return wheel
+
+
+def _read_wheel(wheel: Path, release: Release) -> bytes:
+    """The dependency lock of a wheel whose publisher is known and whose runtime is the listed one."""
+    try:
         with zipfile.ZipFile(wheel) as archive:
             manifest = json.loads(archive.read(WHEEL_NATIVE + "manifest.json"))
             with archive.open(WHEEL_NATIVE + RUNTIME) as runtime:
                 digest = _digest(runtime)
+            if WHEEL_LOCK not in archive.namelist():
+                raise InstallRefused("release_lock_missing", "verify", (
+                    f"v{release.version} does not list its dependencies' checksums, so this installer cannot check them. "
+                    "Choose v0.0.7 or later."
+                ))
+            with archive.open(WHEEL_LOCK) as member:
+                lock = member.read(WHEEL_LOCK_BYTES_MAX + 1)
+            if len(lock) > WHEEL_LOCK_BYTES_MAX:
+                raise InstallRefused("release_lock_invalid", "verify", f"The dependency list of v{release.version} is too large. {REPORT}")
         if (manifest.get("version"), manifest.get("sha256"), digest) != (
             release.version, release.runtime_sha256, release.runtime_sha256,
         ):
-            raise InstallRefused("runtime_checksum_mismatch", "verify", "The native runtime differs from the release manifest")
+            raise InstallRefused("runtime_checksum_mismatch", "verify", f"The runtime inside v{release.version} is not the listed one. {REPORT}")
     except (zipfile.BadZipFile, ValueError, KeyError, AttributeError) as cause:
-        raise InstallRefused("wheel_manifest_invalid", "verify", "The wheel's native manifest is invalid") from cause
-    except OSError as cause:
-        code = "disk_full" if cause.errno == errno.ENOSPC else "wheel_download_failed"
-        raise InstallRefused(code, "download", "Could not download the release wheel") from cause
-    return wheel
+        raise InstallRefused("wheel_manifest_invalid", "verify", f"v{release.version} could not be read. {REPORT}") from cause
+    return lock
 
 
-def _run_uv(uv: str, arguments: list[str], *, env: dict | None = None) -> str:
-    environment = dict(os.environ if env is None else env)
-    for key in tuple(environment):
-        if key.startswith(("UV_INDEX", "UV_EXTRA_INDEX", "UV_DEFAULT_INDEX")) or key in (
-            "UV_FIND_LINKS", "UV_KEYRING_PROVIDER", "UV_NO_INDEX",
-        ):
-            del environment[key]
+# Settings of the user's own uv that would change what is installed.
+UV_SETTINGS_IGNORED = (
+    "UV_INDEX", "UV_EXTRA_INDEX", "UV_DEFAULT_INDEX", "UV_FIND_LINKS", "UV_KEYRING_PROVIDER", "UV_NO_INDEX",
+    "UV_CONSTRAINT", "UV_OVERRIDE", "UV_EXCLUDE", "UV_INSECURE_HOST", "UV_NO_BINARY",
+)
+_CHANGED_DEPENDENCY = (
+    "A dependency is not the file this release was built with. A proxy on this network can change a download. "
+    "Try again from another network."
+)
+# What uv prints for each cause, checked against uv 0.13.4 by tests/test_installer_trust.py.
+UV_CAUSES = (
+    ("No space left on device", "disk_full", "The disk is full. Free 1 GB and try again."),
+    ("Hash mismatch for", "dependency_checksum_mismatch", _CHANGED_DEPENDENCY),
+    # uv unpacks while it hashes, so a changed archive can stop it first. A dropped connection never says this.
+    ("Failed to extract archive", "dependency_checksum_mismatch", _CHANGED_DEPENDENCY),
+    ("invalid peer certificate", "dependency_connection_untrusted", (
+        "The connection for a dependency is not trusted. Check this computer's date and time, or use another network."
+    )),
+    ("Failed to fetch:", "dependency_download_failed", "A dependency could not be downloaded. Check the network connection and try again."),
+    ("Failed to download", "dependency_download_failed", "A dependency could not be downloaded. Check the network connection and try again."),
+)
+
+
+def _run_uv(uv: str, arguments: Sequence[str], *, holds: tuple[int, ...] = ()) -> str:
+    """Run uv. It shares the descriptors in `holds`: an install lock then lasts until uv ends, even without its parent."""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith(UV_SETTINGS_IGNORED)
+    }
     environment.update(NETRC=os.devnull, UV_KEYRING_PROVIDER="disabled")
     try:
         result = subprocess.run(
             [uv, "--no-config", *arguments], env=environment, capture_output=True, text=True,
-            stdin=subprocess.DEVNULL, check=False,
+            stdin=subprocess.DEVNULL, check=False, pass_fds=holds,
         )
     except OSError as cause:
-        raise InstallRefused("uv_unavailable", "uv", "Could not start uv") from cause
+        raise InstallRefused("uv_unavailable", "uv", f"{uv} does not start: {cause.strerror}. Install uv again and retry.") from cause
     if result.returncode:
         # uv reports an error when the current shell lacks the path but its
         # startup file already contains the correct edit.
-        if arguments == ["tool", "update-shell"] and "configuration files are already up-to-date" in result.stderr:
+        if list(arguments) == ["tool", "update-shell"] and "configuration files are already up-to-date" in result.stderr:
             return ""
-        code = "disk_full" if "No space left on device" in result.stderr else "uv_command_failed"
-        raise InstallRefused(code, "uv", f"uv {' '.join(arguments[:2])} exited {result.returncode}")
+        said = " ".join(result.stderr.split())[-UV_CAUSE_CHARS_MAX:]
+        for words, code, reason in UV_CAUSES:
+            if words in result.stderr:
+                raise InstallRefused(code, "uv", reason)
+        raise InstallRefused("uv_command_failed", "uv", f"uv {' '.join(arguments[:2])} stopped with code {result.returncode}: {said}")
     return result.stdout.strip()
+
+
+RunUv = Callable[[Sequence[str]], str]
 
 
 def _uv() -> str:
     uv = shutil.which("uv")
     if uv is None:
-        raise InstallRefused("uv_unavailable", "uv", "Install uv and retry")
+        raise InstallRefused("uv_unavailable", "uv", "uv is not on PATH. Install it from https://docs.astral.sh/uv/ and try again.")
     return uv
-
-
-def _activate(link: Path, destination: Path) -> None:
-    temporary = link.with_name(f".{link.name}.{uuid4().hex}")
-    temporary.symlink_to(destination)
-    try:
-        os.replace(temporary, link)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-@contextmanager
-def _lock(root: Path, *, exclusive: bool):
-    lock_path = root / "install.lock"
-    try:
-        if exclusive or not lock_path.exists():
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            open_mode = "a"
-        else:
-            open_mode = "r"
-        descriptor = lock_path.open(open_mode)
-    except OSError as cause:
-        if isinstance(cause, PermissionError) or cause.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
-            raise InstallRefused(
-                "install_lock_unavailable",
-                "lock",
-                f"Cannot access install lock {lock_path}: {cause.strerror or cause}",
-            ) from cause
-        raise
-    with descriptor:
-        try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
-        except BlockingIOError as cause:
-            raise InstallRefused("install_in_use", "lock", "A Synth Code command is active") from cause
-        except OSError as cause:
-            if isinstance(cause, PermissionError) or cause.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
-                raise InstallRefused(
-                    "install_lock_unavailable",
-                    "lock",
-                    f"Cannot lock {lock_path}: {cause.strerror or cause}",
-                ) from cause
-            raise
-        yield
 
 
 def command_guard():
     root = _root()
-    return _lock(root, exclusive=False) if (root / "current").is_symlink() else nullcontext()
-
-
-def _previous(root: Path, bin_dir: Path) -> Path | None:
-    if (root / "current").is_symlink():
-        return (root / "current").resolve(strict=True)
-    # Adopt a plain uv installation without modifying its environment.
-    if not (bin_dir / PACKAGE).exists():
-        return None
-    previous = root / "versions" / f"legacy-{uuid4().hex}"
-    previous_bin = previous / "bin"
-    previous_bin.mkdir(parents=True)
-    for name in ENTRYPOINTS:
-        launcher = bin_dir / name
-        if not launcher.is_symlink() or not launcher.exists():
-            raise InstallRefused("install_conflict", "activate", f"Cannot safely adopt {name}")
-        (previous_bin / name).symlink_to(launcher.resolve(strict=True))
-    return previous
+    return lock(root, exclusive=False) if (root / "current").is_symlink() else nullcontext()
 
 
 def _verify_installed(generation: Path, release: Release) -> None:
@@ -411,176 +464,129 @@ def _verify_installed(generation: Path, release: Release) -> None:
     except ValueError:
         identity = None
     if probe.returncode or identity != [release.version, release.runtime_sha256]:
-        raise InstallRefused("installed_runtime_invalid", "verify", "The staged runtime failed verification")
-    _verify_launcher(launcher)
+        raise InstallRefused("installed_runtime_invalid", "verify", f"v{release.version} does not start on this computer. {REPORT}")
+    verify_launcher(launcher)
 
 
-def _verify_launcher(launcher: Path) -> None:
-    probe = subprocess.run(
-        [launcher, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
-    )
-    if probe.returncode:
-        raise InstallRefused("launcher_unavailable", "verify", "The selected launcher failed its version smoke test")
-
-
-def _publish_links(root: Path, bin_dir: Path, previous: Path | None, generation: Path) -> None:
-    current = root / "current"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    for name in ENTRYPOINTS:
-        link = bin_dir / name
-        destination = current / "bin" / name
-        if link.is_symlink() and link.readlink() == destination:
-            continue
-        if os.path.lexists(link) and (
-            previous is None or not link.is_symlink()
-            or link.resolve() != (previous / "bin" / name).resolve()
-        ):
-            raise InstallRefused("install_conflict", "activate", f"An unrelated {name} occupies the uv tool bin")
-    # In a migration, the stable links still run the previous wheel until the final swap.
-    if previous is not None and not current.is_symlink():
-        _activate(current, previous)
-    if previous is None:
-        _activate(current, generation)
-    for name in ENTRYPOINTS:
-        link = bin_dir / name
-        destination = current / "bin" / name
-        if not link.is_symlink() or link.readlink() != destination:
-            _activate(link, destination)
-    if previous is not None:
-        _activate(current, generation)
-
-
-def _index_wheel(root: Path, name: str, wheel: Path, digest: str) -> None:
-    package = root / name
-    package.mkdir(parents=True)
-    (package / wheel.name).symlink_to(wheel)
-    (package / "index.html").write_text(
-        f'<a href="{wheel.name}#sha256={digest}">{wheel.name}</a>\n', encoding="utf-8",
-    )
-
-
-
-def _local_index(root: Path, wheel: Path, release: Release) -> str:
-    _index_wheel(root, PACKAGE, wheel, release.wheel_sha256)
-    if release.glyph is not None:
-        glyph = release.glyph
-        companion = root.parent / glyph.filename
-        try:
-            if not companion.exists():
-                with _fetch(_release_url(glyph.filename)) as response, companion.open("xb") as destination:
-                    shutil.copyfileobj(response, destination, length=128 * 1024)
-            with companion.open("rb") as stream:
-                if _digest(stream) != glyph.sha256:
-                    raise InstallRefused("glyph_checksum_mismatch", "verify", "The Glyph wheel differs from the release manifest")
-        except OSError as cause:
-            code = "disk_full" if cause.errno == errno.ENOSPC else "glyph_download_failed"
-            raise InstallRefused(code, "download", "Could not download the Glyph wheel") from cause
-        _index_wheel(root, "synth-glyph", companion, glyph.sha256)
-    return root.as_uri()
-
-
-def _stage(
-    uv: str, release: Release, generation: Path, screen: Screen, *,
-    previous: Path | None, previous_release: Release | None,
-) -> None:
+def _stage(run_uv: RunUv, release: Release, generation: Path, screen: Screen, *, package_index: PackageIndex) -> None:
     screen.progress(f"Downloading v{release.version} ({release.platform})")
     wheel = _download(release, generation, screen)
-    screen.progress("Verified release checksums", done=True)
-    environment = dict(os.environ, UV_TOOL_DIR=str(generation / "tools"),
-                       UV_TOOL_BIN_DIR=str(generation / "bin"))
-    index = _local_index(generation / "index", wheel, release)
-    options = [
-        "--python", ">=3.11", "--no-build", "--compile-bytecode",
-        "--default-index", "https://pypi.org/simple", "--index", index,
-    ]
-    pinned = f"{PACKAGE}=={release.version}"
-    if previous is None or previous_release is None:
-        _run_uv(uv, ["tool", "install", *options, pinned], env=environment)
-    else:
-        old_wheel = previous / previous_release.filename
-        if not old_wheel.is_file():
-            old_wheel = _download(previous_release, generation)
-        else:
-            with old_wheel.open("rb") as stream:
-                if _digest(stream) != previous_release.wheel_sha256:
-                    raise InstallRefused("wheel_checksum_mismatch", "verify", "The retained previous wheel differs from the release manifest")
-        old_index = _local_index(generation / "previous-index", old_wheel, previous_release)
-        # uv persists install requirements and will not upgrade past an old pin.
-        # This single-package index contains only the verified previous wheel.
-        _run_uv(uv, ["tool", "install", "--python", ">=3.11", "--no-build",
-                     "--default-index", "https://pypi.org/simple", "--index", old_index, PACKAGE], env=environment)
-        _verify_installed(generation, previous_release)
-        _run_uv(uv, ["tool", "upgrade", *options, pinned], env=environment)
-        screen.progress("Upgraded staged uv tool", done=True)
+    with tempfile.TemporaryDirectory(prefix="check-", dir=generation) as scratch:
+        check_publisher(
+            WheelIdentity(release.version, release.filename, release.wheel_sha256),
+            NIGHTLY_PUBLISHER if NIGHTLY_VERSION.fullmatch(release.version) else STABLE_PUBLISHER,
+            index=package_index, run_uv=run_uv, scratch=Path(scratch),
+        )
+    screen.progress("Published by the Synth Code release workflow", done=True)
+    lock = generation / "requirements.lock"
+    own = f"{PACKAGE} @ {wheel.as_uri()} --hash=sha256:{release.wheel_sha256}\n"
+    lock.write_bytes(_read_wheel(wheel, release) + own.encode())
+    environment = generation / "tools" / PACKAGE
+    locked_environment(run_uv, environment, lock, package_index)
+    launchers = generation / "bin"
+    launchers.mkdir()
+    for name in ENTRYPOINTS:
+        (launchers / name).symlink_to(environment / "bin" / name)
+    screen.progress("Installed dependencies with matching checksums", done=True)
     _verify_installed(generation, release)
     screen.progress("Verified installed runtime", done=True)
 
 
-def _installed_version(launcher: Path) -> str:
-    probe = subprocess.run(
-        [launcher, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
-    )
-    match = re.fullmatch(r"Synth Code (\S+) · (?:stable|nightly|beta)\n?", probe.stdout)
-    if probe.returncode or match is None or not VERSION.fullmatch(match[1]):
-        raise InstallRefused("launcher_unavailable", "verify", "The existing launcher did not report its version")
-    return match[1]
+def _refuse_older(offered: str, installed: str | None, channel: ReleaseChannel) -> None:
+    """The release site may offer something newer; going back takes a version the user names."""
+    floors = [version for version in (installed, INSTALLER_RELEASE if channel is ReleaseChannel.STABLE else None) if version]
+    if not floors:
+        return
+    newest = max(floors, key=_version_key)
+    if _version_key(offered) < _version_key(newest):
+        held = "installed" if newest == installed else "installer's own"
+        raise InstallRefused("release_downgrade_refused", "resolve", (
+            f"The release site offers v{offered}, older than the {held} v{newest}. "
+            f"To choose the older release, name it: --version {offered}."
+        ))
+
+
+@dataclass
+class _Attempt:
+    in_place: str | None = None
+
+
+@contextmanager
+def _refusing(root: Path, bin_dir: Path) -> Iterator[_Attempt]:
+    """Whatever stops an install becomes one refusal that ends with what the user still has."""
+    attempt = _Attempt()
+    try:
+        with stop_signals_raise():
+            yield attempt
+    except (InstallRefused, OSError, KeyboardInterrupt) as cause:
+        match cause:
+            case InstallRefused():
+                refusal = cause
+            case OSError():
+                refusal = write_refusal("filesystem", cause)
+            case _:
+                refusal = InstallRefused("install_interrupted", "interrupt", "Stopped. Run the same command to try again.")
+        kept = f"Synth Code {attempt.in_place} is installed." if attempt.in_place else outcome(root, bin_dir)
+        raise InstallRefused(refusal.code, refusal.stage, f"{refusal} {kept}") from cause
 
 
 def install_release(
     version: str | None, *, state: Path | None = None, workspace: Path | None = None,
     expected_previous: Path | None = None, channel: ReleaseChannel = ReleaseChannel.STABLE,
+    package_index: PackageIndex = PYPI,
 ) -> None:
     _platform()
+    _check_system(platform.system(), platform.release(), _libc())
     screen = Screen.stdout()
     uv = _uv()
-    if state is not None:
-        _check_workspaces(state)
-    index = _index()
-    release = Release.select(index, version, channel=channel)
-    root = _root()
-    bin_dir = Path(_run_uv(uv, ["tool", "dir", "--bin"]))
-    with _lock(root, exclusive=True):
-        if expected_previous is not None and (root / "current").resolve() != expected_previous:
-            raise InstallRefused("update_release_changed", "activate", "The managed release changed while awaiting consent")
-        previous = _previous(root, bin_dir)
-        installed = _installed_version(previous / "bin" / PACKAGE) if previous is not None else None
-        if installed == release.version:
-            if (root / "current").is_symlink():
-                _publish_links(root, bin_dir, previous, previous)
-            screen.line(f"Synth Code {installed} is current")
-            return
-        previous_release = Release.select(index, installed) if installed in index["versions"] else None
-        screen.heading(release.version, f"· updating from v{installed}" if installed else "· install")
-        if installed and release.changelog:
-            screen.line(release.changelog)
-        versions = root / "versions"
-        versions.mkdir(exist_ok=True)
-        generation = Path(tempfile.mkdtemp(prefix=f"{release.version}-", dir=versions))
-        try:
-            _stage(uv, release, generation, screen, previous=previous, previous_release=previous_release)
-            if previous is not None:
-                (generation / "previous").symlink_to(previous)
-            with _quiet_workspaces(state, workspace):
-                _publish_links(root, bin_dir, previous, generation)
-        except BaseException:
-            if (root / "current").resolve() != generation:
-                shutil.rmtree(generation)
-            raise
+    root, bin_dir = _root(), Path(_run_uv(uv, ["tool", "dir", "--bin"]))
+    with _refusing(root, bin_dir) as attempt:
+        if state is not None:
+            _check_workspaces(state)
+        release = Release.select(_index(), version, channel=channel)
+        with lock(root, exclusive=True) as held:
+            current = root / "current"
+            if expected_previous is not None and current.resolve() != expected_previous:
+                raise InstallRefused("update_release_changed", "activate", "Another update finished first. Open Synth Code again.")
+            sweep(root, bin_dir)
+            installed = installed_release(root, bin_dir)
+            running = installed.version if installed is not None else None
+            if running == release.version:
+                if current.is_symlink():
+                    take_over(root, bin_dir, current.resolve(), installed)
+                screen.line(f"Synth Code {running} is current")
+                return
+            if version is None:
+                _refuse_older(release.version, running, channel)
+            screen.heading(release.version, f"· updating from v{running}" if running else "· install")
+            screen.line(f"Release notes: {REPOSITORY_URL}/releases/tag/synth-code-v{release.version}")
+            if installed is not None and running is None:
+                screen.line("The installed Synth Code does not start. This install replaces it.")
+            generation = prepare(root, release.version)
+            try:
+                _stage(partial(_run_uv, uv, holds=(held.fileno(),)), release, generation, screen, package_index=package_index)
+                with _quiet_workspaces(state, workspace):
+                    take_over(root, bin_dir, generation, installed)
+                    attempt.in_place = release.version
+            except BaseException:
+                withdraw(root, bin_dir, generation)
+                raise
     screen.progress(f"Installed v{release.version}", done=True)
 
 
 def rollback_release(state: Path, workspace: Path) -> None:
     root = _root()
-    with _lock(root, exclusive=True):
-        previous = root / "current" / "previous"
+    current = root / "current"
+    with _refusing(root, current / "bin"), lock(root, exclusive=True):
+        previous = current / "previous"
         if not previous.is_symlink() or not previous.exists():
-            raise InstallRefused("rollback_unavailable", "rollback", "No previous installation is available")
+            raise InstallRefused("rollback_unavailable", "rollback", (
+                "There is no earlier version to go back to. To choose one, name it: synth-code update --version X.Y.Z."
+            ))
         target = previous.resolve(strict=True)
-        _verify_launcher(target / "bin" / PACKAGE)
+        verify_launcher(target / "bin" / PACKAGE)
         with _quiet_workspaces(state, workspace, rollback=True):
-            _activate(root / "current", target)
+            activate(current, target)
     Screen.stdout().progress("Restored previous release", done=True)
 
 
@@ -609,7 +615,7 @@ def _busy(database: sqlite3.Connection) -> None:
         if database.execute(
             f"SELECT 1 FROM {table} WHERE phase IN ({placeholders}) LIMIT 1", values,
         ).fetchone() is not None:
-            raise InstallRefused(code, "quiesce", "Finish the active workspace operation before updating")
+            raise InstallRefused(code, "quiesce", "Synth Code is working or waiting for your approval. Finish or stop that, then update.")
 
 
 def _check_workspaces(explicit: Path | None) -> None:
@@ -626,11 +632,19 @@ def _check_workspaces(explicit: Path | None) -> None:
         raise InstallRefused("workspace_quiesce_failed", "quiesce", "Could not inspect workspace activity") from cause
 
 
+def _connect_runtime(connection: socket.socket, state: Path) -> None:
+    """Connect through a short name, because a socket address holds only 104 bytes on macOS."""
+    with tempfile.TemporaryDirectory(prefix="synth-", dir="/tmp") as folder:
+        short = Path(folder) / "s"
+        short.symlink_to(state)
+        connection.connect(os.fspath(short / "agent.sock"))
+
+
 def _stop_daemon(state: Path, target: Path) -> None:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(DAEMON_SOCKET_TIMEOUT_SECONDS)
         try:
-            connection.connect(os.fspath(state / "agent.sock"))
+            _connect_runtime(connection, state)
         except (FileNotFoundError, ConnectionRefusedError):
             return
         # Authenticate the local runtime before signaling its kernel-reported peer.
@@ -723,7 +737,7 @@ def _try_consent(prompt: str, *, yes: bool) -> bool:
         return False
 
 
-def bootstrap() -> None:
+def bootstrap(package_index: PackageIndex = PYPI) -> None:
     parser = argparse.ArgumentParser(description="Install Synth Code")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--no-modify-path", action="store_true")
@@ -732,9 +746,9 @@ def bootstrap() -> None:
     release.add_argument("--channel", type=ReleaseChannel, choices=list(ReleaseChannel))
     args = parser.parse_args()
     if args.channel is None:
-        install_release(args.version)
+        install_release(args.version, package_index=package_index)
     else:
-        install_release(None, channel=args.channel)
+        install_release(None, channel=args.channel, package_index=package_index)
     uv = _uv()
     bin_dir = _run_uv(uv, ["tool", "dir", "--bin"])
     if bin_dir not in os.get_exec_path():
@@ -778,6 +792,11 @@ def _cached_notice(cache: Path) -> dict:
     return {}
 
 
+def _check_due(notice: dict, now: float) -> bool:
+    """A check dated in the future came from a wrong clock and does not count."""
+    return not 0 <= now - notice.get("checked", 0) < DAY_SECONDS
+
+
 def _write_notice(cache: Path, notice: dict) -> None:
     with tempfile.NamedTemporaryFile(mode="w", dir=cache, delete=False) as stream:
         temporary = Path(stream.name)
@@ -798,7 +817,7 @@ def _refresh_notice() -> None:
             return
         notice = _cached_notice(cache)
         checked = time.time()
-        if checked - notice.get("checked", 0) < DAY_SECONDS:
+        if not _check_due(notice, checked):
             return
         notice["checked"] = checked
         _write_notice(cache, notice)  # Reserve the day even if the process is interrupted.
@@ -819,7 +838,7 @@ def _available_release(version: str, *, offline: bool) -> str | None:
         if offline or config.get("offline") or not config.get("update_notice", True):
             return None
         notice = _cached_notice(_cache())
-        if time.time() - notice.get("checked", 0) >= DAY_SECONDS:
+        if _check_due(notice, time.time()):
             subprocess.Popen(
                 [sys.executable, "-I", __file__, "--refresh-notice"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -872,7 +891,8 @@ def startup(
         if VERSION.fullmatch(version):
             with (cache / f"splash-{version}").open("x"):
                 pass
-            screen.heading(version, "loading…")
+            # These lines are what the terminal shows again after /exit: they must be true then too.
+            screen.heading(version, "")
     except OSError:
         pass
     latest = _available_release(version, offline=offline)
@@ -900,54 +920,45 @@ def startup(
         print_refusal(refusal)
         if refusal.code != "update_release_changed":
             return None
-    except OSError as error:
-        code = "disk_full" if error.errno == errno.ENOSPC else "install_io_failed"
-        print_refusal(InstallRefused(code, "filesystem", "Could not write the managed installation"))
-        return None
-    except subprocess.TimeoutExpired:
-        print_refusal(InstallRefused("install_probe_timeout", "verify", "The staged launcher did not respond"))
-        return None
     return launcher
 
 
 def update(
     *, version: str | None, rollback: bool, state: Path, workspace: Path, offline: bool,
     installed_version: str | None = None, channel: ReleaseChannel | None = None,
+    package_index: PackageIndex = PYPI,
 ) -> None:
-    try:
-        if rollback:
-            rollback_release(state, workspace)
-        elif offline or _config().get("offline"):
-            raise InstallRefused("update_offline", "resolve", "Release downloads are disabled in offline mode")
-        else:
-            if version is None and channel is None and installed_version and NIGHTLY_VERSION.fullmatch(installed_version):
-                index = _index()
-                candidates = (index["latest"], index.get("latest_nightly"))
-                version = max((item for item in candidates if item), key=_version_key)
-                if _version_key(version) <= _version_key(installed_version):
-                    Screen.stdout().line(f"Synth Code {installed_version} is current")
-                    return
-            if channel is None:
-                install_release(version, state=state, workspace=workspace)
-            else:
-                install_release(version, state=state, workspace=workspace, channel=channel)
-    except OSError as cause:
-        code = "disk_full" if cause.errno == errno.ENOSPC else "install_io_failed"
-        raise InstallRefused(code, "filesystem", "Could not write the managed installation") from cause
-    except subprocess.TimeoutExpired as cause:
-        raise InstallRefused("install_probe_timeout", "verify", "The staged launcher did not respond") from cause
+    if rollback:
+        rollback_release(state, workspace)
+        return
+    if offline or _config().get("offline"):
+        raise InstallRefused("update_offline", "resolve", "Offline mode is on, so nothing was downloaded or changed.")
+    if version is None and channel is None and installed_version and NIGHTLY_VERSION.fullmatch(installed_version):
+        index = _index()
+        candidates = (index["latest"], index.get("latest_nightly"))
+        version = max((item for item in candidates if item), key=_version_key)
+        if _version_key(version) <= _version_key(installed_version):
+            Screen.stdout().line(f"Synth Code {installed_version} is current")
+            return
+    install_release(
+        version, state=state, workspace=workspace, channel=channel or ReleaseChannel.STABLE, package_index=package_index,
+    )
 
 
-if __name__ == "__main__":
+def main(package_index: PackageIndex = PYPI) -> int:
     try:
         if sys.argv[1:] == ["--refresh-notice"]:
             _refresh_notice()
         else:
-            bootstrap()
+            bootstrap(package_index)
     except InstallRefused as refusal:
         print_refusal(refusal)
-        raise SystemExit(2) from refusal
+        return 2
     except OSError as cause:
-        code = "disk_full" if cause.errno == errno.ENOSPC else "install_io_failed"
-        print_refusal(InstallRefused(code, "filesystem", "Could not write the managed installation"))
-        raise SystemExit(2) from cause
+        print_refusal(write_refusal("filesystem", cause))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

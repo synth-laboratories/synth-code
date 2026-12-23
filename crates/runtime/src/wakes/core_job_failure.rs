@@ -108,6 +108,18 @@ fn wake_queued(tx: &Transaction<'_>, run: &str) -> Result<bool> {
     )?)
 }
 
+/// Whether Core's turns have read every failure that it was told.
+pub(crate) fn all_read(tx: &Transaction<'_>, run: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        &format!(
+            "SELECT count(*)>0 AND count(*)=count(i.consumed) FROM inbox i JOIN events e ON e.run=i.run AND e.seq=i.seq
+             WHERE i.run=?1 AND i.recipient=?2 AND e.kind IN ({FAILURE_KINDS})"
+        ),
+        params![run, ROLE],
+        |row| row.get(0),
+    )?)
+}
+
 /// In a Core step's request transaction, after its inbox drain is consumed by `requested_seq`:
 /// when that step delivered a failure notice and none is still pending, the open turn has seen
 /// every failure, so the queued Core failure wake is superseded instead of starting a turn.

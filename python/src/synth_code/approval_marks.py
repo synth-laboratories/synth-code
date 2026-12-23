@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import datetime
 from enum import Enum
+from types import MappingProxyType
+from typing import Final, NamedTuple
 
 # `cells.sanitize_text` deletes whole escape sequences, payload included: right for transcript
 # chrome, wrong for an approval preview, where the owner must see every byte that will be written.
@@ -42,3 +46,40 @@ class CardFault(Enum):
     MALFORMED_SOURCE = "malformed_source"
     MALFORMED_PROFILE_DIFF = "malformed_profile_diff"
     MALFORMED_MONITOR_PROBE = "malformed_monitor_probe"
+    MALFORMED_AUTOMATION = "malformed_automation"
+
+
+class FaultWords(NamedTuple):
+    """What a card that cannot be read says: WHAT is wrong with it, and the WAY ON a person has."""
+
+    what: str
+    way_on: str
+
+
+_ASK_AGAIN: Final = "Deny it, then ask the agent again"
+FAULT_WORDS: Final[Mapping[CardFault, FaultWords]] = MappingProxyType({
+    CardFault.UNKNOWN_PHASE: FaultWords("its state is new to this version", "Update Synth Code or deny it"),
+    CardFault.MALFORMED_DIGEST: FaultWords("it cannot be told from another request", _ASK_AGAIN),
+    CardFault.MALFORMED_CONTENT: FaultWords("its new text is missing", _ASK_AGAIN),
+    CardFault.MALFORMED_BEFORE: FaultWords("the text it replaces is missing", _ASK_AGAIN),
+    CardFault.MALFORMED_NAME: FaultWords("its file name is missing", _ASK_AGAIN),
+    CardFault.MALFORMED_SOURCE: FaultWords("what asked for it is missing", _ASK_AGAIN),
+    CardFault.MALFORMED_PROFILE_DIFF: FaultWords("its agent settings are not complete", _ASK_AGAIN),
+    CardFault.MALFORMED_MONITOR_PROBE: FaultWords("its check is not complete", _ASK_AGAIN),
+    CardFault.MALFORMED_AUTOMATION: FaultWords("its automation is not complete", _ASK_AGAIN),
+})
+
+
+def local_clock(at: str | None) -> str:
+    """A journal timestamp as the owner's clock time: `1:40 PM` today, `Dec 18 1:40 PM` before."""
+    if not at:
+        return ""
+    try:
+        moment = datetime.fromisoformat(at)
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        return ""
+    local = moment.astimezone()
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    return clock if local.date() == datetime.now().astimezone().date() else f"{local.strftime('%b %d')} {clock}"

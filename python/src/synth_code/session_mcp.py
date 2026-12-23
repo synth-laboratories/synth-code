@@ -15,9 +15,10 @@ from pydantic import Field
 
 from . import approvals, skills
 from .client import Client, Rejected
-from .edition import BUILD_EDITION, Edition
+from .edition import BUILD_EDITION, Edition, McpApprovals
 from .extension_downloads import DownloadRefused
 from .limits import LIMITS
+from .mcp_answers import AnswerChoice
 from .omission import clip_chars
 from .session import validate_message
 from .visuals_registry import RegistryError
@@ -71,6 +72,12 @@ class GlyphHostBinding:
             or self.max_response_bytes > LIMITS.mcp_run_output_bytes_max
         ):
             raise ValueError(f"max_response_bytes must be between 1 and {LIMITS.mcp_run_output_bytes_max}")
+
+
+# The runtime's tool names for an effect that no tool call of an agent proposed: a client did.
+CLIENT_PROPOSED_TOOLS = frozenset({"owner_edit", "turn_edit"})
+# The wire operations that say yes in a person's place. `deny` and `clear_grants` only take away.
+ANSWERING_OPERATIONS = frozenset({"approve", "resolve_provider_approval"})
 
 
 def _scrub_secret(value: Any, secret: str) -> Any:
@@ -262,6 +269,7 @@ def server(
     glyph_host: GlyphHostBinding | None = None,
     glyph_binding: Callable[[], GlyphHostBinding | None] | None = None,
     build_edition: Edition | None = None,
+    answers: AnswerChoice | None = None,
 ) -> FastMCP:
     active_edition = BUILD_EDITION if build_edition is None else build_edition
     api = FastMCP("Synth Code", log_level="WARNING", instructions=(
@@ -277,7 +285,50 @@ def server(
             # Preserve the daemon's machine-readable refusal in the MCP tool error.
             raise ValueError(json.dumps(error.refusal or error.fault or {"error": str(error)})) from error
 
+    def require_scope(scope: object) -> None:
+        """An approval of everything would also answer what a client asks for next, so only the
+        person gives one. In the public edition that holds for every standing approval."""
+        allowed = {approvals.ApprovalScope.ONCE.value}
+        if active_edition is not Edition.PUBLIC:
+            allowed.add(approvals.ApprovalScope.TOOL.value)
+        if scope not in allowed:
+            raise _refusal_error("approval_grant_unavailable", "mcp", "an MCP client approves one card at a time")
+
+    def choice() -> AnswerChoice:
+        return AnswerChoice.of_person(client.state, client.run, active_edition) if answers is None else answers
+
+    async def require_agents_card(effect: object) -> None:
+        """What a client asked for waits for the person in Synth Code. Otherwise an outside agent
+        could ask through one connection and answer itself through this one."""
+        pending = approvals.read_pending(await run_checked(client.send, "owner_view"))
+        card = next((card for card in pending if card.effect == effect), None)
+        if card is None:
+            raise _refusal_error("approval_not_pending", "mcp", "this request is not among the pending ones")
+        if card.tool is None or card.tool in CLIENT_PROPOSED_TOOLS:
+            raise _refusal_error("approval_person_required", "mcp", "a person answers this request in Synth Code")
+        preview = await run_checked(client.send, "preview", effect=card.effect)
+        fault = approvals.ApprovalCard.from_preview(
+            card.effect, preview, card.tool, card.action, card.turn, card.fault, card.operation).fault
+        if fault is not None:
+            raise _refusal_error(fault.value, "mcp", "this request cannot be read here; it can only be denied")
+
+    async def require_choice() -> None:
+        """Read for each answer, so that turning it off holds from the next one on."""
+        if (await asyncio.to_thread(lambda: choice().answers)).setting is McpApprovals.OFF:
+            raise _refusal_error(
+                "approval_over_mcp_off", "mcp",
+                f"a person answers in Synth Code, or turns this on with: synth-code --run {client.run} mcp approvals on",
+            )
+
+    async def require_may_answer(operation: str, fields: Mapping[str, Any]) -> None:
+        if operation == "approve":
+            require_scope(fields.get("scope", approvals.ApprovalScope.ONCE.value))
+            await require_agents_card(fields.get("effect"))
+        if operation in ANSWERING_OPERATIONS:
+            await require_choice()
+
     async def request(operation: str, /, **fields: Any) -> Any:
+        await require_may_answer(operation, fields)
         return await run_checked(client.send, operation, **fields)
 
     @api.tool(annotations=read)
@@ -331,8 +382,13 @@ def server(
 
     @api.tool(annotations=read)
     async def session_info() -> dict[str, Any]:
-        """Get the bound run, workspace, supported native operations and server identity."""
-        return {"run": client.run, "wire_version": client.version, "server": await request("describe")}
+        """Get the bound run, workspace, supported native operations and server identity.
+
+        ``approvals`` says whether a client may approve what the agent asks for in this run, and
+        how a person changes that.
+        """
+        words = await asyncio.to_thread(lambda: choice().words)
+        return {"run": client.run, "wire_version": client.version, "server": await request("describe"), "approvals": words}
 
     @api.tool(annotations=read)
     async def session_state() -> dict[str, Any]:
@@ -401,24 +457,31 @@ def server(
     async def decide_effect(
         effect: str,
         digest: str,
-        decision: Literal["approve", "deny"],
+        decision: Literal["approve", "deny", "later"],
         scope: Literal["once", "tool", "all"] = "once",
     ) -> dict[str, Any]:
-        """Decide a pending effect against the exact reviewed digest, as the owner terminal does.
+        """Deny a pending effect, or approve one while this run allows that.
+
+        `session_info` shows under ``approvals`` whether it does. A person changes it with
+        `synth-code --run RUN mcp approvals on` or `off`. An effect that an MCP client proposed
+        itself is always answered by a person.
 
         Approve re-checks the digest, records the approval and applies the effect (an effect
-        already approved only retries the apply); deny re-checks and records the denial. A
+        already approved only retries the apply); deny re-checks and records the denial; later
+        leaves an offered pack off without denying it, and no other effect takes it. A
         stale digest or a refused stage comes back as a typed error naming the stage.
 
-        ``scope`` widens an approval for the rest of this runtime process, as the card's `t`
-        and `!` keys do: ``tool`` also approves later cards from the same tool, ``all`` every
-        later card (dangerous). The grant shows in session_state.approval_grants and the event
-        feed; clear_approval_grants ends it. It is refused where auto-approve is unavailable.
+        ``scope`` widens an approval, as the card's `t` and `!` keys do: ``tool`` also approves
+        later cards from the same tool until it expires, where the card's ``standing`` is
+        ``allowed``. The grant shows in session_state.approval_grants and the event feed;
+        clear_approval_grants ends it. ``all`` is the person's alone, and the public edition
+        accepts only ``once`` here.
         """
-        if decision == "deny" and scope != "once":
+        if decision != "approve" and scope != "once":
             raise ValueError(json.dumps({"code": "approval_scope_requires_approve", "scope": scope}))
         try:
             if decision == "approve":
+                await require_may_answer("approve", {"effect": effect, "scope": scope})
                 outcome = await asyncio.to_thread(
                     approvals.approve_with_receipt, client, effect, digest, approvals.ApprovalScope(scope)
                 )
@@ -426,7 +489,8 @@ def server(
                 if outcome.receipt is not None:
                     reply["receipt"] = outcome.receipt.to_dict()
                 return reply
-            result = await asyncio.to_thread(approvals.deny, client, effect, digest)
+            answer = approvals.deny if decision == "deny" else approvals.put_off
+            result = await asyncio.to_thread(answer, client, effect, digest)
             return {"decision": decision, "scope": scope, "result": result}
         except approvals.ApprovalStale as stale:
             raise ValueError(json.dumps({"code": "approval_stale", "effect": effect, "shown": digest,
@@ -467,8 +531,9 @@ def server(
 
     @api.tool()
     async def session_command(operation: str, arguments: dict[str, Any]) -> Any:
-        """Execute a native run command with its wire fields, including steer, cancel, approvals and ui_manage.
-        Inspect session_info for operation names. Native policy, digest and approval checks apply.
+        """Execute a native run command with its wire fields, including steer, cancel and ui_manage.
+        Inspect session_info for operation names. Native policy and digest checks apply, and an approval
+        here needs what decide_effect needs.
         Use session_events for journal replay. Streaming transport handshakes are reserved.
         """
         if operation in {"initialize", "subscribe", "source.subscribe", "watch"}:

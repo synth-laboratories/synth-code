@@ -1,7 +1,7 @@
 """Live Engine v2 daemon event and stream pump for `PushBridgeServer` (`push.v1`).
 
 Bridges a dedicated Engine v2 daemon subscription socket (`agent.sock` / `view.sock`)
-and the durable workspace Temper store into `PushBridgeServer` with bounded coalescing,
+and automation changes into `PushBridgeServer` with bounded coalescing,
 monotonic cursor tracking, bounded reconnect backoff, explicit resync, and clean teardown.
 """
 
@@ -11,25 +11,30 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
+from ..automation_session import READ_ERRORS, TemperSessionController
 from ..history_wire import owner_steer_record
 from ..limits import LIMITS
+from ..plugins_ui.refusals import CHANGE_ERRORS
 from ..transport import CommandCapacity, Connection
 from ..turn_phase import owner_steering
+from ..versioning import HOST_RELEASE
 from .bridge_stream import PushBridgeServer
 from .storage import canonical
-from .temper_follow import NativeTemperFollower
+
+if TYPE_CHECKING:
+    from ..plugins_ui.controller import PluginsUIController
 
 __all__ = ("DaemonPushPump", "DaemonTarget", "PumpConfig", "daemon_target_from_local", "summarize_journal_event", "translate_live_frame")
 
-_CLIENT_VERSION: Final[str] = "0.0.4"
 _CLIENT_CAPABILITIES: Final[tuple[str, ...]] = ("subscribe", "live_frames", "multiplexed_commands")
 _URGENT_EVENT_KINDS: Final[frozenset[str]] = frozenset({
-    "agent.notice", "agent.profile.applied", "approval.refused", "approval.requested", "effect.approved",
-    "effect.denied", "effect.superseded", "effect.approval.refused", "message.completed", "model/updated", "monitor.evidence.revised", "monitor.fired",
-    "panel.fresh", "panel.stale", "panel.updated", "portal.changed", "tool.approval_pending",
+    "agent.notice", "agent.profile.applied", "agent.resumed", "agent.stalled", "approval.refused", "approval.requested", "effect.approved",
+    "effect.denied", "effect.deferred", "effect.superseded", "effect.approval.refused", "message.completed", "model/updated", "monitor.evidence.revised", "monitor.fired",
+    "panel.fresh", "panel.stale", "panel.updated", "portal.changed", "row.set_aside", "tool.approval_pending",
     "input.steer_step_included", "input.steered", "turn.finished", "turn.reserved",
     "turn.steer_refused", "view.changed",
 })
@@ -62,13 +67,13 @@ class PumpConfig:
     max_field_chars: int = 512
     initial_backoff_seconds: float = LIMITS.daemon_connect_retry_seconds
     max_backoff_seconds: float = float(LIMITS.client_reconnect_backoff_max_seconds)
-    temper_poll_seconds: float = LIMITS.live_job_update_interval_seconds
+    list_read_seconds: float = LIMITS.journal_poll_seconds
     hello_timeout_seconds: float = float(LIMITS.client_hello_timeout_seconds)
     subscribe_timeout_seconds: float = float(LIMITS.client_subscribe_timeout_seconds)
     shutdown_join_seconds: float = 3.0
 
     def __post_init__(self) -> None:
-        if self.coalesce_window_seconds < 0 or self.temper_poll_seconds <= 0 or self.shutdown_join_seconds <= 0:
+        if self.coalesce_window_seconds < 0 or self.list_read_seconds <= 0 or self.shutdown_join_seconds <= 0:
             raise ValueError("invalid pump timing bounds")
         if (type(self.max_coalesced_changes) is not int or self.max_coalesced_changes < 1
                 or type(self.max_batch_bytes) is not int or self.max_batch_bytes < 1024
@@ -193,14 +198,15 @@ def _close_attempt(conn: Connection | None, stop_sig: threading.Event | None) ->
 
 
 class DaemonPushPump:
-    """Bounded background pump forwarding live daemon events/streams and Temper store changes."""
+    """Bounded background pump forwarding live daemon events, streams and automation changes."""
 
     def __init__(
         self, server: PushBridgeServer, *, target: DaemonTarget | None = None,
-        temper_controller: Any | None = None, config: PumpConfig | None = None,
+        automations: TemperSessionController | None = None, plugins: PluginsUIController | None = None,
+        config: PumpConfig | None = None,
         connection_factory: Callable[[DaemonTarget], Connection] | None = None,
     ) -> None:
-        self._server, self._target, self._temper_controller = server, target, temper_controller
+        self._server, self._target = server, target
         self._config = config or PumpConfig()
         self._connection_factory = connection_factory or (lambda t: Connection(t.socket_path, t.run, t.viewer, t.version))
         self._cond = threading.Condition()
@@ -212,10 +218,16 @@ class DaemonPushPump:
         self._active_conn: Connection | None = None
         self._attempt_stop: threading.Event | None = None
         self._daemon_thread = self._watch_thread = None
-        self._native_temper_follower: NativeTemperFollower | None = None
-        self._temper_last_stamp: tuple[int, int, int] | None = None
+        # Each list has its own thread: a slow read must not hold back the journal frames or the other list.
+        self._lists: dict[str, Callable[[], object]] = {}
+        if automations is not None:
+            self._lists["automations"] = partial(self._read_automations, automations)
+        if plugins is not None:
+            self._lists["plugins"] = partial(self._read_plugins, plugins)
+        self._list_threads: dict[str, threading.Thread] = {}
+        self.plugin_errors = 0
         self.reconnect_count = self.changes_frames_published = self.events_forwarded = 0
-        self.live_frames_published = self.resyncs_triggered = self.temper_reloads = self.temper_errors = 0
+        self.live_frames_published = self.resyncs_triggered = self.automation_reads = self.automation_errors = 0
         self.last_error: BaseException | None = None
 
     @property
@@ -246,11 +258,15 @@ class DaemonPushPump:
             if self._watch_thread is None or not self._watch_thread.is_alive():
                 self._watch_thread = threading.Thread(target=self._watch_loop, name="bridge-pump-watch", daemon=True)
                 self._watch_thread.start()
+            for name, read in self._lists.items():
+                running = self._list_threads.get(name)
+                if running is None or not running.is_alive():
+                    started = threading.Thread(target=self._list_loop, args=(read,), name=f"bridge-pump-{name}", daemon=True)
+                    self._list_threads[name] = started
+                    started.start()
             if self._target is not None and (self._daemon_thread is None or not self._daemon_thread.is_alive()):
                 self._daemon_thread = threading.Thread(target=self._daemon_loop, name="bridge-daemon-pump", daemon=True)
                 self._daemon_thread.start()
-            if self._native_temper_follower is None:
-                self._start_native_temper_locked()
             self._cond.notify_all()
         _close_attempt(old_conn, old_stop)
 
@@ -262,40 +278,15 @@ class DaemonPushPump:
             self._generation += 1
             conn, self._active_conn = self._active_conn, None
             stop_sig, self._attempt_stop = self._attempt_stop, None
-            follower, self._native_temper_follower = self._native_temper_follower, None
-            threads = (self._daemon_thread, self._watch_thread)
+            threads = (self._daemon_thread, self._watch_thread, *self._list_threads.values())
             self._daemon_thread = self._watch_thread = None
+            self._list_threads = {}
             self._cond.notify_all()
         _close_attempt(conn, stop_sig)
-        if follower is not None:
-            try:
-                follower.close()
-            except RuntimeError as error:
-                self.last_error = error
         current, deadline = threading.current_thread(), time.monotonic() + self._config.shutdown_join_seconds
         for thread in threads:
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=max(0.05, deadline - time.monotonic()))
-
-    def _start_native_temper_locked(self) -> None:
-        target, controller = self._target, self._temper_controller
-        if (
-            target is None or target.viewer is not None or target.version != 2
-            or not callable(getattr(controller, "active_native_stream_ids", None))
-        ):
-            return
-        try:
-            self._native_temper_follower = NativeTemperFollower(
-                controller, target.state, target.run, enabled=self._native_temper_enabled,
-                interval_seconds=self._config.temper_poll_seconds,
-            ).start()
-        except (OSError, ValueError) as error:
-            self.temper_errors += 1
-            self.last_error = error
-
-    def _native_temper_enabled(self) -> bool:
-        with self._cond:
-            return self._subscribed and not self._closed and not self._resync_paused
 
     def _active_gen_locked(self, gen: int) -> bool:
         return not self._closed and self._subscribed and self._generation == gen and not self._resync_paused
@@ -370,7 +361,7 @@ class DaemonPushPump:
                 delay = min(delay * 2.0, self._config.max_backoff_seconds)
 
     def _handshake_and_subscribe(self, conn: Connection, after: int) -> None:
-        hello = conn.request("initialize", {"client_version": _CLIENT_VERSION, "capabilities": list(_CLIENT_CAPABILITIES)}, timeout=self._config.hello_timeout_seconds)
+        hello = conn.request("initialize", {"client_version": HOST_RELEASE, "capabilities": list(_CLIENT_CAPABILITIES)}, timeout=self._config.hello_timeout_seconds)
         meta = hello.get("result") if isinstance(hello, Mapping) and hello.get("ok") is True else None
         if not isinstance(meta, Mapping) or meta.get("schema") != 2 or "subscribe" not in (meta.get("capabilities") or ()):
             raise ConnectionError("daemon_v2_subscribe_unsupported")
@@ -444,7 +435,6 @@ class DaemonPushPump:
             return True
 
     def _watch_loop(self) -> None:
-        next_temper_at = time.monotonic() + self._config.temper_poll_seconds
         while True:
             with self._cond:
                 if self._closed or not self._subscribed:
@@ -454,35 +444,33 @@ class DaemonPushPump:
                 if flush_at is not None and now >= flush_at:
                     self._flush_pending_locked()
                     flush_at, now = None, time.monotonic()
-                deadlines = [d for d in (flush_at, next_temper_at if self._temper_controller is not None else None) if d is not None]
-                if not deadlines:
-                    self._cond.wait()
-                    continue
-                if (wait_s := min(deadlines) - now) > 0:
-                    self._cond.wait(timeout=wait_s)
-                    continue
-            if self._temper_controller is not None and time.monotonic() >= next_temper_at:
-                self._poll_temper_store()
-                next_temper_at = time.monotonic() + self._config.temper_poll_seconds
+                self._cond.wait(timeout=None if flush_at is None else flush_at - now)
 
-    def _poll_temper_store(self) -> None:
-        controller = self._temper_controller
-        path = getattr(controller, "store_path", None) if controller is not None else None
-        if not isinstance(path, Path):
-            return
+    def _list_loop(self, read: Callable[[], object]) -> None:
+        """A due time, a stale source and what another client or process changed show within one read."""
+        while True:
+            next_read_at = time.monotonic() + self._config.list_read_seconds
+            with self._cond:
+                while (wait_s := next_read_at - time.monotonic()) > 0:
+                    if self._closed or not self._subscribed:
+                        return
+                    self._cond.wait(timeout=wait_s)
+                if self._closed or not self._subscribed:
+                    return
+            read()
+
+    def _read_plugins(self, plugins: PluginsUIController) -> None:
         try:
-            st = path.stat()
-        except OSError:
-            return
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if stamp == self._temper_last_stamp or getattr(controller, "_file_stamp", None) == (st.st_mtime_ns, st.st_size):
-            self._temper_last_stamp = stamp
-            return
+            plugins.look_again()
+        except CHANGE_ERRORS as error:
+            self.plugin_errors += 1
+            self.last_error = error
+
+    def _read_automations(self, automations: TemperSessionController) -> None:
         try:
-            controller.projection(emit_if_changed=True)
-        except (OSError, ValueError) as error:
-            self.temper_errors += 1
+            automations.projection(emit_if_changed=True)
+        except READ_ERRORS as error:
+            self.automation_errors += 1
             self.last_error = error
             return
-        self._temper_last_stamp = stamp
-        self.temper_reloads += 1
+        self.automation_reads += 1

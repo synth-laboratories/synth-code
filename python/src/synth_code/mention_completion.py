@@ -1,8 +1,7 @@
 """``@`` file mentions: a workspace path completion beside the slash choices (SYN-6455).
 
 Typing ``@`` (at the start of the draft or after whitespace) opens a menu of workspace
-paths. The listing honours ``.gitignore`` (``git ls-files --cached --others
---exclude-standard``); a workspace that is not a git checkout is walked with dot
+paths. The listing honours the project's ignore files through :mod:`.project_git`; a workspace that is not a git checkout is walked with dot
 directories skipped. Either way it holds at most ``MENTION_PATHS_MAX`` paths and is read
 once per session, on the first ``@``. Accepting a choice replaces ``@query`` with
 ``@path `` as plain draft text: no token, no attachment.
@@ -11,12 +10,12 @@ once per session, on the first ``@``. Accepting a choice replaces ``@query`` wit
 from __future__ import annotations
 
 import os
-import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
 from .limits import LIMITS
+from .project_git import GitRead, GitRefused, opened
 
 __all__ = [
     "MENTION_LISTING_TIMEOUT_S",
@@ -37,7 +36,7 @@ MENTION_PATHS_MAX = LIMITS.mention_paths_max
 MENTION_LISTING_TIMEOUT_S = LIMITS.mention_listing_timeout_seconds
 MENU_TITLE = "Files"
 _MENTION = "@"
-_GIT_LS_FILES = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+_LISTING_BYTES_MAX = MENTION_PATHS_MAX * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,19 +74,19 @@ def _capped(paths, cap: int) -> tuple[tuple[str, ...], bool]:
 
 
 def _git_paths(root: Path) -> PathListing:
-    from .rex_protocol import scrub_osc7577_env
-
     try:
-        done = subprocess.run(
-            ("git", "-C", str(root), *_GIT_LS_FILES),
-            env=scrub_osc7577_env(),
-            capture_output=True, timeout=MENTION_LISTING_TIMEOUT_S, check=True,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return PathListing((), ListingSource.UNAVAILABLE, detail=f"git ls-files · {error}")
-    names = (name for name in done.stdout.decode(errors="replace").split("\0") if name)
-    paths, truncated = _capped(names, MENTION_PATHS_MAX)
-    return PathListing(paths, ListingSource.GIT, truncated)
+        with opened(root) as repository:
+            reply = repository.read(
+                GitRead.LIST_FILES, seconds=MENTION_LISTING_TIMEOUT_S, bytes_max=_LISTING_BYTES_MAX
+            )
+    except GitRefused as refused:
+        return PathListing((), ListingSource.UNAVAILABLE, detail=str(refused))
+    if reply.status and not reply.truncated:
+        return PathListing((), ListingSource.UNAVAILABLE, detail=f"git ls-files exited {reply.status}")
+    names = reply.output.decode(errors="replace").split("\0")
+    # Every name ends with NUL, so what follows the last one is empty or cut short.
+    paths, truncated = _capped((name for name in names[:-1] if name), MENTION_PATHS_MAX)
+    return PathListing(paths, ListingSource.GIT, truncated or reply.truncated)
 
 
 def _walk_paths(root: Path):

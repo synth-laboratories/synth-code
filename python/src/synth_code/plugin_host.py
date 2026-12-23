@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-import re
 from typing import Any
 
 from synth_code_plugins._sdk.contracts import JsonObject
@@ -15,14 +15,20 @@ from synth_code_plugins._sdk.tools import PackLoadError
 from synth_code_plugins._sdk.tools import packs as bundled_packs
 
 from . import downloaded_packs, wire
+from .answer_clock import AnswerClock
 from .declared_source import DeclaredSource
 from .job_surface import JOB_PACKS, project_job
 from .job_tray import TERMINAL
 from .limits import LIMITS
 from .paused_measurement import (
-    PausedMeasurements, owner_removed_panel, paused_row_text, removed_row_text, resumed_row_text,
+    PausedMeasurements,
+    owner_removed_panel,
+    paused_row_text,
+    removed_row_text,
+    resumed_row_text,
 )
 from .source_measurement import SourceMeasurement
+from .source_standing import Shown, ShownSnapshot
 from .transcript_rows import RowOverlay
 from .view import fit_cells
 from .views import (
@@ -130,6 +136,7 @@ class Source:
     health_generation: int = 0
     health_revision: int | None = None
     health: Health = Health.UNAVAILABLE
+    shown: Shown | None = None
     fact: JsonObject = field(default_factory=dict)
     live: JsonObject = field(default_factory=dict)
     revision: int | None = None
@@ -174,8 +181,9 @@ class Source:
         self,
         generation: int,
         health_revision: int | None,
-        health: Health,
+        feed: Health,
         *,
+        shown: Shown | None = None,
         stream_revision: int | None = None,
         allow_equal: bool = True,
     ) -> bool:
@@ -183,16 +191,12 @@ class Source:
         if generation < self.publisher_generation or generation < self.health_generation:
             return False
         if health_revision is not None:
-            if generation == self.health_generation and self.health_revision is not None:
-                if health_revision < self.health_revision or (
-                    not allow_equal and health_revision == self.health_revision
-                ):
-                    return False
+            known = self.health_revision if generation == self.health_generation else None
+            if known is not None and (health_revision < known or (not allow_equal and health_revision == known)):
+                return False
             self.health_generation = generation
             self.health_revision = health_revision
-            changed = self.health is not health
-            self.health = health
-            return changed
+            return self._show(feed, shown)
         if (
             generation == self.publisher_generation
             and stream_revision is not None
@@ -203,13 +207,18 @@ class Source:
         if generation == self.health_generation and self.health_revision is not None:
             return False
         self.health_generation = generation
-        changed = self.health is not health
-        self.health = health
-        return changed
+        return self._show(feed, shown)
+
+    def _show(self, feed: Health, shown: Shown | None) -> bool:
+        before = (self.health, self.shown)
+        self.health, self.shown = feed if shown is None else shown.health(feed), shown
+        return (self.health, self.shown) != before
 
     def apply_fact(self, payload: JsonObject, sequence: int) -> None:
         """Install an authoritative durable state fact and rebase job progress when sequence advances."""
         advances = sequence > self.fact_sequence
+        if advances and self.shown is not None:
+            self.shown = self.shown.superseded()
         self.noted(sequence)
         self.fact = payload
         self.fact_sequence = sequence
@@ -238,6 +247,7 @@ class Source:
 
     def reset_live(self) -> None:
         self.health = Health.STALE if self.fact else Health.UNAVAILABLE
+        self.shown = None if self.shown is None else self.shown.disconnected()
         self.health_generation = 0
         self.health_revision = None
         self.live = {}
@@ -258,8 +268,8 @@ class Source:
             live = {key: value for key, value in live.items() if key in _LIVE_TELEMETRY_KEYS}
         if self.tail:
             live = live | {"logs": self.log_rows()}
-        return SourceSnapshot(
-            self.sequence, Payload(self.pack.manifest.id, self.fact, live), self.health
+        return ShownSnapshot(
+            self.sequence, Payload(self.pack.manifest.id, self.fact, live), self.health, self.shown
         )
 
     def log_rows(self) -> list[str]:
@@ -334,6 +344,7 @@ class SurfaceHost:
         self.sources: dict[str, Source] = {}
         # Registered sources no loaded pack renders; mounts of their declared views still render (SYN-6462).
         self.declared: dict[str, DeclaredSource] = {}
+        self.answers = AnswerClock()
         self.layout = Layout(0, Tiling.BALANCED, ())
         self.mount_ids: dict[str, ViewMount] = {}
         self.stalled_panels: set[str] = set()
@@ -438,6 +449,14 @@ class SurfaceHost:
             self._receipt_pin(_identity(pin["turn"]), _tool_identity(pin["tool_id"]), pin)
         self.generation += 1
 
+    def seed_answers(self, history: Mapping[str, Any]) -> None:
+        """A reopened session's latest page, in journal order."""
+        self.answers = AnswerClock()
+        rows = (*history.get("rows", ()), *history.get("active_turns", ()))
+        for row in sorted(rows, key=lambda row: row["seq"]):
+            self.answers.observe(row)
+        self.generation += 1
+
     def _receipt_pin(self, turn: str, tool: str, pin: dict[str, Any]) -> None:
         identity = (turn, tool)
         previous = self._receipt_pins.get(identity)
@@ -537,7 +556,7 @@ class SurfaceHost:
                     declared.fact(head["fact"]["payload"], head["seq"], kind)
                 live = result.get("live")
                 if live and not declared.journal_backed:
-                    self._declared_health(declared, live, "health")
+                    self._declared_health(declared, live, "health", Shown.decode(result))
                 self.generation += 1
             return
         identity = registration["source"]
@@ -577,6 +596,7 @@ class SurfaceHost:
                 generation,
                 _opt_health_revision(live),
                 incoming_health,
+                shown=Shown.decode(result),
                 stream_revision=status_revision,
             )
         except (KeyError, TypeError, ValueError):
@@ -585,6 +605,8 @@ class SurfaceHost:
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        if self.answers.observe(event):
+            self.generation += 1
         if (removed := owner_removed_panel(event)) is not None:
             self.removed_panels.add(removed)
             self.generation += 1
@@ -618,11 +640,13 @@ class SurfaceHost:
             self._source_event(kind, body, 0)
 
     @staticmethod
-    def _declared_health(declared: DeclaredSource, body: dict[str, Any], key: str) -> None:
+    def _declared_health(declared: DeclaredSource, body: dict[str, Any], key: str, shown: Shown | None) -> None:
         generation = _opt_generation(body)
         revision = _opt_health_revision(body)
         if generation is not None and revision is not None:
-            declared.source_health(Health(wire.choice(body, key, f"source.{key}", Health)), generation, revision)
+            declared.source_health(
+                Health(wire.choice(body, key, f"source.{key}", Health)), generation, revision, shown,
+            )
 
     def _source_event(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         identity = body.get("source")
@@ -636,7 +660,7 @@ class SurfaceHost:
                 self.generation += 1
                 return
             if kind == "source.health":
-                self._declared_health(declared, body, "state")
+                self._declared_health(declared, body, "state", Shown.decode(body))
                 self.generation += 1
                 return
         try:
@@ -660,6 +684,7 @@ class SurfaceHost:
                         generation,
                         _opt_health_revision(body),
                         health,
+                        shown=Shown.decode(body),
                         allow_equal=False,
                     ):
                         return
@@ -849,8 +874,7 @@ class SurfaceHost:
             declared = self.declared.get(mount.source_id)
             paused = (
                 paused_measurements is not None and declared is not None
-                and paused_measurements.get(identity, mount.source_id, mount.view_id,
-                                            declared.registration_sha256) is not None
+                and paused_measurements.get(identity, mount.source_id, mount.view_id) is not None
             )
             state = (
                 mount.source_id, mount.view_id, mount.slot, id(mount) in stalled, paused,
@@ -873,7 +897,7 @@ class SurfaceHost:
         declared = self.declared.get(mount.source_id)
         if panel is None or declared is None or "measurement" not in declared.facts.get("state", {}):
             return slot
-        paused = measurements.get(panel, mount.source_id, mount.view_id, declared.registration_sha256)
+        paused = measurements.get(panel, mount.source_id, mount.view_id)
         if paused is None:
             return self._resumed_slot(slot, panel, declared)
         measurement = paused.measurement
@@ -1051,7 +1075,7 @@ class SurfaceHost:
                 and (declared := self.declared.get(mount.source_id)) is not None
                 and mount.view_id in declared.views
             ):
-                result[mount.source_id] = declared.snapshot()
+                result[mount.source_id] = declared.snapshot(self.answers)
         return result
 
     def _job_pin(self, binding, width: int, live_turns: Mapping | None):

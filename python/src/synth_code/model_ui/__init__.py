@@ -16,7 +16,6 @@ from .picker import (
     RoleSelectionBinding,
     SelectionReceipt,
     UnifiedModelPicker,
-    format_cost_basis,
     format_provider_label,
     format_service_tier_label,
 )
@@ -99,7 +98,6 @@ __all__ = [
     "UpdateDisposition",
     "UsagePopoverController",
     "UsageWindow",
-    "format_cost_basis",
     "format_fraction_left",
     "format_fraction_used",
     "format_micros_usd",

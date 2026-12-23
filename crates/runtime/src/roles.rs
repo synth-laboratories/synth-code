@@ -297,7 +297,14 @@ pub(crate) fn reserve(
         // A queued model or effort change took effect at this boundary.
         resolved = models::resolve_binding(tx, run, model_role, provider)?;
     }
-    let (model, effort) = (resolved.model, resolved.effort);
+    let effort = match resolved.model.as_deref() {
+        Some(model) => {
+            let target = crate::effort_policy::Target { run, role, provider, model };
+            crate::effort_policy::reserve(tx, target, resolved.effort.as_deref())?
+        }
+        None => crate::effort_policy::ReservedEffort::NOT_OFFERED,
+    };
+    let model = resolved.model;
     if role == "core"
         && let Some(id) = model.as_deref()
         && let Some(refusal) = crate::model_catalog::core_refusal(tx, run, provider, id)?
@@ -390,7 +397,7 @@ pub(crate) fn reserve(
         crate::turn_conversation::recent(tx, run, role, cause)?
     };
     // A wake or notice the engine queued to Core is not an owner request (dspy-live-1209c).
-    let owner_input = queued_text.is_some() && crate::input_queue::owner_submitted(tx, run, id)?;
+    let owner_input = queued_text.is_some() && crate::input_queue::owner_submitted(tx, run, cause)?;
     let turn_cause = match (queued_text, wake_origin) {
         (Some(text), _) if file_edit => TurnCause::FileEdit { text },
         (Some(request), _) if role == "core" && owner_input => {
@@ -410,12 +417,29 @@ pub(crate) fn reserve(
         serde_json::to_string(&mail)?,
         serde_json::to_string(&memory)?
     );
-    if role == "core" && kind == crate::wakes::WAKE_FIRED
-        && let Some(summary) = crate::command_result::resume_context(tx, run, &payload)?
+    let core_notice = role == "core" && (queued_text.is_some() || wake_origin == Some(WakeOrigin::Monitor));
+    if (owner_input || core_notice) && !paired && !file_edit
+        && let Some(begun) = crate::turn_conversation::shared::before_pause::of(tx, run, role, cause)?
     {
-        context.push_str("\nCommand state at wake delivery (reference data): ");
-        context.push_str(&summary.to_string());
-        context.push_str("\nResume the pending decision. If already_read, reuse the settled result. Only job_grade_seq identifies a grade for this job. Run progress may describe a different job.");
+        context.push_str(&begun);
+    }
+    if role == "core" && (owner_input || core_notice) && !paired && !file_edit
+        && let Some(done) = crate::turn_conversation::shared::failed_turns::before(tx, run, cause)?
+    {
+        context.push_str(&done);
+    }
+    if role == "core" && kind == crate::wakes::WAKE_FIRED
+        && let Some(result) = crate::command_wake::context(tx, run, cause)?
+    {
+        context.push_str(&result);
+    }
+    if role != "core"
+        && owner_input
+        && !paired
+        && crate::messaging::is_side_agent(tx, run, role)?
+        && let Some(said) = crate::turn_conversation::shared::core_for_side(tx, run, cause)?
+    {
+        context.push_str(&said);
     }
     if kind == "input.received"
         && role != "core"
@@ -447,6 +471,14 @@ pub(crate) fn reserve(
     if role == "core" && !file_edit && let Some(advice) = node.last_answered_advice(tx)? {
         context.push_str("\nPrior Advisor recommendation already received by Core (historical evidence; no new message): ");
         context.push_str(&serde_json::to_string(&advice)?);
+    }
+    if role == "core" && !file_edit && let Some(said) = crate::turn_conversation::shared::side_for_core(tx, run)? {
+        context.push_str(&said);
+    }
+    if role == "core" && !file_edit
+        && let Some(failed) = crate::turn_conversation::shared::failed_reviews::for_core(tx, run)?
+    {
+        context.push_str(&failed);
     }
     if !paired && thread.is_none()
         && let Some(recap) = crate::compaction::recap(tx, run, role)?
@@ -504,7 +536,7 @@ pub(crate) fn reserve(
         Details {
             workspace_write,
             model: model.as_deref(),
-            effort: effort.as_deref(),
+            effort,
             service_tier: service_tier.as_deref(),
             profile: &rev,
             context_ref: &context_ref,
@@ -559,7 +591,7 @@ pub(crate) fn reserve(
         provider: DispatchProvider::from_assignment(provider)?,
         role: role.into(),
         model,
-        effort,
+        effort: effort.effort.map(|level| level.as_str().to_owned()),
         service_tier,
         thread,
         provider_thread_binding: thread_binding,

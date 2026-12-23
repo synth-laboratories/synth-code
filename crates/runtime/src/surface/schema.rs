@@ -117,11 +117,15 @@ impl Schema {
         }
     }
 
-    pub(super) fn nullable_object() -> Self {
+    pub(super) fn nullable(kind: JsonType) -> Self {
         Self {
-            types: Types::Many(vec![JsonType::Null, JsonType::Object]),
-            ..Self::scalar(JsonType::Object)
+            types: Types::Many(vec![JsonType::Null, kind]),
+            ..Self::scalar(kind)
         }
+    }
+
+    pub(super) fn nullable_object() -> Self {
+        Self::nullable(JsonType::Object)
     }
 
     pub(super) fn object(fields: &[(&str, JsonType)]) -> Self {

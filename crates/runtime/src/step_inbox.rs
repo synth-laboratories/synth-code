@@ -49,6 +49,8 @@ CREATE INDEX IF NOT EXISTS glyph_turn_input_pending
 struct Delivered {
     event: i64,
     from: String,
+    #[serde(flatten)]
+    standing: crate::review_standing::Standing,
     message: String,
 }
 
@@ -93,7 +95,7 @@ pub(crate) fn drain(tx: &Transaction, key: &StepKey<'_>, recipient: &str) -> Res
     if key.step == 0 || requested(tx, key)? {
         return Ok(Drained { events: Vec::new() });
     }
-    let rows: Vec<Delivered> = {
+    let mut rows: Vec<Delivered> = {
         let mut statement = tx.prepare(
             "SELECT i.seq,i.message,COALESCE(json_extract(e.payload,'$.from'),'engine')
              FROM inbox i LEFT JOIN events e ON e.run=i.run AND e.seq=i.seq
@@ -105,10 +107,18 @@ pub(crate) fn drain(tx: &Transaction, key: &StepKey<'_>, recipient: &str) -> Res
         )?;
         statement
             .query_map(params![key.run, recipient, key.turn, STEP_INBOX_MESSAGES as i64], |row| {
-                Ok(Delivered { event: row.get(0)?, message: row.get(1)?, from: row.get(2)? })
+                Ok(Delivered {
+                    event: row.get(0)?,
+                    message: row.get(1)?,
+                    from: row.get(2)?,
+                    standing: crate::review_standing::Standing::default(),
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    for row in &mut rows {
+        row.standing = crate::review_standing::of(tx, key.run, row.event)?;
+    }
     let mut bytes = 0usize;
     let admitted: Vec<Delivered> = rows
         .into_iter()
@@ -130,6 +140,18 @@ pub(crate) fn drain(tx: &Transaction, key: &StepKey<'_>, recipient: &str) -> Res
         params![key.run, key.turn, key.step, serde_json::to_string(&events)?, content],
     )?;
     Ok(Drained { events })
+}
+
+/// The inbox events that [`drain`] put into the request of `key.step`.
+pub(crate) fn delivered(tx: &Transaction, key: &StepKey<'_>) -> Result<Vec<i64>> {
+    let events: Option<String> = tx
+        .query_row(
+            "SELECT events FROM turn_step_inbox WHERE run=? AND turn=? AND step=?",
+            params![key.run, key.turn, key.step],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(events.map(|events| serde_json::from_str(&events)).transpose()?.unwrap_or_default())
 }
 
 /// Mark the drained rows consumed by the step's `step.requested` fact, in the same

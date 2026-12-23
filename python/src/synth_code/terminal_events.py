@@ -35,6 +35,8 @@ __all__ = [
     "run",
 ]
 
+from .fault_words import failed_line, why
+from .labels import code_label, known_refusal
 from .limits import LIMITS
 
 USAGE = (
@@ -108,7 +110,7 @@ class ModuleEventsHost:
         try:
             return cli.dispatch(payload, home=self.resolve_home())
         except McpRefusal as refusal:
-            raise ValueError(f"{refusal.code} ({refusal.stage}): {refusal.cause}") from refusal
+            raise ValueError(refusal.cause) from refusal
 
     def servers(self) -> list[dict[str, Any]]:
         return list(self._run({"mcp_action": "list"}).get("servers") or [])
@@ -387,12 +389,11 @@ def format_hooks_status(
             if not isinstance(hook, Mapping):
                 continue
             reason = hook.get("revoked_reason")
-            suffix = f" reason={reason}" if reason else ""
+            suffix = failed_line("", str(reason)) if reason else ""
             lines.append(
-                f"  - {hook.get('hook_id', '?')} [{hook.get('status', '?')}] "
-                f"profile={hook.get('profile_id', 'default')} "
-                f"seq={hook.get('committed_seq', -1)} "
-                f"runs={hook.get('total_runs', 0)}{suffix}"
+                _facts(f"  - {hook.get('hook_id')}", _word(hook.get("status")),
+                       f"profile {hook.get('profile_id', 'default')}", f"event #{hook.get('committed_seq', -1)}",
+                       f"{hook.get('total_runs', 0)} runs", suffix)
             )
     elif not registered_live:
         lines.append(f"  (no configured Rex event hooks in {hooks_payload.get('store_path', '')})")
@@ -419,11 +420,8 @@ def format_hooks_status(
     panel = dispatcher_payload.get("panel")
     if isinstance(panel, Mapping):
         lines.append(
-            f"Floating Panel: {panel.get('label') or '?'} "
-            f"[state={panel.get('state') or '?'} rev={panel.get('revision', 0)}"
-            + (f" block={panel['block_id']}" if panel.get("block_id") else "")
-            + (f" mode={panel['fallback_mode']}" if panel.get("fallback_mode") else "")
-            + "]"
+            _facts(f"Floating Panel: {panel.get('label') or ''}", _word(panel.get("state")),
+                   f"revision {panel.get('revision', 0)}", panel.get("block_id"), _word(panel.get("fallback_mode")))
         )
     else:
         lines.append("Floating Panel: none")
@@ -495,14 +493,10 @@ def format_dispatch_summary(result: Mapping[str, Any]) -> str:
         for panel in panel_updates:
             if not isinstance(panel, Mapping):
                 continue
-            detail = (
-                f"  - [{panel.get('action', '?')}] {panel.get('panel_label', '?')} "
-                f"(events={panel.get('event_count', 0)}"
-                + (f", block={panel['block_id']}" if panel.get("block_id") else "")
-                + (f", mode={panel['fallback_mode']}" if panel.get("fallback_mode") else "")
-                + ")"
-            )
-            lines.append(detail)
+            lines.append(_facts(
+                f"  - {panel.get('panel_label') or ''}", _word(panel.get("action")), f"{panel.get('event_count', 0)} events",
+                panel.get("block_id"), _word(panel.get("fallback_mode")),
+            ))
     else:
         lines.append("Floating Panels: none")
 
@@ -525,33 +519,29 @@ def format_dispatch_summary(result: Mapping[str, Any]) -> str:
         lines.append(f"Skipped Subscriptions ({len(skipped)}):")
         for item in skipped:
             if isinstance(item, Mapping):
-                lines.append(
-                    f"  - {item.get('subscription_id', '?')} [{item.get('status', '?')}]: "
-                    f"{item.get('reason', '')}"
-                )
+                lines.append(_facts(
+                    f"  - {item.get('subscription_id')}", _word(item.get("status")), why(str(item.get("reason") or "")),
+                ))
 
     if hook_decisions:
         lines.append("Hook Decisions:")
         for dec in hook_decisions[:LIMITS.event_decision_rows]:
             if not isinstance(dec, Mapping):
                 continue
-            action_part = f" action={dec['action_kind']}" if dec.get("action_kind") else ""
-            lines.append(
-                f"  - {dec.get('hook_id', '?')} [{dec.get('outcome', '?')}] "
-                f"({dec.get('reason_code', '?')}){action_part}: {dec.get('explanation', '')}"
-            )
+            lines.append(_facts(
+                f"  - {dec.get('hook_id')}", _word(dec.get("outcome")), _word(dec.get("action_kind")),
+                dec.get("explanation") or known_refusal(str(dec.get("reason_code"))),
+            ))
 
     if events:
         lines.append("Events:")
         for ev in events[:LIMITS.event_detail_rows]:
             if not isinstance(ev, Mapping):
                 continue
-            ack_txt = "acked" if ev.get("acked") else "unacked"
-            err_txt = f" error={ev['error']}" if ev.get("error") else ""
-            lines.append(
-                f"  - [{ev.get('status', '?')}|{ack_txt}] [{ev.get('kind', '?')}] "
-                f"{ev.get('summary') or ev.get('event_id')}{err_txt}"
-            )
+            lines.append(_facts(
+                f"  - {ev.get('summary') or ev.get('event_id')}", _word(ev.get("status")),
+                "acked" if ev.get("acked") else "unacked", ev.get("kind"), why(str(ev.get("error") or "")),
+            ))
     elif not targeted:
         lines.append("No active MCP event subscriptions to dispatch.")
 
@@ -585,25 +575,35 @@ def _record_into_run(client: Any | None, events: list[dict[str, Any]]) -> int:
     return recorded
 
 
+def _word(code: object) -> str:
+    return code_label(code) if isinstance(code, str) and code else ""
+
+
+def _facts(*facts: object) -> str:
+    """One row of what is known; a fact that is missing leaves no mark."""
+    return " · ".join(str(fact) for fact in facts if fact)
+
+
+def _delivery(sub: Mapping[str, Any], delivered: int, journaled: object) -> tuple[object, ...]:
+    return (_word(sub["status"]), f"{delivered} delivered", f"{journaled} recorded" if journaled else None)
+
+
 def _format_subscriptions(subs: list[dict[str, Any]]) -> str:
     if not subs:
-        return "No active MCP event subscriptions.\nUse `/events list` to discover server events or `/events subscribe <server> <event>`."
-    lines = [f"MCP Event Subscriptions ({len(subs)})"]
+        return "No event subscriptions"
+    lines = [f"Event subscriptions · {len(subs)}"]
     for sub in subs:
         args_str = json.dumps(sub.get("arguments") or {}, sort_keys=True)
-        cursor = sub.get("cursor") or ("none" if sub.get("supports_replay", True) else "no-replay")
-        row = (
-            f"  {sub['id']}  [{sub['status']}]  {sub['server']}/{sub['name']}"
-            f"  mode={sub['mode']}  cursor={cursor}  events={sub.get('events_received', 0)}"
-        )
-        if sub.get("truncated_count"):
-            row += f"  truncated={sub['truncated_count']}"
-        if args_str != "{}":
-            row += f"  args={args_str}"
-        lines.append(row)
+        lines.append(_facts(
+            f"  {sub['id']}", _word(sub["status"]), f"{sub['server']}/{sub['name']}", _word(sub["mode"]),
+            f"from {sub['cursor']}" if sub.get("cursor") else None if sub.get("supports_replay", True) else "no replay",
+            f"{sub.get('events_received', 0)} events",
+            f"{sub['truncated_count']} cut" if sub.get("truncated_count") else None,
+            args_str if args_str != "{}" else None,
+        ))
         err = sub.get("last_error")
         if isinstance(err, dict) and err:
-            lines.append(f"    last_error: {err.get('code', '')} {err.get('message', '')}".rstrip())
+            lines.append("    " + failed_line("Last fault", str(err.get("message") or "")))
     return "\n".join(lines)
 
 
@@ -621,7 +621,7 @@ def _format_event_catalog(
         res = host.list_events(sid)
         if not res.get("ok"):
             err = res.get("error") or {}
-            lines.append(f"\n[{sid}] unavailable ({err.get('code', '?')} {err.get('message', 'unsupported')})")
+            lines.append(f"\n{failed_line(f'[{sid}] unavailable', str(err.get('message') or ''))}")
             continue
         events = res.get("events") or []
         lines.append(f"\n[{sid}] ({len(events)} event type{'s' if len(events) != 1 else ''})")
@@ -633,7 +633,7 @@ def _format_event_catalog(
             req = (ev.get("inputSchema") or {}).get("required") or []
             req_txt = f"  required={','.join(req)}" if req else ""
             sub = existing.get((sid, ev["name"]))
-            sub_txt = f"  [subscribed: {sub['id']} {sub['mode']} {sub['status']}]" if sub else ""
+            sub_txt = _facts(f"  Subscribed: {sub['id']}", _word(sub["mode"]), _word(sub["status"])) if sub else ""
             lines.append(f"  {idx}. {ev['name']}  delivery=[{modes}]{req_txt}{sub_txt}")
             if ev.get("description"):
                 lines.append(f"     {ev['description']}")
@@ -744,18 +744,17 @@ def run(
             if isinstance(ack_res, dict) and isinstance(ack_res.get("subscription"), dict):
                 sub = ack_res["subscription"]
         lines = [
-            f"Polled {sub['id']} ({sub['server']}/{sub['name']}) · status={sub['status']} · cursor={sub.get('cursor') or 'none'} · delivered={len(events)}"
-            + (f" · journaled={journaled}" if client is not None else "")
+            _facts(f"Polled {sub['id']} ({sub['server']}/{sub['name']})", *_delivery(sub, len(events), client and journaled))
         ]
         if res.get("truncated"):
-            lines.append("  WARNING: truncated=true (events were skipped before this cursor)")
+            lines.append("  Earlier events are missing")
         if res.get("mode_switched_to"):
-            lines.append(f"  Mode switched to {res['mode_switched_to']} after -32026 Unsupported")
+            lines.append(f"  Changed to {_word(res['mode_switched_to'])} · the server does not offer the first way")
         if res.get("terminated_error"):
             err = res["terminated_error"]
-            lines.append(f"  TERMINATED: {err.get('code')} {err.get('message')}")
+            lines.append("  " + failed_line("Ended", str(err.get("message") or "")))
         for ev in events:
-            lines.append(f"  - [{ev.get('kind')}] {ev.get('summary') or ev.get('event_id')}")
+            lines.append(_facts(f"  - {ev.get('summary') or ev.get('event_id')}", ev.get("kind")))
         return True, "\n".join(lines)
 
     if verb == "watch":
@@ -785,8 +784,8 @@ def run(
             if isinstance(ack_res, dict) and isinstance(ack_res.get("subscription"), dict):
                 sub = ack_res["subscription"]
         lines = [
-            f"Watched {sub['id']} ({sub['server']}/{sub['name']}) · status={sub['status']} · mode={sub['mode']} · cursor={sub.get('cursor') or 'none'} · delivered={len(events)}"
-            + (f" · journaled={journaled}" if client is not None else "")
+            _facts(f"Watched {sub['id']} ({sub['server']}/{sub['name']})", _word(sub["mode"]),
+                   *_delivery(sub, len(events), client and journaled))
         ]
         if res.get("mode_switches"):
             lines.append(f"  Mode failover: {' -> '.join(res['mode_switches'])}")
@@ -794,9 +793,9 @@ def run(
             lines.append(f"  Reconnects: {res['reconnects']}")
         if res.get("terminated_error"):
             err = res["terminated_error"]
-            lines.append(f"  TERMINATED: {err.get('code')} {err.get('message')}")
+            lines.append("  " + failed_line("Ended", str(err.get("message") or "")))
         for ev in events:
-            lines.append(f"  - [{ev.get('kind')}] {ev.get('summary') or ev.get('event_id')}")
+            lines.append(_facts(f"  - {ev.get('summary') or ev.get('event_id')}", ev.get("kind")))
         return True, "\n".join(lines)
 
     if verb == "unsubscribe":

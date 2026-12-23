@@ -16,8 +16,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from .account_http import EXPIRED_SESSION_CODES, SERVICE_HTTP, AdapterError, FreeUsageRefusal
+from .account_http import SERVICE_HTTP, AdapterError, FreeUsageRefusal
 from .limits import LIMITS
+from .shoal import EXPIRED_SESSION_CODES
 
 # Renew this many seconds before the lease expires; earlier calls use the current lease.
 RENEW_BEFORE_SECONDS = LIMITS.lease_renewal_threshold_seconds

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""The command of the Lite plugins: `synth-research PLUGIN OPERATION JSON`."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [
+    str(ROOT / p) for p in ("packages/research-core", "mcp", "adapters/orchestra", "adapters/model", "adapters")
+]
+from core import Workspace, check, encode
+from server import ERRORS, refusal, serve
+
+COMMAND = "synth-research"
+RENAMED = {
+    "error": "command_renamed",
+    "next": f"Run {COMMAND}. The command `synth` belongs to the Synth platform.",
+}
+PLUGINS = ("forge", "rhodes", "index")
+
+
+def installed_plugins():
+    installed = []
+    for name in PLUGINS:
+        path = ROOT / "packages" / (name + "-lite")
+        if (ROOT / "plugins" / (name + "-lite") / "plugin.json").is_file() and (
+            path / (name + "_lite.py")
+        ).is_file():
+            installed.append(name)
+            sys.path.insert(0, str(path))
+    return installed
+
+
+def run(args):
+    installed = installed_plugins()
+    check(args.plugin in ("research", "_worker", *PLUGINS), "unknown_plugin")
+    check(args.plugin not in PLUGINS or args.plugin in installed, "not_installed")
+    w = Workspace(args.workspace, installed)
+    if args.plugin == "_worker":
+        import rhodes_lite
+
+        return rhodes_lite.work(w, args.operation, args.payload)
+    if args.operation == "mcp":
+        check(args.plugin in PLUGINS, "unknown_operation")
+        # A server lives for hours. It loads everything now, so an update of these files cannot mix two versions in it.
+        for name in installed:
+            importlib.import_module(name + "_lite")
+        return serve(w, args.plugin)
+    body = json.loads(sys.stdin.read(262145) if args.payload == "-" else args.payload)
+    print(encode(w.call(args.plugin, args.operation, body, owner=True)))
+
+
+def main():
+    if Path(sys.argv[0]).name != COMMAND:
+        print(encode(RENAMED))
+        return 2
+    parser = argparse.ArgumentParser(prog=COMMAND)
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("plugin")
+    parser.add_argument("operation", nargs="?", default="list")
+    parser.add_argument("payload", nargs="?", default="{}")
+    args = parser.parse_args()
+    try:
+        run(args)
+    except ERRORS as error:
+        print(encode(refusal(args.plugin, error)))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -27,6 +27,7 @@ from .rex_client_ops import (
     get_apple_privacy_status,
     inspect_server_capabilities_via_help_all,
 )
+from .rex_environment import Reach, rex_environment
 from .rex_lua import (
     _MODULE,
     _SHIPPED_DIGEST_RE,
@@ -146,7 +147,7 @@ def _uv_tool_bin_dir(
     run_cmd = subprocess.run if runner is None else runner
     try:
         proc = run_cmd(
-            [uv_bin, "tool", "dir", "--bin"],
+            [uv_bin, "tool", "dir", "--bin", "--no-config"],  # A project folder names no setting here.
             env=scrub_osc7577_env(env),
             capture_output=True,
             text=True,
@@ -306,7 +307,7 @@ def check_rex_binary(
         )
 
     run_cmd = subprocess.run if runner is None else runner
-    clean_env = scrub_osc7577_env(source_env)
+    clean_env = rex_environment(source_env, reach=Reach.SERVER)
     rex_version: str | None = None
     api_revision: int | None = None
 
@@ -436,10 +437,7 @@ def _make_doctor_api_caller(
     timeout: float,
 ) -> RexApiCaller:
     run_cmd = subprocess.run if runner is None else runner
-    probe_env = scrub_osc7577_env(env)
-    probe_env.pop("REX_BLOCK", None)
-    if server is not None:
-        probe_env.pop("REX_SERVER", None)
+    probe_env = rex_environment(env, reach=Reach.SERVER if server is None else Reach.NAMED)
     base = [rex_path, "--autostart=false"]
     if server is not None:
         base.extend(["-S", server])
@@ -587,9 +585,9 @@ def check_rex_server(
         split_note = (
             f"supported ({len(details['idempotent_creation_methods'])} creation methods)"
             if idempotent
-            else "custody fallback (API < 37)"
+            else "no repeat-safe key"
         )
-        float_note = "supported" if floating else "unsupported (API < 37)"
+        float_note = "supported" if floating else "not offered"
         return DoctorCheck(
             name="rex_server",
             status="ok",
@@ -602,7 +600,7 @@ def check_rex_server(
             details=details,
         )
 
-    # Fallback for older Rex servers (e.g., API 24) that lack `server.version` and `help.all`.
+    # Fallback for older Rex servers that lack `server.version` and `help.all`.
     caps: RexServerCapabilities = detect_rex_server_capabilities(
         server=endpoint,
         rex_bin=rex_path,
@@ -623,8 +621,8 @@ def check_rex_server(
     floating = supports_floating_layers(caps)
     ver = caps.rex_version or "unknown"
     rev = caps.api_revision if caps.api_revision is not None else "unknown"
-    split_note = "supported" if idempotent else "custody fallback (API < 37)"
-    float_note = "supported" if floating else "unsupported (API < 37)"
+    split_note = "supported" if idempotent else "no repeat-safe key"
+    float_note = "supported" if floating else "not offered"
     fallback_details = {
         **caps.to_dict(),
         "platform": caps.raw.get("platform") if isinstance(caps.raw.get("platform"), str) else None,
@@ -722,7 +720,7 @@ def check_macos_privacy(
         return DoctorCheck(
             name="macos_privacy",
             status="ok",
-            summary="Connected Rex server does not expose `server.apple.privacy_status` (API < 37).",
+            summary="Connected Rex server does not expose `server.apple.privacy_status`.",
             details={
                 "supported": False,
                 "status": "unsupported",
@@ -1020,7 +1018,7 @@ def check_rex_config(
         )
 
     run_cmd = subprocess.run if runner is None else runner
-    clean_env = scrub_osc7577_env(source_env)
+    clean_env = rex_environment(source_env, reach=Reach.SERVER)
     timeout = LIMITS.rex_lua_api_call_timeout_seconds
     try:
         proc = run_cmd(

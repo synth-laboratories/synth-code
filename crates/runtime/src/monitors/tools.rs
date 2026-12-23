@@ -57,7 +57,15 @@ fn applied(id: String, result: Result<(), MonitorRefusal>) -> MonitorToolOutput 
 
 pub(crate) fn monitor_create(tx: &Transaction, run: &str, actor: &str, args: CreateArgs) -> Result<MonitorToolOutput> {
     let monitor = Monitor { id: args.id, owner_role: actor.to_owned(), spec: args.spec };
+    if reserved(&monitor.id) {
+        return Ok(applied(monitor.id, Err(MonitorRefusal::ControlBound)));
+    }
     Ok(applied(monitor.id.clone(), store::create(tx, run, &monitor)?))
+}
+
+/// An automation's own monitor changes only with the automation, under the owner's approval.
+fn reserved(id: &str) -> bool {
+    id.starts_with(crate::automations::tick::MONITOR_PREFIX)
 }
 
 pub(crate) fn monitor_update_with_cause(
@@ -75,6 +83,9 @@ pub(crate) fn monitor_update_with_cause(
 }
 
 pub(crate) fn monitor_delete(tx: &Transaction, run: &str, actor: &str, manage: Manage, args: DeleteArgs) -> Result<MonitorToolOutput> {
+    if reserved(&args.id) {
+        return Ok(applied(args.id, Err(MonitorRefusal::ControlBound)));
+    }
     Ok(applied(args.id.clone(), store::delete(tx, run, actor, manage == Manage::Any, &args.id)?))
 }
 

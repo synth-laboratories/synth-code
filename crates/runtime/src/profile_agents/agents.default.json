@@ -18,7 +18,7 @@
     "role": "side",
     "enabled": true,
     "prompt": {"document": {"id": "agent.playbook/advisor"}},
-    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "hillclimb_read", "glyph_summarize", "hillclimb_evidence", "memory_read", "research_record_append", "research_record_query", "research_record_withdraw", "research_record_verify_citations", "research_record_summary", "result_walkthrough_compile_and_file", "result_walkthrough_read", "finish_review"],
+    "tools": ["schedule_wake", "cancel_wake", "queue_to", "notify_user", "read_journal", "read_file", "count_bytes", "monitor_create", "monitor_update", "monitor_delete", "monitor_list", "playbook_append_lesson", "playbook_revise", "playbook_rollback", "hillclimb_read", "glyph_summarize", "hillclimb_evidence", "memory_read", "research_record_append", "research_record_query", "research_record_withdraw", "research_record_verify_citations", "research_record_summary", "result_walkthrough_compile_and_file", "result_walkthrough_read", "finish_review", "compute_figures"],
     "wake": {
       "cadence": "none",
       "signals": ["grade.recorded", "source.monitorable", "glyph.paired_exception", "glyph.source.registered", "user.asked:advisor"]

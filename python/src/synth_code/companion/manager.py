@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from .. import installer
 from .. import session as runtime
 from ..client import Client
-from ..side_agents_mcp import _agent
+from ..review_agents import review_agent
 from . import pairing, questions
 from .pairing import Count, Id, Sha
 from .state import Session
@@ -134,7 +134,7 @@ class Response(Closed):
 
 def _profile(role: Literal["manager", "advisor", "visualizer"] = "manager"):
     # No tools, cadence, context sources, workspace permissions or cross-agent grants.
-    agent = _agent(role) | {"tools": [], "context": {"items": []}}
+    agent = review_agent(role) | {"tools": [], "context": {"items": []}}
     starter = runtime.starter().copy()
     # The public exporter emits an explicit empty machine list. Manager's
     # dedicated profile requires absence and must never inherit real machines.

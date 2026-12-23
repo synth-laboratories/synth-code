@@ -67,6 +67,8 @@ pub(crate) enum StepVerdict<'a> {
     Delivered(&'a DeliveryReceipt),
     Refused(ToolRefusalCode, Option<&'a crate::effect_refusal::EffectRefusal>),
     Denied,
+    /// The owner answered Later.
+    Deferred,
     /// A newer proposal for the same file replaced it; never the owner's denial.
     Superseded { replaced_by: &'a str },
 }
@@ -103,6 +105,7 @@ pub(crate) fn settle_step_effect(
     }
     let output = match verdict {
         StepVerdict::Denied => Some(DENIED_OUTPUT.to_owned()),
+        StepVerdict::Deferred => Some(ToolOutput::Deferred.encode()),
         StepVerdict::Superseded { replaced_by } => {
             Some(serde_json::json!({"status": "superseded", "replaced_by": replaced_by}).to_string())
         }

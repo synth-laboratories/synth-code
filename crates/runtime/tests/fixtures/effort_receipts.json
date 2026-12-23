@@ -1,0 +1,80 @@
+{
+ "note": "set_model receipts of a Core whose last finished turn ran at low. src/effort_policy_tests.rs checks them against the runtime.",
+ "routes": {
+  "gpt-5.4": {
+   "low": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-5.4",
+    "settings": "unchanged",
+    "effort": "low"
+   },
+   "medium": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-5.4",
+    "settings": "queued",
+    "effort": "low",
+    "pending_effort": {
+     "effort": "medium",
+     "applies": "after_compaction",
+     "reason": "route_unverified"
+    }
+   },
+   "high": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-5.4",
+    "settings": "queued",
+    "effort": "low",
+    "pending_effort": {
+     "effort": "high",
+     "applies": "after_compaction",
+     "reason": "route_unverified"
+    }
+   },
+   "xhigh": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-5.4",
+    "settings": "queued",
+    "effort": "low",
+    "pending_effort": {
+     "effort": "xhigh",
+     "applies": "after_compaction",
+     "reason": "route_unverified"
+    }
+   }
+  },
+  "gpt-6.2-sol": {
+   "low": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-6.2-sol",
+    "settings": "unchanged",
+    "effort": "low"
+   },
+   "medium": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-6.2-sol",
+    "settings": "next_turn",
+    "effort": "medium"
+   },
+   "high": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-6.2-sol",
+    "settings": "next_turn",
+    "effort": "high"
+   },
+   "xhigh": {
+    "role": "core",
+    "provider": "chatgpt-subscription",
+    "model": "gpt-6.2-sol",
+    "settings": "next_turn",
+    "effort": "xhigh"
+   }
+  }
+ }
+}

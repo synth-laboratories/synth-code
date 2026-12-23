@@ -1,17 +1,5 @@
 -- Load from init.lua with require("synth_code").
 -- A scoped "synth-code rex listen" uses this same module as an event script.
-local REMOTE_RECEIPT_SCHEMA = "synth-code.rex-remote-receipt.v1"
-
-local remote_routing = {
-  enabled = false,
-  approved_servers = {},
-  revoked_servers = {},
-  disconnected_servers = {},
-  receipts = {},
-  receipt_seq = 0,
-  max_receipts = 64,
-}
-
 local function copy_table(src)
   local out = {}
   for k, v in pairs(src) do
@@ -20,229 +8,13 @@ local function copy_table(src)
   return out
 end
 
-local function is_callable(value)
-  if type(value) == "function" then return true end
-  local mt = getmetatable(value)
-  return type(mt) == "table" and type(mt.__call) == "function"
-end
-
-local function validate_remote_server(server)
-  if type(server) ~= "string" or #server == 0 or #server > 512 then
-    return nil, "invalid_remote_server", "Remote Rex server identifier must be a non-empty string (<= 512 chars)"
-  end
-  if server:sub(1, 1) == "-" or server:find("[%c%s]") ~= nil then
-    return nil, "invalid_remote_server", "Remote Rex server identifier must not start with '-' or contain whitespace/control chars"
-  end
-  return server, nil, nil
-end
-
-local function record_remote_receipt(entry)
-  remote_routing.receipt_seq = remote_routing.receipt_seq + 1
-  local receipt = {
-    schema = REMOTE_RECEIPT_SCHEMA,
-    sequence = remote_routing.receipt_seq,
-    event = entry.event,
-    transport = entry.transport or "rex.exec.session",
-    server = entry.server,
-    session_id = entry.session_id,
-    block_id = entry.block_id,
-    action = entry.action,
-    ok = entry.ok == true,
-    code = entry.code,
-    detail = entry.detail,
-  }
-  local list = remote_routing.receipts
-  list[#list + 1] = receipt
-  while #list > remote_routing.max_receipts do
-    table.remove(list, 1)
-  end
-  return copy_table(receipt)
-end
-
-local function authorize_remote_server(server)
-  local validated, err_code, err_detail = validate_remote_server(server)
-  if not validated then
-    error(err_code .. ": " .. err_detail, 0)
-  end
-  remote_routing.enabled = true
-  remote_routing.approved_servers[validated] = true
-  remote_routing.revoked_servers[validated] = nil
-  remote_routing.disconnected_servers[validated] = nil
-  return record_remote_receipt({
-    event = "authorized",
-    server = validated,
-    ok = true,
-  })
-end
-
-local function revoke_remote_server(server, reason)
-  local validated, err_code, err_detail = validate_remote_server(server)
-  if not validated then
-    error(err_code .. ": " .. err_detail, 0)
-  end
-  local why = (type(reason) == "string" and #reason > 0) and reason or "revoked"
-  remote_routing.approved_servers[validated] = nil
-  remote_routing.revoked_servers[validated] = why
-  return record_remote_receipt({
-    event = "revoked",
-    server = validated,
-    ok = true,
-    code = "remote_routing_revoked",
-    detail = why,
-  })
-end
-
-local function disconnect_remote_server(server, reason)
-  local validated, err_code, err_detail = validate_remote_server(server)
-  if not validated then
-    error(err_code .. ": " .. err_detail, 0)
-  end
-  local why = (type(reason) == "string" and #reason > 0) and reason or "disconnected"
-  remote_routing.disconnected_servers[validated] = why
-  return record_remote_receipt({
-    event = "disconnected",
-    server = validated,
-    ok = true,
-    code = "remote_session_disconnected",
-    detail = why,
-  })
-end
-
-local function disable_remote_routing()
-  remote_routing.enabled = false
-  remote_routing.approved_servers = {}
-  return record_remote_receipt({
-    event = "disabled",
-    ok = true,
-  })
-end
-
-local function remote_receipts()
-  local out = {}
-  for i, item in ipairs(remote_routing.receipts) do
-    out[i] = copy_table(item)
-  end
-  return out
-end
-
-local function sorted_keys(tbl)
-  local out = {}
-  for k, v in pairs(tbl) do
-    if v then out[#out + 1] = k end
-  end
-  table.sort(out)
-  return out
-end
-
-local function remote_status(server)
-  if server ~= nil then
-    local validated, err_code, err_detail = validate_remote_server(server)
-    if not validated then
-      error(err_code .. ": " .. err_detail, 0)
-    end
-    local revoked_reason = remote_routing.revoked_servers[validated]
-    local disconnected_reason = remote_routing.disconnected_servers[validated]
-    local approved = remote_routing.enabled and remote_routing.approved_servers[validated] == true
-    return {
-      schema = REMOTE_RECEIPT_SCHEMA,
-      server = validated,
-      enabled = remote_routing.enabled,
-      approved = approved,
-      revoked = revoked_reason ~= nil,
-      revoked_reason = revoked_reason,
-      disconnected = disconnected_reason ~= nil,
-      disconnected_reason = disconnected_reason,
-      routable = approved and revoked_reason == nil and disconnected_reason == nil,
-      receipt_count = #remote_routing.receipts,
-    }
-  end
-  return {
-    schema = REMOTE_RECEIPT_SCHEMA,
-    enabled = remote_routing.enabled,
-    approved_servers = sorted_keys(remote_routing.approved_servers),
-    revoked_servers = sorted_keys(remote_routing.revoked_servers),
-    disconnected_servers = sorted_keys(remote_routing.disconnected_servers),
-    receipt_count = #remote_routing.receipts,
-  }
-end
-
-local function is_disconnect_error(err)
-  if type(err) ~= "string" then return false end
-  local lower = err:lower()
-  return lower:find("disconnect", 1, true) ~= nil
-      or lower:find("closed", 1, true) ~= nil
-      or lower:find("eof", 1, true) ~= nil
-      or lower:find("broken pipe", 1, true) ~= nil
-      or lower:find("unreachable", 1, true) ~= nil
-      or lower:find("connection reset", 1, true) ~= nil
-      or lower:find("connection refused", 1, true) ~= nil
-end
-
-local function check_remote_authorization(ctx)
-  local server, err_code, err_detail = validate_remote_server(ctx.server)
-  if not server then
-    return false, err_code, err_detail
-  end
-  local arg_revoked = type(rex.args) == "table"
-      and type(rex.args.revoked_servers) == "table"
-      and rex.args.revoked_servers[server]
-  if remote_routing.revoked_servers[server] or arg_revoked then
-    return false, "remote_routing_revoked",
-        "remote_routing_revoked: Remote Rex session routing has been revoked for " .. server
-  end
-  if remote_routing.disconnected_servers[server] then
-    return false, "remote_session_disconnected",
-        "remote_session_disconnected: Remote Rex session is disconnected for " .. server
-  end
-  local module_approved = remote_routing.enabled == true and remote_routing.approved_servers[server] == true
-  local args_approved = type(rex.args) == "table"
-      and rex.args.allow_remote == true
-      and (
-        rex.args.remote_server == server
-        or (type(rex.args.approved_servers) == "table" and rex.args.approved_servers[server] == true)
-      )
-  if not module_approved and not args_approved then
-    return false, "remote_routing_denied",
-        "Synth Code requires a local Rex session and block (remote routing disabled or server unapproved)"
-  end
-  return true, nil, nil
-end
-
 local function bridge(ctx, request, launcher)
+  -- A session on another computer has its own Synth Code. Nothing here acts for it.
+  if ctx.server ~= nil and ctx.server ~= false and ctx.server ~= "" then
+    error("remote_rex_unavailable: Synth Code actions run in Rex sessions on this computer", 0)
+  end
   if not ctx.session_id or not ctx.block_id then
     error("Synth Code requires a local Rex session and block", 0)
-  end
-  local is_remote = ctx.server ~= nil and ctx.server ~= false and ctx.server ~= ""
-  local action_name = type(request) == "table" and request.action or nil
-  if is_remote then
-    local allowed, err_code, err_detail = check_remote_authorization(ctx)
-    if not allowed then
-      record_remote_receipt({
-        event = "refused",
-        server = tostring(ctx.server),
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        action = action_name,
-        ok = false,
-        code = err_code,
-        detail = err_detail,
-      })
-      error(err_detail, 0)
-    end
-    if type(rex.exec) ~= "table" or not is_callable(rex.exec.session) then
-      local detail = "remote_exec_unavailable: rex.exec.session is unavailable in this Rex runtime"
-      record_remote_receipt({
-        event = "refused",
-        server = ctx.server,
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        action = action_name,
-        ok = false,
-        code = "remote_exec_unavailable",
-        detail = detail,
-      })
-      error(detail, 0)
-    end
   end
   local argv = {}
   for _, word in ipairs(launcher or { "synth-code" }) do
@@ -253,121 +25,17 @@ local function bridge(ctx, request, launcher)
   end
   local input, encode_error = rex.json.encode(request)
   if not input then error(encode_error, 0) end
-  local result, launch_error
-  if is_remote then
-    result, launch_error = rex.exec.session(argv, {
-      stdin = input,
-      timeout = 25,
-      session_id = ctx.session_id,
-      server = ctx.server,
-    })
-  else
-    result, launch_error = rex.exec(argv, { stdin = input, timeout = 25 })
-  end
-  if not result then
-    if is_remote then
-      if is_disconnect_error(launch_error) then
-        remote_routing.disconnected_servers[ctx.server] = tostring(launch_error)
-        record_remote_receipt({
-          event = "disconnected",
-          server = ctx.server,
-          session_id = ctx.session_id,
-          block_id = ctx.block_id,
-          action = action_name,
-          ok = false,
-          code = "remote_session_disconnected",
-          detail = tostring(launch_error),
-        })
-        error("remote_session_disconnected: " .. tostring(launch_error), 0)
-      end
-      record_remote_receipt({
-        event = "failed",
-        server = ctx.server,
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        action = action_name,
-        ok = false,
-        code = "remote_exec_failed",
-        detail = tostring(launch_error),
-      })
-    end
-    error(launch_error, 0)
-  end
+  local result, launch_error = rex.exec(argv, { stdin = input, timeout = 25 })
+  if not result then error(launch_error, 0) end
   if not result.ok then
     local refused = rex.json.decode(result.stderr)
     if type(refused) == "table" and type(refused.error) == "table" then
-      local rcode = tostring(refused.error.code or "refused")
-      local rdetail = refused.error.detail or "Rex request refused"
-      if is_remote then
-        if rcode == "remote_routing_revoked" or rcode == "revoked" then
-          remote_routing.approved_servers[ctx.server] = nil
-          remote_routing.revoked_servers[ctx.server] = rdetail
-          record_remote_receipt({
-            event = "revoked",
-            server = ctx.server,
-            session_id = ctx.session_id,
-            block_id = ctx.block_id,
-            action = action_name,
-            ok = false,
-            code = rcode,
-            detail = rdetail,
-          })
-        elseif rcode == "remote_session_disconnected" or rcode == "disconnected" then
-          remote_routing.disconnected_servers[ctx.server] = rdetail
-          record_remote_receipt({
-            event = "disconnected",
-            server = ctx.server,
-            session_id = ctx.session_id,
-            block_id = ctx.block_id,
-            action = action_name,
-            ok = false,
-            code = rcode,
-            detail = rdetail,
-          })
-        else
-          record_remote_receipt({
-            event = "refused",
-            server = ctx.server,
-            session_id = ctx.session_id,
-            block_id = ctx.block_id,
-            action = action_name,
-            ok = false,
-            code = rcode,
-            detail = rdetail,
-          })
-        end
-      end
-      error(rcode .. ": " .. rdetail, 0)
-    end
-    if is_remote then
-      record_remote_receipt({
-        event = "failed",
-        server = ctx.server,
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        action = action_name,
-        ok = false,
-        code = "remote_exit_" .. tostring(result.code),
-        detail = "Synth Code Rex command failed (exit " .. tostring(result.code) .. ")",
-      })
+      error(tostring(refused.error.code or "refused") .. ": " .. (refused.error.detail or "Rex request refused"), 0)
     end
     error("Synth Code Rex command failed (exit " .. tostring(result.code) .. ")", 0)
   end
   local body, decode_error = rex.json.decode(result.stdout)
   if not body then error(decode_error, 0) end
-  if is_remote then
-    local receipt = record_remote_receipt({
-      event = "routed",
-      server = ctx.server,
-      session_id = ctx.session_id,
-      block_id = ctx.block_id,
-      action = action_name,
-      ok = true,
-    })
-    if type(body) == "table" and body.remote_receipt == nil then
-      body.remote_receipt = receipt
-    end
-  end
   return body
 end
 
@@ -403,22 +71,13 @@ if rex.args then
 
   local session = rex.session_id
   local block = rex.block_id
-  local bound_server = (rex.args.allow_remote == true and type(rex.args.remote_server) == "string" and #rex.args.remote_server > 0)
-      and rex.args.remote_server or nil
-  if bound_server then
-    local ok_auth, auth_err = pcall(authorize_remote_server, bound_server)
-    if not ok_auth then
-      rex.log("warn", auth_err)
-      return
-    end
-  end
   local sequence = 0
   local function observe(event)
     sequence = sequence + 1
     event.sequence = sequence
     event.action = "interaction"
     event.token = rex.args.token
-    local ok, result = pcall(bridge, {session_id=session, block_id=block, server=bound_server}, event, rex.args.launcher)
+    local ok, result = pcall(bridge, {session_id=session, block_id=block}, event, rex.args.launcher)
     if not ok then rex.log("warn", result) end
   end
 
@@ -482,7 +141,7 @@ if rex.args then
       observe({event="block_closed"})
       rex.stop(0)
     elseif ctx.session_id == session and event.block_id and rex.args.track_lab_panes then
-      local ok, err = pcall(bridge, {session_id=session, block_id=block, server=bound_server}, {
+      local ok, err = pcall(bridge, {session_id=session, block_id=block}, {
         schema = "synth-code.rex-lab-action.v1",
         action = "lab_pane_closed",
         token = rex.args.token,
@@ -491,29 +150,6 @@ if rex.args then
       if not ok then rex.log("warn", err) end
     end
   end)
-
-  if bound_server then
-    local function handle_remote_disconnect(ctx, event)
-      local srv = (type(event) == "table" and event.server) or ctx.server
-      if srv == bound_server or (ctx.session_id == session and srv == nil) then
-        local reason = (type(event) == "table" and event.reason) or "remote_session_disconnected"
-        pcall(disconnect_remote_server, bound_server, reason)
-        rex.log("warn", "remote_session_disconnected: " .. bound_server .. " (" .. tostring(reason) .. ")")
-        rex.stop(0)
-      end
-    end
-    rex.on("server_disconnected", handle_remote_disconnect)
-    rex.on("session_disconnected", handle_remote_disconnect)
-    rex.on("remote_revoked", function(ctx, event)
-      local srv = (type(event) == "table" and event.server) or ctx.server
-      if srv == bound_server or (ctx.session_id == session and srv == nil) then
-        local reason = (type(event) == "table" and event.reason) or "remote_routing_revoked"
-        pcall(revoke_remote_server, bound_server, reason)
-        rex.log("warn", "remote_routing_revoked: " .. bound_server .. " (" .. tostring(reason) .. ")")
-        rex.stop(0)
-      end
-    end)
-  end
   return
 end
 
@@ -523,29 +159,26 @@ local function human_action(ctx)
   end
 end
 
-rex.action{
-  name = "synth_code_float_job",
-  title = "Synth Code: Inspect / Float Job",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    local jobs = bridge(ctx, { action = "jobs" }).jobs
-    local items = {}
-    for _, job in ipairs(jobs or {}) do
-      items[#items + 1] = { id = job.operation, title = job.operation, subtitle = job.state }
-    end
-    if #items == 0 then error("No active Synth Code jobs in this session", 0) end
-    local operation = rex.ui.pick{ title = "Inspect Synth Code Job", items = items }
-    if operation then
-      return bridge(ctx, { action = "float_job", operation = operation })
-    end
-  end,
-}
+-- Each action's work. `rex_actions.py` holds the names, titles and arguments.
+local handlers = {}
+
+handlers.synth_code_float_job = function(ctx)
+  local jobs = bridge(ctx, { action = "jobs" }).jobs
+  local items = {}
+  for _, job in ipairs(jobs or {}) do
+    items[#items + 1] = { id = job.operation, title = job.operation, subtitle = job.state }
+  end
+  if #items == 0 then error("No active Synth Code jobs in this session", 0) end
+  local operation = rex.ui.pick{ title = "Inspect Synth Code Job", items = items }
+  if operation then
+    return bridge(ctx, { action = "float_job", operation = operation })
+  end
+end
 
 if selection_enabled then
   rex.action{
     name = "synth_code_pin_selection",
-    title = "Synth Code: Pin Selection to Research Memory",
+    title = "Synth Code: Save selection to memory",
     category = "Synth Code",
     run = function(ctx)
       human_action(ctx)
@@ -584,88 +217,64 @@ if selection_enabled then
   }
 end
 
-rex.action{
-  name = "synth_code_jump_approval",
-  title = "Synth Code: Jump to Blocked Approval",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    for _, block in ipairs(bridge(ctx, { action = "blocked_blocks" }).blocks or {}) do
-      local response = rex.call("com.superlogical.terminal.program_status", {
-        session_id = ctx.session_id, block_id = block, args = {},
-      })
-      for _, status in ipairs(response and response.records or {}) do
-        if status.effective_app == "synth-code" and status.state == "blocked" and status.kind == "permission" then
-          local result, err = rex.session.focus_block{ block_id = block }
-          if err then error(err, 0) end
-          if ctx.client_id and block ~= ctx.block_id then
-            local inspected = rex.call("client.inspect", {client_id = ctx.client_id})
-            local info = inspected and inspected.client and inspected.client.info
-            if info and info.kind == "app" then
-              rex.client.queue("client.mode.enter", {name = "synth_code_approval", once = true})
-            end
+handlers.synth_code_jump_approval = function(ctx)
+  for _, block in ipairs(bridge(ctx, { action = "blocked_blocks" }).blocks or {}) do
+    local response = rex.call("com.superlogical.terminal.program_status", {
+      session_id = ctx.session_id, block_id = block, args = {},
+    })
+    for _, status in ipairs(response and response.records or {}) do
+      if status.effective_app == "synth-code" and status.state == "blocked" and status.kind == "permission" then
+        local result, err = rex.session.focus_block{ block_id = block }
+        if err then error(err, 0) end
+        if ctx.client_id and block ~= ctx.block_id then
+          local inspected = rex.call("client.inspect", {client_id = ctx.client_id})
+          local info = inspected and inspected.client and inspected.client.info
+          if info and info.kind == "app" then
+            rex.client.queue("client.mode.enter", {name = "synth_code_approval", once = true})
           end
-          return result
         end
+        return result
       end
     end
-    error("No Synth Code block is waiting for approval in this session", 0)
-  end,
-}
+  end
+  error("No Synth Code block is waiting for approval in this session", 0)
+end
 
-rex.action{
-  name = "synth_code_return_focus",
-  title = "Synth Code: Return to Previous Pane",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    local result, err = rex.call("focus_history.reverse", { session_id = ctx.session_id })
-    if err then error(err, 0) end
-    return result
-  end,
-}
+handlers.synth_code_return_focus = function(ctx)
+  local result, err = rex.call("focus_history.reverse", { session_id = ctx.session_id })
+  if err then error(err, 0) end
+  return result
+end
 
 local mcp_events_schema = "synth-code.mcp-events-rex-action.v1"
 
-rex.action{
-  name = "synth_code_mcp_events_hooks",
-  title = "Synth Code: Inspect MCP Event Hooks",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    return bridge(ctx, { schema = mcp_events_schema, action = "mcp_events_hooks" })
-  end,
-}
+handlers.synth_code_mcp_events_hooks = function(ctx)
+  return bridge(ctx, { schema = mcp_events_schema, action = "mcp_events_hooks" })
+end
 
-rex.action{
-  name = "synth_code_mcp_events_dispatch",
-  title = "Synth Code: Dispatch MCP Events to Rex Hooks",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    local mode = rex.ui.pick{
-      title = "MCP Events Dispatch Mode",
-      items = {
-        {
-          id = "dry_run",
-          title = "Dry-Run Preview",
-          subtitle = "Preview matched hooks and floating panel updates without mutations",
-        },
-        {
-          id = "live",
-          title = "Dispatch Once",
-          subtitle = "Run one bounded MCP events pass into local Rex hooks",
-        },
+handlers.synth_code_mcp_events_dispatch = function(ctx)
+  local mode = rex.ui.pick{
+    title = "MCP Events Dispatch Mode",
+    items = {
+      {
+        id = "dry_run",
+        title = "Dry-Run Preview",
+        subtitle = "Preview matched hooks and floating panel updates without mutations",
       },
-    }
-    if not mode then return end
-    return bridge(ctx, {
-      schema = mcp_events_schema,
-      action = "mcp_events_dispatch",
-      dry_run = (mode == "dry_run"),
-    })
-  end,
-}
+      {
+        id = "live",
+        title = "Dispatch Once",
+        subtitle = "Run one bounded MCP events pass into local Rex hooks",
+      },
+    },
+  }
+  if not mode then return end
+  return bridge(ctx, {
+    schema = mcp_events_schema,
+    action = "mcp_events_dispatch",
+    dry_run = (mode == "dry_run"),
+  })
+end
 
 local lab_schema = "synth-code.rex-lab-action.v1"
 
@@ -703,139 +312,218 @@ local function apply_lab_panes(ctx, receipt)
   return receipt
 end
 
-rex.action{
-  name = "synth_code_lab_open",
-  title = "Synth Code: Open Run Layout",
-  category = "Synth Code Lab",
-  run = function(ctx)
-    human_action(ctx)
-    return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_open" }))
-  end,
-}
+handlers.synth_code_lab_open = function(ctx)
+  return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_open" }))
+end
 
-rex.action{
-  name = "synth_code_lab_follow",
-  title = "Synth Code: Follow Active Cursor",
-  category = "Synth Code Lab",
-  run = function(ctx)
-    human_action(ctx)
-    return bridge(ctx, { schema = lab_schema, action = "lab_follow", enabled = "toggle" })
-  end,
-}
+handlers.synth_code_lab_follow = function(ctx)
+  return bridge(ctx, { schema = lab_schema, action = "lab_follow", enabled = "toggle" })
+end
 
-rex.action{
-  name = "synth_code_lab_compare",
-  title = "Synth Code: Compare Active vs Pin",
-  category = "Synth Code Lab",
-  run = function(ctx)
-    human_action(ctx)
-    return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_compare" }))
-  end,
-}
+handlers.synth_code_lab_compare = function(ctx)
+  return apply_lab_panes(ctx, bridge(ctx, { schema = lab_schema, action = "lab_compare" }))
+end
 
-rex.action{
-  name = "synth_code_lab_pin",
-  title = "Synth Code: Pin Active View",
-  category = "Synth Code Lab",
-  run = function(ctx)
-    human_action(ctx)
-    return bridge(ctx, { schema = lab_schema, action = "lab_pin", mode = "toggle" })
-  end,
-}
+handlers.synth_code_lab_pin = function(ctx)
+  return bridge(ctx, { schema = lab_schema, action = "lab_pin", mode = "toggle" })
+end
 
-rex.action{
-  name = "synth_code_lab_attention",
-  title = "Synth Code: Jump to Waiting Pane",
-  category = "Synth Code Lab",
-  run = function(ctx)
-    human_action(ctx)
-    local receipt = bridge(ctx, { schema = lab_schema, action = "lab_attention" })
-    if type(receipt) == "table" and type(receipt.pane) == "table" and type(receipt.pane.block_id) == "string" then
-      local focused, err = rex.session.focus_block{ block_id = receipt.pane.block_id }
-      if not focused then error(err, 0) end
+handlers.synth_code_lab_attention = function(ctx)
+  local receipt = bridge(ctx, { schema = lab_schema, action = "lab_attention" })
+  if type(receipt) == "table" and type(receipt.pane) == "table" and type(receipt.pane.block_id) == "string" then
+    local focused, err = rex.session.focus_block{ block_id = receipt.pane.block_id }
+    if not focused then error(err, 0) end
+  end
+  return receipt
+end
+
+-- A person's own actions and keys are data beside this file. Nothing in them is evaluated.
+local own
+local own_keys = { bound = {}, kept_existing = {}, replaced = {} }
+
+handlers.synth_code_keys = function()
+  local reply = { mode = own and own.mode or "none" }
+  for list, rows in pairs(own_keys) do reply[list] = #rows > 0 and rows or nil end
+  return reply
+end
+
+-- catalogue:begin (rendered from rex_actions.py)
+local catalogue = {
+  {name = "synth_code_float_job", title = "Synth Code: Open job in its own pane", description = "Opens a running job in its own pane", category = "Synth Code", person = true},
+  {name = "synth_code_jump_approval", title = "Synth Code: Go to what needs you", description = "Focuses the session that waits for an approval", category = "Synth Code", person = true},
+  {name = "synth_code_return_focus", title = "Synth Code: Back to the previous pane", description = "Moves focus to the pane before this one", category = "Synth Code", person = true},
+  {name = "synth_code_mcp_events_hooks", title = "Synth Code: List event hooks", description = "Lists the hooks that follow MCP events", category = "Synth Code", person = true},
+  {name = "synth_code_mcp_events_dispatch", title = "Synth Code: Run hooks for this session", description = "Runs one pass of MCP events", category = "Synth Code", person = true},
+  {name = "synth_code_lab_open", title = "Synth Code: Open run layout", description = "Opens panes for the active run", category = "Synth Code Lab", person = true},
+  {name = "synth_code_lab_follow", title = "Synth Code: Follow active trial", description = "Follows or stops following the active trial", category = "Synth Code Lab", person = true},
+  {name = "synth_code_lab_compare", title = "Synth Code: Compare with pinned", description = "Opens the active trial beside the pinned one", category = "Synth Code Lab", person = true},
+  {name = "synth_code_lab_pin", title = "Synth Code: Pin active trial", description = "Pins or releases the active trial", category = "Synth Code Lab", person = true},
+  {name = "synth_code_lab_attention", title = "Synth Code: Go to waiting pane", description = "Focuses the pane that waits for a person", category = "Synth Code Lab", person = true},
+  {name = "synth_code_keys", title = "Synth Code: List your keys", description = "Lists the keys from the action file and the ones Rex already used", category = "Synth Code", person = false},
+  {name = "synth_code_project_action", title = "Synth Code: Run project action", description = "Runs an approved action of this project", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Action", maxLength = 256}}}},
+  {name = "synth_code_panel_open", title = "Synth Code: Open panel", description = "Opens a comparison or a question beside this session", category = "Synth Code", person = false, args = {type = "object", properties = {panel = {type = "string", description = "Panel", enum = {"comparison", "question"}}, name = {type = "string", description = "Name", maxLength = 256}, place = {type = "string", description = "Place", enum = {"float", "right", "left", "above", "below"}}, question = {type = "string", description = "Question", maxLength = 256}}, required = {"panel"}}},
+  {name = "synth_code_result_open", title = "Synth Code: Open search result", description = "Opens the selected Local Index result beside this session", category = "Synth Code", person = false, args = {type = "object", properties = {place = {type = "string", description = "Place", enum = {"float", "right", "left", "above", "below"}}}}},
+  {name = "synth_code_block_open", title = "Synth Code: Open script panel", description = "Opens a table or chart that your panel script drives, beside this session", category = "Synth Code", person = false, args = {type = "object", properties = {block = {type = "string", description = "Table or chart", maxLength = 256}, place = {type = "string", description = "Place", enum = {"float", "right", "left", "above", "below"}}}}},
+  {name = "synth_code_panel_list", title = "Synth Code: List panels", description = "Lists the panels of this session and their state", category = "Synth Code", person = false},
+  {name = "synth_code_panel_minimize", title = "Synth Code: Minimize panel", description = "Hides a floating panel; its program keeps running", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}}}},
+  {name = "synth_code_panel_restore", title = "Synth Code: Restore panel", description = "Shows a minimized panel again", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}}}},
+  {name = "synth_code_panel_resize", title = "Synth Code: Resize panel", description = "Moves and sizes a floating panel", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}, x = {type = "number", description = "Left", minimum = 0, maximum = 1}, y = {type = "number", description = "Top", minimum = 0, maximum = 1}, width = {type = "number", description = "Width", minimum = 0, maximum = 1}, height = {type = "number", description = "Height", minimum = 0, maximum = 1}}, required = {"x", "y", "width", "height"}}},
+  {name = "synth_code_panel_order", title = "Synth Code: Move panel to front or back", description = "Moves a floating panel to the front or the back", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}, to = {type = "string", description = "Position", enum = {"front", "back"}}}, required = {"to"}}},
+  {name = "synth_code_panel_detach", title = "Synth Code: Detach panel", description = "Takes a panel out of its window; its program keeps running", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}}}},
+  {name = "synth_code_panel_attach", title = "Synth Code: Attach panel", description = "Puts a panel back in the window, in a floating layer or beside this session", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}, place = {type = "string", description = "Place", enum = {"float", "right", "left", "above", "below"}}}}},
+  {name = "synth_code_panel_pin", title = "Synth Code: Pin panel", description = "Keeps a panel on its evidence, or lets it follow again", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}, pinned = {type = "boolean", description = "Pinned"}}}},
+  {name = "synth_code_panel_close", title = "Synth Code: Close panel", description = "Closes a panel; Reopen panel undoes it for a short time", category = "Synth Code", person = true, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}}}},
+  {name = "synth_code_panel_reopen", title = "Synth Code: Reopen panel", description = "Undoes this person's last close in Rex", category = "Synth Code", person = true},
+  {name = "synth_code_layout_list", title = "Synth Code: List layouts", description = "Lists the saved layouts and the one applied here", category = "Synth Code", person = false},
+  {name = "synth_code_layout_save", title = "Synth Code: Save layout", description = "Saves where the panels of this session are now, their pins and their evidence", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Name", maxLength = 256}, replace = {type = "boolean", description = "Replace"}}, required = {"name"}}},
+  {name = "synth_code_layout_preview", title = "Synth Code: Preview layout", description = "Shows what a layout would open and move", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
+  {name = "synth_code_layout_apply", title = "Synth Code: Apply layout", description = "Moves the open panels into a layout and opens the missing ones", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
+  {name = "synth_code_layout_restore", title = "Synth Code: Restore arrangement", description = "Puts the panels back where they were before the layout", category = "Synth Code", person = false},
+  {name = "synth_code_layout_disable", title = "Synth Code: Disable layout", description = "Turns a layout off, and restores the arrangement if it is applied", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
+  {name = "synth_code_layout_enable", title = "Synth Code: Enable layout", description = "Turns a layout on again", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
+  {name = "synth_code_layout_delete", title = "Synth Code: Delete layout", description = "Deletes a layout, and restores the arrangement if it is applied", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
+}
+-- catalogue:end
+
+local request_schema = "synth-code.rex-action-request.v1"
+local own_schema = "synth-code.rex-own-actions.v1"
+
+local function primary_endpoint(ctx)
+  if ctx.server then return nil end
+  local status, err = rex.call("server.status", {})
+  if not status then error(err, 0) end
+  for _, listener in ipairs(status.listeners or {}) do
+    if listener.primary then return listener.endpoint end
+  end
+  error("server_endpoint_absent: Rex does not name its own address", 0)
+end
+
+local function is_person(ctx)
+  return ctx.origin == "palette" or ctx.origin == "key"
+end
+
+-- One request. A missing argument with several choices comes back as a list to pick from.
+local function ask(ctx, verb, name, args)
+  local given = copy_table(args or {})
+  local server = primary_endpoint(ctx)
+  while true do
+    local reply = bridge(ctx, {
+      schema = request_schema, action = verb, name = name, server = server,
+      person = is_person(ctx), args = next(given) and given or nil,
+    })
+    if not reply.choice then return reply, given end
+    if not is_person(ctx) then error("choice_required: " .. reply.choice.title, 0) end
+    local picked = rex.ui.pick{ title = reply.choice.title, items = reply.choice.items }
+    if not picked then return nil end
+    given[reply.choice.param] = picked
+  end
+end
+
+-- Synth Code hands back the calls that must come from this person's own client, such as undo.
+local function run_here(ctx, name, args)
+  local reply = ask(ctx, "run", name, args)
+  local call = reply and reply.result and reply.result.call
+  if not call then return reply end
+  local result, err = rex.call(call.method, call.args)
+  if err then error(err, 0) end
+  return result
+end
+
+local function run_steps(ctx, name, args)
+  local plan = ask(ctx, "plan", name, args)
+  if not plan then return end
+  for index, step in ipairs(plan.steps) do
+    if #step.missing > 0 then
+      error("rex_method_missing: step " .. index .. " needs " .. table.concat(step.missing, ", "), 0)
     end
-    return receipt
-  end,
-}
+  end
+  for index, step in ipairs(plan.steps) do
+    if step.gesture == "person" then human_action(ctx) end
+    local work = step.runs == "rex_lua" and handlers[step.action] or run_here
+    local ok, err
+    if work == run_here then
+      ok, err = pcall(run_here, ctx, step.action, step.args)
+    else
+      ok, err = pcall(work, ctx, step.args)
+    end
+    if not ok then
+      error("step " .. index .. " of " .. #plan.steps .. " (" .. step.action .. "): " .. tostring(err), 0)
+    end
+  end
+  return { action = plan.action, steps = #plan.steps, complete = true }
+end
 
-rex.action{
-  name = "synth_code_remote_status",
-  title = "Synth Code: Remote Session Routing Status",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    local summary = remote_status(ctx.server)
-    summary.receipts = remote_receipts()
-    return summary
-  end,
-}
+handlers.synth_code_project_action = function(ctx, args)
+  return run_steps(ctx, "synth_code_project_action", args)
+end
 
-rex.action{
-  name = "synth_code_remote_authorize",
-  title = "Synth Code: Authorize Remote Session Routing",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    if not ctx.server or ctx.server == "" then
-      error("Current Rex session is local; no remote server to authorize", 0)
-    end
-    local choice = rex.ui.pick{
-      title = "Authorize Remote Session Routing (" .. tostring(ctx.server) .. ")",
-      items = {
-        {
-          id = "cancel",
-          title = "Keep Local-Only (Cancel)",
-          subtitle = "Refuse remote rex.exec.session routing for this server",
-        },
-        {
-          id = "authorize",
-          title = "Authorize Remote Server",
-          subtitle = "Allow rex.exec.session routing for " .. tostring(ctx.server),
-        },
-      },
-    }
-    if choice ~= "authorize" then
-      return { authorized = false, server = ctx.server }
-    end
-    return authorize_remote_server(ctx.server)
-  end,
-}
+local function register(entry, work)
+  rex.action{
+    name = entry.name, title = entry.title, description = entry.description,
+    category = entry.category, args = entry.args,
+    run = function(ctx, args)
+      if entry.person then human_action(ctx) end
+      return work(ctx, args)
+    end,
+  }
+end
 
-rex.action{
-  name = "synth_code_remote_disconnect",
-  title = "Synth Code: Disconnect Remote Session Routing",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    if not ctx.server or ctx.server == "" then
-      error("Current Rex session is local; no remote server to disconnect", 0)
-    end
-    return disconnect_remote_server(ctx.server, "user_disconnected")
-  end,
-}
+for _, entry in ipairs(catalogue) do
+  local name = entry.name
+  register(entry, handlers[name] or function(ctx, args) return run_here(ctx, name, args) end)
+end
 
-rex.action{
-  name = "synth_code_remote_revoke",
-  title = "Synth Code: Revoke Remote Session Routing",
-  category = "Synth Code",
-  run = function(ctx)
-    human_action(ctx)
-    if ctx.server and ctx.server ~= "" then
-      return revoke_remote_server(ctx.server, "user_revoked")
+
+local function read_own()
+  local folder = debug.getinfo(1, "S").source:match("^@?(.*)/[^/]*$")
+  local file = folder and io.open(folder .. "/synth_code_actions.json", "r")
+  if not file then return nil end
+  local text = file:read("*a")
+  file:close()
+  local own = rex.json.decode(text)
+  if type(own) ~= "table" or own.schema ~= own_schema then
+    rex.log("warn", "synth_code_actions.json was written by another version")
+    return nil
+  end
+  return own
+end
+
+-- Rex compares keys itself, so another spelling of the same key is still the same key.
+local function used_by(key)
+  local mode, plain = key:match("^([^/]+)/(.+)$")
+  for _, row in ipairs(rex.bindings{ key = plain or key, mode = mode }) do
+    if row.mode == mode then return row.action or "a function" end
+  end
+end
+
+local function bind_own(keys)
+  for _, key in ipairs(keys) do
+    local existing = used_by(key.key)
+    local list = own_keys.bound
+    if existing and existing ~= key.action then
+      list = key.replace and own_keys.replaced or own_keys.kept_existing
     end
-    local approved = sorted_keys(remote_routing.approved_servers)
-    if #approved == 0 then
-      return disable_remote_routing()
-    end
-    local items = {}
-    for _, srv in ipairs(approved) do
-      items[#items + 1] = { id = srv, title = srv, subtitle = "Revoke remote session routing" }
-    end
-    local target = rex.ui.pick{ title = "Revoke Remote Rex Server", items = items }
-    if not target then return end
-    return revoke_remote_server(target, "user_revoked")
-  end,
-}
+    if list ~= own_keys.kept_existing then rex.bind(key.key, key.action, key.args) end
+    list[#list + 1] = { key = key.key, action = key.action, used_by = existing }
+  end
+end
+
+own = read_own()
+if own and own.mode ~= "safe" then
+  for _, entry in ipairs(own.actions or {}) do
+    local name = entry.name
+    register(entry, function(ctx, args) return run_steps(ctx, name, args) end)
+  end
+  if own.keys and #own.keys > 0 then bind_own(own.keys) end
+end
+
+-- Rex 1.1 draws tables and charts as blocks of their own. An older Rex runs them in a terminal pane.
+local here = debug.getinfo(1, "S").source:match("^@?(.*)/[^/]*$")
+local plugin = here and type(rex.plugin) == "table" and io.open(here .. "/synth_code_blocks.lua", "r")
+if plugin then
+  plugin:close()
+  rex.plugin{ name = "ai.usesynth.code", module = "synth_code_blocks" }
+end
 
 rex.bind("synth_code_approval/escape", "synth_code_return_focus")
 
@@ -851,12 +539,4 @@ rex.set("resume.trust.synth-code-uuid", {
 rex.set("resume.trust.synth-code-encoded-run", {
   command = { "synth-code", "--state", state_path, "--rex-run-hex", rex.match.id, rex.match.id, "attach" },
 })
-return {
-  authorize_remote_server = authorize_remote_server,
-  revoke_remote_server = revoke_remote_server,
-  disconnect_remote_server = disconnect_remote_server,
-  disable_remote_routing = disable_remote_routing,
-  remote_status = remote_status,
-  remote_receipts = remote_receipts,
-  bridge = bridge,
-}
+return { bridge = bridge }

@@ -13,6 +13,7 @@ from datetime import UTC, datetime, tzinfo
 from typing import Any
 
 from ..account_summary import parse_instant
+from ..fault_words import failed_line
 from .rate_limits_schema import (
     CHATGPT_5H_WINDOW_SECONDS,
     CHATGPT_WEEKLY_WINDOW_SECONDS,
@@ -119,8 +120,7 @@ class AccountUsageSummary:
         if self.core_ring_state is RingState.SIGNED_OUT:
             return f"{source_label} · Signed out"
         if self.core_ring_state is RingState.UNAVAILABLE:
-            reason = self.core_snapshot.unavailable_reason or "Usage unavailable"
-            return f"{source_label} · {reason}"
+            return failed_line(source_label, self.core_snapshot.unavailable_reason or "Usage unavailable")
         left = format_fraction_left(self.core_ring_remaining_fraction)
         reset = self.format_core_reset_label(tz)
         visible_windows = self._visible_windows(self.core_snapshot.windows)

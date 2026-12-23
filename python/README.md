@@ -1,13 +1,13 @@
 # Synth Code
 
-**Build** `0.0.6`
+**Build** `0.0.7`
 
 Synth Code is a terminal coding agent for researchers backed by a Rust/Temper runtime that owns turns, tool calls, approvals, monitors, and the durable journal. Core and side agents (**Manager**, **Advisor**, and **Visualizer**) wait for your approval before making writes or paid launches.
 
 - **Providers and default-on side agents:** Inkling runs via Synth (`/login synth`) and GPT runs via your ChatGPT sign-in (`/login codex`). Side agents are **on by default** and use Inkling through your Synth plan. Use `/providers set codex side` to route side agents through ChatGPT, `/model` to select a model, or `synth-code side-agents off` to disable side agents.
 - **Glyph visual views:** Responsive terminal views (via `synth-glyph`) at 48, 80, and 96 columns, covering evaluations, paired comparisons, evidence inspection, optimizer frontiers, and autoresearch runs.
-- **Rex Lua pane controls:** Opt-in pane navigation and layouts via `synth-code rex setup` and `synth-code rex doctor` (macOS desktop status and resume), constrained to read-only bridge actions.
-- **macOS Desktop companion** connects a separately installed Mac app and floating Pill to the same local runtime as the terminal. Manager can delegate work to Advisor and Visualizer. The terminal works independently.
+- **Rex Lua pane controls:** Opt-in actions, panels, layouts and hooks via `synth-code rex enable` (macOS). Nothing here approves a request or grants a permission.
+- **macOS Desktop companion** connects the Mac app, which `synth-code desktop install` builds, and its floating Pill to the same local runtime as the terminal. Manager can delegate work to Advisor and Visualizer. The terminal works independently.
 - **Bundled plugin packs** include `harbor`, `hillclimb`, `containers`, `jobs`, `econ`, `pressure`, `tanha`, `tracepress`, `dspy`, `gepa-ai`, `core`, `glyph`, and `subagents`.
 - **Approved Python jobs:** Core can propose DSPy and gepa-ai jobs as confined scripts. Approval binds the exact script and inputs by SHA-256.
 - **Research records, memory, and walkthroughs:** Cross-session research records, structured finished-result walkthroughs, local memory (`synth-code memory`, `pressure`, `tanha`), saved review workflows (`synth-code review-workflow`), local resource review (pause and dispute), and hosted artifacts (`publish`, `pin`, `artifact`, `share`, `unshare`).

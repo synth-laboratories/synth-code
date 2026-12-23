@@ -76,6 +76,8 @@ _WIDGETS = sequence(
             "project-timeline",
             "critic-review",
             "experiment-ledger",
+            "worker-lanes",
+            "swarm-conflicts",
             "swarm-dock",
             "cross-member-frontier",
             "report-feed",
@@ -83,7 +85,7 @@ _WIDGETS = sequence(
             "eval-lanes",
         ]
     },
-    4,
+    6,
 )
 _HILLCLIMB_FIELDS = frozenset(
     {"failures", "in flight", "spend", "held-out", "subscription window", "rollouts completed"}
@@ -1672,7 +1674,7 @@ def _widget_lines(widget, data, context):
         yield from _craftax_map(data, context)
     elif widget in ("project-timeline", "critic-review", "experiment-ledger"):  # release:autoresearch
         yield from render_ar_single_widget(widget, data, context)  # release:autoresearch
-    elif widget in ("swarm-dock", "cross-member-frontier", "report-feed", "provider-health"):  # release:autoresearch
+    elif widget in ("worker-lanes", "swarm-conflicts", "swarm-dock", "cross-member-frontier", "report-feed", "provider-health"):  # release:autoresearch
         yield from render_ar_swarm_widget(widget, data, context)  # release:autoresearch
     elif widget == "eval-lanes":
         yield from render_eval_widget(widget, data, context)

@@ -21,7 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .memory.redact import SecretKind
+from .redact import SecretKind
 from .research_record import (
     AppendReceipt,
     BuildProvenance,

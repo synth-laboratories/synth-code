@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 from . import approvals, history, installer, runtimes, ui_trace
 from .approval_errors import DeliveryState
+from .cli_refusal import CommandParser, print_error
 from .client import Client, Rejected, bound_workspace
 from .edition import (
     BUILD_EDITION,
@@ -33,15 +34,23 @@ from .edition import (
     feature_available,
     require_feature,
     require_job_action,
+    require_rex_view_action,
     require_skill_action,
 )
+from .fault_words import crash_line, failed_line
+from .labels import refusal_words
+from .lite_plugins import commands as lite_commands
+from .lite_plugins.installer import LiteInstallRefused
 from .operator import preview
 from .permission_mode import PermissionMode
+from .relaunch import program_argv
 from .runtime_refusal import RuntimeUnreachable
 from .runtimes import RuntimeControlRefused
 from .session import connect, edit, message, state_for, validate_message
+from .session_command import session_command
 from .synth_extra import SynthExtraMissing
 from .terminal import terminal
+from .terminal_output import json_text, print_text
 from .view import TerminalRequiredError, WorkspaceViewBusy, run_curses, workspace_view
 
 # CLI commands that need the optional ``synth`` extra, keyed to the module it provides.
@@ -65,7 +74,7 @@ def require_synth_extra(op):
 def _view_command(
     launcher, workspace, client, *, explicit_state, opened_workspace, view, rex_server=None
 ):
-    command = list(launcher or [str(Path(sys.argv[0]).absolute())])
+    command = program_argv(launcher)
     command.extend(["--workspace", str(workspace), "--run", client.run])
     if explicit_state:
         command.extend(["--state", str(client.state)])
@@ -83,7 +92,7 @@ def _view_command(
 
 def _reload_command(launcher, workspace, client, view: str, *, rex_server=None) -> list[str]:
     """The argv the TUI re-execs on reload: same run and view, and the same UI trace sink."""
-    command = list(launcher or [str(Path(sys.argv[0]).absolute())])
+    command = program_argv(launcher)
     command.extend([
         "--workspace", str(workspace), "--state", str(client.state),
         "--run", client.run, "--wire-version", str(client.version),
@@ -108,7 +117,7 @@ class _ProductVersion(argparse.Action):
             line = version_line()
         except NativeRuntimeRefused as refusal:
             parser.exit(1, f"{refusal}\n")
-        print(line)
+        print_text(line)
         parser.exit(0)
 
 
@@ -262,7 +271,7 @@ def _read_json_file(path: Path, field_name: str) -> object:
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         raise CliInputError(
             "input_file_unreadable",
-            f"{field_name} file cannot be read ({type(exc).__name__}): {raw_str}",
+            failed_line(f"{field_name} file cannot be read", exc) + f": {raw_str}",
             ids={field_name: raw_str},
         ) from exc
     try:
@@ -295,7 +304,7 @@ def _read_bytes_file(path: Path, field_name: str) -> bytes:
     except (OSError, ValueError) as exc:
         raise CliInputError(
             "input_file_unreadable",
-            f"{field_name} file cannot be read ({type(exc).__name__}): {raw_str}",
+            failed_line(f"{field_name} file cannot be read", exc) + f": {raw_str}",
             ids={field_name: raw_str},
         ) from exc
 
@@ -376,18 +385,20 @@ def _approve(client: Client, effect: str, digest: str, *, apply: bool) -> None:
     With `apply=False` the effect is only approved, and the output names the `execute` step
     still needed. A refusal keeps the daemon's code, the stage it stopped at and the next step.
     """
-    if not apply:
-        result = client.send("approve", effect=effect, digest=digest)
-        print(json.dumps({
-            "effect": effect,
-            "approved": True,
-            "applied": False,
-            "next": f"synth-code execute {effect}",
-            **({"result": result} if result is not None else {}),
-        }, ensure_ascii=True))
-        return
     try:
-        outcome = approvals.approve_with_receipt(client, effect, digest)
+        pending = approvals.waiting(client, effect)
+        if not apply:
+            approvals.readable(client, effect, digest, pending)
+            result = client.send("approve", effect=effect, digest=digest)
+            print(json.dumps({
+                "effect": effect,
+                "approved": True,
+                "applied": False,
+                "next": f"synth-code execute {effect}",
+                **({"result": result} if result is not None else {}),
+            }, ensure_ascii=True))
+            return
+        outcome = approvals.approve_with_receipt(client, effect, digest, pending=pending)
     except approvals.ApprovalStale as stale:
         raise CliInputError(
             stale.code,
@@ -409,6 +420,7 @@ def _approve(client: Client, effect: str, digest: str, *, apply: bool) -> None:
         ) from failed
     receipt = outcome.receipt
     uncertain = receipt is not None and receipt.delivery_state == DeliveryState.DELIVERY_UNCERTAIN.value
+    installed = None if outcome.pack is None else outcome.pack.installed
     print(json.dumps({
         "effect": effect,
         "approved": True,
@@ -417,15 +429,21 @@ def _approve(client: Client, effect: str, digest: str, *, apply: bool) -> None:
         **({"receipt": receipt.to_dict()} if receipt is not None else {}),
         **({"next": f"Run `synth-code approvals --json` and `synth-code trace` to see whether {effect} "
                     "was applied; do not approve it again."} if uncertain else {}),
+        **({"installed": installed} if installed is not None else {}),
     }, ensure_ascii=True))
     if uncertain:
         raise SystemExit(APPROVE_UNCERTAIN_EXIT)
+    if outcome.pack is not None and outcome.pack.refused is not None:
+        from .plugin_commands import refusal_fields
+
+        print_error(refusal_fields(outcome.pack.refused))
+        raise SystemExit(2)
 
 
 def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
     """Persist an unexpected CLI traceback to a log file and return (report_id, log_path)."""
     report_id = f"sc-{uuid4().hex[:12]}"
-    formatted = "".join(traceback.format_exception(type(failure), failure, failure.__traceback__))
+    formatted = _redact_text("".join(traceback.format_exception(type(failure), failure, failure.__traceback__)))
     candidates = [
         Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
         / "synth-code"
@@ -436,6 +454,7 @@ def _write_crash_report(failure: BaseException) -> tuple[str, Path]:
         try:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             log_path = directory / f"{report_id}.log"
+            log_path.touch(mode=0o600, exist_ok=False)
             log_path.write_text(formatted, encoding="utf-8")
             return report_id, log_path
         except OSError:
@@ -526,7 +545,6 @@ def _add_memory_preferences_and_recall_arguments(memory_parser: argparse.Argumen
             "explicit_correction",
             "project_setting",
             "user_default",
-            "adapted_suggestion",
         ),
         default="project_setting",
         help="Precedence layer for --set updates",
@@ -623,9 +641,12 @@ def _run_memory_preferences(args: dict[str, Any], *, workspace: Path) -> int:
         PREFERENCE_STORE_SCHEMA,
         PreferenceAuthorityForbiddenError,
         PreferenceError,
-        PreferenceStore,
+        preferences_path,
         validate_preference_key_value,
     )
+    from .memory_command import interaction_settings
+    from .memory_labels import disagreement_row, source_label
+    from .preference_migration import open_preferences, open_store, standing_disagreements
 
     project_id = _resolve_memory_project_id(args.get("memory_project"), workspace)
     assignments: list[str] = list(args.get("pref_set") or [])
@@ -656,13 +677,15 @@ def _run_memory_preferences(args: dict[str, Any], *, workspace: Path) -> int:
         parsed_pairs.append((key, val))
 
     store_path = Path(args["memory_store_path"]) if args.get("memory_store_path") is not None else (
-        _synth_code_home() / "interaction-preferences.json"
+        preferences_path()
     )
     clean_reason = _redact_text(str(args.get("pref_reason") or ""))
     layer = str(args.get("pref_layer") or "project_setting")
 
     try:
-        store = PreferenceStore(store_path)
+        # Another project's name says nothing about where its side-angel files are.
+        own = args.get("memory_store_path") is None and args.get("memory_project") is None
+        store = open_preferences(workspace, state=args.get("state")) if own else open_store(store_path)
         applied = []
         if do_reset:
             applied.append(
@@ -672,6 +695,8 @@ def _run_memory_preferences(args: dict[str, Any], *, workspace: Path) -> int:
             applied.append(store.set_preference(project_id, key, val, layer=layer, reason=clean_reason))
         resolved = store.resolve_all(project_id)
         history_entries = store.history(project_id)
+        disagreements = standing_disagreements(store, project_id)
+        interactions = interaction_settings(store, project_id)
     except PreferenceAuthorityForbiddenError as error:
         raise CliInputError(
             error.code,
@@ -686,9 +711,9 @@ def _run_memory_preferences(args: dict[str, Any], *, workspace: Path) -> int:
             "schema": PREFERENCE_STORE_SCHEMA,
             "project_id": project_id,
             "store_path": str(store_path),
-            "adaptation_opt_in": store.is_adaptation_opt_in(project_id),
-            "adaptation_paused": store.is_adaptation_paused(project_id),
             "effective": {k: resolved[k].to_dict() for k in sorted(resolved)},
+            "interactions": [item.to_dict() for item in interactions],
+            "disagreements": [item.to_dict() for item in disagreements],
             "values": {k: resolved[k].value for k in sorted(resolved)},
             "revisions_applied": [rev.to_dict() for rev in applied],
             "revision_count": len(history_entries),
@@ -698,13 +723,14 @@ def _run_memory_preferences(args: dict[str, Any], *, workspace: Path) -> int:
     if args.get("memory_json"):
         print(json.dumps(payload, indent=2))
     else:
-        print(
-            f"Interaction preferences (project={payload['project_id']}, "
-            f"adaptation_opt_in={payload['adaptation_opt_in']}, "
-            f"adaptation_paused={payload['adaptation_paused']}):"
-        )
-        for key, entry in payload["effective"].items():
-            print(f"  {key}: {entry['value']} ({entry['source_layer']}, rev={entry['revision']})")
+        print_text(f"Interaction preferences (project={payload['project_id']}):")
+        for key, row in sorted(resolved.items()):
+            why = _redact_text(row.reason)
+            print_text(f"  {key}: {row.value} ({row.scope.value} scope, {source_label(row)}, rev={row.revision}, {why})")
+        for scoped in interactions:
+            print_text(f"  interaction {scoped.session[:12]}: {', '.join(f'{k}={v}' for k, v in scoped.settings.items())}")
+        for item in disagreements:
+            print_text(f"  0.0.6: {disagreement_row(item)}")
     return 0
 
 
@@ -759,21 +785,21 @@ def _run_memory_recall(args: dict[str, Any], *, workspace: Path) -> int:
         print(json.dumps(payload, indent=2))
     else:
         if not payload["workspace_opt_in"]:
-            print(f"Budgeted recall disabled for project {payload['project_id']} (workspace opt-in is off).")
+            print_text(f"Budgeted recall disabled for project {payload['project_id']} (workspace opt-in is off).")
         elif not payload["selected"]:
-            print(
+            print_text(
                 f"No matching recall entries for project {payload['project_id']} "
                 f"(omitted={payload['omitted_count']})."
             )
         else:
-            print(
+            print_text(
                 f"Budgeted recall (project={payload['project_id']}, "
                 f"tokens={payload['tokens_used']}/{payload['budget_tokens']}, "
                 f"bytes={payload['bytes_used']}/{payload['budget_bytes']}, "
                 f"omitted={payload['omitted_count']}):"
             )
             for item in payload["selected"]:
-                print(
+                print_text(
                     f"  [{item['kind']}] {item['entry_id']}: {item['summary']} "
                     f"(receipt={item['audit_receipt_id']})"
                 )
@@ -830,7 +856,7 @@ def _run_memory_forget(args: dict[str, Any], *, workspace: Path) -> int:
     if args.get("memory_json"):
         print(json.dumps(payload, indent=2))
     else:
-        print(
+        print_text(
             f"Forgotten optional content for entry {payload['entry_id']} "
             f"(project={payload['project_id']}, receipt={payload['audit_receipt_id']})."
         )
@@ -905,7 +931,7 @@ def _add_surfaces_arguments(parser: argparse.ArgumentParser) -> None:
     p_scene.add_argument("--store", dest="surfaces_store", type=Path, default=None, help="Path to SurfaceGraph JSON store")
     p_scene.add_argument("--json", dest="surfaces_json", action="store_true", help="Emit JSON output")
 
-    p_lua = sub.add_parser("lua-check", help="Validate Lua syntax via luac -p and preview sandboxed dry-run")
+    p_lua = sub.add_parser("lua-check", help="Validate Lua syntax and preview sandboxed dry-run")
     p_lua.add_argument("script", type=Path, help="Path to Lua orchestration script")
     p_lua.add_argument("--event", dest="surfaces_event", default=None, help="Event type to preview (local or mcp:<server>/<event>)")
     p_lua.add_argument("--payload", dest="surfaces_payload", default=None, help="JSON object payload for the preview event")
@@ -929,42 +955,53 @@ def _customer_api_key_present() -> bool:
     )
 
 
-def _observe_local_experimental_catalog(workspace: Path | None = None):
+def _observe_local_experimental_catalog(workspace: Path | None = None, *, state: Path | None = None, run: str | None = None):
+    """The list `/experimental` shows, read from this project's saved grants without a session."""
     from .readiness_snapshot import (
         HillclimbGepaProbe,
         LocalIndexProbe,
         build_experimental_catalog,
     )
 
+    hillclimb_enabled, local_index = False, LocalIndexProbe(opt_in_enabled=False, installed=False)
+    # A build without the companion keeps no record of an owner's grant, so neither can be on.
+    if feature_available(Feature.SIDE_AGENTS_MCP):
+        from .companion import index_setup
+        from .companion.catalog import project_catalog
+        from .companion.storage import AtRest, Local
+        from .plugin_registry import RegistryContext
+
+        root = _resolve_workspace(workspace or Path.cwd())
+        saved = AtRest(state=(state or state_for(root)).expanduser().resolve(), run=run or "main")
+        local = Local(saved, root)
+        context = RegistryContext(workspace=root, state_dir=saved.state, local=local)
+        listed = {item["id"]: item for item in project_catalog(context, experimental=True)["integrations"]}
+        hillclimb_enabled, index = listed["hillclimb"]["enabled"], listed["local-index"]
+        source = root / str(local.get("index").get("path", "")) if index["enabled"] else None
+        local_index = LocalIndexProbe(
+            opt_in_enabled=index["enabled"],
+            installed=index["present"],
+            python_available=True,
+            snapshot_present=source is not None and source.exists(),
+            snapshot_readable=source is not None and os.access(source, os.R_OK),
+            preview_command=session_command(saved, root, "side-angel", "index-preview"),
+            enable_command=session_command(saved, root, "side-angel", "index-enable"),
+            result_files=None if index["enabled"] else tuple(s.path for s in index_setup.find(root).sources),
+        )
     gepa_ai_available = find_spec("synth_code_plugins.gepa_ai") is not None
-    hillclimb_installed = find_spec("synth_code_plugins.hillclimb") is not None
-    local_index_installed = find_spec("synth_code.local_index_readonly") is not None
-    docker_available = shutil.which("docker") is not None
-    snapshot_candidates = [_synth_code_home() / "index.sqlite"]
-    if workspace is not None:
-        snapshot_candidates.append(Path(workspace) / ".synth-code" / "index.sqlite")
-    present_snapshot = next((p for p in snapshot_candidates if p.is_file()), None)
-    snapshot_present = present_snapshot is not None
-    snapshot_readable = bool(present_snapshot is not None and os.access(present_snapshot, os.R_OK))
     return build_experimental_catalog(
-        experiments_enabled=False,
+        experiments_enabled=hillclimb_enabled or local_index.opt_in_enabled,
         gepa_ai_available=gepa_ai_available,
         gepa_ai_enabled=gepa_ai_available,
         hillclimb=HillclimbGepaProbe(
-            opt_in_enabled=False,
-            installed=hillclimb_installed,
-            docker_available=docker_available,
+            opt_in_enabled=hillclimb_enabled,
+            installed=find_spec("synth_code_plugins.hillclimb") is not None,
+            docker_available=shutil.which("docker") is not None,
             python_available=True,
             python_version_compatible=sys.version_info >= (3, 11),
             customer_api_key_present=_customer_api_key_present(),
         ),
-        local_index=LocalIndexProbe(
-            opt_in_enabled=False,
-            installed=local_index_installed,
-            python_available=True,
-            snapshot_present=snapshot_present,
-            snapshot_readable=snapshot_readable,
-        ),
+        local_index=local_index,
     )
 
 
@@ -1245,7 +1282,7 @@ def _observe_local_readiness_snapshot(
         observe_readiness_snapshot,
     )
 
-    catalog = _observe_local_experimental_catalog(workspace)
+    catalog = _observe_local_experimental_catalog(workspace, state=state, run=run)
     account_route = _observe_local_account_route()
     binding_receipt, _, remaining_cap_micros = _observe_side_agents_binding(
         workspace=workspace,
@@ -1323,35 +1360,35 @@ def main(*, launcher=None):
         return _main(launcher=launcher)
     except CliInputError as refusal:
         if refusal.plain:
-            print(refusal.plain_text(), file=sys.stderr)
+            print_text(refusal.plain_text(), file=sys.stderr)
         else:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
         raise SystemExit(refusal.exit_code) from refusal
     except installer.InstallRefused as refusal:
         installer.print_refusal(refusal)
         raise SystemExit(2) from refusal
     except RuntimeControlRefused as refusal:
-        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        print_error(refusal.payload())
         raise SystemExit(2) from refusal
     except EditionUnavailable as refusal:
         error = {"code": refusal.code, "feature": refusal.feature.value, "detail": str(refusal)}
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print_error(error)
         raise SystemExit(2) from refusal
     except AutoApproveUnavailable as refusal:
         error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print_error(error)
         raise SystemExit(2) from refusal
     except RuntimeUnreachable as refusal:
-        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        print_error(refusal.payload())
         raise SystemExit(2) from refusal
     except approvals.ApprovalsUnavailable as refusal:
         cause = refusal.cause
         error = (cause.payload() if isinstance(cause, RuntimeUnreachable)
                  else {"code": refusal.code, "detail": str(refusal)})
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print_error(error)
         raise SystemExit(2) from refusal
     except TerminalRequiredError as refusal:
-        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        print_error(refusal.payload())
         raise SystemExit(2) from refusal
     except Rejected as refusal:
         detail = refusal.refusal or refusal.fault
@@ -1375,38 +1412,32 @@ def main(*, launcher=None):
                 "hint",
                 "Use a supported role/model (for example `synth-code ask core ...` with `inkling-2-mini`).",
             )
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print_error(error)
         raise SystemExit(2) from refusal
     except SynthExtraMissing as refusal:
-        print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+        print_error(refusal.payload())
         raise SystemExit(2) from refusal
     except Exception as failure:
         from .native import NativeRuntimeRefused
 
         if isinstance(failure, NativeRuntimeRefused):
-            error = {
-                "code": "native_runtime_refused",
-                "service": "synth-code-runtime",
-                "stage": "cli",
-                "detail": str(failure),
-            }
-            print(json.dumps({"error": error}), file=sys.stderr)
+            print_error(failure.payload())
             raise SystemExit(2) from failure
         # grading.py is beta-only; a GradingRefused can exist only once it is loaded.
         grading = sys.modules.get("synth_code.grading")
         if grading is not None and isinstance(failure, grading.GradingRefused):
-            print(json.dumps({"error": failure.payload()}), file=sys.stderr)
+            print_error(failure.payload())
             raise SystemExit(2) from failure
         # freeze.py is beta-only too (freeze-policies, verifier-dispatch, compare-policies).
         freeze = sys.modules.get("synth_code.freeze")
         if freeze is not None and isinstance(failure, freeze.FreezeRefused):
-            print(json.dumps({"error": failure.payload()}), file=sys.stderr)
+            print_error(failure.payload())
             raise SystemExit(2) from failure
         from .account_refusal import account_refusal
 
         refusal = account_refusal(failure)
         if refusal is not None:
-            print(json.dumps({"error": refusal}), file=sys.stderr)
+            print_error(refusal)
             raise SystemExit(2) from failure
         if isinstance(failure, PermissionError):
             error = {
@@ -1416,7 +1447,7 @@ def main(*, launcher=None):
                 "path": str(failure.filename) if failure.filename else None,
                 "detail": f"Permission denied: {failure.filename or failure.strerror or failure}",
             }
-            print(json.dumps({"error": error}), file=sys.stderr)
+            print_error(error)
             raise SystemExit(2) from failure
         report_id, log_path = _write_crash_report(failure)
         error = {
@@ -1426,9 +1457,10 @@ def main(*, launcher=None):
             "report_id": report_id,
             "log_path": str(log_path),
             "exception_type": type(failure).__name__,
-            "detail": f"Unexpected CLI error ({type(failure).__name__}); see {log_path}",
+            "detail": crash_line(failure),
+            "hint": f"Report · {log_path}",
         }
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print_error(error)
         raise SystemExit(1) from failure
 
 
@@ -1484,6 +1516,8 @@ def _refuse_omitted_command(argv, omitted) -> None:
         require_skill_action(parsed.verb)
     if parsed.op == "job":
         require_job_action(parsed.verb)
+    if parsed.op == "rex-view":
+        require_rex_view_action(parsed.verb)
 
 
 def add_login_parser(subs: Any) -> argparse.ArgumentParser:
@@ -1545,15 +1579,19 @@ def login_lifecycle_options(args: Mapping[str, Any]) -> dict[str, Any]:
 
 def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argparse.ArgumentParser:
     """The full CLI parser for this edition; omitted feature commands are not registered."""
-    parser = argparse.ArgumentParser(prog=prog, parents=[_global_options()])
+    parser = CommandParser(prog=prog, parents=[_global_options()])
     parser.add_argument("--version", action=_ProductVersion)
     subs = parser.add_subparsers(dest="op")
+    if feature_available(Feature.NOTEBOOK):
+        require_feature(Feature.NOTEBOOK).parsers(
+            subs.add_parser("notebook", help="Capture, search or open a local research notebook")
+        )
     update = subs.add_parser("update", help="Install a release or restore the previous one")
     release = update.add_mutually_exclusive_group()
     release.add_argument("--version")
     release.add_argument("--rollback", action="store_true")
     release.add_argument("--channel", type=installer.ReleaseChannel, choices=list(installer.ReleaseChannel))
-    from . import plugin_commands, profile_cli, side_agents_preference
+    from . import block_cli, plugin_commands, profile_cli, research_run_cli, side_agents_preference
 
     plugin_commands.parsers(subs.add_parser("plugins"))
     profile_cli.parsers(subs.add_parser("profile", help="Initialize, show or revert the workspace profile"))
@@ -1567,7 +1605,12 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
     _add_surfaces_arguments(
         subs.add_parser("surfaces", help="Inspect and manage local surfaces, scenes, and Lua orchestration")
     )
+    block_cli.parsers(subs.add_parser("blocks", help="Read, filter, sort and select in this session's panels"))
+    research_run_cli.parsers(subs.add_parser("research", help="Run research workflows and open research environments"))
     runtimes.parsers(subs.add_parser("runtimes", help="List or stop the workspace runtimes running on this machine"))
+    model_parser = subs.add_parser("model", help="Show the models built into this version")
+    model_parser.add_argument("verb", choices=("matrix",), help="Price, context, efforts and status of each model")
+    lite_commands.parsers(subs.add_parser("lite", help="Install the local research plugins and turn them on"))
     side_agents_preference.parsers(
         subs.add_parser("side-agents", help="Show or toggle default-on side agents")
     )
@@ -1600,11 +1643,10 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
         external.add_argument("--provider", choices=("synth", "codex"), default="synth")
         external.add_argument("--structured-verifier", action="store_true", help="Expose structured draft verification")
         external.add_argument(
-            "--spend-cap-usd-micros",
-            type=_non_negative_int,
-            default=None,
-            help=argparse.SUPPRESS,
-        )
+            "--advisor-profile", choices=("evidence", "taste"), default="evidence", help="Advisor's prompt, tools and wakes")
+        external.add_argument("--inference-grant", type=Path, default=None, help="Scoped grant file for side agents")
+        external.add_argument("--confined", action="store_true", help="Run the reviewers in a sandbox of their own")
+        external.add_argument("--spend-cap-usd-micros", type=_non_negative_int, default=None, help=argparse.SUPPRESS)
     if "verify-draft" not in omitted:
         verifier = subs.add_parser("verify-draft", help="Review a dated draft with the native Advisor")
         verifier.add_argument("request", type=Path, help="JSON review request")
@@ -1773,10 +1815,14 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
     sub.add_argument("arguments", type=Path)
     sub.add_argument("--id")
     sub.add_argument("--cause", type=int, default=1)
+    from . import side_grant_cli
     from .account import USAGE_PERIODS
 
     account_parser = subs.add_parser("account")
     account_parser.add_argument("--chatgpt-usage", action="store_true", help="Show ChatGPT subscription windows as JSON")
+    account_parser.add_argument("--usage", action="store_true", help="Show the limits of connected subscriptions")
+    account_parser.add_argument("--core", help="Provider that Core uses, with --usage")
+    side_grant_cli.add_arguments(account_parser)
     account_parser.add_argument("--period", choices=USAGE_PERIODS, default="current")
     account_parser.add_argument("--records", action="store_true")
     account_parser.add_argument("--since", help="UTC usage window start (RFC 3339)")
@@ -1797,7 +1843,8 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
         "--output", type=Path, help="New producer file for Glyph export, or new directory for the eval trace bundle"
     )
     export_parser.add_argument("--ui-trace", type=Path, help="ui_trace frames to copy into the trace bundle's screen/")
-    for verb in ("logout", "snapshot", "rpc"):
+    subs.add_parser("logout").add_argument("--json", action="store_true", dest="as_json")
+    for verb in ("snapshot", "rpc"):
         subs.add_parser(verb)
     for verb in ("ask", "edit", "create"):
         sub = subs.add_parser(verb)
@@ -1896,21 +1943,23 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
         for command in jobs_parsers:
             command.add_argument("--session", dest="session_id")
             command.add_argument("--block", dest="anchor_block")
-        canvas = rex_view.add_parser("remote-canvas")
-        for field in ("server", "session", "block"):
-            canvas.add_argument("--" + field, required=True)
-        canvas.add_argument("--url-only", action="store_true")
-        remote_tunnel = rex_view.add_parser("remote-tunnel")
-        remote_tunnel.add_argument("operation")
-        for field in ("server", "session", "block", "remote-state", "remote-workspace"):
-            remote_tunnel.add_argument(f"--{field}", required=True)
+        if feature_available(Feature.REX_REMOTE):
+            canvas = rex_view.add_parser("remote-canvas")
+            for field in ("server", "session", "block"):
+                canvas.add_argument("--" + field, required=True)
+            canvas.add_argument("--url-only", action="store_true")
+            remote_tunnel = rex_view.add_parser("remote-tunnel")
+            remote_tunnel.add_argument("operation")
+            for field in ("server", "session", "block", "remote-state", "remote-workspace"):
+                remote_tunnel.add_argument(f"--{field}", required=True)
     sub = subs.add_parser("steer")
     sub.add_argument("id")
     sub.add_argument("message")
     sub.add_argument("--operation", default=None)
-    sub = subs.add_parser("deny")
-    sub.add_argument("effect", help="Pending effect ID from synth-code approvals")
-    sub.add_argument("digest", help="Full digest from synth-code approvals")
+    for answer in ("deny", "later"):
+        sub = subs.add_parser(answer)
+        sub.add_argument("effect", help="Pending effect ID from synth-code approvals")
+        sub.add_argument("digest", help="Full digest from synth-code approvals")
     sub = subs.add_parser("spawn")
     for field in ("id", "parent", "kind", "goal"):
         sub.add_argument(field)
@@ -2006,18 +2055,11 @@ def build_parser(omitted: frozenset[str], *, prog: str | None = None) -> argpars
     mp_inspect.add_argument("--version", dest="package_version", default=None, help="Specific package version")
     marketplace_actions.add_parser("installed", help="List marketplace packages installed in this workspace")
 
-    author_parser = subs.add_parser("plugin-author", help="Preview, propose, and test conversational workspace plugins")
-    author_actions = author_parser.add_subparsers(dest="plugin_author_action", required=True)
-    author_actions.add_parser("preview", help="Discover installed workspace and user plugins")
-    pa_propose = author_actions.add_parser("propose", help="Stage a plugin proposal from a conversational brief")
-    pa_propose.add_argument("prompt", help="Conversational description of the plugin to stage")
-    pa_propose.add_argument("--plugin-id", default=None, help="Optional explicit plugin identifier")
-    pa_propose.add_argument("--max-seeds", type=int, default=None, help="Optional bounded seed cap")
-    pa_propose.add_argument("--max-steps", type=int, default=None, help="Optional bounded step cap")
-    pa_test = author_actions.add_parser("test", help="Stage and run isolated offline sandbox tests for a plugin brief")
-    pa_test.add_argument("prompt", help="Conversational description of the plugin to test")
-    pa_test.add_argument("--plugin-id", default=None, help="Optional explicit plugin identifier")
-    pa_test.add_argument("--authorized", action="store_true", help="Authorize isolated offline sandbox execution")
+    from . import plugin_author_cli
+
+    plugin_author_cli.register_parser(
+        subs.add_parser("plugin-author", help="List, write from a template and test workspace plugins")
+    )
     # Commands whose feature this edition omits are not registered, so neither usage,
     # choices nor help names them; _refuse_omitted_command already refused them typed.
     # The memory commands are never registered when omitted: their modules may be absent.
@@ -2039,6 +2081,12 @@ def _main(*, launcher):
         args["workspace"] = cwd
     offline = args.pop("offline")
     trace_path = args.pop("ui_trace")
+    if args["op"] == "notebook":
+        notebook = require_feature(Feature.NOTEBOOK)
+        try:
+            return notebook.run_cli(args)
+        except notebook.NavigationError as refused:
+            raise CliInputError(str(refused), f"Notebook · {refusal_words(str(refused))}") from refused
     if args["op"] == "desktop":
         from . import desktop
 
@@ -2085,10 +2133,17 @@ def _main(*, launcher):
             raise CliInputError("visuals_input_refused", str(error)) from error
         return
     if args["op"] == "marketplace":
-        from .marketplace import CatalogFilter, MarketplaceClient, MarketplaceError, PackageSourceKind
+        from .marketplace import (
+            CatalogFilter,
+            MarketplaceClient,
+            MarketplaceError,
+            PackageSourceKind,
+        )
 
         workspace = _resolve_workspace(args["workspace"])
-        client = MarketplaceClient(workspace, offline=offline, auto_discover_bundled=True)
+        client = MarketplaceClient(
+            workspace, store_root=workspace / ".synth" / "plugins", offline=offline, auto_discover_bundled=True
+        )
         action = args["marketplace_action"]
         try:
             if action == "installed":
@@ -2133,66 +2188,17 @@ def _main(*, launcher):
             }
             print(json.dumps(payload, ensure_ascii=True))
         except MarketplaceError as error:
-            raise CliInputError(error.code.value, error.detail) from error
+            raise CliInputError(error.code.value, error.detail, hint="synth-code marketplace list") from error
         return
     if args["op"] == "plugin-author":
-        from .plugin_authoring import (
-            AuthoringError,
-            ClientOrigin,
-            ConversationalPluginLifecycle,
-            preview_workspace_plugins,
-        )
+        from . import plugin_author_cli
+        from .plugin_authoring import AuthoringError
 
-        workspace = _resolve_workspace(args["workspace"])
-        action = args["plugin_author_action"]
         try:
-            if action == "preview":
-                discovered = preview_workspace_plugins(workspace)
-                payload = {
-                    "plugins": [
-                        {
-                            "plugin_id": item.plugin_id,
-                            "version": item.version,
-                            "scope": item.scope.value,
-                            "path": str(item.path),
-                        }
-                        for item in discovered
-                    ]
-                }
-                print(json.dumps(payload, ensure_ascii=True))
-                return
-            lifecycle = ConversationalPluginLifecycle(workspace)
-            record = lifecycle.propose(
-                args["prompt"],
-                client=ClientOrigin.CLI,
-                plugin_id=args.get("plugin_id"),
-                max_seeds=args.get("max_seeds"),
-                max_steps=args.get("max_steps"),
-            )
-            if action == "test":
-                report = lifecycle.run_isolated_test(
-                    record.proposal_id,
-                    client=ClientOrigin.CLI,
-                    authorized=bool(args.get("authorized")),
-                )
-                print(json.dumps(report.to_dict(), ensure_ascii=True))
-                return
-            print(
-                json.dumps(
-                    {
-                        "proposal_id": record.proposal_id,
-                        "plugin_id": record.plugin_id,
-                        "status": record.status.value,
-                        "revision_digest": record.review_packet.revision_digest,
-                        "staged_files": list(record.review_packet.staged_files),
-                        "review_packet": record.review_packet.to_dict(),
-                    },
-                    ensure_ascii=True,
-                )
-            )
+            workspace = _resolve_workspace(args["workspace"])
+            return plugin_author_cli.run(args, workspace, args["state"] or state_for(workspace))
         except AuthoringError as error:
             raise CliInputError(error.code.value, error.detail) from error
-        return
     if args["op"] == "update":
         if args["viewer_key"] is not None:
             parser.error("update requires owner scope")
@@ -2213,7 +2219,7 @@ def _main(*, launcher):
         if args["viewer_key"] is not None:
             raise CliInputError("viewer_read_only", "Glyph recipe authoring requires local owner scope")
         try:
-            print(run_recipe(args))
+            print_text(run_recipe(args))
         except RecipeHostError as error:
             raise CliInputError(error.code, str(error)) from error
         except (OSError, ValueError) as error:
@@ -2225,6 +2231,18 @@ def _main(*, launcher):
         from .memory import cli as memory_cli
 
         return memory_cli.run(args, workspace=_resolve_workspace(args["workspace"]))
+    if args["op"] == "lite":
+        if args["viewer_key"] is not None:
+            raise CliInputError("viewer_read_only", "Lite plugins require local owner scope")
+        try:
+            print_text(lite_commands.run(args, workspace=_resolve_workspace(args["workspace"])))
+        except (LiteInstallRefused, lite_commands.LiteRunFailed) as error:
+            raise CliInputError(error.code, str(error)) from error
+        return
+    if args["op"] == "model":
+        from .model_matrix import render_text
+
+        return print_text(render_text())
     if args["op"] == "readiness":
         from .readiness_snapshot import render_readiness_text
 
@@ -2234,23 +2252,25 @@ def _main(*, launcher):
             run=args.get("run"),
         )
         if args.get("as_json"):
-            print(snapshot.to_json(indent=2))
+            print_text(snapshot.to_json(indent=2))
         else:
-            print(render_readiness_text(snapshot))
+            from .sandbox_readiness import sandbox_row
+
+            print_text(render_readiness_text(snapshot) + "\n" + sandbox_row())
         return
     if args["op"] == "experimental":
         from .readiness_snapshot import render_experimental_text
 
-        catalog = _observe_local_experimental_catalog(args.get("workspace"))
+        catalog = _observe_local_experimental_catalog(args.get("workspace"), state=args.get("state"), run=args.get("run"))
         if args.get("as_json"):
-            print(catalog.to_json(indent=2))
+            print_text(catalog.to_json(indent=2))
         else:
-            print(render_experimental_text(catalog))
+            print_text(render_experimental_text(catalog))
         return
     if args["op"] == "acp":
         if args["viewer_key"] is not None:
             raise CliInputError("viewer_read_only", "ACP stdio server requires local owner scope")
-        from .acp import run_acp_stdio
+        from .acp import AcpProtocolError, run_acp_stdio
 
         acp_argv: list[str] = []
         roots = args.get("root") or []
@@ -2263,20 +2283,30 @@ def _main(*, launcher):
         if state_home is not None:
             acp_argv.extend(["--state-home", str(state_home)])
         elif args.get("state") is not None:
-            acp_argv.extend(["--state-home", str(Path(args["state"]).resolve())])
+            acp_argv.extend(["--state", str(Path(args["state"]).resolve())])
         if args.get("edition") is not None:
             acp_argv.extend(["--edition", str(args["edition"])])
         if args.get("allow_host_approvals"):
             acp_argv.append("--allow-host-approvals")
-        return int(run_acp_stdio(acp_argv))
+        try:
+            return run_acp_stdio(acp_argv)
+        except AcpProtocolError as error:
+            raise CliInputError(error.error_code, error.message, ids=error.data) from error
     if args["op"] == "surfaces":
         from .panel_mux_runner import PanelMuxError
         from .surface_graph import SurfaceGraphError
         from .surface_lua import SurfaceLuaError
         from .surface_runtime import run_surfaces_cli
 
-        default_store = _synth_code_home() / "surfaces" / "graph.json"
         try:
+            if args.get("surfaces_store") is None:
+                from .surface_store_path import surface_store
+
+                here = _resolve_workspace(args["workspace"])
+                with Client((args["state"] or state_for(here)).resolve(), args["run"], args["version"]) as client:
+                    default_store = surface_store(client, _synth_code_home())
+            else:
+                default_store = args["surfaces_store"]
             output, exit_code = run_surfaces_cli(args, default_store_path=default_store)
         except SurfaceGraphError as error:
             raise CliInputError(error.code, error.detail, ids=error.payload()) from error
@@ -2284,7 +2314,7 @@ def _main(*, launcher):
             raise CliInputError(error.code, error.detail, ids=error.to_dict()) from error
         except PanelMuxError as error:
             raise CliInputError(error.code, str(error)) from error
-        print(output)
+        print_text(output)
         if exit_code:
             raise SystemExit(exit_code)
         return
@@ -2330,213 +2360,11 @@ def _main(*, launcher):
         if code:
             raise SystemExit(code)
         return
-    if args["op"] == "rex" and args.get("seq") in {
-        "doctor",
-        "status",
-        "privacy",
-        "back",
-        "actions",
-        "recipes",
-        "hooks",
-    }:
-        from .rex_client_ops import RexClientError, get_apple_privacy_status
-        from .rex_doctor import run_doctor
-        from .rex_lua import (
-            RexLuaRefused,
-            format_focus_back,
-            format_hooks_listing,
-            format_privacy_status,
-            format_recipes_listing,
-            inspect_event_hooks,
-            list_workspace_recipes,
-        )
-        from .rex_protocol import RexProtocolRefused, validate_unix_endpoint
-        from .rex_view import return_to_previous_block
+    if args["op"] == "rex":
+        from . import rex_cli
 
-        subcmd = args["seq"]
-        rex_server = args.get("rex_server")
-        if rex_server is not None:
-            try:
-                validate_unix_endpoint(rex_server)
-            except RexProtocolRefused as error:
-                raise CliInputError(error.code, str(error)) from error
-        if args.get("force") or args.get("capture_selection"):
-            refusal = RexLuaRefused(
-                "invalid_request",
-                "scope",
-                f"--force and --capture-selection are not supported by rex {subcmd}",
-            )
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2)
-        if (args.get("mcp_tools") or args.get("describe") is not None) and subcmd != "actions":
-            refusal = RexLuaRefused(
-                "invalid_request",
-                "scope",
-                f"--mcp-tools and --describe are not supported by rex {subcmd}",
-            )
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2)
-        if args.get("store_path") is not None and subcmd not in {"recipes", "hooks"}:
-            refusal = RexLuaRefused(
-                "invalid_request",
-                "scope",
-                f"--store is not supported by rex {subcmd}",
-            )
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2)
-        if subcmd == "actions":
-            if (
-                args.get("session") is not None
-                or args.get("block") is not None
-                or args.get("window") is not None
-                or args.get("config_dir") is not None
-            ):
-                refusal = RexLuaRefused(
-                    "invalid_request",
-                    "scope",
-                    "--session, --block, --window, and --dir are not supported by rex actions",
-                )
-                print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-                raise SystemExit(2)
-            from . import rex_action_catalog
-
-            catalog_argv: list[str] = []
-            if args.get("as_json"):
-                catalog_argv.append("--json")
-            if args.get("mcp_tools"):
-                catalog_argv.append("--mcp-tools")
-            if args.get("describe") is not None:
-                catalog_argv.extend(["--describe", args["describe"]])
-            code = rex_action_catalog.main(catalog_argv)
-            if code:
-                raise SystemExit(code)
-            return
-        if subcmd in {"recipes", "hooks"}:
-            if (
-                args.get("session") is not None
-                or args.get("block") is not None
-                or args.get("window") is not None
-                or args.get("config_dir") is not None
-            ):
-                refusal = RexLuaRefused(
-                    "invalid_request",
-                    "scope",
-                    f"--session, --block, --window, and --dir are not supported by rex {subcmd}",
-                )
-                print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-                raise SystemExit(2)
-            if subcmd == "recipes":
-                from .rex_workspace_recipes import WorkspaceRecipeError
-
-                try:
-                    payload = list_workspace_recipes(args.get("store_path"))
-                except WorkspaceRecipeError as error:
-                    print(json.dumps({"error": error.payload()}), file=sys.stderr)
-                    raise SystemExit(2) from error
-                if args.get("as_json"):
-                    print(json.dumps(payload, indent=2, sort_keys=True))
-                else:
-                    print(format_recipes_listing(payload))
-                return
-            from .rex_event_hooks import RexEventHookError, redact_text
-
-            try:
-                payload = inspect_event_hooks(args.get("store_path"))
-            except RexEventHookError as error:
-                safe_detail, _ = redact_text(str(error))
-                print(
-                    json.dumps(
-                        {
-                            "error": {
-                                "service": "rex_event_hooks",
-                                "stage": "hooks",
-                                "code": "hook_storage_error",
-                                "detail": safe_detail,
-                            }
-                        }
-                    ),
-                    file=sys.stderr,
-                )
-                raise SystemExit(2) from error
-            if args.get("as_json"):
-                print(json.dumps(payload, indent=2, sort_keys=True))
-            else:
-                print(format_hooks_listing(payload))
-            return
-        if subcmd in {"doctor", "status"}:
-            if args.get("window") is not None:
-                refusal = RexLuaRefused(
-                    "invalid_request",
-                    "scope",
-                    f"--window is not supported by rex {subcmd}",
-                )
-                print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-                raise SystemExit(2)
-            report = run_doctor(config_dir=args.get("config_dir"), server=rex_server)
-            if args.get("as_json"):
-                print(json.dumps(report.to_dict(), indent=2))
-            else:
-                print(report.format_text())
-            if report.exit_code:
-                raise SystemExit(report.exit_code)
-            return
-        if args.get("config_dir") is not None:
-            refusal = RexLuaRefused(
-                "invalid_request",
-                "scope",
-                f"--dir is not supported by rex {subcmd}",
-            )
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2)
-        if subcmd == "privacy":
-            if (
-                args.get("session") is not None
-                or args.get("block") is not None
-                or args.get("window") is not None
-            ):
-                refusal = RexLuaRefused(
-                    "invalid_request",
-                    "scope",
-                    "--session, --block, and --window are not supported by rex privacy",
-                )
-                print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-                raise SystemExit(2)
-            try:
-                privacy = get_apple_privacy_status(server=rex_server)
-            except RexClientError as error:
-                print(json.dumps({"error": error.payload()}), file=sys.stderr)
-                raise SystemExit(2) from error
-            if args.get("as_json"):
-                print(json.dumps(privacy, indent=2))
-            else:
-                print(format_privacy_status(privacy))
-            return
-        if args.get("block") is not None:
-            refusal = RexLuaRefused(
-                "invalid_request",
-                "scope",
-                "--block is not supported by rex back",
-            )
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2)
-        try:
-            focus_result = return_to_previous_block(
-                session_id=args.get("session"),
-                window_id=args.get("window"),
-                server=rex_server,
-            )
-        except ValueError as error:
-            refusal = RexLuaRefused("invalid_request", "back", str(error))
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
-            raise SystemExit(2) from error
-        except RexClientError as error:
-            print(json.dumps({"error": error.payload()}), file=sys.stderr)
-            raise SystemExit(2) from error
-        if args.get("as_json"):
-            print(json.dumps(focus_result, indent=2))
-        else:
-            print(format_focus_back(focus_result))
-        return
+        if args["seq"] in rex_cli.LOCAL:
+            return rex_cli.main(args)
     persistent_companion = (
         args["op"] == "auth-session"
         or (args["op"] == "side-angel" and args.get("angel_action") in {"app", "serve", "display", "auth-session"})
@@ -2616,6 +2444,7 @@ def _initial_profile(
 def _dispatch_owner(
     args, client, workspace, state, prompt, launcher, offline, parser, research, *,
     export_ui_trace=None, profile_override=None, rex_server=None,
+    reach=None, show=None,  # `open`'s connection and the attached screen; None is the real one
 ):
     resume_view = args.pop("resume_view")
     op = args.pop("op")
@@ -2629,6 +2458,7 @@ def _dispatch_owner(
         args["view"] = resume_view
         op = "attach"
     op = op or "open"
+    attached = op == "attach"  # `open` becomes an attach to its own run further down
     serving_mcp = op == "mcp" and args.get("mcp_action") == "serve"
     opens_advisor_draft = op == "review-selection" and args.get("selection_verb") == "open-advisor"
     if client.viewer is not None and not serving_mcp and not opens_advisor_draft and op not in (
@@ -2652,7 +2482,7 @@ def _dispatch_owner(
         from .profile_cli import run_cli as run_profile_cli
 
         try:
-            print(run_profile_cli(args, workspace=workspace, state_dir=state))
+            print_text(run_profile_cli(args, workspace=workspace, state_dir=state))
         except ProfileCliRefused as error:
             raise CliInputError(error.code, error.detail, ids=error.ids) from error
         return
@@ -2672,18 +2502,18 @@ def _dispatch_owner(
             if isinstance(profile, Mapping) and "core" in profile
             else "unconfigured"
         )
-        model = context_panel.gather(client.run, view, workspace, core_model)
+        model = context_panel.gather(client.run, view, workspace, core_model, state=client.state)
         if args.get("json"):
-            print(context_panel.to_json(model))
+            print_text(context_panel.to_json(model))
         else:
-            print(context_panel.plain(context_panel.render(model, args.get("width") or 120)))
+            print_text(context_panel.plain(context_panel.render(model, args.get("width") or 120)))
         return
     if op == "side-agents":
         from .side_agents_preference import SideAgentsPreferenceError, run_cli
 
         try:
             journal_state = args.get("side_agents_state") or client.state
-            print(run_cli(args, state_dir=state, journal_state=journal_state, run=client.run))
+            print_text(run_cli(args, state_dir=state, journal_state=journal_state, run=client.run))
         except SideAgentsPreferenceError as error:
             raise CliInputError(error.code, error.detail) from error
         return
@@ -2720,6 +2550,14 @@ def _dispatch_owner(
                     connect(client, workspace, _initial_profile(state or client.state, workspace=workspace, profile_override=profile_override))
             server(client, glyph_binding=glyph_binding).run(transport="stdio")
         return
+    if op == "mcp" and args.get("mcp_action") == "approvals":
+        from . import mcp_answers
+
+        try:
+            mcp_answers.run_cli(mcp_answers.AnswerChoice.of_person(client.state, client.run), args["choice"], sys.stdin, sys.stdout)
+        except mcp_answers.ChoiceRefused as refused:
+            raise CliInputError("mcp_approvals_need_a_terminal", str(refused)) from refused
+        return
     if op == "mcp":
         code = require_feature(Feature.MCP).run_cli(args)
         if code:
@@ -2736,6 +2574,26 @@ def _dispatch_owner(
         if code != 0:
             raise SystemExit(code)
         return
+    if op == "blocks":
+        from . import block_cli
+        from .blocks import BlockRefused
+
+        try:
+            with client:
+                print_text(block_cli.run(client, args))
+        except BlockRefused as refused:
+            raise CliInputError(refused.code.value, str(refused), ids=refused.payload()) from refused
+        return
+    if op == "research":
+        from . import research_run_cli
+        from .research_runs.errors import ResearchRefused
+
+        try:
+            with client:
+                print_text(research_run_cli.run(client, workspace, args))
+        except ResearchRefused as refused:
+            raise CliInputError(refused.code.value, str(refused), ids=refused.payload()) from refused
+        return
     if op == "side-angel":
         require_feature(Feature.SIDE_AGENTS_MCP)
         from .companion import cli as companion_cli
@@ -2747,7 +2605,7 @@ def _dispatch_owner(
         try:
             with installer.command_guard(), client:
                 external.serve(client, workspace, **args)
-        except external.BindingRefused as refusal:
+        except external.SERVE_REFUSALS as refusal:
             raise CliInputError(refusal.code, str(refusal), ids={"run": client.run}) from refusal
         return
     if op == "verify-draft":
@@ -2760,7 +2618,7 @@ def _dispatch_owner(
                 result = verify_draft(client, workspace, args["provider"], request)
         except (BindingRefused, VerificationRefused) as refusal:
             raise CliInputError(refusal.code, str(refusal), ids={"run": client.run}) from refusal
-        print(json.dumps(result, ensure_ascii=False))
+        print(json_text(result))
         return
     if op == "agent-actions":
         from .research_actions import readback
@@ -2797,7 +2655,7 @@ def _dispatch_owner(
     if op == "plugins":
         from synth_code_plugins._sdk.backend_process import BackendRefused
 
-        from .plugin_commands import run
+        from .plugin_commands import answer_text, cannot_start_line, refusal_fields, run
 
         if not state:
             connect(client, workspace, _initial_profile(client.state, workspace=workspace, profile_override=profile_override))
@@ -2805,15 +2663,23 @@ def _dispatch_owner(
             with client:
                 result = run(client, workspace, **args)
         except BackendRefused as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal_fields(refusal))
             raise SystemExit(2) from refusal
-        print(json.dumps(result, ensure_ascii=True))
+        print_text(answer_text(result, terminal=sys.stdout.isatty()))
+        if result.get("status") == "approval_required" and "effect" in result:
+            approve = session_command(client, workspace, "approve", result["effect"], result["digest"])
+            print_text(f"Waiting for your approval: {approve}", file=sys.stderr)
+            if args["plugin_action"] == "enable" and (missing := cannot_start_line(args["pack"])) is not None:
+                print_text(missing, file=sys.stderr)
         return
     if op == "job":
-        from .research_job_cli import run_jobs
+        from .research_job_cli import ResearchJobUnknown, run_jobs
 
         with client:
-            result = run_jobs(client, workspace, **args)
+            try:
+                result = run_jobs(client, workspace, **args)
+            except ResearchJobUnknown as unknown:
+                raise CliInputError("research_job_unknown", str(unknown)) from unknown
         if result is not None:
             print(json.dumps(result))
         return
@@ -2835,51 +2701,33 @@ def _dispatch_owner(
 
         if not any(e.name == "econ" for e in bundled_entries("synth_code.bundled_packs")):
             raise CliInputError("pack_unavailable", "Matching Econ pack unavailable")
-        from synth_code_plugins.econ.backend.synth_econ_project import Project
-        from synth_code_plugins.econ.library import select
-        from synth_code_plugins.econ.studio import launch
-        from synth_code_plugins.econ.workspace import intake
-
-        native = not args["reader"] and sys.stdin.isatty() and sys.stdout.isatty()
-        if args.get("manifest_sha256"):
-            if args["project"] is None or args["new"]:
-                raise CliInputError("invalid_archive", "Expected a version directory without --new")
-            from synth_code_plugins.econ.backend.synth_econ_archive import import_result
-
-            project = import_result(
-                args["project"], client.state / "econ-projects", args["manifest_sha256"]
-            )
-        elif args["project"] is None:
-            if args["new"] or not native:
-                raise CliInputError("missing_project", "Expected a private project directory")
-            project = select(client.state, args["actor"])
-            if project is None:
-                return
-        elif args["new"]:
-            project = intake(args["project"], args["actor"], args["new"])
-        else:
-            project = Project(args["project"])
-
         from synth_code_plugins.econ.backend.synth_econ_project import EconError
+        from synth_code_plugins.econ.opening import OpenRefused, Request, open_studio
 
+        if not state:
+            connect(client, workspace, _initial_profile(client.state, workspace=workspace, profile_override=profile_override))
         try:
-            return launch(
-                project, state=client.state, workspace=workspace,
-                actor=args["actor"], agent=args["collaborator"], grader=args["grader"],
-                run=client.run, open_browser=not args["no_browser"],
-                native=native,
-            )
+            with client:
+                open_studio(client, workspace, Request(
+                    project=args["project"], question=args["new"], manifest_sha256=args["manifest_sha256"],
+                    actor=args["actor"], collaborator=args["collaborator"], grader=args["grader"],
+                    reader=args["reader"], open_browser=not args["no_browser"],
+                ))
         except KeyboardInterrupt:
             return
+        except OpenRefused as refusal:
+            raise CliInputError(refusal.code.value, str(refusal), plain=True) from refusal
         except EconError as refusal:
             # qvd55: a side agent's panel held right.top, and the studio's refusal (`… needs four
             # free panel slots. Existing layout preserved.`) crashed as internal_error. It is the
             # owner's refusal row, in its own words: close a panel and open the desk again.
             raise CliInputError("econ_refused", str(refusal), plain=True) from refusal
+        return
     if op == "source-feed":
         from synth_code_plugins._sdk.backend_process import BackendRefused
         from synth_code_plugins._sdk.contracts import ContractError
         from synth_code_plugins._sdk.glyph_follow import GlyphSourceError
+        from synth_code_plugins._sdk.tools import PackLoadError
 
         from .extension_downloads import DownloadRefused
         from .pack_source import attach_source
@@ -2913,6 +2761,8 @@ def _dispatch_owner(
             raise CliInputError(error.code, error.cause, ids={"stage": error.stage}) from error
         except DownloadRefused as error:
             raise CliInputError(error.code, str(error), ids={"pack": args["plugin"]}) from error
+        except PackLoadError as error:
+            raise CliInputError("pack_load_failed", str(error), ids={"pack": args["plugin"]}) from error
         except GlyphSourceError as error:
             raise CliInputError(
                 "plugin_backend_refused",
@@ -2967,7 +2817,7 @@ def _dispatch_owner(
         try:
             public = convert_v001(args["store"], args["destination"])
         except V001Refusal as refusal:
-            print(json.dumps({"error": {"code": refusal.code.value, "detail": refusal.detail}}), file=sys.stderr)
+            print_error({"code": refusal.code.value, "detail": refusal.detail})
             raise SystemExit(2) from refusal
         print(json.dumps({
             "rows": public.rows,
@@ -2990,10 +2840,10 @@ def _dispatch_owner(
         try:
             with client:
                 result = read_plan(client, **args)
-            rendered = render_plan(result, width) if width is not None else json.dumps(result, ensure_ascii=False)
+            rendered = render_plan(result, width) if width is not None else json_text(result)
         except ResourcePlanError as error:
             raise CliInputError(error.code, str(error), ids={"effect": args["effect"]}) from error
-        print(rendered)
+        print_text(rendered)
         return
     if op == "resource-dispute":
         from . import resource_dispute_cli
@@ -3004,7 +2854,7 @@ def _dispatch_owner(
                 result = resource_dispute_cli.run(client, args)
         except ResourceDisputeError as error:
             raise CliInputError(error.code.value, error.detail, ids={"source": args["source"]}) from error
-        print(json.dumps(result, ensure_ascii=False))
+        print(json_text(result))
         return
     if op == "review-workflow":
         workflow = require_feature(Feature.REVIEW_WORKFLOW)
@@ -3020,7 +2870,7 @@ def _dispatch_owner(
         return
     if research is not None and op in research.COMMANDS:
         result = research.run(client, op, args)
-        print(result if isinstance(result, str) else json.dumps(result))
+        print_text(result if isinstance(result, str) else json.dumps(result))
         return
     if op == "follow":
         if (
@@ -3034,9 +2884,9 @@ def _dispatch_owner(
                 hint="Pass `--until <seq>` for bounded non-interactive output, or use `synth-code trace --after <seq>`.",
                 ids={"op": "follow"},
             )
-        from .stream import follow
+        from .stream import follow, say_no_runtime
 
-        for row in follow(client, **args):
+        for row in follow(client, **args, waiting=say_no_runtime):
             print(json.dumps(row), flush=True)
         return
     if op == "viewer":
@@ -3057,7 +2907,7 @@ def _dispatch_owner(
         except OSError as exc:
             raise CliInputError(
                 "viewer_file_unreadable",
-                f"Viewer operation failed ({type(exc).__name__}): {exc}",
+                failed_line("The viewer file cannot be used", exc),
                 ids={"file": str(viewer_file)},
             ) from exc
         return
@@ -3073,6 +2923,8 @@ def _dispatch_owner(
     if op == "purge-diagnostics":
         from .stream import purge
 
+        if not args["directory"].is_dir():
+            raise CliInputError("diagnostics_folder_missing", f"Folder not found: {args['directory']}")
         print(json.dumps({"removed": purge(args["directory"])}))
         return
     provider_choice = args.pop("provider", None)
@@ -3097,16 +2949,19 @@ def _dispatch_owner(
         except NativeRuntimeRefused:
             pass  # Explicit source-tree launchers can lack distribution metadata.
         if (notice := runtimes.startup_notice(workspace)) is not None:
-            print(notice)
+            print_text(notice)
     if op == "open" or (op in ("ask", "edit", "create", "start") and not state):
         from . import slash, subscriptions
+        from .profile_cli import profile_path
 
         initial_profile = _initial_profile(state or client.state, workspace=workspace, profile_override=profile_override)
         if provider_choice is not None:
             bound = subscriptions.BINDINGS[provider_choice]
             initial_profile = initial_profile | {"core": bound, "side": bound}
+        elif profile_override is None and not profile_path(workspace).exists():
+            initial_profile = subscriptions.starting_profile(initial_profile)
         with installer.command_guard():
-            connect(client, workspace, initial_profile)
+            (reach or connect)(client, workspace, initial_profile)
         if op == "open" and (
             provider_choice is not None
             or model_choice is not None
@@ -3131,23 +2986,24 @@ def _dispatch_owner(
                     view = client.send("owner_view")
                     active_profile = view.get("profile") or active_profile
             if model_choice is not None or effort_choice is not None:
+                from . import model_refresh
+
                 selections = []
                 for role in ("core", "side"):
                     role_provider = active_profile.get(role)
                     if not role_provider:
                         continue
-                    catalog = subscriptions.available_models(role_provider)
-                    if model_choice is not None and model_choice not in catalog:
+                    selected_model = model_refresh.initial_model(client, role_provider, model_choice)
+                    if selected_model is None:
                         raise CliInputError(
                             "invalid_provider_model",
-                            f"{model_choice} is unavailable as an initial model for {role}.",
+                            f"{model_choice or 'A model'} is unavailable as an initial model for {role}.",
                             hint=(
                                 "Choose a model shared by Core and side agents, "
                                 "or use /model to select for one role."
                             ),
                             ids={"role": role, "provider": role_provider, "model": model_choice},
                         )
-                    selected_model = model_choice if model_choice is not None else next(iter(catalog))
                     selections.append((role, role_provider, selected_model))
                 for role, role_provider, selected_model in selections:
                     client.send(
@@ -3241,12 +3097,13 @@ def _dispatch_owner(
                     raise DownloadRefused("skill_download_invalid", "Download pins require the download action")
                 result = action(client, args["verb"], args["name"], workspace)
         except DownloadRefused as refusal:
-            raise CliInputError(refusal.code, str(refusal), ids={"verb": args["verb"], "name": args["name"]}) from refusal
+            hint = "synth-code skill list" if refusal.code == "skill_not_installed" else None
+            raise CliInputError(refusal.code, str(refusal), hint=hint, ids={"verb": args["verb"], "name": args["name"]}) from refusal
         except GuideOperatorOnly as refusal:
             raise CliInputError(refusal.code, str(refusal), ids={"verb": args["verb"], "name": args["name"]}) from refusal
         except RexRefusal as refusal:
             error = {"code": refusal.code, "stage": refusal.stage, "detail": str(refusal)}
-            print(json.dumps({"error": error}), file=sys.stderr)
+            print_error(error)
             raise SystemExit(2) from refusal
         except ValueError as refusal:
             raise CliInputError(
@@ -3254,7 +3111,7 @@ def _dispatch_owner(
                 str(refusal),
                 ids={"verb": args["verb"], "name": args["name"]},
             ) from refusal
-        print(result if isinstance(result, str) else json.dumps(result))
+        print_text(result if isinstance(result, str) else json.dumps(result))
         return
     if op == "rpc":
         from .stdio import serve
@@ -3285,7 +3142,7 @@ def _dispatch_owner(
             return
         if format_name in ("atif-v2", "atif-v2-events"):
             from .portals.trajectory import export
-            print(export(client, format_name).decode("utf-8"), end="")
+            print_text(export(client, format_name).decode("utf-8"), end="")
             return
         from .trajectory_export import export_atif, export_glyph
 
@@ -3341,22 +3198,18 @@ def _dispatch_owner(
             elif action in {"lookup", "close"}:
                 result = custody(client, **args)
             elif action == "remote-canvas":
-                from .rex_remote_canvas import forward
-
                 args.pop("action")
-                result = forward(client.run, **args)
+                result = require_feature(Feature.REX_REMOTE).remote_canvas(client.run, **args)
             elif action == "remote-tunnel":
-                from .rex_remote import remote_tunnel
-
                 args.pop("action")
-                result = remote_tunnel(client.run, **args)
+                result = require_feature(Feature.REX_REMOTE).remote_tunnel(client.run, **args)
             else:
                 result = job_action(client, workspace, **args)
         except RexLuaRefused as refusal:
             emit_lab_refusal(refusal, as_json=as_json)
             raise SystemExit(2) from refusal
         except RexJobRefused as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         if result is not None:
             print(json.dumps(result))
@@ -3367,20 +3220,21 @@ def _dispatch_owner(
         from .rex_view import RexJobRefused
 
         try:
-            result = run_rex(client, **args, launcher=launcher)
+            unused = {"window", "as_json", "mcp_tools", "describe", "action_args", "store_path"}
+            result = run_rex(client, **{k: v for k, v in args.items() if k not in unused}, launcher=launcher)
             if result is not None:
                 print(json.dumps(result))
         except (RexLuaRefused, RexJobRefused) as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         except Rejected as refusal:
             detail = refusal.refusal or refusal.fault or {"code": "engine_refused"}
-            print(json.dumps({"error": detail}), file=sys.stderr)
+            print_error(detail)
             raise SystemExit(2) from refusal
         except OSError as error:
-            print(json.dumps({"error": {
+            print_error({
                 "service": "rex", "stage": "local_io", "code": "io_error", "detail": str(error),
-            }}), file=sys.stderr)
+            })
             raise SystemExit(2) from error
         return
     if op == "publish":
@@ -3391,7 +3245,7 @@ def _dispatch_owner(
         try:
             print(json.dumps(publish(client, **args)))
         except ArtifactRefused as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         return
     if op == "pin":
@@ -3401,10 +3255,10 @@ def _dispatch_owner(
         try:
             print(json.dumps(pin_panel(client, **args)))
         except PinRefused as refusal:
-            print(json.dumps({"error": {
+            print_error({
                 "service": refusal.service, "stage": refusal.stage, "code": refusal.code.value,
                 "detail": refusal.cause,
-            }}), file=sys.stderr)
+            })
             raise SystemExit(2) from refusal
         return
     if op in ("share", "unshare"):
@@ -3414,7 +3268,7 @@ def _dispatch_owner(
         try:
             print(json.dumps(artifacts.share(client, args["seq"], revoke=op == "unshare")))
         except ArtifactRefused as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         return
     if op in ("archive-artifact", "restore-artifact"):
@@ -3424,18 +3278,18 @@ def _dispatch_owner(
         try:
             print(json.dumps(artifacts.set_archived(client, args["seq"], archived=op == "archive-artifact")))
         except ArtifactRefused as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         return
     if op == "swarm-file":
-        print(require_feature(Feature.HOSTED_SERVICES).swarm_file(client, args["seq"]))
+        print_text(require_feature(Feature.HOSTED_SERVICES).swarm_file(client, args["seq"]))
         return
     if op == "artifact":
         artifacts = require_feature(Feature.HOSTED_ARTIFACTS)
         if args["source"] is None and args["cite"] is None and args["classification"] is None:
             if args["seq"] is None:
                 parser.error("artifact requires a publication sequence or --source")
-            print(artifacts.fetch(client, args["seq"]))
+            print_text(artifacts.fetch(client, args["seq"]))
             return
         require_feature(Feature.MEMORY)
         from .artifact_record import ArtifactRefused
@@ -3454,12 +3308,12 @@ def _dispatch_owner(
                     client, workspace, args["seq"], args["cite"], SourceClassification(args["classification"]),
                 )
         except (ArtifactRefused, MemoryRefusal) as refusal:
-            print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
+            print_error(refusal.payload())
             raise SystemExit(2) from refusal
         print(json.dumps(result))
         return
     if op == "preview":
-        print(preview(client, args["subject"]))
+        print_text(preview(client, args["subject"]))
         return
     if op == "propose" and args["action"] == "create":
         _refuse_create_on_existing(client, args["effect"], args["name"])
@@ -3471,7 +3325,7 @@ def _dispatch_owner(
         return
     if op == "approvals":
         data = approvals.listing(client, history.events(client), include_effect_state=True)
-        print(json.dumps(data) if args["json"] else approvals.format_listing(data, full_digest=True))
+        print_text(json.dumps(data) if args["json"] else approvals.format_listing(data, full_digest=True))
         return
     if op == "cancel":
         from .command_launch import (
@@ -3485,13 +3339,17 @@ def _dispatch_owner(
         args = {"id": args["subject"]}
     if op == "steer":
         args["operation"] = args["operation"] or uuid4().hex
+    if op == "later":
+        op = "defer"
     if op == "resume-provider":
         op = "resume_provider"
         args = {"provider": args["subject"]}
     if op == "logout":
         from .account import lifecycle
+        from .account_refusal import signed_out_line
 
-        print(json.dumps(lifecycle("logout")))
+        receipt = lifecycle("logout")
+        print_text(signed_out_line(receipt) if sys.stdout.isatty() and not args.get("as_json") else json.dumps(receipt))
         return
     if op == "search":
         file = client.send("read", name=args["name"])
@@ -3537,6 +3395,31 @@ def _dispatch_owner(
 
             print(json.dumps(desktop_usage()))
             return
+        from . import side_grant_cli
+
+        if not side_grant_cli.terms_given(args):
+            raise CliInputError("side_grant_terms_required", "--make-side-grant takes --grant-limit and --grant-lasts.")
+        if side_grant_cli.asked(args):
+            from .side_grant_owner import OwnerRefused
+
+            if offline:
+                raise CliInputError("offline", "Side grants require a connection.")
+            try:
+                print_text(side_grant_cli.run(args))
+            except OwnerRefused as refused:
+                known = {"upstream_status": refused.status, "grant_id": refused.grant_id}
+                ids = {name: value for name, value in known.items() if value is not None}
+                raise CliInputError(refused.code.value, refused.line, ids=ids or None) from refused
+            return
+        if args["core"] is not None and not args["usage"]:
+            raise CliInputError("usage_required", "--core belongs to `synth-code account --usage`.")
+        if args["usage"]:
+            if offline:
+                raise CliInputError("offline", "Reading limits requires a connection.")
+            from .account_usage import command_text
+
+            print_text(command_text(args["core"], as_json=args["json"]))
+            return
         since, until, cursor = args["since"], args["until"], args["cursor"]
         if (since is None) != (until is None) or (cursor is not None and since is None):
             raise CliInputError(
@@ -3560,11 +3443,11 @@ def _dispatch_owner(
         else:
             from .account_summary import account_summary_lines
 
-            print("\n".join(account_summary_lines(status)))
+            print_text("\n".join(account_summary_lines(status)))
         return
     if op == "login":
         from .account import InvalidInferenceConsent, lifecycle, login_line
-        from .oauth import SignInTimedOut
+        from .oauth import SignInTimedOut, stop_words
 
         plain = not args["json"]
         try:
@@ -3593,13 +3476,16 @@ def _dispatch_owner(
             prefix = "Synth account request failed: "
             if not str(error).startswith(prefix):
                 raise
+            code = str(error).removeprefix(prefix)
+            ended = stop_words(code)
             raise CliInputError(
-                str(error).removeprefix(prefix),
+                code,
+                f"{ended} Run `synth-code login` to try again." if ended else
                 "Sign-in could not finish. Check your connection and run `synth-code login` again.",
                 ids={"op": "login"},
                 plain=plain,
             ) from error
-        print(json.dumps(result) if args["json"] else login_line(result))
+        print_text(json.dumps(result) if args["json"] else login_line(result))
         return
     if op == "swarm-start":
         identity = args.pop("id")
@@ -3648,7 +3534,7 @@ def _dispatch_owner(
         events = []
         while page := client.page(events[-1]["seq"] if events else 0):
             events.extend(page)
-        print(report(events))
+        print_text(report(events))
         return
     for field in ("profile", "pair"):
         if field in args:
@@ -3664,7 +3550,7 @@ def _dispatch_owner(
             try:
                 resume_glyph_feeds(client, workspace)
             except (OSError, ValueError) as error:
-                print(f"Glyph observer recovery: {error}", file=sys.stderr)
+                print_text(f"Glyph observer recovery: {error}", file=sys.stderr)
         os.environ.setdefault("ESCDELAY", "25")
         while True:
             reload_state = {}
@@ -3682,11 +3568,12 @@ def _dispatch_owner(
                             retained.update(fields)
                         save(fields)
 
-                    next_run = run_curses(
+                    next_run = (show or run_curses)(
                         partial(
                             terminal, prompt=prompt, development=launcher is not None,
                             after_first_paint=start_projection,
-                            trial_environ=os.environ, rex_server=rex_server,
+                            trial_environ=os.environ, rex_server=rex_server, attached=attached,
+                            reload_program=program_argv(launcher)[0],
                         ),
                         client, saved, save_for_reload, workspace,
                         mouse=True,

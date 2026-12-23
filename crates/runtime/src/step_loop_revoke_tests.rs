@@ -2,29 +2,27 @@
 
 use super::*;
 
-const PACKAGE: &str = "invoice-reconcile";
+pub(crate) const PACKAGE: &str = "invoice-reconcile";
 
 /// Recast the parked create card as an approved-pending extension read of `PACKAGE`, keeping its
 /// digest and operation consistent the way `propose` derives them.
-fn as_plugin_read(journal: &Journal, effect: &str) -> Result<()> {
-    locked(&journal.db, |db| {
-        let (name, origin): (String, i64) = db.query_row(
-            "SELECT e.name,d.origin_seq FROM effects e JOIN effect_delivery d USING(run,id) WHERE e.run=?1 AND e.id=?2",
-            [RUN, effect], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let body = serde_json::json!({"binding": {"package": PACKAGE, "read_scope": ["invoices.csv"]}}).to_string();
-        let action = crate::files::Action::PluginRead;
-        let digest = crate::effect_delivery::intent_digest(&action, &name, &body, None)?;
-        let operation = engine_core::effect_delivery::operation_id(
-            &engine_core::lifecycle::EntityId(RUN.to_owned()), u64::try_from(origin)?, 0,
-            &serde_json::to_vec(&(effect, &digest))?,
-        );
-        db.execute("UPDATE effects SET body=?3,digest=?4 WHERE run=?1 AND id=?2", rusqlite::params![RUN, effect, body, digest])?;
-        db.execute("UPDATE file_actions SET action=?3 WHERE run=?1 AND id=?2",
-            rusqlite::params![RUN, effect, serde_json::to_string(&action)?])?;
-        db.execute("UPDATE effect_delivery SET operation=?3 WHERE run=?1 AND id=?2", rusqlite::params![RUN, effect, operation.0])?;
-        Ok(())
-    })
+pub(crate) fn as_plugin_read(db: &Connection, run: &str, effect: &str) -> Result<()> {
+    let (name, origin): (String, i64) = db.query_row(
+        "SELECT e.name,d.origin_seq FROM effects e JOIN effect_delivery d USING(run,id) WHERE e.run=?1 AND e.id=?2",
+        [run, effect], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let body = serde_json::json!({"binding": {"package": PACKAGE, "read_scope": ["invoices.csv"]}}).to_string();
+    let action = crate::files::Action::PluginRead;
+    let digest = crate::effect_delivery::intent_digest(&action, &name, &body, None)?;
+    let operation = engine_core::effect_delivery::operation_id(
+        &engine_core::lifecycle::EntityId(run.to_owned()), u64::try_from(origin)?, 0,
+        &serde_json::to_vec(&(effect, &digest))?,
+    );
+    db.execute("UPDATE effects SET body=?3,digest=?4 WHERE run=?1 AND id=?2", rusqlite::params![run, effect, body, digest])?;
+    db.execute("UPDATE file_actions SET action=?3 WHERE run=?1 AND id=?2",
+        rusqlite::params![run, effect, serde_json::to_string(&action)?])?;
+    db.execute("UPDATE effect_delivery SET operation=?3 WHERE run=?1 AND id=?2", rusqlite::params![run, effect, operation.0])?;
+    Ok(())
 }
 
 fn count(journal: &Journal, kind: &str) -> Result<i64> {
@@ -54,7 +52,7 @@ async fn revoke_path(approved: bool) -> Result<()> {
     let effect_ids = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
     assert!(adapter.requests[1].contains("private-invoice-180"));
     let effect = effect_ids[0].as_str();
-    as_plugin_read(&journal, effect)?;
+    locked(&journal.db, |db| as_plugin_read(db, RUN, effect))?;
     let digest = effect_digest(&journal, effect)?;
     if approved {
         approve(&journal, effect, &digest)?;
@@ -100,8 +98,9 @@ async fn revoke_path(approved: bool) -> Result<()> {
     }
     assert_eq!(count(&journal, "message.completed")?, 0);
     locked(&journal.db, |db| {
-        assert!(!crate::plugin_revocation::turn_revoked(db, RUN, "other-turn")?);
-        assert!(!crate::plugin_revocation::turn_revoked(db, "other-run", TURN)?);
+        assert_eq!(crate::plugin_revocation::turn_revoked(db, RUN, TURN)?.as_deref(), Some(PACKAGE));
+        assert_eq!(crate::plugin_revocation::turn_revoked(db, RUN, "other-turn")?, None);
+        assert_eq!(crate::plugin_revocation::turn_revoked(db, "other-run", TURN)?, None);
         Ok(())
     })?;
     Ok(())

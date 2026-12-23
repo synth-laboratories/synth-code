@@ -13,6 +13,7 @@ from ..limits import LIMITS
 from . import catalog as catalogs
 from . import policy, resources, trust
 from .auth import Mode, validate_account_label
+from .bundled import caller_meta, for_caller
 from .calls import call, check_arguments, check_live_digest, pinned_tool, shape, spill
 from .events import McpEvent
 from .refusal import Code, McpRefusal, Stage
@@ -52,7 +53,7 @@ def _server(ctx: Context, server_id: str) -> ServerDef:
     policy.check(ctx.home, server)
     ctx.workspace.check_server(server_id)
     if ctx.workspace.grants is not None:
-        trust.check(ctx.home, ctx.workspace.directory, server)
+        trust.check(ctx.home, ctx.workspace.directory, server, ctx.workspace.grants[server_id])
     return server
 
 
@@ -146,9 +147,9 @@ def _default_servers(ctx: Context) -> list[str]:
     if ctx.workspace.grants is None or ctx.workspace.directory is None:
         return []
     kept: list[str] = []
-    for s in sorted(ctx.workspace.grants):
+    for s, granted in sorted(ctx.workspace.grants.items()):
         server = load(ctx.home, s)
-        if policy.is_allowed(ctx.home, server) and trust.is_trusted(ctx.home, ctx.workspace.directory, server):
+        if policy.is_allowed(ctx.home, server) and trust.is_trusted(ctx.home, ctx.workspace.directory, server, granted):
             kept.append(s)
     return kept
 
@@ -194,15 +195,17 @@ async def op_call(ctx: Context, request: dict[str, Any]) -> dict[str, Any]:
         raise McpRefusal(Code.TOOL_NOT_GRANTED, Stage.GRANT, f"{tool!r} is a write; it needs an approved effect")
     arguments = check_arguments(entry, request.get("arguments"))
     options = _connect_options(ctx, request)
+    meta = caller_meta(server, ctx.workspace)
     write = entry["class"] == ToolClass.WRITE
+    timeout = server.call_timeout_seconds or ctx.call_timeout
     issued = False
     shaped: dict[str, Any] | None = None
     try:
-        async with connect(ctx.home, server, ctx.mode, **options) as live:
-            await check_live_digest(live.session, server, live.instructions, digest)
+        async with connect(ctx.home, for_caller(ctx.home, server, ctx.workspace), ctx.mode, **options) as live:
+            await check_live_digest(ctx.home, live.session, server, live.instructions, digest)
             issued = True
             try:
-                result = await call(live.session, entry, arguments, ctx.call_timeout)
+                result = await call(live.session, entry, arguments, timeout, meta)
             except McpRefusal:
                 raise
             except BaseException as error:

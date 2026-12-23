@@ -322,7 +322,7 @@ fn ember_budget_counts_rendered_utf8_and_tool_framing() -> Result<()> {
         InputItem::FunctionCallOutput {
             kind: "function_call_output",
             call_id: "call".to_owned(),
-            output: "雪,\nclear".to_owned(),
+            output: crate::call_output::CallOutput::Text("雪,\nclear".to_owned()),
         },
     ];
     let tools = [FunctionTool {

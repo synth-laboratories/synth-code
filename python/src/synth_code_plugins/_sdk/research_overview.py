@@ -1,6 +1,6 @@
 """Terminal-width research summaries shared by the producer-specific panel adapters."""
 from synth_code.cells import fit_cells, sanitize_text
-from synth_code.views import Series
+from synth_code.views import Card, Pill, Series
 from synth_code.views.model import Style, StyledLine
 from synth_code.views.primitives import render_content
 

@@ -6,10 +6,12 @@ from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from typing import Any
 
+from synth_code.labels import said_words
 from synth_code.views import Pill, Style, StyledLine
 from synth_code.views.primitives import render_content, tier_width
 
 from .ar_evidence_join import MAX_CHANNELS_PER_ATTEMPT, match_swarm_worker
+from .ar_lane_views import render_conflicts, render_lane_evidence, render_worker_lanes
 from .optimizer_views import (
     _STANDARD_COLUMNS,
     _WIDE_COLUMNS,
@@ -21,6 +23,7 @@ from .optimizer_views import (
     _measurement,
     _render_meters,
     _row_budget,
+    _run_state,
     _short_id,
     _signed_delta,
     _wrap_line,
@@ -64,7 +67,7 @@ def render_ar_swarm_spec(data: dict[str, Any], context, *, compact: bool) -> Ite
     state = data.get("ar_swarm") or {}
     title = f"{spec['icon']} {spec['name']}"
     role = Style(spec["role"])
-    lifecycle = _format_label(state.get("lifecycle"), "Waiting")
+    lifecycle = _run_state(state)
     inc = state.get("shared_incumbent")
     awaiting = state.get("awaiting_researcher")
     if compact:
@@ -74,7 +77,7 @@ def render_ar_swarm_spec(data: dict[str, Any], context, *, compact: bool) -> Ite
             else "incumbent ?"
         )
         await_text = f"awaiting {len(awaiting)}" if isinstance(awaiting, list) else "awaiting ?"
-        pill = Pill(f"{title} · {inc_text} · {await_text}", (state.get("lifecycle") or "waiting"))
+        pill = Pill(f"{title} · {inc_text} · {await_text}", lifecycle.lower() if state.get("heard_at") else state.get("lifecycle") or "waiting")
         for index, line in enumerate(render_content(pill, context)):
             styled = StyledLine(line.text, role, line.key) if index == 0 else line
             yield from _wrap_line(styled, context.columns)
@@ -115,6 +118,14 @@ def render_ar_swarm_spec(data: dict[str, Any], context, *, compact: bool) -> Ite
                 )
             else:
                 yield from _wrap_line(StyledLine("Shared incumbent unavailable", Style.MUTED), context.columns)
+        elif field == "next decision":
+            decision = state.get("next_decision")
+            yield from _wrap_line(
+                StyledLine(f"Next decision: {decision}", Style.WARNING)
+                if decision
+                else StyledLine("Next decision none pending", Style.MUTED),
+                context.columns,
+            )
         elif field == "blocked work":
             blocked = state.get("blocked_work")
             if blocked is None:
@@ -124,7 +135,7 @@ def render_ar_swarm_spec(data: dict[str, Any], context, *, compact: bool) -> Ite
             else:
                 lead = blocked[0]
                 yield from _wrap_line(
-                    StyledLine(f"Blocked work {len(blocked)} · {_short_id(lead['id'])}: {lead['reason']}", Style.ERROR),
+                    StyledLine(f"Blocked work {len(blocked)} · {_short_id(lead['id'])}: {said_words(lead['reason'])}", Style.ERROR),
                     context.columns,
                 )
         elif field == "awaiting researcher":
@@ -156,7 +167,11 @@ def render_ar_swarm_spec(data: dict[str, Any], context, *, compact: bool) -> Ite
 
 def render_ar_swarm_widget(widget: str, data: dict[str, Any], context) -> Iterator[StyledLine]:
     state = data.get("ar_swarm") or {}
-    if widget == "swarm-dock":
+    if widget == "worker-lanes":
+        yield from render_worker_lanes(state, context)
+    elif widget == "swarm-conflicts":
+        yield from render_conflicts(state.get("conflicts"), context)
+    elif widget == "swarm-dock":
         workers = state.get("workers")
         if workers is None:
             yield from _wrap_line(StyledLine("Swarm lanes unavailable", Style.MUTED), context.columns)
@@ -356,7 +371,7 @@ def _checkpoint_evidence(state: dict, selected: str | None, columns: int, run: s
         ]
     else:
         return
-    yield StyledLine(f"Run · {_format_label(state.get('lifecycle'))}", Style.HEADING)
+    yield StyledLine(f"Run · {_run_state(state)}", Style.HEADING)
     if run is not None:
         yield from _wrap_line(StyledLine(f"Run ID · {run}"), columns)
     for label, value in fields:
@@ -372,6 +387,10 @@ def render_ar_swarm_evidence(data: dict[str, Any], context) -> Iterator[StyledLi
     checkpoint = tuple(_checkpoint_evidence(state, selected, context.columns, data.get("run")))
     if checkpoint:
         yield from checkpoint
+        return
+    chosen = tuple(render_lane_evidence(state, selected, data.get("run"), context.columns))
+    if chosen:
+        yield from chosen
         return
     worker, report = _match_swarm_target(state, selected)
     heading_id = selected or (worker["id"] if worker else None) or (report["id"] if report else None)
@@ -457,7 +476,7 @@ def render_ar_swarm_evidence(data: dict[str, Any], context) -> Iterator[StyledLi
             StyledLine(" · ".join(parts), _disposition_style(verdict["verdict"])), context.columns
         )
         if verdict.get("reason"):
-            yield from _wrap_line(StyledLine(f"Reason: {verdict['reason']}"), context.columns)
+            yield from _wrap_line(StyledLine(f"Reason: {said_words(verdict['reason'])}"), context.columns)
     else:
         yield from _wrap_line(StyledLine("Critic verdict unavailable", Style.MUTED), context.columns)
 
@@ -535,7 +554,7 @@ def _render_joined_evidence(
             parts.append(str(verdict["source"]))
         yield from _wrap_line(StyledLine(" · ".join(parts), _disposition_style(v_status)), columns)
         if verdict.get("reason"):
-            yield from _wrap_line(StyledLine(f"Reason: {verdict['reason']}"), columns)
+            yield from _wrap_line(StyledLine(f"Reason: {said_words(verdict['reason'])}"), columns)
         if verdict.get("container_status"):
             yield from _wrap_line(StyledLine(f"Container: {verdict['container_status']}", Style.MUTED), columns)
     else:
@@ -556,9 +575,9 @@ def _render_joined_evidence(
             elif ch_state == "empty":
                 yield from _wrap_line(StyledLine(f"[{ch_name}] empty (0 B)", Style.MUTED), columns)
             elif ch_state == "unsafe_refused":
-                yield from _wrap_line(StyledLine(f"[{ch_name}] refused ({ch.get('reason_code') or 'unsafe'})", Style.WARNING), columns)
+                yield from _wrap_line(StyledLine(f"[{ch_name}] refused · {said_words(ch.get('reason_code') or 'unsafe')}", Style.WARNING), columns)
             else:
-                why = f" ({ch['reason_code']})" if ch.get("reason_code") else ""
+                why = f" · {said_words(ch['reason_code'])}" if ch.get("reason_code") else ""
                 yield from _wrap_line(StyledLine(f"[{ch_name}] unavailable{why}", Style.MUTED), columns)
     else:
         yield from _wrap_line(StyledLine("Output channels unavailable", Style.MUTED), columns)
@@ -567,7 +586,7 @@ def _render_joined_evidence(
     usage = worker.get("usage") if worker else None
     if isinstance(usage, Mapping) and usage.get("state") in ("measured", "partial", "in_doubt"):
         if usage["state"] == "in_doubt":
-            why = f" ({usage['reason_code']})" if usage.get("reason_code") else ""
+            why = f" · {said_words(usage['reason_code'])}" if usage.get("reason_code") else ""
             yield from _wrap_line(StyledLine(f"Usage in doubt{why}", Style.WARNING), columns)
         tok = (
             f"Tokens in {_fmt_int(usage.get('input_tokens'))} · out {_fmt_int(usage.get('output_tokens'))}"
@@ -583,5 +602,5 @@ def _render_joined_evidence(
         )
     else:
         reason = usage.get("reason_code") if isinstance(usage, Mapping) else None
-        suffix = f" ({reason})" if reason and reason != "usage_absent" else ""
+        suffix = f" · {said_words(reason)}" if reason and reason != "usage_absent" else ""
         yield from _wrap_line(StyledLine(f"Usage unavailable{suffix}", Style.MUTED), columns)

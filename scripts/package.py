@@ -14,17 +14,22 @@ import json
 import re
 import struct
 import subprocess
+import sys
 import zipfile
 from enum import StrEnum
 from pathlib import Path
 
 from synth_code import versioning
 from synth_code.edition import Edition
+from synth_code.lua_host import APP_HOST, IDENTITY, LuaHost, LuaHostRefused, record_path
+from synth_code.lua_host import run as run_lua
 
 if __package__:
     from . import backend_wheels
+    from .build_lua_host import build as build_lua_host
 else:
     import backend_wheels
+    from build_lua_host import build as build_lua_host
 
 PLATFORM_TAG = "macosx_15_0_arm64"
 # Unmeasured: the glibc floor is the plan's ubuntu-24.04 target, not an ABI report
@@ -54,6 +59,8 @@ LC_VERSION_MIN_MACOSX = 0x24
 LC_BUILD_VERSION = 0x32
 MACOSX_TAG = re.compile(r"^macosx_(\d+)_(\d+)_")
 TEMPER_PROVENANCE_FILES = ("ORIGIN", "SOURCE.json")
+# The runtime carries the Lua host, compiled from this pinned source.
+LUA_LICENSE_FILES = ("LICENSE", "SOURCE.json")
 
 
 class WheelMetadataInvalid(ValueError):
@@ -72,6 +79,8 @@ class PackageRefusal(StrEnum):
     BACKEND_WHEEL_REFUSED = "package_backend_wheel_refused"
     TEMPER_PROVENANCE_MISSING = "package_temper_provenance_missing"
     PUBLIC_VERSION_UNSTAMPED = "package_public_version_unstamped"
+    LUA_HOST_NEEDS_A_MAC = "package_lua_host_needs_a_mac"
+    RUNTIME_LUA_DIFFERS = "package_runtime_lua_differs"
 
 
 class PackageRefused(ValueError):
@@ -301,6 +310,24 @@ def stage_bundled_shared(entries, platform, distribution):
         raise PackageRefused(PackageRefusal.BACKEND_WHEEL_REFUSED, "backend_wheels", str(error)) from error
 
 
+def app_lua_host(daemon: Path) -> dict[str, tuple[bytes, int]]:
+    """The Lua host for the app's notebook and its record, once the runtime's own Lua answers as it does."""
+    if sys.platform != "darwin":
+        raise PackageRefused(PackageRefusal.LUA_HOST_NEEDS_A_MAC, "lua_host", "build the macOS wheel on a Mac")
+    host = build_lua_host()
+    own, runtime = LuaHost((str(host),)), LuaHost((str(Path(daemon).resolve()), "lua-host"))
+    try:
+        same = run_lua(runtime, IDENTITY, b"", seconds=20) == run_lua(own, IDENTITY, b"", seconds=20)
+    except LuaHostRefused as error:
+        raise PackageRefused(PackageRefusal.RUNTIME_LUA_DIFFERS, "lua_host", f"{error.code}: {error}") from error
+    if not same:
+        raise PackageRefused(PackageRefusal.RUNTIME_LUA_DIFFERS, "lua_host", "the runtime carries another Lua")
+    return {
+        f"synth_code/desktop_src/{APP_HOST.name}": (host.read_bytes(), 0o100755 << 16),
+        f"synth_code/desktop_src/{record_path(APP_HOST).name}": (record_path(host).read_bytes(), 0o100644 << 16),
+    }
+
+
 def bundle(
     pure, daemon, output, edition: Edition = Edition.BETA, export_tree: Path | None = None,
     *, backend_wheelhouse: Path | None = None,
@@ -352,12 +379,18 @@ def bundle(
         native_manifest(entries[metadata + "/METADATA"][0], runtime, tag),
         0o100644 << 16,
     )
+    if tag == PLATFORM_TAG:
+        # `synth-code desktop install` gives it to the notebook of the app it builds.
+        entries.update(app_lua_host(daemon))
     temper = Path(__file__).resolve().parents[1] / "vendor" / "temper"
     for filename in ("LICENSE-APACHE", "LICENSE-MIT", temper_provenance(temper)):
         entries[f"{metadata}/licenses/temper/{filename}"] = (
             (temper / filename).read_bytes(),
             0o100644 << 16,
         )
+    lua = Path(__file__).resolve().parents[1] / "crates" / "lua-host" / "lua"
+    for filename in LUA_LICENSE_FILES:
+        entries[f"{metadata}/licenses/lua/{filename}"] = ((lua / filename).read_bytes(), 0o100644 << 16)
     record = io.StringIO(newline="")
     writer = csv.writer(record, lineterminator="\n")
     for name, (data, _) in sorted(entries.items()):

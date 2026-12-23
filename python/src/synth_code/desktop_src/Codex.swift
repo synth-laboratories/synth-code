@@ -41,6 +41,9 @@ struct ThreadIdentity {
 }
 
 final class Codex {
+  /// A test program has no bundle, and says so.
+  private static let release =
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unbundled"
   private let session: URLSession
   private let wire: URLSessionWebSocketTask
   private var sequence = 0
@@ -103,7 +106,7 @@ final class Codex {
       [
         "clientInfo": [
           "name": "synth_code_side_angel",
-          "title": "Synth Code", "version": "0.0.6",
+          "title": "Synth Code", "version": Self.release,
         ]
       ])
     try await write(["method": "initialized"])

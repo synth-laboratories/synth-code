@@ -15,13 +15,14 @@ pub const MODEL_CATALOG_SCHEMA_MAJOR: u32 = 1;
 pub const MODEL_CATALOG_DEFAULT_PAGE_LIMIT: u32 = 50;
 pub const MODEL_CATALOG_MAX_PAGE_LIMIT: u32 = 200;
 
+mod commercial;
 mod dispatch;
 mod envelopes;
-pub(crate) use dispatch::{catalog_inspect, catalog_list, catalog_select};
-
-pub(crate) fn has_dynamic_catalog(db: &rusqlite::Connection) -> anyhow::Result<bool> {
-    dispatch::dynamic_table_exists(db)
-}
+pub(crate) use dispatch::{
+    ImageInput, KeptRecords, admit_execution_mode, catalog_inspect, catalog_list, catalog_select,
+    image_input, kept_records, replace_records, revision, table_exists,
+};
+pub use commercial::*;
 pub use envelopes::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -105,6 +106,10 @@ pub enum AvailabilityReason {
     AllowanceExhausted,
     Deprecated,
     ShutDown,
+    /// Nobody is signed in to the provider.
+    SignInNeeded,
+    /// The provider was not asked for this account's list, or did not answer.
+    NotChecked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -127,6 +132,12 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    pub(crate) fn from_wire(text: &str) -> Option<Self> {
+        [Self::None, Self::Minimal, Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max]
+            .into_iter()
+            .find(|level| level.as_str() == text)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -164,20 +175,6 @@ pub enum Modality {
 pub enum SupportState {
     Supported,
     Unsupported,
-    #[default]
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(dead_code)]
-pub enum FundingSource {
-    SynthFree,
-    SynthAllowance,
-    SynthPaid,
-    ChatgptSubscription,
-    Byok,
-    Local,
     #[default]
     Unknown,
 }
@@ -239,10 +236,6 @@ pub enum ExecutionMode {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_currency() -> String {
-    "USD".to_owned()
 }
 
 fn default_lifecycle() -> ModelLifecycle {
@@ -601,47 +594,6 @@ impl ModelLimits {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PriceUnits {
-    pub unit: String,
-    #[serde(default = "default_currency")]
-    pub currency: String,
-    #[serde(default)]
-    pub input_micros_per_unit: Option<u64>,
-    #[serde(default)]
-    pub output_micros_per_unit: Option<u64>,
-    #[serde(default)]
-    pub cached_input_micros_per_unit: Option<u64>,
-    #[serde(default)]
-    pub long_context_input_micros_per_unit: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrivacyPolicyRef {
-    pub policy_id: String,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub zero_data_retention: SupportState,
-    #[serde(default)]
-    pub as_of: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommercialMetadata {
-    #[serde(default)]
-    pub funding_source: FundingSource,
-    #[serde(default)]
-    pub price_units: Option<PriceUnits>,
-    #[serde(default)]
-    pub privacy_policy_ref: Option<PrivacyPolicyRef>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ModelCatalogEntry {
     pub identity: ModelIdentity,
     pub display_name: String,
@@ -733,26 +685,17 @@ pub(crate) fn core_refusal(
     provider: &str,
     model: &str,
 ) -> anyhow::Result<Option<crate::fault::Refusal>> {
-    use rusqlite::OptionalExtension as _;
-
-    if !dispatch::dynamic_table_exists(db)? {
-        return Ok(None);
-    }
-    let row = db.query_row(
-        "SELECT record_json FROM model_catalog_dynamic
-         WHERE run=?1 AND provider_id=?2 AND model_id=?3",
-        rusqlite::params![run, provider, model],
-        |row| row.get::<_, String>(0),
-    ).optional()?;
-    let Some(raw) = row else { return Ok(None) };
-    let record: DynamicCatalogRecord = serde_json::from_str(&raw)?;
-    record.entry.validate()?;
-    anyhow::ensure!(
-        record.is_dynamic
-            && record.entry.identity.provider_id == provider
-            && record.entry.identity.model_id == model,
-        "model_catalog_record_mismatch"
-    );
+    let kept = match kept_records(db, run, provider)? {
+        KeptRecords::Read(records) => records.into_iter().find(|kept| kept.entry.identity.model_id == model),
+        KeptRecords::Damaged => None,
+    };
+    let Some(record) = kept else {
+        let offered = crate::model_routes::provider(provider).is_none_or(|routes| routes.model(model).is_some());
+        return Ok((!offered).then(|| {
+            crate::domain_refusal::DomainRefusalCode::InvalidProviderModel
+                .required(Some(run), "model_supported_for_provider")
+        }));
+    };
     if record.entry.authorization.authority_source != AuthoritySource::RuntimePolicy {
         return Ok(None);
     }
@@ -785,57 +728,18 @@ pub(crate) fn withdraw_core_for_test(
     dispatch::register_dynamic_entries(db, run, &[denial])
 }
 
-/// Default documented affordances for built-in catalog entries.
+/// The verified affordances of a built-in entry, from the route list.
 pub fn default_route_affordances(entry: &ModelCatalogEntry) -> RouteRuntimeAffordances {
-    if entry.identity.provider_id == "chatgpt-subscription"
-        && entry.visibility.lifecycle == ModelLifecycle::Active
-    {
-        return match entry.identity.model_id.as_str() {
-            "gpt-6.3-astra" => RouteRuntimeAffordances {
-                cache_preserving_effort_change: SupportState::Supported,
-                persistent_reasoning: SupportState::Supported,
-                interleaved_reasoning: InterleavedReasoningSupport::ResponsesReplay,
-            },
-            "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna" => RouteRuntimeAffordances {
-                cache_preserving_effort_change: SupportState::Supported,
-                persistent_reasoning: SupportState::Unsupported,
-                interleaved_reasoning: InterleavedReasoningSupport::ResponsesReplay,
-            },
-            _ => RouteRuntimeAffordances {
-                cache_preserving_effort_change: SupportState::Unknown,
-                persistent_reasoning: SupportState::Unsupported,
-                interleaved_reasoning: InterleavedReasoningSupport::ResponsesReplay,
-            },
-        };
+    let Some(route) = crate::model_routes::model(&entry.identity.provider_id, &entry.identity.model_id) else {
+        return RouteRuntimeAffordances::default();
+    };
+    RouteRuntimeAffordances {
+        cache_preserving_effort_change: route.cache_preserving_effort_change.state,
+        persistent_reasoning: route.persistent_reasoning.state,
+        // The step loop carries text and tool calls between steps, never reasoning items, so no
+        // route has this here, whatever `reasoning_replay` says the provider accepts.
+        interleaved_reasoning: InterleavedReasoningSupport::Unsupported,
     }
-    RouteRuntimeAffordances::default()
-}
-
-/// Compute genuine selection apply timing (SUB-631) from thread state and route affordances.
-pub fn resolve_selection_apply_timing(
-    has_active_thread: bool,
-    effort_changed: bool,
-    model_changed: bool,
-    affordances: &RouteRuntimeAffordances,
-) -> SelectionApplyTiming {
-    if !has_active_thread {
-        if effort_changed || model_changed {
-            return SelectionApplyTiming::Immediate;
-        }
-        return SelectionApplyTiming::NoThread;
-    }
-    if effort_changed {
-        return match affordances.cache_preserving_effort_change {
-            SupportState::Supported => SelectionApplyTiming::Immediate,
-            SupportState::Unsupported | SupportState::Unknown => {
-                SelectionApplyTiming::AfterCompaction
-            }
-        };
-    }
-    if model_changed {
-        return SelectionApplyTiming::NextTurn;
-    }
-    SelectionApplyTiming::Immediate
 }
 
 #[cfg(test)]

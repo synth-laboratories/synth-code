@@ -2,6 +2,7 @@
 name: synth-harbor-status
 description: Launch an approved Harbor job and follow its Glyph board.
 audience: operator
+offer: a Harbor task or dataset; an agent benchmark, read trial by trial
 ---
 
 The Harbor pack consumes Glyph's shared Harbor bridge. `harbor-progress` and

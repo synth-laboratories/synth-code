@@ -11,13 +11,18 @@ final class Pill: NSObject, NSTextFieldDelegate {
   private let status = label("")
   private let partial = label("")
   private let arrow = NSView()
-  private let questionDot = NSView()
   private let card = ConversationCard()
   private let proposal = SessionProposal()
   let panelMux = VisualPanelMux()
+  var draftPanel = DraftPanel()
   let chipStrip = PanelChipStrip()
+  let evidenceLine = EvidenceLine()
   let title = label("")
   private let managerOwner = label("")
+  /// The panels that go along with the message.
+  let panelNote = label("")
+  /// The project that Manager reads and writes; empty while none is open or the session's own name says it.
+  var managerProject = ""
   private var managerSessionLabel: String?
   let cost = label("")
   let recovery = label("")
@@ -28,7 +33,14 @@ final class Pill: NSObject, NSTextFieldDelegate {
   let record: Button
   var onRoute: () -> Void = {}
   var onSessions: () -> Void = {}
+  var onChooseSession: (NSView) -> Void = { _ in }
+  var onNewSession: () -> Void = {}
+  private(set) lazy var sessionChoices = SessionChoices(
+    list: { [weak self] in self?.onChooseSession($0) }, new: { [weak self] in self?.onNewSession() })
   private(set) lazy var sessions = Button("Sessions") { [weak self] in self?.onSessions() }
+  /// A decision is waiting. It takes the place of the agent count: what needs the person comes first.
+  private(set) lazy var needs = Button(AgentState.needsYou.word) { [weak self] in self?.onOpen("Open decision") }
+  private var waiting = 0
   private var agentCount = 0
   func setAgents(count: Int, running: Int) {
     let caption = count == 1 ? "1 agent" : "\(count) agents"
@@ -93,6 +105,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     window.onKeyEquivalent = { [weak self] event in
       self?.chipStrip.performKeyEquivalent(with: event) ?? false
     }
+    window.putAway = hide
     window.escape = { [weak self] in
       if self?.proposal.isHidden == false { self?.cancelProposal() } else { hide() }
     }
@@ -123,11 +136,15 @@ final class Pill: NSObject, NSTextFieldDelegate {
     progress.isIndeterminate = true
     progress.isDisplayedWhenStopped = true
     progress.setAccessibilityLabel("Manager is working")
-    questionDot.wantsLayer = true
-    questionDot.layer?.cornerRadius = 2.5
-    questionDot.layer?.backgroundColor = Ink.mint.cgColor
-    questionDot.setAccessibilityElement(false)
-    title.font = .systemFont(ofSize: 11.5, weight: .medium)
+    needs.isBordered = false
+    needs.font = .systemFont(ofSize: 12, weight: .semibold)
+    needs.contentTintColor = StateBadge.onFill
+    needs.wantsLayer = true
+    needs.layer?.cornerRadius = 6
+    window.appearance?.performAsCurrentDrawingAppearance {
+      needs.layer?.backgroundColor = AgentState.needsYou.tone.color.cgColor
+    }
+    title.font = .systemFont(ofSize: 11, weight: .medium)
     title.textColor = Ink.muted
     title.lineBreakMode = .byTruncatingTail
     title.setAccessibilityLabel("Current session")
@@ -136,7 +153,8 @@ final class Pill: NSObject, NSTextFieldDelegate {
     managerOwner.lineBreakMode = .byTruncatingTail
     managerOwner.setAccessibilityLabel("Current session")
     managerOwner.isHidden = true
-    cost.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    stylePanelNote(font: title.font)
+    cost.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     cost.textColor = Ink.muted
     cost.alignment = .right
     cost.lineBreakMode = .byTruncatingTail
@@ -145,7 +163,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
       text.textColor = text === status ? Ink.muted : Ink.coral
       text.lineBreakMode = .byTruncatingTail
     }
-    draft.font = .systemFont(ofSize: 15)
+    draft.font = .systemFont(ofSize: 14)
     draft.textColor = Ink.paper
     draft.delegate = self
     turn.delegate = self
@@ -157,7 +175,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     draft.cell?.isScrollable = true
     draft.isAutomaticTextCompletionEnabled = false
     partial.textColor = Ink.paper
-    partial.font = .systemFont(ofSize: 15)
+    partial.font = .systemFont(ofSize: 14)
     partial.lineBreakMode = .byTruncatingHead
     partial.isHidden = true
     turn.placeholderString = "Expected active turn"
@@ -176,6 +194,11 @@ final class Pill: NSObject, NSTextFieldDelegate {
       _ = self.panelMux.toggle(
         panelId, beside: self.window, orderWindow: self.window.isVisible)
     }
+    evidenceLine.isHidden = true
+    evidenceLine.onOpen = { [weak self] document in
+      guard let self, let chip = self.chipStrip.items.first(where: { $0.document?.id == document }) else { return }
+      _ = self.panelMux.show(chip.panelId, beside: self.window, orderWindow: self.window.isVisible)
+    }
     panelMux.onChange = { [weak self] items in
       self?.syncVisualPanelChips(items)
     }
@@ -183,8 +206,8 @@ final class Pill: NSObject, NSTextFieldDelegate {
       self?.chipStrip.triggerShortcut(index: index) ?? false
     }
     for view: NSView in [
-      meter, progress, title, managerOwner, cost, status, recovery, arrow, draft, partial, turn,
-      self.send, self.record, self.attach, workspace, sessions, questionDot, chipStrip, card, proposal,
+      meter, progress, title, managerOwner, panelNote, cost, status, recovery, arrow, draft, partial, turn,
+      self.send, self.record, self.attach, workspace, sessions, needs, sessionChoices, chipStrip, evidenceLine, card, proposal,
     ] { shell.addSubview(view) }
     setDestination(false)
     showEditor(false, questions: 0, managerSession: nil)
@@ -197,16 +220,11 @@ final class Pill: NSObject, NSTextFieldDelegate {
   func setStatus(_ text: String) {
     let idle = [Self.standby, "Microphone off", "Editable draft"].contains(text)
     status.stringValue = idle ? "" : text
+    sessionChoices.isHidden = true
     status.toolTip = status.stringValue
     status.setAccessibilityLabel("Pill status")
     status.setAccessibilityValue(status.stringValue)
     layout()
-  }
-
-  func keepDraft(_ failure: ManagerConversation.ReplyFailure) {
-    // An old session action must not appear to apply to the failed message.
-    dismissCard(reset: true)
-    setStatus(failure.rawValue + " · Draft kept")
   }
 
   func showManagerDraftRefusal(_ reason: String, expectedDraft: String) {
@@ -214,16 +232,6 @@ final class Pill: NSObject, NSTextFieldDelegate {
     dismissCard(reset: true)
     setStatus(reason)
     status.setAccessibilityLabel("Manager draft status")
-  }
-
-  func managerUnavailable(_ reason: String?) {
-    dismissCard(reset: true)
-    setStatus(reason == "zero_cap" ? "Session limit reached · Draft kept" : "Offline · Draft kept")
-  }
-
-  func waitForManager() {
-    busy = true
-    dismissCard()
   }
 
   /// A check of the input path needs neither a model nor a session.
@@ -269,17 +277,18 @@ final class Pill: NSObject, NSTextFieldDelegate {
     draftSource = "observed"
     logDraftChange(length: draft.stringValue.count)
     managerSessionLabel = managerSession
-    let waiting = connected && questions > 0
-    questionDot.isHidden = !waiting || voice != .idle
+    waiting = connected ? questions : 0
     let count = questions == 1 ? "1 decision" : "\(questions) decisions"
+    needs.toolTip = count
+    needs.setAccessibilityLabel("\(AgentState.needsYou.word) · \(count)")
     let session = title.stringValue
     title.toolTip = session
     recovery.toolTip = recovery.stringValue
     let manager = delivery == "manager"
     let route = manager ? managerRouteHeading : routeName(delivery)
     let hint = [
-      manager ? (managerSessionLabel ?? "") : session, route,
-      manager ? "" : cost.stringValue, waiting ? count : "",
+      !manager ? session : managerSessionLabel == nil ? "" : managerOwnerText, route,
+      cost.isHidden ? "" : cost.stringValue, waiting > 0 ? count : "",
     ]
     .filter { !$0.isEmpty }.joined(separator: " · ")
     attach.toolTip = "Sessions and settings (⌘O)"
@@ -288,6 +297,12 @@ final class Pill: NSObject, NSTextFieldDelegate {
     draft.toolTip = hint.isEmpty ? nil : hint
     window.setAccessibilityTitle(hint)
     layout()
+  }
+
+  /// The project, then the session in it.
+  private var managerOwnerText: String {
+    guard let session = managerSessionLabel else { return draft.stringValue.isEmpty ? "" : "Local draft" }
+    return managerProject.isEmpty ? session : managerProject + " · " + session
   }
 
   private func routeName(_ route: String) -> String {
@@ -326,12 +341,6 @@ final class Pill: NSObject, NSTextFieldDelegate {
     panelMux.sync(descriptors)
   }
 
-  @discardableResult
-  func applyVisualPanelSnapshot(_ data: Data) throws -> VisualPanelSyncSummary {
-    try panelMux.applySurfaceGraphSnapshot(
-      data: data, beside: window, orderWindow: window.isVisible)
-  }
-
   func captureVisualPanelScreenshots(to directory: URL) throws -> [VisualPanelScreenshotReceipt] {
     try panelMux.captureAllStatusReceipts(directory: directory)
   }
@@ -358,6 +367,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
 
   private func syncVisualPanelChips(_ items: [PanelChipItem]) {
     chipStrip.update(items)
+    evidenceLine.show(items.lazy.compactMap(\.document).first)
     layout()
     onPanels()
   }
@@ -384,6 +394,9 @@ final class Pill: NSObject, NSTextFieldDelegate {
   func present(_ message: ConversationCard.Content, key: String? = nil, update: Bool = false) {
     guard proposal.isHidden else { return }
     guard update || key == nil || key != card.lastKey else { return }
+    guard FormulaPictures.shared.ready(FormulaReader.shared.read(message.text).formulas, for: .card, then: { [weak self] in
+      self?.present(message, key: key, update: update)
+    }) else { return }
     let reveal = card.isHidden || card.lastKey != key
     card.display(message, key: key)
     if reveal && window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -399,6 +412,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
   }
 
   func dismissCard(reset: Bool = false) {
+    FormulaPictures.shared.cancel(.card)
     card.isHidden = true
     if reset { card.clear() }
     layout()
@@ -420,7 +434,6 @@ final class Pill: NSObject, NSTextFieldDelegate {
     record.frame = NSRect(x: trailing - (hasDraft ? 68 : 34), y: 8, width: 34, height: 34)
     attach.frame = NSRect(x: record.frame.minX - 30, y: 8, width: 30, height: 34)
     attach.isHidden = recording
-    questionDot.frame = NSRect(x: attach.frame.maxX - 6, y: 14, width: 5, height: 5)
     meter.frame = NSRect(x: record.frame.minX - 28, y: 14, width: 20, height: 22)
     meter.isHidden = voice != .recording
     progress.frame = NSRect(x: attach.frame.minX - 21, y: 17, width: 16, height: 16)
@@ -430,33 +443,43 @@ final class Pill: NSObject, NSTextFieldDelegate {
     workspace.isHidden = recording
     workspace.isEnabled = attach.isEnabled
     sessions.frame = NSRect(x: attach.frame.minX - 68, y: 13, width: 64, height: 24)
-    sessions.isHidden = agentCount == 0 || recording || working || hasDraft
-      || !proposal.isHidden || delivery != "manager"
+    let crowded = recording || working || hasDraft || !proposal.isHidden
+    needs.frame = NSRect(x: attach.frame.minX - 80, y: 13, width: 76, height: 24)
+    // Unsent words may stay for hours, so they do not hide a waiting decision: the field gives it room.
+    needs.isHidden = waiting == 0 || recording || working || !proposal.isHidden
+    needs.isEnabled = attach.isEnabled
+    sessions.isHidden = agentCount == 0 || crowded || !needs.isHidden || delivery != "manager"
     sessions.isEnabled = attach.isEnabled
-    let controlEdge = sessions.isHidden ? attach.frame.minX : sessions.frame.minX
+    let controlEdge = [needs, sessions].first { !$0.isHidden }?.frame.minX ?? attach.frame.minX
     let edge = working ? progress.frame.minX : controlEdge
     let start = workspace.frame.maxX + 4
     draft.frame = NSRect(x: start, y: 15, width: edge - start - 5, height: 21)
     partial.frame = NSRect(x: 17, y: 15, width: meter.frame.minX - 24, height: 21)
-    // Manager shows the draft owner without a cost row.
     let external = delivery != "manager"
     title.isHidden = !external
     title.setAccessibilityElement(external)
-    cost.isHidden = !external
-    let owner = managerSessionLabel ?? (draft.stringValue.isEmpty ? "" : "Local draft")
+    let owner = managerOwnerText
     managerOwner.isHidden = external || owner.isEmpty
+    cost.isHidden = external ? false : managerOwner.isHidden || cost.stringValue.isEmpty
     managerOwner.setAccessibilityElement(!managerOwner.isHidden)
+    showPanelNote(besideOwner: !managerOwner.isHidden)
     if !managerOwner.isHidden {
       managerOwner.stringValue = owner
       managerOwner.setAccessibilityValue(owner)
       managerOwner.toolTip = owner
-      managerOwner.frame = NSRect(x: 18, y: height - 4, width: width - 36, height: 16)
+      let price = cost.isHidden ? 0 : min(width - 130, ceil(cost.intrinsicContentSize.width) + 8)
+      cost.frame = NSRect(x: width - 18 - price, y: height - 4, width: price, height: 16)
+      let line = width - 32 - (price > 0 ? price + 8 : 0)
+      // The panels are what the person checks before sending, so the session's name gives way first.
+      let note = panelNote.isHidden ? 0 : min(line * 2 / 3, ceil(panelNote.intrinsicContentSize.width) + 4)
+      managerOwner.frame = NSRect(x: 16, y: height - 4, width: line - (note > 0 ? note + 8 : 0), height: 16)
+      panelNote.frame = NSRect(x: 16 + line - note, y: height - 4, width: note, height: 16)
       height += 22
     }
     if external {
       let right = min(width - 130, ceil(cost.intrinsicContentSize.width) + 8)
       cost.frame = NSRect(x: width - 18 - right, y: height - 4, width: right, height: 16)
-      title.frame = NSRect(x: 18, y: height - 4, width: cost.frame.minX - 25, height: 16)
+      title.frame = NSRect(x: 16, y: height - 4, width: cost.frame.minX - 23, height: 16)
       height += 22
     }
     turn.isHidden = delivery != "turn/steer"
@@ -467,14 +490,22 @@ final class Pill: NSObject, NSTextFieldDelegate {
     status.isHidden = status.stringValue.isEmpty
     recovery.isHidden = recovery.stringValue.isEmpty || !status.isHidden || voice != .idle
     for row in [status, recovery] where !row.isHidden {
-      row.frame = NSRect(x: 19, y: height - 4, width: width - 38, height: 17)
+      row.frame = NSRect(x: 16, y: height - 4, width: width - 32, height: 17)
       height += 23
+    }
+    if !sessionChoices.isHidden {
+      sessionChoices.frame = NSRect(x: 16, y: height - 6, width: width - 32, height: SessionChoices.height)
+      height += SessionChoices.height
     }
     chipStrip.isHidden = chipStrip.items.isEmpty
     if !chipStrip.isHidden {
       let stripHeight = chipStrip.requiredHeight
       chipStrip.frame = NSRect(x: 12, y: height - 2, width: width - 24, height: stripHeight)
       height += stripHeight + 6
+    }
+    if !evidenceLine.isHidden {
+      evidenceLine.frame = NSRect(x: 20, y: height - 4, width: width - 40, height: EvidenceLine.lineHeight)
+      height += EvidenceLine.lineHeight + 4
     }
     if !proposal.isHidden {
       proposal.frame = NSRect(x: 12, y: height - 1, width: width - 24, height: 162)
@@ -497,30 +528,13 @@ final class Pill: NSObject, NSTextFieldDelegate {
   }
 
   // Resolve only on launch or recall. Pointer motion must never move a live editor.
-  func placeForReveal() {
+  func placeForReveal(asked: Bool = true) {
     let screens = NSScreen.screens
     let pointer = NSEvent.mouseLocation
     let index = Self.displayIndex(at: pointer, frames: screens.map { $0.frame })
     guard let screen = index.map({ screens[$0] }) ?? NSScreen.main ?? screens.first else { return }
     placeForReveal(in: screen.visibleFrame, display: screen.stableName)
-  }
-
-  static func displayIndex(at point: NSPoint, frames: [NSRect]) -> Int? {
-    frames.firstIndex { NSMouseInRect(point, $0, false) }
-  }
-
-  static func fallbackDisplayArea(
-    windowFrame: NSRect, availableAreas: [NSRect], primaryArea: NSRect?
-  ) -> NSRect? {
-    let valid = availableAreas.filter { !$0.isEmpty && !$0.isInfinite }
-    if let containing = valid.first(where: { $0.contains(windowFrame) }) { return containing }
-    let overlapArea: (NSRect) -> CGFloat = {
-      let r = $0.intersection(windowFrame); return r.isNull ? 0 : r.width * r.height
-    }
-    if let overlapping = valid.max(by: { overlapArea($0) < overlapArea($1) }),
-      overlapArea(overlapping) > 0 { return overlapping }
-    if let primaryArea, !primaryArea.isEmpty, !primaryArea.isInfinite { return primaryArea }
-    return valid.first
+    panelMux.presentWaiting(beside: window, asked: asked)
   }
 
   func placeForReveal(in area: NSRect, display: String) {
@@ -554,21 +568,29 @@ final class Pill: NSObject, NSTextFieldDelegate {
       y: min(area.maxY - frame.height, max(frame.minY, area.minY))))
   }
 
-  // Drafts stay in memory and are strictly isolated by session + recipient target.
+  // Drafts are strictly isolated by session + recipient target. `DraftKeeper` writes them down.
   struct DraftKey: Hashable, Sendable {
-    let session: Destination?
-    let recipient: String
+    let place, recipient: String
+
+    init(place: String, recipient: String) { (self.place, self.recipient) = (place, recipient) }
+    init(session: Destination?, recipient: String) {
+      self.init(place: PerSession<Void>.place(session), recipient: recipient)
+    }
+
+    func belongs(to session: Destination?) -> Bool { place == PerSession<Void>.place(session) }
   }
 
+  var onDraftsChange: () -> Void = {}
+
   var activeSession: Destination?
-  var sharedManagerDrafts = [Destination: (revision: String, text: String)]()
+  var sharedManagerDrafts = PerSession<(revision: String, text: String)>()
 
   func canShareManagerDraft(for route: Destination) -> Bool {
     activeSession == route && delivery == "manager" && !metered && !busy && voice == .idle
   }
 
-  private var parked: [DraftKey: (text: String, turn: String)] = [:]
-  private var lastRoute: [Destination?: String] = [:]
+  var parked: [DraftKey: (text: String, turn: String)] = [:]
+  var lastRoute = PerSession<String>()
 
   /// Which input last changed the draft: restore, park, dictation, assignment, edit, observed, other.
   var draftSource = "other"
@@ -599,7 +621,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
       lastRoute[session] = route
     } else {
       parked.removeValue(forKey: key)
-      if !parked.keys.contains(where: { $0.session == session }) {
+      if !parked.keys.contains(where: { $0.belongs(to: session) }) {
         lastRoute.removeValue(forKey: session)
       }
     }
@@ -621,6 +643,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     let combined = (prior?.text.isEmpty == false) ? prior!.text + " " + trimmed : trimmed
     parked[key] = (combined, prior?.turn ?? "")
     lastRoute[session] = recipient
+    onDraftsChange()
   }
 
   func restoreDraft(for session: Destination?, recipient: String? = nil) {
@@ -632,30 +655,11 @@ final class Pill: NSObject, NSTextFieldDelegate {
     delivery = route
     turn.stringValue = saved.turn
     draft.stringValue = saved.text
-    if !parked.keys.contains(where: { $0.session == session }) {
+    if !parked.keys.contains(where: { $0.belongs(to: session) }) {
       lastRoute.removeValue(forKey: session)
     }
     updateTurn()
     updateSend()
-  }
-
-  func hasParkedDraft(for session: Destination?, recipient: String? = nil) -> Bool {
-    if let recipient {
-      return parked[DraftKey(session: session, recipient: recipient)] != nil
-    }
-    return parked.keys.contains { $0.session == session }
-  }
-
-  func forgetParkedDraft(for session: Destination?) {
-    if let session { sharedManagerDrafts.removeValue(forKey: session) }
-    parked = parked.filter { $0.key.session != session }
-    lastRoute.removeValue(forKey: session)
-  }
-
-  func forgetParkedDrafts() {
-    sharedManagerDrafts.removeAll()
-    parked.removeAll()
-    lastRoute.removeAll()
   }
 
   func setDestination(_ port: Bool, codex: Bool = false) {
@@ -693,7 +697,9 @@ final class Pill: NSObject, NSTextFieldDelegate {
 
   func updateSend() {
     let text = draft.stringValue
+    if text.isEmpty { draftPanel.draftEmptied() }
     logDraftChange(length: text.count)
+    onDraftsChange()
     send.isEnabled =
       !busy
       && (voiceSend
@@ -751,7 +757,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     if draft.placeholderAttributedString?.string != hint {
       draft.placeholderAttributedString = NSAttributedString(
         string: hint,
-        attributes: [.foregroundColor: Ink.muted, .font: NSFont.systemFont(ofSize: 15)])
+        attributes: [.foregroundColor: Ink.muted, .font: NSFont.systemFont(ofSize: 14)])
     }
     updateSend()
   }

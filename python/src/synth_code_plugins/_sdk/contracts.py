@@ -16,6 +16,7 @@ __all__ = (
     "CursorSpec",
     "Density",
     "EntrypointSpec",
+    "ObserverSpec",
     "Health",
     "JsonObject",
     "JsonValue",
@@ -230,6 +231,19 @@ class EntrypointSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ObserverSpec:
+    """The pack module that turns one launched run's files into Glyph records.
+
+    The host starts it as ``python -I -m <module> <run> <endpoint> --expected-run <id>
+    --timeout-seconds <n> <options>`` for a request that names ``algorithm``.
+    """
+
+    algorithm: str
+    module: str
+    options: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest:
     id: str
     version: str
@@ -242,6 +256,7 @@ class Manifest:
     cursors: tuple[CursorSpec, ...]
     views: tuple[ViewSpec, ...]
     tool: ToolSpec | None
+    observers: tuple[ObserverSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

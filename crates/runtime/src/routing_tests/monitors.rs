@@ -25,6 +25,10 @@ fn configured(db: Connection) -> Result<Connection> {
 }
 
 fn watch(db: &mut Connection, id: &str, condition: Condition, cooldown_ms: u64) -> Result<()> {
+    watch_for(db, OWNER, id, condition, cooldown_ms)
+}
+
+pub(super) fn watch_for(db: &mut Connection, owner: &str, id: &str, condition: Condition, cooldown_ms: u64) -> Result<()> {
     let spec = MonitorSpec {
         source: Source::Journal { kind: WATCHED.into() },
         condition,
@@ -36,20 +40,20 @@ fn watch(db: &mut Connection, id: &str, condition: Condition, cooldown_ms: u64) 
         retention: Retention::RunScoped,
     };
     let tx = db.transaction()?;
-    let monitor = Monitor { id: id.into(), owner_role: OWNER.into(), spec };
+    let monitor = Monitor { id: id.into(), owner_role: owner.into(), spec };
     crate::monitors::store::create(&tx, RUN, &monitor)?.map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
     tx.commit()?;
     Ok(())
 }
 
-fn pass(db: &mut Connection, observed_ms: i64) -> Result<Pass> {
+pub(super) fn pass(db: &mut Connection, observed_ms: i64) -> Result<Pass> {
     let tx = db.transaction()?;
     let pass = wakes::ticker::journal_pass(&tx, observed_ms)?;
     tx.commit()?;
     Ok(pass)
 }
 
-fn emit(db: &mut Connection) -> Result<i64> {
+pub(super) fn emit(db: &mut Connection) -> Result<i64> {
     let tx = db.transaction()?;
     let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |r| r.get(0))?;
     let seq = append_explicit(

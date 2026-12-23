@@ -151,7 +151,7 @@ jobs:
           uv pip install --python dist/base/bin/python dist/wheel/*.whl
           uv pip freeze --python dist/base/bin/python > dist/base-requirements.txt
           uv venv --python "$(command -v python)" dist/producer
-          uv pip install --python dist/producer/bin/python -r dist/base-requirements.txt 'dspy==3.5.0'
+          uv pip install --python dist/producer/bin/python -r dist/base-requirements.txt 'dspy==3.5.1'
           HOME="$PWD/dist/smoke-home" python scripts/run_wheel_smoke.py \
             --python dist/base/bin/python --producer-python dist/producer/bin/python \
             --entry dist/wheel/entry.json --project python/pyproject.toml

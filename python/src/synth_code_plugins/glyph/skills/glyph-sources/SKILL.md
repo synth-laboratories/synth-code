@@ -72,7 +72,7 @@ and mode from its receipt. Preserve the full ID. Project the archive into a
 fresh directory in the owner's workspace using the installed Synth Code Python:
 
 ```sh
-python -I -m synth_code.temper_glyph "$archive" "$projection" \
+python -I -m synth_code_plugins.hillclimb.temper_glyph "$archive" "$projection" \
   --follow --expected-run "$producer_run_id" --mode "$mode"
 ```
 

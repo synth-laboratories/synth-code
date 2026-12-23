@@ -7,8 +7,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from ..labels import code_label
-from ..plugin_registry_types import PluginNotFoundError
+from ..cells import clip_words
+from ..channels import Channel
+from ..labels import code_label, refusal_words
+from ..plugin_envs import packages_left_behind
+from ..plugin_registry_types import PluginOrigin
 from . import plain_words
 from .controller import PluginsUIController
 from .models import (
@@ -18,12 +21,12 @@ from .models import (
     PluginDetailView,
     PluginListItem,
     PluginMutationAction,
-    PluginSourceFilter,
-    PluginStatusBadge,
     PluginsChangedEvent,
+    PluginSourceFilter,
     PluginsSnapshot,
-    PluginsUiError,
+    PluginStatusBadge,
 )
+from .refusals import CHANGE_ERRORS, blocker_text, refusal_code, refusal_line
 from .slash_handler import SlashCommandResponse, handle_plugins_slash
 
 __all__ = (
@@ -46,41 +49,41 @@ SOURCE_FILTER_ORDER: tuple[PluginSourceFilter, ...] = (
     PluginSourceFilter.MCP,
 )
 
-_BADGE_COMPACT: Mapping[PluginStatusBadge, str] = {
-    PluginStatusBadge.ACTIVE: "ON",
-    PluginStatusBadge.READY: "RDY",
-    PluginStatusBadge.IDLE: "IDL",
-    PluginStatusBadge.DISABLED: "OFF",
-    PluginStatusBadge.REVOKED: "REV",
-    PluginStatusBadge.AWAITING_APPROVAL: "APR",
-    PluginStatusBadge.AWAITING_ENV: "ENV",
-    PluginStatusBadge.UNAVAILABLE: "N/A",
-    PluginStatusBadge.ERROR: "ERR",
-    PluginStatusBadge.DEGRADED: "DEG",
+# A mark and a word: the state reads the same without colour. The filled mark is only for the person.
+_STATES: Mapping[PluginStatusBadge, tuple[str, str]] = {
+    PluginStatusBadge.ACTIVE: ("✓", "On"),
+    PluginStatusBadge.READY: ("✓", "On"),
+    PluginStatusBadge.IDLE: ("○", "Idle"),
+    PluginStatusBadge.DISABLED: ("−", "Off"),
+    PluginStatusBadge.REVOKED: ("−", "Access revoked"),
+    PluginStatusBadge.AWAITING_APPROVAL: ("●", "Needs approval"),
+    PluginStatusBadge.AWAITING_ENV: ("!", "Needs setup"),
+    PluginStatusBadge.UNAVAILABLE: ("?", "Unavailable"),
+    PluginStatusBadge.ERROR: ("×", "Failed"),
+    PluginStatusBadge.DEGRADED: ("!", "Partly working"),
 }
+_STATE_WORDS: Mapping[str, str] = {badge.value: word for badge, (_, word) in _STATES.items()}
+_STATE_CELLS = 15
+# These words are the reason too, so no second one stands beside them.
+_SAYS_WHY = frozenset({PluginStatusBadge.AWAITING_APPROVAL, PluginStatusBadge.REVOKED})
 
-_BADGE_WIDE: Mapping[PluginStatusBadge, str] = {
-    PluginStatusBadge.ACTIVE: "active",
-    PluginStatusBadge.READY: "ready",
-    PluginStatusBadge.IDLE: "idle",
-    PluginStatusBadge.DISABLED: "disabled",
-    PluginStatusBadge.REVOKED: "revoked",
-    PluginStatusBadge.AWAITING_APPROVAL: "approval",
-    PluginStatusBadge.AWAITING_ENV: "env",
-    PluginStatusBadge.UNAVAILABLE: "unavailable",
-    PluginStatusBadge.ERROR: "error",
-    PluginStatusBadge.DEGRADED: "degraded",
+_SOURCE_LABELS: Mapping[PluginSourceFilter, str] = {
+    PluginSourceFilter.ALL: "All",
+    PluginSourceFilter.BUNDLED: "Bundled",
+    PluginSourceFilter.LOCAL: "Local",
+    PluginSourceFilter.USER: "User",
+    PluginSourceFilter.PROJECT: "Project",
+    PluginSourceFilter.COMMUNITY: "Community",
+    PluginSourceFilter.MCP: "MCP",
 }
-
-_SOURCE_SHORT: Mapping[PluginSourceFilter, str] = {
-    PluginSourceFilter.ALL: "all",
-    PluginSourceFilter.BUNDLED: "bnd",
-    PluginSourceFilter.LOCAL: "loc",
-    PluginSourceFilter.USER: "usr",
-    PluginSourceFilter.PROJECT: "prj",
-    PluginSourceFilter.COMMUNITY: "com",
-    PluginSourceFilter.MCP: "mcp",
+_ORIGINS: Mapping[PluginOrigin, str] = {
+    PluginOrigin.BUILT_IN: "Bundled",
+    PluginOrigin.USER: "Yours",
+    PluginOrigin.PROJECT: "This project",
+    PluginOrigin.SESSION: "This session",
+    PluginOrigin.COMMUNITY: "Community",
 }
+_NONE = "–"
 
 
 class TuiPanelMode(StrEnum):
@@ -90,6 +93,21 @@ class TuiPanelMode(StrEnum):
     ACTIVITY = "activity"
     CONFIRM = "confirm"
     SEARCH = "search"
+
+
+def _state(item: PluginListItem) -> tuple[str, str]:
+    """The plugin's own mark and word, or why this organization cannot use it."""
+    return ("−", item.access.label) if item.locked else _STATES[item.status_badge]
+
+
+def outcome_word(status: str) -> str:
+    """What a change came to: the list's own word for a state it shows, else what was done."""
+    return _STATE_WORDS.get(status) or code_label(status)
+
+
+def _reason(code: str) -> str:
+    words = refusal_words(code)
+    return words[:1].upper() + words[1:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +145,9 @@ class TuiActionResult:
     revision: int = 0
 
 
+_LEFT_BEHIND = "Not read: ~/.synth-code/plugins/user. SYNTH_CODE_HOME is another folder."
+
+
 def _fit(text: str, width: int) -> str:
     clean = text.replace("\n", " ").replace("\r", " ")
     if len(clean) <= width:
@@ -153,8 +174,10 @@ class PluginsTuiPanel:
         self.mode = TuiPanelMode.LIST
         self._return_mode = TuiPanelMode.LIST
         self.closed = False
-        self.status_label = ""
+        self.status_label = _LEFT_BEHIND if packages_left_behind() else ""
+        self.last_change: str | None = None
         self.pending_preview: BlastRadiusPreview | None = None
+        self._confirming = False
         self._selected_index = 0
         self._detail_scroll = 0
         self._snapshot: PluginsSnapshot = controller.list_plugins(
@@ -178,6 +201,10 @@ class PluginsTuiPanel:
     @property
     def state(self) -> ClientPreservedState:
         return self.controller.client_state(self.client_id)
+
+    @property
+    def at_list(self) -> bool:
+        return self.mode is TuiPanelMode.LIST
 
     @property
     def snapshot(self) -> PluginsSnapshot:
@@ -240,7 +267,7 @@ class PluginsTuiPanel:
         """Live cross-client sync callback; preserves drafts, focus, pinned threads, and filter."""
         self._events_received.append(event)
         self.refresh()
-        self.status_label = f"r{event.revision} · {code_label(event.action.value).lower()} {event.plugin_id}"
+        self.status_label = f"{event.plugin_id} · {plain_words.done(event.action)} elsewhere"
 
     def disconnect(self) -> None:
         self.controller.unregister_client(self.client_id)
@@ -269,7 +296,29 @@ class PluginsTuiPanel:
     # ------------------------------------------------------------------
 
     def handle_key(self, key: str) -> TuiActionResult:
-        """Process one keystroke (`↑/↓`, `Tab`, `/`, `Enter`, `e`, `p`, `a`, `x`, `Esc`)."""
+        """Process one keystroke (`↑/↓`, `Tab`, `/`, `Enter`, `e`, `p`, `a`, `x`, `Esc`).
+
+        A refused read or change is a result with its code: the caller's key loop keeps running.
+        """
+        try:
+            return self._handle_key(key)
+        except CHANGE_ERRORS as error:
+            return self._refused(refusal_code(error), refusal_line(error))
+
+    def look_again(self) -> None:
+        """Show what another process changed. The rows stay when the files cannot be read."""
+        try:
+            self.controller.look_again()
+        except CHANGE_ERRORS as error:
+            self.status_label = f"Stale · {refusal_line(error)}"
+
+    def _refused(self, code: str, text: str) -> TuiActionResult:
+        self.status_label = text
+        return TuiActionResult(
+            True, self.mode, status_label=text, error_code=code, revision=self._snapshot.revision
+        )
+
+    def _handle_key(self, key: str) -> TuiActionResult:
         if self.mode is TuiPanelMode.SEARCH:
             return self._handle_search_key(key)
         if self.mode is TuiPanelMode.CONFIRM:
@@ -336,12 +385,16 @@ class PluginsTuiPanel:
             self._detail_scroll = 0
             return TuiActionResult(True, self.mode, revision=self._snapshot.revision)
 
+        # A letter only asks. Its preview stands on Cancel, so a typed word and Enter change nothing.
         if key == "e":
             action = PluginMutationAction.DISABLE if selected.enabled else PluginMutationAction.ENABLE
             return self._open_preview(action, selected.id)
 
         if key == "x":
             return self._open_preview(PluginMutationAction.REMOVE, selected.id)
+
+        if key == "u":
+            return self._open_preview(PluginMutationAction.UNDO, selected.id)
 
         if self.mode is TuiPanelMode.PERMISSIONS and key == "g":
             return self._open_preview(
@@ -378,49 +431,56 @@ class PluginsTuiPanel:
         *,
         params: Mapping[str, Any] | None = None,
     ) -> TuiActionResult:
-        try:
-            preview = self.controller.preview_mutation(action, plugin_id, params=params)
-        except (PluginsUiError, PluginNotFoundError) as exc:
-            code = exc.code if hasattr(exc, "code") else "preview_error"
-            self.status_label = code
-            return TuiActionResult(True, self.mode, status_label=code, error_code=code, revision=self._snapshot.revision)
-        self._return_mode = self.mode
-        self.pending_preview = preview
-        self.mode = TuiPanelMode.CONFIRM
+        preview = self.controller.preview_mutation(action, plugin_id, params=params)
+        self.ask(preview, confirming=False)
         return TuiActionResult(True, self.mode, status_label=preview.summary_label, revision=self._snapshot.revision)
 
+    def ask(self, preview: BlastRadiusPreview, *, confirming: bool) -> None:
+        """Show PREVIEW. A whole command asked for it already, so there Enter confirms at once."""
+        self.status_label = ""
+        self._return_mode = self.mode
+        self.pending_preview = preview
+        self._confirming = confirming and not preview.blocked
+        self.mode = TuiPanelMode.CONFIRM
+        self._detail_scroll = 0
+
     def _handle_confirm_key(self, key: str) -> TuiActionResult:
-        if key in ("Esc", "Escape", "\x1b", "n"):
-            self.pending_preview = None
+        preview = self.pending_preview
+        if preview is None:
             self.mode = self._return_mode
-            self.status_label = "cancelled"
-            return TuiActionResult(True, self.mode, status_label="cancelled", revision=self._snapshot.revision)
-        if key in ("Enter", "Return", "\r", "\n", "y"):
-            preview = self.pending_preview
-            if preview is None:
-                self.mode = self._return_mode
-                return TuiActionResult(True, self.mode, revision=self._snapshot.revision)
-            if preview.blocked:
-                code = preview.blocker_reason or "mutation_blocked"
-                self.status_label = code
-                return TuiActionResult(True, self.mode, status_label=code, error_code=code, revision=self._snapshot.revision)
-            try:
-                res = self.controller.commit_mutation(
-                    preview.preview_id,
-                    confirmation_digest=preview.confirmation_digest,
-                    confirm=True,
-                    source_client=self.client_id,
-                )
-            except PluginsUiError as exc:
-                self.status_label = exc.code
-                self.pending_preview = None
-                self.mode = self._return_mode
-                return TuiActionResult(True, self.mode, status_label=exc.code, error_code=exc.code, revision=self._snapshot.revision)
-            self.pending_preview = None
-            self.mode = self._return_mode
-            self.status_label = f"{code_label(res.action.value).lower()} {res.plugin_id} · {res.status}"
-            return TuiActionResult(True, self.mode, status_label=self.status_label, revision=res.revision)
-        return TuiActionResult(False, self.mode, revision=self._snapshot.revision)
+            return TuiActionResult(True, self.mode, revision=self._snapshot.revision)
+        if (step := {"Up": -1, "↑": -1, "Down": 1, "↓": 1}.get(key)) is not None:
+            # What is being confirmed can be longer than the pane: all of it can be read.
+            self._detail_scroll = max(0, self._detail_scroll + step)
+            return TuiActionResult(True, self.mode, revision=self._snapshot.revision)
+        if key in ("Right", "→", "Left", "←", "Tab", "Shift+Tab"):
+            self._confirming = not preview.blocked and key in ("Right", "→", "Tab")
+            return TuiActionResult(True, self.mode, revision=self._snapshot.revision)
+        entered = key in ("Enter", "Return", "\r", "\n")
+        if key in ("Esc", "Escape", "\x1b") or _is_letter(key) or (entered and not self._confirming):
+            self._leave_confirm()
+            self.controller.decline_mutation(preview.preview_id)
+            self.status_label = "" if preview.blocked else f"Declined {_verb(preview)} {preview.plugin_id}"
+            return TuiActionResult(True, self.mode, status_label=self.status_label, revision=self._snapshot.revision)
+        if not entered:
+            return TuiActionResult(False, self.mode, revision=self._snapshot.revision)
+        self._leave_confirm()
+        result = self.controller.commit_mutation(
+            preview.preview_id,
+            confirmation_digest=preview.confirmation_digest,
+            confirm=True,
+            source_client=self.client_id,
+        )
+        self.controller.update_client_state(self.client_id, focused_plugin_id=result.plugin_id)
+        self.refresh()
+        self.status_label = f"{code_label(result.action.value).lower()} {result.plugin_id} · {outcome_word(result.status)}"
+        self.last_change = self.status_label
+        return TuiActionResult(True, self.mode, status_label=self.status_label, revision=result.revision)
+
+    def _leave_confirm(self) -> None:
+        self.pending_preview = None
+        self.mode = self._return_mode
+        self._detail_scroll = 0
 
     # ------------------------------------------------------------------
     # Responsive rendering at 42, 56, 84+ columns (zero instructional copy)
@@ -435,11 +495,8 @@ class PluginsTuiPanel:
 
         # Header
         title = "Plugins" if not self.experimental_only else "Experimental"
-        meta = f"r{self._snapshot.revision} · {len(self._snapshot.items)}/{self._snapshot.total_count}"
-        if narrow:
-            lines.append(_fit(f"{title} {meta}", width))
-        else:
-            lines.append(_fit(f"{title} · {self._snapshot.edition} · {meta}", width))
+        shown, total = len(self._snapshot.items), self._snapshot.total_count
+        lines.append(_fit(f"{title} · {total}" if shown == total else f"{title} · {shown} of {total}", width))
 
         # Source tabs & search row
         if self.mode in (TuiPanelMode.LIST, TuiPanelMode.SEARCH):
@@ -449,15 +506,15 @@ class PluginsTuiPanel:
             if q or self.mode is TuiPanelMode.SEARCH:
                 cursor = "▌" if self.mode is TuiPanelMode.SEARCH else ""
                 lines.append(_fit(f"{search_prefix}{q}{cursor}", width))
-            lines.append("-" * width)
+            lines.append("─" * width)
             body = self._render_list_body(width, narrow=narrow, medium=medium)
             footer = self._footer_for(self.mode, narrow=narrow)
         elif self.mode is TuiPanelMode.CONFIRM and self.pending_preview is not None:
-            lines.append("-" * width)
+            lines.append("─" * width)
             body = self._render_confirm_body(self.pending_preview, width, narrow=narrow)
-            footer = self._footer_for(self.mode, narrow=narrow)
+            footer = _confirm_footer(self.pending_preview, confirming=self._confirming)
         else:
-            lines.append("-" * width)
+            lines.append("─" * width)
             selected = self.selected_item
             if selected is None:
                 body = ["No plugin selected"]
@@ -471,17 +528,21 @@ class PluginsTuiPanel:
                     body = self._render_activity_body(detail, width, narrow=narrow)
             footer = self._footer_for(self.mode, narrow=narrow)
 
-        reserved = len(lines) + 2  # separator + footer
+        status = [_fit(self.status_label, width)] if self.status_label else []
+        reserved = len(lines) + len(status) + 2  # separator + footer
         body_budget = max(1, height - reserved)
-        if self.mode in (TuiPanelMode.INSPECT, TuiPanelMode.PERMISSIONS, TuiPanelMode.ACTIVITY):
-            start = min(self._detail_scroll, max(0, len(body) - body_budget))
-            visible = body[start : start + body_budget]
+        if self.mode in (TuiPanelMode.LIST, TuiPanelMode.SEARCH):
+            start = max(0, self._selected_index - body_budget + 1)
         else:
-            visible = body[:body_budget]
+            start = self._detail_scroll = min(self._detail_scroll, max(0, len(body) - body_budget))
+        visible = body[start : start + body_budget]
+        if self.mode is TuiPanelMode.CONFIRM and len(body) > body_budget:
+            # The whole change can be read before it is confirmed, so it says where it is.
+            footer = f"↑↓ {start + len(visible)}/{len(body)} · {footer}"
         lines.extend(_fit(row, width) for row in visible)
-        lines.append("-" * width)
-        status_suffix = f" · {self.status_label}" if self.status_label and not narrow else ""
-        lines.append(_fit(footer + status_suffix, width))
+        lines.append("─" * width)
+        lines.extend(status)
+        lines.append(_fit(footer, width))
 
         selected_id = self.selected_item.id if self.selected_item else None
         return TuiRenderedFrame(
@@ -497,89 +558,82 @@ class PluginsTuiPanel:
     def _render_tabs(self, width: int, *, narrow: bool, medium: bool) -> str:
         active = self.state.source_filter
         counts = self._snapshot.counts_by_source
-        if narrow:
-            cnt = counts.get(active.value, 0)
-            return f"[{active.value}:{cnt}] ({len(SOURCE_FILTER_ORDER)} src)"
-
         def token(src: PluginSourceFilter) -> str:
-            label = _SOURCE_SHORT[src] if medium else src.value
-            cnt = counts.get(src.value, 0)
-            return f"[{label}:{cnt}]" if src is active else f"{label}:{cnt}"
+            named = f"{_SOURCE_LABELS[src]} {counts.get(src.value, 0)}"
+            return f"[{named}]" if src is active else named
 
-        # Origins add up to all; local nests user and project (their plugins count in local too);
-        # mcp is a kind that overlaps the origins, so it stands apart after a separator.
-        nested = f"({token(PluginSourceFilter.USER)} {token(PluginSourceFilter.PROJECT)})"
-        origins = " ".join((
-            token(PluginSourceFilter.BUNDLED), token(PluginSourceFilter.LOCAL), nested,
-            token(PluginSourceFilter.COMMUNITY),
-        ))
-        joined = " · ".join((token(PluginSourceFilter.ALL), origins, token(PluginSourceFilter.MCP)))
-        return _fit(joined, width)
+        if narrow or medium:
+            # The filter in use; Tab shows the others one by one.
+            return token(active)
+
+        # What came with the product and what the person added; Tab brings any other filter to the third place.
+        shown = [PluginSourceFilter.ALL, PluginSourceFilter.BUNDLED, PluginSourceFilter.LOCAL]
+        if active not in shown:
+            shown[-1] = active
+        return _fit(" · ".join(map(token, shown)), width)
 
     def _render_list_body(self, width: int, *, narrow: bool, medium: bool) -> list[str]:
         if not self._snapshot.items:
             if self.state.search_query:
                 return [f"No matches: {self.state.search_query}"]
-            return [f"No plugins ({self.state.source_filter.value})"]
+            return ["No plugins"]
         rows: list[str] = []
         for idx, item in enumerate(self._snapshot.items):
             marker = "› " if idx == self._selected_index else "  "
-            err = f" !{item.error_count}" if item.error_count else ""
-            if narrow:
-                badge = f"[{_BADGE_COMPACT[item.status_badge]}]"
-                name_w = max(8, width - len(marker) - len(badge) - len(err) - 1)
-                rows.append(f"{marker}{_fit(item.id, name_w):<{name_w}} {badge}{err}")
-            elif medium:
-                badge = f"[{_BADGE_COMPACT[item.status_badge]}]"
-                orig = _SOURCE_SHORT.get(item.source_buckets[0], item.origin.value[:3])
-                name_w = max(10, width - len(marker) - len(badge) - len(orig) - len(err) - 3)
-                rows.append(f"{marker}{_fit(item.id, name_w):<{name_w}} {orig} {badge}{err}")
-            else:
-                badge = f"[{_BADGE_WIDE[item.status_badge]}]"
-                caps = f"{sum(item.capability_counts.values())}c"
-                rows.append(
-                    f"{marker}{_fit(item.id, 22):<22} {item.origin.value:<9} {item.effective_scope.value:<8} {badge:<13} {caps}{err}"
-                )
+            mark, word = _state(item)
+            name_w = min(22, width - len(marker) - len(mark) - _STATE_CELLS - 2)
+            row = f"{marker}{mark} {_fit(item.id, name_w):<{name_w}} {word}"
+            if item.refusal_reason and item.status_badge not in _SAYS_WHY and not item.locked and not narrow:
+                lead = f"{row:<{len(marker) + name_w + _STATE_CELLS + 4}}"
+                row = lead + clip_words(_reason(item.refusal_reason), width - len(lead))
+            rows.append(row)
         return rows
 
     def _render_inspect_body(self, detail: PluginDetailView, width: int, *, narrow: bool) -> list[str]:
         item = detail.item
+        _, word = _state(item)
         lines: list[str] = [
-            f"{item.id} v{item.version} [{_BADGE_WIDE[item.status_badge]}]",
-            f"Origin: {item.origin.value} · Scope: {item.effective_scope.value}",
-            f"State: {item.readiness.value} · Activity: {item.runtime_activity.value}",
-            f"Roles: {', '.join(item.roles) or 'none'}",
+            f"{item.id} {item.version} · {word}",
+            *([] if item.channel is Channel.STANDARD else [
+                f"Channel: {code_label(item.channel.value)}" + ("" if item.locked else f" · Access: {item.access.label}")]),
+            f"From: {_ORIGINS[item.origin]}",
+            f"Used by: {', '.join(item.roles) or _NONE}",
         ]
         # Contributions
-        contrib_summary = ", ".join(f"{k}:{len(v)}" for k, v in detail.contributions.items()) or "none"
-        lines.append(f"Contrib: {contrib_summary}")
+        adds = ", ".join(f"{len(v)} {plain_words.words(k)}" for k, v in detail.contributions.items()) or _NONE
+        lines.append(f"Adds: {adds}")
+        if detail.test_report is not None:
+            lines.append(f"Tests: {detail.test_report.label}")
         # Tool availability
         if detail.tool_availability:
             for tool in detail.tool_availability:
-                state = "ok" if tool.available else code_label(f"off:{tool.reason_code}")
-                lines.append(f"  tool {tool.tool_id} [{state}]")
+                state = "On" if tool.available else f"Off, {refusal_words(tool.reason_code)}" if tool.reason_code else "Off"
+                lines.append(f"  {tool.tool_id} · {state}")
         # Dependencies & dependents
         deps = ", ".join(
-            f"{d.target}{'?' if d.optional else ''}{'' if d.satisfied is not False else '!'}"
+            f"{plain_words.need(d.target, d.kind)}{' (optional)' if d.optional else ''}{'' if d.satisfied is not False else ' (missing)'}"
             for d in detail.dependencies
-        ) or "none"
-        lines.append(f"Deps: {deps}")
+        ) or _NONE
+        lines.append(f"Needs: {deps}")
         if detail.dependents:
-            lines.append(f"Dependents: {', '.join(detail.dependents)}")
+            lines.append(f"Needed by: {', '.join(detail.dependents)}")
         # Effective settings & conflicts
         cfg = detail.effective_config
         cfg_pairs = " · ".join(plain_words.settings(dict(sorted(cfg.values.items())[: (2 if narrow else 4)])))
-        lines.append(f"Config: {cfg_pairs or 'default'}")
+        lines.append(f"Settings: {cfg_pairs or 'As shipped'}")
         if cfg.conflicts:
             first = cfg.conflicts[0]
             lines.append(f"Conflicts: {len(cfg.conflicts)} ({plain_words.conflict(first.key, first.kind)})")
+        if detail.approval_note is not None:
+            lines.append(f"Approval: {detail.approval_note}")
         # Recoverable errors
         if detail.recoverable_errors:
             for err in detail.recoverable_errors[:3]:
-                act = f" [{err.suggested_action}]" if err.suggested_action else ""
-                lines.append(f"Error: {err.code}{act}")
-        elif detail.item.refusal_reason:
-            lines.append(f"Refusal: {detail.item.refusal_reason}")
+                lines.append(
+                    f"Blocked: {err.detail}" if err.stage in ("services", "roles") else f"Failed: {code_label(err.code)}"
+                )
+        elif detail.item.refusal_reason and item.status_badge not in _SAYS_WHY:
+            lines.append(f"Cause: {_reason(detail.item.refusal_reason)}")
         if detail.active_jobs:
             lines.append(f"Active jobs: {len(detail.active_jobs)}")
         return lines
@@ -588,52 +642,51 @@ class PluginsTuiPanel:
         perms = detail.permissions
         lines: list[str] = [
             f"{detail.item.id} · Permissions",
-            f"Declared: {', '.join(map(plain_words.capability, perms.declared_permissions)) or 'none'}",
-            f"Effective: {', '.join(map(plain_words.capability, perms.effective_permissions)) or 'none'}",
-            f"Approval: {'required' if perms.requires_owner_approval else 'none'}",
+            f"Asks for: {', '.join(map(plain_words.capability, perms.declared_permissions)) or _NONE}",
+            f"Has: {', '.join(map(plain_words.capability, perms.effective_permissions)) or _NONE}",
+            f"Your approval: {'Required' if perms.requires_owner_approval else 'Not needed'}",
         ]
         if detail.role_access:
-            lines.append("Role access:")
+            lines.append("Access:")
             for role in detail.role_access:
-                st = "allow" if role.allowed else f"deny:{role.refusal_reason or 'off'}"
-                grants = f" g={len(role.active_grant_ids)}" if role.active_grant_ids else ""
-                lines.append(f"  {role.role}: {st}{grants}")
+                because = f", {refusal_words(role.refusal_reason)}" if role.refusal_reason else ""
+                lines.append(f"  {role.role}: {'Allowed' if role.allowed else f'Not allowed{because}'}")
         if not perms.declared_permissions and not detail.role_access:
             lines.append("No permissions")
         return lines
 
     def _render_activity_body(self, detail: PluginDetailView, width: int, *, narrow: bool) -> list[str]:
         lines: list[str] = [
-            f"{detail.item.id} · Activity ({detail.item.runtime_activity.value})",
-            f"Sources: {', '.join(detail.active_sources) or 'none'}",
+            f"{detail.item.id} · Activity · {code_label(detail.item.runtime_activity.value)}",
+            f"Sources: {', '.join(detail.active_sources) or _NONE}",
         ]
         if not detail.recent_attempts and not detail.decision_receipts and not detail.recoverable_errors:
             lines.append("No activity")
             return lines
         for entry in detail.recent_attempts[-6:]:
-            ref = f" [{entry.refusal_code}]" if entry.refusal_code else ""
-            lines.append(f"  #{entry.seq} {entry.kind}{ref}")
+            refused = f" · {code_label(entry.refusal_code)}" if entry.refusal_code else ""
+            lines.append(f"  {code_label(entry.kind)}{refused}")
         for rec in detail.decision_receipts[-4:]:
-            verdict = "ok" if rec["allowed"] else rec["code"]
-            lines.append(f"  dec {rec['role']}:{rec['action']} [{verdict}]")
+            verdict = "Allowed" if rec["allowed"] else code_label(rec["code"])
+            lines.append(f"  {rec['role']} · {plain_words.words(rec['action'])} · {verdict}")
         for err in detail.recoverable_errors[:3]:
-            lines.append(f"  err {err.code} ({err.stage})")
+            lines.append(f"  Failed · {code_label(err.code)}")
         return lines
 
     def _render_confirm_body(self, preview: BlastRadiusPreview, width: int, *, narrow: bool) -> list[str]:
-        status = "BLOCKED" if preview.blocked else "Confirm"
-        lines: list[str] = [
-            f"{status}: {plain_words.action(preview.action, installed=preview.current_revision is not None)} "
-            f"{preview.plugin_id}",
-            f"Digest: {preview.confirmation_digest[:12]}",
-        ]
-        if preview.blocked and preview.blocker_reason:
-            lines.append(f"Blocker: {_plain_blocker(preview)}")
+        lines: list[str] = [f"{'Blocked' if preview.blocked else 'Confirm'}: {_verb(preview)} {preview.plugin_id}"]
+        if preview.blocked:
+            # Its effects are not listed: none of them will happen.
+            return [*lines, *_labelled_wrap("Cause: ", [blocker_text(preview.blocker_reason, preview.plugin_id)], width)]
+        # `/plugins confirm` takes this value, so it stands above what can be longer than the screen.
+        lines.append(f"Digest: {preview.confirmation_digest[:12]}")
         # One phrase per role change: a revoke of six capabilities is one `craftax loses access`.
         role_phrases = tuple(dict.fromkeys(
-            plain_words.role_impact(r.role, r.impact, preview.plugin_id) for r in preview.affected_roles))
-        roles = ", ".join(role_phrases) or "none"
-        deps = ", ".join(f"{d.plugin_id} {plain_words.words(d.impact)}" for d in preview.dependent_plugins) or "none"
+            plain_words.role_impact(r.role, r.impact, preview.plugin_id) for r in preview.affected_roles
+            if plain_words.review(r.impact) is None))
+        reviews = dict.fromkeys(filter(None, (plain_words.review(r.impact) for r in preview.affected_roles)))
+        roles = ", ".join(role_phrases) or _NONE
+        deps = ", ".join(f"{d.plugin_id} {plain_words.words(d.impact)}" for d in preview.dependent_plugins) or _NONE
         lines.append(f"Roles ({len(role_phrases)}): {roles}")
         lines.append(f"Dependents ({len(preview.dependent_plugins)}): {deps}")
         # qsb43: what the change stops: reads waiting on approval, then running jobs; never `none` while one waits.
@@ -642,25 +695,37 @@ class PluginsTuiPanel:
         if pending:
             lines.extend(_labelled_wrap(f"Pending reads ({len(pending)}): ", [", ".join(j.subject or "file" for j in pending)], width))
         if running or not pending:
-            jobs = ", ".join(f"{j.subject or j.operation or j.job_id}" for j in running) or "none"
+            jobs = ", ".join(f"{j.subject or j.operation or j.job_id}" for j in running) or _NONE
             lines.append(f"Active jobs ({len(running)}): {jobs}")
         # Every change in full, hard-wrapped: the widened part is what the owner judges (qfr43).
-        for label, text in map(plain_words.access_change, preview.permission_changes):
+        changes = dict.fromkeys([*(("Review", asked) for asked in reviews), *map(plain_words.access_change, preview.permission_changes)])
+        for label, text in changes:
             lines.extend(_labelled_wrap(f"{label}: ", [text], width))
         lines.extend(plain_words.setting_change(change) for change in preview.config_changes[:3])
+        if preview.review is not None:
+            lines.extend(part for row in preview.review.rows() for part in _labelled_wrap("", [row], width))
         return lines
 
     @staticmethod
     def _footer_for(mode: TuiPanelMode, *, narrow: bool) -> str:
         if mode is TuiPanelMode.SEARCH:
-            return "↵ apply · Esc clear"
-        if mode is TuiPanelMode.CONFIRM:
-            return "↵ confirm · Esc cancel"
+            return "Enter apply · Esc clear"
         if mode is TuiPanelMode.PERMISSIONS:
-            return "g grant · r revoke · Esc back" if not narrow else "g/r · Esc"
+            return "g grant · r revoke · Esc back"
         if mode in (TuiPanelMode.INSPECT, TuiPanelMode.ACTIVITY):
-            return "e toggle · p perms · a act · Esc back" if not narrow else "e p a · Esc"
-        return "↑↓ · Tab src · / find · ↵ open · e p a · Esc" if not narrow else "↑↓ ↵ e p a Esc"
+            return "e on/off · p permissions · a activity · Esc back" if not narrow else "e on/off · Esc back"
+        return "Enter open · e on/off · / search · Tab source · Esc close" if not narrow else "Enter open · e on/off · Esc close"
+
+
+def _is_letter(key: str) -> bool:
+    return len(key) == 1 and key.isprintable() and key not in "↑↓←→"
+
+
+def _confirm_footer(preview: BlastRadiusPreview, *, confirming: bool) -> str:
+    """What Enter does now. A change that cannot be made has nothing to confirm."""
+    if preview.blocked:
+        return "Esc back"
+    return "Enter confirm · Esc cancel" if confirming else "→ confirm · Enter cancel"
 
 
 def _labelled_wrap(label: str, values, width: int) -> list[str]:
@@ -674,8 +739,5 @@ def _labelled_wrap(label: str, values, width: int) -> list[str]:
     return rows
 
 
-def _plain_blocker(preview: BlastRadiusPreview) -> str:
-    """`no_matching_active_grant` in words (10B): the extension has no access left to revoke."""
-    if preview.blocker_reason == "no_matching_active_grant":
-        return f"{preview.plugin_id} has no access to revoke"
-    return str(preview.blocker_reason)
+def _verb(preview: BlastRadiusPreview) -> str:
+    return plain_words.action(preview.action, installed=preview.current_revision is not None)

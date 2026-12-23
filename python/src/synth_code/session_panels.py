@@ -10,6 +10,8 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from .rex_environment import rex_environment
+
 
 def _rex_titles():
     """Only retain the visible Rex titles. No window images or title logging."""
@@ -64,7 +66,7 @@ def _read(binary, *args):
     return json.loads(
         subprocess.check_output(
             [binary, "--autostart=false", "--timeout", "1s", *args, "--json"],
-            env={k: v for k, v in os.environ.items() if not k.startswith("REX_")},
+            env=rex_environment(),
             timeout=2,
             stderr=subprocess.DEVNULL,
         )

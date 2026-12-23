@@ -35,6 +35,7 @@ from .research_record import (
     req_slug,
     req_str,
 )
+from .research_record_links import contradiction_tags
 from .result_walkthrough import (
     WalkthroughInput,
     compile_walkthrough,
@@ -42,6 +43,7 @@ from .result_walkthrough import (
     read_walkthrough,
     render_walkthrough_markdown,
 )
+from .terminal_output import print_text
 
 __all__ = ["RECORD_TOOL_SCHEMAS", "RecordToolName", "ToolContext", "ToolErrorCode", "dispatch_record_tool", "main"]
 
@@ -97,13 +99,13 @@ _STMT_ARR = {"type": "array", "items": _STMT_SCHEMA}
 RECORD_TOOL_SCHEMAS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
     RecordToolName.APPEND.value: {
         "name": RecordToolName.APPEND.value,
-        "description": "Append a cited substantive entry to the durable research record.",
+        "description": "Append a cited substantive entry to the durable research record. contradicts names the entry IDs this entry disproves.",
         "input_schema": _obj_schema({
             "kind": {"type": "string", "enum": [k.value for k in EntryKind if k is not EntryKind.WITHDRAWAL]},
             "title": _STR, "claim": _STR, "citations": {"type": "array", "items": _CITATION_SCHEMA, "minItems": 1},
             "tags": _STR_ARR, "entities": _STR_ARR,
             "evidence_status": {"type": ["string", "null"], "enum": [*(s.value for s in EvidenceStatus), None]},
-            "supersedes_entry_id": _OPT_STR, "idempotency_key": _OPT_STR, "build": _BUILD_SCHEMA,
+            "supersedes_entry_id": _OPT_STR, "contradicts": _STR_ARR, "idempotency_key": _OPT_STR, "build": _BUILD_SCHEMA,
         }, ("kind", "title", "claim", "citations")),
     },
     RecordToolName.QUERY.value: {
@@ -201,9 +203,12 @@ def _handle_append(store: ResearchRecordStore, args: Mapping[str, Any], ctx: Too
     except ValueError as exc:
         raise ResearchRecordError(RecordErrorCode.SCHEMA_INVALID, str(exc)) from exc
     cites = tuple(RecordCitation.from_payload(c) for c in _req_list(m["citations"], "citations"))
+    tags = contradiction_tags(
+        store, ctx.project_id, _req_list(m.get("tags", ()), "tags"), _req_list(m.get("contradicts", ()), "contradicts")
+    )
     return store.append_entry(
         project_id=ctx.project_id, session_id=ctx.session_id, kind=kind, author_role=ctx.author_role,
-        title=m["title"], claim=m["claim"], citations=cites, tags=_req_list(m.get("tags", ()), "tags"),
+        title=m["title"], claim=m["claim"], citations=cites, tags=tags,
         entities=_req_list(m.get("entities", ()), "entities"), build=_resolve_build(m.get("build"), ctx.build),
         evidence_status=ev, supersedes_entry_id=m.get("supersedes_entry_id"),
         idempotency_key=m.get("idempotency_key"), now=ctx.now,
@@ -363,10 +368,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ns.command == "brief":
         try:
             qr = store.query_record(project_id=ns.project, tags=ns.tag, run_ids=ns.run_id, text_query=ns.query, limit=ns.limit)
-            sys.stdout.write(format_advisor_brief(
+            print_text(format_advisor_brief(
                 qr.matches, max_bytes=ns.max_bytes, withdrawn_count=qr.withdrawn_count,
                 superseded_count=qr.superseded_count, record_revision=qr.record_revision, log_sha256=qr.log_sha256,
-            ))
+            ), end="")
         except ResearchRecordError as exc:
             print(json.dumps(_error_envelope("brief", exc.code.value, exc.detail), sort_keys=True))
             return 1

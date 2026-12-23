@@ -3,17 +3,34 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from rich.cells import cell_len
-from rich.segment import Segment
-from rich.style import Style
+from synth_code.advice_words import advice_text
+from synth_code.agent_incidents import AgentIncident, Incident
+from synth_code.agent_labels import (
+    HANDOFF_LABELS,
+    NODE_LABELS,
+    RECOVERY_KEY_WORDS,
+    Cause,
+    Handoff,
+    ago_label,
+    elapsed_label,
+    wake_label,
+)
+from synth_code.agent_progress import AgentProgress
+from synth_code.agent_stall import RESUMED as RESUMED_FACT
+from synth_code.agent_stall import STALLED as STALLED_FACT
+from synth_code.agent_stall import Stall
 from synth_code.agent_state import AgentState
+from synth_code.automation_view import AutomationsView
 from synth_code.conversation import _wrapped, markdown_text
+from synth_code.labels import code_label, known_refusal
+from synth_code.limits import LIMITS
+from synth_code.render_types import Attention
 from synth_code.renderer_events import DelegationRefusal
 from synth_code.side_panel import ADVISOR_AGENT, handoff_lines, profile_side_agents
 from synth_code.side_quiet import is_quiet_acknowledgement
@@ -23,84 +40,53 @@ from synth_code.terminal_automations import (
     AutomationControlOutcome,
     AutomationsPane,
     DrawerGroup,
+    SendControl,
     ThreeGroupDrawerState,
     render_three_group_drawer,
 )
-from synth_code.labels import refusal_words
-from synth_code.limits import LIMITS
 from synth_code.view import fit_cells
 from synth_code.wire import SideTurnPhase
 
+from .agent_rows import AgentRow, Standing, first_line, refusal_lines, render, standing_of
+from .member_waits import (
+    ACTIVE,
+    APPROVAL_NEEDED,
+    DENIED_FACT,
+    STALLED,
+    LostLink,
+    MemberWaits,
+    member_summary,
+    reported_words,
+    settled_words,
+    stopped_by,
+    tool_words,
+)
 from .panels import SidePanels
 from .playbook_view import PlaybookView
 from .source import delegation_capacity, format_next_scheduled, normalize_monitor_scope
+from .turn_end import PHASE_STATES, ended_state, restored_state
 
 _MILLISECOND = timedelta(milliseconds=1)
+_INCIDENTS = {
+    Incident.UNAVAILABLE: Standing.UNAVAILABLE,
+    Incident.BLOCKED: Standing.BLOCKED,
+    Incident.DECLINED: Standing.DECLINED,
+    Incident.LATE: Standing.LATE,
+    Incident.STALLED: Standing.STALLED,
+}
 _RECENT_GRADES = 3
 # The profile agent the configured advisor row (the profile's `side`) reads its playbook as.
 ADVISOR_PLAYBOOK = ADVISOR_AGENT
 
-_STATUS = {
-    "pending_init": "Queued",
-    "running": "Running",
-    "interrupted": "Cancelled",
-    "completed": "Done",
-    "errored": "Failed",
-    "failed": "Failed",
-    "refused": "Refused",
-    "timed_out": "Timed out",
-    "budget_exceeded": "Budget exceeded",
-    "cancelled": "Cancelled",
-    "shutdown": "Cancelled",
-}
-
-
-_TASK_STYLES = {
-    "Ready": ("◇", "detail"),
-    "Waiting for a decision": ("◇", "detail"),
-    "Approval needed": ("◇", "status"),
-    "Stopping": ("◇", "status"),
-    "Status unavailable": ("◇", "muted"),
-    "Queued": ("◇", "muted"),
-    "Running": ("◆", "task-running"),
-    "Blocked": ("×", "task-failed"),
-    "Done": ("✓", "task-done"),
-    "Failed": ("×", "task-failed"),
-    "Refused": ("×", "task-failed"),
-    "Superseded": ("−", "muted"),
-    "Timed out": ("−", "muted"),
-    "Budget exceeded": ("×", "task-failed"),
-    "Restarted": ("−", "muted"),
-    "Cancelled": ("−", "muted"),
-    "Run closed": ("−", "muted"),
-}
+_FAILED = frozenset({"Failed", "Refused", "Blocked", "Timed out", "Budget exceeded", "Status unavailable"})
+# The states a snapshot reports for a node (`src/topology.rs`, `NodePhase`).
+_NODE_STATES = frozenset({"open", "complete", "cancelled", "failed"})
 _TOOL_STATES = {
     "running": "Running",
     "completed": "Ran",
     "failed": "Failed",
     "declined": "Declined",
     "cancelled": "Cancelled",
-}
-_SIDE_OUTCOME_STATES = {
-    "cancelled": "Cancelled",
-    "failed": "Failed",
-    "refused": "Failed",
-}
-
-
-_WAKE_KEYS = {
-    "cadence": "Scheduled check",
-    "signal:job.failed": "Job failure",
-    "signal:approval.pending>10min": "Approval overdue",
-    "signal:source.monitorable": "New source",
-    "signal:glyph.source.registered": "New data stream",
-    "signal:source.registered": "Source registered",
-    "signal:glyph.paired_exception": "Paired exception",
-    "signal:panel.stale": "Stale panel",
-    "signal:turn.settled:core": "Core finished",
-    "signal:agent.message": "Manager request",
-    "signal:delegation.settled": "Subagent result",
-    "signal:job.settled": "Job finished",
 }
 
 
@@ -112,12 +98,8 @@ def _wake_label(value: object) -> str:
     cleaned = " ".join(value.split())[:96]
     if not cleaned:
         return ""
-    if cleaned in _WAKE_KEYS:
-        return _WAKE_KEYS[cleaned]
-    if cleaned == "input":
-        return "Direct message"
-    if cleaned.startswith("signal:user.asked:"):
-        return "Direct message"
+    if known := wake_label(cleaned):
+        return known
     words = cleaned.removeprefix("signal:")
     # A raw event kind (`wake.fired`, `job.settled`) or key is not a reason: show nothing (qft39).
     if any(mark in words for mark in ".:_") or words.lower() == words and "-" in words:
@@ -147,81 +129,6 @@ def _preview(text: str, width: int) -> str:
     )
 
 
-def _result_preview(text: str, width: int) -> str:
-    """One row of a rendered result: its lines joined by " · " (table rules dropped), cut at a word with "…"."""
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    joined = " · ".join(line for line in lines if line and line.strip("─━-=│|+ "))
-    if cell_len(joined) <= width or width <= 1:
-        return fit_cells(joined, max(0, width))
-    words = joined.split(" ")
-    for end in range(len(words) - 1, 0, -1):
-        cut = " ".join(words[:end]).removesuffix(" ·").rstrip()
-        if cell_len(cut) + 1 <= width:
-            return cut + "…"
-    return fit_cells(joined, width - 1) + "…"
-
-
-def _result_table(text: str) -> tuple[str, list[list[str]]]:
-    """A rendered result split into its prose before the first table and that table's cells.
-
-    `markdown_text` draws a table as aligned columns under a `───` rule (heading row first)."""
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if index and line.strip() and not line.strip("─━ ") and lines[index - 1].strip():
-            start, end = index - 1, index + 1
-            while end < len(lines) and lines[end].strip():
-                end += 1
-            rows = [lines[start], *lines[index + 1 : end]]
-            cells = [re.split(r"\s{2,}", row.strip()) for row in rows]
-            lead = "\n".join(line for line in lines[:start] if line.strip())
-            return lead, cells
-    return text, []
-
-
-def _table_preview(cells: list[list[str]], width: int) -> list[str]:
-    """Table rows under a result preview: aligned columns when they fit, else one
-    `label · value` line per row (qhb23: the table read as run-on text). At most
-    `LIMITS.subagent_preview_table_rows` rows; a cut table ends with `…`."""
-    if not cells or width <= 0:
-        return []
-    limit = LIMITS.subagent_preview_table_rows
-    shown, more = cells[:limit], len(cells) > limit
-    columns = max(len(row) for row in shown)
-    widths = [max(cell_len(row[col]) if col < len(row) else 0 for row in shown) for col in range(columns)]
-    aligned = ["  ".join(cell.ljust(widths[col] + len(cell) - cell_len(cell)) for col, cell in enumerate(row)).rstrip()
-               for row in shown]
-    lines = aligned if all(cell_len(line) <= width for line in aligned) else [
-        _preview(" · ".join(row), width) for row in shown[1:] or shown
-    ]
-    return [*lines, "…"] if more else lines
-
-
-def _fit_tags(tags: list[str], width: int) -> str:
-    """Join whole tags that fit; a tag that does not may end at a word with "…" (detail shows it whole)."""
-    line = ""
-    for tag in tags:
-        lead = f"{line} · " if line else ""
-        if cell_len(lead + tag) <= width:
-            line = lead + tag
-            continue
-        words = tag.split(" ")
-        # A cut keeps the tag's label and at least one word of its value; otherwise drop the tag.
-        for end in range(len(words) - 1, 1, -1):
-            cut = lead + " ".join(words[:end]) + "…"
-            if cell_len(cut) <= width:
-                return cut
-        break
-    return line
-
-
-def _side_state(agent: "Agent", cap: dict, tags: list[str]) -> tuple[str, list[str]]:
-    """One true state for a side agent row: a full delegation capacity replaces "Ready"."""
-    label = cap.get("label") or ""
-    if agent.state == "Ready" and cap.get("at_limit") and label:
-        return label, [tag for tag in tags if tag != label]
-    return agent.side_status(), tags
-
-
 def _panel_title(label: str, width: int | None, *hints: str) -> str:
     for hint in hints:
         title = f"{label} · {hint}"
@@ -230,25 +137,26 @@ def _panel_title(label: str, width: int | None, *hints: str) -> str:
     return label if width is None else fit_cells(label, width)
 
 
+_SHIPPED_SCOPES = frozenset({"", "Own"})
+_SHIPPED_POLICY = frozenset({"Agent profile · v1", "Cadence · Off", "Waiting reviews · Default"})
+
+
 def _clean_policy_rows(policy: Iterable[str]) -> list[str]:
-    """Deduplicate adjacent Monitor access / Owned monitors policy rows in F2 detail."""
+    """The settings of a side agent worth reading: what is off, zero or as shipped is left out."""
     cleaned: list[str] = []
-    scope: str | None = None
+    scope = ""
     for row in policy:
-        if row.startswith("Monitor access · "):
-            raw = row.removeprefix("Monitor access · ")
-            scope = "Own" if raw == "Own monitors" else "All" if raw == "All monitors" else raw
-            continue
-        if row.startswith("Owned monitors · "):
-            counts = row.removeprefix("Owned monitors · ")
-            cleaned.append(f"Monitors · {scope} · {counts}" if scope else f"Monitors · {counts}")
-            scope = None
-            continue
-        if scope is not None:
-            cleaned.append(f"Monitors · {scope}")
-            scope = None
-        cleaned.append(row)
-    if scope is not None:
+        name, _, value = row.partition(" · ")
+        if name == "Monitor access":
+            scope = value.removesuffix(" monitors")
+        elif name == "Owned monitors":
+            counts = [count for count in value.split(" · ") if not count.startswith("0 ")]
+            if counts or scope not in _SHIPPED_SCOPES:
+                cleaned.append(" · ".join(filter(None, ("Monitors", scope, *counts))))
+            scope = ""
+        elif row not in _SHIPPED_POLICY and not row.endswith(" max · Default"):
+            cleaned.append(row)
+    if scope not in _SHIPPED_SCOPES:
         cleaned.append(f"Monitors · {scope}")
     return cleaned
 
@@ -257,9 +165,8 @@ def _model_line(data: dict) -> str:
     model = data.get("model")
     if not model:
         return ""
-    # A null effort uses the model default. Older events may lack the field.
-    effort = "Default" if "effort" in data and data["effort"] is None else data.get("effort")
-    return " · ".join(filter(None, (model, effort)))
+    # A null effort uses the model's own default, which has no name of its own.
+    return " · ".join(filter(None, (model, data.get("effort"))))
 
 
 @dataclass
@@ -283,6 +190,14 @@ class Agent:
     tool: tuple[str, tuple[str, ...]] | None = None
     active_tool: str | None = None
     tool_target: str = ""
+    stopped_by: str = ""
+    # The latest turn and, unless it completed or still runs, the state it ended in.
+    last_turn: str | None = None
+    ended: str = ""
+    failure: str = ""
+    """Why that turn failed or was refused, in the runtime's words."""
+    denied: str = ""
+    """The last thing the owner did not allow, until the agent gets something else done."""
     # The profile agent whose `agent.playbook` the detail view reads; `None` for subagents.
     playbook: str | None = None
     # False once the run's profile no longer enables this profile agent: F2 hides it.
@@ -296,10 +211,17 @@ class Agent:
     skipped_unchanged: bool = False
     launch_disposition: str = "admitted"
     wake_reason: str = ""
+    woken_by: str = ""
+    """What started its last turn; `wake_reason` can name a wake that is only planned."""
     monitor_scope: str = ""
     next_scheduled: str = ""
     delegation_limit: int | None = None
     delegation_open: int | None = None
+    # When the running turn began, when the agent last said something, and when it fell silent.
+    turn_started_at: datetime | None = None
+    said_at: datetime | None = None
+    silent_since: datetime | None = None
+    silent_reason: str = ""
 
     def finish_timing(self, at: str | None) -> None:
         if self.started_at is not None and at and self.elapsed_ms is None:
@@ -307,111 +229,60 @@ class Agent:
             if elapsed.days >= 0:
                 self.elapsed_ms = elapsed // _MILLISECOND
 
-    def task_tail(self) -> str:
-        tail = f" · {self.state}"
-        if self.elapsed_ms is not None and (
-            self.closed or self.state in ("Failed", "Timed out", "Budget exceeded", "Cancelled")
-        ):
-            if self.elapsed_ms < 1000:
-                tail += f" · {self.elapsed_ms} ms"
-            else:
-                minutes, seconds = divmod(self.elapsed_ms // 1000, 60)
-                tail += f" · {minutes}m {seconds}s" if minutes else f" · {seconds}s"
-        return tail
+    def restore_timing(self, started: str | None, finished: str | None) -> None:
+        """Fill the clock a short history page lost. A time already seen live wins."""
+        if self.started_at is None and started:
+            self.started_at = datetime.fromisoformat(started)
+        if finished:
+            self.finish_timing(finished)
 
-    def task_heading(self, width: int, *, label: bool = False, cursor: str = ""):
-        mark, style = _TASK_STYLES.get(self.state, ("◇", "muted"))
-        title = f"Subagent {self.name}" if label else self.name
-        tail = self.task_tail()
-        title = _preview(title, width - len(cursor) - 2 - len(tail))
-        tint = Style(meta={"task_state": style})
-        name_style = Style(bold=True) if cursor == "› " else None
-        return "detail", (
-            Segment(cursor),
-            Segment(f"{mark} ", tint),
-            Segment(title, name_style),
-            Segment(tail, tint),
-        )
+    def fell_silent(self, stall: Stall, at: str | None) -> None:
+        self.silent_since = datetime.fromisoformat(at) - timedelta(milliseconds=stall.silent_ms) if at else None
+        self.silent_reason = stall.cause
 
-    def inference_label(self) -> str:
-        if self.sign_in_required and self.state == "Failed":
-            return "Sign in required"
-        if self.last_inference_at is None:
-            return "No inference recorded"
-        instant = datetime.fromisoformat(self.last_inference_at).astimezone()
-        return f"Last inference {instant:%b %d %H:%M:%S}"
+    def elapsed(self, now: datetime) -> str:
+        """How long the task ran, or how long the running turn or the silence lasts so far."""
+        if self.state == STALLED and self.silent_since is not None:
+            return elapsed_label(max(0, (now - self.silent_since) // _MILLISECOND))
+        if self.group == "subagents" and self.elapsed_ms is not None:
+            return elapsed_label(self.elapsed_ms)
+        began = self.started_at if self.group == "subagents" else self.turn_started_at
+        if began is None or self.state not in ACTIVE:
+            return ""
+        return elapsed_label(max(0, (now - began) // _MILLISECOND))
 
-    def side_status(self) -> str:
-        # Decision mode is a trigger. It does not imply an unanswered request.
-        return "On decision" if self.state == "Waiting for a decision" else self.state
+    @property
+    def standing(self) -> str:
+        """Its state in the word a list shows: a member that only got a "no" is not done."""
+        if self.state == "Done" and self.denied:
+            return Standing.DENIED.value
+        return Standing.STOPPED.value if self.state == "Cancelled" else self.state
 
-    def side_heading(
-        self,
-        width: int,
-        model: str,
-        *,
-        cursor: str = "",
-        show_time: bool = False,
-        state: str = "",
-    ) -> list[tuple[str, str]]:
-        mark, style = _TASK_STYLES[self.state]
-        state = state or self.side_status()
-        prefix, suffix = f"{cursor}{mark} ", f" · {state}"
-        name = _preview(self.name, max(0, width - cell_len(prefix + suffix)))
-        heading = prefix + name + suffix
-        model_suffix = f" · {model}" if model else ""
-        inline = cell_len(heading + model_suffix) <= width
-        if inline:
-            heading += model_suffix
-        detail = [] if inline or not model else [model]
-        if show_time and self.last_inference_at is not None:
-            instant = datetime.fromisoformat(self.last_inference_at).astimezone()
-            time = f"{instant:%H:%M:%S}"
-            if inline and cell_len(heading + f" · {time}") <= width:
-                heading += f" · {time}"
-            else:
-                detail.append(time)
-        rows = [(style, fit_cells(heading, width))]
-        if detail and width > len(cursor) + 2:
-            indent = " " * (len(cursor) + 2)
-            available = width - len(indent)
-            if cell_len(" · ".join(detail)) <= available:
-                detail = [" · ".join(detail)]
-            rows.extend(("muted", indent + _preview(value, available)) for value in detail)
-        return rows
+    def doing(self) -> str:
+        """What the agent does now, or the call it waits for the owner to answer."""
+        if self.state == APPROVAL_NEEDED:
+            return self.tool_target
+        if self.state == STALLED:
+            return self.silent_reason
+        if self.state not in ACTIVE:
+            return ""
+        # The row says `Running` or `Stopping` already.
+        said = "" if self.activity == "Stopping…" else self.activity.removeprefix("Running · ")
+        return said or self.goal
+
+    def end_tool(self) -> None:
+        """The agent is over, so a call without an end of its own does not run any more."""
+        if self.active_tool is not None:
+            self.tool, self.active_tool, self.activity = (self.tool_target, ()), None, ""
+
+    def said(self) -> str:
+        """The first line of its last result, as the terminal reads it."""
+        return first_line(markdown_text(self.result, LIMITS.transcript_width)) if self.result else ""
 
     def side_model(self, configured: str) -> str:
-        if self.turn and self.state in {"Running", "Stopping", "Approval needed"} and self.model:
+        if self.turn and self.state in ACTIVE and self.model:
             return self.model
         return configured or self.model
-
-    def task_preview(self, width: int, *, label: bool = False, cursor: str = ""):
-        rows = [self.task_heading(width, label=label, cursor=cursor)]
-        indent = " " * len(cursor)
-        available = width - len(indent) - 4
-        if available <= 0:
-            return rows
-        if self.model and not label:
-            rows.append(("muted", indent + "    " + _preview(self.model, available)))
-        if self.state == "Running" and self.activity:
-            text = self.activity
-        elif self.closed or self.state in {"Blocked", "Failed", "Superseded"}:
-            if result := markdown_text(self.result, available):
-                lead, table = _result_table(result)
-                # One rendering (qya23 05B): a result that opens with its table shows the table only.
-                lines = _table_preview(table, available)
-                if lead or not lines:
-                    rows.append(("muted", indent + "  └ " + _result_preview(lead or result, available)))
-                    rows.extend(("muted", indent + "    " + line) for line in lines)
-                else:
-                    rows.append(("muted", indent + "  └ " + lines[0]))
-                    rows.extend(("muted", indent + "    " + line) for line in lines[1:])
-            return rows
-        else:
-            text = self.goal
-        if text:
-            rows.append(("muted", indent + "  └ " + _preview(text, available)))
-        return rows
 
 
 @dataclass
@@ -423,21 +294,29 @@ class AdvisorDelivery:
 
     @property
     def label(self) -> str:
-        status = "Received by Core" if self.received else "Queued for Core"
-        return f"{status} · #{self.seq}"
+        return "Received by Core" if self.received else "Queued for Core"
 
     def observe_request(self, turn: str, step: int, inbox: Iterable[int]) -> None:
         if self.seq in inbox:
             self.step = (turn, step)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 class AgentPanels:
-    def __init__(self, seen):
+    def __init__(self, seen, *, clock: Callable[[], datetime] = _utc_now):
         self.seen = seen
+        self.clock = clock
         self.lifecycle = AgentState()
+        self.progress = AgentProgress()
+        self.waits, self.link = MemberWaits(), LostLink()
+        # The turn whose card the person has before them.
+        self.asking_turn: str | None = None
+        self.drafting = False
         self.agents = {}
         self.turns = {}
-        self.core_turn = None
         self.group = None
         self.selected = None
         self.focused = False
@@ -461,33 +340,31 @@ class AgentPanels:
         self.drawer_state = ThreeGroupDrawerState()
 
     def restore_snapshot(
-        self, profile: dict, activity: list[dict], *, nodes: tuple[dict, ...] = ()
+        self, profile: dict, activity: list[dict], *, nodes: tuple[dict, ...] = (), pauses: tuple[dict, ...] | None = None
     ) -> None:
         self._profile(profile)
         # A reconnect starts from a short history page. An older child may
         # have no lifecycle rows there. Preserve any richer live row we saw.
-        phases = {"complete": "Done", "cancelled": "Cancelled", "failed": "Failed", "open": "Ready"}
         for node in nodes:
             key = node.get("id")
-            if not key or node.get("state") not in phases or key in self.profile_rows:
+            if not key or node.get("state") not in _NODE_STATES or key in self.profile_rows:
                 continue
             child = self.agents.get(key)
             if child is None:
-                child = Agent(key, "subagents", phases[node["state"]], node.get("assignment") or "",
+                child = Agent(key, "subagents", NODE_LABELS[node["state"]], node.get("assignment") or "",
                               public_role(node.get("parent")))
                 self.agents[key] = child
             if child.group == "subagents" and node["state"] != "open" and not child.closed:
-                child.state = phases[node["state"]]
+                child.state = NODE_LABELS[node["state"]]
                 child.closed = True
                 child.result = node.get("result") or child.result
         phases = {
             SideTurnPhase.RUNNING: "Running",
             SideTurnPhase.STOPPING: "Stopping",
-            SideTurnPhase.AWAITING_APPROVAL: "Approval needed",
-            SideTurnPhase.CANCELLED: "Cancelled",
-            SideTurnPhase.REFUSED: "Failed",
-            SideTurnPhase.UNKNOWN: "Status unavailable",
+            SideTurnPhase.AWAITING_APPROVAL: APPROVAL_NEEDED,
+            **PHASE_STATES,
         }
+        self.progress.restore(activity, pauses=pauses)
         restored = set()
         for row in activity:
             key = self.profile_rows.get(row["role"], row["role"])
@@ -501,7 +378,7 @@ class AgentPanels:
                 agent.model = _model_line(row)
                 agent.tier = tier_label(row.get("service_tier"), {"tier": "standard"})
             if wake := _wake_label(row.get("wake_reason")):
-                agent.wake_reason = wake
+                agent.wake_reason = agent.woken_by = wake
             if scope := normalize_monitor_scope(row.get("monitor_scope") or row.get("monitors")):
                 agent.monitor_scope = scope
             if next_at := format_next_scheduled(row.get("next_scheduled") or row.get("due_ms")):
@@ -512,27 +389,45 @@ class AgentPanels:
                 if type(row.get(lim_key)) is int and row[lim_key] >= 0:
                     agent.delegation_limit = row[lim_key]
                     break
-            if agent.group != "side" or agent.closed:
+            if agent.group == "subagents":
+                agent.restore_timing(row.get("started_at"), (row.get("progress") or {}).get("finished_at"))
+                agent.feedback = self.progress.handoff_label(key) or agent.feedback
+            if agent.closed:
+                continue
+            phase = SideTurnPhase(row["phase"])
+            if agent.group == "subagents" and phases.get(phase) not in ACTIVE:
                 continue
             if row["inference_at"] is not None:
                 self._observe_inference(agent, row["inference_at"], row["inference_summary"])
-            phase = SideTurnPhase(row["phase"])
             if phase is SideTurnPhase.COMPLETE:
                 agent.state = "Failed" if agent.skipped_unchanged and agent.sign_in_required else self._ready_state(key)
                 continue
-            agent.state = phases[phase]
+            agent.state = self._running_state(key) if phase is SideTurnPhase.RUNNING else phases[phase]
+            if agent.state == STALLED and (stall := (row.get("progress") or {}).get("stall")) is not None:
+                agent.fell_silent(Stall.decode({**stall, "role": row["role"]}), stall["at"])
+            if phase in PHASE_STATES:
+                agent.state = restored_state(phase, row.get("progress") or {})
+            # An older runtime's snapshot says only `cancelled`; an event already seen says why.
+            if phase in PHASE_STATES and agent.last_turn == row["turn"] and agent.ended:
+                agent.state = agent.ended
+            agent.last_turn = row["turn"]
             if phase in {SideTurnPhase.RUNNING, SideTurnPhase.STOPPING, SideTurnPhase.AWAITING_APPROVAL}:
                 agent.turn = row["turn"]
                 self.turns[agent.turn] = key
 
-    def restore_automation(self, snapshot, events):
+    def refresh_totals(self, client, submit) -> bool:
+        return self.group == "side" and self.detail and self.progress.totals.refresh(client, submit)
+
+    def restore_automation(self, snapshot, events, arrived=()):
         # A cold history page can begin after the original profile event.
         # Replay only the lifecycle projection with the committed profile.
         for event in events:
             self.lifecycle.observe(event)
+            self._recall_end(event)
         self.lifecycle.restore(snapshot)
         if not isinstance(snapshot, dict):
             return
+        self.progress.restore((), snapshot, arrived=arrived)
         if (limit := _config_delegation_limit(snapshot)) is not None:
             self.delegation_limit = limit
         for policy in snapshot.get("policies") or ():
@@ -558,23 +453,30 @@ class AgentPanels:
             if not agent.wake_reason and (reason := _wake_label(wake.get("reason") or wake.get("key"))):
                 agent.wake_reason = reason
 
+    def _recall_end(self, event) -> None:
+        """Name the end of a turn the snapshot could only call cancelled."""
+        if event["kind"] != "turn.finished" or event["payload"]["outcome"]["kind"] == "completed":
+            return
+        for agent in self.agents.values():
+            if agent.group == "side" and agent.last_turn == event.get("turn") and agent.state in PHASE_STATES.values():
+                agent.state = agent.ended = ended_state(event["payload"])
+
     def _side_roster(self):
         return (
             (key, agent) for key, agent in self.agents.items()
             if agent.group == "side" and agent.enabled and not agent.closed
         )
 
-    def roster_rows(self, width: int, side_models: dict[str, str] | None = None) -> tuple:
-        side_models = side_models or {}
-        return tuple(
-            row
-            for key, agent in self._side_roster()
-            for row in agent.side_heading(width, agent.side_model(side_models.get(key, "")), show_time=True)
-        )
+    def roster_rows(self, width: int) -> tuple:
+        return tuple(self.row(key).heading(width) for key, _ in self._side_roster())
 
     def side_summary(self) -> str:
         count = sum(1 for _ in self._side_roster())
         summary = f"{count} side agent" if count == 1 else f"{count} side agents"
+        if stopped := self.progress.incidents.summary(
+            (key, agent.name, agent.state if agent.state in _FAILED else "") for key, agent in self._side_roster()
+        ):
+            return f"{summary} · {stopped}"
         unread = [agent.name for key, agent in self.agents.items() if agent.group == "side" and self.unread(key)]
         if len(unread) == 1:
             return f"{summary} · {unread[0]} · new finding"
@@ -593,12 +495,20 @@ class AgentPanels:
 
     def observe(self, event):
         self.lifecycle.observe(event)
+        self.progress.observe(event)
         kind, data = event["kind"], event["payload"]
         turn = event.get("turn")
-        if turn and turn == self.core_turn and kind == "step.requested":
-            self._delivered(data.get("inbox_events", ()))
+        for key, agent in self.agents.items():
+            if agent.group == "subagents" and (label := self.progress.handoff_label(key)):
+                agent.feedback = label
         if self.side_panels.observe(kind, data):
             return
+        if (wait := self.waits.observe(kind, turn, data)) is not None:
+            self._show_wait(*wait, denied=kind == DENIED_FACT)
+        if kind in {STALLED_FACT, RESUMED_FACT} and turn and (stalled := self.turns.get(turn)) in self.agents:
+            if kind == STALLED_FACT:
+                self.agents[stalled].fell_silent(Stall.decode(data), event.get("at"))
+            self._show_running(stalled, turn)
         if kind == "step.answered" and turn:
             self._note_requested(turn, data)
         if kind == "core.profile.active":
@@ -663,12 +573,13 @@ class AgentPanels:
             agent = self.agents.get(data["node"])
             if agent is not None:
                 status_raw = str(data.get("status") or "")
-                agent.state = data.get("status_label") or _STATUS.get(status_raw, "Done")
+                agent.state = data.get("status_label") or NODE_LABELS.get(status_raw, "Done")
                 if kind == "node.closed":
                     if not agent.closed:
                         self._assignment_changed(agent, opened=False)
                     agent.closed = True
-                    agent.result = data.get("summary") or agent.result
+                    agent.end_tool()
+                    agent.result = settled_words(data) or agent.result
                     if agent.group == "subagents":
                         self.delegation_refused = False
                     if status_raw in {"errored", "failed"} or agent.state == "Failed":
@@ -679,20 +590,12 @@ class AgentPanels:
                     agent.finish_timing(event.get("at"))
         elif kind == "turn.reserved":
             turn_id = turn or data.get("id")
-            if data["role"] == "core":
-                self.core_turn = turn_id
-                self._delivered(row["event"] for row in data.get("inbox", ()))
             self._reserve(turn_id, data, event.get("at"))
             if self.advisor_delivery is not None and data["role"] == "core" and turn_id:
                 inbox = (row["event"] for row in data.get("inbox", ()))
                 self.advisor_delivery.observe_request(turn_id, 0, inbox)
         elif kind == "agent.message":
-            self._message(data, event["seq"])
-        elif kind == "message.completed" and data.get("role") == "core" and data.get("phase") == "final":
-            for decision, node in re.findall(r"\[(used|deferred):([a-zA-Z0-9_.-]+)\]", data.get("text") or ""):
-                agent = self.agents.get(node)
-                if agent and agent.feedback:
-                    agent.feedback = "Core reports using feedback" if decision == "used" else "Core deferred feedback"
+            self._message(data, event["seq"], event.get("at"))
         elif kind == "step.requested" and self.advisor_delivery is not None and turn:
             self.advisor_delivery.observe_request(turn, data["step"], data.get("inbox_events", ()))
         elif kind == "step.answered" and self.advisor_delivery is not None:
@@ -714,9 +617,26 @@ class AgentPanels:
                     messages = receipt.get("messages") or ()
                     summary = calls[0]["name"] if calls else messages[-1]["text"] if messages else None
                     self._observe_inference(agent, event["at"], summary)
-                self._observe_turn(agent, self.turns[turn], kind, data)
+                self._observe_turn(agent, self.turns[turn], kind, data, event.get("at"))
             if kind == "turn.finished":
                 del self.turns[turn]
+
+    def _show_wait(self, turn: str, waiting: bool, *, denied: bool) -> None:
+        key = self.turns.get(turn)
+        agent = self.agents.get(key)
+        if (agent is not None and not agent.closed and agent.turn == turn
+                and agent.state in {"Running", APPROVAL_NEEDED, STALLED}):
+            agent.state = APPROVAL_NEEDED if waiting else self._running_state(key)
+            if denied:
+                agent.denied = agent.tool_target
+
+    def _running_state(self, key: str) -> str:
+        return STALLED if self.progress.incidents.stalled(key) else "Running"
+
+    def _show_running(self, key: str, turn: str) -> None:
+        agent = self.agents[key]
+        if not agent.closed and agent.turn == turn and agent.state in {"Running", STALLED}:
+            agent.state = self._running_state(key)
 
     def observe_live(self, frame):
         turn = frame.get("turn")
@@ -738,6 +658,7 @@ class AgentPanels:
         self._advisor(config)
         self.lifecycle.configure(config)
         self.profile_rows = profile_side_agents(config)
+        self.progress.configure(self.profile_rows, config.get("side"))
         for name, key in self.profile_rows.items():
             if key not in self.agents:
                 self.agents[key] = Agent(name[:1].upper() + name[1:], "side", "Ready", playbook=name)
@@ -783,10 +704,12 @@ class AgentPanels:
         if turn is None or agent is None or agent.closed:
             return
         self.turns[turn] = role
-        if agent.started_at is None and at:
-            agent.started_at = datetime.fromisoformat(at)
+        agent.turn_started_at = datetime.fromisoformat(at) if at else None
+        if agent.started_at is None:
+            agent.started_at = agent.turn_started_at
         agent.turn = turn
         agent.skipped_unchanged = False
+        agent.stopped_by = agent.denied = agent.ended = agent.failure = ""
         agent.model = _model_line(data)
         agent.tier = tier_label(data.get("service_tier"), {"tier": "standard"})
         agent.activity, agent.active_tool, agent.tool = "", None, None
@@ -797,35 +720,36 @@ class AgentPanels:
             or (trigger.get("cause") if isinstance(trigger, dict) else None)
         ):
             agent.wake_reason = wake
+        agent.woken_by = agent.wake_reason
         if agent.group == "side":
             agent.state = "Running"
 
-    def _delivered(self, inbox):
-        events = set(inbox)
-        if events:
-            for agent in self.agents.values():
-                if agent.feedback and agent.finding in events:
-                    agent.feedback = "Delivered to Core"
-
-    def _message(self, data, seq):
+    def _message(self, data, seq, at):
         sender, recipient, text = data["from"], data["to"], data["summary"]
         if not text:
             return
+        text = advice_text(data)
         if sender == ADVISOR_PLAYBOOK and recipient == "core" and data.get("mode") == "queue":
             self.advisor_delivery = AdvisorDelivery(seq, text)
         if agent := self.agents.get(self.profile_rows.get(sender, sender)):
             if not agent.closed:
-                agent.result = text
+                agent.result, agent.said_at = text, datetime.fromisoformat(at) if at else None
             if (agent.group == "subagents" and recipient == "core"
                     and agent.state not in {"Failed", "Blocked", "Budget exceeded", "Cancelled", "Superseded"}):
-                agent.feedback = "Sent to Core"
                 agent.finding = seq
             if agent.group == "side":
                 agent.finding = seq
         self._append_handoff(data)
 
     def _append_handoff(self, data):
+        said = reported_words(data)
+        coded = bool(data.get("summary")) and said != data["summary"]
+        if coded:
+            ended = standing_of(data.get("status_label") or "")
+            data = {**data, "summary": said or (ended.value if ended is not None else "Ended")}
         for name, line in handoff_lines(data):
+            if coded and name == data["from"]:
+                continue
             if agent := self.agents.get(self.profile_rows.get(name, name)):
                 # A completed child already has the result above its history.
                 # Collapse only its identical queue receipt, never the parent's copy.
@@ -860,29 +784,33 @@ class AgentPanels:
         split = "Held-out" if cohort == "heldout" else cohort.capitalize()
         self.advisor_grades.append(f"#{seq} · {split} · Candidate {candidate} · Seed {seed} · {score} vs {baseline}")
 
-    def _observe_turn(self, agent, role, kind, data):
+    def _observe_turn(self, agent, role, kind, data, at):
         if kind == "side_digest.skipped_unchanged":
             agent.skipped_unchanged = True
         elif kind == "tool.started":
             agent.active_tool = data["tool_id"]
-            agent.tool_target = data.get("target") or data["kind"]
-            agent.activity = f"Running {agent.tool_target}"
+            named = self.progress.subject(data["tool_id"])
+            agent.tool_target = " · ".join(filter(None, (tool_words(data.get("target") or data["kind"]), named)))
+            agent.activity = f"Running · {agent.tool_target}"
             agent.tool = agent.activity, ()
         elif kind == "tool.finished" and data["tool_id"] == agent.active_tool:
             outcome = _TOOL_STATES.get(data["outcome"], data["outcome"])
-            agent.tool = f"{outcome} {agent.tool_target}", tuple(data["preview"][:3])
+            agent.tool = f"{outcome} · {agent.tool_target}", tuple(data["preview"][:3])
+            if data["outcome"] == "completed":
+                agent.denied = ""
             agent.active_tool = None
             agent.activity = ""
         elif kind == "message.completed" and data["phase"] == "final":
             if text := data.get("text"):
                 if agent.group != "side" or not is_quiet_acknowledgement(text):
-                    agent.result = text
+                    agent.result, agent.said_at = text, datetime.fromisoformat(at) if at else None
                 agent.activity = ""
         elif kind == "turn.cancel_requested":
             agent.activity = "Stopping…"
-            if agent.group == "side":
-                agent.state = "Stopping"
+            agent.state = "Stopping"
+            agent.stopped_by = stopped_by(data)
         elif kind == "turn.finished":
+            agent.end_tool()
             agent.activity = ""
             if agent.group == "side":
                 outcome_kind = data["outcome"]["kind"]
@@ -894,11 +822,10 @@ class AgentPanels:
                 agent.sign_in_required = (
                     outcome_kind == "failed" and isinstance(fault, dict) and fault.get("code") == "signed_out"
                 )
-                agent.state = (
-                    self._ready_state(role)
-                    if outcome_kind == "completed"
-                    else _SIDE_OUTCOME_STATES.get(outcome_kind, "Status unavailable")
-                )
+                agent.last_turn, agent.ended = agent.turn, "" if outcome_kind == "completed" else ended_state(data)
+                why = (fault.get("label") or "") if agent.ended and isinstance(fault, dict) else ""
+                agent.failure = why if " " in why else code_label(why) if why else ""
+                agent.state = agent.ended or self._ready_state(role)
 
     def active_subagents(self) -> tuple[str, ...]:
         """Return only open/active subagent IDs; closed/refused/failed nodes never count."""
@@ -931,7 +858,11 @@ class AgentPanels:
     def _name_refused(self, turn: str | None, data: dict) -> None:
         """qya23 05B: the refused reviewer was never named; each requested subagent gets a Refused row."""
         requested = self._requested.pop(turn, ()) if turn else ()
-        reason = "Refused · " + refusal_words(str(data.get("code") or ""))
+        if (refusal := DelegationRefusal.from_event(data)) is not None:
+            reason, _ = refusal.labels()
+        else:
+            words = known_refusal(str(data.get("code") or "")) or ""
+            reason = words[:1].upper() + words[1:]
         for node, goal in requested:
             if node not in self.agents:
                 self.agents[node] = Agent(
@@ -1006,61 +937,91 @@ class AgentPanels:
         }
 
     def subagent_summary(self) -> str:
-        states = [a.state for a in self.agents.values() if a.group == "subagents"]
-        if not states:
-            return ""
-        counts = [
-            f"{states.count(state)} {state.lower()}"
-            for state in (
-                "Running",
-                "Queued",
-                "Blocked",
-                "Failed",
-                "Superseded",
-                "Done",
-                "Ready",
-                "Timed out",
-                "Budget exceeded",
-                "Restarted",
-                "Cancelled",
-                "Run closed",
-            )
-            if state in states
-        ]
-        return "Subagents · " + " · ".join(counts)
+        return member_summary((a.standing for a in self.agents.values() if a.group == "subagents"), self.link.since)
+
+    def subagents_attention(self) -> Attention:
+        """What the footer's count asks for: a decision, a look, or nothing once all are over."""
+        standings = {a.standing for a in self.agents.values() if a.group == "subagents"}
+        if any(standing_of(standing) is Standing.NEEDS_YOU for standing in standings):
+            return Attention.NEEDS_YOU
+        return Attention.ACTIVE if standings & set(ACTIVE) else Attention.QUIET
+
+    def link_lost(self, at: str | None) -> None:
+        self.link.lose(self.agents, at)
+
+    def link_restored(self) -> None:
+        self.link.restore(self.agents)
 
     def automation_summary(self) -> str:
         return self.automations.summary()
 
-    def set_automations(self, projection) -> None:
-        self.automations.set_projection(projection)
+    def set_automations(self, view: AutomationsView) -> None:
+        self.automations.set_view(view)
         if self.group == "automations":
-            self.selected = self.automations.selected_id
-            self.detail = self.automations.detail_open
-            self.offset = self.automations.offset
+            self._follow_automations()
 
     def title(self, *, width: int | None = None) -> str:
         if self.group == "automations":
             return self.automations.title(width=width)
-        if self.group == "subagents":
-            if self.detail:
-                return _panel_title("Subagents", width, "Esc back")
-            if self.selected:
-                return _panel_title("Subagents", width, "↑↓ · Enter open", "Enter open")
-            return _panel_title("Subagents", width)
+        held = self.recovery()
+        # Text in the message box takes these keys, so the title leaves them out until it is empty.
+        resume = "" if held is None or held.recovery is None or self.drafting else RECOVERY_KEY_WORDS[held.recovery]
+        keys = "" if self.drafting else " · ".join(filter(None, (
+            "Enter message" if self.detail and self.messageable() else "", "x stop" if self.stoppable() else "", resume,
+        )))
+        label = "Subagents" if self.group == "subagents" else "Side agents"
         if self.detail:
-            return _panel_title("Side agents", width, "Esc back")
-        return _panel_title(
-            "Side agents", width, "↑↓ select · Enter open", "↑↓ · Enter open", "Enter open"
-        )
+            return _panel_title(label, width, *([f"Esc back · {keys}"] if keys else []),
+                                *([f"Esc back · {resume}", resume] if resume else []), "Esc back")
+        if self.group == "subagents" and not self.selected:
+            return _panel_title(label, width)
+        hints = ("↑↓ · Enter open", "Enter open")
+        if self.group == "side":
+            hints = ("↑↓ select · Enter open", *hints)
+        # The row offers this one, so a narrow column names its key before the arrows.
+        return _panel_title(label, width, *([f"Enter open · {keys}"] if keys else []), *([resume] if resume else []), *hints)
 
     def members(self):
         if self.group == "automations":
             return list(self.automations.row_ids())
         return sorted(
             (key for key, a in self.agents.items() if a.group == self.group and a.enabled),
-            key=lambda key: (not self.unread(key), self.agents[key].closed),
+            # The one whose card is open comes first: the list and the card then speak of the same agent.
+            key=lambda key: (self.asking_turn is None or self.agents[key].turn != self.asking_turn, self.row(key).rank),
         )
+
+    def row(self, key: str) -> AgentRow:
+        """The agent as every list shows it."""
+        agent, now = self.agents[key], self.clock()
+        standing, says = standing_of(agent.standing), agent.doing()
+        since = " · ".join(filter(None, (agent.stopped_by if standing is Standing.STOPPED else "", agent.elapsed(now))))
+        word, unread = standing.value if standing is not None else agent.state, self.unread(key)
+        if agent.group == "subagents" and standing is Standing.REFUSED:
+            return AgentRow(agent.name, standing, word, unread=unread)  # The list says the reason once, above.
+        if agent.group == "subagents":
+            says = says or (agent.denied if standing is Standing.DENIED else agent.said()) or agent.goal
+            return AgentRow(agent.name, standing, word, since, says=says, unread=unread)
+        held = self.progress.incidents.current(key)
+        # A wake that changed nothing closes the incident of a missing sign-in, not its cause.
+        if (held is not None and held.cause is Cause.SIGNED_OUT and agent.state not in ACTIVE) or (
+                held is None and agent.sign_in_required and standing in (Standing.FAILED, Standing.REFUSED)):
+            return AgentRow.signed_out(agent.name, unread=unread)
+        if held is not None and agent.state not in ACTIVE:
+            standing = _INCIDENTS[held.kind]
+            return AgentRow(agent.name, standing, standing.value, says=held.label, unread=unread)
+        watches = self.lifecycle.watches(key)
+        if standing is Standing.READY:
+            standing = Standing.NEWS if unread else Standing.WATCHING if watches else Standing.READY
+            word = standing.value
+            if said := agent.said():
+                says = " · ".join(filter(None, (ago_label(agent.said_at, now) if agent.said_at else "", said)))
+            elif agent.last_inference_at is not None:
+                since = f"checked {ago_label(datetime.fromisoformat(agent.last_inference_at), now)}"
+        elif held is not None and standing is not Standing.STALLED:
+            says = held.label
+        elif not says:
+            says = agent.failure or agent.said()
+        return AgentRow(agent.name, standing, word, since, watches, says, unread)
 
     def unread(self, key):
         return key in self.agents and self.agents[key].finding > self.seen.get(key, 0)
@@ -1076,7 +1037,6 @@ class AgentPanels:
         self.drawer_state.expand(drawer_map.get(group))
         if group == "automations":
             self.automations.detail_open = False
-            self.automations.offset = 0
             self.selected = self.automations.selected_id
             return
         self.selected = next(iter(self.members()), None)
@@ -1087,12 +1047,41 @@ class AgentPanels:
         if self.group == "automations":
             self.automations.move(step)
             self.selected = self.automations.selected_id
-            self.offset = self.automations.offset
             return
         keys = self.members()
         if keys:
             index = keys.index(self.selected) if self.selected in keys else 0
             self.selected = keys[max(0, min(len(keys) - 1, index + step))]
+
+    def running(self) -> bool:
+        """Whether an agent of the open panel shows a moving elapsed time."""
+        return self.group == "subagents" and any(
+            agent.group == "subagents" and agent.state in ACTIVE for agent in self.agents.values()
+        )
+
+    def stoppable(self) -> tuple[str, str] | None:
+        """The selected agent's name and running turn, or `None` when there is nothing to stop."""
+        agent = self.agents.get(self.selected)
+        if agent is None or agent.closed or not agent.turn or agent.state not in ACTIVE - {"Stopping"}:
+            return None
+        return agent.name, agent.turn
+
+    def messageable(self) -> str | None:
+        """The selected agent's row key: a side agent, or a subagent whose turn reads a message now."""
+        agent = self.agents.get(self.selected)
+        if agent is None or agent.closed:
+            return None
+        if agent.group == "subagents" and not (self.stoppable() and self.progress.messages.reads(agent.turn)):
+            return None
+        return self.selected
+
+    def recovery(self) -> AgentIncident | None:
+        """What holds up the selected side agent, where the `r` key puts it right."""
+        agent = self.agents.get(self.selected)
+        if self.group != "side" or agent is None or agent.closed:
+            return None
+        held = self.progress.incidents.current(self.selected)
+        return held if held is not None and held.recovery in RECOVERY_KEY_WORDS else None
 
     def enter(self):
         if self.group == "automations":
@@ -1123,13 +1112,17 @@ class AgentPanels:
         if self.detail and (view := self.playbooks.get(self.selected)) is not None:
             view.pick(step, older=older)
 
-    def handle_automation_key(self, key: int | str, *, on_control=None) -> AutomationControlOutcome:
+    def _follow_automations(self) -> None:
+        """Take the pane's selection; the scroll stays where it is while its detail stays open."""
+        self.selected = self.automations.selected_id
+        if self.detail is not self.automations.detail_open:
+            self.detail, self.offset = self.automations.detail_open, 0
+
+    def handle_automation_key(self, key: int | str, *, on_control: SendControl) -> AutomationControlOutcome:
         if self.group != "automations":
             return AutomationControlOutcome(handled=False)
         outcome = self.automations.handle_key(key, on_control=on_control)
-        self.selected = self.automations.selected_id
-        self.detail = self.automations.detail_open
-        self.offset = self.automations.offset
+        self._follow_automations()
         if outcome.close_drawer:
             self.open(None)
         return outcome
@@ -1148,14 +1141,16 @@ class AgentPanels:
 
     def drawer_rows(self, events, width: int, capacity: int, advisor_model: str = "", *, side_models=None) -> list:
         """Render the mutually exclusive 3-group drawer combining subagents, side agents, and automations."""
-        sub_count = sum(1 for a in self.agents.values() if a.group == "subagents" and a.enabled)
+        # A refused assignment keeps its row but never became a subagent (q6149c23 05B): it is counted apart.
+        launched = [a.launch_disposition != "refused" for a in self.agents.values() if a.group == "subagents" and a.enabled]
         side_count = sum(1 for _ in self._side_roster())
         sub_rows = self._group_rows(events, width, capacity, advisor_model, side_models=side_models) if self.group == "subagents" else ()
         side_rows = self._group_rows(events, width, capacity, advisor_model, side_models=side_models) if self.group == "side" else ()
         return render_three_group_drawer(
             self.drawer_state,
             width,
-            subagent_count=sub_count,
+            subagent_count=sum(launched),
+            subagents_refused=len(launched) - sum(launched),
             side_agent_count=side_count,
             automations=self.automations,
             subagent_rows=sub_rows,
@@ -1173,66 +1168,65 @@ class AgentPanels:
         models = side_models if side_models is not None else {"side": advisor_model}
         panels = self.side_panels.rows(width) if self.group == "side" else []
         notice = []
-        if self.group == "subagents" and (status := self.delegation_status()):
+        if self.group == "subagents":
+            refused = [self.agents[key].result for key in keys if self.agents[key].state == "Refused"]
             # Indented under the group heading like the child rows (qhb23: flush left).
-            notice = [("error", "  " + _preview(status[0], width - 2)), ("muted", "  " + _preview(status[1], width - 2))]
+            notice = [(style, "  " + _preview(text, width - 2)) for style, text in refusal_lines(refused, self.delegation_status(), width - 2)]
         if not keys:
-            return notice + [
-                (
-                    "muted",
-                    "No subagent launches recorded"
-                    if self.group == "subagents"
-                    else "No side agents in this run",
-                )
-            ] + panels
+            return notice + panels
         if self.selected not in keys:
             self.selected = keys[0]
         if self.detail:
             agent = self.agents[self.selected]
             task = self.group == "subagents"
-            heading = [agent.task_heading(width)] if task else []
-            # Side agents show their own state; the subagent limit belongs to F3 and the conversation.
-            side_state = "" if task else agent.side_status()
-            lines = [] if task else [
-                ("brand", " · ".join(filter(None, (
-                    agent.name, side_state, agent.side_model(models.get(self.selected, "")),
-                ))))
-            ]
-            if task and cell_len(agent.name + agent.task_tail()) + 2 > width:
-                lines.append(("detail", f"Subagent ID · {agent.name}"))
-            if agent.tier:
-                lines.append(("muted", f"Synth Code · {agent.tier.capitalize()}"))
+            row = self.row(self.selected)
+            heading = [row.heading(width)]
+            lines = []
+            if cell_len(f"{agent.name} · {row.word} · {row.since}") + 2 > width:
+                lines.append(("detail", agent.name))
+            if row.says and row.standing is Standing.UNAVAILABLE and not self.progress.incident_label(self.selected):
+                lines.append(("error", row.says))
+            elif agent.failure and not self.progress.incident_label(self.selected):
+                lines.append(("error", agent.failure))
+            model = agent.model if task else agent.side_model(models.get(self.selected, ""))
+            if model:
+                tier = agent.tier.capitalize() if agent.tier != "standard" else ""
+                lines.append(("muted", " · ".join(filter(None, ("Model", model, tier)))))
             if not task:
-                lines.append(("muted", agent.inference_label()))
+                watched = ", ".join(self.lifecycle.watches(self.selected))
+                if watched and watched not in "".join(part.text for part in heading[0][1]):
+                    lines.append(("muted", "Watching · " + watched))
+                if agent.last_inference_at is not None:
+                    checked = datetime.fromisoformat(agent.last_inference_at)
+                    lines.append(("muted", f"Last check · {ago_label(checked, self.clock())}"))
                 prov = self.side_provenance(self.selected)
-                if prov["wake_reason"]:
-                    lines.append(("muted", f"Wake: {prov['wake_reason']}"))
-                if prov["monitor_scope"]:
-                    lines.append(("muted", f"Scope: {prov['monitor_scope']}"))
+                if agent.woken_by:
+                    lines.append(("muted", f"Last wake · {agent.woken_by}"))
                 if prov["next_scheduled"]:
-                    lines.append(("muted", f"Next: {prov['next_scheduled']}"))
+                    lines.append(("muted", f"Next check · {prov['next_scheduled']}"))
                 detail = self.lifecycle.detail(self.selected)
+                if prov["monitor_scope"] and not any(line.startswith("Monitor access · ") for line in detail["policy"]):
+                    lines.append(("muted", f"Monitors · {prov['monitor_scope'].removesuffix(' monitors')}"))
                 for machine in detail["machines"]:
                     lines.append(("detail", machine["label"]))
                     lines.extend(("muted", edge) for edge in machine.get("edges", ()))
                 recent = self.lifecycle.recent_labels(self.selected)
                 if recent:
                     lines.append(("muted", " → ".join(reversed(recent))))
-                if detail["signals"] or detail["partial"]:
-                    title = "Wakes · Partial" if detail["partial"] else "Wakes"
-                    lines.append(("muted", " · ".join([title, *detail["signals"]])))
+                if detail["partial"]:
+                    lines.append(("muted", "More wakes than shown"))
                 if detail["due_ms"] and not prov["next_scheduled"]:
                     due = datetime.fromtimestamp(detail["due_ms"] / 1000).strftime("%H:%M:%S")
                     lines.append(("muted", f"Next check · {due}"))
-                lines.extend(("muted", text) for text in _clean_policy_rows(detail["policy"]))
+                if policy := _clean_policy_rows(detail["policy"]):
+                    lines.extend([("muted", ""), ("detail", "Details"), *(("muted", text) for text in policy)])
                 if agent.last_inference_summary and agent.last_inference_summary not in (
                     agent.result, "quiet check",
                 ):
                     lines.append(("detail", markdown_text(agent.last_inference_summary, width)))
-            if task and agent.model:
-                lines.append(("muted", agent.model))
             if agent.goal:
                 lines.append(("detail", agent.goal))
+            lines.extend(("status", f"You · {sent.label} › {sent.text}") for sent in self.progress.messages.of(self.selected))
             if not task and agent.playbook == ADVISOR_PLAYBOOK and self.advisor_grades:
                 lines.append(("brand", "Journal grades · Point estimates"))
                 lines.extend(("detail", grade) for grade in reversed(self.advisor_grades))
@@ -1251,66 +1245,33 @@ class AgentPanels:
                     body = markdown_text(result, width)
                     # Reserve a separate heading if the first rendered line already
                     # fills the pane. Prefixing it would wrap the same text twice.
-                    prefix = "Result · "
+                    label = "Reason" if task and agent.state == "Refused" else "Result"
+                    prefix = f"{label} · "
                     if cell_len(prefix + body.partition("\n")[0]) > width:
-                        prefix = "Result\n"
+                        prefix = f"{label}\n"
                     result = prefix + body
                 lines.append((result_style, result))
             if task:
                 lines.append(("muted", "Assigned by " + agent.parent))
-                if agent.feedback:
+                if agent.feedback and (agent.result or row.standing is not Standing.STOPPED):
                     lines.append(("status", agent.feedback))
+            lines.extend(("muted", said) for said in self.progress.detail_rows(self.selected, side=not task) if said != row.word)
             if agent.state == "Running" and agent.activity:
                 lines.append(("side", agent.activity))
             if agent.tool:
                 tool_heading, preview = agent.tool
+                if agent.state == APPROVAL_NEEDED:
+                    tool_heading = agent.tool_target
                 if agent.state != "Running" or tool_heading != agent.activity:
                     lines.append(("detail", tool_heading))
                 lines.extend(("muted", "  │ " + line) for line in preview)
-            lines.extend((style, markdown_text(text, width)) for style, text in agent.history)
+            # Its result is on the way to Core or there: the line above says which, once.
+            sent = HANDOFF_LABELS[Handoff.SENT] if task and agent.feedback and agent.result else None
+            lines.extend((style, markdown_text(text, width)) for style, text in agent.history if text != sent)
             rows = heading + [
                 (style, row) for style, text in lines for row in _wrapped(text, width)
             ]
             if not task and (view := self.playbooks.get(self.selected)) is not None:
                 rows += view.rows(width, _wrapped)
             return rows
-        rows = notice
-        active_row = 0
-        for key in keys:
-            agent = self.agents[key]
-            selected = key == self.selected
-            if selected:
-                active_row = len(rows)
-            marker = "› " if selected else "  "
-            if self.group == "subagents":
-                rows.extend(agent.task_preview(width, cursor=marker))
-                if agent.feedback:
-                    # `_preview` collapses spaces, so the indent goes outside it (qhb23: flush left).
-                    rows.append(("muted", "    " + _preview(agent.feedback, width - 4)))
-                continue
-            prov = self.side_provenance(key)
-            cap = prov["delegation_capacity"]
-            state = agent.side_status()
-            tags = [tag for tag in prov["tags"] if tag != cap["label"]]
-            rows.extend(
-                agent.side_heading(
-                    width, agent.side_model(models.get(key, "")), cursor=marker, state=state
-                )
-            )
-            rows.append(("muted", "    " + _preview(agent.inference_label(), width - 4)))
-            if tags and width > 4 and (fitted := _fit_tags(tags, width - 4)):
-                rows.append(("muted", "    " + fitted))
-            if agent.playbook == ADVISOR_PLAYBOOK and (delivery := self.advisor_delivery):
-                rows.append(("status", "  └ " + _preview(delivery.label, width - 4)))
-            preview = agent.activity or markdown_text(agent.result, width - 4) or agent.goal
-            if preview:
-                rows.append(
-                    (
-                        "status" if self.unread(key) else "muted",
-                        "  └ " + _preview(preview, width - 4),
-                    )
-                )
-            rows.append(("muted", ""))
-        self.offset = min(self.offset, active_row)
-        self.offset = max(self.offset, active_row - capacity + 1)
-        return rows + panels
+        return notice + render(((key, self.row(key)) for key in keys), width, self.selected) + panels

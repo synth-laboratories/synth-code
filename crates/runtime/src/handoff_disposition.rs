@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent_tools::LaneTool,
     domain_refusal::DomainRefusalCode,
+    effect_refusal::{EffectRefusal, bounded_cause},
     journal::append_explicit,
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
-    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused},
+    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused, refused_with},
 };
 
 pub(crate) const RESOLVED: &str = "advisor.handoff_resolved";
@@ -27,6 +28,57 @@ pub(crate) fn has_unresolved_forward(tx: &Transaction, run: &str, turn: &str) ->
         params![run, turn, RESOLVED],
         |row| row.get(0),
     )?)
+}
+
+/// The delivered recommendations that Core has not answered yet, oldest first. `delivering` is the mail in
+/// the request being built: its rows count as consumed only once that request has a number.
+pub(crate) fn open(tx: &Transaction, run: &str, delivering: &[i64]) -> Result<Vec<i64>> {
+    Ok(tx
+        .prepare(
+            "SELECT i.seq FROM events r JOIN inbox i ON i.run=r.run
+               AND i.seq=json_extract(r.payload,'$.message_seq')
+               AND i.recipient=json_extract(r.payload,'$.recipient')
+             WHERE r.run=?1 AND r.kind=?2 AND i.recipient='core'
+               AND r.kind IN ('advisor.review.finished','advisor.handoff_included','advisor.handoff_resolved')
+               AND json_extract(r.payload,'$.outcome')='recommend'
+               AND (i.consumed IS NOT NULL OR i.seq IN (SELECT value FROM json_each(?4)))
+               AND NOT EXISTS (SELECT 1 FROM events d WHERE d.run=r.run AND d.kind=?3
+                 AND d.kind IN ('advisor.review.finished','advisor.handoff_included','advisor.handoff_resolved')
+                 AND json_extract(d.payload,'$.message_seq')=i.seq)
+             ORDER BY i.seq",
+        )?
+        .query_map(
+            params![run, crate::review_handoff::FINISHED, RESOLVED, serde_json::to_string(delivering)?],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The number has no open recommendation. Nothing is wrong with Core's work, so the cause says what to
+/// do instead: a model that reads only `tool_arguments_invalid` repeats the call.
+fn not_open(open: &[i64]) -> ToolDispatch {
+    let named = if open.is_empty() {
+        String::new()
+    } else {
+        let numbers: Vec<_> = open.iter().map(ToString::to_string).collect();
+        format!(" Open: {}.", numbers.join(", "))
+    };
+    refused_because(
+        ToolRefusalCode::HandoffNotOpen,
+        "handoff_not_open",
+        &format!("No open recommendation with this number.{named} Answer the person."),
+    )
+}
+
+fn refused_because(code: ToolRefusalCode, reason: &str, cause: &str) -> ToolDispatch {
+    refused_with(
+        code,
+        EffectRefusal {
+            code: reason.to_owned(),
+            stage: RESOLVE.name.to_owned(),
+            cause: bounded_cause(cause),
+        },
+    )
 }
 
 /// Project a committed inbox capture for both a turn reservation and a fresh step.
@@ -134,7 +186,16 @@ pub(crate) fn resolve_handoff(
         input.request_seq,
     )?;
     let Some((review_id, request_seq)) = capture else {
-        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+        let open = open(tx, step.run, &[])?;
+        return Ok(if open.contains(&input.message_seq) {
+            refused_because(
+                ToolRefusalCode::ToolArgumentsInvalid,
+                "handoff_request_mismatch",
+                "request_seq is not the request that carried this message. Leave request_seq out.",
+            )
+        } else {
+            not_open(&open)
+        });
     };
     if request_seq <= input.message_seq || request_seq >= step.cause {
         return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
@@ -152,8 +213,9 @@ pub(crate) fn resolve_handoff(
         if previous.message_seq != input.message_seq
             || previous.request_seq != request_seq
             || previous.disposition != input.disposition
-            || previous.reason != input.reason
+            || previous.review_id != review_id
             || previous.effect_seq != input.effect_seq
+            // The reason is not identity: a later wake may paraphrase it, and the first is kept.
         {
             return Ok(refused(ToolRefusalCode::Domain(
                 DomainRefusalCode::IdentityConflict,
@@ -168,7 +230,11 @@ pub(crate) fn resolve_handoff(
             && effect_seq < step.cause
             && effect_matches(tx, step.run, effect_seq, &review_id, input.message_seq)?;
         if !proper_effect {
-            return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+            return Ok(refused_because(
+                ToolRefusalCode::ToolArgumentsInvalid,
+                "handoff_effect_mismatch",
+                "effect_seq is not a completed effect of this recommendation. Leave effect_seq out.",
+            ));
         }
     }
 
@@ -266,8 +332,8 @@ fn captured_review(
 
 pub(crate) const RESOLVE: LaneTool = LaneTool {
     name: "resolve_handoff",
-    description: "Record Core's disposition with the delivered Advisor message sequence, disposition and reason. The runtime derives the frozen request, so leave request_seq omitted for a fresh disposition. Attach an effect sequence only for a completed effect already bound to this handoff.",
-    parameters: r#"{"type":"object","properties":{"message_seq":{"type":"integer","minimum":1,"description":"The event number of the delivered Advisor message."},"request_seq":{"type":"integer","minimum":1,"description":"Optional assertion from a known native inclusion receipt. Omit for a fresh disposition and use the runtime's captured request."},"disposition":{"enum":["accepted","already_in_progress","declined","needs_evidence"]},"reason":{"type":"string","maxLength":512},"effect_seq":{"type":"integer","minimum":1,"description":"Optional completed effect already bound to this exact handoff."}},"required":["message_seq","disposition","reason"],"additionalProperties":false}"#,
+    description: "Record Core's disposition of an open Advisor recommendation: a delivered message that says answer_with resolve_handoff. Its event is the message_seq. Offered only while one is open. What a side agent answered the user directly is not a recommendation and needs no disposition. The runtime derives the frozen request, so leave request_seq omitted for a fresh disposition. Attach an effect sequence only for a completed effect already bound to this handoff.",
+    parameters: r#"{"type":"object","properties":{"message_seq":{"type":"integer","minimum":1,"description":"The event of the delivered message that says answer_with resolve_handoff."},"request_seq":{"type":"integer","minimum":1,"description":"Optional assertion from a known native inclusion receipt. Omit for a fresh disposition and use the runtime's captured request."},"disposition":{"enum":["accepted","already_in_progress","declined","needs_evidence"]},"reason":{"type":"string","maxLength":512},"effect_seq":{"type":"integer","minimum":1,"description":"Optional completed effect already bound to this exact handoff."}},"required":["message_seq","disposition","reason"],"additionalProperties":false}"#,
     handler: resolve_handoff,
 };
 
@@ -327,5 +393,192 @@ mod tests {
         assert_eq!(captured_review(&tx, "r", "core", 7, Some(4))?, None);
         assert_eq!(captured_review(&tx, "r", "core", 9, Some(10))?, None);
         Ok(())
+    }
+
+    const RUN: &str = "handoff-identity";
+
+    /// One resolve call from Core's turn `turn`, after everything already in the journal.
+    fn resolve(tx: &Transaction, turn: &str, arguments: serde_json::Value) -> Result<std::result::Result<i64, ToolRefusalCode>> {
+        let cause = crate::journal::append_test_fact(tx, RUN, "step.answered", 1, serde_json::json!({}))?;
+        let step = StepContext { run: RUN, identity: "handoff-identity/turn", step: 0, turn, actor: "core", cause };
+        let arguments = arguments.to_string();
+        Ok(match resolve_handoff(tx, &step, &ToolCall { call_id: "c", name: "resolve_handoff", arguments: &arguments })? {
+            ToolDispatch::Completed { output_json } => {
+                let output: serde_json::Value = serde_json::from_str(&output_json)?;
+                Ok(output["output"]["receipt_seq"].as_i64().ok_or_else(|| anyhow::anyhow!("no receipt: {output}"))?)
+            }
+            ToolDispatch::Refused { code } | ToolDispatch::RefusedWith { code, .. } => Err(code),
+            _ => anyhow::bail!("resolve_handoff proposed work"),
+        })
+    }
+
+    /// A recommendation has one resolution. Rewording it in a later turn returns the first
+    /// receipt; changing the decision, request, review or effect is a conflict.
+    #[test]
+    fn a_handoff_is_resolved_once_across_turns() -> Result<()> {
+        use crate::journal::append_test_fact;
+        use serde_json::json;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("sc-handoff-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let start = serde_json::from_value(json!({
+            "version": crate::protocol::WIRE_VERSION, "run": RUN, "command": {"op": "start"}
+        }))?;
+        let tx = db.transaction()?;
+        crate::journal::append_request(&tx, start)?;
+        let message = append_test_fact(&tx, RUN, "agent.message", 1, json!({"from":"advisor","to":"core"}))?;
+        let review = append_test_fact(&tx, RUN, crate::review_handoff::FINISHED, message, json!({
+            "schema_version":1,"outcome":"recommend","review_id":"r1","message_seq":message,"recipient":"core"
+        }))?;
+        let reserve = |turn: &str| crate::journal::append_explicit(&tx, RUN, "turn.reserved", message, json!({"role":"core"}), crate::run_facts::FactMetadata {
+            actor: crate::run_facts::ActorRef::Engine, cause: crate::run_facts::CauseRef::System("fixture"),
+            subject: crate::run_facts::SubjectId::Turn(turn), turn: Some(turn), kind_version: 1,
+        });
+        let request = reserve("t1")?;
+        tx.execute(
+            "INSERT INTO inbox(run,seq,recipient,message,consumed) VALUES(?,?,'core','',?)",
+            params![RUN, message, request],
+        )?;
+        let effect = |review_id: &str| append_test_fact(&tx, RUN, "effect.succeeded", request, json!({
+            "op_id":"job","handoff":{"review_id":review_id,"message_seq":message}
+        }));
+        let (first_effect, second_effect) = (effect("r1")?, effect("r1")?);
+        let decision = |disposition: &str, reason: &str, effect: Option<i64>| json!({
+            "message_seq":message,"disposition":disposition,"reason":reason,"effect_seq":effect
+        });
+        let conflict = Err(ToolRefusalCode::Domain(DomainRefusalCode::IdentityConflict));
+
+        let first = resolve(&tx, "t1", decision("accepted", "Test ranged combat", Some(first_effect)))?;
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(resolve(&tx, "t2", decision("accepted", "Trying the ranged idea", Some(first_effect)))?, first);
+        let mut asserted = decision("accepted", "Same again", Some(first_effect));
+        asserted["request_seq"] = json!(request);
+        assert_eq!(resolve(&tx, "t2", asserted)?, first);
+        for (changed, effect) in [("declined", Some(first_effect)), ("accepted", Some(second_effect)), ("accepted", None)] {
+            assert_eq!(resolve(&tx, "t2", decision(changed, "Test ranged combat", effect))?, conflict, "{changed} {effect:?}");
+        }
+        tx.execute_batch("SAVEPOINT changed")?;
+        tx.execute(
+            "UPDATE events SET payload=json_set(payload,'$.review_id','r2') WHERE run=? AND seq=?",
+            params![RUN, review],
+        )?;
+        assert_eq!(resolve(&tx, "t2", decision("accepted", "Another review", Some(first_effect)))?, conflict);
+        tx.execute_batch("ROLLBACK TO changed")?;
+        let later = reserve("t3")?;
+        tx.execute("UPDATE inbox SET consumed=? WHERE run=? AND seq=?", params![later, RUN, message])?;
+        assert_eq!(resolve(&tx, "t2", decision("accepted", "Another request", Some(first_effect)))?, conflict);
+        tx.execute_batch("ROLLBACK TO changed")?;
+
+        let kept: Vec<String> = tx
+            .prepare("SELECT json_extract(payload,'$.reason') FROM events WHERE run=? AND kind=?")?
+            .query_map(params![RUN, RESOLVED], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(kept, ["Test ranged combat"], "one receipt with its original reason");
+        drop(tx);
+        drop(db);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// One started journal and Core's open turn `t1`; the closure gets the reservation's number.
+    fn with_core_turn(name: &str, check: impl FnOnce(&Transaction, i64) -> Result<()>) -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("sc-handoff-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let start = serde_json::from_value(serde_json::json!({
+            "version": crate::protocol::WIRE_VERSION, "run": RUN, "command": {"op": "start"}
+        }))?;
+        let tx = db.transaction()?;
+        crate::journal::append_request(&tx, start)?;
+        #[cfg(feature = "public-edition")]
+        crate::edition::test_pack_on(&tx, RUN)?;
+        let reserved = append_explicit(&tx, RUN, "turn.reserved", 1, serde_json::json!({"role":"core"}), FactMetadata {
+            actor: ActorRef::Engine, cause: CauseRef::System("fixture"),
+            subject: SubjectId::Turn("t1"), turn: Some("t1"), kind_version: 1,
+        })?;
+        check(&tx, reserved)?;
+        drop(tx);
+        drop(db);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A finished review and its message to `recipient`, not delivered yet. Returns the message's number.
+    fn review(tx: &Transaction, outcome: &str, recipient: &str) -> Result<i64> {
+        use crate::journal::append_test_fact;
+        let message = append_test_fact(tx, RUN, "agent.message", 1,
+            serde_json::json!({"from":"advisor","to":recipient,"mode":"queue","summary":"Add seeds."}))?;
+        append_test_fact(tx, RUN, crate::review_handoff::FINISHED, message, serde_json::json!({
+            "schema_version":1,"outcome":outcome,"review_id":format!("r{message}"),"message_seq":message,"recipient":recipient
+        }))?;
+        tx.execute(
+            "INSERT INTO inbox(run,seq,recipient,message,consumed) VALUES(?,?,?,'Add seeds.',NULL)",
+            params![RUN, message, recipient],
+        )?;
+        Ok(message)
+    }
+
+    fn offered(tx: &Transaction, step: u32) -> Result<bool> {
+        let key = crate::turn_steps::StepKey { run: RUN, turn: "t1", step };
+        Ok(crate::tool_registry::ToolRegistry::new(crate::tool_registry::ToolSurface::WorkspaceAndAgent)
+            .step_definitions(tx, &key, "core")?
+            .iter()
+            .any(|tool| tool.name == RESOLVE.name))
+    }
+
+    #[test]
+    fn the_call_is_offered_only_while_a_delivered_recommendation_is_open() -> Result<()> {
+        with_core_turn("offered", |tx, reserved| {
+            assert!(!offered(tx, 0)?, "nothing was recommended");
+            let (message, _, _) = (review(tx, "recommend", "core")?, review(tx, "no_change", "core")?, review(tx, "recommend", "visualizer")?);
+            assert!(!offered(tx, 0)?, "queued, not delivered");
+            // The request that carries it offers the call too: its mail is consumed only afterwards.
+            tx.execute(
+                "INSERT INTO turn_step_inbox(run,turn,step,events,content) VALUES(?,'t1',1,?,'')",
+                params![RUN, format!("[{message}]")],
+            )?;
+            assert!(offered(tx, 1)?, "delivered with this step");
+            tx.execute("UPDATE inbox SET consumed=? WHERE run=? AND seq=?", params![reserved, RUN, message])?;
+            assert!(offered(tx, 2)?, "still open");
+            assert_eq!(open(tx, RUN, &[])?, [message]);
+            crate::journal::append_test_fact(tx, RUN, RESOLVED, message, serde_json::json!({"message_seq":message}))?;
+            assert!(!offered(tx, 3)?, "answered");
+            Ok(())
+        })
+    }
+
+    /// The film's call: the number is the owner's own question to the Advisor.
+    #[test]
+    fn a_number_without_an_open_recommendation_says_what_to_do_instead() -> Result<()> {
+        with_core_turn("closed", |tx, reserved| {
+            let question = crate::journal::append_test_fact(tx, RUN, "input.received", 1, serde_json::json!({
+                "id":"review","from":"owner","target":"side","expected_turn_id":null,
+                "parts":[{"type":"text","text":"Name the strongest objection."}]
+            }))?;
+            let call = |arguments: serde_json::Value| -> Result<serde_json::Value> {
+                let cause = crate::journal::append_test_fact(tx, RUN, "step.answered", 1, serde_json::json!({}))?;
+                let step = StepContext { run: RUN, identity: "handoff-identity/t1", step: 0, turn: "t1", actor: "core", cause };
+                let output = resolve_handoff(tx, &step, &ToolCall { call_id: "c", name: RESOLVE.name, arguments: &arguments.to_string() })?
+                    .settled_output().ok_or_else(|| anyhow::anyhow!("not settled"))?;
+                Ok(serde_json::from_str(&output)?)
+            };
+            let accept = |seq: i64| serde_json::json!({"message_seq":seq,"disposition":"accepted","reason":"It holds."});
+            let refused = call(accept(question))?;
+            assert_eq!((refused["code"].as_str(), refused["refusal"]["cause"].as_str()),
+                (Some("handoff_not_open"), Some("No open recommendation with this number. Answer the person.")));
+
+            let message = review(tx, "recommend", "core")?;
+            tx.execute("UPDATE inbox SET consumed=? WHERE run=? AND seq=?", params![reserved.max(message) + 2, RUN, message])?;
+            let named = call(accept(question))?;
+            assert_eq!(named["refusal"]["cause"], format!("No open recommendation with this number. Open: {message}. Answer the person."));
+            let mut wrong_request = accept(message);
+            wrong_request["request_seq"] = serde_json::json!(1);
+            let refused = call(wrong_request)?;
+            assert_eq!((refused["code"].as_str(), refused["refusal"]["code"].as_str()),
+                (Some("tool_arguments_invalid"), Some("handoff_request_mismatch")));
+            Ok(())
+        })
     }
 }

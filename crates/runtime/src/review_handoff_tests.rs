@@ -1,6 +1,9 @@
 use super::*;
 use std::path::PathBuf;
 
+#[path = "figures/tests.rs"]
+mod figures;
+
 struct JournalDir(PathBuf);
 
 impl Drop for JournalDir {

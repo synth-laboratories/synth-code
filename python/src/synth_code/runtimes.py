@@ -31,6 +31,7 @@ from enum import Enum
 from pathlib import Path
 
 from .limits import LIMITS
+from .terminal_output import print_text
 from .transport import connect_socket
 
 PACKAGE = "synth-code"
@@ -52,6 +53,7 @@ class Busy(Enum):
     CADENCE_REVIEW = "cadence_review"
     EFFECT_APPLYING = "effect_applying"
     SCRIPT_RUNNING = "script_running"
+    AUTOMATION_WAITING = "automation_waiting"
     STATE_UNREADABLE = "state_unreadable"
 
 
@@ -60,6 +62,7 @@ BUSY_TEXT = {
     Busy.CADENCE_REVIEW.value: "a side agent's periodic review is running",
     Busy.EFFECT_APPLYING.value: "an approved action is being applied",
     Busy.SCRIPT_RUNNING.value: "a launched script is still running",
+    Busy.AUTOMATION_WAITING.value: "an automation is waiting for its time or event",
     Busy.STATE_UNREADABLE.value: "its state could not be read",
 }
 
@@ -150,7 +153,7 @@ def _describe(state: Path, connection: socket.socket) -> dict:
     try:
         described = json.loads(line)["result"]
         if not isinstance(described, dict) or not isinstance(described.get("target"), str):
-            raise ValueError("describe_reply_shape")
+            raise ValueError("describe_reply_shape")  # noqa: TRY004 - a malformed reply is a ValueError with a code
         if not {"describe", "snapshot", "events"} <= set(described.get("commands", ())):
             raise ValueError("describe_commands")
     except (KeyError, TypeError, ValueError) as cause:
@@ -191,6 +194,14 @@ def probe(state: Path, *, timeout: float = SOCKET_TIMEOUT_SECONDS) -> Runtime | 
     )
 
 
+# An approved automation runs with every client closed. A live view (`panel`) is only for a client
+# that shows it, and a closed session's automations no longer act.
+_AUTOMATION_WAITING = """
+SELECT 1 FROM automations_v1 AS item JOIN run_state AS session ON session.run = item.run
+WHERE item.phase = 'active' AND session.phase = 'active' AND json_extract(item.definition, '$.type') <> 'panel'
+LIMIT 1"""
+
+
 def journal_busy(state: Path, *, now: float | None = None) -> tuple[str, ...]:
     """Work in flight read from the journal and launch roots; mirrors ``runtime_idle::busy``."""
     busy: list[str] = []
@@ -210,10 +221,16 @@ def journal_busy(state: Path, *, now: float | None = None) -> tuple[str, ...]:
                     f"SELECT 1 FROM {table} WHERE phase IN ({marks}) LIMIT 1", phases,
                 ).fetchone() is not None:
                     busy.append(reason.value)
+            waiting = (
+                {"automations_v1", "run_state"} <= tables
+                and database.execute(_AUTOMATION_WAITING).fetchone() is not None
+            )
         finally:
             database.close()
         if _script_running(state / SCRIPT_ROOTS, time.time() if now is None else now):
             busy.append(Busy.SCRIPT_RUNNING.value)
+        if waiting:
+            busy.append(Busy.AUTOMATION_WAITING.value)
     except (sqlite3.Error, OSError, ValueError):
         return (Busy.STATE_UNREADABLE.value,)
     return tuple(busy)
@@ -294,33 +311,83 @@ def stop(runtime: Runtime, *, force: bool = False) -> None:
         lifecycle = described.get("lifecycle")
         busy = tuple(lifecycle["busy"]) if isinstance(lifecycle, dict) else journal_busy(runtime.state)
         if busy and not force:
-            raise RuntimeControlRefused(
-                "runtime_busy", "stop",
-                f"The runtime for {runtime.workspace} is busy: "
-                + "; ".join(BUSY_TEXT.get(reason, reason) for reason in busy),
-                hint="Wait for the work to finish, or pass --force to stop it anyway.",
-                ids={"workspace": str(runtime.workspace), "pid": pid, "busy": list(busy)},
-            )
+            raise _busy_refusal(runtime.workspace, pid, busy,
+                                "Wait for the work to finish, or pass --force to stop it anyway.")
         if pid <= 1 or pid == os.getpid():
             raise RuntimeControlRefused("runtime_peer_invalid", "identify", "Could not identify the runtime process",
                                         ids={"state": str(runtime.state)})
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        # Do not signal the pid again: it may be reused. The socket closes when its owner exits.
-        connection.settimeout(STOP_WAIT_SECONDS)
-        try:
-            closed = connection.recv(1) == b""
-        except (TimeoutError, socket.timeout):
-            closed = False
-        except ConnectionResetError:
-            closed = True
-        if not closed:
-            raise RuntimeControlRefused(
-                "runtime_stop_unconfirmed", "stop", "The runtime did not exit after SIGTERM",
-                ids={"workspace": str(runtime.workspace), "pid": pid},
-            )
+        _end(connection, pid, runtime.workspace)
+
+
+def _end(connection: socket.socket, pid: int, workspace: Path) -> None:
+    """End the process behind CONNECTION and wait until its socket closes."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    # Do not signal the pid again: it may be reused. The socket closes when its owner exits.
+    connection.settimeout(STOP_WAIT_SECONDS)
+    try:
+        closed = connection.recv(1) == b""
+    except TimeoutError:
+        closed = False
+    except ConnectionResetError:
+        closed = True
+    if not closed:
+        raise RuntimeControlRefused(
+            "runtime_stop_unconfirmed", "stop", "The runtime did not exit after SIGTERM",
+            ids={"workspace": str(workspace), "pid": pid},
+        )
+
+
+def _busy_refusal(workspace: Path, pid: int, busy: tuple[str, ...], hint: str) -> RuntimeControlRefused:
+    return RuntimeControlRefused(
+        "runtime_busy", "stop",
+        f"The runtime for {workspace} is busy: " + "; ".join(BUSY_TEXT.get(reason, reason) for reason in busy),
+        hint=hint, ids={"workspace": str(workspace), "pid": pid, "busy": list(busy)},
+    )
+
+
+# The process that serves a state and the folder it was started in. A runtime keeps that folder open, so the
+# system gives its inode to no other folder meanwhile.
+SERVED_FOLDER = "served-folder.json"
+
+
+def _folder(workspace: Path) -> list[int]:
+    status = workspace.stat()
+    return [status.st_dev, status.st_ino]
+
+
+def record_served_folder(state: Path, workspace: Path) -> None:
+    """Note which process serves WORKSPACE. Call it once that runtime has answered."""
+    folder = _folder(workspace)
+    with connect_socket(state / "agent.sock", timeout=SOCKET_TIMEOUT_SECONDS) as connection:
+        pid = _peer_pid(connection)
+    draft = state / f"{SERVED_FOLDER}.{os.getpid()}"
+    draft.write_text(json.dumps({"pid": pid, "folder": folder}), encoding="utf-8")
+    draft.replace(state / SERVED_FOLDER)
+
+
+def stop_if_folder_replaced(state: Path, workspace: Path) -> bool:
+    """Stop the runtime of a folder that was deleted and made again at the same path; whether there was one.
+
+    Such a runtime fails every request, ``describe`` too, so `stop` cannot identify it: the record does.
+    """
+    try:
+        served = json.loads((state / SERVED_FOLDER).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return False
+    if served["folder"] == _folder(workspace):
+        return False
+    with connect_socket(state / "agent.sock", timeout=SOCKET_TIMEOUT_SECONDS) as connection:
+        pid = _peer_pid(connection)
+        if pid != served["pid"]:
+            return False
+        if busy := journal_busy(state):
+            raise _busy_refusal(workspace, pid, busy, "This folder was made again while work ran in the old one. "
+                                                      "Wait for the work to finish.")
+        _end(connection, pid, workspace)
+    return True
 
 
 def _age(seconds: float) -> str:
@@ -397,7 +464,7 @@ def run_cli(args: dict, *, home: Path | None = None, out=None) -> int:
         if args.get("as_json"):
             print(json.dumps({"runtimes": [r.payload() for r in found]}), file=out)
         else:
-            print(table(found, now), file=out)
+            print_text(table(found, now), file=out)
         return 0
     force = bool(args.get("force"))
     if args.get("stop_workspace") is not None:
@@ -426,9 +493,9 @@ def run_cli(args: dict, *, home: Path | None = None, out=None) -> int:
         }), file=out)
     else:
         for runtime in stopped:
-            print(f"Stopped {runtime.pid}  {runtime.workspace}", file=out)
+            print_text(f"Stopped {runtime.pid}  {runtime.workspace}", file=out)
         for runtime, refusal in refused:
-            print(f"Kept    {runtime.pid}  {runtime.workspace}  ({refusal.detail})", file=out)
+            print_text(f"Kept    {runtime.pid}  {runtime.workspace}  ({refusal.detail})", file=out)
         if not stopped and not refused:
             print("No runtimes to stop.", file=out)
     if refused and args.get("stop_workspace") is not None:

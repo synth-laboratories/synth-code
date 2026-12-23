@@ -3,12 +3,11 @@
 Implements the backend workspace engine for opening a public problem or proof package
 into an isolated local workspace without credentials or inherited approvals:
 
-1. :func:`open_pinned_public_package` — verifies exact ``result.json`` manifest SHA-256
-   and every listed artifact digest (refusing tampered, missing, or extra files and
-   rejecting symlinks via ``O_NOFOLLOW``) and unpacks into a private ``0o700`` workspace
-   with ``0o600`` metadata.
+1. :func:`open_pinned_public_package` — verifies the pinned listing and every listed
+   digest of an archive or published package (see :mod:`synth_econ_package`) and unpacks
+   into a private ``0o700`` workspace with ``0o600`` metadata.
 2. Two-mode reproduction (:class:`ReproduceMode`):
-   - ``replay`` (:func:`reproduce_replay`): deterministic offline verification via
+   - ``replay`` (:func:`reproduce_replay`): an offline Lean run through
      :class:`IsolatedReplayRunner` with zero inference calls and
      ``replication_eligible = False`` (replay never earns replication credit).
    - ``fresh_discovery`` (:func:`preflight_fresh_discovery` + :class:`ComputeAuthorization`
@@ -27,18 +26,14 @@ into an isolated local workspace without credentials or inherited approvals:
 
 from __future__ import annotations
 
-import errno
 import inspect
 import json
 import math
 import os
 import re
 import shutil
-import stat
-import tarfile
 import tempfile
 import time
-import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -48,30 +43,41 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .synth_econ_archive import FILES as ARCHIVE_FILES
-from .synth_econ_archive import REQUIRED as ARCHIVE_REQUIRED
-from .synth_econ_archive import SCHEMA as ARCHIVE_SCHEMA
+from .synth_econ_package import (
+    MAX_MANIFEST_BYTES,
+    PackageIntegrityError,
+    PublicPackage,
+    atomic_write_mode,
+    extract_bundle_safely,
+    load_package,
+    locate_package,
+    mkdir_private,
+    read_regular_nofollow,
+    validate_rel_path,
+)
 from .synth_econ_project import MAX_ARTIFACT, SHA, EconError, digest, encode
 from .synth_econ_replay import (
-    _PERMITTED,
     IsolatedReplayRunner,
+    LeanCode,
+    NotReplayedError,
+    ReplayOutcome,
     ReplayReceipt,
-    VerifierFn,
-    validate_environment,
+    ReplayVerdict,
 )
 
+from .synth_econ_submission import Contribution
+
 __all__ = [
-    "ARCHIVE_EXTRA_FILES",
     "PREVIEW_SCHEMA",
     "RECIPE_SCHEMA",
     "WORKSPACE_SCHEMA",
     "AuthorizationError",
     "CampaignDenominatorStats",
     "ComputeAuthorization",
+    "CredentialNames",
     "ExperimentRecipe",
     "FreshAttemptRecord",
     "LaunchPreflightDiff",
-    "PackageIntegrityError",
     "PinnedPublicWorkspace",
     "PreflightRefusalError",
     "ReplayReproductionReceipt",
@@ -80,6 +86,7 @@ __all__ = [
     "SubmissionLeakError",
     "SubmissionPreviewResult",
     "build_submission_preview",
+    "load_pinned_workspace",
     "open_pinned_public_package",
     "preflight_fresh_discovery",
     "reproduce_replay",
@@ -90,26 +97,9 @@ __all__ = [
 WORKSPACE_SCHEMA = "synth.econ.reproduce-workspace.v1"
 RECIPE_SCHEMA = "synth.econ.experiment-recipe.v1"
 ATTEMPT_SCHEMA = "synth.econ.fresh-attempt.v1"
-REPLAY_MODE_SCHEMA = "synth.econ.replay-reproduction.v1"
+REPLAY_MODE_SCHEMA = "synth.econ.replay-reproduction.v2"
 PREVIEW_SCHEMA = "synth.econ.submission-preview.v1"
 TRIAL_INPUT_SCHEMA = "synth.econ.fresh-trial-input.v1"
-
-MAX_MANIFEST_BYTES = 256 * 1024
-MAX_BUNDLE_MEMBERS = 64
-MAX_BUNDLE_TOTAL_BYTES = 64 * 1024 * 1024
-
-ARCHIVE_EXTRA_FILES: frozenset[str] = frozenset(
-    {"CITATION.cff", "verification/README.md", "verification/report.json"}
-)
-OPTIONAL_PACKAGE_FILES: frozenset[str] = frozenset(
-    {"example.json", "figure.json", "problem.md", "recipe.json", "experiment.json"}
-)
-ALLOWED_PACKAGE_FILES: frozenset[str] = (
-    frozenset(ARCHIVE_FILES.values()) | ARCHIVE_EXTRA_FILES | OPTIONAL_PACKAGE_FILES
-)
-REQUIRED_PACKAGE_FILES: frozenset[str] = (
-    frozenset(ARCHIVE_FILES[role] for role in ARCHIVE_REQUIRED) | ARCHIVE_EXTRA_FILES
-)
 
 # Files that are NEVER admitted into a fresh_discovery sandbox because they carry
 # prior proofs, prior write-ups, prior grading results, witnesses, hints, or traces.
@@ -155,11 +145,9 @@ _FORBIDDEN_PREVIEW_DIR_PARTS: frozenset[str] = frozenset(
         "blobs",
         ".git",
         "__pycache__",
-        ".ssh",
-        ".aws",
-        ".gnupg",
     }
 )
+# Names a submission never holds. The host names the credential files and folders: `CredentialNames`.
 _FORBIDDEN_PREVIEW_FILENAMES: frozenset[str] = frozenset(
     {
         "pipeline_state.json",
@@ -170,9 +158,6 @@ _FORBIDDEN_PREVIEW_FILENAMES: frozenset[str] = frozenset(
         "origin.json",
         "auth.json",
         "credentials.json",
-        ".env",
-        "id_rsa",
-        "id_ed25519",
     }
 )
 _PREVIEW_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -222,10 +207,6 @@ _DEFAULT_PROCEDURE = (
 )
 
 
-class PackageIntegrityError(EconError):
-    """Raised when a pinned public package fails digest, manifest, layout, or symlink checks."""
-
-
 class PreflightRefusalError(EconError):
     """Raised when a fresh-discovery launch fails preflight compatibility or budget checks."""
 
@@ -256,89 +237,11 @@ class ReproduceMode(StrEnum):
     FRESH_DISCOVERY = "fresh_discovery"
 
 
+REPLAY_LEDGER = "replay_receipts.jsonl"
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _validate_rel_path(rel_path: str) -> str:
-    if type(rel_path) is not str or not rel_path or rel_path.startswith("/") or "\\" in rel_path:
-        raise PackageIntegrityError(f"Unsafe relative package path: {rel_path!r}")
-    parts = Path(rel_path).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise PackageIntegrityError(f"Path traversal refused in package path: {rel_path!r}")
-    return "/".join(parts)
-
-
-def _ensure_no_symlink_components(base: Path, rel_path: str) -> Path:
-    """Walk every component under ``base`` refusing symlinks via ``lstat``."""
-    safe_rel = _validate_rel_path(rel_path)
-    cursor = base
-    for part in Path(safe_rel).parts:
-        cursor = cursor / part
-        try:
-            st = os.lstat(cursor)
-        except FileNotFoundError as exc:
-            raise PackageIntegrityError(f"Missing package entry: {safe_rel}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise PackageIntegrityError(f"Symlink refused inside public package: {safe_rel}")
-    return cursor
-
-
-def _read_regular_nofollow(path: Path, *, limit: int, label: str) -> bytes:
-    """Open and read a regular file with ``O_NOFOLLOW``, rejecting symlinks and oversized files."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError as exc:
-        raise PackageIntegrityError(f"Missing package file: {label}") from exc
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise PackageIntegrityError(f"Symlink refused while reading {label}") from exc
-        raise PackageIntegrityError(f"Unable to read {label}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise PackageIntegrityError(f"Expected regular file for {label}")
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            data = stream.read(limit + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if not 0 < len(data) <= limit:
-        raise PackageIntegrityError(f"Package file {label} is empty or exceeds {limit} bytes")
-    return data
-
-
-def _atomic_write_mode(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Atomically write ``data`` to ``path`` with strict permissions and ``O_NOFOLLOW``."""
-    if path.is_symlink():
-        raise EconError(f"Refusing to overwrite symlink target: {path}")
-    parent = path.parent
-    tmp_path = parent / f".{path.name}.{uuid4().hex}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_path, flags, mode)
-    try:
-        try:
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                written += os.write(fd, view[written:])
-            os.fchmod(fd, mode)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if path.is_symlink():
-            raise EconError(f"Refusing to replace symlink target: {path}")
-        os.replace(tmp_path, path)
-        dir_fd = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _append_private_jsonl(path: Path, lock_path: Path, record: dict[str, Any]) -> None:
@@ -373,123 +276,6 @@ def _append_private_jsonl(path: Path, lock_path: Path, record: dict[str, Any]) -
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-
-
-def _mkdir_private(path: Path) -> None:
-    """Create a directory tree ensuring the created directory has ``0o700`` permissions."""
-    if path.is_symlink():
-        raise PackageIntegrityError(f"Refusing symlink directory: {path}")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
-def _extract_bundle_safely(bundle_path: Path, target_dir: Path) -> Path:
-    """Extract a ``.zip`` or ``.tar*`` bundle into ``target_dir`` refusing symlinks and traversal."""
-    if bundle_path.is_symlink():
-        raise PackageIntegrityError(f"Refusing symlink bundle file: {bundle_path}")
-    raw = _read_regular_nofollow(bundle_path, limit=MAX_BUNDLE_TOTAL_BYTES, label=bundle_path.name)
-    del raw  # Verified regular & bounded without following symlinks.
-
-    suffixes = "".join(bundle_path.suffixes).lower()
-    seen_names: set[str] = set()
-    total_bytes = 0
-
-    if suffixes.endswith(".zip"):
-        with zipfile.ZipFile(bundle_path, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_BUNDLE_MEMBERS:
-                raise PackageIntegrityError("Bundle archive exceeds maximum member count")
-            for info in infos:
-                if info.is_dir():
-                    continue
-                unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode):
-                    raise PackageIntegrityError(f"Symlink member refused in zip bundle: {info.filename}")
-                rel = _validate_rel_path(info.filename)
-                if rel in seen_names:
-                    raise PackageIntegrityError(f"Duplicate bundle entry refused: {rel}")
-                seen_names.add(rel)
-                if info.file_size > MAX_ARTIFACT or total_bytes + info.file_size > MAX_BUNDLE_TOTAL_BYTES:
-                    raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
-                data = zf.read(info)
-                total_bytes += len(data)
-                dest = target_dir / rel
-                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                _atomic_write_mode(dest, data, mode=0o600)
-    elif suffixes.endswith((".tar", ".tar.gz", ".tgz")):
-        with tarfile.open(bundle_path, "r:*") as tf:
-            members = tf.getmembers()
-            if len(members) > MAX_BUNDLE_MEMBERS:
-                raise PackageIntegrityError("Bundle archive exceeds maximum member count")
-            for member in members:
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                    raise PackageIntegrityError(f"Unsafe tar member refused: {member.name}")
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise PackageIntegrityError(f"Non-regular tar member refused: {member.name}")
-                rel = _validate_rel_path(member.name)
-                if rel in seen_names:
-                    raise PackageIntegrityError(f"Duplicate bundle entry refused: {rel}")
-                seen_names.add(rel)
-                if member.size > MAX_ARTIFACT or total_bytes + member.size > MAX_BUNDLE_TOTAL_BYTES:
-                    raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise PackageIntegrityError(f"Unable to read tar member: {rel}")
-                data = extracted.read(MAX_ARTIFACT + 1)
-                if len(data) > MAX_ARTIFACT:
-                    raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
-                total_bytes += len(data)
-                dest = target_dir / rel
-                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                _atomic_write_mode(dest, data, mode=0o600)
-    else:
-        raise PackageIntegrityError(f"Unsupported public package bundle format: {bundle_path.name}")
-
-    return _locate_package_root(target_dir)
-
-
-def _locate_package_root(candidate: Path) -> Path:
-    """Resolve either a direct versioned result dir or an archive preview bundle root."""
-    if candidate.is_symlink():
-        raise PackageIntegrityError(f"Refusing symlink public package path: {candidate}")
-    if not candidate.is_dir():
-        raise PackageIntegrityError(f"Public package path is not a directory: {candidate}")
-
-    direct = candidate / "result.json"
-    if direct.exists() or direct.is_symlink():
-        if direct.is_symlink():
-            raise PackageIntegrityError("Symlink refused for result.json")
-        return candidate
-
-    # Support archive.build() preview trees: <root>/archive/results/<id>/<version>/result.json
-    search_bases = [candidate / "archive" / "results", candidate / "results", candidate]
-    found: list[Path] = []
-    for base in search_bases:
-        if not base.exists() or base.is_symlink() or not base.is_dir():
-            continue
-        for root, dirs, files in os.walk(base, followlinks=False):
-            root_path = Path(root)
-            for dname in list(dirs):
-                if (root_path / dname).is_symlink():
-                    raise PackageIntegrityError(f"Symlink directory refused in package bundle: {dname}")
-            if (
-                "result.json" in files
-                and (root_path / "lean").is_dir()
-                and not (root_path / "lean").is_symlink()
-            ):
-                found.append(root_path)
-        if found:
-            break
-
-    if len(found) == 1:
-        return found[0]
-    if len(found) > 1:
-        raise PackageIntegrityError(
-            "Bundle contains multiple result versions; pass the exact version directory"
-        )
-    raise PackageIntegrityError("Public package does not contain result.json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +373,7 @@ class ExperimentRecipe:
                 raise PackageIntegrityError("Experiment recipe authorized_inputs must be a sequence")
             authorized_inputs: list[str] = []
             for item in raw_inputs:
-                rel = _validate_rel_path(str(item))
+                rel = validate_rel_path(str(item))
                 if rel in _CONTAMINATED_ARCHIVE_FILES or _FORBIDDEN_SANDBOX_TOKEN_RE.search(rel):
                     raise SandboxContaminationError(
                         f"Recipe authorized_inputs may not include contaminated artifact: {rel}"
@@ -659,14 +445,24 @@ class ReplayReproductionReceipt:
     """Receipt for a deterministic offline replay reproduction (never replication-eligible)."""
 
     manifest_sha256: str
-    verdict: str
-    passed: bool
     replay_receipt: ReplayReceipt
     mode: ReproduceMode = ReproduceMode.REPLAY
     inference_calls: int = 0
     replication_eligible: bool = False
     claim_type: str = "verifiable_replay"
     recorded_at: str = field(default_factory=_utc_now)
+
+    @property
+    def verdict(self) -> ReplayVerdict:
+        return self.replay_receipt.verdict
+
+    @property
+    def outcome(self) -> ReplayOutcome:
+        return self.replay_receipt.outcome
+
+    @property
+    def passed(self) -> bool:
+        return self.replay_receipt.passed
 
     def __post_init__(self) -> None:
         if self.mode is not ReproduceMode.REPLAY:
@@ -683,7 +479,8 @@ class ReplayReproductionReceipt:
             "schema": REPLAY_MODE_SCHEMA,
             "mode": self.mode.value,
             "manifest_sha256": self.manifest_sha256,
-            "verdict": self.verdict,
+            "verdict": str(self.verdict),
+            "outcome": str(self.outcome),
             "passed": self.passed,
             "inference_calls": self.inference_calls,
             "replication_eligible": self.replication_eligible,
@@ -691,6 +488,31 @@ class ReplayReproductionReceipt:
             "replay_receipt": self.replay_receipt.to_dict(),
             "recorded_at": self.recorded_at,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedReplay:
+    """What one line of the workspace's replay ledger established."""
+
+    verdict: ReplayVerdict
+    statement: str | None
+    verifier: str
+    sha256: str
+
+    @classmethod
+    def from_line(cls, line: bytes, manifest_sha256: str) -> RecordedReplay:
+        try:
+            record = json.loads(line)
+            receipt = record["replay_receipt"]
+            verdict, statement = ReplayVerdict(receipt["verdict"]), receipt["statement"]
+            verifier, found = receipt["verifier_id"], record["manifest_sha256"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PackageIntegrityError(f"Unreadable {REPLAY_LEDGER}") from exc
+        if found != manifest_sha256:
+            raise PackageIntegrityError(f"{REPLAY_LEDGER} is about another package")
+        if not isinstance(statement, str | None) or not isinstance(verifier, str):
+            raise PackageIntegrityError(f"Unreadable {REPLAY_LEDGER}")
+        return cls(verdict, statement, verifier, digest(line))
 
 
 @dataclass(frozen=True, slots=True)
@@ -920,62 +742,54 @@ class PinnedPublicWorkspace:
     metadata_path: Path
     attempts_path: Path
     manifest_sha256: str
-    manifest: dict[str, Any]
-    artifact_digests: dict[str, str]
-    recipe: ExperimentRecipe
+    package: PublicPackage
+    # A published package declares no recipe for a fresh attempt.
+    declared_recipe: ExperimentRecipe | None
     credentials_required: bool = False
     offline_readable: bool = True
     inherited_approvals: tuple[str, ...] = ()
 
+    @property
+    def artifact_digests(self) -> dict[str, str]:
+        return self.package.digests
+
+    @property
+    def recipe(self) -> ExperimentRecipe:
+        if self.declared_recipe is None:
+            raise PreflightRefusalError("This package declares no recipe for a fresh attempt")
+        return self.declared_recipe
+
     def read_artifact(self, rel_path: str) -> bytes:
-        """Read a verified artifact from the immutable original package snapshot via ``O_NOFOLLOW``."""
-        safe_rel = _validate_rel_path(rel_path)
-        if safe_rel == "result.json":
-            expected_sha = self.manifest_sha256
-            limit = MAX_MANIFEST_BYTES
-        else:
-            if safe_rel not in self.artifact_digests:
-                raise PackageIntegrityError(f"Unknown package artifact: {safe_rel}")
-            expected_sha = self.artifact_digests[safe_rel]
-            limit = MAX_ARTIFACT
-        target = _ensure_no_symlink_components(self.package_dir, safe_rel)
-        data = _read_regular_nofollow(target, limit=limit, label=safe_rel)
-        if digest(data) != expected_sha:
-            raise PackageIntegrityError(f"Original package artifact tampered: {safe_rel}")
-        return data
+        """The verified bytes of one package file, checked again on disk."""
+        name = validate_rel_path(rel_path)
+        if name != self.package.layout.listing and name not in self.package.artifacts:
+            raise PackageIntegrityError(f"Unknown package artifact: {name}")
+        self.verify_original_unchanged()
+        if name == self.package.layout.listing:
+            return self.package.listing
+        return self.package.artifacts[name]
 
     def read_text(self, rel_path: str) -> str:
         return self.read_artifact(rel_path).decode("utf-8")
 
     def verify_original_unchanged(self) -> bool:
-        """Verify every original package file on disk matches its pinned SHA-256 byte-for-byte."""
-        if self.package_dir.is_symlink() or not self.package_dir.is_dir():
-            raise PackageIntegrityError("Original package directory is missing or symlinked")
-        expected_files = set(self.artifact_digests) | {"result.json"}
-        seen_files: set[str] = set()
-        for walk_root, dirs, files in os.walk(self.package_dir, followlinks=False):
-            root_path = Path(walk_root)
-            rel_root = root_path.relative_to(self.package_dir)
-            for dname in dirs:
-                if (root_path / dname).is_symlink():
-                    raise PackageIntegrityError(f"Symlink directory detected in package: {dname}")
-            for fname in files:
-                fpath = root_path / fname
-                rel = (rel_root / fname).as_posix() if rel_root != Path(".") else fname
-                if fpath.is_symlink():
-                    raise PackageIntegrityError(f"Symlink file detected in package: {rel}")
-                seen_files.add(rel)
-        if seen_files != expected_files:
-            extra = sorted(seen_files - expected_files)
-            missing = sorted(expected_files - seen_files)
-            raise PackageIntegrityError(
-                f"Original package file set altered (extra={extra}, missing={missing})"
-            )
-        # Re-read and check every digest via O_NOFOLLOW.
-        self.read_artifact("result.json")
-        for rel in sorted(self.artifact_digests):
-            self.read_artifact(rel)
+        """Verify every original package file on disk still matches the pinned listing."""
+        load_package(
+            self.package_dir,
+            self.package.layout,
+            expected_manifest_sha256=self.manifest_sha256,
+        )
         return True
+
+    def latest_judgement(self) -> RecordedReplay | None:
+        """The last replay here in which Lean judged the proof. The package cannot change."""
+        path = self.root / REPLAY_LEDGER
+        if not path.exists():
+            return None
+        raw = read_regular_nofollow(path, limit=MAX_ARTIFACT, label=REPLAY_LEDGER)
+        replays = [RecordedReplay.from_line(line, self.manifest_sha256) for line in raw.splitlines()]
+        judged = [item for item in replays if item.verdict is not ReplayVerdict.NOT_REPLAYED]
+        return judged[-1] if judged else None
 
     def load_attempts(self) -> tuple[FreshAttemptRecord, ...]:
         """Read all recorded fresh-discovery attempts from ``attempts.jsonl``."""
@@ -983,7 +797,7 @@ class PinnedPublicWorkspace:
             return ()
         if self.attempts_path.is_symlink():
             raise EconError("Refusing symlinked attempts.jsonl")
-        raw = _read_regular_nofollow(
+        raw = read_regular_nofollow(
             self.attempts_path,
             limit=MAX_ARTIFACT,
             label="attempts.jsonl",
@@ -1012,107 +826,41 @@ class PinnedPublicWorkspace:
         )
 
 
-def _verify_and_load_package_bytes(
-    package_dir: Path,
-    *,
-    expected_manifest_sha256: str,
-) -> tuple[bytes, dict[str, Any], dict[str, bytes]]:
-    """Verify exact manifest SHA-256, exact file tree, and every artifact SHA-256 via O_NOFOLLOW."""
-    if type(expected_manifest_sha256) is not str or not SHA.fullmatch(expected_manifest_sha256):
-        raise PackageIntegrityError("Expected a 64-character lowercase hex manifest SHA-256")
-    if package_dir.is_symlink() or not package_dir.is_dir():
-        raise PackageIntegrityError(f"Package source must be a real directory: {package_dir}")
-
-    manifest_path = _ensure_no_symlink_components(package_dir, "result.json")
-    manifest_bytes = _read_regular_nofollow(
-        manifest_path,
-        limit=MAX_MANIFEST_BYTES,
-        label="result.json",
+def _declared_recipe(package: PublicPackage, manifest_sha256: str) -> ExperimentRecipe | None:
+    if package.archive_manifest is None:
+        return None
+    return ExperimentRecipe.from_manifest(
+        package.archive_manifest, manifest_sha256, package.artifacts
     )
-    actual_manifest_sha = digest(manifest_bytes)
-    if actual_manifest_sha != expected_manifest_sha256:
-        raise PackageIntegrityError(
-            f"Manifest SHA-256 mismatch: expected {expected_manifest_sha256}, got {actual_manifest_sha}"
-        )
 
+
+def load_pinned_workspace(root: Path) -> PinnedPublicWorkspace:
+    """Reopen a workspace that :func:`open_pinned_public_package` wrote."""
+    raw = read_regular_nofollow(
+        root / "workspace.json", limit=MAX_MANIFEST_BYTES, label="workspace.json"
+    )
     try:
-        manifest = json.loads(manifest_bytes)
-    except json.JSONDecodeError as exc:
-        raise PackageIntegrityError(f"Invalid result.json manifest: {exc}") from exc
-
-    if type(manifest) is not dict or manifest.get("schema") != ARCHIVE_SCHEMA:
-        raise PackageIntegrityError("Unsupported or invalid public package schema in result.json")
-
-    artifacts = manifest.get("artifacts")
-    if type(artifacts) is not dict or not artifacts:
-        raise PackageIntegrityError("Manifest result.json must declare a non-empty artifacts map")
-
-    normalized_artifacts: dict[str, str] = {}
-    for raw_name, raw_sha in artifacts.items():
-        rel = _validate_rel_path(str(raw_name))
-        if rel not in ALLOWED_PACKAGE_FILES:
-            raise PackageIntegrityError(f"Unallowlisted artifact in public package manifest: {rel}")
-        if type(raw_sha) is not str or not SHA.fullmatch(raw_sha):
-            raise PackageIntegrityError(f"Invalid SHA-256 entry for artifact {rel}")
-        normalized_artifacts[rel] = raw_sha
-
-    missing_required = sorted(REQUIRED_PACKAGE_FILES - normalized_artifacts.keys())
-    if missing_required:
-        raise PackageIntegrityError(
-            f"Public package manifest missing required artifacts: {', '.join(missing_required)}"
-        )
-
-    expected_files = set(normalized_artifacts) | {"result.json"}
-    expected_dirs: set[str] = set()
-    for rel in normalized_artifacts:
-        parent = Path(rel).parent
-        while parent != Path("."):
-            expected_dirs.add(parent.as_posix())
-            parent = parent.parent
-
-    seen_files: set[str] = set()
-    seen_dirs: set[str] = set()
-    for walk_root, dirs, files in os.walk(package_dir, followlinks=False):
-        root_path = Path(walk_root)
-        rel_root = root_path.relative_to(package_dir)
-        for dname in list(dirs):
-            dpath = root_path / dname
-            rel_dir = (rel_root / dname).as_posix() if rel_root != Path(".") else dname
-            if dpath.is_symlink():
-                raise PackageIntegrityError(f"Symlink directory refused in public package: {rel_dir}")
-            if rel_dir not in expected_dirs:
-                raise PackageIntegrityError(f"Unexpected directory in public package: {rel_dir}")
-            seen_dirs.add(rel_dir)
-        for fname in sorted(files):
-            fpath = root_path / fname
-            rel_file = (rel_root / fname).as_posix() if rel_root != Path(".") else fname
-            if fpath.is_symlink():
-                raise PackageIntegrityError(f"Symlink file refused in public package: {rel_file}")
-            if rel_file not in expected_files:
-                raise PackageIntegrityError(f"Unexpected extra file in public package: {rel_file}")
-            seen_files.add(rel_file)
-
-    missing_files = sorted(expected_files - seen_files)
-    if missing_files:
-        raise PackageIntegrityError(
-            f"Missing artifacts in public package directory: {', '.join(missing_files)}"
-        )
-
-    loaded_bytes: dict[str, bytes] = {}
-    for rel, expected_sha in sorted(normalized_artifacts.items()):
-        target = _ensure_no_symlink_components(package_dir, rel)
-        raw = _read_regular_nofollow(target, limit=MAX_ARTIFACT, label=rel)
-        actual_sha = digest(raw)
-        if actual_sha != expected_sha:
-            raise PackageIntegrityError(
-                f"Tampered artifact digest mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
-            )
-        loaded_bytes[rel] = raw
-
-    # Validate pinned Lean environment manifest inside the package.
-    validate_environment(json.loads(loaded_bytes["lean/environment.json"]))
-
-    return manifest_bytes, manifest, loaded_bytes
+        metadata = json.loads(raw)
+    except ValueError as exc:
+        raise PackageIntegrityError(f"Invalid workspace.json metadata: {exc}") from exc
+    if not isinstance(metadata, dict) or metadata.get("schema") != WORKSPACE_SCHEMA:
+        raise PackageIntegrityError("Unsupported or invalid reproduce workspace metadata schema")
+    manifest_sha = metadata.get("manifest_sha256")
+    if not isinstance(manifest_sha, str) or not SHA.fullmatch(manifest_sha):
+        raise PackageIntegrityError("Invalid manifest_sha256 in workspace.json")
+    package_dir, layout = locate_package(root / "package")
+    package = load_package(package_dir, layout, expected_manifest_sha256=manifest_sha)
+    if metadata.get("artifact_digests") != package.digests:
+        raise PackageIntegrityError("Workspace artifact digests differ from its package")
+    return PinnedPublicWorkspace(
+        root=root,
+        package_dir=package_dir,
+        metadata_path=root / "workspace.json",
+        attempts_path=root / "attempts.jsonl",
+        manifest_sha256=manifest_sha,
+        package=package,
+        declared_recipe=_declared_recipe(package, manifest_sha),
+    )
 
 
 def open_pinned_public_package(
@@ -1124,7 +872,7 @@ def open_pinned_public_package(
     """Verify and unpack a digest-pinned public package into a fresh isolated private workspace.
 
     Guarantees:
-    - Exact ``result.json`` SHA-256 and every listed artifact SHA-256 verified before unpack.
+    - Exact listing SHA-256 and every listed artifact SHA-256 verified before unpack.
     - Refuses tampered, missing, or unexpected extra files and rejects all symlinks via ``O_NOFOLLOW``.
     - Requires zero credentials, performs zero network calls, and imports zero local approvals.
     - Creates private ``0o700`` workspace directories, ``0o600`` workspace metadata, and
@@ -1142,11 +890,11 @@ def open_pinned_public_package(
     if type(expected_manifest_sha256) is not str or not SHA.fullmatch(expected_manifest_sha256):
         raise PackageIntegrityError("Expected a 64-character lowercase hex expected_manifest_sha256")
 
-    _mkdir_private(ws_root)
+    mkdir_private(ws_root)
     destination = ws_root / f"package-{expected_manifest_sha256[:24]}"
     if destination.exists() or destination.is_symlink():
         raise PackageIntegrityError(
-            f"Isolated workspace already exists for digest {expected_manifest_sha256[:12]}"
+            f"This package is open already: {destination}"
         )
 
     with tempfile.TemporaryDirectory(dir=ws_root, prefix=".econ-open-") as staging_tmp:
@@ -1155,52 +903,47 @@ def open_pinned_public_package(
 
         if source_path.is_file():
             extracted_root = staging_root / "bundle"
-            _mkdir_private(extracted_root)
-            package_source = _extract_bundle_safely(source_path, extracted_root)
+            mkdir_private(extracted_root)
+            extract_bundle_safely(source_path, extracted_root)
+            package_source, layout = locate_package(extracted_root)
         else:
-            package_source = _locate_package_root(source_path)
+            package_source, layout = locate_package(source_path)
 
-        manifest_bytes, manifest, artifact_bytes = _verify_and_load_package_bytes(
-            package_source,
-            expected_manifest_sha256=expected_manifest_sha256,
+        package = load_package(
+            package_source, layout, expected_manifest_sha256=expected_manifest_sha256
         )
-        recipe = ExperimentRecipe.from_manifest(
-            manifest,
-            expected_manifest_sha256,
-            artifact_bytes,
-        )
+        recipe = _declared_recipe(package, expected_manifest_sha256)
 
         staged_ws = staging_root / "workspace"
-        _mkdir_private(staged_ws)
+        mkdir_private(staged_ws)
         package_dir = staged_ws / "package"
-        _mkdir_private(package_dir)
-        _mkdir_private(staged_ws / "attempts")
-        _mkdir_private(staged_ws / "submission_previews")
+        mkdir_private(package_dir)
+        mkdir_private(staged_ws / "attempts")
+        mkdir_private(staged_ws / "submission_previews")
 
-        _atomic_write_mode(package_dir / "result.json", manifest_bytes, mode=0o400)
-        for rel, raw in sorted(artifact_bytes.items()):
+        atomic_write_mode(package_dir / layout.listing, package.listing, mode=0o400)
+        for rel, raw in sorted(package.artifacts.items()):
             dest_file = package_dir / rel
             dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(dest_file.parent, 0o700)
-            _atomic_write_mode(dest_file, raw, mode=0o400)
+            atomic_write_mode(dest_file, raw, mode=0o400)
 
-        artifact_digests = {rel: digest(raw) for rel, raw in sorted(artifact_bytes.items())}
         metadata = {
             "schema": WORKSPACE_SCHEMA,
             "manifest_sha256": expected_manifest_sha256,
-            "problem_id": manifest.get("id"),
-            "title": manifest.get("title"),
-            "version": manifest.get("version"),
+            "problem_id": package.problem_id,
+            "title": package.title,
+            "version": package.version,
             "opened_at": _utc_now(),
             "credentials_required": False,
             "offline_readable": True,
             "inherited_approvals": [],
             "publication_approved": False,
             "compute_authorized": False,
-            "artifact_digests": artifact_digests,
-            "recipe": recipe.to_dict(),
+            "artifact_digests": package.digests,
+            "recipe": None if recipe is None else recipe.to_dict(),
         }
-        _atomic_write_mode(staged_ws / "workspace.json", encode(metadata), mode=0o600)
+        atomic_write_mode(staged_ws / "workspace.json", encode(metadata), mode=0o600)
 
         if destination.exists() or destination.is_symlink():
             raise PackageIntegrityError("Workspace destination claimed during unpack")
@@ -1213,9 +956,8 @@ def open_pinned_public_package(
         metadata_path=destination / "workspace.json",
         attempts_path=destination / "attempts.jsonl",
         manifest_sha256=expected_manifest_sha256,
-        manifest=manifest,
-        artifact_digests=artifact_digests,
-        recipe=recipe,
+        package=package,
+        declared_recipe=recipe,
         credentials_required=False,
         offline_readable=True,
         inherited_approvals=(),
@@ -1223,63 +965,27 @@ def open_pinned_public_package(
 
 
 def reproduce_replay(
-    workspace: PinnedPublicWorkspace,
-    *,
-    verifier: VerifierFn | None = None,
-    theorem_names: Sequence[str] = ("resolution",),
-    permitted_axioms: Sequence[str] = tuple(_PERMITTED),
+    workspace: PinnedPublicWorkspace, *, runner: IsolatedReplayRunner
 ) -> ReplayReproductionReceipt:
-    """Run deterministic offline replay verification with zero inference calls.
+    """Run the package's proof through Lean, with zero inference calls.
 
-    Replay checks recorded outputs via :class:`IsolatedReplayRunner` (including mandatory
-    positive and negative controls) and ALWAYS marks ``replication_eligible = False`` and
-    ``claim_type = "verifiable_replay"``.
+    A replay is never eligible for replication credit, whatever Lean finds.
     """
     workspace.verify_original_unchanged()
-
-    runner = IsolatedReplayRunner(
-        verifier=verifier,
-        theorem_names=theorem_names,
-        permitted_axioms=permitted_axioms,
-    )
-
-    standard_allowed = set(ARCHIVE_FILES.values()) | ARCHIVE_EXTRA_FILES
-    if set(workspace.artifact_digests).issubset(standard_allowed):
-        replay_receipt = runner.verify_archive(
-            workspace.package_dir,
-            manifest_sha256=workspace.manifest_sha256,
-        )
-    else:
-        model_bytes = workspace.read_artifact("lean/Model.lean")
-        target_bytes = workspace.read_artifact("lean/Challenge.lean")
-        solution_bytes = workspace.read_artifact("lean/Solution.lean")
-        environment = validate_environment(
-            json.loads(workspace.read_artifact("lean/environment.json"))
-        )
-        with tempfile.TemporaryDirectory(dir=workspace.root, prefix=".replay-stage-") as scratch:
-            os.chmod(scratch, 0o700)
-            replay_receipt = runner._stage_and_verify(
-                staging_parent=Path(scratch),
-                model_bytes=model_bytes,
-                target_bytes=target_bytes,
-                solution_bytes=solution_bytes,
-                environment=environment,
-                compile_only=False,
-                archive_manifest_sha256=workspace.manifest_sha256,
-            )
-
+    sources = workspace.package.lean_sources()
+    if sources is None:
+        raise NotReplayedError(LeanCode.NO_PROOF, "the package has no lean/Solution.lean")
     receipt = ReplayReproductionReceipt(
         manifest_sha256=workspace.manifest_sha256,
-        verdict=replay_receipt.verdict,
-        passed=replay_receipt.passed,
-        replay_receipt=replay_receipt,
-        mode=ReproduceMode.REPLAY,
-        inference_calls=0,
-        replication_eligible=False,
-        claim_type="verifiable_replay",
+        replay_receipt=runner.verify(
+            sources,
+            staging_parent=workspace.root,
+            declared_environment=workspace.package.declared_environment(),
+            archive_manifest_sha256=workspace.manifest_sha256,
+        ),
     )
     _append_private_jsonl(
-        workspace.root / "replay_receipts.jsonl",
+        workspace.root / REPLAY_LEDGER,
         workspace.root / ".replay.lock",
         receipt.to_dict(),
     )
@@ -1431,7 +1137,7 @@ def _verify_clean_sandbox(sandbox_dir: Path, workspace: PinnedPublicWorkspace) -
             ):
                 raise SandboxContaminationError(f"Contaminated file in fresh sandbox: {rel_file}")
 
-            content = _read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file).decode(
+            content = read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file).decode(
                 "utf-8", errors="replace"
             )
             if fname.endswith(".lean"):
@@ -1453,13 +1159,13 @@ def _stage_clean_sandbox(
     attempt_id: str,
 ) -> None:
     """Populate a strictly clean question-only sandbox directory."""
-    _mkdir_private(sandbox_dir)
+    mkdir_private(sandbox_dir)
     inputs_dir = sandbox_dir / "inputs"
-    _mkdir_private(inputs_dir)
+    mkdir_private(inputs_dir)
 
     staged_inputs: list[str] = []
     for rel in workspace.recipe.authorized_inputs:
-        safe_rel = _validate_rel_path(rel)
+        safe_rel = validate_rel_path(rel)
         if safe_rel in _CONTAMINATED_ARCHIVE_FILES or _FORBIDDEN_SANDBOX_TOKEN_RE.search(safe_rel):
             raise SandboxContaminationError(
                 f"Refusing to stage contaminated artifact into fresh sandbox: {safe_rel}"
@@ -1468,7 +1174,7 @@ def _stage_clean_sandbox(
         dest = inputs_dir / safe_rel
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(dest.parent, 0o700)
-        _atomic_write_mode(dest, raw, mode=0o600)
+        atomic_write_mode(dest, raw, mode=0o600)
         staged_inputs.append(f"inputs/{safe_rel}")
 
     question_payload = {
@@ -1476,15 +1182,15 @@ def _stage_clean_sandbox(
         "attempt_id": attempt_id,
         "source_manifest_sha256": workspace.manifest_sha256,
         "recipe_sha256": workspace.recipe.recipe_sha256,
-        "problem_id": workspace.manifest.get("id"),
-        "title": workspace.manifest.get("title"),
-        "field": workspace.manifest.get("field"),
+        "problem_id": workspace.package.problem_id,
+        "title": workspace.package.title,
+        "field": (workspace.package.archive_manifest or {}).get("field"),
         "question": workspace.recipe.question,
         "procedure": workspace.recipe.procedure,
         "model_snapshot": workspace.recipe.model_snapshot,
         "authorized_inputs": staged_inputs,
     }
-    _atomic_write_mode(sandbox_dir / "question.json", encode(question_payload), mode=0o600)
+    atomic_write_mode(sandbox_dir / "question.json", encode(question_payload), mode=0o600)
 
     # Verify zero contamination BEFORE any runner executes.
     _verify_clean_sandbox(sandbox_dir, workspace)
@@ -1592,8 +1298,8 @@ def run_fresh_discovery(
     attempt_dir = workspace.root / "attempts" / attempt_id
     sandbox_dir = attempt_dir / "sandbox"
     output_dir = attempt_dir / "output"
-    _mkdir_private(attempt_dir)
-    _mkdir_private(output_dir)
+    mkdir_private(attempt_dir)
+    mkdir_private(output_dir)
 
     try:
         _stage_clean_sandbox(sandbox_dir, workspace, attempt_id)
@@ -1624,7 +1330,7 @@ def run_fresh_discovery(
         if len(output_bytes) > MAX_ARTIFACT:
             raise EconError("Fresh discovery output exceeds 16 MiB limit")
         output_sha256 = digest(output_bytes)
-        _atomic_write_mode(output_dir / "result_output.txt", output_bytes, mode=0o600)
+        atomic_write_mode(output_dir / "result_output.txt", output_bytes, mode=0o600)
 
     total_attempts = len(prior_attempts) + 1
     fresh_successes = sum(1 for item in prior_attempts if item.succeeded) + (1 if succeeded else 0)
@@ -1681,7 +1387,7 @@ def _collect_workspace_rune_canaries(workspace: PinnedPublicWorkspace) -> list[s
             if fpath.is_symlink() or not fpath.is_file():
                 continue
             try:
-                text = _read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=fname).decode(
+                text = read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=fname).decode(
                     "utf-8", errors="replace"
                 )
             except EconError:
@@ -1704,9 +1410,18 @@ def _collect_workspace_rune_canaries(workspace: PinnedPublicWorkspace) -> list[s
     return list(dict.fromkeys(canaries))
 
 
+@dataclass(frozen=True, slots=True)
+class CredentialNames:
+    """The host's rules for the names of credential files and folders. This package runs without the host."""
+
+    file: Callable[[str], bool]
+    directory: Callable[[Path], bool]
+
+
 def scan_submission_preview(
     preview_dir: Path,
     *,
+    credentials: CredentialNames,
     private_canaries: Sequence[str] = (),
 ) -> list[str]:
     """Scan a staged submission preview directory for transcripts, secrets, witnesses, and host paths."""
@@ -1726,7 +1441,7 @@ def scan_submission_preview(
                 violations.append(f"symlink_dir:{rel_dir}")
                 dirs.remove(dname)
                 continue
-            if dname in _FORBIDDEN_PREVIEW_DIR_PARTS:
+            if dname in _FORBIDDEN_PREVIEW_DIR_PARTS or credentials.directory(Path(rel_dir)):
                 violations.append(f"forbidden_private_dir:{rel_dir}")
         for fname in sorted(files):
             fpath = root_path / fname
@@ -1735,11 +1450,13 @@ def scan_submission_preview(
                 violations.append(f"symlink_file:{rel_file}")
                 continue
             parts = Path(rel_file).parts
-            if fname in _FORBIDDEN_PREVIEW_FILENAMES or any(
-                part in _FORBIDDEN_PREVIEW_DIR_PARTS for part in parts
+            if (
+                fname in _FORBIDDEN_PREVIEW_FILENAMES
+                or any(part in _FORBIDDEN_PREVIEW_DIR_PARTS for part in parts)
+                or credentials.file(rel_file)
             ):
                 violations.append(f"forbidden_private_file:{rel_file}")
-            raw_bytes = _read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file)
+            raw_bytes = read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file)
             text = raw_bytes.decode("utf-8", errors="replace")
             for rule_name, pattern in _PREVIEW_SECRET_PATTERNS:
                 if pattern.search(text):
@@ -1775,7 +1492,9 @@ def _normalize_ai_roles(ai_roles: Sequence[str] | Mapping[str, str]) -> tuple[st
 def build_submission_preview(
     workspace: PinnedPublicWorkspace,
     *,
+    credentials: CredentialNames,
     contributor: str,
+    contribution: Contribution,
     ai_roles: Sequence[str] | Mapping[str, str],
     sharing_consent: bool,
     confidential: bool = True,
@@ -1806,12 +1525,12 @@ def build_submission_preview(
     created_at = _utc_now()
 
     previews_parent = workspace.root / "submission_previews"
-    _mkdir_private(previews_parent)
+    mkdir_private(previews_parent)
     if output_dir is not None:
         dest_dir = Path(output_dir)
         if dest_dir.is_symlink() or dest_dir.exists():
             raise EconError("Submission preview output_dir must be a new non-symlink path")
-        _mkdir_private(dest_dir.parent)
+        mkdir_private(dest_dir.parent)
         stage_parent = dest_dir.parent
     else:
         dest_dir = previews_parent / preview_id
@@ -1821,7 +1540,7 @@ def build_submission_preview(
 
     with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".econ-preview-") as staging_tmp:
         staged_root = Path(staging_tmp) / "bundle"
-        _mkdir_private(staged_root)
+        mkdir_private(staged_root)
 
         included_files: dict[str, str] = {}
 
@@ -1844,11 +1563,11 @@ def build_submission_preview(
                     target_rel = f"attempts/{attempt.attempt_id}/{sub_rel}"
                     if fpath.is_symlink():
                         raise SubmissionLeakError([f"symlink_file:{target_rel}"])
-                    raw = _read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=target_rel)
+                    raw = read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=target_rel)
                     dest_file = staged_root / target_rel
                     dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     os.chmod(dest_file.parent, 0o700)
-                    _atomic_write_mode(dest_file, raw, mode=0o600)
+                    atomic_write_mode(dest_file, raw, mode=0o600)
                     included_files[target_rel] = digest(raw)
 
         # Stage any optional workspace submission_staging directory files.
@@ -1864,30 +1583,30 @@ def build_submission_preview(
                     rel_dir = (rel_wroot / dname).as_posix() if rel_wroot != Path(".") else dname
                     if dpath.is_symlink():
                         raise SubmissionLeakError([f"symlink_dir:{rel_dir}"])
-                    if dname in _FORBIDDEN_PREVIEW_DIR_PARTS:
+                    if dname in _FORBIDDEN_PREVIEW_DIR_PARTS or credentials.directory(Path(rel_dir)):
                         raise SubmissionLeakError([f"forbidden_private_dir:{rel_dir}"])
                 for fname in sorted(files):
                     fpath = wroot / fname
                     rel_file = (rel_wroot / fname).as_posix() if rel_wroot != Path(".") else fname
                     if fpath.is_symlink():
                         raise SubmissionLeakError([f"symlink_file:{rel_file}"])
-                    raw = _read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file)
+                    raw = read_regular_nofollow(fpath, limit=MAX_ARTIFACT, label=rel_file)
                     dest_file = staged_root / "artifacts" / rel_file
                     dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     os.chmod(dest_file.parent, 0o700)
-                    _atomic_write_mode(dest_file, raw, mode=0o600)
+                    atomic_write_mode(dest_file, raw, mode=0o600)
                     included_files[f"artifacts/{rel_file}"] = digest(raw)
 
         # Stage explicit extra files passed by the contributor.
         if extra_files:
             for raw_rel, value in sorted(extra_files.items()):
-                rel = _validate_rel_path(str(raw_rel))
+                rel = validate_rel_path(str(raw_rel))
                 if rel in {"submission_preview.json", "ATTRIBUTION.md"}:
                     raise EconError(f"Reserved preview filename cannot be overridden: {rel}")
                 if isinstance(value, Path):
                     if value.is_symlink():
                         raise SubmissionLeakError([f"symlink_file:{rel}"])
-                    raw = _read_regular_nofollow(value, limit=MAX_ARTIFACT, label=rel)
+                    raw = read_regular_nofollow(value, limit=MAX_ARTIFACT, label=rel)
                 elif isinstance(value, bytes):
                     raw = value
                 elif isinstance(value, str):
@@ -1899,12 +1618,14 @@ def build_submission_preview(
                 dest_file = staged_root / rel
                 dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.chmod(dest_file.parent, 0o700)
-                _atomic_write_mode(dest_file, raw, mode=0o600)
+                atomic_write_mode(dest_file, raw, mode=0o600)
                 included_files[rel] = digest(raw)
 
         attribution_md = (
             f"# Local Submission Preview ({preview_id})\n\n"
             f"- Contributor: {contributor.strip()}\n"
+            f"- Contribution: {contribution.kind}\n"
+            f"- Claim: {' '.join(contribution.claim.split())}\n"
             f"- AI Roles: {', '.join(normalized_roles)}\n"
             f"- Scope: {scope}\n"
             f"- Confidential: {str(confidential).lower()}\n"
@@ -1914,15 +1635,17 @@ def build_submission_preview(
             f"- Fresh Attempts: {stats.fresh_successes}/{stats.total_attempts} "
             f"(failures preserved in denominator: {stats.fresh_failures})\n"
         ).encode()
-        _atomic_write_mode(staged_root / "ATTRIBUTION.md", attribution_md, mode=0o600)
+        atomic_write_mode(staged_root / "ATTRIBUTION.md", attribution_md, mode=0o600)
         included_files["ATTRIBUTION.md"] = digest(attribution_md)
 
         manifest_payload = {
             "schema": PREVIEW_SCHEMA,
             "preview_id": preview_id,
             "source_manifest_sha256": workspace.manifest_sha256,
-            "problem_id": workspace.manifest.get("id"),
-            "title": workspace.manifest.get("title"),
+            "problem_id": workspace.package.problem_id,
+            "title": workspace.package.title,
+            "version": workspace.package.version,
+            "contribution": contribution.to_dict(),
             "attribution": {
                 "contributor": contributor.strip(),
                 "ai_roles": list(normalized_roles),
@@ -1950,10 +1673,10 @@ def build_submission_preview(
             "created_at": created_at,
         }
         manifest_bytes = encode(manifest_payload)
-        _atomic_write_mode(staged_root / "submission_preview.json", manifest_bytes, mode=0o600)
+        atomic_write_mode(staged_root / "submission_preview.json", manifest_bytes, mode=0o600)
 
         # Fail-closed leak scan over the entire staged preview bundle before publishing locally.
-        violations = scan_submission_preview(staged_root, private_canaries=private_canaries)
+        violations = scan_submission_preview(staged_root, credentials=credentials, private_canaries=private_canaries)
         if violations:
             raise SubmissionLeakError(violations)
 

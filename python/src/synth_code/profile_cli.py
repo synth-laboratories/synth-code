@@ -198,7 +198,8 @@ def _validate_profile_dir(directory: Path, *, create: bool, stage: str) -> Path:
 
 
 def _read_regular_bytes(path: Path, *, missing_code: str, stage: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # Without O_NONBLOCK, opening a named pipe waits for a writer.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except FileNotFoundError as error:

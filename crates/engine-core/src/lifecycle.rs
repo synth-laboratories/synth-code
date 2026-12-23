@@ -113,12 +113,15 @@ transition_table! {
         "queued", "withdraw" => "withdrawn";
         "queued", "not_deliver" => "not_delivered";
         "queued", "quarantine" => "quarantined";
+        "admitted", "requeue" => "queued";
     }
     Effect => "effect" {
         "proposed", "approve" => "approved";
         "proposed", "deny" => "denied";
         "approved", "deny" => "denied";
         "claimed", "deny" => "denied";
+        "proposed", "defer" => "deferred";
+        "proposed", "supersede" => "superseded";
         "approved", "claim" => "claimed";
         "claimed", "reclaim" => "claimed";
         "claimed", "dispatch" => "dispatching";

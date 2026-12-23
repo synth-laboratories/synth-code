@@ -15,14 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) const SCHEMA: &str = "
+/// Install the control table. SQLite cannot bind parameters in DDL, so the CHECK renders the
+/// typed phases.
+pub(crate) fn initialize(tx: &Transaction) -> Result<()> {
+    let (active, paused, removed) = (Phase::Active.as_str(), Phase::Paused.as_str(), Phase::Removed.as_str());
+    Ok(tx.execute_batch(&format!("
     CREATE TABLE IF NOT EXISTS monitor_control_operations(
         run TEXT NOT NULL REFERENCES runs(run),
         operation TEXT NOT NULL,
         subscription_id TEXT NOT NULL,
         monitor_id TEXT NOT NULL,
         panel_monitor_id TEXT,
-        phase TEXT NOT NULL CHECK(phase IN ('active','paused','removed')),
+        phase TEXT NOT NULL CHECK(phase IN ('{active}','{paused}','{removed}')),
         seq INTEGER NOT NULL,
         receipt TEXT NOT NULL,
         PRIMARY KEY(run,operation)
@@ -30,7 +34,8 @@ pub(crate) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS monitor_control_subscription
         ON monitor_control_operations(run,subscription_id,seq DESC);
     CREATE INDEX IF NOT EXISTS monitor_control_monitor
-        ON monitor_control_operations(run,monitor_id,seq DESC);";
+        ON monitor_control_operations(run,monitor_id,seq DESC);"))?)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +76,7 @@ enum Phase {
 }
 
 impl Phase {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Paused => "paused",
@@ -219,11 +224,11 @@ pub(crate) fn monitor_claimed(
 ) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM monitor_control_operations op
-         WHERE op.run=?1 AND op.phase<>'removed'
+         WHERE op.run=?1 AND op.phase<>?4
            AND (op.monitor_id IN (?2,?3) OR op.panel_monitor_id IN (?2,?3))
            AND op.seq=(SELECT MAX(newest.seq) FROM monitor_control_operations newest
                        WHERE newest.run=op.run AND newest.subscription_id=op.subscription_id))",
-        params![run, monitor, other],
+        params![run, monitor, other, Phase::Removed.as_str()],
         |row| row.get(0),
     )?)
 }

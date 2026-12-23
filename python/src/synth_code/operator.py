@@ -9,27 +9,35 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import approvals
+from .approval_marks import visible
 from .edition import Feature, require_feature
+from .labels import code_label
 from .session import edit, message, revise
 from .skills import action
+from .terminal_output import json_text
 
 
 def preview(client, identity):
     return format_preview(client.send("preview", effect=identity))
 
 
+def _lines(text: str) -> list[str]:
+    """Lines by newline only: a carriage return stays inside its line, where it is marked."""
+    return text.removesuffix("\n").split("\n")
+
+
 def format_preview(data):
     before = data["before_content"]
     if before is None:
-        return f"{data['name']} · {data['digest']}\n" + data["content"]
+        return "\n".join((visible(f"{data['name']} · {data['digest']}"), *map(visible, data["content"].split("\n"))))
     diff = difflib.unified_diff(
-        before.splitlines(),
-        data["content"].splitlines(),
+        _lines(before),
+        _lines(data["content"]),
         fromfile=data["name"] + " (before)",
         tofile=data["name"] + " (proposed)",
         lineterm="",
     )
-    return f"{data['phase']} · {data['digest']}\n" + "\n".join(diff)
+    return "\n".join((visible(f"{code_label(data['phase'])} · {data['digest']}"), *map(visible, diff)))
 
 
 def _command_log(client, arguments: str) -> str:
@@ -87,12 +95,15 @@ def operator(client, workspace, command, identity=None):
         return preview(client, rest)
     if verb == "command-log":
         return _command_log(client, rest)
-    if verb in ("approve", "deny"):
+    if verb in ("approve", "deny", "later"):
         # Every form resolves through the pending queue and re-checks the digest the owner saw;
         # the policy effect is `/approve policy DIGEST` like any other.
         effect, digest = approvals.resolve_target(client, rest.split(), verb)
-        decide = approvals.approve if verb == "approve" else approvals.deny
-        return decide(client, effect, digest)
+        if verb == "deny":
+            return approvals.deny(client, effect, digest)
+        if verb == "later":
+            return approvals.put_off(client, effect, digest)
+        return approvals.approve(client, effect, digest, pending=approvals.waiting(client, effect))
     if verb == "steer":
         turn, _, text = rest.partition(" ")
         return client.send("steer", id=turn, operation=identity, message=text)
@@ -109,11 +120,7 @@ def operator(client, workspace, command, identity=None):
             workspace,
             identity,
         )
-        return (
-            out
-            if isinstance(out, str)
-            else json.dumps(out, indent=2, ensure_ascii=False)
-        )
+        return out if isinstance(out, str) else json_text(out, indent=2)
     if verb == "note":
         fields = shlex.split(rest)
         if len(fields) < 5:

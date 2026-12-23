@@ -45,7 +45,12 @@ class SynthCode < Formula
       TOOL_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/synth-code/homebrew/#{version}"
       VENV="$TOOL_HOME/venv"
       WHEEL="#{libexec}/#{wheel}"
-      if [ ! -x "$VENV/bin/synth-code" ] || [ ! -x "$VENV/bin/$ENTRYPOINT" ]; then
+      # uv marks an install whose commands also work after the rename below. Up to 0.0.6 they named the temporary
+      # folder and did not start.
+      ready() {
+        [ -x "$VENV/bin/synth-code" ] && [ -x "$VENV/bin/$ENTRYPOINT" ] && grep -qs '^relocatable = true$' "$VENV/pyvenv.cfg"
+      }
+      if ! ready; then
         if [ ! -f "$WHEEL" ]; then
           printf 'synth-code: wheel missing: %s\\n' "$WHEEL" >&2
           exit 2
@@ -56,11 +61,14 @@ class SynthCode < Formula
         fi
         mkdir -p "$TOOL_HOME"
         STAGE="$TOOL_HOME/venv.tmp.$$"
-        trap 'rm -rf "$STAGE"' EXIT
+        trap 'rm -rf "$STAGE" "$STAGE.old"' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        rm -rf "$STAGE"
-        PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config venv --quiet --python '>=3.11' --no-progress "$STAGE"
+        rm -rf "$STAGE" "$STAGE.old"
+        # The rule of install.sh: an accepted Python that is here, or else the tested one, which uv downloads.
+        python={{PYTHON_TESTED}}
+        [ -z "$(PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" uv --no-config python list --only-installed '{{PYTHON_ACCEPTED}}' 2>/dev/null)" ] || python='{{PYTHON_ACCEPTED}}'
+        PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config venv --relocatable --quiet --python "$python" --no-progress "$STAGE"
         PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config pip install --quiet --no-progress --python "$STAGE/bin/python" "$WHEEL"
         if [ ! -x "$STAGE/bin/synth-code" ]; then
           printf 'synth-code: staged venv missing entrypoint: synth-code\\n' >&2
@@ -72,16 +80,19 @@ class SynthCode < Formula
             exit 2
           fi
         done
+        if [ -e "$VENV" ] && ! ready; then
+          mv "$VENV" "$STAGE.old" 2>/dev/null || true
+        fi
         if [ ! -e "$VENV" ]; then
           if ! mv "$STAGE" "$VENV"; then
-            if [ ! -x "$VENV/bin/synth-code" ] || [ ! -x "$VENV/bin/$ENTRYPOINT" ]; then
+            if ! ready; then
               printf 'synth-code: failed to install runtime venv at %s\\n' "$VENV" >&2
               exit 2
             fi
           fi
           rm -rf "$VENV/venv.tmp.$$"
         fi
-        rm -rf "$STAGE"
+        rm -rf "$STAGE" "$STAGE.old"
         trap - EXIT INT TERM
       fi
       if [ ! -x "$VENV/bin/$ENTRYPOINT" ]; then

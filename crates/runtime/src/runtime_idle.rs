@@ -6,7 +6,8 @@
 //! [`RUNTIME_IDLE_EXIT_SECONDS`] and no work is in flight.
 //!
 //! In flight means a running or stopping job, an effect being applied, or a launched script whose
-//! worker is still alive. Standing side-agent wakes, monitors and pending approvals are journaled
+//! worker is still alive, or an automation the owner approved that has yet to act: it was
+//! approved to run with every window closed, so it keeps the process it runs in. Standing side-agent wakes, monitors and pending approvals are journaled
 //! and do not hold the process: the next client starts the runtime again and they resume. Finding
 //! work in flight restarts the idle clock, so a wake that a finished script causes has a full
 //! idle period to fire. A side agent's periodic (`cadence`) review is the exception: it holds the
@@ -28,6 +29,8 @@ use engine_core::limits::{RUNTIME_IDLE_CHECK_SECONDS, RUNTIME_IDLE_EXIT_SECONDS}
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
+use crate::turn_actor::JobPhase;
+
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(RUNTIME_IDLE_CHECK_SECONDS);
 const IDLE_EXIT_MS: u64 = RUNTIME_IDLE_EXIT_SECONDS * 1_000;
 const JOURNAL_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -45,6 +48,8 @@ pub(crate) enum Busy {
     CadenceReview,
     EffectApplying,
     ScriptRunning,
+    /// An active automation waits for its time or event.
+    AutomationWaiting,
     /// The journal or a launch root could not be read; staying up is the safe answer.
     StateUnreadable,
 }
@@ -211,7 +216,32 @@ pub(crate) fn busy(directory: &Path) -> Result<Vec<Busy>> {
     if script_running(&directory.join(SCRIPT_ROOTS), SystemTime::now())? {
         busy.push(Busy::ScriptRunning);
     }
+    if automation_waiting(&journal)? {
+        busy.push(Busy::AutomationWaiting);
+    }
     Ok(busy)
+}
+
+/// A live view (`panel`) is only for a client that shows it, so it holds nothing.
+fn automation_waiting(journal: &Connection) -> Result<bool> {
+    use crate::automations::store;
+    let tables: i64 = journal.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('automations_v1','run_state')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables < 2 {
+        return Ok(false);
+    }
+    for key in store::active(journal)? {
+        // One that cannot be read can never act, so it holds nothing either.
+        if let Some(Ok(item)) = store::read(journal, &key)?
+            && item.definition.kind() != crate::automations::model::Kind::Panel
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every running or stopping job is a side agent's turn woken by its `cadence` wake.
@@ -227,11 +257,16 @@ fn only_cadence_reviews_running(journal: &Connection) -> Result<bool> {
     }
     Ok(journal.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM jobs j LEFT JOIN turns t ON t.run=j.run AND t.id=j.id
-           WHERE j.phase IN ('running','stopping')
+           WHERE j.phase IN (?3,?4)
              AND NOT (coalesce(t.role, 'core') != 'core' AND EXISTS(
                SELECT 1 FROM input_queue q JOIN events e ON e.run=q.run AND e.seq=q.message_seq
                WHERE q.run=j.run AND q.id=j.id AND e.kind=?1 AND json_extract(e.payload,'$.key')=?2)))",
-        rusqlite::params![crate::wakes::WAKE_FIRED, crate::wakes::rearm::CADENCE_KEY],
+        rusqlite::params![
+            crate::wakes::WAKE_FIRED,
+            crate::wakes::rearm::CADENCE_KEY,
+            JobPhase::Running.as_str(),
+            JobPhase::Stopping.as_str()
+        ],
         |row| row.get(0),
     )?)
 }
@@ -398,7 +433,7 @@ mod tests {
 
     #[test]
     fn work_in_flight_keeps_an_idle_runtime() {
-        for busy in [Busy::TurnRunning, Busy::CadenceReview, Busy::EffectApplying, Busy::ScriptRunning, Busy::StateUnreadable] {
+        for busy in [Busy::TurnRunning, Busy::CadenceReview, Busy::EffectApplying, Busy::ScriptRunning, Busy::AutomationWaiting, Busy::StateUnreadable] {
             assert_eq!(decide(0, u64::MAX, &[busy]), Decision::Stay(Stay::Busy));
         }
     }
@@ -408,6 +443,33 @@ mod tests {
         journal.execute_batch("CREATE TABLE jobs(phase TEXT); CREATE TABLE effects(phase TEXT);")?;
         journal.execute("INSERT INTO jobs VALUES(?1)", [job_phase])?;
         journal.execute("INSERT INTO effects VALUES(?1)", [effect_phase])?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_approved_automation_holds_the_runtime_until_it_is_paused_or_its_session_closes() -> Result<()> {
+        let directory = Scratch::new("automation")?;
+        let journal = crate::journal::open(directory.path())?;
+        assert_eq!(busy(directory.path())?, Vec::<Busy>::new());
+        journal.execute_batch(
+            r#"INSERT INTO runs VALUES('r'); INSERT INTO run_state VALUES('r','active');
+               INSERT INTO automations_v1 VALUES('r','a',1,'A','core',
+                 '{"type":"event","on":{"type":"job_settled","outcome":"any"},"then":{"type":"wake","role":"manager","note":"n"}}',
+                 'active',NULL,'{"type":"none"}',0,NULL,NULL);"#,
+        )?;
+        assert_eq!(busy(directory.path())?, vec![Busy::AutomationWaiting]);
+        journal.execute("UPDATE automations_v1 SET phase='paused'", [])?;
+        assert_eq!(busy(directory.path())?, Vec::<Busy>::new());
+        // One nobody can read can never act. It holds nothing and hides nothing.
+        journal.execute_batch(
+            r#"INSERT INTO automations_v1 SELECT run,'0-bad',revision,label,owner_role,'{"type":"teleport"}',
+                 'active',NULL,'{"type":"none"}',0,NULL,NULL FROM automations_v1;"#,
+        )?;
+        assert_eq!(busy(directory.path())?, Vec::<Busy>::new());
+        journal.execute("UPDATE automations_v1 SET phase='active'", [])?;
+        assert_eq!(busy(directory.path())?, vec![Busy::AutomationWaiting]);
+        journal.execute("UPDATE run_state SET phase='closed'", [])?;
+        assert_eq!(busy(directory.path())?, Vec::<Busy>::new());
         Ok(())
     }
 

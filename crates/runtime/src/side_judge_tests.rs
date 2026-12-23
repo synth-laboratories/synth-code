@@ -95,46 +95,88 @@ mod gating {
         Ok(())
     }
 
-    #[test]
-    fn direct_digest_recall_is_local_bounded_and_excludes_cancelled_answers() -> Result<()> {
-        use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-        let mut journal = journal("recall")?;
+    /// The run of `label` with the shipped agents, under the shipped policy or `policy`.
+    fn shipped(label: &str, policy: Option<&str>) -> Result<Journal> {
+        let mut journal = journal(label)?;
+        std::fs::write(journal.dir.join("synth-code.toml"), policy.unwrap_or(include_str!("../synth-code.toml")))?;
+        journal.db = crate::journal::open(&journal.dir)?;
         let tx = journal.db.transaction()?;
-        let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
-        store::seed(&tx, RUN, &crate::profile_agents::defaults()?, &catalog, &store::ChangeActor::User)?;
-        assert!(super::super::last_core_answer(&tx, RUN)?.is_none());
-        let mut cause = crate::journal::append_test_fact(&tx, RUN, "run.started", 0, json!({}))?;
-        let mut committed = 0;
-        for (id, role, phase, status, text) in [
-            ("decision", "core", "final", "complete", "✓".repeat(1025)),
-            ("stopped", "core", "final", "cancelled", "obsolete".to_owned()),
-            ("partial", "core", "commentary", "complete", "uncommitted".to_owned()),
-            ("other", "advisor", "final", "complete", "unrelated".to_owned()),
-        ] {
-            tx.execute(
-                "INSERT INTO jobs(run,id,seq,revision,provider,phase) VALUES(?,?,?,'test','test',?)",
-                rusqlite::params![RUN, id, cause, status],
-            )?;
-            cause = crate::journal::append_explicit(
-                &tx, RUN, "message.completed", cause, json!({ "message_id": id, "index": 0, "actor": role,
-                    "stream_final": true, "text": text, "role": role, "phase": phase }),
-                FactMetadata {
-                    actor: ActorRef::Engine, cause: CauseRef::System("fixture"),
-                    subject: SubjectId::Run(RUN), turn: Some(id), kind_version: 1,
-                },
-            )?;
-            if id == "decision" {
-                committed = cause;
+        #[cfg(feature = "public-edition")]
+        crate::edition::test_pack_on(&tx, RUN)?;
+        let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
+        crate::profile_agents::store::seed(&tx, RUN, &crate::profile_agents::defaults()?, &catalog,
+            &crate::profile_agents::store::ChangeActor::User)?;
+        tx.commit()?;
+        Ok(journal)
+    }
+
+    /// The names in backticks, without what follows them: `panel_update.view_spec`, `monitor_*`.
+    fn quoted(text: &str) -> impl Iterator<Item = &str> {
+        text.split('`').skip(1).step_by(2).map(|code| {
+            code.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '*'))).next().unwrap_or("")
+        })
+    }
+
+    /// A text that names a tool makes the agent call it, or tell the person that it could have.
+    #[test]
+    fn a_shipped_agent_text_names_only_tools_that_the_agent_is_offered() -> Result<()> {
+        // The Manager's text says of these that the shipped entry does not have them.
+        const SAID_TO_BE_ABSENT: [&str; 2] = ["agent_revise", "agent_rollback"];
+        let mut journal = shipped("shipped-texts", None)?;
+        let tx = journal.db.transaction()?;
+        let registry = crate::tool_registry::ToolRegistry::new(crate::tool_registry::ToolSurface::WorkspaceAndAgent);
+        let known: Vec<_> = crate::tool_registry::catalog_names().collect();
+        let mut wrong = Vec::new();
+        for agent in ["advisor", "manager", "visualizer"] {
+            let offered: Vec<_> = registry.side_definitions(&tx, RUN, agent)?.into_iter().map(|tool| tool.name).collect();
+            assert!(!offered.is_empty(), "{agent} is offered nothing");
+            let has = |name: &str| match name.strip_suffix('*') {
+                Some(family) => offered.iter().any(|tool| tool.starts_with(family)),
+                None => offered.contains(&name) || SAID_TO_BE_ABSENT.contains(&name),
+            };
+            let guide = format!("research-{agent}");
+            for (text, body) in [
+                ("doc", crate::turn_context::shipped_docs::body(&format!("agents/{agent}.md"))),
+                ("playbook", crate::turn_context::shipped_docs::body(&format!("synth_code_plugins/subagents/playbooks/{agent}.md"))),
+                ("guide", crate::guides::find(&guide).map(|guide| guide.body)),
+            ] {
+                // Absent when the public scope drops the pack.
+                let Some(body) = body else { continue };
+                wrong.extend(quoted(body).filter(|name| known.contains(name) && !has(name)).map(|name| format!("{agent} {text}: {name}")));
+                // A paragraph that opens with a tool is the list of them, also of names that no tool has.
+                let section = body.split("\n## Your tools\n").nth(1).map_or("", |rest| rest.split("\n## ").next().unwrap_or(rest));
+                wrong.extend(section.split("\n\n").filter(|paragraph| paragraph.trim_start().starts_with('`'))
+                    .flat_map(quoted).filter(|name| name.contains('_') && !has(name)).map(|name| format!("{agent} {text}: {name}")));
             }
         }
-        assert_eq!(super::super::last_core_answer(&tx, RUN)?,
-            Some(json!({"seq": committed, "text": "✓".repeat(1024), "truncated": true})));
-        assert!(super::super::last_core_answer(&tx, "other")?.is_none());
-        for (role, direct, expected) in [("manager", true, true), ("manager", false, false), ("advisor", true, false)] {
-            let mut context = String::new();
-            super::super::research_context(&tx, RUN, role, direct, "research", &mut context)?;
-            assert_eq!(context.contains("\"last_core_answer\":"), expected, "{role}, direct={direct}");
+        wrong.sort();
+        wrong.dedup();
+        assert!(wrong.is_empty(), "named, not offered: {wrong:#?}");
+        Ok(())
+    }
+
+    /// The person asks an agent directly: what it cannot do in this turn comes from the list that offers its tools.
+    #[test]
+    fn a_direct_request_says_which_reach_the_agent_lacks() -> Result<()> {
+        const NO_TOOLS: &str = "You have no tools in this turn";
+        const NO_FILES: &str = "I saw the conversation, not the files.";
+        let told = |tx: &rusqlite::Transaction, agent: &str, direct: bool| -> Result<(bool, bool)> {
+            let mut text = String::new();
+            super::super::research_context(tx, RUN, agent, direct, "", &mut text)?;
+            Ok((text.contains(NO_TOOLS), text.contains(NO_FILES)))
+        };
+        let mut journal = shipped("direct-reach", None)?;
+        let tx = journal.db.transaction()?;
+        assert_eq!(told(&tx, "side", true)?, (true, true), "the address of the panel");
+        for agent in ["advisor", "manager", "visualizer"] {
+            assert_eq!(told(&tx, agent, true)?, (false, true), "{agent}");
+            assert_eq!(told(&tx, agent, false)?, (false, false), "{agent}, woken");
         }
+        drop(tx);
+        let policy = crate::agent_tools::policy_with_side_grant(r#""read_file", "read_journal""#)?;
+        let mut granted = shipped("direct-reach-granted", Some(&policy))?;
+        let tx = granted.db.transaction()?;
+        assert_eq!(told(&tx, "advisor", true)?, (false, false), "a grant of read_file ends the sentence");
         Ok(())
     }
 

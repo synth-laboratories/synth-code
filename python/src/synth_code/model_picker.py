@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import enum
 import json
+from functools import partial
 from pathlib import Path
 
-from . import side_agents_preference, slash, subscriptions
+from . import model_refresh, side_agents_preference, slash, subscriptions
 from .core_eligibility import projected_core_refusal
+from .fault_words import why
+from .model_list_view import Remedy
 
 _AGENT_NAMES = {
     "core": "Core",
@@ -26,6 +29,8 @@ class SettingsOutcome(enum.Enum):
     """What Core did with a model or effort change (`ModelReceipt.settings`)."""
 
     QUEUED = "queued"
+    NEXT_TURN = "next_turn"
+    UNCHANGED = "unchanged"
     APPLIED = "applied"
     NO_THREAD = "no_thread"
     # Core accepted the change but named no outcome this client knows (an older or newer daemon).
@@ -89,7 +94,9 @@ class PickerStep(enum.StrEnum):
 
 
 class ModelPicker:
-    def __init__(self, client, submit, arguments, workspace=None, *, state_dir=None):
+    def __init__(self, client, submit, arguments, workspace=None, *, state_dir=None, read_models=None):
+        # Reads the choices off the caller's thread. The terminal's asks for a fresh list.
+        self.read_models = read_models or partial(model_refresh.kept_models, client)
         if client.viewer is not None:
             raise ValueError("Changing models requires the owner terminal")
         snapshot = client.send("snapshot")
@@ -124,7 +131,7 @@ class ModelPicker:
         self.selected_model = None
         self.details = {}
         self.bind_provider = False
-        self.names["@children"] = "Subagent default"
+        self.names["@children"] = "Subagents"
         parts = arguments.split()
         if len(parts) > 3:
             raise ValueError("Usage: /model [AGENT|side [MODEL [EFFORT]]]")
@@ -170,7 +177,7 @@ class ModelPicker:
 
     def open_models(self):
         self.catalog = self.submit(
-            subscriptions.selectable_models, self.target["provider"], self.workspace,
+            self.read_models, self.target["provider"], self.workspace,
             self.target.get("supported_model_ids"),
         )
         self.step = PickerStep.MODEL
@@ -204,11 +211,9 @@ class ModelPicker:
             title = f"{self.names[self.target['role']]} · Choose a model"
             if not self.models:
                 return [("brand", title), ("muted", "Loading models…")]
-            names = [
-                self.details[m].get("label", m)
-                + ("  (current)" if m == self.target["model"] else "")
-                for m in self.models
-            ]
+            if source := self.details[self.models[0]].get("source"):
+                title = f"{title} · {source}"
+            names = [self.model_row(m) for m in self.models]
             selected = self.index
         start = max(0, selected - 5)
         rows = [("brand", f"{title}  {selected + 1}/{len(names)}")]
@@ -223,6 +228,20 @@ class ModelPicker:
         if self.step is PickerStep.MODEL and "privacy" in self.details[self.models[selected]]:
             rows += [("muted", "  " + line) for line in self.details[self.models[selected]]["privacy"]]
         return rows
+
+    def refusal(self, model):
+        """Why `model` cannot be used now, with the command that changes it."""
+        details = self.details[model]
+        if details.get("selectable", True):
+            return None
+        remedy = details.get("remedy")
+        fix = Remedy(remedy).command(self.target["provider"]) if remedy else None
+        return " · ".join(filter(None, (details["reason"], fix)))
+
+    def model_row(self, model):
+        details = self.details[model]
+        parts = (details.get("label", model), self.refusal(model) or details.get("cost"))
+        return " · ".join(filter(None, parts)) + ("  (current)" if model == self.target["model"] else "")
 
     def move(self, step):
         if self.step is PickerStep.AGENT:
@@ -255,6 +274,8 @@ class ModelPicker:
             if model not in self.models:
                 raise ValueError(f"Unknown model {model}")
             options = self.details[model]
+            if (refusal := self.refusal(model)) is not None:
+                raise ValueError(f"{model} · {refusal}")
             efforts = options.get("efforts", [])
             if self.requested_effort and self.requested_effort not in efforts:
                 raise ValueError(
@@ -341,7 +362,7 @@ class ServiceTierPicker:
         self.model = self.target["model"]
         self.client = client
         self.catalog = submit(
-            subscriptions.selectable_models, self.target["provider"], workspace,
+            partial(model_refresh.kept_models, client), self.target["provider"], workspace,
             self.target.get("supported_model_ids"),
         )
         self.tiers = {}
@@ -417,6 +438,6 @@ def refresh_picker(picker, finish, status):
             return [], None, result["outcome"] if queued else ""
         return picker.rows(), picker, status
     except (ValueError, KeyError, OSError) as error:
-        status = str(error) or "Provider model list unavailable"
+        status = why(error) or "Provider model list unavailable"
         finish({"outcome": status})
         return [], None, status

@@ -11,16 +11,25 @@ import sys
 import time
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from . import edition, native
+from . import edition, native, runtimes
 from .client import Client, Rejected
 from .limits import LIMITS
+from .side_panel import ADVISOR_AGENT, profile_side_agents
+
+if TYPE_CHECKING:
+    from .advisor_sandbox import Launch
+
+
+def state_key(workspace: Path) -> str:
+    """The name of WORKSPACE's state folder under the state home."""
+    return hashlib.sha256(os.fsencode(workspace.resolve(strict=True))).hexdigest()[:16]
 
 
 def state_for(workspace):
-    key = hashlib.sha256(os.fsencode(workspace.resolve(strict=True))).hexdigest()[:16]
-    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "synth-code" / key
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "synth-code" / state_key(workspace)
 
 
 def daemon_command():
@@ -47,6 +56,8 @@ class RuntimeIdentityMismatch(Rejected):
                 "expected": expected,
                 "actual": actual,
                 "ids": {"state": str(state)},
+                "detail": "Another version still runs in this folder",
+                "hint": "synth-code runtimes stop --idle",
             },
         )
 
@@ -57,8 +68,31 @@ def check_runtime_identity(state: Path, status: dict, expected: str) -> None:
         raise RuntimeIdentityMismatch(state, expected, actual)
 
 
-def connect_runtime(client, target):
-    """Reach the pinned workspace daemon without creating or configuring a run."""
+# The folder in a state directory whose runtime may only start closed off (`advisor_sandbox`).
+ADVISOR_SANDBOX = "advisor-sandbox"
+
+
+def _sandbox_refused(code: str, detail: str) -> Rejected:
+    hint = "Stop that runtime, or choose another --state."
+    return Rejected(code, refusal={"code": code, "stage": "attach", "detail": detail, "hint": hint})
+
+
+def _running_outside_the_sandbox() -> Rejected:
+    detail = "The runtime on this state started without the sandbox or outlived its gate."
+    return _sandbox_refused("advisor_sandbox_runtime_running", detail)
+
+
+def _admit_spawn(state: Path, sandbox: Launch | None) -> None:
+    """A state made for the sandbox never gets an open runtime, not even when its own just exited."""
+    if sandbox is None and (state / ADVISOR_SANDBOX).is_dir():
+        raise _sandbox_refused("advisor_sandbox_required", "This state only runs with serve-mcp --confined.")
+
+
+def connect_runtime(client, target, sandbox: Launch | None = None):
+    """Reach the pinned workspace daemon without creating or configuring a run.
+
+    With a sandbox the daemon must be one this call starts: one that already runs is not closed.
+    """
     target = target.resolve(strict=True)
     state = client.state.resolve()
     if state.is_relative_to(target) or target.is_relative_to(state):
@@ -71,6 +105,8 @@ def connect_runtime(client, target):
             },
         )
     client.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sandbox is not None and _writer_held(client.state):
+        raise _running_outside_the_sandbox()
     expected_runtime = expected_runtime_sha256(client.state)
 
     def describe():
@@ -82,21 +118,36 @@ def connect_runtime(client, target):
     def spawn():
         from .rex_protocol import scrub_osc7577_env
 
+        _admit_spawn(client.state, sandbox)
         with (client.state / "daemon.log").open("ab") as log:
             return subprocess.Popen(
-                [*daemon_command(), client.state, target],
-                env=scrub_osc7577_env(),
+                [*(sandbox.prefix if sandbox else ()), *daemon_command(), client.state, target],
+                env=sandbox.environment if sandbox else scrub_osc7577_env(),
+                cwd=sandbox.directory if sandbox else None,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
             )
 
+    def start():
+        _await_daemon(spawn, describe, client.state)
+        runtimes.record_served_folder(client.state, target)
+
     try:
         describe()
+        if sandbox is not None:
+            raise _running_outside_the_sandbox()
     except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
         # A reset means the runtime exited idle (SYN-6658) as this client connected.
-        _await_daemon(spawn, describe, client.state)
+        start()
+    except Rejected as failed:
+        if (failed.fault or {}).get("code") != "command_failed":
+            raise
+        if not runtimes.stop_if_folder_replaced(client.state, target):
+            raise
+        client.drop_connection()
+        start()
 
 
 def connect(client, target, profile, *, require_capability=None):
@@ -141,6 +192,16 @@ def _writer_held(state):
     return False
 
 
+class DaemonStartupFailed(RuntimeError):
+    """The daemon exited, or stayed silent, before it accepted a connection."""
+
+    def __init__(self, exit_status: int | None, log: Path) -> None:
+        """EXIT_STATUS is None for a daemon that is still running without a socket."""
+        super().__init__(f"Daemon startup failed, exit {exit_status}. See {log}")
+        self.exit_status = exit_status
+        self.log = log
+
+
 def _await_daemon(spawn, describe, state):
     """Spawn a daemon and wait for it to accept connections, or for startup to fail.
 
@@ -178,9 +239,7 @@ def _await_daemon(spawn, describe, state):
                 respawned = True
             else:
                 break
-    raise RuntimeError(
-        f"Daemon startup failed, exit {proc.poll()}. See {state / 'daemon.log'}"
-    )
+    raise DaemonStartupFailed(proc.poll(), state / "daemon.log")
 
 
 _SAVED_ROLE_NAMES = {"horst": "core", "hengis": "side"}
@@ -220,10 +279,13 @@ def message(
     client: Client, role: str, text: str, identity: str | None = None, *, cause: int | None = None
 ) -> dict:
     role = {"agent": "core", "side-agent": "side"}.get(role, role)
-    if role == "side" and not edition.feature_available(edition.Feature.MULTI_AGENT):
+    if role in ("side", ADVISOR_AGENT) and not edition.feature_available(edition.Feature.MULTI_AGENT):
         raise edition.EditionUnavailable(edition.Feature.MULTI_AGENT)
     identity = identity or uuid4().hex
     validate_message(text)
+    if role == ADVISOR_AGENT:
+        # The advisor a profile configures takes input as `side`; one that is only an agent keeps its name.
+        role = profile_side_agents(client.send("owner_view").get("profile") or {}).get(role, role)
     origin = {"cause_seq": cause} if cause is not None else {}
     receipt = client.send(
         "submit_input", id=identity, target=role, parts=[{"type": "text", "text": text}], **origin
@@ -232,10 +294,12 @@ def message(
 
 
 def _await_input_result(client: Client, identity: str, after: int) -> dict:
-    result = _input_result(client, identity)
-    if result is not None:
-        return result
+    receipt = _input_receipt(client, identity)
+    if receipt["result"] is not None:
+        return receipt["result"]
 
+    # A message that waited out a provider pause is answered by a turn with an id of its own.
+    turns = {identity, receipt["input"].get("turn")}
     ready = Event()
     deadline = time.monotonic() + INPUT_COMPLETION_TIMEOUT_SECONDS
     # A side-agent command can share the terminal's Client, which already
@@ -252,16 +316,19 @@ def _await_input_result(client: Client, identity: str, after: int) -> dict:
                 if frame["type"] != "event":
                     continue
                 event = frame["event"]
-                completed = event["kind"] == "turn.finished" and event["turn"] == identity
+                if event["kind"] == "input.admitted" and event["payload"]["id"] == identity:
+                    turns.add(event["payload"]["turn"])
+                completed = event["kind"] == "turn.finished" and event["turn"] in turns
                 refused = (
                     event["kind"] in {"input.withdrawn", "input.not_delivered", "input.quarantined"}
                     and event["payload"]["id"] == identity
                 )
                 if completed or refused:
-                    result = _input_result(client, identity)
-                    if result is None:
+                    receipt = _input_receipt(client, identity)
+                    if receipt["result"] is not None:
+                        return receipt["result"]
+                    if receipt["input"].get("turn", identity) == event["turn"]:
                         raise ConnectionError(f"Committed input {identity} has no terminal receipt")
-                    return result
             ready.wait(max(0, deadline - time.monotonic()))
     result = _input_result(client, identity)
     if result is not None:
@@ -272,6 +339,10 @@ def _await_input_result(client: Client, identity: str, after: int) -> dict:
 
 
 def _input_result(client: Client, identity: str) -> dict | None:
+    return _input_receipt(client, identity)["result"]
+
+
+def _input_receipt(client: Client, identity: str) -> dict:
     receipt = client.send("get_input_result", id=identity)
     disposition = receipt["input"]
     if disposition["status"] in {"withdrawn", "not_delivered", "quarantined"}:
@@ -288,7 +359,7 @@ def _input_result(client: Client, identity: str) -> dict | None:
                 "ids": {"run": client.run, "input": identity},
             },
         )
-    return receipt["result"]
+    return receipt
 
 
 def edit(client, identity, name, instruction, *, create=False, expected=None, cause=1):

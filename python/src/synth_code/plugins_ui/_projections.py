@@ -10,32 +10,30 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
-from synth_code_plugins._sdk.contracts import Activation
-
-from ..plugin_config import ConfigLayer, resolve_layered_config
+from ..channels import Access, AccessState, Channel
+from ..hosted_packs import WITHOUT_DATA, HostedPack, data_refusal
+from ..labels import refusal_words
+from ..plugin_packages import ACCESS_REVOKED
 from ..plugin_registry_types import (
-    ActivationPreference,
-    CapabilityDescriptor,
     CapabilityKind,
-    DependencyKind,
-    EditionScope,
-    EffectiveScope,
     EligibilityState,
-    PackageIdentity,
     PackagingKind,
-    PluginDependency,
-    PluginError,
     PluginOrigin,
     PluginRecord,
     ReadinessState,
     RuntimeActivityState,
 )
-from ..plugin_runtime.permissions import DecisionCode, PermissionEnforcer, RuntimeGrant
+from ..plugin_runtime.permissions import (
+    DecisionCode,
+    PermissionEnforcer,
+    PermissionScope,
+    RuntimeGrant,
+    canonical_path,
+    find_widening_changes,
+)
 from ..plugin_runtime.services import ServiceLifecycleState, ServiceRegistry
-from ..plugin_sdk.bundle_models import InstalledPackageRecord
-from ..plugin_sdk.manifest import load_plugin_manifest
 from .models import (
     PluginListItem,
     PluginSourceFilter,
@@ -44,6 +42,10 @@ from .models import (
     RoleAccessView,
     ToolAvailability,
 )
+from .refusals import cause_address
+
+if TYPE_CHECKING:
+    from ..plugin_platform.roles import HeldRole
 
 __all__ = (
     "atomic_write_toml_table",
@@ -53,7 +55,8 @@ __all__ = (
     "compute_role_access",
     "compute_tool_availability",
     "derive_status_badge",
-    "project_installed_package",
+    "granted_changes",
+    "held_role_errors",
     "remove_toml_table",
     "source_buckets_for",
 )
@@ -164,6 +167,7 @@ def build_list_item(
     can_remove: bool = False,
     extra_error_count: int = 0,
     revoked: bool = False,
+    shown: tuple[Channel, Access] = (Channel.STANDARD, Access(AccessState.OPEN)),
 ) -> PluginListItem:
     counts: dict[str, int] = {}
     tools: list[str] = []
@@ -178,6 +182,9 @@ def build_list_item(
         + len(record.effective_config.unsupported_options)
         + extra_error_count
     )
+    badge = derive_status_badge(record, service_state=service_state, revoked=revoked)
+    reason = record.refusal_reason
+    waits = badge is PluginStatusBadge.AWAITING_ENV and reason not in (None, "awaiting_environment")
     return PluginListItem(
         id=record.id,
         version=record.identity.version,
@@ -185,7 +192,7 @@ def build_list_item(
         source_buckets=source_buckets_for(record),
         packaging=record.identity.packaging.value,
         effective_scope=record.effective_scope,
-        status_badge=derive_status_badge(record, service_state=service_state, revoked=revoked),
+        status_badge=badge,
         eligibility=record.eligibility,
         readiness=record.readiness,
         runtime_activity=record.runtime_activity,
@@ -193,13 +200,17 @@ def build_list_item(
         ready=record.ready,
         can_disable=record.can_disable,
         can_remove=can_remove,
-        experimental=record.identity.experimental,
+        experimental=record.identity.experimental or shown[0] is not Channel.STANDARD,
         roles=record.roles,
         capability_counts=MappingProxyType(counts),
         tool_names=tuple(sorted(tools)),
         error_count=error_count,
         refusal_reason=record.refusal_reason,
         revision=record.identity.revision,
+        channel=shown[0],
+        access=shown[1].state,
+        waits_for=refusal_words(reason) if waits else None,
+        waits_address=cause_address(reason) if waits else None,
     )
 
 
@@ -212,48 +223,76 @@ def _grants_for_plugin(
         return [], []
     active: list[RuntimeGrant] = []
     revoked: list[RuntimeGrant] = []
-    for grant_id, grant in enforcer._grants.items():  # noqa: SLF001 - runtime inspection
+    for grant_id, grant in enforcer._grants.items():
         if grant.binding.package_id != plugin_id:
             continue
-        if grant_id in enforcer._revoked_grants:  # noqa: SLF001
+        if grant_id in enforcer._revoked_grants:
             revoked.append(grant)
         else:
             active.append(grant)
     return active, revoked
 
 
+def _scope_permissions(scope: PermissionScope) -> frozenset[str]:
+    """What SCOPE opens, by the names that the pages have words for."""
+    opened = (
+        ("workspace_read", bool(scope.read_roots)),
+        ("workspace_write", bool(scope.write_roots)),
+        ("network", scope.network.enabled),
+        ("compute", scope.compute.enabled),
+    )
+    return frozenset(name for name, is_open in opened if is_open) | {f"tool:{tool}" for tool in scope.tools}
+
+
+CORE_ROLE: Final = "core"
+# What the word for the action says already.
+_NAMED_BY_ACTION: Mapping[str, str] = MappingProxyType({
+    "read": "workspace_read", "write": "workspace_write", "network": "network",
+})
+
+
+def granted_changes(action: str, scope: PermissionScope, prior: PermissionScope | None, project: Path) -> tuple[str, ...]:
+    """Everything that a yes to this grant allows: its action, the rest that its scope opens, and any wider limit."""
+    rest = sorted(_scope_permissions(scope) - {_NAMED_BY_ACTION.get(action)})
+    named = () if action == "invoke" and scope.tools else (action,)
+    root = canonical_path(str(project))
+    said = {
+        "network_enabled", "compute_enabled_enabled", f"read_root_widened:{root}", f"write_root_widened:{root}",
+        *(f"tool_added:{tool}" for tool in scope.tools),
+    }
+    wider = find_widening_changes(prior or PermissionScope(), scope)
+    return (*(f"grant:{name}" for name in (*named, *rest)), *(f"+{change}" for change in wider if change not in said))
+
+
 def compute_role_access(
     record: PluginRecord,
     *,
     enforcer: PermissionEnforcer | None = None,
+    core: frozenset[str] = frozenset(),
 ) -> tuple[RoleAccessView, ...]:
+    """Who can use the plugin. ``core`` is what the tool host serves to Core by the package's own approval."""
     active_grants, revoked_grants = _grants_for_plugin(enforcer, record.id)
-    role_names = list(dict.fromkeys([*record.roles, *(g.binding.role for g in active_grants), *(g.binding.role for g in revoked_grants)]))
+    role_names = list(dict.fromkeys([
+        *record.roles, *([CORE_ROLE] if core else []),
+        *(g.binding.role for g in active_grants), *(g.binding.role for g in revoked_grants),
+    ]))
+    runs = record.enabled and record.ready
     views: list[RoleAccessView] = []
     for role in role_names:
         role_active = [g for g in active_grants if g.binding.role == role]
         role_revoked = [g for g in revoked_grants if g.binding.role == role]
         in_declared = role in record.roles
-        if role_active:
-            perms: set[str] = set()
-            for grant in role_active:
-                if grant.scope.read_roots:
-                    perms.add("workspace_read")
-                if grant.scope.write_roots:
-                    perms.add("workspace_write")
-                if grant.scope.network.enabled:
-                    perms.add("network")
-                if grant.scope.compute.enabled:
-                    perms.add("compute")
-                for tool in grant.scope.tools:
-                    perms.add(f"tool:{tool}")
+        perms = frozenset().union(*(_scope_permissions(grant.scope) for grant in role_active)) if runs else frozenset()
+        if role == CORE_ROLE and core:
+            views.append(RoleAccessView(role, True, tuple(g.grant_id for g in role_active), tuple(sorted(core | perms)), None))
+        elif role_active:
             views.append(
                 RoleAccessView(
                     role=role,
-                    allowed=record.enabled and record.ready,
+                    allowed=runs,
                     active_grant_ids=tuple(g.grant_id for g in role_active),
                     effective_permissions=tuple(sorted(perms)),
-                    refusal_reason=None if (record.enabled and record.ready) else (record.refusal_reason or "plugin_disabled"),
+                    refusal_reason=None if runs else (record.refusal_reason or "plugin_disabled"),
                 )
             )
         elif role_revoked:
@@ -289,6 +328,7 @@ def compute_tool_availability(
     role: str = "owner",
     enforcer: PermissionEnforcer | None = None,
     service_registry: ServiceRegistry | None = None,
+    core: frozenset[str] = frozenset(),
 ) -> tuple[ToolAvailability, ...]:
     """Explain exact availability or refusal reason for every tool contributed by `record`."""
     tool_caps = [cap for cap in record.capabilities if cap.kind is CapabilityKind.TOOL]
@@ -302,12 +342,7 @@ def compute_tool_availability(
         dep.target for dep in record.dependencies if not dep.optional and dep.satisfied is False
     ]
 
-    svc_state: ServiceLifecycleState | None = None
-    if service_registry is not None:
-        try:
-            svc_state = service_registry.state(record.id)
-        except Exception:  # noqa: BLE001 - plugin may not be registered as a service
-            svc_state = None
+    svc_state = None if service_registry is None else service_registry.find_state(record.id)
 
     results: list[ToolAvailability] = []
     for cap in tool_caps:
@@ -318,16 +353,24 @@ def compute_tool_availability(
         reason_code: str | None = None
         reason_detail: str | None = None
 
-        if record.eligibility is EligibilityState.EDITION_UNAVAILABLE:
+        if role == CORE_ROLE and f"tool:{cap.id}" in core:
+            pass  # The tool host serves it now.
+        elif record.eligibility is EligibilityState.EDITION_UNAVAILABLE:
             reason_code = "edition_unavailable"
             reason_detail = f"{record.id} requires {record.identity.edition_scope.value} edition"
         elif not record.present:
             reason_code = record.refusal_reason or "plugin_not_present"
             reason_detail = f"{record.id} package bytes are absent"
+        elif record.id in WITHOUT_DATA:
+            refused = data_refusal(HostedPack(record.id))
+            reason_code, reason_detail = refused.code, refused.cause
         elif not record.effective_config.valid:
             first = (record.effective_config.unsupported_options + record.effective_config.errors)[0]
             reason_code = first.code.value
             reason_detail = first.detail
+        elif record.readiness is ReadinessState.UNAVAILABLE and record.last_error is not None:
+            reason_code = record.last_error.code
+            reason_detail = record.last_error.detail
         elif unsatisfied_deps:
             reason_code = "dependency_missing"
             reason_detail = f"unsatisfied required dependencies: {', '.join(unsatisfied_deps)}"
@@ -340,6 +383,9 @@ def compute_tool_availability(
         ):
             reason_code = f"service_{svc_state.value}"
             reason_detail = f"service lifecycle state is {svc_state.value}"
+        elif record.refusal_reason == ACCESS_REVOKED:
+            reason_code = DecisionCode.DENIED_GRANT_REVOKED.value
+            reason_detail = f"the owner withdrew the approval of {record.id}"
         elif record.readiness is ReadinessState.AWAITING_APPROVAL:
             reason_code = "awaiting_approval"
             reason_detail = "owner approval required for current package revision"
@@ -382,6 +428,15 @@ def compute_tool_availability(
             )
         )
     return tuple(results)
+
+
+def held_role_errors(held: Sequence[HeldRole], plugin_id: str) -> tuple[RecoverableError, ...]:
+    """The package runs, but these of its roles could not join the run."""
+    return tuple(
+        RecoverableError(role.code.value, "roles", role.name, f"{role.name} · {role.detail}", True)
+        for role in held
+        if role.plugin_id == plugin_id
+    )
 
 
 def collect_recoverable_errors(
@@ -444,122 +499,6 @@ def collect_recoverable_errors(
                     )
                 )
     return tuple(errors)
-
-
-def project_installed_package(
-    installed: InstalledPackageRecord,
-    *,
-    user_cfg: Mapping[str, Any] | None = None,
-    project_cfg: Mapping[str, Any] | None = None,
-    session_cfg: Mapping[str, Any] | None = None,
-    enabled_override: bool | None = None,
-) -> PluginRecord:
-    """Project a `PackageManager` installed package into the unified `PluginRecord` contract."""
-    install_path = Path(installed.install_dir)
-    manifest = None
-    last_error: PluginError | None = None
-    caps: list[CapabilityDescriptor] = []
-    deps: list[PluginDependency] = []
-    roles: list[str] = ["owner"]
-    try:
-        manifest = load_plugin_manifest(install_path)
-    except Exception as exc:  # noqa: BLE001 - capture manifest load/validation failure cleanly
-        last_error = PluginError("plugin_manifest_invalid", "discover", type(exc).__name__, str(exc))
-
-    if manifest is not None:
-        for tool in manifest.tools:
-            caps.append(
-                CapabilityDescriptor(
-                    id=tool.id,
-                    kind=CapabilityKind.TOOL,
-                    package_id=manifest.id,
-                    version=manifest.version,
-                    approval=tool.approval.value,
-                    details=MappingProxyType({"approvals": {tool.id: tool.approval.value}}),
-                )
-            )
-        for skill in manifest.skills:
-            caps.append(CapabilityDescriptor(id=skill.id, kind=CapabilityKind.SKILL, package_id=manifest.id, version=manifest.version))
-        for svc in manifest.services:
-            caps.append(CapabilityDescriptor(id=svc.id, kind=CapabilityKind.SERVICE, package_id=manifest.id, version=str(svc.version)))
-        for view in manifest.views:
-            caps.append(CapabilityDescriptor(id=view.id, kind=CapabilityKind.VIEW, package_id=manifest.id, version=manifest.version))
-        for src in manifest.data_sources:
-            caps.append(CapabilityDescriptor(id=src.id, kind=CapabilityKind.SOURCE, package_id=manifest.id, version=manifest.version))
-        for role_spec in manifest.agents:
-            caps.append(CapabilityDescriptor(id=role_spec.id, kind=CapabilityKind.ROLE, package_id=manifest.id, version=manifest.version))
-            if role_spec.id not in roles:
-                roles.append(role_spec.id)
-        for ev in manifest.evaluators:
-            caps.append(CapabilityDescriptor(id=ev.id, kind=CapabilityKind.EVALUATOR, package_id=manifest.id, version=manifest.version))
-        for dep in manifest.dependencies:
-            deps.append(
-                PluginDependency(
-                    target=dep.package_id,
-                    kind=DependencyKind.PACKAGE,
-                    version_constraint=dep.version_range,
-                    optional=dep.optional,
-                    satisfied=None,
-                )
-            )
-
-    resolved_cfg = resolve_layered_config(
-        installed.plugin_id,
-        built_in={"enabled": False, "scope": EffectiveScope.PROJECT.value},
-        user=user_cfg,
-        project=project_cfg,
-        session=session_cfg,
-    )
-    enabled = (
-        bool(enabled_override)
-        if enabled_override is not None
-        else bool(resolved_cfg.values.get("enabled", False))
-    )
-    valid = last_error is None and resolved_cfg.valid
-    ready = enabled and valid
-    readiness = (
-        ReadinessState.REFUSED
-        if not valid
-        else (ReadinessState.READY if ready else ReadinessState.DISABLED)
-    )
-    refusal = last_error.code if last_error is not None else (
-        None if resolved_cfg.valid else (resolved_cfg.unsupported_options + resolved_cfg.errors)[0].code.value
-    )
-    origin = PluginOrigin.COMMUNITY if installed.source_ref.startswith("registry://") else PluginOrigin.PROJECT
-    return PluginRecord(
-        identity=PackageIdentity(
-            id=installed.plugin_id,
-            version=installed.version,
-            revision=installed.content_digest,
-            origin=origin,
-            packaging=PackagingKind.LOCAL_PLUGIN,
-            edition_scope=EditionScope.PUBLIC,
-            experimental=False,
-        ),
-        effective_scope=EffectiveScope(resolved_cfg.values.get("scope", EffectiveScope.PROJECT.value)),
-        capabilities=tuple(caps),
-        provider_capabilities=(),
-        dependencies=tuple(deps),
-        declared_activation=Activation.EXPLICIT,
-        activation_preference=ActivationPreference.ENABLED if enabled else ActivationPreference.DISABLED,
-        eligibility=EligibilityState.ELIGIBLE if last_error is None else EligibilityState.UNVERIFIED,
-        readiness=readiness,
-        runtime_activity=RuntimeActivityState.IDLE if ready else (
-            RuntimeActivityState.ERROR if not valid else RuntimeActivityState.INACTIVE
-        ),
-        enabled=enabled,
-        ready=ready,
-        present=install_path.is_dir(),
-        can_disable=True,
-        permissions=tuple(sorted(c.value for c in installed.approved_grants)),
-        roles=tuple(roles),
-        refusal_reason=refusal,
-        last_error=last_error,
-        effective_config=resolved_cfg,
-        owner_metadata=MappingProxyType(
-            {"install_dir": installed.install_dir, "source_ref": installed.source_ref, "managed_package": True}
-        ),
-    )
 
 
 def _format_toml_value(value: Any) -> str:

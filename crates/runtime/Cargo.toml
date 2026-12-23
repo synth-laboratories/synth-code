@@ -1,6 +1,6 @@
 [package]
 name = "synth-code-runtime"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 publish = false
 
@@ -15,6 +15,7 @@ schemars = "0.8.22"
 sha2 = "0.10"
 temper-runtime = { path = "../../vendor/temper/crates/temper-runtime" }
 engine-core = { path = "../engine-core" }
+lua-host = { path = "../lua-host" }
 tokio = { version = "1", features = ["full"] }
 
 [features]
@@ -32,3 +33,7 @@ expect_used = "deny"
 engine-store-sqlite = { path = "../engine-store-sqlite" }
 # The Step 2 conformance gate compares the pure runtime table with Temper's specs.
 temper-spec = { path = "../../vendor/temper/crates/temper-spec" }
+
+# The runtime hashes its own binary before it opens the journal; unoptimized, that takes four seconds.
+[profile.dev.package.sha2]
+opt-level = 3

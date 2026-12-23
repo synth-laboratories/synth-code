@@ -157,7 +157,7 @@ fn a_child_that_never_got_a_credential_reports_the_typed_fault_to_core() -> Resu
         .prepare("SELECT message FROM inbox WHERE run=? AND recipient='core' ORDER BY seq")?
         .query_map([RUN], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(inbox, ["Subagent scout errored: (rate_limit_exceeded)"]);
+    assert_eq!(inbox, ["Subagent scout did not finish: it failed (Provider rate limit reached)."]);
     let state: String = db.query_row("SELECT state FROM nodes WHERE run=? AND id='scout'", [RUN], |row| row.get(0))?;
     assert_eq!(state, "failed");
     assert_eq!(count(&db, "SELECT count(*) FROM module_jobs WHERE run=? AND role='core'")?, 1);

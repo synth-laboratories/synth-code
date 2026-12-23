@@ -175,8 +175,8 @@ pub(crate) fn direct_request_context(
         source: crate::wakes::SignalSource::UserAsked { role: role.to_owned() },
     };
     let registered: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM wakes WHERE run=? AND role=? AND condition=? AND state='live')",
-        params![run, role, condition.encode()?],
+        "SELECT EXISTS(SELECT 1 FROM wakes WHERE run=? AND role=? AND condition=? AND state=?)",
+        params![run, role, condition.encode()?, crate::wakes::WakeState::Live.as_str()],
         |row| row.get(0),
     )?;
     if !configured && !registered {
@@ -220,31 +220,6 @@ fn public_measurements(tx: &Transaction<'_>, run: &str) -> Result<Value> {
     Ok(streams)
 }
 
-/// The review cursor advances even if a direct message arrives much later.
-/// Only the committed answer is historical context. Never resume interrupted text.
-fn last_core_answer(tx: &Transaction<'_>, run: &str) -> Result<Option<Value>> {
-    const MAX_CHARS: i64 = 1024;
-    let answer = tx.query_row(
-        "SELECT e.seq, substr(json_extract(e.payload, '$.text'), 1, ?2),
-                length(json_extract(e.payload, '$.text')) > ?2
-           FROM events e
-           JOIN fact_metadata m USING (run, seq)
-           JOIN jobs j ON j.run=e.run AND j.id=m.turn
-          WHERE e.run=?1 AND e.kind='message.completed' AND j.phase='complete'
-            AND json_extract(e.payload, '$.role')='core'
-            AND json_extract(e.payload, '$.phase')='final'
-            AND json_type(e.payload, '$.text')='text'
-          ORDER BY e.seq DESC LIMIT 1",
-        params![run, MAX_CHARS],
-        |row| Ok(json!({
-            "seq": row.get::<_, i64>(0)?,
-            "text": row.get::<_, String>(1)?,
-            "truncated": row.get::<_, bool>(2)?,
-        })),
-    ).optional()?;
-    Ok(answer)
-}
-
 fn research_task(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     ["research", "experiment", "evaluation", "craftax", "hypothesis", "paired seed"]
@@ -282,15 +257,35 @@ fn research_parent(tx: &Transaction<'_>, run: &str, child: &str) -> Result<bool>
     Ok(false)
 }
 
+/// What `actor` cannot do in this turn, from the list that its step is offered. Its guide is one text for
+/// every turn, but a direct question at the address `side` comes with no tools at all, and an answer
+/// about a file that nobody opened has to say so.
+fn missing_reach(tx: &Transaction<'_>, run: &str, actor: &str) -> Result<String> {
+    let tools = crate::agent_tools::side_tools(tx, run, actor)?;
+    let mut missing = String::new();
+    if tools.is_empty() {
+        missing.push_str(" You have no tools in this turn, whatever your guide says of them.");
+    }
+    if !tools.iter().any(|tool| tool == "read_file") {
+        missing.push_str(
+            " You cannot open the project's files. When the owner asks about a file, or to check something \
+             against one, begin with one short line that says so: \"I saw the conversation, not the files.\"",
+        );
+    }
+    Ok(missing)
+}
+
 /// Materialize role-specific facts into the persisted turn input before provider dispatch.
 /// Never expose local source endpoints, raw event payloads or held-out metrics to Core.
 pub(crate) fn research_context(
     tx: &Transaction<'_>, run: &str, role: &str, direct: bool, goal: &str, text: &mut String,
 ) -> Result<()> {
+    let actor = role;
     let role = if role == "side" { "advisor" } else { role };
     let side = matches!(role, "manager" | "advisor" | "visualizer");
     if direct && side {
         text.push_str("\nDirect owner request. Answer explicitly. Background silence does not apply.");
+        text.push_str(&missing_reach(tx, run, actor)?);
     }
     let mut facts = json!({});
     if side {
@@ -322,11 +317,6 @@ pub(crate) fn research_context(
         }
         if wants("width_tiers") {
             facts["width_tiers"] = json!([48,80,96]);
-        }
-        if direct && wants(crate::side_digest::DIGEST_ITEM)
-            && let Some(answer) = last_core_answer(tx, run)?
-        {
-            facts["last_core_answer"] = answer;
         }
         if wants("goal") || wants("hypothesis") {
             facts["owner_requests"] = json!(crate::side_digest::build::recent_owner_requests(tx, run)?);

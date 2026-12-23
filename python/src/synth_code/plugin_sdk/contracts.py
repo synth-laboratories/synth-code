@@ -40,6 +40,7 @@ __all__ = (
     "SdkValidationError",
     "SemVer",
     "ServiceContract",
+    "ServiceRequirementContract",
     "SettingsSchemaSpec",
     "SkillContract",
     "ToolContract",
@@ -97,6 +98,7 @@ class Capability(StrEnum):
     EVALUATION_RUN = "evaluation_run"
     WORKFLOW_RUN = "workflow_run"
     POLICY_NARROW = "policy_narrow"
+    HARNESS_SERVICE = "harness_service"
 
 
 class WorkspaceAccess(StrEnum):
@@ -360,6 +362,17 @@ class ServiceContract:
 
 
 @dataclass(frozen=True, slots=True)
+class ServiceRequirementContract:
+    """An interface this plugin calls, whichever installed package provides it."""
+
+    interface: str
+    version_range: str
+    scope: str = "project"
+    optional: bool = False
+    provider: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AgentRoleContract:
     """2. User-defined or system agent role contract."""
 
@@ -508,6 +521,7 @@ class PluginManifest:
     grants: GrantRequestSpec
     settings: SettingsSchemaSpec | None
     services: tuple[ServiceContract, ...]
+    requires: tuple[ServiceRequirementContract, ...]
     agents: tuple[AgentRoleContract, ...]
     tools: tuple[ToolContract, ...]
     skills: tuple[SkillContract, ...]

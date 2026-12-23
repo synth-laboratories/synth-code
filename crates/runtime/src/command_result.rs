@@ -3,7 +3,7 @@
 //! `job` is the operation id the started receipt named. Its stream (`command_run::stream_id`)
 //! resolves through the bridge registration the settle wrote (`glyph_sources`), never a path the
 //! model names; the effect root beside the Glyph directory must hold the launcher's `job.json` for
-//! the same operation. The reply carries the state (running, done, failed, timeout, cancelled),
+//! the same operation. The reply carries the state (running, done, failed, timeout, cancelled, in_doubt),
 //! exit status, signal and duration from `exit.json`, bounded stdout and stderr tails or one
 //! output page from `offset`, and the regular files under the card's
 //! write paths created or changed during the job, with exact size and sha256
@@ -27,17 +27,22 @@ use crate::{
     command_run::STREAM_PREFIX,
     effect_refusal::EffectRefusal,
     script_result::{read_head, read_tail},
+    secret_shapes::issued_key,
     tool_registry::{ToolDispatch, ToolRefusalCode, complete, refused_with},
 };
 
+mod recovery;
+use recovery::{Output, RecoveryHint};
+
 pub(crate) const TOOL: &str = "command_result";
-pub(crate) const DESCRIPTION: &str = "Read the result of a command_run job in this run. Pass the job operation ID or stream from its started receipt. External research jobs report through their registered source facts. Returns state (running, done, failed, timeout or cancelled), exit_status, signal and duration_ms, separate bounded stdout and stderr tails with secrets redacted, and a bounded terminal file manifest (path, exact bytes, sha256) under approved write paths. Check files.status for an incomplete or unavailable manifest. For a log page pass stream (stdout, stderr, or null for the default) and offset (0 first, then next_offset for the same stream). The output field contains the selected page. Without stream and offset, output is the stdout tail (combined output for older jobs). A failed command can include a recovery_hint alongside stderr. Use only when the launch omitted a result, after a wake or for missing pages. Running jobs return partial state.";
+pub(crate) const DESCRIPTION: &str = "Read the result of a command_run job in this run. Pass the job operation ID or stream from its started receipt. External research jobs report through their registered source facts. Returns state (running, done, failed, timeout, cancelled or in_doubt), exit_status, signal and duration_ms, separate bounded stdout and stderr tails with secrets redacted, and a bounded terminal file manifest (path, exact bytes, sha256) under approved write paths. Check files.status for an incomplete or unavailable manifest. For a log page pass stream (stdout, stderr, or null for the default) and offset (0 first, then next_offset for the same stream). The output field contains the selected page. Without stream and offset, output is the stdout tail (combined output for older jobs). A failed command can include a recovery_hint alongside stderr. Use only when the launch omitted a result, after a wake or for missing pages. Running jobs return partial state.";
 pub(crate) const SCHEMA: &str = r#"{"type":"object","properties":{"job":{"type":"string","description":"The job operation ID or stream from a command_run started receipt in this run."},"offset":{"type":["integer","null"],"minimum":0},"stream":{"enum":["stdout","stderr",null]}},"required":["job","offset","stream"],"additionalProperties":false}"#;
 
 const STAGE: &str = "result";
 const RESULT_SCOPE: &str = "command_result reads command_run jobs in this run. External research job results are reported in their registered source facts.";
 const JOB_SCHEMA: &str = "synth-code.command-job.v1";
 const JOB_BYTES_MAX: u64 = 1_048_576;
+const EXIT_RECORD: &str = "exit.json";
 /// One output page; a page ends at the last line break inside it when there is one.
 pub(crate) const PAGE_BYTES: usize = 65_536;
 const REDACTED: &str = "[redacted]";
@@ -88,15 +93,236 @@ struct Job {
     cwd: Option<PathBuf>,
     #[serde(default)]
     writes: Vec<PathBuf>,
+    /// Absent on a job an earlier launcher started.
+    started_ms: Option<i64>,
+}
+
+/// How the supervisor says its command ended (python/synth_code/command_supervisor.py).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Ending {
+    Exited,
+    Signaled,
+    Timeout,
+    Cancelled,
+    OutputTooLarge,
+    /// The host could not start it, so nothing ran.
+    NotStarted,
 }
 
 #[derive(Deserialize)]
 struct Exit {
-    ending: String,
+    ending: Ending,
     status: Option<i64>,
     code: Option<String>,
     duration_ms: u64,
     file_manifest: Option<Value>,
+    /// Absent on a job an earlier supervisor ended.
+    ended_ms: Option<i64>,
+}
+
+/// What a job's records say about it. A job that has not ended is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JobState {
+    Running,
+    Done,
+    Failed,
+    Timeout,
+    Cancelled,
+    /// Its supervisor and command are gone and neither recorded how it ended.
+    InDoubt,
+}
+
+impl JobState {
+    /// The states a settled result can report for an ended job, as `command_result` writes them.
+    pub(crate) const ENDED: [Self; 5] = [Self::Done, Self::Failed, Self::Timeout, Self::Cancelled, Self::InDoubt];
+}
+
+impl Exit {
+    fn state(&self) -> JobState {
+        match (self.ending, self.status) {
+            (Ending::Exited, Some(0)) => JobState::Done,
+            (Ending::Timeout, _) => JobState::Timeout,
+            (Ending::Cancelled, _) => JobState::Cancelled,
+            (Ending::Exited | Ending::Signaled | Ending::OutputTooLarge | Ending::NotStarted, _) => JobState::Failed,
+        }
+    }
+
+    fn ended(&self) -> Ended {
+        let state = self.state();
+        let reason = match (state, &self.code, self.status) {
+            (JobState::Done, _, _) => None,
+            (_, Some(code), _) => Some(code.clone()),
+            (_, None, Some(status)) => Some(format!("command_exit_{status}")),
+            (_, None, None) => Some("command_exit_not_recorded".to_owned()),
+        };
+        Ended { state, reason }
+    }
+}
+
+/// How an ended job ended, for the parts of the runtime that act on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub(crate) state: JobState,
+    /// Why, unless it succeeded: `command_exit_3`, `command_timeout`, `command_signal_9`.
+    pub(crate) reason: Option<String>,
+}
+
+/// What can still arrive on a command job's stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Channel {
+    /// Its supervisor or its command is alive, or nothing proves that they are not.
+    Open,
+    /// Both are gone, and the exit record says how the command ended.
+    Closed { ended: Ended, status: Option<i64>, duration_ms: u64 },
+    /// Both are gone, and nothing says how the command ended.
+    Lost(Doubt),
+}
+
+/// Whether a job's command could have acted at some moment, by this host's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    Possible,
+    /// Before it started, or after its last possible end.
+    Gone,
+    /// An earlier launcher or supervisor left no time to compare with.
+    NotRecorded,
+}
+
+/// How a job ended, and when at the latest.
+enum End {
+    NotYet,
+    /// `by_ms` is absent when an earlier supervisor recorded no time and the bridge has not yet
+    /// read the terminal row.
+    Recorded { exit: Exit, by_ms: Option<i64> },
+    /// The bridge found the supervisor and the command gone, and nothing says how it ended.
+    InDoubt { by_ms: i64, doubt: Doubt },
+}
+
+/// Why nothing says how an ended command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Doubt {
+    /// Its supervisor was killed and recorded no exit.
+    WorkerLost,
+    /// Its supervisor recorded an exit, and the record cannot be read.
+    ExitUnreadable,
+}
+
+impl Doubt {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::WorkerLost => "command_worker_lost",
+            Self::ExitUnreadable => "command_exit_unreadable",
+        }
+    }
+
+    const fn hint(self) -> RecoveryHint {
+        match self {
+            Self::WorkerLost => RecoveryHint::CommandWorkerLost {
+                message: "The process that supervised this command stopped without recording an exit, and the command is no longer running. What it changed is unknown. Inspect its declared paths before running it again.",
+            },
+            Self::ExitUnreadable => RecoveryHint::CommandExitUnreadable {
+                message: "The command is no longer running, and the record of how it ended cannot be read. What it changed is unknown. Inspect its declared paths before running it again.",
+            },
+        }
+    }
+}
+
+/// What a job's exit record holds now. The supervisor writes it whole, once.
+enum Receipt {
+    Absent,
+    /// It is there and is no exit record: no later read will differ.
+    Malformed,
+    /// The host refused to read it, which may pass.
+    Unavailable,
+    Read(Exit),
+}
+
+/// One of a run's command jobs: its effect root, the launcher's record and its ending.
+pub(crate) struct CommandJob {
+    root: PathBuf,
+    record: Job,
+    end: End,
+}
+
+impl CommandJob {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn operation(&self) -> &str {
+        &self.record.operation
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        !self.record.writes.is_empty()
+    }
+
+    pub(crate) fn state(&self) -> JobState {
+        match &self.end {
+            End::NotYet => JobState::Running,
+            End::Recorded { exit, .. } => exit.state(),
+            End::InDoubt { .. } => JobState::InDoubt,
+        }
+    }
+
+    /// Either bound alone can rule a moment out; only both together can admit it.
+    pub(crate) fn liveness(&self, at_ms: i64) -> Liveness {
+        let ended_before = match self.end {
+            End::NotYet => Some(false),
+            End::Recorded { by_ms, .. } => by_ms.map(|by_ms| by_ms < at_ms),
+            End::InDoubt { by_ms, .. } => Some(by_ms < at_ms),
+        };
+        let started_after = self.record.started_ms.map(|started_ms| at_ms < started_ms);
+        match (started_after, ended_before) {
+            (Some(true), _) | (_, Some(true)) => Liveness::Gone,
+            (Some(false), Some(false)) => Liveness::Possible,
+            (None, _) | (_, None) => Liveness::NotRecorded,
+        }
+    }
+
+    /// How it ended; `None` while nothing says that it did.
+    pub(crate) fn ended(&self) -> Option<Ended> {
+        match &self.end {
+            End::NotYet => None,
+            End::Recorded { exit, .. } => Some(exit.ended()),
+            End::InDoubt { doubt, .. } => Some(Ended { state: JobState::InDoubt, reason: Some(doubt.code().to_owned()) }),
+        }
+    }
+
+    fn exit(&self) -> Option<&Exit> {
+        match &self.end {
+            End::Recorded { exit, .. } => Some(exit),
+            End::NotYet | End::InDoubt { .. } => None,
+        }
+    }
+
+    fn ending(&self) -> Value {
+        match self.end {
+            End::NotYet | End::Recorded { .. } => ending(self.exit()),
+            End::InDoubt { doubt, .. } => json!({"state": self.state(), "exit_status": null, "signal": null,
+                "duration_ms": null, "ending": doubt.code()}),
+        }
+    }
+
+    fn files(&self) -> Value {
+        match self.end {
+            End::NotYet | End::Recorded { .. } => files(self.exit()),
+            End::InDoubt { doubt, .. } => json!({"status": "unavailable", "reason": doubt.code(), "files": [], "omitted": null}),
+        }
+    }
+
+    /// `stderr` and `stdout` are the redacted tails that go into the result.
+    fn recovery_hint(&self, tx: &Transaction<'_>, stderr: &Value, stdout: &Value) -> Result<Option<RecoveryHint>> {
+        if let End::InDoubt { doubt, .. } = self.end {
+            return Ok(Some(doubt.hint()));
+        }
+        // The launcher resolved the writable paths, so compare them with the resolved root.
+        let workspace = crate::monitors::store::bound_workspace(tx)?.and_then(|root| root.canonicalize().ok());
+        let output = Output { stderr: stderr["text"].as_str(), stdout: stdout["text"].as_str() };
+        Ok(recovery::hint(&self.record, self.exit(), &output, workspace.as_deref()))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -136,8 +362,8 @@ fn refusal(code: ToolRefusalCode, name: &str, cause: String) -> ToolDispatch {
     refused_with(code, EffectRefusal { code: name.to_owned(), stage: STAGE.to_owned(), cause })
 }
 
-/// The job's effect root and record, or why `job` is not one of this run's command jobs.
-fn locate(db: &Connection, run: &str, job: &str) -> Result<Result<(PathBuf, Job), &'static str>> {
+/// The job `job` names (operation id or stream), or why it is not one of this run's command jobs.
+pub(crate) fn command_job(db: &Connection, run: &str, job: &str) -> Result<Result<CommandJob, &'static str>> {
     if job.len() < engine_core::limits::COMMAND_STREAM_PREFIX_CHARS
         || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
@@ -174,13 +400,58 @@ fn locate(db: &Connection, run: &str, job: &str) -> Result<Result<(PathBuf, Job)
     if record.schema != JOB_SCHEMA || !named {
         return Ok(Err("job_record_invalid"));
     }
-    Ok(Ok((root.to_path_buf(), record)))
+    let closed = crate::glyph_bridge::closed(db, run, &stream)?;
+    let end = match (read_exit(root), closed) {
+        (Receipt::Read(exit), closed) => {
+            End::Recorded { by_ms: exit.ended_ms.or(closed.map(|closed| closed.seen_ms)), exit }
+        }
+        (Receipt::Absent, Some(closed)) if closed.in_doubt => {
+            End::InDoubt { by_ms: closed.seen_ms, doubt: Doubt::WorkerLost }
+        }
+        (Receipt::Malformed | Receipt::Unavailable, Some(closed)) if closed.in_doubt => {
+            End::InDoubt { by_ms: closed.seen_ms, doubt: Doubt::ExitUnreadable }
+        }
+        (Receipt::Absent | Receipt::Malformed | Receipt::Unavailable, _) => End::NotYet,
+    };
+    Ok(Ok(CommandJob { root: root.to_path_buf(), record, end }))
 }
 
-fn read_exit(root: &Path) -> Option<Exit> {
-    read_head(&root.join("exit.json"), JOB_BYTES_MAX)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+/// Whether anything can still write to `stream`, and how its command ended when nothing can.
+pub(crate) fn channel(db: &Connection, run: &str, stream: &str) -> Result<Channel> {
+    if !crate::command_run::is_job_stream(stream) {
+        return Ok(Channel::Open);
+    }
+    let Ok(job) = command_job(db, run, stream)? else { return Ok(Channel::Open) };
+    if crate::command_custody::of(&job.root)? != crate::command_custody::Custody::Released {
+        return Ok(Channel::Open);
+    }
+    // A supervisor publishes its exit record before it lets go of its lease, so read it after.
+    Ok(match read_exit(&job.root) {
+        Receipt::Read(exit) => {
+            Channel::Closed { ended: exit.ended(), status: exit.status, duration_ms: exit.duration_ms }
+        }
+        Receipt::Absent => Channel::Lost(Doubt::WorkerLost),
+        Receipt::Malformed => Channel::Lost(Doubt::ExitUnreadable),
+        Receipt::Unavailable => Channel::Open,
+    })
+}
+
+/// Every command job the run launched, or why a launched job's record cannot be read.
+pub(crate) fn command_jobs(db: &Connection, run: &str) -> Result<Vec<Result<CommandJob, &'static str>>> {
+    let streams = db
+        .prepare("SELECT stream FROM glyph_sources WHERE run=? ORDER BY stream")?
+        .query_map([run], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    streams.iter().filter(|stream| crate::command_run::is_job_stream(stream))
+        .map(|stream| command_job(db, run, stream)).collect()
+}
+
+fn read_exit(root: &Path) -> Receipt {
+    match read_head(&root.join(EXIT_RECORD), JOB_BYTES_MAX) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_or(Receipt::Malformed, Receipt::Read),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Receipt::Absent,
+        Err(_) => Receipt::Unavailable,
+    }
 }
 
 fn selected_stream(root: &Path, stream: Option<Stream>) -> Stream {
@@ -194,7 +465,7 @@ fn selected_stream(root: &Path, stream: Option<Stream>) -> Stream {
 }
 
 fn log_final(exit: Option<&Exit>) -> bool {
-    exit.is_some_and(|exit| exit.ending == "exited")
+    exit.is_some_and(|exit| exit.ending == Ending::Exited)
 }
 
 /// Owner-only read routing checks the owner channel before calling this.
@@ -205,14 +476,14 @@ pub(crate) fn owner_log(
     stream: Option<Stream>,
     offset: u64,
 ) -> Result<Value> {
-    let root = match locate(db, run, job)? {
-        Ok((root, _)) => root,
+    let found = match command_job(db, run, job)? {
+        Ok(found) => found,
         Err(cause) => {
             return Ok(json!({"job":job, "reason": cause, "text":null}));
         }
     };
-    let stream = selected_stream(&root, stream);
-    let mut output = page(&root.join(stream.log()), offset, log_final(read_exit(&root).as_ref()));
+    let stream = selected_stream(&found.root, stream);
+    let mut output = page(&found.root.join(stream.log()), offset, log_final(found.exit()));
     output["job"] = json!(job);
     output["stream"] = json!(stream.label());
     Ok(output)
@@ -224,79 +495,35 @@ pub(crate) fn check_measurement_job(
     run: &str,
     job: &str,
 ) -> Result<Result<(), &'static str>> {
-    let root = match locate(tx, run, job)? {
-        Ok((root, _)) => root,
+    let found = match command_job(tx, run, job)? {
+        Ok(found) => found,
         Err(cause) => return Ok(Err(cause)),
     };
-    match read_exit(&root) {
-        Some(exit) if exit.ending == "exited" && exit.status == Some(0) => Ok(Ok(())),
-        Some(_) => Ok(Err("job_did_not_succeed")),
-        None => Ok(Err("job_exit_unavailable")),
-    }
+    Ok(match found.state() {
+        JobState::Done => Ok(()),
+        JobState::Running => Err("job_exit_unavailable"),
+        JobState::Failed | JobState::Timeout | JobState::Cancelled => Err("job_did_not_succeed"),
+        JobState::InDoubt => Err("job_ended_in_doubt"),
+    })
 }
 
 /// `state`, plus exit status, signal and duration, from `exit.json` (absent: running).
 fn ending(exit: Option<&Exit>) -> Value {
     let Some(exit) = exit else {
-        return json!({"state": "running", "exit_status": null, "signal": null, "duration_ms": null, "ending": null});
+        return json!({"state": JobState::Running, "exit_status": null, "signal": null, "duration_ms": null, "ending": null});
     };
-    let state = match (exit.ending.as_str(), exit.status) {
-        ("exited", Some(0)) => "done",
-        ("timeout", _) => "timeout",
-        ("cancelled", _) => "cancelled",
-        _ => "failed",
-    };
-    let signal = match (exit.ending.as_str(), exit.status) {
-        ("signaled", Some(status)) => json!(-status),
+    let signal = match (exit.ending, exit.status) {
+        (Ending::Signaled, Some(status)) => json!(-status),
         _ => Value::Null,
     };
-    json!({"state": state, "exit_status": exit.status, "signal": signal, "duration_ms": exit.duration_ms,
+    json!({"state": exit.state(), "exit_status": exit.status, "signal": signal, "duration_ms": exit.duration_ms,
            "ending": exit.code.clone().unwrap_or_else(|| "completed".to_owned())})
-}
-
-#[derive(Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-enum RecoveryHint {
-    WritableRootAlreadyExists { message: &'static str },
-}
-
-fn recovery_hint(job: &Job, exit: Option<&Exit>, stderr: &Value) -> Option<RecoveryHint> {
-    if !exit.is_some_and(|exit| exit.ending == "exited" && exit.status.is_some_and(|status| status > 0)) {
-        return None;
-    }
-    // Terminal stderr is command output. Use it only to match an approved path and advise the caller.
-    let line = stderr["text"].as_str()?.lines().rev().find(|line| !line.trim().is_empty())?;
-    let quoted = line.strip_prefix("FileExistsError: [Errno 17] File exists: ")?;
-    let quote = quoted.chars().next().filter(|quote| matches!(*quote, '\'' | '"'))?;
-    let path = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
-    if path.is_empty() || path.contains([quote, '\\']) {
-        return None;
-    }
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        job.cwd.as_ref().filter(|cwd| cwd.is_absolute())?.join(path)
-    };
-    job.writes.contains(&path).then_some(RecoveryHint::WritableRootAlreadyExists {
-        message: "The command reported that a declared writable path already exists. If it requires a new output, use a fresh child path under a dedicated writable parent and leave the child out of writes.",
-    })
 }
 
 /// Names whose `NAME=value` / `NAME: value` assignment is masked.
 fn secret_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"].iter().any(|word| upper.contains(word))
-}
-
-/// A token shaped like a known credential.
-fn secret_token(token: &str) -> bool {
-    const PREFIXES: [&str; 12] =
-        ["sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "glpat-"];
-    let long = token.len() >= 20;
-    (long && PREFIXES.iter().any(|prefix| token.starts_with(prefix)))
-        || (token.len() == 20 && (token.starts_with("AKIA") || token.starts_with("ASIA")) && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-        || (token.starts_with("eyJ") && token.matches('.').count() == 2 && long)
 }
 
 fn token_byte(b: u8) -> bool {
@@ -333,7 +560,7 @@ fn redact_line(line: &str) -> String {
             } else {
                 out.push_str(REDACTED);
             }
-        } else if secret_token(token) {
+        } else if issued_key(token) || token.split(['/', '=']).any(issued_key) {
             out.push_str(REDACTED);
         } else {
             out.push_str(token);
@@ -357,7 +584,8 @@ fn redact_window(text: &str, mut in_key: bool) -> String {
             }
             continue;
         }
-        out.push(redact_line(line));
+        let line = crate::secret_shapes::redact(line, REDACTED);
+        out.push(redact_line(&crate::secret_fields::redact(&line, REDACTED)));
     }
     if in_key {
         out.push(REDACTED.to_owned());
@@ -458,102 +686,47 @@ pub(crate) fn page(path: &Path, offset: u64, finished: bool) -> Value {
            "next_offset": if full && next < length { json!(next) } else { Value::Null }, "bytes": length})
 }
 
-/// `command_result`: core only (dispatch gates it).
-/// A monitor may wait behind a running turn. Read settled facts at reservation,
-/// so a late wake sees results consumed after the monitor fired.
-pub(crate) fn resume_context(tx: &Transaction<'_>, run: &str, payload: &str) -> Result<Option<Value>> {
-    let wake: Value = serde_json::from_str(payload)?;
-    let monitor = &wake["trigger"]["monitor"]["monitor"];
-    let Some(stream) = monitor["source"]["stream"].as_str() else { return Ok(None) };
-    if monitor["source"]["type"] != "glyph" || !stream.starts_with(STREAM_PREFIX) {
-        return Ok(None);
-    }
-    let Ok((root, job)) = locate(tx, run, stream)? else { return Ok(None) };
-    let Some(exit) = read_exit(&root) else { return Ok(None) };
-    let mut summary = ending(Some(&exit));
-    summary["job"] = json!(job.operation);
-    // Page reads and earlier running states cannot establish delivery of a terminal result.
-    let read: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM turn_step_calls c JOIN turns t ON t.run=c.run AND t.id=c.turn
-         WHERE c.run=?1 AND t.role='core' AND c.state='settled' AND (
-           (c.name='command_result' AND json_extract(c.arguments,'$.job') IN (?2,?3)
-             AND json_extract(c.arguments,'$.offset') IS NULL
-             AND json_extract(c.output,'$.output.state') IN ('done','failed','timeout','cancelled'))
-           OR (c.name='command_run' AND json_extract(c.output,'$.output.job')=?2
-             AND json_extract(c.output,'$.output.result.state') IN ('done','failed','timeout','cancelled'))))",
-        params![run, job.operation, stream], |r| r.get(0))?;
-    summary["already_read"] = json!(read);
-    let (last, latest): (Option<i64>, Option<i64>) = tx.query_row(
-        "SELECT max(CASE WHEN json_extract(payload,'$.job')=?3 THEN seq END),max(seq)
-         FROM native_domain_events WHERE run=?1 AND kind=?2",
-        params![run, crate::surface::native::MEASUREMENT_GRADE, job.operation], |r| Ok((r.get(0)?,r.get(1)?)))?;
-    summary["job_grade_seq"] = json!(last);
-    // This may be another job's result, for example a baseline before a timeout.
-    if let Some(seq) = latest {
-        summary["latest_run_progress"] = crate::grade_record::experiment_progress(tx, run, seq)?;
-    }
-    Ok(Some(summary))
-}
-
-/// Background jobs can finish without a later result request. Consume their
-/// private grade references on the terminal Glyph row even when Core moved on.
-/// The stream prompts a read of the authoritative exit record.
-pub(crate) fn record_finished_grades(
-    tx: &Transaction<'_>, run: &str, stream: &str, cause: i64,
-) -> Result<()> {
-    let Ok((root, job)) = locate(tx, run, stream)? else { return Ok(()) };
-    let Some(exit) = read_exit(&root) else { return Ok(()) };
-    attach_evaluator_grades(tx, run, cause, &root, &job, &exit, &mut ending(Some(&exit)))
-}
-
-// A script can exit with an error after its evaluator has committed valid grades.
-// In that case only the dedicated reference channel can recover those grades.
-fn attach_evaluator_grades(
-    tx: &Transaction<'_>, run: &str, cause: i64, root: &Path, job: &Job,
-    exit: &Exit, result: &mut Value,
-) -> Result<()> {
-    if exit.ending != "exited" || !exit.status.is_some_and(|status| status >= 0) {
-        return Ok(());
-    }
-    crate::grade_record::attach(tx, run, cause, root, &job.operation, exit.status == Some(0), result)
-}
-
 /// Only the model-facing settled call is enriched. The immutable launch receipt
 /// remains valid for reconciliation, and replay reads the original settled output.
 pub(crate) fn inline(tx: &Transaction<'_>, run: &str, cause: i64, started: &serde_json::value::RawValue) -> Result<String> {
     let mut receipt: Value = serde_json::from_str(started.get())?;
     let job = receipt["job"].as_str().ok_or_else(|| anyhow::anyhow!("missing command job"))?;
-    if let Ok((root, record)) = locate(tx, run, job)? {
-        if let Some(exit) = read_exit(&root) {
-            let mut result = result_tail(&root, &record, &exit);
-            attach_evaluator_grades(tx, run, cause, &root, &record, &exit, &mut result)?;
-            receipt["result"] = result;
-        }
+    // A job whose record cannot be read keeps its plain receipt; `command_result` names the cause.
+    if let Ok(found) = command_job(tx, run, job)?
+        && let Some(result) = ended_result(tx, run, cause, &found)?
+    {
+        receipt["result"] = result;
     }
     Ok(crate::tool_registry::ToolOutput::Complete {
         output: Some(serde_json::value::to_raw_value(&receipt)?),
     }.encode())
 }
 
-fn result_tail(root: &Path, job: &Job, exit: &Exit) -> Value {
-    let mut result = ending(Some(exit));
-    let stdout = selected_stream(root, None);
-    let finished = log_final(Some(exit));
-    result["stdout"] = tail(&root.join(stdout.log()), finished);
-    result["stderr"] = tail(&root.join(Stream::Stderr.log()), finished);
-    result["files"] = files(Some(exit));
+/// An ended job's whole bounded result with its grades; `None` while it runs.
+pub(crate) fn ended_result(tx: &Transaction<'_>, run: &str, cause: i64, job: &CommandJob) -> Result<Option<Value>> {
+    if matches!(job.end, End::NotYet) {
+        return Ok(None);
+    }
+    let mut result = job.ending();
+    let stdout = selected_stream(&job.root, None);
+    let finished = log_final(job.exit());
+    result["stdout"] = tail(&job.root.join(stdout.log()), finished);
+    result["stderr"] = tail(&job.root.join(Stream::Stderr.log()), finished);
+    result["files"] = job.files();
     result["redaction"] = json!("patterns");
-    if let Some(hint) = recovery_hint(job, Some(exit), &result["stderr"]) {
+    if let Some(hint) = job.recovery_hint(tx, &result["stderr"], &result["stdout"])? {
         result["recovery_hint"] = json!(hint);
     }
-    result
+    crate::evaluated_grade::attach(tx, run, cause, job, &mut result)?;
+    Ok(Some(result))
 }
 
+/// `command_result`: core only (dispatch gates it).
 pub(crate) fn read(tx: &Transaction<'_>, run: &str, cause: i64, arguments: &str) -> Result<ToolDispatch> {
     let Ok(args) = serde_json::from_str::<Args>(arguments) else {
         return Ok(refusal(ToolRefusalCode::ToolArgumentsInvalid, "command_result_arguments_invalid", "job".to_owned()));
     };
-    let (root, job) = match locate(tx, run, &args.job)? {
+    let found = match command_job(tx, run, &args.job)? {
         Ok(found) => found,
         Err(cause) => {
             return Ok(refusal(
@@ -563,11 +736,11 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, cause: i64, arguments: &str)
             ));
         }
     };
-    let exit = read_exit(&root);
-    let finished = log_final(exit.as_ref());
-    let stream = selected_stream(&root, args.stream);
+    let root = &found.root;
+    let finished = log_final(found.exit());
+    let stream = selected_stream(root, args.stream);
     let log = root.join(stream.log());
-    let mut reply = ending(exit.as_ref());
+    let mut reply = found.ending();
     reply["job"] = json!(args.job);
     reply["output_stream"] = json!(stream.label());
     reply["output"] = match args.offset {
@@ -585,16 +758,14 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, cause: i64, arguments: &str)
         } else {
             tail(&root.join(Stream::Stderr.log()), finished)
         };
-        if let Some(hint) = recovery_hint(&job, exit.as_ref(), &reply["stderr"]) {
+        if let Some(hint) = found.recovery_hint(tx, &reply["stderr"], &reply["stdout"])? {
             reply["recovery_hint"] = json!(hint);
         }
     }
-    if args.offset.is_none()
-        && let Some(exit) = exit.as_ref()
-    {
-        attach_evaluator_grades(tx, run, cause, &root, &job, exit, &mut reply)?;
+    if args.offset.is_none() {
+        crate::evaluated_grade::attach(tx, run, cause, &found, &mut reply)?;
     }
-    reply["files"] = files(exit.as_ref());
+    reply["files"] = found.files();
     reply["redaction"] = json!("patterns");
     complete(&reply)
 }

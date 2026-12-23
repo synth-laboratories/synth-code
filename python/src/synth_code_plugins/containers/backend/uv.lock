@@ -218,13 +218,13 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "packaging", specifier = ">=24" },
-    { name = "synth-containers", path = "wheelhouse/synth_containers-0.5.0-py3-none-any.whl" },
+    { name = "synth-containers", path = "wheelhouse/synth_containers-0.5.1-py3-none-any.whl" },
 ]
 
 [[package]]
 name = "synth-containers"
-version = "0.5.0"
-source = { path = "wheelhouse/synth_containers-0.5.0-py3-none-any.whl" }
+version = "0.5.1"
+source = { path = "wheelhouse/synth_containers-0.5.1-py3-none-any.whl" }
 dependencies = [
     { name = "anyio" },
     { name = "certifi" },
@@ -239,7 +239,7 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { filename = "synth_containers-0.5.0-py3-none-any.whl", hash = "sha256:cedd1574c195cda37daa3cb20f9d9d2ee5c9af45c42a7706a9d5a80ae22cb8b5" },
+    { filename = "synth_containers-0.5.1-py3-none-any.whl", hash = "sha256:6649e15522015599a5e4667b89724efcd7fabdde82e0466a2bbae3e457e47c09" },
 ]
 
 [package.metadata]
@@ -275,11 +275,11 @@ provides-extras = ["finite-recorder", "harbor-serve", "native-harbor", "native-h
 
 [[package]]
 name = "synth-glyph"
-version = "0.0.5"
+version = "0.0.6"
 source = { registry = "wheelhouse" }
 wheels = [
-    { path = "synth_glyph-0.0.5-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:c87c5f70d80897659261715ccaa201cca10aec2d07c2cc02dc2564f53ccb5b72" },
-    { path = "synth_glyph-0.0.5-py3-none-macosx_11_0_arm64.whl", hash = "sha256:64a490e0dc1748055a81a1f05ba678662784710c17f267957ac45e2b72c2e6d8" },
+    { path = "synth_glyph-0.0.6-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:5970d6e08a3c3756bf0ef3c333c6d9020d3586a5a90c6726a17262abb4c05693" },
+    { path = "synth_glyph-0.0.6-py3-none-macosx_11_0_arm64.whl", hash = "sha256:963dcb8ada819aeb1c500cf31a9b348310eed43b15c5b18204b8a7ac2f34a797" },
 ]
 
 [[package]]

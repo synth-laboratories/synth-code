@@ -5,8 +5,8 @@ the owner's approval. It snapshots the approved bytes (each SHA-256 checked as i
 resolves the approved credentials by name, and starts :mod:`synth_code.script_supervisor`
 detached. The launcher owns the run identity: the Glyph directory, the stream id
 ``<name>-<operation[:12]>`` and the run id are derived from the dispatch operation, never chosen
-by the script. Credential values never leave process memory: the receipt, job file, logs and
-Glyph rows carry names and sources only.
+by the script. Credential values travel by pipe and stay in process memory: the receipt, job file,
+process environments, logs and Glyph rows never carry them.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from pathlib import Path, PurePosixPath
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
+
+from . import credential_pipe
 
 # The env names live beside the producer that adopts them (glyph_progress ships in both editions).
 from .glyph_progress import GLYPH_DIR_ENV, OUTPUT_DIR_ENV, RUN_ENV
@@ -340,15 +342,17 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
         "argv": argv,
     }
     (root / "job.json").write_text(json.dumps(job, separators=(",", ":")), encoding="utf-8")
-    from .rex_protocol import scrub_osc7577_env
-
     with (root / "worker.log").open("ab") as log:
         worker = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", _SUPERVISOR_BOOTSTRAP,
              *map(str, host_import_roots()), str(root)],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root,
-            env=scrub_osc7577_env({"LC_ALL": "C", **credentials}), start_new_session=True,
+            stdin=subprocess.PIPE, stdout=log, stderr=log, cwd=root,
+            env={"LC_ALL": "C"}, start_new_session=True,
         )
+    try:
+        credential_pipe.send(worker, credentials)
+    except BrokenPipeError as error:
+        raise _refuse("script_worker_unavailable", "worker_ended_before_credentials") from error
     # The runtime stays up while this worker lives and exit.json is absent (SYN-6658).
     pending = root / "worker.pid.tmp"
     pending.write_text(str(worker.pid), encoding="utf-8")

@@ -20,7 +20,8 @@ from typing import Any
 from . import ui_trace
 from .activity_grouping import AUTO_GROUP_PREFIX
 from .approvals import (
-    DECIDING_LABEL,
+    NOT_CONFIRMED,
+    ApprovalKey,
     ApprovalQueue,
     ApprovalsUnavailable,
     Decided,
@@ -28,8 +29,13 @@ from .approvals import (
     DecisionResult,
     run_decision,
 )
+from .automation_model import Snapshot
+from .blocks import BLOCK_SURFACE_PREFIX
+from .cards_due import CardsDue, changes_cards
+from .cells import cell_width
 from .client import Rejected
 from .edition import Edition, SubagentsPack, side_agents_available
+from .fault_words import failed_line
 from .file_edit_facts import is_file_edit
 from .input_owner import APPROVAL_KEYS
 from .job_surface import JOB_PACKS, project_job
@@ -50,13 +56,14 @@ from .rex_protocol import ProgramStatus
 from .rex_tool_selection import RexToolSelection
 from .rex_view import float_tool, job_action
 from .source_measurement import SourceMeasurement
-from .surface_adapters import TuiHostAdapter, format_trust_badge
+from .surface_adapters import TuiHostAdapter
 from .surface_graph import (
     SceneSpec,
     SurfaceGraphError,
     SurfaceGraphStore,
     SurfaceRecord,
     SurfaceVisibility,
+    TrustState,
 )
 from .surface_lua import (
     LuaScriptSource,
@@ -87,6 +94,7 @@ _LAYOUT_EVENTS = {
     "effect.proposed",
     "effect.approved",
     "effect.denied",
+    "effect.deferred",
     "effect.superseded",
     "effect.approval.refused",
     "effect.refused",
@@ -132,26 +140,15 @@ def plugin_host_notices(host: SurfaceHost) -> list[str]:
     if (refused := host.last_refused) is not None:
         noun = "source" if host.sources_refused == 1 else "sources"
         rows.append(
-            f"{host.sources_refused} {noun} refused · {refused.code} {refused.maximum}"
-            f" · every source is mounted or pinned · latest {refused.source}"
+            f"{host.sources_refused} panel {noun} left out · at most {refused.maximum} at once"
         )
     if evicted := host.receipt_pins_evicted:
-        noun = "pin" if evicted == 1 else "pins"
+        noun = "" if evicted == 1 else "s"
         rows.append(
-            f"{evicted} older tool receipt {noun} dropped"
-            f" · plugin_host_receipt_pins_max {LIMITS.plugin_host_receipt_pins_max}"
+            f"{evicted} older pinned result{noun} dropped"
+            f" · at most {LIMITS.plugin_host_receipt_pins_max} at once"
         )
     return rows
-
-
-def _approval_event(kind: str) -> bool:
-    """Every effect lifecycle step re-syncs the card queue, not just proposals and decisions.
-
-    A sync that lands between `approve` and `execute` still sees the effect pending (phase
-    `approved`); only a later lifecycle event (dispatching/succeeded/settled/...) or the turn's
-    end can retract that card, so those must re-sync too.
-    """
-    return kind.startswith(("effect.", "approval.")) or kind == "turn.finished"
 
 
 def _fetch_approvals(client, workspace) -> ApprovalQueue:
@@ -195,9 +192,7 @@ class SnapshotFailed(RuntimeError):
 
     def __init__(self, source: str, cause: OSError | ValueError | KeyError | TypeError):
         self.fault = SnapshotFault.UNREACHABLE if isinstance(cause, OSError) else SnapshotFault.MALFORMED
-        super().__init__(
-            f"Source {source} snapshot {self.fault.value} · {type(cause).__name__}: {cause}"
-        )
+        super().__init__(failed_line("Panel not updated", cause))
         self.source = source
         self.cause = cause
 
@@ -212,6 +207,7 @@ class TerminalSurfaces:
         worker: UiWorker | None = None,
         rex_server: str | None = None,
         subagents_pack: Callable[[], SubagentsPack] = lambda: SubagentsPack.OFF,
+        automations: Callable[[], Snapshot | None] = lambda: None,
     ):
         self.client = client
         # The run's subagents pack switch (SYN-6299): a pack-off public run opens no side panel.
@@ -225,7 +221,7 @@ class TerminalSurfaces:
         self._decision_message: str | None = None
         self.workspace = workspace
         self.paused_measurements = PausedMeasurements(
-            workspace if getattr(client, "viewer", None) is None else None, getattr(client, "run", ""),
+            client, automations, lambda read: self.worker.submit(CallKind.DAEMON, read).future,
         )
         self.agent_ui = AgentUi()
         self._agent_write: Future | None = None
@@ -270,6 +266,7 @@ class TerminalSurfaces:
         self._job_updates = LiveJobUpdates()
         self._desktop_notices = DesktopNotices(sys.stdout)
         self.approvals = ApprovalQueue()
+        self.cards_due = CardsDue()
         self._approvals_dirty = False
         self._approvals_sync: Future | None = None
         # Local decisions made; a sync launched before the latest one may predate it.
@@ -314,10 +311,14 @@ class TerminalSurfaces:
             if (view_state := metadata.get("view_state")) is not None:
                 self.host.set_layout(view_state)
             self._approvals_dirty = True
+            self.cards_due.expect(frame["history"].get("approvals", ()))
+            for asked in frame["history"].get("approvals", ()):
+                self.approvals.asked(asked)
             if frame["history"].get("approvals"):
                 self.host.approval_pending = True
                 self._focus_generation += 1
             self.host.seed_receipt_pins(metadata.get("tool_pins", ()))
+            self.host.seed_answers(frame["history"])
             if "sources" in metadata:
                 # Index entries omit views. Declared producers are renderable only
                 # after their full registration is hydrated from a source snapshot.
@@ -330,8 +331,10 @@ class TerminalSurfaces:
         elif kind == "event":
             event = frame["event"]
             self._desktop_notices.observe(event, online=self._online)
-            if _approval_event(event["kind"]):
+            if changes_cards(event["kind"]):
                 self._approvals_dirty = True
+                self.cards_due.expect((event,))
+                self.approvals.asked(event)
                 self.approvals.observe(event)
             if is_file_edit(event):
                 return
@@ -423,8 +426,10 @@ class TerminalSurfaces:
         if isinstance(request, str):
             return request  # refused: a decision is in flight; no state changed
         if request is None:
-            ui_trace.emit("approval", "view", source=source, target=self._approval_state(),
-                          key=key, painted=matched, input_kind=input_kind)
+            # A card that hides a part takes no approval yet: that key did nothing.
+            if key == ApprovalKey.VIEW.value or (card.effect, card.digest) not in self.approvals.unread:
+                ui_trace.emit("approval", "view", source=source, target=self._approval_state(),
+                              key=key, painted=matched, input_kind=input_kind)
             return None
         try:
             job = self.worker.submit(CallKind.DAEMON, run_decision, self.client, request)
@@ -447,9 +452,10 @@ class TerminalSurfaces:
         if outcome is PENDING:
             return None
         self._decision = None
+        self.cards_due.effects |= {request.effect}  # Its card goes now, its row comes with the fact.
         if isinstance(outcome, Failed):
             self.approvals.deciding = None
-            message = f"{DECIDING_LABEL[request.verdict]} failed · {request.path} · {outcome}"
+            message = f"{NOT_CONFIRMED[request.verdict]} · {request.target} · {outcome}"
         else:
             message = self.approvals.settle(request, outcome.value)
         # The decision changed daemon state; a sync launched while it ran may predate it.
@@ -462,6 +468,12 @@ class TerminalSurfaces:
                       key=flight.key, painted=True, input_kind=flight.input_kind)
         self._approvals_dirty = True
         return message
+
+    def carded(self, *, covered: bool) -> frozenset[str]:
+        """The proposals that get no row in the talk. A card on screen, not COVERED by a page, speaks for
+        the ones behind it, and nothing stands in for a card on its way."""
+        shown = () if covered else self.approvals.cards
+        return self.cards_due.effects | {card.effect for card in shown}
 
     def take_decision_message(self) -> str | None:
         """The status line of a decision that finished since the last frame, if any."""
@@ -492,6 +504,8 @@ class TerminalSurfaces:
                     queue.deciding = self.approvals.deciding
                     self.approvals = queue
                     ui_trace.emit("approval", "sync", source=source, target=self._approval_state())
+            if not self._approvals_dirty:
+                self.cards_due.effects = frozenset()
         if self._approvals_dirty and self._approvals_sync is None:
             self._approvals_dirty = False
             self._approvals_sync_decided = self._approvals_decided
@@ -514,7 +528,7 @@ class TerminalSurfaces:
             try:
                 future.result()
             except (OSError, ValueError, TimeoutError) as error:
-                self.status = f"Float tool · {error}"
+                self.status = failed_line("Not floated", error)
         if (message := self._drain_decision()) is not None:
             self._decision_message = message
         self._update_approvals()
@@ -523,7 +537,7 @@ class TerminalSurfaces:
             try:
                 request.result()
             except (OSError, ValueError, KeyError, TypeError) as error:
-                self.status = f"Agent UI · {error}"
+                self.status = failed_line("Panels not changed", error)
         if self._write is not None and self._write.done():
             future, self._write = self._write, None
             self._accept_layout(
@@ -590,17 +604,18 @@ class TerminalSurfaces:
             result = future.result()
             if "preview" in result:
                 candidate = result["preview"]["layout"]
-                self.status = f"Preview · {candidate['tiling']} · {len(candidate['mounts'])} mounts"
+                panels = len(candidate["mounts"])
+                self.status = f"Preview · {code_label(candidate['tiling'])} · {panels} panel{'' if panels == 1 else 's'}"
                 return
             previous_pending = self.host.approval_pending
             self.host.set_layout(result)
             if focus_generation != self._focus_generation and previous_pending:
                 self.host.approval_pending = True
             if report:
-                self.status = f"Layout · {self.host.layout.tiling.value} · #{self.host.layout.revision}"
+                self.status = f"Layout · {code_label(self.host.layout.tiling.value)}"
         except (OSError, ValueError, KeyError, TypeError) as error:
             if report:
-                self.status = f"Layout · {error}"
+                self.status = failed_line("Layout not changed", error)
 
     @property
     def side(self) -> bool:
@@ -660,7 +675,7 @@ class TerminalSurfaces:
                 agent_inline = True
                 shown, hidden = fit_rows(items, room)
                 mounted_inline = list(mounted_inline) + [("status", "Agent checklist")] + [
-                    ("detail", f"{glyphs.get(item['state'], '?')} {item['text']}") for item in shown
+                    ("detail", f"{glyphs.get(item['state'], '·')} {item['text']}") for item in shown
                 ] + ([("muted", more_marker(hidden))] if hidden else [])
         card = self.approvals.focused
         shown_card = None
@@ -1108,7 +1123,7 @@ class TerminalSurfaces:
         declared = self.host.declared.get(source)
         if declared is None or view not in declared.views:
             return None
-        paused = self.paused_measurements.get(panel, source, view, declared.registration_sha256)
+        paused = self.paused_measurements.get(panel, source, view)
         if paused is not None:
             measurement = paused.measurement
         else:
@@ -1268,53 +1283,43 @@ def _redact_text(text: str) -> str:
     return cleaned
 
 
-def _format_panels_list(snapshot: Mapping[str, Any], tui: TuiHostAdapter) -> str:
-    surfaces = list(snapshot.get("surfaces") or ())
-    if not surfaces:
-        return "No dynamic panels registered."
-    revision = int(snapshot.get("revision", 0))
-    live_count = sum(
-        1
-        for item in surfaces
-        if isinstance(item, Mapping)
-        and str((item.get("intent") or {}).get("visibility") or "") != SurfaceVisibility.RETIRED.value
-    )
-    visible_count = sum(
-        1
-        for item in surfaces
-        if isinstance(item, Mapping)
-        and str((item.get("intent") or {}).get("visibility") or "") == SurfaceVisibility.VISIBLE.value
-    )
-    lines = [f"Dynamic panels (rev={revision}, {live_count} live, {visible_count} visible)"]
-    if tui.footer_tray:
-        lines.append(f"Tray: {tui.footer_tray}")
-    lines.append("")
-    for item in surfaces:
+# The Mac app has the same words (`VisualPanelTrust.label` in macos/SideAngel/PanelHeader.swift).
+_TRUST_WORDS = {
+    TrustState.COMPILED_ONLY: "Compiled only",
+    TrustState.SEMANTICALLY_VERIFIED: "Verified",
+    TrustState.PROVISIONAL_UNDERSTANDING: "Provisional",
+    TrustState.TIMED_CREDIT: "Timed credit",
+    TrustState.HUMAN_APPROVED: "Approved",
+}
+
+
+def _panel_state(item: Mapping[str, Any], *, block: bool) -> str:
+    """What a person has to know about a panel before trusting it. A block shows data, so it needs no review."""
+    intent = item.get("intent") if isinstance(item.get("intent"), Mapping) else {}
+    if intent.get("visibility") == SurfaceVisibility.RETIRED.value:
+        return "Closed"
+    if item.get("stale"):
+        return "Stale"
+    return "" if block else _TRUST_WORDS[TrustState(item.get("trust_state") or TrustState.COMPILED_ONLY)]
+
+
+def _format_panels_list(snapshot: Mapping[str, Any]) -> str:
+    """Each panel by its title, its state in words, and the command that opens it."""
+    rows: list[tuple[str, str, str]] = []
+    for item in snapshot.get("surfaces") or ():
         if not isinstance(item, Mapping):
             continue
         sid = str(item.get("surface_id") or "")
-        title = str(item.get("title") or sid)
-        kind = str(item.get("kind") or "glyph")
-        intent = item.get("intent") if isinstance(item.get("intent"), Mapping) else {}
-        vis = str(intent.get("visibility") or "hidden_warm")
-        badged = bool(item.get("badged", False))
-        stale = bool(item.get("stale", False))
-        trust_state = str(item.get("trust_state") or "compiled_only")
-        trust_badge = format_trust_badge(trust_state, stale=stale)
-        if vis == SurfaceVisibility.VISIBLE.value:
-            dot = "●"
-        elif vis == SurfaceVisibility.RETIRED.value:
-            dot = "×"
-        elif badged:
-            dot = "◉"
-        else:
-            dot = "○"
-        stale_note = f"  [STALE: {item.get('invalidated_reason') or 'target_changed'}]" if stale else ""
-        lines.append(f"  {dot} {sid}  {title}  [{kind}]  {vis}  [{trust_badge}]{stale_note}")
-    cards = list(tui.overlay_cards.values())
-    if cards:
-        lines.append("")
-        lines.extend(cards)
+        block = sid.startswith(BLOCK_SURFACE_PREFIX)
+        opens = f"/blocks {sid.removeprefix(BLOCK_SURFACE_PREFIX)}" if block else f"/panels show {sid}"
+        rows.append((str(item.get("title") or sid), _panel_state(item, block=block), opens))
+    if not rows:
+        return "No panels"
+    names, states = (max(cell_width(row[column]) for row in rows) for column in (0, 1))
+    lines = ["1 panel" if len(rows) == 1 else f"{len(rows)} panels", ""]
+    for title, state, opens in rows:
+        cells = [(title, names), *([(state, states)] if states else [])]
+        lines.append("  ".join([*(text + " " * (width - cell_width(text)) for text, width in cells), opens]))
     return _redact_text("\n".join(lines))
 
 
@@ -1354,7 +1359,7 @@ def run_panels_command(
                 empty_snapshot = {"revision": 0, "surfaces": [], "active_scenes": [], "footer_tray": ""}
                 if as_json:
                     return True, json.dumps(empty_snapshot, indent=2, sort_keys=True)
-                return True, "No dynamic panels registered."
+                return True, "No panels"
             store = SurfaceGraphStore(resolved_store)
             snapshot = store.redacted_snapshot(include_retired=include_retired)
             tui = TuiHostAdapter(ansi=False)
@@ -1362,7 +1367,7 @@ def run_panels_command(
             if as_json:
                 payload = {**snapshot, "footer_tray": tui.footer_tray}
                 return True, _redact_text(json.dumps(payload, indent=2, sort_keys=True))
-            return True, _format_panels_list(snapshot, tui)
+            return True, _format_panels_list(snapshot)
 
         if verb == "show":
             surface_id: str | None = None
@@ -1392,11 +1397,14 @@ def run_panels_command(
                 raise ValueError(f"Panel '{surface_id}' not found (no panels registered).")
             store = SurfaceGraphStore(resolved_store)
             anchor, role = _map_placement(placement)
+            now = store.get_surface(surface_id)
+            # A panel that is on every screen stays there when a person reads it here.
+            everywhere = placement is None and now.active_host is None and now.intent.visibility is SurfaceVisibility.VISIBLE
             record = store.show_surface(
                 surface_id,
                 anchor=anchor,
                 role=role,
-                host_id="mac_pill" if placement == "beside_pill" else "tui",
+                host_id="mac_pill" if placement == "beside_pill" else None if everywhere else "tui",
                 user_typing=user_typing,
             )
             tui = TuiHostAdapter(ansi=False)
@@ -1404,7 +1412,7 @@ def run_panels_command(
             status_word = "Badged" if record.badged else "Shown"
             header = (
                 f"{status_word} panel '{record.surface_id}' ({record.title}) · "
-                f"{record.intent.visibility.value}"
+                f"{code_label(record.intent.visibility.value)}"
             )
             card = tui.overlay_cards.get(record.surface_id)
             if card:
@@ -1430,7 +1438,7 @@ def run_panels_command(
             store = SurfaceGraphStore(resolved_store)
             record = store.hide_surface(surface_id, minimized=minimized)
             return False, _redact_text(
-                f"Hidden panel '{record.surface_id}' ({record.title}) · {record.intent.visibility.value}"
+                f"Hidden panel '{record.surface_id}' ({record.title}) · {code_label(record.intent.visibility.value)}"
             )
 
         if verb == "hide-all":
@@ -1602,7 +1610,7 @@ def run_panels_command(
                 return True, _redact_text(json.dumps(receipt, indent=2, sort_keys=True))
             lines = [
                 f"Captured panel screenshot '{record.surface_id}' ({record.title})",
-                f"Source: {shot.source_mode} · trust={record.trust_state.value} · stale={record.stale}",
+                f"Source · {code_label(str(shot.source_mode))} · {code_label(record.trust_state.value)}" + (" · Out of date" if record.stale else ""),
                 f"Path: {shot.path}",
                 f"SHA-256: {shot.sha256}",
                 f"Size: {shot.width}x{shot.height} ({shot.byte_size} bytes)",
@@ -1654,8 +1662,8 @@ def run_panels_command(
                 path=str(script_path),
             )
             syntax_res = verify_lua_syntax(script_src.source, source_name=script_src.name)
-            orch = LuaSurfaceOrchestrator(validate_syntax=False)
-            reg_plan = orch.load_script(script_src, validate_syntax=False)
+            orch = LuaSurfaceOrchestrator()
+            reg_plan = orch.load_script(script_src)
 
             event_payload: dict[str, Any] = {}
             if payload_raw is not None:

@@ -16,17 +16,22 @@ import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .client import Client
 from .limits import LIMITS
+from .versioning import HOST_RELEASE
 
 TOOL = "open_side_agent_panel"
 HIDE_MONITOR = "hide_monitor"
 STATE_ENV = "SYNTH_CODE_PANEL_STATE"
 _PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 _FRAME_LIMIT = LIMITS.panel_request_frame_bytes_max
+_DRAFT_SCHEMA = "synth-code.message-draft.v1"
+# How long a terminal that is attached may take to pick a message up.
+_TAKEN_SECONDS = 2.0
 
 
 class PanelUnavailable(ValueError):
@@ -84,6 +89,7 @@ def _signal(path):
 class PanelRequests:
     take: Callable[[], bool]
     wake_fd: int | None = None
+    take_draft: Callable[[], str | None] = lambda: None
 
     def __call__(self) -> bool:
         return self.take()
@@ -109,6 +115,7 @@ def panel_requests(client):
                 active = False
             else:
                 _consume(pending)
+                _consume(guard.with_suffix(".draft"))
                 wake_path = guard.with_suffix(".wake")
                 try:
                     os.mkfifo(wake_path, 0o600)
@@ -134,31 +141,103 @@ def panel_requests(client):
                     pass
                 return _consume(pending)
 
+        def take_draft():
+            with _guard(guard):
+                return _read_draft(guard.with_suffix(".draft")) if active else None
+
         try:
-            yield PanelRequests(poll, wake_fd)
+            yield PanelRequests(poll, wake_fd, take_draft)
         finally:
             with _guard(guard):
                 active = False
                 _consume(pending)
+                _consume(guard.with_suffix(".draft"))
                 os.close(wake_fd)
                 fcntl.flock(attachment, fcntl.LOCK_UN)
+
+
+def _attached(lease: Path) -> bool:
+    """An owner terminal holds the lease of this run."""
+    try:
+        descriptor = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(descriptor, "rb") as attachment:
+        try:
+            fcntl.flock(attachment, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def _read_draft(path: Path) -> str | None:
+    """The one message that waits, taken off the disk. A damaged one is dropped: it never becomes text or keys."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:  # a link is never followed
+        _consume(path)
+        return None
+    with os.fdopen(descriptor, "rb") as saved:
+        regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        raw = saved.read(_FRAME_LIMIT + 1) if regular else b""
+    _consume(path)
+    try:
+        body = json.loads(raw) if len(raw) <= _FRAME_LIMIT else None
+    except ValueError:
+        return None
+    if (not isinstance(body, dict) or body.keys() != {"schema", "text"} or body["schema"] != _DRAFT_SCHEMA
+            or type(body["text"]) is not str or not body["text"] or _plain(body["text"]) != body["text"]):
+        return None
+    return body["text"]
+
+
+def _plain(text: str) -> str:
+    """Words and line ends. A script or a file wrote this text, so no control character of it reaches a terminal."""
+    from .view import is_composer_text  # `view` reads this module's names when it starts
+
+    return "".join(char for char in text if char == "\n" or is_composer_text(char))
+
+
+class Handed(StrEnum):
+    ADDED = "added"
+    NO_TERMINAL = "no_terminal"
+    TOO_LONG = "too_long"
+    NOT_TAKEN = "not_taken"
+
+
+def hand_draft(state: Path, run: str, text: str, *, clock=time.monotonic, sleep=time.sleep) -> Handed:
+    """Put TEXT in the message box of the owner's open terminal, and say whether it got there. Only the person sends it."""
+    guard, lease, _ = _paths(state, run)
+    path, body = guard.with_suffix(".draft"), json.dumps({"schema": _DRAFT_SCHEMA, "text": _plain(text)}).encode()
+    if len(body) > _FRAME_LIMIT:
+        return Handed.TOO_LONG
+    with _guard(guard):
+        if not _attached(lease):
+            return Handed.NO_TERMINAL
+        if path.exists():
+            return Handed.NOT_TAKEN
+        with NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+            pending.write(body)
+        Path(pending.name).replace(path)
+        _signal(guard.with_suffix(".wake"))
+    end = clock() + _TAKEN_SECONDS
+    while path.exists():
+        if clock() >= end:
+            with _guard(guard):
+                # The terminal can take it at the last moment. Then it is there.
+                return Handed.NOT_TAKEN if _consume(path) else Handed.ADDED
+        sleep(0.02)
+    return Handed.ADDED
 
 
 def request_panel(state: Path, run: str) -> bool:
     """Queue one open request for an already attached owner terminal."""
     guard, lease, pending = _paths(state, run)
     with _guard(guard):
-        try:
-            descriptor = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
+        if not _attached(lease):
             return False
-        with os.fdopen(descriptor, "rb") as attachment:
-            try:
-                fcntl.flock(attachment, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                pass
-            else:
-                return False
         # The empty signal appears atomically. Repeated opens coalesce.
         try:
             descriptor = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -273,7 +352,7 @@ class HillclimbMonitorStrip:
             self.read_error = (client.run, fault)
             self.retry_after = time.monotonic() + 1
             self.key = key
-            self.row = {"state": "blocked", "agents": {}, "text": f"Monitor registry unavailable · {fault}"}
+            self.row = {"state": "blocked", "agents": {}, "text": "Side agents not readable · trying again"}
             return self.row
         self.read_error = None
         labels = []
@@ -325,7 +404,7 @@ def _mcp_reply(request, state, run, *, hide_monitor=False):
         return {
             "protocolVersion": protocol if protocol in _PROTOCOLS else "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "synth-view", "version": "0.0.4"},
+            "serverInfo": {"name": "synth-view", "version": HOST_RELEASE},
         }
     if method == "ping":
         return {}

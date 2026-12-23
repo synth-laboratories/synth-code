@@ -434,6 +434,31 @@ pub(crate) fn retire_detached(
     Ok(())
 }
 
+/// Take down a panel the owner removed: its view, its monitors and their queued wakes.
+/// A panel already gone needs nothing.
+pub(crate) fn retire_for_owner(tx: &Transaction<'_>, run: &str, panel_id: &str) -> Result<()> {
+    let panel = mounted(tx, run, panel_id)?;
+    if let Some(panel) = &panel {
+        remove_registration(tx, run, panel_id, &panel.owner_role)?;
+    }
+    let shown = crate::surface::view::load(tx, run)?.layout.mounts.into_iter().find(|mount| mount.id.as_str() == panel_id);
+    if let Some(mount) = shown {
+        crate::surface::view::project_side_panel(tx, run, Change::Unmount { id: mount.id })?;
+    }
+    if panel.is_some() {
+        append_explicit(
+            tx, run, "panel.updated",
+            tx.query_row("SELECT max(seq) FROM events WHERE run=?1", [run], |row| row.get(0))?,
+            json!({"op":"retired","panel_id":panel_id,"monitors":monitor_ids(panel_id)}),
+            FactMetadata {
+                actor: ActorRef::Owner, cause: CauseRef::System("automation"),
+                subject: SubjectId::Run(run), turn: None, kind_version: 1,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn remove_registration(tx: &Transaction<'_>, run: &str, id: &str, owner: &str) -> Result<()> {
     let [stale, shape] = monitor_ids(id);
     retired::archive(tx, run, id, &[stale.clone(), shape.clone()])?;

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from synth_code.portals.trajectory import document, duration, safe
 
-from .network_creation import explain
-
 __all__ = ["overview", "research"]
 
 
@@ -44,7 +42,6 @@ def research(journal, through, now=None):
             timeline["blocks"][1:2] = summary
     timeline["blocks"][0]["rows"][0][0] = "Run"
     stamps = [["Elapsed", "Draft", "Digest"]]
-    digests = []
     marks = []
     active = 0.0
     first = next(journal.rows(through=1))["event"]
@@ -65,7 +62,6 @@ def research(journal, through, now=None):
             continue
         fields = meta["fields"]
         marks.append(active)
-        digests.append(fields["artifact_sha256"])
         if len(stamps) == 13:
             del stamps[1]
         stamps.append(
@@ -89,8 +85,6 @@ def research(journal, through, now=None):
                 ],
             }
         )
-    if journal.run == "fe-192__C7kAKQv":
-        explain(doc, digests)
     clock = journal.clock(through, now)
     if budget is not None:
         total = budget

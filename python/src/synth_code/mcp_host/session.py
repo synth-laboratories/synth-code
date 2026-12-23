@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import httpx
@@ -75,18 +77,44 @@ def _open_devnull():
     return os.fdopen(os.open(os.devnull, os.O_WRONLY), "w", encoding="utf-8")
 
 
+def _never_answered(refusal: McpRefusal, server: ServerDef) -> McpRefusal:
+    """A sandboxed server that stopped at its start may need a folder that nobody named yet. For one
+    that ships with Synth Code there is nothing to name."""
+    if not server.sandbox or server.bundled or refusal.code is not Code.TRANSPORT_FAILED:
+        return refusal
+    named = ", ".join(server.writes) or "no folder of yours"
+    return McpRefusal(refusal.code, refusal.stage, f"{refusal.cause}; it may change {named}, more with `mcp add --write FOLDER`")
+
+
+@contextmanager
+def _own_folder(server: ServerDef) -> Iterator[tuple[tuple[Path, ...], dict[str, str]]]:
+    """The folders a sandboxed server may change, and the environment that names its temporary one."""
+    if not server.sandbox:
+        yield (), {}
+        return
+    with TemporaryDirectory(prefix="synth-mcp-", ignore_cleanup_errors=True) as folder:
+        yield (Path(folder), *map(Path, server.writes)), {"TMPDIR": folder}
+
+
+def read_timeout_seconds(server: ServerDef, mode: Mode) -> int:
+    """How long the session waits for one reply. An interactive one may wait for a sign-in."""
+    if mode is not Mode.HEADLESS:
+        return LIMITS.mcp_auth_timeout_seconds
+    return server.call_timeout_seconds or LIMITS.mcp_call_timeout_seconds
+
+
 @asynccontextmanager
 async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: object) -> AsyncIterator[Connected]:
     policy.check(home, server)
     init_timeout = LIMITS.mcp_connect_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
-    read_timeout = LIMITS.mcp_call_timeout_seconds if mode is Mode.HEADLESS else LIMITS.mcp_auth_timeout_seconds
+    read_timeout = read_timeout_seconds(server, mode)
     collector = EventCollector(server.id)
     if server.transport == "stdio":
-        command, args = wrap_command(server.argv, home=home, sandbox=server.sandbox)
-        env = build_env(server.env_map)
-        params = StdioServerParameters(command=command, args=args, env=env)
+        answered = False
         try:
-            with _open_devnull() as devnull:
+            with _open_devnull() as devnull, _own_folder(server) as (folders, own):
+                command, args = wrap_command(server.argv, home=home, sandbox=server.sandbox, writes=folders, files=server.files)
+                params = StdioServerParameters(command=command, args=args, env=build_env(server.env_map) | own)
                 async with (
                     stdio_client(params, errlog=devnull) as (read, write),
                     ClientSession(
@@ -98,13 +126,15 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
                 ):
                     with anyio.fail_after(init_timeout):
                         init = await session.initialize()
+                    answered = True
                     yield Connected(session, init.instructions or "", None, collector)
         except McpRefusal:
             raise
         except BaseException as error:
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
-            raise translate(error, None, Stage.CONNECT) from None
+            refusal = translate(error, None, Stage.CONNECT)
+            raise (refusal if answered else _never_answered(refusal, server)) from None
         return
     if server.transport != "streamable_http":
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CONNECT, f"transport {server.transport!r} is not supported")

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+from .advice_words import advice_text, stale_mark
+from .agent_labels import AGENT_NAMES
 from .renderer_events import EventKind, RenderEvent
 
 _ADVISOR = "side"
 # The profile agent the configured advisor row reads its playbook as (`agent.playbook/advisor`):
 # with the configured advisor on, that agent's turns are the advisor row's, not a second row.
 ADVISOR_AGENT = "advisor"
+MANAGER_AGENT = "manager"
 _SIDE_ROLE = "side"
 # Shipped default side agents seeded by the runtime when `subagents` is `"on"` and `agents` is omitted.
-_DEFAULT_SIDE_AGENTS = ("manager", "advisor", "visualizer")
+_DEFAULT_SIDE_AGENTS = (MANAGER_AGENT, ADVISOR_AGENT, "visualizer")
+
+
+def message_name(row: str) -> str:
+    """The name a person types to message the agent of this row. The runtime reads it back (`session.message`)."""
+    return ADVISOR_AGENT if row == _ADVISOR else row
 
 
 def profile_side_agents(config) -> dict[str, str]:
@@ -41,10 +49,9 @@ def handoff_lines(data):
         return ()
     if sender == recipient:
         return ()
-    labels = {"core": "Core", "agent": "Core", "owner": "You", "manager": "Manager",
-              "advisor": "Advisor", "side": "Advisor", "visualizer": "Visualizer"}
-    return ((sender, f"To {labels.get(recipient, recipient)} · {text}"),
-            (recipient, f"From {labels.get(sender, sender)} · {text}"))
+    stale, text = stale_mark(data), advice_text(data)
+    return ((sender, f"To {AGENT_NAMES.get(recipient, recipient)}{stale} · {text}"),
+            (recipient, f"From {AGENT_NAMES.get(sender, sender)}{stale} · {text}"))
 
 
 def _event_kind(event) -> EventKind:

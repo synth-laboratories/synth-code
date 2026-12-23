@@ -119,7 +119,7 @@ async fn loop_settles_refused_call_and_finishes() -> Result<()> {
     assert!(second.contains(r#""type":"function_call","call_id":"c1""#), "{second}");
     assert!(second.contains(r#""type":"function_call_output","call_id":"c1""#), "{second}");
     assert!(second.contains("unknown_tool"), "{second}");
-    assert!(second.contains(r#""max_output_tokens":12288"#), "{second}");
+    assert!(second.contains(r#""max_output_tokens":32768"#), "{second}");
     // Resume after finish is a no-op: nothing is re-sent.
     let again = drive(&journal.db, &registry, &spec, &mut adapter).await?;
     assert!(matches!(again, StepLoopOutcome::Finished(_)));
@@ -369,7 +369,8 @@ async fn approved_step_edit_crash_after_publish_reconciles_once() -> Result<()> 
     assert_eq!(std::fs::read_to_string("notes/new.txt")?, "hello");
     let (state, output) = call_state(&journal, effect_id)?;
     assert_eq!(state, "settled");
-    assert!(output.is_some_and(|output| !output.contains("denied")));
+    let written = crate::file_restore::sha256_hex("hello");
+    assert_eq!(output, Some(format!(r#"{{"status":"complete","output":{{"sha256":"{written}"}}}}"#)));
     let receipt = locked(&journal.db, |db| {
         match crate::effect_delivery::execute(db, RUN, effect_id, &|| {})? {
             Step::Settled(receipt) => Ok(receipt),
@@ -428,7 +429,8 @@ async fn real_approve_execute_writes_once_across_retry_and_restart() -> Result<(
     // The settlement settled the step call in its own transaction.
     let (state, output) = call_state(&journal, &effect_ids[0])?;
     assert_eq!(state, "settled");
-    assert!(output.is_some_and(|output| !output.contains("denied")));
+    let written = crate::file_restore::sha256_hex("hello");
+    assert_eq!(output, Some(format!(r#"{{"status":"complete","output":{{"sha256":"{written}"}}}}"#)));
     // Retried execute + restart re-render the receipt; the file is not rewritten.
     std::fs::write("notes/new.txt", "owner edit")?;
     execute(&journal, &effect_ids[0])?;
@@ -688,7 +690,7 @@ async fn side_steps_carry_no_tools_and_finish_in_one_step() -> Result<()> {
     assert!(request.tools.is_empty());
     assert_eq!(request.tool_choice, "none");
     assert_eq!(request.max_output_tokens, StepRole::Core.max_output_tokens());
-    assert_eq!(request.max_output_tokens, 12_288);
+    assert_eq!(request.max_output_tokens, 32_768);
     assert_eq!(request.instructions, SIDE_STEP_INSTRUCTIONS);
     Ok(())
 }
@@ -758,6 +760,14 @@ async fn scoped_advisor_gets_at_most_one_correction_after_plain_final() -> Resul
 fn seed_forwarded_advisor_review(journal: &Journal, resolved: bool) -> Result<()> {
     locked(&journal.db, |db| {
         let tx = db.transaction()?;
+        // The recommendation that Core forwards: finished, and delivered to Core.
+        append_test_fact(&tx, RUN, crate::review_handoff::FINISHED, journal.cause, serde_json::json!({
+            "schema_version":1,"outcome":"recommend","review_id":"r","message_seq":17,"recipient":"core"
+        }))?;
+        tx.execute(
+            "INSERT INTO inbox(run,seq,recipient,message,consumed) VALUES(?,17,'core','Add seeds.',?)",
+            params![RUN, journal.cause],
+        )?;
         crate::journal::append_explicit(
             &tx, RUN, "agent.message", journal.cause,
             serde_json::json!({"from":"core","to":"visualizer","forward_message_seq":17,"review_seq":18}),
@@ -1736,10 +1746,15 @@ fn delegation_capacity_turns_refusal_names_the_delegated_parent() -> Result<()> 
 mod supersede;
 
 #[path = "step_loop_revoke_tests.rs"]
-mod revoke;
+pub(crate) mod revoke;
 
 #[path = "step_loop_awaiting_tests.rs"]
 mod awaiting;
 
 #[path = "step_loop_tool_rows_tests.rs"]
 mod tool_rows;
+
+#[path = "step_loop_revision_tests.rs"]
+mod revision_tests;
+#[path = "step_loop_upgrade_tests.rs"]
+mod upgrade;

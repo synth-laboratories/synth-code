@@ -16,20 +16,20 @@ required-markers = [
 
 [[package]]
 name = "synth-code-glyph-backend"
-version = "0.0.5"
+version = "0.0.6"
 source = { virtual = "." }
 dependencies = [
     { name = "synth-glyph" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "synth-glyph", specifier = "==0.0.5" }]
+requires-dist = [{ name = "synth-glyph", specifier = "==0.0.6" }]
 
 [[package]]
 name = "synth-glyph"
-version = "0.0.5"
+version = "0.0.6"
 source = { registry = "wheelhouse" }
 wheels = [
-    { path = "synth_glyph-0.0.5-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:c87c5f70d80897659261715ccaa201cca10aec2d07c2cc02dc2564f53ccb5b72" },
-    { path = "synth_glyph-0.0.5-py3-none-macosx_11_0_arm64.whl", hash = "sha256:64a490e0dc1748055a81a1f05ba678662784710c17f267957ac45e2b72c2e6d8" },
+    { path = "synth_glyph-0.0.6-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:5970d6e08a3c3756bf0ef3c333c6d9020d3586a5a90c6726a17262abb4c05693" },
+    { path = "synth_glyph-0.0.6-py3-none-macosx_11_0_arm64.whl", hash = "sha256:963dcb8ada819aeb1c500cf31a9b348310eed43b15c5b18204b8a7ac2f34a797" },
 ]

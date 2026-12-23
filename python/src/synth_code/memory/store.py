@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..limits import LIMITS
+from ..project_file import ProjectFileRefused, read_text
 from .entry import Entry, EntryId, decode_entry, encode_entry
 from .errors import (
     MemoryAccessDenied,
@@ -110,13 +111,23 @@ class MemoryStore:
 
     def _resolve(self, directory: Path, scope: Scope, entry_id: EntryId) -> ResolvedEntry | None:
         path = directory / entry_id.filename
-        if not path.is_file():
+        text = self._text(path, scope)
+        if text is None:
             return None
-        entry = decode_entry(path.read_text(encoding="utf-8"), source=str(path))
+        entry = decode_entry(text, source=str(path))
         if entry.id != entry_id:
             raise MemoryEntryInvalid(MemoryStage.DECODE, f"{path}: id {entry.id} does not match file name")
         commit = None if scope is Scope.CHECKED_IN else self.repo.last_commit(path)
         return ResolvedEntry(entry, self.store, scope, path, commit, self.folder)
+
+    def _text(self, path: Path, scope: Scope) -> str | None:
+        """An entry the opened folder brought along is a project file, not the person's memory."""
+        if scope is not Scope.CHECKED_IN or self.home.repo is None:
+            return path.read_text(encoding="utf-8") if path.is_file() else None
+        try:
+            return read_text(self.home.repo, path, limit=LIMITS.memory_entry_bytes_max)
+        except ProjectFileRefused as error:
+            raise MemoryEntryInvalid(MemoryStage.READ, str(error)) from error
 
     def _dir(self, scope: Scope) -> Path | None:
         directory = self.home.store_dir(self.store, scope)

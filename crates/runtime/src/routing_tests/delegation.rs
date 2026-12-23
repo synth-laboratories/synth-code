@@ -600,7 +600,7 @@ fn delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation()
     assert_eq!(timeout_closed["turn"], json!(turn_timeout));
     assert_eq!(timeout_closed["settlement_cause"], json!("timed_out"));
     assert_eq!(timeout_closed["status_label"], json!("Timed out"));
-    assert_eq!(timeout_closed["summary"], json!("(deadline)"));
+    assert_eq!(timeout_closed["summary"], json!(""));
 
     let cancel_closed = closed("scout-cancel")?;
     assert_eq!(cancel_closed["node"], json!("scout-cancel"));
@@ -608,7 +608,7 @@ fn delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation()
     assert_eq!(cancel_closed["turn"], json!(turn_cancel));
     assert_eq!(cancel_closed["settlement_cause"], json!("cancelled"));
     assert_eq!(cancel_closed["status_label"], json!("Cancelled"));
-    assert_eq!(cancel_closed["summary"], json!("(cancel_requested)"));
+    assert_eq!(cancel_closed["summary"], json!(""));
 
     // Native delegation read-model projection keeps both outcomes distinct with turn and id intact.
     let state_raw: String = db.query_row(
@@ -642,7 +642,7 @@ fn delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation()
     assert_eq!(timeout_msg["settlement_cause"], json!("timed_out"));
     assert_eq!(timeout_msg["status_label"], json!("Timed out"));
     assert_eq!(timeout_msg["turn"], json!(turn_timeout));
-    assert_eq!(timeout_msg["summary"], json!("Subagent scout-timeout timed_out: (deadline)"));
+    assert_eq!(timeout_msg["summary"], json!("Subagent scout-timeout did not finish: it ran out of time."));
     let cancel_msg = message_for("scout-cancel")?;
     assert_eq!(cancel_msg["settlement_cause"], json!("cancelled"));
     assert_eq!(cancel_msg["status_label"], json!("Cancelled"));
@@ -685,3 +685,57 @@ fn delegation_settlement_distinguishes_deadline_timeout_from_user_cancellation()
 
 #[path = "delegation_live.rs"]
 mod live; // lane:delivery
+
+/// A delegated subagent's node closes with its only turn, so an input for its next turn is refused:
+/// it would be accepted, wait and be dropped. A message to the turn that runs is taken
+/// (`subagent_steer`), and Stop withdraws one that was not read yet.
+#[test]
+fn an_input_for_a_subagents_next_turn_is_refused_and_stop_reaches_core_once() -> Result<()> {
+    if reran_with_provider("an_input_for_a_subagents_next_turn_is_refused_and_stop_reaches_core_once")? {
+        return Ok(());
+    }
+    let mut db = fixture()?;
+    delegate(&mut db, "call-1", json!([{"id":"scout","goal":"Map the repo"}]))?;
+    let turn = claim(&mut db)?;
+    let before = count(&db, "SELECT count(*) FROM events WHERE run=?")?;
+
+    let input = json!({"op":"submit_input","id":"ask-scout","target":"scout","parts":[{"type":"text","text":"Skip docs"}]});
+    let Err(error) = request(&mut db, input) else {
+        anyhow::bail!("an input for a subagent's next turn was accepted");
+    };
+    let code = error.downcast_ref::<crate::fault::Refusal>().map(|refusal| (refusal.code, refusal.failed_check));
+    assert_eq!(
+        code,
+        Some((
+            crate::fault::RefusalCode::Domain(DomainRefusalCode::SubagentInputUnsupported),
+            "target_outlives_its_turn"
+        )),
+        "{error:#}"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM events WHERE run=?")?, before, "a refused input leaves no fact");
+    request(&mut db, json!({"op":"steer","id":turn,"operation":"steer-scout","message":"Skip docs"}))?;
+
+    // Stop is the control that works: the cancelled child is reported to Core exactly once.
+    request(&mut db, json!({"op":"cancel","id":turn}))?;
+    let fault = crate::fault::EngineFault::new(
+        "engine",
+        crate::fault::Stage::Provider,
+        crate::fault::FaultCode::CancelRequested,
+        "operator cancelled",
+        crate::fault::FaultIds::turn(RUN, &turn),
+    );
+    crate::turn_settlement::finish(&mut db, RUN, &turn, crate::worker::AdapterOutcome::failure(fault))?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM events WHERE run=? AND kind='agent.message'
+               AND json_extract(payload,'$.from')='scout' AND json_extract(payload,'$.to')='core'
+               AND json_extract(payload,'$.settlement_cause')='cancelled'"
+        )?,
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM inbox WHERE run=? AND recipient='core'")?, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM events WHERE run=? AND kind='input.withdrawn'")?, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM events WHERE run=? AND kind='input.steered'")?, 0);
+    Ok(())
+}

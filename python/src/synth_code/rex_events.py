@@ -1,11 +1,10 @@
 """Follow process, port and completion events from one custodied Rex job."""
 
 import json
-import os
 import subprocess
 
 from .limits import LIMITS
-from .rex_protocol import OSC7577_TOKEN_ENV
+from .rex_environment import rex_environment
 
 _LIMIT = LIMITS.rex_events_line_bytes_max
 
@@ -66,11 +65,7 @@ def follow(job, session, block):
     if (settled := _settled(job)) is not None:
         yield settled
         return
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
-    }
+    env = rex_environment()
     with subprocess.Popen(
         ["rex", "--autostart=false", "events", "--json", "-s", session],
         stdout=subprocess.PIPE,

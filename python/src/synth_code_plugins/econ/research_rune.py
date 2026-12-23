@@ -97,17 +97,19 @@ def _chat_page(
 
 
 def _skill_row(skills: list[dict], width: int) -> str:
-    """Every section score in ``width`` cells: names shorten with ``…`` before any count is lost."""
+    """Every section score in ``width`` cells: whole names, else their one-word names, and only
+    then names shortened with ``…``; no count is ever lost. ``Problem d… · Solution s… · Solution d…``
+    did not tell two sections apart (q1d4b5 13B)."""
     counts = [f" {skill['level']}/5" for skill in skills]
     names = [str(skill["name"]) for skill in skills]
-    for gap in ("    ", "   ", "  "):
-        room = width - len(gap) * (len(skills) - 1) - sum(map(len, counts))
-        if sum(map(len, names)) <= room:
-            return gap.join(name + count for name, count in zip(names, counts))
-        if room >= 2 * len(names):
-            break
+    short = [rune_coach.STAGE_SHORT_NAMES.get(name, name) for name in names]
+    for shown in (names, short):
+        for gap in ("    ", "   ", "  "):
+            room = width - len(gap) * (len(skills) - 1) - sum(map(len, counts))
+            if sum(map(len, shown)) <= room:
+                return gap.join(name + count for name, count in zip(shown, counts))
     # Shorten the longest names first, one cell at a time, keeping at least one letter and "…".
-    cut = list(names)
+    cut = list(short)
     while sum(map(len, cut)) > room:
         longest = max(range(len(cut)), key=lambda i: (len(cut[i]), -i))
         if len(cut[longest]) <= 2:

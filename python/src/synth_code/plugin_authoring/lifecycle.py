@@ -48,11 +48,7 @@ from .models import (
     SandboxTestReport,
     UndoReceipt,
 )
-from .sandbox_test import (
-    DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH,
-    DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH,
-    run_isolated_sandbox_tests,
-)
+from .sandbox_test import run_isolated_sandbox_tests
 
 __all__ = ("ConversationalPluginLifecycle",)
 
@@ -212,9 +208,11 @@ class ConversationalPluginLifecycle:
     ) -> ProposalRecord:
         """Stage a revision against an existing plugin without affecting active execution."""
         managed = self._require_managed(plugin_id)
+        authored = self.list_proposals(plugin_id=plugin_id)[-1].review_packet.brief
         brief = parse_conversational_brief(
             prompt or f"Revise plugin {plugin_id}",
             plugin_id=plugin_id,
+            revises=authored.template,
             max_seeds=managed.manifest.grants.max_seeds or 12,
             max_steps=managed.manifest.grants.max_steps or 1200,
         )
@@ -300,8 +298,8 @@ class ConversationalPluginLifecycle:
         *,
         client: ClientOrigin,
         authorized: bool = True,
-        public_pair_path: Path = DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH,
-        mismatch_runs_path: Path = DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH,
+        public_pair_path: Path | None = None,
+        mismatch_runs_path: Path | None = None,
         public_pair_data: Mapping[str, Any] | None = None,
         mismatch_runs_data: Mapping[str, Any] | None = None,
     ) -> SandboxTestReport:

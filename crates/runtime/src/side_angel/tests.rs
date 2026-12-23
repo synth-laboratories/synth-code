@@ -3,15 +3,15 @@ use crate::turn_steps::StepKey;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-const RUN: &str = "bound-test";
-struct Journal(PathBuf);
+pub(super) const RUN: &str = "bound-test";
+pub(super) struct Journal(pub(super) PathBuf);
 impl Drop for Journal {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn fixture(cap: u64) -> Result<(Journal, Connection, Binding)> {
+pub(super) fn fixture(cap: u64) -> Result<(Journal, Connection, Binding)> {
     fixture_with_questions(cap, false)
 }
 
@@ -64,7 +64,7 @@ fn fixture_with_questions(cap: u64, questions: bool) -> Result<(Journal, Connect
     Ok((journal, db, b))
 }
 
-fn paired(tx: &Transaction<'_>, b: &Binding) -> Result<Value> {
+pub(super) fn paired(tx: &Transaction<'_>, b: &Binding) -> Result<Value> {
     use std::os::unix::fs::PermissionsExt;
     let receipt = bind(tx, RUN, b)?;
     let cwd = std::fs::canonicalize(".")?;
@@ -197,6 +197,50 @@ fn transaction_reopen_and_tombstone() -> Result<()> {
     let tx = db.transaction()?;
     assert!(bind(&tx, RUN, &b).is_err());
     assert_eq!(status(&tx, RUN)?["status"], "revoked");
+    Ok(())
+}
+
+/// The host reads a refused event's reason from the code, so every reason has its own.
+#[test]
+fn a_refused_event_names_its_reason() -> Result<()> {
+    use crate::domain_refusal::DomainRefusalCode as Code;
+    use crate::fault::{Refusal, RefusalCode};
+    fn code(refused: Result<Value>) -> Option<RefusalCode> {
+        refused.err()?.downcast_ref::<Refusal>().map(|refusal| refusal.code)
+    }
+    let (_journal, mut db, b) = fixture(10)?;
+    let tx = db.transaction()?;
+    let unbound = delivery::ingest(&tx, RUN, "none", &checkpoint(1)?);
+    assert_eq!(code(unbound), Some(RefusalCode::Domain(Code::AdvisorUnbound)));
+    let receipt = paired(&tx, &b)?;
+    let generation = receipt["generation"].as_str().context("generation")?;
+    delivery::ingest(&tx, RUN, generation, &checkpoint(2)?)?;
+    let changed = |field: &str, value: Value| -> Result<delivery::Milestone> {
+        let mut event = serde_json::to_value(checkpoint(2)?)?;
+        event[field] = value;
+        Ok(serde_json::from_value(event)?)
+    };
+    for (event, expected) in [
+        (changed("thread", json!("other"))?, Code::AdvisorForeignEvent),
+        (changed("origin", json!("other"))?, Code::AdvisorForeignEvent),
+        (changed("brief", json!(" "))?, Code::AdvisorIncompleteEvent),
+        (changed("tree_sha256", json!(digest(b"other")))?, Code::AdvisorEvidenceInvalid),
+        (changed("brief", json!("another brief"))?, Code::AdvisorEventConflict),
+        (checkpoint(1)?, Code::AdvisorStaleEvent),
+    ] {
+        let refused = delivery::ingest(&tx, RUN, generation, &event);
+        assert_eq!(code(refused), Some(RefusalCode::Domain(expected)));
+    }
+    pause(&tx, RUN, generation, true)?;
+    let paused = delivery::ingest(&tx, RUN, generation, &checkpoint(3)?);
+    assert_eq!(code(paused), Some(RefusalCode::Domain(Code::AdvisorPaused)));
+    let other = delivery::ingest(&tx, RUN, "other", &checkpoint(3)?);
+    assert_eq!(code(other), Some(RefusalCode::Domain(Code::AdvisorBindingConflict)));
+    revoke(&tx, RUN, generation)?;
+    let revoked = delivery::ingest(&tx, RUN, generation, &checkpoint(3)?);
+    assert_eq!(code(revoked), Some(RefusalCode::Domain(Code::AdvisorRevoked)));
+    let accepted: i64 = tx.query_row("SELECT count(*) FROM angel_events WHERE run=?", [RUN], |row| row.get(0))?;
+    assert_eq!(accepted, 1, "a refused event was kept");
     Ok(())
 }
 

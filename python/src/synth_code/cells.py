@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import ctypes
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from unicodedata import category
 
 __all__ = [
     "cell_width",
+    "clip_words",
     "fit_cells",
+    "fit_cells_at",
+    "fold_cells",
     "graphemes",
     "render_char",
     "sanitize_text",
@@ -23,8 +26,11 @@ __all__ = [
 ]
 
 _ANSI_STRIP_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]"
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[@-_]"
 )
+
+# ESC, and the 8-bit controls that some terminals obey as they do ESC sequences.
+_STRAY_CONTROL_RE = re.compile(r"[\x1b\x80-\x9f]")
 
 _LIBC = ctypes.CDLL(None)
 _LIBC.wcwidth.argtypes = [ctypes.c_wchar]
@@ -52,7 +58,7 @@ def sanitize_text(text: str, *, expand_tabs: bool = True) -> str:
     # An ESC that starts no complete sequence (a lone or truncated introducer) is
     # still a terminal control: it paints as U+FFFD like any other stray control.
     # Rich would pass it through raw when a ZWJ follows (SYN-6448).
-    cleaned = cleaned.replace("\x1b", _REPLACEMENT)
+    cleaned = _STRAY_CONTROL_RE.sub(_REPLACEMENT, cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
     return cleaned.replace("\t", "  ") if expand_tabs else cleaned
 
@@ -84,7 +90,7 @@ def render_char(ch: str) -> tuple[str, int]:
     return ch, width
 
 
-def graphemes(text: str) -> Iterator[tuple[str, int]]:
+def graphemes(text: Iterable[str]) -> Iterator[tuple[str, int]]:
     """Yield ``(rendered, cells)`` per grapheme cluster of already-sanitized text.
 
     A cluster with no base (zero-width text at the very start) yields width 0.
@@ -124,11 +130,23 @@ def graphemes(text: str) -> Iterator[tuple[str, int]]:
 
 
 def fit_cells(text: str, limit: int) -> str:
+    return _fit(graphemes(sanitize_text(text)), limit)
+
+
+def fit_cells_at(text: str, start: int, limit: int) -> str:
+    """The row of LIMIT cells that begins at START, reading no further than that row.
+
+    TEXT is already sanitized. Wrapping a long line row by row stays linear this way.
+    """
+    return _fit(graphemes(text[index] for index in range(start, len(text))), limit)
+
+
+def _fit(clusters: Iterator[tuple[str, int]], limit: int) -> str:
     if limit <= 0:
         return ""
     out: list[str] = []
     used = 0
-    for cluster, width in graphemes(sanitize_text(text)):
+    for cluster, width in clusters:
         if width == 0 and not out:
             continue  # nothing to attach to
         if used + width > limit:
@@ -165,6 +183,57 @@ def wrap_cells(line: str, limit: int) -> list[str]:
     return pieces
 
 
+def fold_cells(line: str, limit: int) -> list[str]:
+    """`wrap_cells`, but a row ends between words where it can. No character is dropped.
+
+    A word that is wider than a row is broken after a path separator in it, else at the edge.
+    """
+    if limit <= 0:
+        return []
+    cells = [(cluster, width) if width <= limit else (_REPLACEMENT, 1) for cluster, width in graphemes(sanitize_text(line))]
+    if cells and cells[0][1] == 0:
+        del cells[0]  # nothing to attach to
+    rows: list[str] = []
+    start = 0
+    while start < len(cells):
+        end, used = start, 0
+        while end < len(cells) and used + cells[end][1] <= limit:
+            used += cells[end][1]
+            end += 1
+        if end < len(cells):
+            end = _fold_at(cells, start, end, limit)
+        rows.append("".join(cluster for cluster, _ in cells[start:end]))
+        start = end
+    return rows
+
+
+def _fold_at(cells: Sequence[tuple[str, int]], start: int, end: int, limit: int) -> int:
+    """Where the row from START ends when END is the first cell that does not fit."""
+    if " " in (cells[end - 1][0], cells[end][0]):
+        return end
+    word = next((at + 1 for at in range(end - 1, start - 1, -1) if cells[at][0] == " "), start)
+    # No further than one row: a word that has not ended by then does not fit one.
+    ahead = range(end, min(word + limit + 1, len(cells)))
+    after = next((at for at in ahead if cells[at][0] == " "), ahead.stop)
+    fits = sum(width for _, width in cells[word:after]) <= limit
+    if fits and any(cluster != " " for cluster, _ in cells[start:word]):
+        return word
+    return next((at + 1 for at in range(end - 1, word, -1) if cells[at][0] == "/"), end)
+
+
 def cell_width(text: str) -> int:
     """Measure text already prepared for terminal painting."""
     return sum(width for _, width in graphemes(text))
+
+
+def clip_words(text: str, width: int) -> str:
+    """One line of TEXT, cut after a whole word with an ellipsis."""
+    line = " ".join(text.split())
+    if cell_width(line) <= width or width <= 1:
+        return fit_cells(line, max(0, width))
+    words = line.split(" ")
+    for end in range(len(words) - 1, 0, -1):
+        cut = " ".join(words[:end]).removesuffix(" ·").rstrip(" ,;:")
+        if cell_width(cut) + 1 <= width:
+            return cut + "…"
+    return fit_cells(line, width - 1) + "…"

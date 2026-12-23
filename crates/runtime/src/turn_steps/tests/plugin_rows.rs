@@ -15,7 +15,7 @@ fn plugin_calls_record_tool_started_and_finished() -> Result<()> {
         StepCall { call_id: "c2".to_owned(), name: crate::core_plugin::READ.to_owned(), arguments: "{}".to_owned() },
     ];
     answer(&tx, journal.cause, 0, &calls)?;
-    record_workspace_tools_started(&tx, &key(0), "core", journal.cause, &calls)?;
+    record_workspace_tools_started(&tx, &key(0), "inkling-2-mini", "core", journal.cause, &calls)?;
     record_call_settled(&tx, &key(0), "c1", r#"{"status":"complete","output":{"tools":[]}}"#)?;
     record_call_settled(&tx, &key(0), "c2", r#"{"status":"refused","code":"plugin_grant_revoked"}"#)?;
     let rows: Vec<(String, String, String, Option<String>)> = {

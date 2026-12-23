@@ -17,9 +17,9 @@
 //! mailbox empty, the same request transaction retires the parent's Ready delegation
 //! wake ([`retire_delivered_wake`]), so no turn opens with nothing to deliver.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use engine_core::lifecycle::Job as JobLifecycle;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,11 +33,13 @@ use crate::{
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
     temper_config::{self, RoleClass},
     tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused_with},
-    topology::{self, AgentStatus, DelegatedBy, NodePhase, SettlementCause},
+    settlement_cause::{Left, SettlementCause},
+    topology::{self, DelegatedBy, NodePhase},
+    turn_actor::JobPhase,
 };
 
 /// A settled subagent node result and mailbox delivery summary are bounded at 8 KiB.
-const RESULT_BYTES: usize = engine_core::limits::DELEGATION_RESULT_BYTES_MAX;
+pub(crate) const RESULT_BYTES: usize = engine_core::limits::DELEGATION_RESULT_BYTES_MAX;
 const SAVEPOINT: &str = "delegate_subagents";
 pub(crate) const REFUSED: &str = "delegation.refused";
 /// One call's batch bound; equals `DELEGATE_SCHEMA` `maxItems`.
@@ -282,7 +284,7 @@ fn parent_class(tx: &Transaction, run: &str, actor: &str) -> Result<Option<RoleC
     }
 }
 
-/// A delegated subagent's node closed with `outcome`: queue its result to the parent
+/// A delegated subagent's node closed for `settlement`: queue its report to the parent
 /// and, when that leaves the parent no delegated subagent open, wake the parent.
 /// Never fails the caller's transaction for a delivery refusal.
 pub(crate) fn report_settled(
@@ -291,21 +293,15 @@ pub(crate) fn report_settled(
     node: &str,
     turn: Option<&str>,
     seq: i64,
-    outcome: AgentStatus,
     settlement: SettlementCause,
-    result: &str,
+    left: Left<'_>,
 ) -> Result<()> {
     let parent: String =
         tx.query_row("SELECT parent FROM nodes WHERE run=? AND id=?", params![run, node], |row| row.get(0))?;
     if parent == "side" || (parent != "core" && !is_open(tx, run, &parent)?) {
         return Ok(());
     }
-    let status_word = if settlement == SettlementCause::TimedOut {
-        "timed_out"
-    } else {
-        outcome.as_str()
-    };
-    let text = bounded(&format!("Subagent {node} {status_word}: {result}"));
+    let text = bounded(&left.report(node, settlement));
     let mut payload = json!({
         "from": node,
         "to": parent,
@@ -339,40 +335,69 @@ pub(crate) fn report_settled(
     if has_open_delegates(tx, run, &parent)? {
         return Ok(());
     }
-    crate::messaging::checked(tx, run, node, seq, || wake_parent(tx, run, &parent, seq))
+    crate::messaging::checked(tx, run, node, seq, || wake_parent(tx, run, &parent, seq, None))
+}
+
+/// Whether `node` was opened by a `delegate_subagents` call.
+pub(crate) fn is_delegated(db: &Connection, run: &str, node: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM node_assignments WHERE run=? AND node=?)",
+        params![run, node],
+        |row| row.get(0),
+    )?)
+}
+
+/// Refuse owner input that would wait for a delegated subagent's next turn. Its node closes when
+/// its only turn settles, so the input would be accepted and then never read. A message to the
+/// turn that runs is `steer`, which that turn reads at its next step (`step_steering`).
+pub(crate) fn refuse_owner_input(db: &Connection, run: &str, node: &str, input: &str) -> Result<()> {
+    ensure!(
+        !is_delegated(db, run, node)?,
+        Code::SubagentInputUnsupported
+            .required(Some(run), "target_outlives_its_turn")
+            .with_turn(input)
+    );
+    Ok(())
+}
+
+/// Refuse a message that arrived after a delegated subagent's only turn ended, with a code of its
+/// own: the person learns that it had finished, not that something is wrong with the message.
+pub(crate) fn refuse_finished(db: &Connection, run: &str, node: &str, turn: &str, phase: JobPhase) -> Result<()> {
+    ensure!(
+        !phase.is_settled() || !is_delegated(db, run, node)?,
+        Code::SubagentFinished.required(Some(run), "subagent_turn_active").with_turn(turn)
+    );
+    Ok(())
 }
 
 /// An explicit close or cancel of a delegated node: a cancelled subagent reports like a
 /// settled one; a completed close already queued its result, so only the wake is owed.
 pub(crate) fn report_closed(tx: &Transaction, run: &str, node: &str, seq: i64, cancel: bool, result: &str) -> Result<()> {
-    let delegated: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM node_assignments WHERE run=? AND node=?)",
-        params![run, node],
-        |row| row.get(0),
-    )?;
-    if !delegated {
+    if !is_delegated(tx, run, node)? {
         return Ok(());
     }
     if cancel || result.is_empty() {
-        let (outcome, settlement) = if cancel {
-            (AgentStatus::Shutdown, SettlementCause::Cancelled)
+        let (settlement, left) = if cancel {
+            // The text of a cancel is the note of whoever closed it, not the subagent's words.
+            (SettlementCause::Cancelled, Left::Unfinished { said: "", fault: None })
         } else {
-            (AgentStatus::Completed, SettlementCause::Completed)
+            (SettlementCause::Completed, Left::Answer(result))
         };
-        return report_settled(tx, run, node, None, seq, outcome, settlement, result);
+        return report_settled(tx, run, node, None, seq, settlement, left);
     }
     let parent: String =
         tx.query_row("SELECT parent FROM nodes WHERE run=? AND id=?", params![run, node], |row| row.get(0))?;
     if parent == "side" || (parent != "core" && !is_open(tx, run, &parent)?) || has_open_delegates(tx, run, &parent)? {
         return Ok(());
     }
-    crate::messaging::checked(tx, run, node, seq, || wake_parent(tx, run, &parent, seq))
+    crate::messaging::checked(tx, run, node, seq, || wake_parent(tx, run, &parent, seq, None))
 }
 
 /// An engine-owned wake with the `monitor` origin (the settled-subagents wake the native
 /// monitor used): no message re-authorization at claim, which the already-closed reporting
 /// node would fail, and no composition-machine bookkeeping on finish.
-fn wake_parent(tx: &Transaction, run: &str, parent: &str, cause: i64) -> Result<()> {
+/// `after_pause_of` is the parent's turn that a provider pause ended before it could use the results.
+fn wake_parent(tx: &Transaction, run: &str, parent: &str, cause: i64, after_pause_of: Option<&str>) -> Result<()> {
     let waiting: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM module_jobs WHERE run=? AND role=? AND state=?)",
         params![run, parent, JobLifecycle::Ready.phase()],
@@ -388,7 +413,13 @@ fn wake_parent(tx: &Transaction, run: &str, parent: &str, cause: i64) -> Result<
                 Conversation so far, using their results, which are inline below under Delivered \
                 messages (up to 8 per turn; later turns deliver the rest). The results are not \
                 files to open, and no workspace exploration is needed unless the request itself \
-                requires it.";
+                requires it. When a subagent did not finish, say which part is missing and why; \
+                a part whose subagent the owner stopped is not yours to do.";
+    let mut payload =
+        json!({"origin":"monitor","role":parent,"id":id,"goal":goal,"source":cause,"profile":profile});
+    if let Some(turn) = after_pause_of {
+        payload["after_pause_of"] = json!(turn);
+    }
     let wake = wake_schedule(
         tx,
         run,
@@ -396,7 +427,7 @@ fn wake_parent(tx: &Transaction, run: &str, parent: &str, cause: i64) -> Result<
         &id,
         ActorRef::Engine,
         CauseRef::System("delegation_settled"),
-        json!({"origin":"monitor","role":parent,"id":id,"goal":goal,"source":cause,"profile":profile}),
+        payload,
     )?;
     tx.execute(
         "INSERT INTO module_jobs VALUES(?1,?2,?3,?4,?5,?6)",
@@ -404,6 +435,93 @@ fn wake_parent(tx: &Transaction, run: &str, parent: &str, cause: i64) -> Result<
     )
     .context("delegation_wake_job")?;
     Ok(())
+}
+
+/// The provider paused before Core's `turn` could use its subagents' results: the results are unread
+/// again and Core is owed another wake. Any other turn is left alone.
+pub(crate) fn wake_again(tx: &Transaction, run: &str, turn: &str) -> Result<()> {
+    let woken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_jobs WHERE run=? AND id=? AND role='core' AND state=? AND substr(id,1,?)=?)",
+        params![run, turn, JobLifecycle::Running.phase(), WAKE_PREFIX.len() as i64, WAKE_PREFIX],
+        |row| row.get(0),
+    )?;
+    if !woken {
+        return Ok(());
+    }
+    NodeActor { run, id: "core" }.give_back(tx, turn)?;
+    let paused: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [run], |row| row.get(0))?;
+    wake_parent(tx, run, "core", paused, Some(turn))
+}
+
+/// Core's delegation wake that waits, if any: the turn that it goes on from after a provider pause.
+/// One that a restart paused is not meant: nothing of an earlier session starts without the owner's `/resume`.
+pub(crate) fn waiting_wake(tx: &Transaction, run: &str) -> Result<Option<Option<String>>> {
+    Ok(tx
+        .query_row(
+            "SELECT json_extract(e.payload,'$.after_pause_of') FROM module_jobs m
+             JOIN events e ON e.run=m.run AND e.seq=m.cause
+             WHERE m.run=?1 AND m.role='core' AND substr(m.id,1,?2)=?3 AND m.state IN (?4,?5)
+             ORDER BY m.rowid LIMIT 1",
+            params![
+                run,
+                WAKE_PREFIX.len() as i64,
+                WAKE_PREFIX,
+                JobLifecycle::Ready.phase(),
+                engine_core::lifecycle::Wake::Blocked.phase(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The owner changed the profile at `configured`, which withdrew the wakes scheduled under the old one.
+/// Core is still owed the results of its subagents, now from the provider that the owner chose.
+pub(crate) fn wake_under_profile(tx: &Transaction, run: &str, configured: i64, after_pause_of: Option<&str>) -> Result<()> {
+    wake_parent(tx, run, "core", configured, after_pause_of)
+}
+
+/// Drop Core's Ready delegation wake `id` when another turn of Core has taken every result: the owner's
+/// message went first after a provider pause, for one. Returns whether it was dropped.
+pub(crate) fn drop_read_wake(db: &mut Connection, run: &str, id: &str, role: &str, scheduled: i64) -> Result<bool> {
+    if role != "core" || !id.starts_with(WAKE_PREFIX) {
+        return Ok(false);
+    }
+    let tx = db.transaction()?;
+    let (reported, unread): (bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND recipient=?2 AND consumed IS NOT NULL),
+                EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND recipient=?2 AND consumed IS NULL)",
+        params![run, role],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    // A refused result is no mail: a turn that began after the refusal and completed has told of it.
+    let begun: i64 = tx.query_row(
+        "SELECT COALESCE(max(j.seq),0) FROM jobs j JOIN turns t USING(run,id) WHERE j.run=? AND t.role=? AND j.phase=?",
+        params![run, role, crate::turn_actor::JobPhase::Complete.as_str()],
+        |row| row.get(0),
+    )?;
+    let lost = NodeActor { run, id: role }.lost_since(&tx, scheduled)?;
+    if !reported || unread || lost || refused_since(&tx, run, role, begun)? {
+        return Ok(false);
+    }
+    let (completed, pending) = jobs::cancel(
+        &tx, jobs::Queue::Module, run, id, scheduled, JobLifecycle::Ready.phase(), jobs::Cancellation::DeliveredToTurn,
+    )?;
+    crate::advice::facts::wake_disposition(
+        &tx, run, completed, id, pending, crate::advice::facts::WakeDisposition::Supersede,
+        json!({"reason":"delivered_to_turn","scheduled":scheduled}),
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Whether a subagent of `parent` had its result refused after `seq`.
+fn refused_since(tx: &Transaction, run: &str, parent: &str, seq: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e JOIN nodes n ON n.run=e.run AND n.id=json_extract(e.payload,'$.from')
+         WHERE e.run=?1 AND e.kind='agent.message_refused' AND n.parent=?2 AND e.seq>?3)",
+        params![run, parent, seq],
+        |row| row.get(0),
+    )?)
 }
 
 /// Retire `recipient`'s Ready delegation wake once step `key.step`'s delivery has
@@ -431,14 +549,10 @@ pub(crate) fn retire_delivered_wake(
     if unread {
         return Ok(());
     }
-    let refused: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events e JOIN nodes n ON n.run=e.run AND n.id=json_extract(e.payload,'$.from')
-         WHERE e.run=?1 AND e.kind='agent.message_refused' AND n.parent=?2
-           AND e.seq > COALESCE((SELECT seq FROM jobs WHERE run=?1 AND id=?3),0))",
-        params![key.run, recipient, key.turn],
-        |row| row.get(0),
-    )?;
-    if refused {
+    let started: Option<i64> = tx
+        .query_row("SELECT seq FROM jobs WHERE run=? AND id=?", params![key.run, key.turn], |row| row.get(0))
+        .optional()?;
+    if refused_since(tx, key.run, recipient, started.unwrap_or(0))? {
         return Ok(());
     }
     let ready: Vec<(String, i64)> = tx

@@ -1,7 +1,9 @@
-//! Session approval grants (SYN-6659).
+//! Session approval grants (SYN-6659) and standing approvals (SUB-583).
 //!
-//! The owner can widen one approval into a rule for the rest of this runtime process: approve
-//! every later card from the same tool, or every card. The rule lives here, in the runtime (the
+//! The owner can widen one approval into a rule. A standing approval approves later cards from
+//! the same tool for [`STANDING_APPROVAL_SECONDS`], and only the cards [`standing`] allows, which
+//! also holds the edition decision. The beta's `all` grant approves every card and belongs to the
+//! auto-approve mode the public edition does not have. The rule lives here, in the runtime (the
 //! server), so the owner terminal, MCP clients and a runtime with no client attached all apply
 //! and see the same rule. It is kept in memory, because it ends with the process (idle exit,
 //! stop or crash), and journaled when set and cleared, so every client's event feed shows it.
@@ -15,29 +17,34 @@
 
 use crate::domain_refusal::DomainRefusalCode;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-use anyhow::{Result, ensure};
+use crate::set_aside::{self, Row, RowKind};
+use anyhow::{Context, Result, ensure};
+use engine_core::limits::STANDING_APPROVAL_SECONDS;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod project_files;
+pub(crate) mod standing;
+use standing::Standing;
+
 pub(crate) const GRANT_SET: &str = "approval.grant.set";
 pub(crate) const GRANT_CLEARED: &str = "approval.grant.cleared";
 /// The decision actor on an approval a grant made.
-#[cfg(any(test, not(feature = "public-edition")))]
 pub(crate) const GRANT_ACTOR: &str = "session_grant";
 
-/// What one owner approval also allows for the rest of this runtime process.
+/// What one owner approval also allows.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalScope {
     /// This card only.
     #[default]
     Once,
-    /// Every later card from the same tool.
+    /// Later cards from the same tool, until the standing approval expires.
     Tool,
-    /// Every later card.
+    /// Every later card for the rest of this runtime process (beta only).
     All,
 }
 
@@ -45,16 +52,25 @@ pub enum ApprovalScope {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub(crate) enum Rule {
-    Tool { tool: String },
+    /// A standing approval. `expires_at` is in Unix seconds.
+    Tool { tool: String, expires_at: u64 },
     All,
 }
 
-#[cfg(any(test, not(feature = "public-edition")))]
 impl Rule {
-    fn covers(&self, tool: &str) -> bool {
+    fn names(&self, tool: &str) -> bool {
+        matches!(self, Self::Tool { tool: granted, .. } if granted == tool)
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        matches!(self, Self::Tool { expires_at, .. } if *expires_at <= now)
+    }
+
+    /// Whether this rule decides a card of `tool`. `standing` is read only for a standing approval.
+    fn covers(&self, tool: &str, standing: impl FnOnce() -> Result<Standing>) -> Result<bool> {
         match self {
-            Self::All => true,
-            Self::Tool { tool: granted } => granted == tool,
+            Self::All => Ok(true),
+            Self::Tool { .. } => Ok(self.names(tool) && standing()? == Standing::Allowed),
         }
     }
 }
@@ -82,6 +98,7 @@ struct GrantSet<'a> {
 #[serde(rename_all = "snake_case")]
 enum ClearReason {
     Owner,
+    Expired,
     Restart,
 }
 
@@ -96,8 +113,11 @@ struct GrantCleared<'a> {
 /// The reply to `clear_grants`.
 #[derive(Serialize)]
 pub(crate) struct Cleared {
+    /// Grants this command ended; one that had already expired is not counted.
     cleared: usize,
     seq: Option<u64>,
+    #[serde(skip)]
+    ended: Vec<u64>,
 }
 
 /// This process's identity in grant facts. No other process honors a grant it recorded.
@@ -117,19 +137,33 @@ fn grants() -> MutexGuard<'static, HashMap<String, Vec<ActiveGrant>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The grants in force for `run`, oldest first.
-pub(crate) fn active(run: &str) -> Vec<ActiveGrant> {
-    grants().get(run).cloned().unwrap_or_default()
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("clock_before_unix_epoch")?.as_secs())
 }
 
-/// A grant recorded in an open transaction; [`activate`] it once that transaction commits.
-pub(crate) struct Recorded {
-    grant: ActiveGrant,
+/// The grants of `run` in force at `now`, and the ones that have expired, oldest first.
+fn split(run: &str, now: u64) -> (Vec<ActiveGrant>, Vec<ActiveGrant>) {
+    let held = grants().get(run).cloned().unwrap_or_default();
+    held.into_iter().partition(|grant| !grant.rule.expired(now))
+}
+
+/// The grants in force for `run`, oldest first.
+pub(crate) fn active(run: &str) -> Result<Vec<ActiveGrant>> {
+    Ok(split(run, now()?).0)
+}
+
+/// The grant an approval set, once its transaction commits; [`activate`] it then.
+pub(crate) enum Recorded {
+    New(ActiveGrant),
+    /// The tool already had a standing approval: it keeps its own expiry.
+    InForce(ActiveGrant),
 }
 
 impl Recorded {
     pub(crate) fn view(&self) -> &ActiveGrant {
-        &self.grant
+        match self {
+            Self::New(grant) | Self::InForce(grant) => grant,
+        }
     }
 }
 
@@ -142,17 +176,41 @@ pub(crate) fn record(
     effect: &str,
     scope: ApprovalScope,
 ) -> Result<Option<Recorded>> {
-    if scope == ApprovalScope::Once {
-        return Ok(None);
-    }
-    ensure!(
-        cfg!(not(feature = "public-edition")),
-        DomainRefusalCode::ApprovalGrantUnavailable.required(Some(run), "edition_allows_approval_grants")
-    );
-    let tool = tool_of(tx, run, effect)?;
+    record_at(tx, run, effect, scope, now()?)
+}
+
+fn record_at(
+    tx: &Transaction,
+    run: &str,
+    effect: &str,
+    scope: ApprovalScope,
+    now: u64,
+) -> Result<Option<Recorded>> {
     let rule = match scope {
-        ApprovalScope::Tool => Rule::Tool { tool },
-        ApprovalScope::All | ApprovalScope::Once => Rule::All,
+        ApprovalScope::Once => return Ok(None),
+        ApprovalScope::Tool => {
+            let standing = standing::of(tx, run, effect)?;
+            if let Some(check) = standing.failed_check() {
+                let code = match standing {
+                    Standing::EditionExcluded => DomainRefusalCode::ApprovalGrantUnavailable,
+                    _ => DomainRefusalCode::StandingApprovalRefused,
+                };
+                return Err(code.required(Some(run), check).into());
+            }
+            let tool = tool_of(tx, run, effect)?;
+            let held = split(run, now).0.into_iter().find(|grant| grant.rule.names(&tool));
+            if let Some(held) = held {
+                return Ok(Some(Recorded::InForce(held)));
+            }
+            Rule::Tool { tool, expires_at: now.saturating_add(STANDING_APPROVAL_SECONDS) }
+        }
+        ApprovalScope::All => {
+            ensure!(
+                cfg!(not(feature = "public-edition")),
+                DomainRefusalCode::ApprovalGrantUnavailable.required(Some(run), standing::EDITION_CHECK)
+            );
+            Rule::All
+        }
     };
     let cause = effect_cursor(tx, run)?;
     let seq = crate::journal::append_explicit(
@@ -163,38 +221,76 @@ pub(crate) fn record(
         GrantSet { rule: rule.clone(), effect, instance: instance() },
         owner_fact(run, CauseRef::Effect(effect)),
     )?;
-    Ok(Some(Recorded {
-        grant: ActiveGrant { seq: u64::try_from(seq)?, rule, effect: effect.to_owned() },
-    }))
+    Ok(Some(Recorded::New(ActiveGrant { seq: u64::try_from(seq)?, rule, effect: effect.to_owned() })))
 }
 
 /// Put a committed grant in force.
 pub(crate) fn activate(run: &str, recorded: Recorded) {
-    grants().entry(run.to_owned()).or_default().push(recorded.grant);
+    if let Recorded::New(grant) = recorded {
+        grants().entry(run.to_owned()).or_default().push(grant);
+    }
 }
 
-/// Record that the owner ended every grant for `run`, in the command's transaction. Call
-/// [`deactivate`] once it commits.
-pub(crate) fn clear(tx: &Transaction, run: &str) -> Result<Cleared> {
-    let ended: Vec<u64> = active(run).iter().map(|grant| grant.seq).collect();
-    let Some(&last) = ended.last() else {
-        return Ok(Cleared { cleared: 0, seq: None });
+/// Record that the owner ended grant `only`, or every grant for `run` when it names none, in the
+/// command's transaction. Call [`deactivate`] with the reply once it commits.
+pub(crate) fn clear(tx: &Transaction, run: &str, only: Option<u64>) -> Result<Cleared> {
+    clear_at(tx, run, only, now()?)
+}
+
+fn clear_at(tx: &Transaction, run: &str, only: Option<u64>, now: u64) -> Result<Cleared> {
+    let (live, expired) = split(run, now);
+    let mut ended = close_expired(tx, run, &expired)?;
+    let owner: Vec<u64> =
+        live.iter().map(|grant| grant.seq).filter(|seq| only.is_none_or(|only| only == *seq)).collect();
+    ensure!(
+        only.is_none() || !owner.is_empty(),
+        DomainRefusalCode::ApprovalGrantNotInForce.required(Some(run), "approval_grant_in_force")
+    );
+    let Some(&last) = owner.last() else {
+        return Ok(Cleared { cleared: 0, seq: None, ended });
     };
-    let cleared = ended.len();
+    let cleared = owner.len();
+    ended.extend(&owner);
     let seq = crate::journal::append_explicit(
         tx,
         run,
         GRANT_CLEARED,
         i64::try_from(last)?,
-        GrantCleared { instance: instance(), reason: ClearReason::Owner, grants: ended },
+        GrantCleared { instance: instance(), reason: ClearReason::Owner, grants: owner },
         owner_fact(run, CauseRef::System("approval_grants_clear")),
     )?;
-    Ok(Cleared { cleared, seq: Some(u64::try_from(seq)?) })
+    Ok(Cleared { cleared, seq: Some(u64::try_from(seq)?), ended })
 }
 
-/// End every grant for `run` in memory, after [`clear`] committed.
-pub(crate) fn deactivate(run: &str) {
-    grants().remove(run);
+/// End the grants a committed [`clear`] recorded.
+pub(crate) fn deactivate(run: &str, cleared: &Cleared) {
+    forget(run, &cleared.ended);
+}
+
+fn forget(run: &str, ended: &[u64]) {
+    let mut grants = grants();
+    if let Some(held) = grants.get_mut(run) {
+        held.retain(|grant| !ended.contains(&grant.seq));
+        if held.is_empty() {
+            grants.remove(run);
+        }
+    }
+}
+
+/// Record that standing approvals ran out, in the caller's transaction; [`forget`] them after it.
+fn close_expired(tx: &Transaction, run: &str, expired: &[ActiveGrant]) -> Result<Vec<u64>> {
+    let ended: Vec<u64> = expired.iter().map(|grant| grant.seq).collect();
+    if let Some(&last) = ended.last() {
+        crate::journal::append_explicit(
+            tx,
+            run,
+            GRANT_CLEARED,
+            i64::try_from(last)?,
+            GrantCleared { instance: instance(), reason: ClearReason::Expired, grants: ended.clone() },
+            engine_fact(run, "approval_grants_expired"),
+        )?;
+    }
+    Ok(ended)
 }
 
 /// At startup: close every grant an earlier process left open, so clients reading the feed see
@@ -204,8 +300,8 @@ pub(crate) fn close_stale(db: &mut Connection) -> Result<()> {
         let mut statement = db.prepare(
             "SELECT s.run, json_extract(s.payload,'$.instance'), json_group_array(s.seq)
              FROM events s
-             WHERE s.kind=?1 AND json_extract(s.payload,'$.instance')<>?3 AND NOT EXISTS(
-                 SELECT 1 FROM events c WHERE c.run=s.run AND c.kind=?2 AND c.seq>s.seq
+             WHERE s.kind=?1 AND json_valid(s.payload) AND json_extract(s.payload,'$.instance')<>?3 AND NOT EXISTS(
+                 SELECT 1 FROM events c WHERE c.run=s.run AND c.kind=?2 AND c.seq>s.seq AND json_valid(c.payload)
                    AND json_extract(c.payload,'$.instance')=json_extract(s.payload,'$.instance'))
              GROUP BY s.run, json_extract(s.payload,'$.instance')",
         )?;
@@ -226,20 +322,16 @@ pub(crate) fn close_stale(db: &mut Connection) -> Result<()> {
     for (run, stale, mut ended) in open {
         ended.sort_unstable();
         let last = *ended.last().unwrap_or(&0);
-        crate::journal::append_explicit(
-            &tx,
-            &run,
-            GRANT_CLEARED,
-            i64::try_from(last)?,
-            GrantCleared { instance: &stale, reason: ClearReason::Restart, grants: ended },
-            FactMetadata {
-                actor: ActorRef::Engine,
-                cause: CauseRef::System("approval_grants_restart"),
-                subject: SubjectId::Run(&run),
-                turn: None,
-                kind_version: 1,
-            },
-        )?;
+        set_aside::guard(&tx, Row::new(RowKind::ApprovalGrants, &run, &stale), set_aside::now_ms(), || {
+            crate::journal::append_explicit(
+                &tx,
+                &run,
+                GRANT_CLEARED,
+                i64::try_from(last)?,
+                GrantCleared { instance: &stale, reason: ClearReason::Restart, grants: ended },
+                engine_fact(&run, "approval_grants_restart"),
+            )
+        })?;
     }
     tx.commit()?;
     Ok(())
@@ -248,31 +340,37 @@ pub(crate) fn close_stale(db: &mut Connection) -> Result<()> {
 /// Approve, in one transaction, every card the grants for `run` cover that still awaits its
 /// first decision; `only` limits it to those effects. Returns the approved effects, in proposal
 /// order, for the caller to execute after the commit.
-#[cfg(not(feature = "public-edition"))]
 pub(crate) fn approve_covered(db: &mut Connection, run: &str, only: Option<&[String]>) -> Result<Vec<String>> {
-    let rules = active(run);
-    if rules.is_empty() {
+    approve_covered_at(db, run, only, now()?)
+}
+
+fn approve_covered_at(db: &mut Connection, run: &str, only: Option<&[String]>, now: u64) -> Result<Vec<String>> {
+    let (live, expired) = split(run, now);
+    if live.is_empty() && expired.is_empty() {
         return Ok(Vec::new());
     }
     let tx = db.transaction()?;
+    let ended = close_expired(&tx, run, &expired)?;
     let mut approved = Vec::new();
     for (effect, tool) in proposed(&tx, run)? {
         if only.is_some_and(|only| !only.contains(&effect)) {
             continue;
         }
-        if rules.iter().any(|grant| grant.rule.covers(&tool))
-            && crate::effect_delivery::approve_granted(&tx, run, &effect)?
-        {
+        let mut covered = false;
+        for grant in &live {
+            covered = covered || grant.rule.covers(&tool, || standing::of(&tx, run, &effect))?;
+        }
+        if covered && crate::effect_delivery::approve_granted(&tx, run, &effect)? {
             approved.push(effect);
         }
     }
     tx.commit()?;
+    forget(run, &ended);
     Ok(approved)
 }
 
 /// Apply the grants to a step turn's cards before it parks for the owner. Returns whether any
 /// card was approved and applied, so the turn steps again instead of parking.
-#[cfg(not(feature = "public-edition"))]
 pub(crate) async fn apply_in_turn<J: crate::step_loop::StepJournal>(
     journal: &J,
     run: &str,
@@ -298,7 +396,6 @@ static DRAIN: OnceLock<tokio::sync::mpsc::UnboundedSender<String>> = OnceLock::n
 /// Start the task that applies grants to cards no turn is waiting to apply: cards queued when a
 /// grant is set, and cards the owner proposes. A parked turn whose card it applies is woken by
 /// the execute, as for an owner approval.
-#[cfg(not(feature = "public-edition"))]
 pub(crate) fn install(journal: crate::journal_actor::Journal) -> Result<()> {
     use crate::step_loop::StepJournal;
     let (sender, mut runs) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -345,6 +442,16 @@ fn owner_fact<'a>(run: &'a str, cause: CauseRef<'a>) -> FactMetadata<'a> {
     }
 }
 
+fn engine_fact<'a>(run: &'a str, cause: &'static str) -> FactMetadata<'a> {
+    FactMetadata {
+        actor: ActorRef::Engine,
+        cause: CauseRef::System(cause),
+        subject: SubjectId::Run(run),
+        turn: None,
+        kind_version: 1,
+    }
+}
+
 /// The tool a card came from: the step call's tool, or `owner_edit` / `turn_edit` when no step
 /// call proposed it (as `owner_view.pending_effects` names it).
 fn tool_of(db: &Connection, run: &str, effect: &str) -> Result<String> {
@@ -367,7 +474,6 @@ fn effect_cursor(db: &Connection, run: &str) -> Result<i64> {
 }
 
 /// Cards awaiting their first decision, with their tool, in proposal order.
-#[cfg(not(feature = "public-edition"))]
 fn proposed(db: &Connection, run: &str) -> Result<Vec<(String, String)>> {
     let mut statement = db.prepare(
         "SELECT e.id,

@@ -10,6 +10,9 @@ builds the confined argv (seatbelt on macOS, Bubblewrap on Linux), writes ``job.
 :mod:`synth_code.command_supervisor` in its own session. The supervisor runs the command in its
 own process group, so a timeout kills the whole tree, and records ``exit.json``. The settle receipt
 is ``{"status": "started", ...}``, like ``script_launch``.
+
+A panel program that an outside agent asked for starts here too (:func:`start_panel`), under the same
+confinement. Only a person's own decision on its card starts it (:func:`_person_decided`).
 """
 
 from __future__ import annotations
@@ -19,15 +22,20 @@ import os
 import signal
 import subprocess
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
-from . import code_mode
+from . import code_mode, panel_handoff
+from .command_custody import WORKER_LEASE, lease
 from .limits import LIMITS
+from .panel_card import Network, PanelCardRefused, is_panel_card, panel_card
+from .panel_handoff import HandoffRefused
 from .script_sandbox import (
+    CommandConfinement,
     CommandPathRefused,
     command_confinement,
     command_run_argv,
@@ -35,7 +43,8 @@ from .script_sandbox import (
     prepare_command_writes,
 )
 
-__all__ = ("JOB_SCHEMA", "Card", "cancel", "cancel_job", "parse_card", "run_id", "start", "stream_id", "verify_dispatch")
+__all__ = ("JOB_SCHEMA", "Card", "cancel", "cancel_job", "parse_card", "run_id", "start", "start_panel",
+           "stream_id", "verify_dispatch")
 
 JOB_SCHEMA = "synth-code.command-job.v1"
 _STAGE = "launch"
@@ -94,42 +103,99 @@ def parse_card(content: str) -> Card:
     return Card(_program(card["command"]), card["cwd"], timeout, tuple(writes), network == "on")
 
 
+def _require_program(program: str, cwd: Path) -> None:
+    """Refuse a program that cannot start; the sandbox would only report a status of its own."""
+    places = [cwd / program] if "/" in program else [Path(folder) / program for folder in command_search_path()]
+    present = [path for path in places if path.is_file()]
+    if not present:
+        raise _refuse("command_not_found", program)
+    if not any(os.access(path, os.X_OK) for path in present):
+        raise _refuse("command_not_executable", program)
+
+
 def start(workspace: Path, content: str, root: Path, operation: str, *, effect: str,
-          home: Path | None = None, session: str | None = None) -> dict:
+          home: Path | None = None, session: str | None = None, state: Path | None = None,
+          automation: bool = False) -> dict:
     """Confine and start the approved command detached; return the ``started`` receipt.
 
     ROOT is the dispatch's exclusive retained directory (already created). HOME is whose
-    credential locations the profile denies (default: this user's).
+    credential locations the profile denies (default: this user's). STATE is the runtime state of
+    WORKSPACE, of which the command reads job outputs only. With AUTOMATION, nothing the command
+    left running outlives it: the next attempt must not run beside the last one.
     """
     card = parse_card(content)
-    tmp = root / "tmp"
-    tmp.mkdir(mode=0o700)
-    (root / "glyph").mkdir(mode=0o700)
-    stream, run = stream_id(operation), run_id(operation)
-    try:
-        confinement = command_confinement(workspace, card.cwd, list(card.writes), tmp,
-                                          home if home is not None else Path.home(), card.network)
-        prepare_command_writes(confinement, bind=sys.platform == "linux")
-    except CommandPathRefused as error:
-        raise _refuse(error.code, error.path) from error
+    confinement = _confine(workspace, card, root, home, state)
     try:
         program = code_mode.program(
             card.program, workspace=confinement.workspace, session=session or operation, writes=card.writes,
         )
+    except ValueError as error:
+        raise _refuse(str(error), "host_confinement_required") from error
+    environment = {"SYNTH_GRADE_REFS": str(confinement.tmp / "grade-refs")}
+    return _launch(card, confinement, program, root, operation, effect, environment, ends_with_command=automation)
+
+
+def start_panel(workspace: Path, content: str, digest: str, root: Path, operation: str, *, effect: str, state: Path,
+                home: Path | None = None) -> dict:
+    """Start the approved panel program with the card's DIGEST as a confined, detached job."""
+    try:
+        asked = panel_card(content)
+        handoff = panel_handoff.read(state, effect, digest)
+    except PanelCardRefused as error:
+        raise _refuse(error.code, error.fault.value) from error
+    except HandoffRefused as error:
+        raise _refuse(error.code.value, error.cause) from error
+    card = Card(asked.program, ".", asked.timeout_seconds, (), asked.network is Network.ON)
+    confinement = replace(_confine(workspace, card, root, home, state), surface=handoff.surface)
+    names = {*_environment(confinement), *handoff.environment}
+    if names != set(asked.environment):
+        raise _refuse("panel_environment_changed", "environment_names")
+    private = panel_handoff.handoff_path(state, effect)
+    return _launch(card, confinement, list(card.program), root, operation, effect, {}, ends_with_command=False,
+                   private_environment=private)
+
+
+def _confine(workspace: Path, card: Card, root: Path, home: Path | None, state: Path | None) -> CommandConfinement:
+    tmp = root / "tmp"
+    tmp.mkdir(mode=0o700)
+    (root / "glyph").mkdir(mode=0o700)
+    try:
+        confinement = command_confinement(workspace, card.cwd, list(card.writes), tmp,
+                                          home if home is not None else Path.home(), card.network, state=state)
+        prepare_command_writes(confinement, bind=sys.platform == "linux")
+    except CommandPathRefused as error:
+        raise _refuse(error.code, error.path) from error
+    return confinement
+
+
+def _environment(confinement: CommandConfinement) -> dict[str, str]:
+    return {"LC_ALL": "C", "HOME": str(confinement.home), "TMPDIR": str(confinement.tmp),
+            "PATH": os.pathsep.join(command_search_path())}
+
+
+def _launch(card: Card, confinement: CommandConfinement, program: list[str], root: Path, operation: str, effect: str,
+            environment: dict[str, str], *, ends_with_command: bool, private_environment: Path | None = None) -> dict:
+    """Write ``job.json`` and start its supervisor. PRIVATE_ENVIRONMENT names a file whose values only
+    the supervisor reads: other commands may read ``job.json``."""
+    stream, run = stream_id(operation), run_id(operation)
+    try:
         argv = command_run_argv(confinement, program)
     except ValueError as error:
         raise _refuse(str(error), "host_confinement_required") from error
+    _require_program(program[0], confinement.cwd)
     job = {
         "schema": JOB_SCHEMA, "operation": operation, "effect": effect, "run_id": str(run),
         "cwd": str(confinement.cwd), "timeout_seconds": card.timeout_seconds, "network": card.network,
         "stop_grace_seconds": LIMITS.research_job_stop_grace_seconds,
         "read_chunk_bytes": LIMITS.research_job_read_chunk_bytes,
         "output_bytes_max": LIMITS.script_launch_output_bytes_max,
+        "ends_with_command": ends_with_command,
         "writes": [str(path) for path in confinement.writes],
-        "env": {"LC_ALL": "C", "HOME": str(confinement.home), "TMPDIR": str(confinement.tmp),
-                "SYNTH_GRADE_REFS": str(confinement.tmp / "grade-refs"),
-                "PATH": os.pathsep.join(command_search_path())},
+        # Together with the exit record's ended_ms: when this job could have produced a grade.
+        "started_ms": time.time_ns() // 1_000_000,
+        "env": {**_environment(confinement), **environment},
         "argv": argv,
+        "private_environment": None if private_environment is None else str(private_environment),
     }
     (root / "job.json").write_text(json.dumps(job, separators=(",", ":")), encoding="utf-8")
     # Bind the isolated supervisor and its generated limits to this checkout.
@@ -138,11 +204,11 @@ def start(workspace: Path, content: str, root: Path, operation: str, *, effect: 
         "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
         "runpy.run_module('synth_code.command_supervisor', run_name='__main__', alter_sys=True)"
     )
-    with (root / "worker.log").open("ab") as log:
+    with (root / "worker.log").open("ab") as log, lease(root / WORKER_LEASE) as held:
         worker = subprocess.Popen(
             [sys.executable, "-I", "-c", bootstrap, source, str(root)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root,
-            env={"LC_ALL": "C"}, start_new_session=True,
+            env={"LC_ALL": "C"}, start_new_session=True, pass_fds=(held,),
         )
     pending = root / "worker.pid.tmp"
     pending.write_text(str(worker.pid), encoding="utf-8")
@@ -192,14 +258,30 @@ def cancel_job(state: Path, operation: str) -> bool | None:
 
 
 _EFFECT_KINDS = ("effect.proposed", "effect.approved", "effect.dispatching")
+# src/effect_delivery.rs READ_ONLY_COMMAND_ACTOR.
+_READ_ONLY_RULE = "read_only_command"
+# src/effect_delivery/decider.rs `Decider::Automation`.
+_AUTOMATION_APPROVAL = "approved_automation"
+# src/effect_delivery/decider.rs `Decider::Owner`: a person decided this one card.
+_PERSON = "local_owner"
+_CORE = {"kind": "agent", "id": "core"}
+_OWNER = {"kind": "owner"}
+_AUTOMATION = {"kind": "system", "reason": "automation"}
 
 
 def verify_dispatch(client, effect: str, operation: str) -> dict:
-    """Require Core's proposal, the owner's approval of this exact digest and the engine's dispatch
-    as OPERATION, in that order (like ``research_actions.verify_dispatch``); return the preview.
+    """Require Core's proposal, an approval of this exact digest and the engine's dispatch as
+    OPERATION, in that order (like ``research_actions.verify_dispatch``); return the preview.
+    A command of an automation the owner approved is proposed by the engine instead.
+    The approval is the owner's, or the runtime's own rule on a card that is read-only.
 
     Raises BackendRefused(command_approval_invalid) naming the failed check.
     """
+    return _checked_dispatch(client, effect, operation)[0]
+
+
+def _checked_dispatch(client, effect: str, operation: str) -> tuple[dict, bool]:
+    """:func:`verify_dispatch`'s preview, and whether an automation started the command."""
     from .history import events
 
     preview = client.send("preview", effect=effect)
@@ -212,15 +294,46 @@ def verify_dispatch(client, effect: str, operation: str) -> dict:
     proposed, approved, dispatched = (rows.get(kind) for kind in _EFFECT_KINDS)
     if proposed is None or approved is None or dispatched is None:
         raise _refuse("command_approval_invalid", "dispatch_events_missing")
-    if proposed.get("actor_ref") != {"kind": "agent", "id": "core"}:
+    if is_panel_card(str(preview.get("content"))):
+        if proposed.get("actor_ref") != _OWNER:
+            raise _refuse("command_approval_invalid", "panel_proposal_required")
+        if not _person_decided(approved):
+            raise _refuse("command_approval_invalid", "person_approval_required")
+    elif not _proposal_authority(proposed, approved):
         raise _refuse("command_approval_invalid", "core_proposal_required")
-    if approved.get("actor_ref") != {"kind": "owner"} or approved["payload"].get("digest") != preview.get("digest"):
+    if not _approval_authority(approved, preview) or approved["payload"].get("digest") != preview.get("digest"):
         raise _refuse("command_approval_invalid", "owner_approval_digest")
     if dispatched.get("actor_ref") != {"kind": "engine"} or dispatched["payload"].get("op_id") != operation:
         raise _refuse("command_approval_invalid", "dispatch_operation")
     if not proposed["seq"] < approved["seq"] < dispatched["seq"]:
         raise _refuse("command_approval_invalid", "dispatch_order")
-    return preview
+    return preview, approved["payload"].get("actor") == _AUTOMATION_APPROVAL
+
+
+def _person_decided(approved: dict) -> bool:
+    """Not a standing approval, an automation or a session mode: those are the owner's facts as well."""
+    return approved.get("actor_ref") == _OWNER and approved["payload"].get("actor") == _PERSON
+
+
+def _proposal_authority(proposed: dict, approved: dict) -> bool:
+    """Core's own card, or a command the engine started under the owner's approval of an automation."""
+    automation = approved["payload"].get("actor") == _AUTOMATION_APPROVAL
+    if proposed.get("actor_ref") == _CORE:
+        return not automation
+    return automation and proposed.get("actor_ref") == {"kind": "engine"} and proposed.get("cause_ref") == _AUTOMATION
+
+
+def _approval_authority(approved: dict, preview: dict) -> bool:
+    """The owner's approval, or the runtime's read-only rule on a card this launcher also reads as read-only."""
+    from .approvals import read_only_command
+
+    if approved.get("actor_ref") == _OWNER:
+        return True
+    return (
+        approved.get("actor_ref") == {"kind": "engine"}
+        and approved["payload"].get("actor") == _READ_ONLY_RULE
+        and read_only_command(str(preview.get("content")))
+    )
 
 
 def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
@@ -228,21 +341,25 @@ def _deliver(state: Path, run: str, effect: str, operation: str) -> None:
     from .research_actions import _retained, _save
 
     with Client(state, run) as client:
-        preview = verify_dispatch(client, effect, operation)
+        preview, automation = _checked_dispatch(client, effect, operation)
         workspace = Path(client.send("describe")["target"])
         root = _retained(state, operation)
         root.parent.mkdir(mode=0o700, exist_ok=True)
         root.mkdir(mode=0o700)  # Exclusive claim: an interrupted launch is reconciled, never rerun.
-        session = f"{state.resolve()}:{run}"
-        _save(root, start(workspace, preview["content"], root, operation, effect=effect, session=session))
+        content = preview["content"]
+        if is_panel_card(content):
+            started = start_panel(workspace, content, preview["digest"], root, operation, effect=effect, state=state)
+        else:
+            session = f"{state.resolve()}:{run}"
+            started = start(workspace, content, root, operation, effect=effect, session=session, state=state,
+                            automation=automation)
+        _save(root, started)
     # The durable receipt already exists. Wait outside the journal transaction
     # and client connection, so long jobs retain normal cancellation and recovery.
     _wait_for_exit(root)
 
 
 def _wait_for_exit(root: Path, window: float = 2.0) -> None:
-    import time
-
     deadline = time.monotonic() + window
     while not (root / "exit.json").exists():
         remaining = deadline - time.monotonic()

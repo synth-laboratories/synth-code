@@ -1,4 +1,4 @@
-"""Cross-process fencing for the shared native Temper automation store."""
+"""Cross-process fencing for the project-local DAG store."""
 
 from __future__ import annotations
 

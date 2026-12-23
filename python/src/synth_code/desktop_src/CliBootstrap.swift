@@ -163,6 +163,74 @@ enum CliBootstrap {
   }
 }
 
+/// How one run of the client's `--version` ended. The client inside the app installs itself on its first run.
+enum ClientCheck: Equatable, Sendable {
+  case ready
+  case needsUV
+  /// The last error the client wrote: uv may add a hint after its own, so a line that says "error:" goes before the last one.
+  case failed(String?)
+
+  /// The exit code (EX_UNAVAILABLE) of the client inside the app when it cannot find uv.
+  static let withoutUV: Int32 = 69
+  static let shownCharacters = 300
+
+  init(status: Int32, errors: String) {
+    switch status {
+    case 0: self = .ready
+    case Self.withoutUV: self = .needsUV
+    default:
+      let lines = errors.split(whereSeparator: \.isNewline).map { line in
+        String(String.UnicodeScalarView(line.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+          .trimmingCharacters(in: .whitespaces)
+      }
+      let last = lines.last { $0.hasPrefix("error:") } ?? lines.last { !$0.isEmpty }
+      self = .failed(last.map { String($0.prefix(Self.shownCharacters)) })
+    }
+  }
+
+  /// Runs the client once, without a time limit: a first run may download for minutes, and ending it would lose that work.
+  /// The errors go to a file, so a client that writes much never waits for a reader.
+  static func start(
+    _ client: URL, environment: [String: String], done: @escaping @Sendable (ClientCheck) -> Void
+  ) throws -> Process {
+    let errors = FileManager.default.temporaryDirectory.appendingPathComponent("synth-code-check-\(UUID().uuidString)")
+    guard FileManager.default.createFile(atPath: errors.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    let process = Process()
+    process.executableURL = client
+    process.arguments = ["--version"]
+    process.environment = environment
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    do {
+      let handle = try FileHandle(forWritingTo: errors)
+      process.standardError = handle
+      process.terminationHandler = { ended in
+        let said = tail(of: errors)
+        try? FileManager.default.removeItem(at: errors)
+        // A signal is no exit code: 69 as a signal's number does not mean that uv is missing.
+        let status = ended.terminationReason == .exit ? ended.terminationStatus : -1
+        done(ClientCheck(status: status, errors: said))
+      }
+      try process.run()
+      try? handle.close()
+    } catch {
+      try? FileManager.default.removeItem(at: errors)
+      throw error
+    }
+    return process
+  }
+
+  private static func tail(of file: URL) -> String {
+    guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
+    defer { try? handle.close() }
+    let end = (try? handle.seekToEnd()) ?? 0
+    try? handle.seek(toOffset: end > 8192 ? end - 8192 : 0)
+    return String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
+  }
+}
+
 struct SemanticVersion: Comparable, Equatable, Sendable {
   let major: Int, minor: Int, patch: Int
   let prerelease: String?

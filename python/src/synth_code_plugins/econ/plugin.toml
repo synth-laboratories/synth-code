@@ -2,11 +2,10 @@
 # Zero credentials are required to explore public results, bring a new question,
 # or resume a local session.
 #
-# Declared surfaces & orchestration assets:
+# Declared surfaces:
 # - Live studio views: econ-research, econ-proof-review, econ-learn-publish, econ-arrivals
 # - Workbench views (`views.toml`): research, proof_review, learn_publish, econ-pill
 # - Domain skills (`skills/*.md` & `skills/econ-*/SKILL.md`): 8 staged workflow guides
-# - Surface orchestration (`panels.lua`): sandboxed Lua 5.x panel scenes & hooks
 
 id = "econ"
 version = "1.0.0"

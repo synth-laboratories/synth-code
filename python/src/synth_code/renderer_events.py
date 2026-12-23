@@ -45,6 +45,7 @@ class EventKind(StrEnum):
     AGENT_NOTICE = "agent.notice"
     AGENT_PANEL_REQUESTED = "agent.panel_requested"
     AGENT_PROFILE_APPLIED = "agent.profile.applied"
+    AGENT_STALLED = "agent.stalled"
     AGENT_UI_CHANGED = "agent.ui.changed"
     APPROVAL_CLOSED = "approval.closed"
     APPROVAL_GRANT_CLEARED = "approval.grant.cleared"
@@ -54,6 +55,8 @@ class EventKind(StrEnum):
     APPROVAL_RESOLVED = "approval.resolved"
     CONFIG_CHANGED = "config.changed"
     CONTEXT_COMPACTED = "context.compacted"
+    # A file of the opened folder that was not read: one lasting row per file (owner_activity.py).
+    PROJECT_FILE_REFUSED = "project_file.refused"
     CORE_MODEL_CHANGED = "core.model.changed"
     CORE_NOTIFICATION_REQUESTED = "core.notification.requested"
     CORE_PROFILE_ACTIVE = "core.profile.active"
@@ -64,6 +67,8 @@ class EventKind(StrEnum):
     DELEGATION_REFUSED = "delegation.refused"
     EFFECT_APPROVED = "effect.approved"
     EFFECT_DENIED = "effect.denied"
+    # The owner answered Later to a pack offer: off, and never Denied (SUB-328).
+    EFFECT_DEFERRED = "effect.deferred"
     # A proposal a newer one for the same target replaced (runtime actor): Replaced, never Denied.
     EFFECT_SUPERSEDED = "effect.superseded"
     EFFECT_APPROVAL_REFUSED = "effect.approval.refused"
@@ -94,6 +99,7 @@ class EventKind(StrEnum):
     PROVIDER_PAUSED = "provider.paused"
     PROVIDER_RESUMED = "provider.resumed"
     REASONING_SUMMARY = "reasoning.summary"
+    ROW_SET_ASIDE = "row.set_aside"
     RUN_FINISHED = "run.finished"
     SIDE_INTERVENTION_UNRESOLVED = "side.intervention.unresolved"
     SIDE_RECOMMENDATION = "side.recommendation"
@@ -149,6 +155,9 @@ def _ignored(reason: str, *kinds: str) -> dict[str, str]:
 # `EventKind.UNKNOWN` and renders as a visible "Unknown event · <kind>" row.
 # `tests/test_event_kinds_rust.py` cross-checks this list against the Rust kind literals.
 IGNORED_KINDS: Mapping[str, str] = {
+    "automation.changed": "The automation's row and history show it.",
+    "automation.transitioned": "The automation's row and history show it.",
+    "automation.job.settled": "The automation's step or state shows how its command ended.",
     "portal.changed": "Mounted readers project these revisions directly.",
     "manager.opened": "The private Manager session appears in the owner session list.",
     "manager.assigned": "The owner sees the assigned agent in Manager sessions.",
@@ -175,6 +184,8 @@ IGNORED_KINDS: Mapping[str, str] = {
     "advisor.interrupted": "Review admission or delivery stopped. See usage for outstanding exposure.",
     "advisor.settled": "Verified review settlement is available under usage.",
     "companion.changed": "Local state has its own revision cursor.",
+    "model/updated": "The model list and the footer show it.",
+    "figures.computed": "the review's figures row shows each computed value beside the stated one",
     "advisor.review.retry_requested": "internal recovery before an Advisor outcome or an incomplete review",
     "advisor.handoff.retry_requested": "internal recovery of a forwarded recommendation awaiting disposition",
     "workflow.reviewed": "saved review replay receipt used to mount the workflow panel",
@@ -226,11 +237,13 @@ IGNORED_KINDS: Mapping[str, str] = {
     **_ignored("long-turn context plan (owner 2026-12-11); the model's context only, the journal "
                "keeps every output and the checkpoint step's own text renders as its message",
                "step.outputs_hidden", "step.checkpoint_requested", "step.checkpoint_applied",
-               "step.completed_empty"),
+               "step.completed_empty", "step.output_limit"),
     **_ignored("the owner's refused monitor control; the footer already shows it, the journal keeps the code",
                "monitor.control.refused"),
     **_ignored("viewer access grants; not part of the conversation",
                "viewer.granted", "viewer.revoked"),
+    **_ignored("the end of a worker's stall (SUB-241); its F2 row shows the state, agent.stalled is the visible row",
+               "agent.resumed"),
     **_ignored("agent panel revision; agent.panel_requested drives the visible panel",
                "panel.changed"),
     **_ignored("side-agent panel facts; the side-agent panel column (subagents/panels.py) draws them",
@@ -332,7 +345,7 @@ class DelegationRefusal:
             return "Delegation disabled", "No assignments allowed"
         if not self.exhausted:
             free = self.limit - self.current
-            return "Batch exceeds capacity", f"{free} slot{'s' if free != 1 else ''} available"
+            return "Too many at once", f"{free} more can start"
         recovery = "New run required" if self.scope == "per_run" else "No free slots"
         return f"Capacity full ({self.current}/{self.limit})", recovery
 
@@ -341,6 +354,7 @@ class TurnOutcome(StrEnum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"
+    REFUSED = "refused"
     UNKNOWN = "?"
 
     @classmethod
@@ -607,8 +621,12 @@ def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload 
         case EventKind.TURN_FINISHED:
             outcome = data["outcome"]
             label = (data.get("fault") or {}).get("label", "Turn stopped")
-            if outcome["kind"] == TurnOutcome.CANCELLED and outcome.get("reason") in {"user", "run_cancel"}:
-                label = "Turn cancelled"
+            if outcome["kind"] == TurnOutcome.CANCELLED:
+                match outcome.get("reason"):
+                    case "user" | "run_cancel":
+                        label = "Turn cancelled"
+                    case "plugin_revoked":
+                        label = f"Turn cancelled · {outcome['plugin']} access revoked"
             return TurnFinished(TurnOutcome(outcome["kind"]), label)
         case _:
             return None

@@ -1,4 +1,4 @@
-"""ACP runtime transport protocol, config option models, and passive local fallback (SUB-603)."""
+"""ACP runtime transport protocol and config option models (SUB-603)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..native import NativeRuntimeRefused, product_version
 from ..plugin_runtime.permissions import redact_detail
 from ..session_client import (
     AttachmentChannel,
@@ -16,12 +17,12 @@ from ..session_client import (
     ControlTransport,
     DeliveryTransport,
     DiscoveredRun,
-    LocalRunDiscovery,
     RunIdentity,
     RunProbeResult,
 )
 from ..structured_approvals import ApprovalDecision, ApprovalPreview, SettlementEvent
 from .extensions import EvidenceArtifact, RoleDescriptor
+from .host_questions import DecidedElsewhere
 from .protocol import AcpErrorCode, AcpProtocolError
 
 __all__ = [
@@ -30,15 +31,33 @@ __all__ = [
     "ConfigOption",
     "ConfigOptionValue",
     "HistoryPage",
-    "LocalAcpRuntime",
     "NotificationEmitter",
+    "agent_version",
     "validate_config_option_change",
 ]
 
 _SECRET_KEY_MARKERS = ("api_key", "apikey", "secret", "password", "token", "auth_header", "credential")
 
 NotificationEmitter = Callable[[str, Mapping[str, Any]], None]
-ClientRequester = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
+
+
+def agent_version() -> str:
+    """The installed version; ``source`` for a checkout, which has no distribution metadata."""
+    try:
+        return product_version()
+    except NativeRuntimeRefused:
+        return "source"
+
+
+class ClientRequester(Protocol):
+    """Ask the ACP host and wait for its answer.
+
+    Raises ``Unanswered`` when the question ends without one.
+    """
+
+    def __call__(
+        self, method: str, params: Mapping[str, Any], *, decided: DecidedElsewhere | None = None
+    ) -> Mapping[str, Any]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +153,10 @@ def validate_config_option_change(
 
 
 class AcpSessionRuntime(Protocol):
-    """Runtime boundary consumed by ``AcpSessionBridge`` (backed by daemon or test twin)."""
+    """Runtime boundary consumed by ``AcpSessionBridge`` (backed by daemon or test twin).
+
+    Calls name the whole run identity: two workspaces can each have a run called ``main``.
+    """
 
     @property
     def supports_full_replay(self) -> bool: ...
@@ -159,186 +181,50 @@ class AcpSessionRuntime(Protocol):
 
     def fetch_history_page(
         self,
-        run_id: str,
+        run: RunIdentity,
         *,
         at_cursor: int | None,
         before: int | None,
     ) -> HistoryPage: ...
 
-    def fetch_events_after(self, run_id: str, *, after: int) -> Sequence[Mapping[str, Any]]: ...
+    def fetch_events_after(self, run: RunIdentity, *, after: int) -> Sequence[Mapping[str, Any]]: ...
 
-    def delivery_transport(self, run_id: str) -> DeliveryTransport: ...
+    def delivery_transport(self, run: RunIdentity) -> DeliveryTransport: ...
 
-    def control_transport(self, run_id: str) -> ControlTransport: ...
+    def control_transport(self, run: RunIdentity) -> ControlTransport: ...
 
-    def cancel_node(self, run_id: str, node_id: str) -> Mapping[str, Any]: ...
+    def cancel_prompt(self, run: RunIdentity, operation: str) -> str | None: ...
 
-    def get_config_options(self, run_id: str) -> Sequence[ConfigOption]: ...
+    def cancel_node(self, run: RunIdentity, node_id: str) -> Mapping[str, Any]: ...
+
+    def get_config_options(self, run: RunIdentity) -> Sequence[ConfigOption]: ...
 
     def set_config_option(
         self,
-        run_id: str,
+        run: RunIdentity,
         *,
         config_id: str,
         value: str,
     ) -> Sequence[ConfigOption]: ...
 
-    def get_approval_preview(self, run_id: str, effect_id: str) -> ApprovalPreview | None: ...
+    def get_approval_preview(self, run: RunIdentity, effect_id: str) -> ApprovalPreview | None: ...
 
     def settle_approval(
         self,
-        run_id: str,
+        run: RunIdentity,
         preview: ApprovalPreview,
         decision: ApprovalDecision,
     ) -> SettlementEvent: ...
 
     def stream_turn(
         self,
-        run_id: str,
+        run: RunIdentity,
         *,
         operation: str,
         turn_id: str | None,
         stop_event: threading.Event,
     ) -> Iterator[Mapping[str, Any]]: ...
 
-    def list_roles(self, run_id: str) -> Sequence[RoleDescriptor]: ...
+    def list_roles(self, run: RunIdentity) -> Sequence[RoleDescriptor]: ...
 
-    def read_evidence(self, run_id: str, evidence_id: str) -> EvidenceArtifact | None: ...
-
-
-class LocalAcpRuntime:
-    """Passive local fallback runtime backed by ``LocalRunDiscovery`` (fail-closed without daemon)."""
-
-    supports_full_replay: bool = False
-
-    def __init__(self, state_home: Path) -> None:
-        self._discovery = LocalRunDiscovery(state_home)
-
-    def list_runs(self) -> Sequence[DiscoveredRun]:
-        return self._discovery.list_runs()
-
-    def probe_run(self, identity: RunIdentity) -> RunProbeResult:
-        for run in self._discovery.list_runs():
-            if run.identity == identity:
-                return RunProbeResult(identity=identity, exists=True, live=run.live, saved=run.saved)
-        return RunProbeResult(identity=identity, exists=False, live=False, saved=False)
-
-    def create_run(self, *, cwd: Path, title: str | None = None) -> DiscoveredRun:
-        del cwd, title
-        raise AcpProtocolError(
-            AcpErrorCode.INTERNAL_ERROR,
-            "runtime_daemon_unavailable",
-            "No live Synth Code runtime daemon is connected for session/new",
-        )
-
-    def open_attachment(
-        self,
-        identity: RunIdentity,
-        *,
-        scope: AttachmentScope,
-        handle: AttachmentHandle,
-    ) -> AttachmentChannel:
-        del identity, scope, handle
-        raise AcpProtocolError(
-            AcpErrorCode.INTERNAL_ERROR,
-            "runtime_daemon_unavailable",
-            "No live Synth Code runtime daemon is connected for attachment",
-        )
-
-    def reopen_saved_run(self, identity: RunIdentity) -> RunProbeResult:
-        return RunProbeResult(identity=identity, exists=False, live=False, saved=False)
-
-    def close_attachment(self, channel: AttachmentChannel) -> None:
-        channel.close()
-
-    def fetch_history_page(
-        self,
-        run_id: str,
-        *,
-        at_cursor: int | None,
-        before: int | None,
-    ) -> HistoryPage:
-        del run_id, at_cursor, before
-        raise AcpProtocolError(
-            AcpErrorCode.FULL_REPLAY_UNAVAILABLE,
-            "full_replay_unavailable",
-            "Full transcript replay requires an attached live Synth runtime",
-        )
-
-    def fetch_events_after(self, run_id: str, *, after: int) -> Sequence[Mapping[str, Any]]:
-        del run_id, after
-        return ()
-
-    def delivery_transport(self, run_id: str) -> DeliveryTransport:
-        del run_id
-        raise AcpProtocolError(
-            AcpErrorCode.INTERNAL_ERROR,
-            "runtime_daemon_unavailable",
-            "No live Synth runtime delivery transport connected",
-        )
-
-    def control_transport(self, run_id: str) -> ControlTransport:
-        del run_id
-        raise AcpProtocolError(
-            AcpErrorCode.INTERNAL_ERROR,
-            "runtime_daemon_unavailable",
-            "No live Synth runtime control transport connected",
-        )
-
-    def cancel_node(self, run_id: str, node_id: str) -> Mapping[str, Any]:
-        del run_id, node_id
-        return {"cancelled": False}
-
-    def get_config_options(self, run_id: str) -> Sequence[ConfigOption]:
-        del run_id
-        return ()
-
-    def set_config_option(
-        self,
-        run_id: str,
-        *,
-        config_id: str,
-        value: str,
-    ) -> Sequence[ConfigOption]:
-        del run_id, config_id, value
-        raise AcpProtocolError(
-            AcpErrorCode.CONFIG_OPTION_INVALID,
-            "config_unavailable",
-            "No live Synth runtime connected for config changes",
-        )
-
-    def get_approval_preview(self, run_id: str, effect_id: str) -> ApprovalPreview | None:
-        del run_id, effect_id
-        return None
-
-    def settle_approval(
-        self,
-        run_id: str,
-        preview: ApprovalPreview,
-        decision: ApprovalDecision,
-    ) -> SettlementEvent:
-        del run_id, preview, decision
-        raise AcpProtocolError(
-            AcpErrorCode.APPROVAL_AUTHORITY_DENIED,
-            "runtime_daemon_unavailable",
-            "No live Synth runtime connected for approval settlement",
-        )
-
-    def stream_turn(
-        self,
-        run_id: str,
-        *,
-        operation: str,
-        turn_id: str | None,
-        stop_event: threading.Event,
-    ) -> Iterator[Mapping[str, Any]]:
-        del run_id, operation, turn_id, stop_event
-        return iter(())
-
-    def list_roles(self, run_id: str) -> Sequence[RoleDescriptor]:
-        del run_id
-        return ()
-
-    def read_evidence(self, run_id: str, evidence_id: str) -> EvidenceArtifact | None:
-        del run_id, evidence_id
-        return None
+    def read_evidence(self, run: RunIdentity, evidence_id: str) -> EvidenceArtifact | None: ...

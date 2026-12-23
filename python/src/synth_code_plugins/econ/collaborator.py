@@ -8,9 +8,13 @@ import selectors
 import subprocess
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from .backend.synth_econ_project import EconError, encode
+from .backend.synth_econ_trace import CallStatus
+from .backend.synth_econ_trace_recorder import EndedCall, RunRecorder
 
 INPUTS = {
     "novelty": ("source", "novelty"),
@@ -120,4 +124,39 @@ def run_local(executable: Path, data: bytes, root: Path):
         raise EconError("Expected a nonempty proposal")
     if task == "grader" and result["verdict"] not in ("pass", "reject"):
         raise EconError("Expected pass or reject")
+    return result
+
+
+def run_recorded(executable: Path, data: bytes, root: Path, recorder: RunRecorder):
+    """Run the collaborator and record the call as it ends, whatever its outcome."""
+    call_id, started = f"collaborator-{uuid4().hex}", datetime.now(UTC)
+    clock = time.monotonic()
+
+    def record(status: CallStatus, *, answer: bytes | None = None, failure: bytes | None = None):
+        recorder.record(
+            EndedCall(
+                id=call_id,
+                model="unreported",
+                status=status,
+                request=data,
+                config=encode({"executable": executable.name, "protocol": "synth.econ.collaborate.v1"}),
+                events=None,
+                answer=answer,
+                failure=failure,
+                usage=None,
+                started_at=started.isoformat(),
+                ended_at=datetime.now(UTC).isoformat(),
+                duration_ms=round((time.monotonic() - clock) * 1000, 3),
+            )
+        )
+
+    try:
+        result = run_local(executable, data, root)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        record(
+            CallStatus.FAILED,
+            failure=encode({"error": type(error).__name__, "detail": str(error)}),
+        )
+        raise
+    record(CallStatus.COMPLETED, answer=encode(result))
     return result

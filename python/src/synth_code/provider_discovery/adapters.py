@@ -95,7 +95,7 @@ class SynthShoalDiscoveryAdapter(ProviderDiscoveryAdapter):
         fetcher: Callable[[ProviderAuthContext, str | None], ProviderCatalogPayload],
         *,
         provider_id: str = SYNTH_PROVIDER_ID,
-        step_output_tokens: int = 12_288,
+        step_output_tokens: int = 32_768,
     ) -> None:
         self._fetcher = fetcher
         self._provider_id = provider_id
@@ -316,7 +316,7 @@ class ChatGPTCodexDiscoveryAdapter(ProviderDiscoveryAdapter):
             requires_streaming=True,
             store_disabled=True,
             wire_cap_reason=_CODEX_WIRE_CAP_REASON,
-            step_output_tokens=12_288,
+            step_output_tokens=32_768,
         )
         self._adapter_support = AdapterSupport(
             transport=TransportKind.CHATGPT_CODEX_RESPONSES,
@@ -336,9 +336,10 @@ class ChatGPTCodexDiscoveryAdapter(ProviderDiscoveryAdapter):
             parallel_tool_calls=SupportState.UNSUPPORTED,
             code_mode=CodeModeSupport.PORTABLE,
             cache_preserving_effort_change=SupportState.SUPPORTED,
-            interleaved_reasoning=InterleavedReasoningSupport.RESPONSES_REPLAY,
+            # The step loop carries text and tool calls between steps, never reasoning items.
+            interleaved_reasoning=InterleavedReasoningSupport.UNSUPPORTED,
             enforces_output_limit=SupportState.UNSUPPORTED,
-            step_output_tokens=12_288,
+            step_output_tokens=32_768,
         )
 
     @staticmethod
@@ -434,7 +435,7 @@ class ChatGPTCodexDiscoveryAdapter(ProviderDiscoveryAdapter):
                 parse_limits(
                     row.get("limits"),
                     wire_enforces=SupportState.UNSUPPORTED,
-                    default_step_tokens=12_288,
+                    default_step_tokens=32_768,
                 ),
                 wire_enforces_output_limit=SupportState.UNSUPPORTED,
             )

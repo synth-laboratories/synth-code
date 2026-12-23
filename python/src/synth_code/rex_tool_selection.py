@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import curses
 import hashlib
 import os
 import re
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 from uuid import uuid4
 
 from .limits import LIMITS
 from .rex_lua import RexLuaRefused
-from .tool_follow import ToolKey
+from .tool_follow import RowKey
 from .view import fit_cells, sanitize_text
 
 __all__ = ["RexToolSelection", "stage_tool_click"]
@@ -23,6 +25,21 @@ _TOKEN = re.compile(r"[0-9a-f]{32}")
 _BLOCK = re.compile(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _EXPIRY_SECONDS = LIMITS.rex_tool_selection_expiry_seconds
 _POLL_SECONDS = LIMITS.rex_tool_selection_poll_seconds
+
+
+_WEIGHTS = ((curses.A_BOLD, 1), (curses.A_DIM, 2), (curses.A_ITALIC, 3), (curses.A_UNDERLINE, 4), (curses.A_REVERSE, 7))
+
+
+def _pen(attributes: int) -> str:
+    """What the terminal is told for these curses attributes: weight first, then the two colours of the pair."""
+    codes = [str(code) for flag, code in _WEIGHTS if attributes & flag]
+    if pair := curses.pair_number(attributes):
+        codes += [f"{ground};5;{colour}" for ground, colour in zip((38, 48), curses.pair_content(pair), strict=True) if colour >= 0]
+    return f"\x1b[{';'.join(codes)}m" if codes else ""
+
+
+def _words(content) -> str:
+    return content if isinstance(content, str) else "".join(segment.text for segment in content)
 
 
 def _mailbox(root: Path, block: str) -> Path:
@@ -61,10 +78,10 @@ class RexToolSelection:
         self.stream = stream
         self.block = block
         self.mailbox = _mailbox(directory, block)
-        self.tokens: dict[str, ToolKey] = {}
+        self.tokens: dict[str, RowKey] = {}
         self._nonce = uuid4().hex
         self._last_click = ""
-        self._last_rows: dict[int, tuple[int, str, str, bool]] = {}
+        self._last_rows: dict[int, tuple[str, tuple[tuple[int, str, str], ...]]] = {}
         self._poll_at = 0.0
 
     @classmethod
@@ -81,7 +98,7 @@ class RexToolSelection:
             return None
         return max(0, round((self._poll_at - now) * 1000))
 
-    def selection(self, now: float) -> ToolKey | None:
+    def selection(self, now: float) -> RowKey | None:
         if not self.tokens or now < self._poll_at:
             return None
         self._poll_at = now + _POLL_SECONDS
@@ -108,7 +125,9 @@ class RexToolSelection:
             return None
         return self.tokens.get(token) if 0 <= age <= _EXPIRY_SECONDS else None
 
-    def paint(self, body, visible, *, skipped, top, left, width, force, repainted=()) -> None:
+    def paint(self, body, visible, *, skipped, top, left, width, force, repainted=(),
+              ops: Sequence[tuple[int, int, str, int]] = ()) -> None:
+        """Make a link of each visible tool row. A link is text again, so it takes the pens of the OPS that drew the row."""
         current = {}
         self.tokens = {}
         for key, index in visible.items():
@@ -119,28 +138,15 @@ class RexToolSelection:
                 repr(key).encode(), key=self._nonce.encode(), digest_size=16
             ).hexdigest()
             self.tokens[token] = key
-            text = body[index][1]
-            plain = (
-                text
-                if isinstance(text, str)
-                else "".join(segment.text for segment in text)
-            )
-            current[top + index] = (
-                left,
-                fit_cells(sanitize_text(plain), width),
-                token,
-                body[index][0] == "selection",
-            )
+            row = top + index
+            runs = tuple((x, text, _pen(attributes)) for y, x, text, attributes in ops if y == row and left <= x < left + width)
+            current[row] = token, runs or ((left, fit_cells(sanitize_text(_words(body[index][1])), width), ""),)
         changes = []
         for row, record in current.items():
             if force or row in repainted or self._last_rows.get(row) != record:
-                column, text, token, selected = record
-                highlight = "\x1b[7m" if selected else ""
-                reset = "\x1b[27m" if selected else ""
-                changes.append(
-                    f"\x1b[{row + 1};{column + 1}H{highlight}\x1b]8;;{_SCHEME}{token}\x1b\\"
-                    f"{text}\x1b]8;;\x1b\\{reset}"
-                )
+                token, runs = record
+                changes += [f"\x1b[{row + 1};{column + 1}H{pen}\x1b]8;;{_SCHEME}{token}\x1b\\{text}\x1b]8;;\x1b\\\x1b[0m"
+                            for column, text, pen in runs]
         if changes:
             self.stream.write("\x1b7" + "".join(changes) + "\x1b8")
             self.stream.flush()

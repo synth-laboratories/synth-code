@@ -7,8 +7,6 @@ import os
 import socket
 from pathlib import Path
 
-from ..panel_request import STATE_ENV
-
 HOSTS = ("rex", "swift", "web")
 MAX_REPLY = 3 * 1024 * 1024
 MOUNT = "agent-vision"
@@ -98,8 +96,12 @@ def fetch(path, request):
 
 
 def attach(step, body):
+    if step.get("role") != "core":
+        return
+    from ..panel_request import STATE_ENV
+
     state = os.environ.get(STATE_ENV)
-    if not state or step.get("role") != "core":
+    if not state:
         return
     identity = step["identity"].rsplit("/", 2)
     if len(identity) not in (2, 3):

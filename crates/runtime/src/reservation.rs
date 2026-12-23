@@ -38,7 +38,8 @@ struct Trigger {
 pub(crate) struct Details<'a> {
     pub(crate) workspace_write: bool,
     pub(crate) model: Option<&'a str>,
-    pub(crate) effort: Option<&'a str>,
+    #[serde(flatten)]
+    pub(crate) effort: crate::effort_policy::ReservedEffort,
     pub(crate) service_tier: Option<&'a str>,
     pub(crate) profile: &'a str,
     pub(crate) context_ref: &'a crate::blobs::BlobRef,
@@ -152,6 +153,7 @@ impl Reservation<'_> {
                 _ => CauseRef::System(self.cause_kind),
             }
         };
+        let reader = crate::step_steering::Reader::of(tx, self.run, self.node)?;
         // No dispatchable provider holds a steerable thread.
         let can_steer = false;
         let payload = serde_json::to_value(Contract {
@@ -178,7 +180,7 @@ impl Reservation<'_> {
             capabilities: Capabilities {
                 threaded: can_steer,
                 steerable: can_steer,
-                owner_steering: crate::step_steering::supported(self.node, self.provider)
+                owner_steering: crate::step_steering::supported(reader, self.provider)
                     .then_some(crate::step_steering::CAPABILITY),
                 streams: self.provider != "synth-swarms",
             },

@@ -141,6 +141,7 @@ pub(crate) const LANE_TOOLS: &[LaneTool] = &[
     research_record::WALKTHROUGH_COMPILE_AND_FILE, // lane:memory (SYN-6647)
     research_record::WALKTHROUGH_READ, // lane:memory (SYN-6647)
     FINISH_REVIEW,
+    crate::figures::COMPUTE,
     crate::handoff_disposition::RESOLVE,
     crate::handoff_decision::ADVANCE,
 ];
@@ -173,6 +174,10 @@ const FINISH_REVIEW: LaneTool = LaneTool {
                     "mean":{"type":"number"},
                     "pairs":{"type":"integer","minimum":0},
                     "method":{"type":"string"}}},
+            "figures":{"type":"array","maxItems":16,"description":"Every rate, mean or difference this review states. The runtime sets its own value from compute_figures beside each one.","items":{"type":"object","additionalProperties":false,
+                "required":["figure","stated"],"properties":{
+                    "figure":{"type":"string","description":"The name given to compute_figures in this turn."},
+                    "stated":{"type":"string","description":"The number exactly as your review gives it, such as 77.5% or 2.5 pp."}}}},
             "evidence":{"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,
                 "required":["seq","source","record"],"properties":{
                     "seq":{"type":"integer","minimum":1,"description":"The committed producer fact sequence, or read_receipt_seq from the cited Tanha entry."},
@@ -190,7 +195,7 @@ pub(crate) fn granted(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<St
     // Public edition, `subagents` pack off: no agent tool is offered or dispatched (SYN-6299).
     if !crate::edition::run_offers(tx, run, crate::edition::EditionFeature::Subagents)? {
         tools.retain(|name| AgentTool::from_name(name).is_none()
-            && !matches!(name.as_str(), "finish_review" | "resolve_handoff" | "advance_review")
+            && !matches!(name.as_str(), "finish_review" | crate::figures::NAME | "resolve_handoff" | "advance_review")
             && !research_record::is_tool(name));
     }
     // SYN-6638: cross-session research-record tools are exposed only while `memory` is active.
@@ -418,7 +423,7 @@ fn queue_to(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Re
                     |row| row.get::<_, String>(0),
                 ).optional()?;
                 let Some(text) = original else {
-                    return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+                    return Ok(not_delivered());
                 };
                 let outcome: Option<(i64, String, bool)> = tx.query_row(
                     "SELECT seq,json_extract(payload,'$.evidence'),EXISTS(SELECT 1 FROM inbox
@@ -430,7 +435,7 @@ fn queue_to(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Re
                 ).optional()?;
                 if let Some((review_seq, evidence, captured)) = outcome {
                     if !captured {
-                        return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid));
+                        return Ok(not_delivered());
                     }
                     review = Some((review_seq, serde_json::from_str::<Vec<Value>>(&evidence)?));
                 }
@@ -487,6 +492,19 @@ struct NoticeOutput {
 const DRAFT_VERIFY_MARKER: &str = "\nVerification request (JSON evidence):\n";
 /// Maximum findings in a structured draft verification assessment (mirrors `draft_verifier.py`).
 const DRAFT_FINDINGS_MAX: usize = 4;
+
+/// `forward_message_seq` is no message that was delivered to the caller.
+fn not_delivered() -> ToolDispatch {
+    crate::tool_registry::refused_with(
+        ToolRefusalCode::MessageNotDelivered,
+        crate::effect_refusal::EffectRefusal {
+            code: "message_not_delivered".to_owned(),
+            stage: "queue_to".to_owned(),
+            cause: "No message with this number was delivered to you. Leave forward_message_seq out and \
+                    send your own words in message.".to_owned(),
+        },
+    )
+}
 
 fn notice_refusal(code: ToolRefusalCode, refusal_code: &str, cause: impl AsRef<str>) -> ToolDispatch {
     crate::tool_registry::refused_with(
@@ -603,7 +621,8 @@ fn load_draft_review_sources(
     let payload: Option<String> = tx
         .query_row(
             "SELECT payload FROM events WHERE run=?1 AND kind='input.received' \
-             AND json_extract(payload,'$.id')=?2 ORDER BY seq DESC LIMIT 1",
+             AND (json_extract(payload,'$.id')=?2 OR seq=(SELECT cause FROM turns WHERE run=?1 AND id=?2)) \
+             ORDER BY seq DESC LIMIT 1",
             params![step.run, step.turn],
             |row| row.get(0),
         )
@@ -1275,16 +1294,16 @@ fn load_delegated_children(tx: &Transaction, run: &str, parent: &str) -> Result<
 }
 
 fn load_refused_delegations(tx: &Transaction, run: &str) -> Result<Vec<RefusedDelegation>> {
+    let refused = crate::output_status::OutputStatus::Refused.as_str();
     let mut stmt = tx.prepare(
         "SELECT c.arguments, COALESCE(t.answered_seq, t.requested_seq)
          FROM turn_step_calls c
          JOIN turn_steps t ON t.run=c.run AND t.turn=c.turn AND t.step=c.step
-         WHERE c.run=?1 AND c.name='delegate_subagents' AND c.state='settled'
-           AND json_extract(c.output,'$.status')='refused'
+         WHERE c.run=?1 AND c.name='delegate_subagents' AND c.state=?2 AND json_extract(c.output,'$.status')=?3
          ORDER BY COALESCE(t.answered_seq, t.requested_seq) ASC, c.ordinal ASC",
     )?;
     let rows = stmt
-        .query_map(params![run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .query_map(params![run, crate::turn_steps::CALL_SETTLED, refused], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut refused_list = Vec::new();
     for (arguments, seq) in rows {
@@ -1312,6 +1331,10 @@ fn load_latest_effects(tx: &Transaction, run: &str) -> Result<std::collections::
     for (name, phase) in effect_rows {
         let state = match phase.as_str() {
             "succeeded" => TaskState::Completed,
+            // It closes after its replacement is proposed, and the replacement holds the file's state.
+            "superseded" => continue,
+            // The owner put the offer off: it holds up nothing.
+            "deferred" => continue,
             "denied" | "refused" => TaskState::Blocked,
             _ => TaskState::Incomplete,
         };

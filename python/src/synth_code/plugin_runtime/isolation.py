@@ -11,6 +11,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Generic, TypeVar
 
+from ..bubblewrap import BWRAP
+from ..credential_files import credential_directory, process_homes
 from ._permission_contracts import (
     DecisionCode,
     DecisionReceipt,
@@ -39,14 +41,6 @@ __all__ = (
 
 T = TypeVar("T")
 
-_HOST_CREDENTIAL_SEGMENTS: tuple[tuple[str, ...], ...] = (
-    (".config", "synth"),
-    (".codex",),
-    (".ssh",),
-    (".aws",),
-    (".gnupg",),
-)
-
 
 class ExecutionTier(StrEnum):
     DECLARATIVE = "declarative"
@@ -72,7 +66,7 @@ def probe_host_isolation(
     *,
     platform: str | None = None,
     sandbox_exec_path: Path = Path("/usr/bin/sandbox-exec"),
-    bwrap_path: Path = Path("/usr/bin/bwrap"),
+    bwrap_path: Path = BWRAP,
 ) -> IsolationStatus:
     """Detect whether an OS process isolation backend is available on this host."""
     target = sys.platform if platform is None else platform
@@ -152,14 +146,7 @@ def _paths_overlap(path_a: str, path_b: str) -> bool:
 
 
 def _touches_host_credentials(path_str: str) -> bool:
-    resolved = Path(path_str).resolve(strict=False)
-    parts = resolved.parts
-    for segments in _HOST_CREDENTIAL_SEGMENTS:
-        seg_len = len(segments)
-        for idx in range(len(parts) - seg_len + 1):
-            if parts[idx : idx + seg_len] == segments:
-                return True
-    return False
+    return credential_directory(Path(path_str).resolve(strict=False), process_homes())
 
 
 class IsolationGuard:

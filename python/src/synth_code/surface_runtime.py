@@ -3,8 +3,8 @@
 Wires together the four foundation layers under one cohesive runtime (`SUB-494`, `SUB-489`):
 - ``SurfaceGraphStore`` (`surface_graph.py`): canonical `0o600` durable state, trust guardrails,
   `user_typing` chip-badging, exact target SHA-256 invalidation, and owned-only scenes.
-- ``SurfaceMultiplexer`` (`surface_adapters.py`): coordinates attached ``RexHostAdapter``,
-  ``MacPillHostAdapter``, and ``TuiHostAdapter`` projections without duplication.
+- ``SurfaceMultiplexer`` (`surface_adapters.py`): coordinates attached ``MacPillHostAdapter``
+  and ``TuiHostAdapter`` projections without duplication.
 - ``LuaSurfaceOrchestrator`` (`surface_lua.py`): sandboxed Lua 5.x orchestration hooks,
   scenes, keybinds, cooldowns/coalescing, and SEP-3415 `mcp:<server>/<event>` routing.
 - ``SupervisedPanelManager`` (`panel_mux_runner.py`): out-of-process supervised panel
@@ -25,7 +25,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -34,6 +34,12 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, Final, Self
 from urllib.parse import quote
 
+from . import outside_panels, plugin_panels, research_panels, swift_panels
+from .block_lua import panel_scripts
+from .block_store import BlockStore, SurfaceId
+from .blocks import BlockRefused
+from .client import bound_workspace
+from .labels import code_label
 from .limits import LIMITS
 from .panel_mux_runner import (
     PANEL_PLACEMENTS,
@@ -51,6 +57,7 @@ from .panel_screenshot import (
     capture_multiplexer_overview_screenshot,
     capture_panel_screenshot,
 )
+from .panel_script_sources import gather
 from .rex_layers import Bounds, RexLayerError
 from .surface_adapters import (
     MAC_PILL_SURFACES_SCHEMA,
@@ -61,7 +68,6 @@ from .surface_adapters import (
     TuiHostAdapter,
     format_trust_badge,
 )
-from . import swift_panels
 from .surface_graph import (
     SURFACE_GRAPH_SCHEMA,
     ActorKind,
@@ -115,6 +121,7 @@ __all__ = [
     "SurfaceRuntime",
     "TargetInvalidationResult",
     "add_surfaces_cli_parser",
+    "journal_reader",
     "run_surfaces_cli",
 ]
 
@@ -124,7 +131,7 @@ _SCENES_STORE_SCHEMA: Final[str] = "synth.surface-scenes.v1"
 _ACTIONS_CURSOR_SCHEMA: Final[str] = "synth.mac-pill-actions-cursor.v1"
 _MAX_ACTIONS_BATCH_BYTES: Final[int] = LIMITS.surface_actions_bytes
 _SUPPORTED_MAC_PILL_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"hide", "show", "retire", "restart", "focus", "view_intent"}
+    {"hide", "show", "retire", "restart", "focus", "view_intent", "block_call"}
 )
 _DAEMON_PRIVILEGED_TRUST_STATES: Final[frozenset[TrustState]] = frozenset(
     {TrustState.SEMANTICALLY_VERIFIED, TrustState.HUMAN_APPROVED}
@@ -814,7 +821,7 @@ def _runtime_utc_now() -> str:
 
 
 @contextmanager
-def _daemon_reader(db_path: Path) -> Iterator[sqlite3.Connection]:
+def journal_reader(db_path: Path) -> Iterator[sqlite3.Connection]:
     """Open an existing regular daemon journal strictly read-only."""
     try:
         info = os.lstat(db_path)
@@ -864,7 +871,7 @@ def _daemon_reader(db_path: Path) -> Iterator[sqlite3.Connection]:
 def _read_daemon_side_panels_ro(
     db_path: Path, run_id: str
 ) -> list[tuple[str, str, str, str, int | None]]:
-    with _daemon_reader(db_path) as conn:
+    with journal_reader(db_path) as conn:
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='side_panels_v1'"
         ).fetchone()
@@ -889,9 +896,14 @@ def _read_daemon_side_panels_ro(
         return rows
 
 
+def _has_panels(state: Path, journal: Path, run: str) -> bool:
+    return outside_panels.panels_exist(state, run) or _has_daemon_panels(journal, run)
+
+
 def _has_daemon_panels(journal: Path, run: str) -> bool:
-    with _daemon_reader(journal) as db:
-        if swift_panels.read_panels(db, run) or swift_panels.read_owner_measurement_mounts(db, run):
+    with journal_reader(journal) as db:
+        if (swift_panels.read_panels(db, run) or swift_panels.read_owner_measurement_mounts(db, run)
+                or research_panels.newest_run(db, run) or plugin_panels.read(db, run)):
             return True
     return bool(_read_daemon_side_panels_ro(journal, run))
 
@@ -967,8 +979,10 @@ def session_panel_directory(client, binding: Mapping[str, Any]) -> Path:
     return client.state / "surfaces" / "runs" / scope
 
 
-def refresh_session_panels(client, binding: Mapping[str, Any] | None = None) -> Path | None:
-    """Publish one owner's current panels. No guest launches and no daemon writes."""
+def refresh_session_panels(
+    client, binding: Mapping[str, Any] | None = None, *, call: Callable[[BlockStore], None] | None = None,
+) -> Path | None:
+    """Publish one owner's current panels, after an optional block call. No guest launches and no daemon writes."""
     journal = client.state / "journal.sqlite"
     if client.viewer is not None or not journal.is_file():
         return None
@@ -976,12 +990,12 @@ def refresh_session_panels(client, binding: Mapping[str, Any] | None = None) -> 
         # A supervised plugin can own the only panel. Resolve the current binding
         # before looking up its graph, without enumerating other sessions.
         runs = client.state / "surfaces" / "runs"
-        if not runs.is_dir() and not _has_daemon_panels(journal, client.run):
+        if not runs.is_dir() and not _has_panels(client.state, journal, client.run):
             return None
         binding = client.companion("status")
     root = session_panel_directory(client, binding)
     graph = root / "graph.json"
-    if not graph.exists() and not _has_daemon_panels(journal, client.run):
+    if not graph.exists() and not _has_panels(client.state, journal, client.run):
         return None
     for path in (root.parent.parent, root.parent, root):
         _validate_parent_dir(path, create=True)
@@ -998,18 +1012,38 @@ def refresh_session_panels(client, binding: Mapping[str, Any] | None = None) -> 
             if not stat.S_ISREG(actions.lstat().st_mode):
                 raise ValueError("invalid_panel_actions")
             runtime.consume_mac_pill_actions(actions)
-        with _daemon_reader(journal) as db:
+        with journal_reader(journal) as db:
             panels = swift_panels.read_panels(db, client.run)
             owner_mounts = swift_panels.read_owner_measurement_mounts(db, client.run)
-        swift_panels.sync_panels(runtime.store, panels)
+            research = research_panels.newest_run(db, client.run)
+            views = plugin_panels.read(db, client.run)
+        evidence = research_panels.read(client, research, datetime.now(UTC))
+        research_panels.sync(runtime.store, client.run, evidence)
+        swift_panels.sync_panels(runtime.blocks, panels)
+        plugin_panels.sync(runtime.blocks, views)
+        outside_panels.sync(runtime.store, outside_panels.run_state_dir(client.state, client.run), client.run)
+        if call is not None:
+            call(runtime.blocks)
+        scripts = panel_scripts(runtime.blocks, lambda: gather(bound_workspace(client)))
         swift_panels.sync_owner_measurement_mounts(runtime.store, client.run, owner_mounts)
-        projection = runtime.export_mac_pill_snapshot()
-        swift_panels.render_sources(client, projection, runtime.store)
-        if snapshot.exists() and not stat.S_ISREG(snapshot.lstat().st_mode):
-            raise ValueError("invalid_panel_snapshot")
-        if _read_regular_json(snapshot) != projection:
-            _atomic_write_json_0600(snapshot, projection)
-        return root if projection["chips"] else None
+        if scripts is not None:
+            # A script may take seconds, so the click shows its own result first.
+            _publish_panels(client, runtime, snapshot, evidence)
+            scripts.run()
+        return root if _publish_panels(client, runtime, snapshot, evidence)["chips"] else None
+
+
+def _publish_panels(
+    client, runtime: SurfaceRuntime, snapshot: Path, evidence: research_panels.Evidence,
+) -> dict[str, Any]:
+    projection = runtime.export_mac_pill_snapshot()
+    swift_panels.render_sources(client, projection, runtime.store)
+    research_panels.attach(projection, research_panels.owned(runtime.store), evidence)
+    if snapshot.exists() and not stat.S_ISREG(snapshot.lstat().st_mode):
+        raise ValueError("invalid_panel_snapshot")
+    if _read_regular_json(snapshot) != projection:
+        _atomic_write_json_0600(snapshot, projection)
+    return projection
 
 
 class SurfaceRuntime:
@@ -1029,6 +1063,7 @@ class SurfaceRuntime:
         self.store: SurfaceGraphStore = (
             store if isinstance(store, SurfaceGraphStore) else SurfaceGraphStore(store)
         )
+        self.blocks = BlockStore(self.store)
         if multiplexer is not None:
             self.multiplexer = multiplexer
             for adapter in adapters:
@@ -2563,7 +2598,7 @@ class SurfaceRuntime:
         """Safely consume ``SideAngel`` user actions from ``mac_pill_panel_actions.jsonl`` with exact-once cursor.
 
         Opens ``actions_jsonl_path`` with ``O_NOFOLLOW`` (refusing symlinks and non-regular files),
-        applies ``hide``, ``show``, ``retire``, ``restart``, ``focus``, and ``view_intent`` records
+        applies ``hide``, ``show``, ``retire``, ``restart``, ``focus``, ``view_intent`` and ``block_call`` records
         to ``SurfaceGraphStore`` and ``SupervisedPanelManager``, persists a durable ``0o600`` cursor
         offset, re-syncs attached adapters, and returns a strictly secret-redacted summary.
         """
@@ -2936,6 +2971,16 @@ class SurfaceRuntime:
                             "view_intent": redacted_intent,
                         }
                     )
+                elif action_name == "block_call":
+                    mutated = True  # A refusal is saved too, as this call's answer.
+                    self.blocks.click(SurfaceId(sid), raw_entry.get("detail"))
+                    applied_count += 1
+                    results.append({"action": action_name, "surface_id": sid, "status": "applied",
+                                    "visibility": None, "detail": "block_call_applied"})
+            except BlockRefused as refused:
+                results.append({"action": action_name, "surface_id": sid, "status": "error",
+                                "visibility": None, **refused.payload()})
+                error_count += 1
             except (SurfaceGraphError, PanelNotFoundError, ValueError) as exc:
                 safe_detail, _ = redact_surface_text(str(exc))
                 results.append(
@@ -3263,7 +3308,7 @@ def add_surfaces_cli_parser(parser: argparse.ArgumentParser) -> None:
     p_scene.add_argument("--store", dest="surfaces_store", type=Path, default=None, help="Path to SurfaceGraph JSON store")
     p_scene.add_argument("--json", dest="surfaces_json", action="store_true", help="Emit JSON output")
 
-    p_lua = sub.add_parser("lua-check", help="Validate Lua syntax via luac -p and preview sandboxed dry-run")
+    p_lua = sub.add_parser("lua-check", help="Validate Lua syntax and preview sandboxed dry-run")
     p_lua.add_argument("script", type=Path, help="Path to Lua orchestration script")
     p_lua.add_argument("--event", dest="surfaces_event", default=None, help="Event type to preview (local or mcp:<server>/<event>)")
     p_lua.add_argument("--payload", dest="surfaces_payload", default=None, help="JSON object payload for the preview event")
@@ -3309,16 +3354,15 @@ def _format_surface_list_text(snapshot: Mapping[str, Any]) -> str:
     if not surfaces:
         return "No active surfaces."
     lines = [
-        f"Surfaces (live={snapshot.get('live_count', 0)}/{snapshot.get('max_live_surfaces', 4)}, rev={snapshot.get('revision', 0)}):"
+        f"{snapshot.get('live_count', 0)} of {snapshot.get('max_live_surfaces', 4)} surfaces open"
     ]
     for item in surfaces:
         badge = format_trust_badge(item["trust_state"], stale=bool(item.get("stale", False)))
         vis = item["intent"]["visibility"]
-        host = f" host={item['active_host']}" if item.get("active_host") else ""
-        badged = " [badged]" if item.get("badged") else ""
-        lines.append(
-            f"  - {item['surface_id']}: {item['title']} ({item['kind']}, {vis}{badged}{host}) [{badge}]"
-        )
+        lines.append("  " + " · ".join(filter(None, (
+            item["surface_id"], item["title"], code_label(item["kind"]), code_label(vis),
+            item.get("badged") and "New", item.get("active_host") and code_label(item["active_host"]), badge,
+        ))))
     return "\n".join(lines)
 
 
@@ -3385,7 +3429,7 @@ def run_surfaces_cli(
         if as_json:
             return json.dumps(payload, indent=2, sort_keys=True), 0
         status_word = "Badged" if record.badged else "Shown"
-        return f"{status_word} surface '{record.surface_id}' ({record.intent.visibility.value}).", 0
+        return f"{status_word} surface '{record.surface_id}' · {code_label(record.intent.visibility.value)}", 0
 
     if action == "hide":
         surface_id = str(args["surface_id"])
@@ -3401,7 +3445,7 @@ def run_surfaces_cli(
         }
         if as_json:
             return json.dumps(payload, indent=2, sort_keys=True), 0
-        return f"Hidden surface '{record.surface_id}' ({record.intent.visibility.value}).", 0
+        return f"Hidden surface '{record.surface_id}' · {code_label(record.intent.visibility.value)}", 0
 
     if action == "hide-all":
         keep_pinned = bool(args.get("surfaces_keep_pinned", False))
@@ -3500,8 +3544,8 @@ def run_surfaces_cli(
             path=str(script_path),
         )
         syntax_res = verify_lua_syntax(script_src.source, source_name=script_src.name)
-        orch = LuaSurfaceOrchestrator(validate_syntax=False)
-        reg_plan = orch.load_script(script_src, validate_syntax=False)
+        orch = LuaSurfaceOrchestrator()
+        reg_plan = orch.load_script(script_src)
 
         raw_payload_arg = args.get("surfaces_payload")
         event_payload: dict[str, Any] = {}
@@ -3669,18 +3713,15 @@ def run_surfaces_cli(
 
         if as_json:
             return json.dumps(receipt, indent=2, sort_keys=True), 0
-        sha_short = str(receipt["screenshot_sha256"])[:16]
         if receipt["overview"]:
             return (
-                f"Captured overview screenshot ({receipt['panel_count']} surface(s), "
-                f"stale={receipt['stale']}) -> {receipt['screenshot_path']} "
-                f"({receipt['width']}x{receipt['height']}, sha256={sha_short}..)"
+                f"Picture of {receipt['panel_count']} surfaces" + (" · Out of date" if receipt["stale"] else "")
+                + f" · {receipt['width']}×{receipt['height']}\n  {receipt['screenshot_path']}"
             ), 0
         return (
-            f"Captured screenshot for '{receipt['surface_id']}' "
-            f"({receipt['status']}, {receipt['trust_state']}, stale={receipt['stale']}) "
-            f"-> {receipt['screenshot_path']} "
-            f"({receipt['width']}x{receipt['height']}, sha256={sha_short}..)"
+            f"Picture of '{receipt['surface_id']}' · {code_label(receipt['status'])} · {code_label(receipt['trust_state'])}"
+            + (" · Out of date" if receipt["stale"] else "")
+            + f" · {receipt['width']}×{receipt['height']}\n  {receipt['screenshot_path']}"
         ), 0
 
     raise SurfaceValidationError(

@@ -1,4 +1,5 @@
 use crate::provider_approval::ApprovalPhase;
+use crate::set_aside::{self, Row, RowKind};
 use crate::{
     domain_refusal::DomainRefusalCode as Code,
     fault::{CheckValue, Refusal},
@@ -307,11 +308,10 @@ pub(crate) fn recover_detached_panels(db: &mut Connection) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for run in runs {
-        let state = load(&tx, &run)?;
-        crate::agent_tools::panel::retire_detached(&tx, &run, &state.layout.mounts)?;
+        let retire = || crate::agent_tools::panel::retire_detached(&tx, &run, &load(&tx, &run)?.layout.mounts);
+        set_aside::guard(&tx, Row::new(RowKind::DetachedPanels, &run, &run), set_aside::now_ms(), retire)?;
     }
-    tx.commit()?;
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 /// Project a side-agent panel (`panel_update`, SYN-6284) into the Glyph layout, in the caller's

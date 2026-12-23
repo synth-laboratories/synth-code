@@ -42,7 +42,11 @@ fn fixture() -> Result<Fixture> {
             "file-write" => "write.csv",
             _ => "invoices.csv",
         };
-        let body = json!({"binding": {"package": package, "read_scope": [path]}}).to_string();
+        let body = match id {
+            // A file write carries the file's own text, not JSON.
+            "file-write" => "vendor,amount\n".to_owned(),
+            _ => json!({"binding": {"package": package, "read_scope": [path]}}).to_string(),
+        };
         // Real digest and operation so the store can read and close the record (10B).
         let digest = crate::effect_delivery::intent_digest(&serde_json::from_str(action)?, "x", &body, None)?;
         let operation = engine_core::effect_delivery::operation_id(
@@ -87,6 +91,15 @@ fn revoking_access_invalidates_each_undelivered_read_of_that_plugin_once() -> Re
     };
     assert_eq!((phase("read-pending")?, phase("read-approved")?), ("denied".to_owned(), "denied".to_owned()));
     assert_eq!(phase("read-other")?, "proposed");
+    // 10B: the delivery record says why it ended, as a refused delivery does.
+    let refusal = |id: &str| -> Result<(Option<String>, Option<String>)> {
+        Ok(fixture.db.query_row("SELECT refusal,failure FROM effect_delivery WHERE run=?1 AND id=?2", [RUN, id],
+            |row| Ok((row.get(0)?, row.get(1)?)))?)
+    };
+    for id in ["read-pending", "read-approved"] {
+        assert_eq!(refusal(id)?, (Some("\"rejected\"".to_owned()), Some("plugin_grant_revoked".to_owned())), "{id}");
+    }
+    assert_eq!(refusal("read-other")?, (None, None));
     assert_eq!(revoke(&mut fixture, None)?["invalidated"], json!([]), "a second revoke invalidated again");
     assert!(super::invalidated(&fixture.db, RUN, "read-approved")?);
     assert!(!super::invalidated(&fixture.db, RUN, "read-other")?);

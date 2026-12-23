@@ -267,7 +267,7 @@ impl Observe for ScriptedObserver {
 #[test]
 fn probe_retry_backoff_quarantine_and_reset_on_recovery_or_reapproval() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(crate::monitors::SCHEMA).unwrap();
+    db.execute_batch(&[crate::monitors::SCHEMA, crate::set_aside::SCHEMA].concat()).unwrap();
     let tx = db.transaction().unwrap();
     let m = Monitor {
         id: "p-retry".into(),

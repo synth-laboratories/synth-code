@@ -119,6 +119,22 @@ async fn steer_queued_during_step_two_reaches_step_three_once() -> Result<()> {
         scalar(&journal.db, "SELECT consumed FROM inbox WHERE run=?")?,
         scalar(&journal.db, "SELECT requested_seq FROM turn_steps WHERE run=? AND step=2")?
     );
+    // That fact names the message, and no other step claims a delivery.
+    let named = locked(&journal.db, |db| {
+        Ok(db
+            .prepare(
+                "SELECT s.step,json_extract(e.payload,'$.inbox_events'),(SELECT '['||seq||']' FROM inbox WHERE run=e.run)
+                 FROM turn_steps s JOIN events e ON e.run=s.run AND e.seq=s.requested_seq WHERE s.run=? ORDER BY s.step",
+            )?
+            .query_map([RUN], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    assert_eq!(named.len(), 4);
+    for (step, events, sent) in named {
+        assert_eq!(events, (step == 2).then_some(sent), "step {step}");
+    }
     assert_eq!(turn_start_mail(&journal.db)?, "[]");
     locked(&journal.db, |db| {
         queue(db, "advisor", "new recommendation still pending")?;

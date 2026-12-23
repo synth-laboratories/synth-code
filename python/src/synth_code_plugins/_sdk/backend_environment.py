@@ -99,7 +99,10 @@ def inline_pack(pack: str) -> InlinePack:
 def bundled_backend(pack: str) -> Backend:
     if pack not in PUBLIC_PACKS:
         raise BackendRefused("plugin_not_bundled", "discover", "pack_id")
-    dist = distribution("synth-code")
+    try:
+        dist = distribution("synth-code")
+    except PackageNotFoundError as error:
+        raise BackendRefused("plugin_not_bundled", "discover", "distribution") from error
     prefix = f"synth_code_plugins/{pack}/"
     files = {}
     digest = hashlib.sha256()
@@ -282,6 +285,59 @@ def _stage_companions(project: Path, wheelhouse: Path) -> None:
             )
 
 
+UV_MISSING, UV_STEP = "plugin_uv_missing", "Install uv: https://docs.astral.sh/uv/"
+
+
+def builder_missing() -> BackendRefused | None:
+    """Why no pack with a program of its own can be installed on this computer, or None."""
+    if shutil.which("uv"):
+        return None
+    return BackendRefused(UV_MISSING, "build", "uv", next_action=UV_STEP)
+
+
+def _python_requirement(project: Path) -> str:
+    return tomllib.loads(project.read_text())["project"]["requires-python"]
+
+
+def _python_path() -> str:
+    return str(Path(sys.executable).resolve().parent) + ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+
+
+def _find_python(uv: str, requirement: str, scratch: Path) -> Path:
+    """The Python of this computer that meets REQUIREMENT. Nothing is downloaded."""
+    # Discovery may inspect the operator's uv interpreter inventory. The
+    # subsequent sync uses only the private HOME and the selected path.
+    located = subprocess.run(
+        [uv, "python", "find", "--system", "--no-config", "--no-project", "--no-python-downloads", requirement],
+        env={"HOME": str(Path.home()), "PATH": _python_path(), "UV_CACHE_DIR": str(scratch / "cache")},
+        cwd=scratch,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    interpreter = Path(os.fsdecode(located.stdout).strip())
+    if located.returncode or not interpreter.is_absolute() or not interpreter.is_file():
+        raise BackendRefused(
+            "plugin_python_unavailable", "build", requirement,
+            next_action=f"Install Python {requirement}: uv python install '{requirement}'",
+        )
+    return interpreter
+
+
+def cannot_start(backend: Backend) -> BackendRefused | None:
+    """What this computer lacks to install BACKEND, or None. Installs nothing."""
+    if (missing := builder_missing()) is not None:
+        return missing
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            _find_python(shutil.which("uv"), _python_requirement(backend.files["backend/pyproject.toml"]), Path(scratch))
+    except BackendRefused as refusal:
+        return refusal
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return BackendRefused("plugin_backend_unavailable", "build", type(error).__name__)
+    return None
+
+
 def ensure_environment(backend, root, *, offline: bool = False):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = root / backend.digest
@@ -293,9 +349,9 @@ def ensure_environment(backend, root, *, offline: bool = False):
         if env.exists():
             # An interrupted build never becomes a valid environment.
             shutil.rmtree(env)
+        if (missing := builder_missing()) is not None:
+            raise missing
         uv = shutil.which("uv")
-        if not uv:
-            raise BackendRefused("plugin_backend_absent", "build", "uv")
         try:
             with tempfile.TemporaryDirectory(dir=root) as staging:
                 stage = Path(staging)
@@ -313,47 +369,13 @@ def ensure_environment(backend, root, *, offline: bool = False):
                     "HOME": staging,
                     "XDG_CACHE_HOME": str(stage / "cache"),
                     "UV_CACHE_DIR": str(stage / "cache"),
-                    "PATH": str(Path(sys.executable).resolve().parent)
-                    + ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+                    "PATH": _python_path(),
                     "UV_PROJECT_ENVIRONMENT": str(env),
                     "UV_PYTHON_DOWNLOADS": "never",
                     "UV_LINK_MODE": "copy",
                 }
-                requirement = tomllib.loads((project / "pyproject.toml").read_text())[
-                    "project"
-                ]["requires-python"]
-                # Discovery may inspect the operator's uv interpreter inventory. The
-                # subsequent sync uses only the private HOME and the selected path.
-                located = subprocess.run(
-                    [
-                        uv,
-                        "python",
-                        "find",
-                        "--system",
-                        "--no-config",
-                        "--no-project",
-                        "--no-python-downloads",
-                        requirement,
-                    ],
-                    env={
-                        "HOME": str(Path.home()),
-                        "PATH": clean["PATH"],
-                        "UV_CACHE_DIR": str(stage / "cache"),
-                    },
-                    cwd=stage,
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-                interpreter = Path(os.fsdecode(located.stdout).strip())
-                if (
-                    located.returncode
-                    or not interpreter.is_absolute()
-                    or not interpreter.is_file()
-                ):
-                    raise BackendRefused(
-                        "plugin_python_unavailable", "build", requirement
-                    )
+                requirement = _python_requirement(project / "pyproject.toml")
+                interpreter = _find_python(uv, requirement, stage)
                 sync_command = [
                     uv,
                     "sync",

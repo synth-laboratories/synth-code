@@ -1,10 +1,6 @@
-"""HostAdapter protocol, Rex/MacPill/TUI adapters, and SurfaceMultiplexer.
+"""HostAdapter protocol, MacPill/TUI adapters, and SurfaceMultiplexer.
 
 Projects the canonical daemon ``SurfaceGraph`` onto:
-- ``RexHostAdapter``: Rex API 37 native floating layers (``session.new_layer`` /
-  ``session.set_layer_state`` / ``session.close_layer``), idempotent splits
-  (``session.new_split``), detached background jobs (``session.detach_block``),
-  and clean ``FallbackMode.TEXT`` degradation when Rex API < 37.
 - ``MacPillHostAdapter``: Mac Pill chip-strip + ``VisualPanelWindow`` JSON
   contract (``synth.mac-pill-surfaces.v1``) with unspoofable host-rendered trust
   and stale badges plus ``companion/panels.py``-compatible projection.
@@ -12,45 +8,28 @@ Projects the canonical daemon ``SurfaceGraph`` onto:
   footer tray (``[1: Panel ●] [2: Panel ○]``).
 - ``SurfaceMultiplexer``: Coordinates 1..N attached ``HostAdapter`` instances
   over a single ``SurfaceGraphStore`` for zero-duplication cross-host handoff.
+
+Rex panes are not drawn from here: ``rex_panels`` opens, moves and closes them on the person's request.
 """
 
 from __future__ import annotations
 
-import hashlib
-import sys
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
+from textwrap import wrap
 from typing import Any, Final, Protocol, runtime_checkable
 
-from .cells import sanitize_text
+from .block_store import is_core_panel
+from .block_view import card_lines
+from .labels import code_label, said_words
 from .limits import LIMITS
-from .rex_client_ops import (
-    RexApiCaller as RexClientApiCaller,
-)
-from .rex_client_ops import (
-    call_rex_api,
-    close_block_undoable,
-)
 from .rex_glyph_floating import (
     DEFAULT_GLYPH_PANEL_BOUNDS,
     FallbackMode,
 )
 from .rex_layers import (
-    FLOATING_LAYERS_API_REVISION,
     Bounds,
-    LayerState,
-    RexLayerClient,
-    RexLayerError,
-    RexUnsupportedCapabilityError,
-    SplitDirection,
-    SplitSide,
-    compute_layer_idempotency_key,
-    validate_block_label,
-)
-from .rex_view import (
-    build_new_split_payload,
-    compute_split_idempotency_key,
 )
 from .surface_graph import (
     ActorKind,
@@ -77,8 +56,6 @@ __all__ = [
     "HostCapabilities",
     "HostSyncResult",
     "MacPillHostAdapter",
-    "RexHostAdapter",
-    "RexSurfaceBinding",
     "SurfaceMultiplexer",
     "SurfaceUserAction",
     "TuiHostAdapter",
@@ -96,10 +73,6 @@ TRUST_BADGE_LABELS: Final[Mapping[TrustState, str]] = {
     TrustState.HUMAN_APPROVED: "HUMAN APPROVED",
 }
 
-_SHORT_SHA_CHARS: Final[int] = LIMITS.approval_hash_chars_shown
-_MAX_LABEL_CHARS: Final[int] = LIMITS.rex_pick_choice_chars_max
-_DEFAULT_UNDOABLE_CLOSE_SECS: Final[int] = LIMITS.rex_artifacts_copy_timeout_seconds
-_DEFAULT_SPLIT_RATIO_PCT: Final[int] = int("50")
 _MAX_PILL_SHORTCUTS: Final[int] = LIMITS.step_tool_calls_max + 1
 _DEFAULT_TUI_CARD_WIDTH: Final[int] = LIMITS.rex_pick_choice_chars_max // int("2")
 
@@ -314,15 +287,9 @@ def _surface_targets_adapter(record: SurfaceRecord, adapter_id: str) -> bool:
     return record.active_host is None or record.active_host == adapter_id
 
 
-def _build_rex_surface_label(record: SurfaceRecord) -> str:
-    badge = format_trust_badge(record.trust_state, stale=record.stale)
-    raw = sanitize_text(f"synth:{record.surface_id} | {record.title} [{badge}]").strip()
-    if len(raw) <= _MAX_LABEL_CHARS:
-        return validate_block_label(raw, stage="surface_label")
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:_SHORT_SHA_CHARS]
-    budget = _MAX_LABEL_CHARS - len(digest) - 1
-    trimmed = raw[:budget].rstrip()
-    return validate_block_label(f"{trimmed}:{digest}", stage="surface_label")
+def _origin(record: SurfaceRecord) -> str:
+    """What the card is and who keeps it; its id stands in the list and in `--json`."""
+    return " · ".join((code_label(record.kind.value), code_label(record.intent.role.value), code_label(record.owner_role)))
 
 
 def _render_plain_surface_card(
@@ -344,17 +311,11 @@ def _render_plain_surface_card(
         else:
             badge_fmt = f"{_ANSI_YELLOW}{_ANSI_BOLD}[{badge}]{_ANSI_RESET}"
         title_fmt = f"{_ANSI_BOLD}{record.title}{_ANSI_RESET}"
-        meta_fmt = (
-            f"{_ANSI_DIM}id={record.surface_id} kind={record.kind.value} "
-            f"role={record.intent.role.value} owner={record.owner_role}{_ANSI_RESET}"
-        )
+        meta_fmt = f"{_ANSI_DIM}{_origin(record)}{_ANSI_RESET}"
     else:
         badge_fmt = f"[{badge}]"
         title_fmt = record.title
-        meta_fmt = (
-            f"id={record.surface_id} kind={record.kind.value} "
-            f"role={record.intent.role.value} owner={record.owner_role}"
-        )
+        meta_fmt = _origin(record)
 
     border_width = width if width > 1 else _DEFAULT_TUI_CARD_WIDTH
     rule = "-" * border_width
@@ -365,12 +326,14 @@ def _render_plain_surface_card(
     ]
     if record.stale:
         reason = record.invalidated_reason or "bound target changed"
-        stale_line = f"STALE / INVALIDATED: {reason}"
+        stale_line = f"Out of date · {said_words(reason)}"
         if ansi:
             stale_line = f"{_ANSI_RED}{stale_line}{_ANSI_RESET}"
         lines.append(f"| {stale_line}")
-    if record.summary:
-        lines.append(f"| {record.summary}")
+    for line in record.summary.splitlines():
+        lines.extend(f"| {part}" for part in wrap(line, border_width - 1, replace_whitespace=False) or [""])
+    if is_core_panel(record):
+        lines.extend(f"| {line}" for line in card_lines(record))
     if record.local_url:
         lines.append(f"| URL: {record.local_url}")
     if record.evidence is not None:
@@ -519,567 +482,6 @@ def _apply_action_to_store(
             detail="human_approved",
         )
     raise SurfaceValidationError("unsupported_action", "adapter", f"Unsupported action: {kind!r}.")
-
-
-# ---------------------------------------------------------------------------
-# RexHostAdapter (Rex API 37 + Clean API < 37 FallbackMode.TEXT)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class RexSurfaceBinding:
-    """Live Rex layer/block handle owned by ``RexHostAdapter`` for one surface."""
-
-    surface_id: str
-    role: SurfaceRole
-    block_id: str
-    layer_id: str | None = None
-    layer_state: str = "normal"  # "normal" | "minimized" | "detached" | "split"
-    bounds: Bounds | None = None
-    label: str = ""
-    surface_version: int = 1
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "surface_id": self.surface_id,
-            "role": self.role.value,
-            "block_id": self.block_id,
-            "layer_id": self.layer_id,
-            "layer_state": self.layer_state,
-            "bounds": self.bounds.to_list() if self.bounds is not None else None,
-            "label": self.label,
-            "surface_version": self.surface_version,
-        }
-
-
-def _default_rex_command(record: SurfaceRecord) -> tuple[str, ...]:
-    if record.command:
-        return record.command
-    rendered = _render_plain_surface_card(record, ansi=False)
-    code = (
-        "import sys, time; "
-        f"sys.stdout.write({rendered!r} + '\\n'); "
-        "sys.stdout.flush(); "
-        "time.sleep(300)"
-    )
-    return (sys.executable, "-c", code)
-
-
-class RexHostAdapter:
-    """Projects ``SurfaceGraph`` onto Rex API 37 layers, splits, and detached blocks.
-
-    - ``POPUP`` / ``INSPECTOR`` / ``COMPANION`` -> ``session.new_layer`` /
-      ``session.set_layer_state`` (``normal`` vs ``minimized`` for warm hidden) /
-      ``session.close_layer``.
-    - ``WORKSPACE_PANE`` -> idempotent ``session.new_split`` / ``session.detach_block`` /
-      ``session.move_block``.
-    - ``BACKGROUND_JOB`` -> ``session.detach_block`` so processes stay alive offscreen.
-    - API < 37 -> clean ``FallbackMode.TEXT`` with deterministic plain-text cards.
-    """
-
-    def __init__(
-        self,
-        *,
-        session_id: str,
-        anchor_block_id: str | None = None,
-        layer_client: RexLayerClient | None = None,
-        server: str | None = None,
-        rex_bin: str = "rex",
-        adapter_id: str = "rex",
-        ops_caller: RexClientApiCaller | None = None,
-        command_builder: Callable[[SurfaceRecord], Sequence[str]] | None = None,
-        store: SurfaceGraphStore | None = None,
-        environ: Mapping[str, str] | None = None,
-    ) -> None:
-        self._adapter_id = adapter_id
-        self.session_id = session_id
-        self.anchor_block_id = anchor_block_id
-        self._server = server
-        self._rex_bin = rex_bin
-        self._ops_caller = ops_caller
-        self._command_builder = command_builder or _default_rex_command
-        self._store = store
-        self.layer_client = (
-            layer_client
-            if layer_client is not None
-            else RexLayerClient(server=server, rex_bin=rex_bin, environ=environ)
-        )
-        self._bindings: dict[str, RexSurfaceBinding] = {}
-        self._fallback_mode: FallbackMode = FallbackMode.NATIVE
-        self._api_revision: int | None = None
-        self._fallback_cards: dict[str, str] = {}
-        self._fallback_reason: str | None = None
-
-    @property
-    def adapter_id(self) -> str:
-        return self._adapter_id
-
-    @property
-    def fallback_mode(self) -> FallbackMode:
-        return self._fallback_mode
-
-    @property
-    def api_revision(self) -> int | None:
-        return self._api_revision
-
-    @property
-    def fallback_cards(self) -> Mapping[str, str]:
-        return dict(self._fallback_cards)
-
-    @property
-    def bindings(self) -> Mapping[str, RexSurfaceBinding]:
-        return dict(self._bindings)
-
-    @property
-    def capabilities(self) -> HostCapabilities:
-        native = self._fallback_mode is FallbackMode.NATIVE
-        return HostCapabilities(
-            host_kind="rex",
-            supported_kinds=(
-                SurfaceKind.GLYPH,
-                SurfaceKind.LOCAL_APP,
-                SurfaceKind.RUNE_APP,
-                SurfaceKind.TERMINAL,
-            ),
-            supported_roles=(
-                SurfaceRole.POPUP,
-                SurfaceRole.INSPECTOR,
-                SurfaceRole.COMPANION,
-                SurfaceRole.WORKSPACE_PANE,
-                SurfaceRole.BACKGROUND_JOB,
-            ),
-            supports_floating_layers=native,
-            supports_splits=native,
-            supports_detach=native,
-            supports_focus_free_popup=True,
-            supports_badges=True,
-            api_revision=self._api_revision,
-        )
-
-    def _probe_capability(self) -> bool:
-        try:
-            version = self.layer_client.server_version()
-            self._api_revision = version.api_revision
-            if version.api_revision < FLOATING_LAYERS_API_REVISION:
-                self._fallback_mode = FallbackMode.TEXT
-                self._fallback_reason = (
-                    f"Rex server API revision {version.api_revision} < "
-                    f"{FLOATING_LAYERS_API_REVISION}; using plain-text fallback."
-                )
-                return False
-            self._fallback_mode = FallbackMode.NATIVE
-            self._fallback_reason = None
-            return True
-        except RexUnsupportedCapabilityError as exc:
-            self._api_revision = exc.api_revision
-            self._fallback_mode = FallbackMode.TEXT
-            self._fallback_reason = exc.detail
-            return False
-
-    def _effective_ops_caller(self) -> RexClientApiCaller | None:
-        if self._ops_caller is not None:
-            return self._ops_caller
-
-        def _caller(method: str, params: Mapping[str, Any] | None) -> Mapping[str, Any]:
-            if self._server is None and self._rex_bin == "rex":
-                # Route through the injected layer_client caller when unit testing without a live server.
-                return self.layer_client.call(method, params, session_id=self.session_id)
-            return call_rex_api(
-                method,
-                params,
-                server=self._server,
-                session=self.session_id,
-                rex_bin=self._rex_bin,
-            )
-
-        return _caller
-
-    def _close_binding(self, binding: RexSurfaceBinding, actions: list[str]) -> None:
-        if binding.layer_id is not None:
-            self.layer_client.close_floating_layer(
-                self.session_id,
-                binding.layer_id,
-                check_capability=False,
-            )
-            actions.append(f"close_layer:{binding.surface_id}:{binding.layer_id}")
-        else:
-            close_block_undoable(
-                self.session_id,
-                binding.block_id,
-                undoable_for_secs=_DEFAULT_UNDOABLE_CLOSE_SECS,
-                server=self._server,
-                caller=self._effective_ops_caller(),
-            )
-            actions.append(f"close_block:{binding.surface_id}:{binding.block_id}")
-
-    def _open_floating(
-        self,
-        record: SurfaceRecord,
-        actions: list[str],
-    ) -> RexSurfaceBinding:
-        bounds = record.intent.bounds or DEFAULT_GLYPH_PANEL_BOUNDS
-        label = _build_rex_surface_label(record)
-        command = list(self._command_builder(record))
-        focus = record.intent.focus_policy is FocusPolicy.REQUEST
-        op_id = f"surface-float:{record.surface_id}"
-        idem_key = compute_layer_idempotency_key(
-            op_id,
-            self.session_id,
-            label,
-            bounds=bounds,
-        )
-        res = self.layer_client.open_floating_layer(
-            self.session_id,
-            bounds,
-            command=command,
-            label=label,
-            keep_open=True,
-            focus=focus,
-            idempotency_key=idem_key,
-            check_capability=False,
-        )
-        block_id = res.block_ids[0]
-        binding = RexSurfaceBinding(
-            surface_id=record.surface_id,
-            role=record.intent.role,
-            block_id=block_id,
-            layer_id=res.layer_id,
-            layer_state="normal",
-            bounds=bounds,
-            label=label,
-            surface_version=record.version,
-        )
-        actions.append(f"new_layer:{record.surface_id}:{res.layer_id}")
-        return binding
-
-    def _open_workspace_split(
-        self,
-        record: SurfaceRecord,
-        actions: list[str],
-    ) -> RexSurfaceBinding:
-        if not self.anchor_block_id:
-            return self._open_floating(record, actions)
-        label = _build_rex_surface_label(record)
-        command = list(self._command_builder(record))
-        focus = record.intent.focus_policy is FocusPolicy.REQUEST
-        direction = (
-            record.intent.anchor
-            if record.intent.anchor in {"left", "right", "up", "down"}
-            else "right"
-        )
-        idem_key = compute_split_idempotency_key(
-            anchor_block=self.anchor_block_id,
-            operation_id=f"surface-split:{record.surface_id}",
-            role=record.owner_role,
-            session_id=self.session_id,
-            target=record.surface_id,
-        )
-        payload = build_new_split_payload(
-            self.anchor_block_id,
-            command,
-            direction=direction,
-            ratio=_DEFAULT_SPLIT_RATIO_PCT,
-            label=label,
-            focus=focus,
-            keep_open=True,
-            idempotency_key=idem_key,
-        )
-        payload["session_id"] = self.session_id
-        reply = self.layer_client.call("session.new_split", payload, session_id=self.session_id)
-        block_ids = reply.get("block_ids") or ([reply["block_id"]] if reply.get("block_id") else [])
-        if not block_ids or not isinstance(block_ids[0], str):
-            raise RexLayerError(
-                "invalid_response",
-                "session.new_split",
-                "session.new_split response missing created block_id.",
-            )
-        block_id = block_ids[0]
-        binding = RexSurfaceBinding(
-            surface_id=record.surface_id,
-            role=record.intent.role,
-            block_id=block_id,
-            layer_id=None,
-            layer_state="split",
-            bounds=None,
-            label=label,
-            surface_version=record.version,
-        )
-        actions.append(f"new_split:{record.surface_id}:{block_id}")
-        return binding
-
-    def sync(self, graph_snapshot: Mapping[str, Any]) -> HostSyncResult:
-        """Reconcile Rex layers, splits, and detached blocks against ``graph_snapshot``."""
-        revision, records = _parse_snapshot(graph_snapshot)
-        by_id = {rec.surface_id: rec for rec in records}
-
-        visible_ids: list[str] = []
-        hidden_ids: list[str] = []
-        badged_ids: list[str] = []
-        retired_ids: list[str] = []
-        actions: list[str] = []
-
-        if not self._probe_capability():
-            self._fallback_cards.clear()
-            for rec in records:
-                if not rec.is_live:
-                    retired_ids.append(rec.surface_id)
-                    continue
-                if rec.badged:
-                    badged_ids.append(rec.surface_id)
-                if rec.intent.visibility is SurfaceVisibility.VISIBLE and _surface_targets_adapter(
-                    rec, self._adapter_id
-                ):
-                    self._fallback_cards[rec.surface_id] = _render_plain_surface_card(
-                        rec, ansi=False
-                    )
-                    visible_ids.append(rec.surface_id)
-                    actions.append(f"fallback_text:{rec.surface_id}")
-                else:
-                    hidden_ids.append(rec.surface_id)
-            return HostSyncResult(
-                adapter_id=self._adapter_id,
-                revision=revision,
-                fallback_mode=FallbackMode.TEXT,
-                visible_surface_ids=tuple(visible_ids),
-                hidden_surface_ids=tuple(hidden_ids),
-                badged_surface_ids=tuple(badged_ids),
-                retired_surface_ids=tuple(retired_ids),
-                actions_taken=tuple(actions),
-                projection={
-                    "fallback_mode": FallbackMode.TEXT.value,
-                    "api_revision": self._api_revision,
-                    "fallback_reason": self._fallback_reason,
-                    "cards": dict(self._fallback_cards),
-                },
-            )
-
-        # 1. Close bindings for surfaces that were retired or dropped from the live snapshot.
-        for sid in list(self._bindings):
-            rec = by_id.get(sid)
-            if rec is None or not rec.is_live:
-                binding = self._bindings.pop(sid)
-                self._close_binding(binding, actions)
-                retired_ids.append(sid)
-
-        # 2. Reconcile each live surface.
-        for rec in records:
-            if not rec.is_live:
-                if rec.surface_id not in retired_ids:
-                    retired_ids.append(rec.surface_id)
-                continue
-            if rec.badged:
-                badged_ids.append(rec.surface_id)
-
-            show_here = (
-                rec.intent.visibility is SurfaceVisibility.VISIBLE
-                and _surface_targets_adapter(rec, self._adapter_id)
-            )
-            binding = self._bindings.get(rec.surface_id)
-            desired_label = _build_rex_surface_label(rec)
-            desired_bounds = rec.intent.bounds or DEFAULT_GLYPH_PANEL_BOUNDS
-
-            if rec.intent.role is SurfaceRole.BACKGROUND_JOB:
-                if binding is None and show_here:
-                    binding = self._open_floating(rec, actions)
-                    self._bindings[rec.surface_id] = binding
-                if binding is not None and binding.layer_state != "detached":
-                    self.layer_client.detach_block(
-                        self.session_id, binding.block_id, check_capability=False
-                    )
-                    binding = replace(
-                        binding,
-                        layer_id=None,
-                        layer_state="detached",
-                        surface_version=rec.version,
-                    )
-                    self._bindings[rec.surface_id] = binding
-                    actions.append(f"detach_block:{rec.surface_id}:{binding.block_id}")
-                hidden_ids.append(rec.surface_id)
-                continue
-
-            if rec.intent.role is SurfaceRole.WORKSPACE_PANE:
-                if show_here:
-                    if binding is None:
-                        binding = self._open_workspace_split(rec, actions)
-                        self._bindings[rec.surface_id] = binding
-                    elif binding.layer_state == "detached" and self.anchor_block_id:
-                        self.layer_client.attach_detached_block(
-                            self.session_id,
-                            binding.block_id,
-                            self.anchor_block_id,
-                            direction=SplitDirection.HORIZONTAL,
-                            side=SplitSide.AFTER,
-                            check_capability=False,
-                        )
-                        binding = replace(binding, layer_state="split", surface_version=rec.version)
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"attach_block:{rec.surface_id}:{binding.block_id}")
-                    elif binding.layer_state == "minimized" and binding.layer_id is not None:
-                        self.layer_client.set_floating_layer_state(
-                            self.session_id,
-                            binding.layer_id,
-                            LayerState.NORMAL,
-                            focus=(rec.intent.focus_policy is FocusPolicy.REQUEST),
-                            check_capability=False,
-                        )
-                        binding = replace(
-                            binding, layer_state="normal", surface_version=rec.version
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"set_layer_state:normal:{rec.surface_id}")
-                    if binding.label != desired_label:
-                        self.layer_client.set_block_label(
-                            self.session_id, binding.block_id, desired_label
-                        )
-                        binding = replace(
-                            binding, label=desired_label, surface_version=rec.version
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"set_block_label:{rec.surface_id}")
-                    visible_ids.append(rec.surface_id)
-                else:
-                    if binding is not None and binding.layer_state != "detached":
-                        self.layer_client.detach_block(
-                            self.session_id, binding.block_id, check_capability=False
-                        )
-                        binding = replace(
-                            binding,
-                            layer_id=None,
-                            layer_state="detached",
-                            surface_version=rec.version,
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"detach_block:{rec.surface_id}:{binding.block_id}")
-                    hidden_ids.append(rec.surface_id)
-                continue
-
-            # Floating roles: POPUP / INSPECTOR / COMPANION
-            if show_here:
-                if binding is None:
-                    binding = self._open_floating(rec, actions)
-                    self._bindings[rec.surface_id] = binding
-                else:
-                    if binding.layer_state == "detached" and self.anchor_block_id:
-                        self.layer_client.attach_detached_block(
-                            self.session_id,
-                            binding.block_id,
-                            self.anchor_block_id,
-                            check_capability=False,
-                        )
-                        floated = self.layer_client.float_existing_block(
-                            self.session_id,
-                            binding.block_id,
-                            desired_bounds,
-                            check_capability=False,
-                        )
-                        binding = replace(
-                            binding,
-                            layer_id=floated.layer_id,
-                            layer_state="normal",
-                            bounds=desired_bounds,
-                            surface_version=rec.version,
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"refloat:{rec.surface_id}:{floated.layer_id}")
-                    elif binding.layer_state == "minimized" and binding.layer_id is not None:
-                        self.layer_client.set_floating_layer_state(
-                            self.session_id,
-                            binding.layer_id,
-                            LayerState.NORMAL,
-                            focus=(rec.intent.focus_policy is FocusPolicy.REQUEST),
-                            check_capability=False,
-                        )
-                        binding = replace(
-                            binding, layer_state="normal", surface_version=rec.version
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"set_layer_state:normal:{rec.surface_id}")
-                    if (
-                        binding.layer_id is not None
-                        and binding.bounds is not None
-                        and binding.bounds != desired_bounds
-                    ):
-                        self.layer_client.resize_floating_layer(
-                            self.session_id,
-                            binding.layer_id,
-                            desired_bounds,
-                            check_capability=False,
-                        )
-                        binding = replace(
-                            binding, bounds=desired_bounds, surface_version=rec.version
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"resize_layer:{rec.surface_id}")
-                    if binding.label != desired_label:
-                        self.layer_client.set_block_label(
-                            self.session_id, binding.block_id, desired_label
-                        )
-                        binding = replace(
-                            binding, label=desired_label, surface_version=rec.version
-                        )
-                        self._bindings[rec.surface_id] = binding
-                        actions.append(f"set_block_label:{rec.surface_id}")
-                visible_ids.append(rec.surface_id)
-            else:
-                if (
-                    binding is not None
-                    and binding.layer_id is not None
-                    and binding.layer_state != "minimized"
-                ):
-                    # Rex API 37 `session.set_layer_state` uses "minimized" to hide a floating
-                    # layer while preserving its underlying child process warm.
-                    self.layer_client.set_floating_layer_state(
-                        self.session_id,
-                        binding.layer_id,
-                        LayerState.MINIMIZED,
-                        focus=False,
-                        check_capability=False,
-                    )
-                    binding = replace(
-                        binding, layer_state="minimized", surface_version=rec.version
-                    )
-                    self._bindings[rec.surface_id] = binding
-                    actions.append(f"set_layer_state:minimized:{rec.surface_id}")
-                hidden_ids.append(rec.surface_id)
-
-        return HostSyncResult(
-            adapter_id=self._adapter_id,
-            revision=revision,
-            fallback_mode=FallbackMode.NATIVE,
-            visible_surface_ids=tuple(visible_ids),
-            hidden_surface_ids=tuple(hidden_ids),
-            badged_surface_ids=tuple(badged_ids),
-            retired_surface_ids=tuple(retired_ids),
-            actions_taken=tuple(actions),
-            projection={
-                "session_id": self.session_id,
-                "api_revision": self._api_revision,
-                "fallback_mode": FallbackMode.NATIVE.value,
-                "bindings": {sid: b.to_dict() for sid, b in sorted(self._bindings.items())},
-            },
-        )
-
-    def handle_user_action(
-        self, action: SurfaceUserAction | Mapping[str, Any]
-    ) -> HostActionResult:
-        parsed = SurfaceUserAction.from_any(action)
-        if self._store is not None:
-            result = _apply_action_to_store(self._store, parsed, default_host_id=self._adapter_id)
-            self.sync(self._store.redacted_snapshot())
-            return result
-        return HostActionResult(
-            adapter_id=self._adapter_id,
-            action=parsed.action,
-            surface_id=parsed.surface_id,
-            accepted=True,
-            detail="action_queued_for_multiplexer",
-            requested_mutation={"action": parsed.action.value, "surface_id": parsed.surface_id},
-        )
-
-
-# ---------------------------------------------------------------------------
-# MacPillHostAdapter (Chip Strip + VisualPanelWindow + companion/panels.py)
-# ---------------------------------------------------------------------------
 
 
 class MacPillHostAdapter:
@@ -1489,8 +891,8 @@ class TuiHostAdapter:
 class SurfaceMultiplexer:
     """Coordinates 1..N attached ``HostAdapter``s over one canonical ``SurfaceGraphStore``.
 
-    Enables zero-duplication cross-host handoff: hiding a surface in ``RexHostAdapter``
-    and showing it in ``MacPillHostAdapter`` (or ``TuiHostAdapter``) projects the exact
+    Enables zero-duplication cross-host handoff: hiding a surface in one adapter
+    and showing it in another projects the exact
     same warm ``SurfaceRecord`` with preserved payload, evidence, trust state, and version.
     """
 

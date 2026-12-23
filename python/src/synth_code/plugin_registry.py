@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import MappingProxyType
@@ -34,6 +35,7 @@ from . import default_pack_seals
 from . import edition as edition_mod
 from .edition import Edition
 from .history import events as journal_events
+from .hosted_packs import WITHOUT_DATA, HostedPack, data_refusal
 from .plugin_config import (
     DEFAULT_PLUGIN_CONFIG_SCHEMA, LAYER_PRECEDENCE, ConfigConflict, ConfigDiagnostic,
     ConfigDiagnosticCode, ConfigLayer, ConfigOptionSpec, ConfigSchema, ConfigValueType,
@@ -41,10 +43,12 @@ from .plugin_config import (
 )
 from .plugin_discovery import (
     LayerConfigBundle, apply_config_gate, capabilities_from_manifest, committed_setting_for,
-    companion_records, discover_downloaded_packs, discover_local_plugins, discover_mcp_servers,
+    companion_records, discover_downloaded_packs, discover_mcp_servers,
     extract_activity, hash_directory_metadata, load_checkout_manifest, load_layer_configs,
     provider_capabilities_for, resolve_pack_config,
 )
+from .plugin_envs import plugins_root
+from .plugin_packages import Layers, installed_records, project_store, source_folder_records
 from .plugin_registry_types import (
     DEVELOPMENT_ONLY_PACKS, EXPERIMENTAL_PLUGINS, OP_ACTIVITY, OP_DISABLE, OP_ENABLE,
     OP_INSPECT, OP_LIST, OP_PERMISSIONS, PUBLIC_BUNDLED_PACKS, ActivationPreference,
@@ -56,6 +60,8 @@ from .plugin_registry_types import (
     PluginPermissionsResult, PluginRecord, PluginRegistryError, ReadinessState,
     RegistryContext, RuntimeActivityState,
 )
+from .plugin_runtime.core_tools import core_access
+from .plugin_test_report import PluginTestReport, last_report
 from .side_agents_preference import (
     SideAgentsPreferenceError, default_manifest_activation, preference_state_dir_for,
     resolve_pack_activation,
@@ -183,6 +189,9 @@ def _project_bundled_pack(
             f"{pack_id}_development_only",
             f"{pack_id} is available in development (beta) edition only",
         )
+    elif pack_id in WITHOUT_DATA:
+        eligibility, readiness = EligibilityState.UNAVAILABLE, ReadinessState.UNAVAILABLE
+        refusal_reason = data_refusal(HostedPack(pack_id)).code
     elif pack_id == "core":
         activation_pref = ActivationPreference.ALWAYS_ON
         enabled, ready = True, manifest is not None
@@ -295,7 +304,10 @@ def _project_bundled_pack(
                         enabled, ready = True, is_verified
                         readiness = ReadinessState.READY if is_verified else ReadinessState.AWAITING_ENVIRONMENT
                         if not is_verified:
-                            refusal_reason = "awaiting_environment"
+                            missing = backend_environment.builder_missing()
+                            refusal_reason = "awaiting_environment" if missing is None else missing.code
+                            if missing is not None:
+                                last_error = PluginError(missing.code, missing.stage, missing.cause)
                 except (PackageNotFoundError, BackendRefused, OSError) as error:
                     code = getattr(error, "code", "unverified")
                     present = False if isinstance(error, PackageNotFoundError) else present
@@ -470,12 +482,15 @@ def _build_all_records(
     user_plugins_root = (
         Path(context.user_plugins_dir)
         if context.user_plugins_dir is not None
-        else Path.home() / ".synth-code" / "plugins" / "user"
+        else plugins_root() / "user"
     )
+    layers = Layers(*layer_maps[:3], diagnostics=tuple(layer_maps[3]), files=tuple(layer_maps[4]))
+    # The first record of an id wins, so an installed package hides the folder it came from.
     extra_batches = (
+        installed_records(Path(context.workspace), layers),
         discover_downloaded_packs(context, layer_maps),
-        discover_local_plugins(context, user_plugins_root, PluginOrigin.USER, rows, layer_maps),
-        discover_local_plugins(context, Path(context.workspace) / ".synth" / "plugins", PluginOrigin.PROJECT, rows, layer_maps),
+        source_folder_records(user_plugins_root, PluginOrigin.USER, layers),
+        source_folder_records(project_store(Path(context.workspace)), PluginOrigin.PROJECT, layers),
         discover_mcp_servers(context, layer_maps),
         companion_records(context, layer_maps),
     )
@@ -520,6 +535,15 @@ def _build_permissions(record: PluginRecord, *, agent_facing: bool) -> PluginPer
         revision_bound=record.identity.revision if record.enabled else None,
         agent_facing=agent_facing,
     )
+
+
+def _permissions_here(context: RegistryContext, record: PluginRecord, *, agent_facing: bool) -> PluginPermissionsResult:
+    """The record's permissions, with Core among its roles while the tool host serves it the package's tools."""
+    found = _build_permissions(record, agent_facing=agent_facing)
+    if "core" in found.roles or not record.owner_metadata.get("managed_package"):
+        return found
+    served = core_access(Path(context.workspace), record.id, _effective_edition(context))
+    return replace(found, roles=(*found.roles, "core")) if served else found
 
 
 def list_plugins(
@@ -569,7 +593,7 @@ def inspect_plugin(
     entries, sources, act_err, committed_eff, pending_eff = extract_activity(rows, plugin_id)
     return PluginInspectResult(
         plugin=record,
-        permissions=_build_permissions(record, agent_facing=strip),
+        permissions=_permissions_here(context, record, agent_facing=strip),
         activity=PluginActivityResult(
             plugin_id=plugin_id,
             runtime_activity=record.runtime_activity,
@@ -581,6 +605,17 @@ def inspect_plugin(
             agent_facing=strip,
         ),
         agent_facing=strip,
+        test_report=_test_report(context, record),
+    )
+
+
+def _test_report(context: RegistryContext, record: PluginRecord) -> PluginTestReport | None:
+    state = _effective_state_dir(context)
+    if state is None or record.identity.packaging is not PackagingKind.LOCAL_PLUGIN:
+        return None
+    source = record.owner_metadata.get("source_dir")
+    return last_report(
+        state, record.id, digest=record.identity.revision, source=Path(source) if isinstance(source, str) else None
     )
 
 
@@ -596,7 +631,7 @@ def plugin_permissions(
     record = next((rec for rec in records if rec.id == plugin_id), None)
     if record is None:
         raise PluginNotFoundError(plugin_id)
-    return _build_permissions(record, agent_facing=strip)
+    return _permissions_here(context, record, agent_facing=strip)
 
 
 def plugin_activity(
@@ -641,6 +676,9 @@ def enable_plugin(context: RegistryContext, plugin_id: str) -> PluginMutationRes
     record = inspect_plugin(context, plugin_id, agent_facing=False).plugin
     if record.eligibility is EligibilityState.EDITION_UNAVAILABLE:
         raise PluginEditionUnavailableError(plugin_id, _effective_edition(context))
+    if plugin_id in WITHOUT_DATA:
+        refused = data_refusal(HostedPack(plugin_id))
+        raise PluginRegistryError(refused.code, refused.stage, refused.cause, refused.detail)
     if not record.effective_config.valid:
         diags = record.effective_config.unsupported_options + record.effective_config.errors
         raise PluginConfigError("plugin_config_invalid", plugin_id, diags)
@@ -666,7 +704,11 @@ def enable_plugin(context: RegistryContext, plugin_id: str) -> PluginMutationRes
             revision=raw.get("environment") or raw.get("digest") or record.identity.revision,
             receipt=MappingProxyType(raw),
         )
-    if record.identity.packaging in (PackagingKind.LOCAL_PLUGIN, PackagingKind.BUNDLED_IN_PROCESS):
+    if record.identity.packaging is PackagingKind.LOCAL_PLUGIN:
+        raise PluginRegistryError(
+            record.refusal_reason or "plugin_package_change_required", "activate", "package_changes_use_the_store"
+        )
+    if record.identity.packaging is PackagingKind.BUNDLED_IN_PROCESS:
         if record.eligibility is not EligibilityState.ELIGIBLE or record.identity.revision is None:
             raise PluginRegistryError(record.refusal_reason or "plugin_unavailable", "activate", "unverified_package")
         if record.enabled and record.ready:

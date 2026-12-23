@@ -35,7 +35,7 @@ __all__ = [
 
 SOCKET_MODE: Final = 0o600
 _DIR_MODE: Final = 0o700
-_ALLOWED_ENVELOPE_KEYS: Final = frozenset({"op", "workspace", "role", "request"})
+_ALLOWED_ENVELOPE_KEYS: Final = frozenset({"op", "workspace", "role", "run", "request"})
 
 
 def _prepare_socket_path(socket_path: Path) -> None:
@@ -102,16 +102,19 @@ async def _dispatch_frame(
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"unknown op {op!r}")
     ws_raw = envelope.get("workspace")
     role = envelope.get("role")
+    run = envelope.get("run")
     if ws_raw is not None and not isinstance(ws_raw, str):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "broker frame 'workspace' must be a string or null")
     if role is not None and not isinstance(role, str):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "broker frame 'role' must be a string or null")
+    if run is not None and not isinstance(run, str):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "broker frame 'run' must be a string or null")
     request = envelope.get("request", {})
     if not isinstance(request, dict):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "broker frame 'request' must be a JSON object")
     ctx = Context(
         home=home,
-        workspace=load_workspace(Path(ws_raw) if ws_raw is not None else None, role),
+        workspace=load_workspace(Path(ws_raw) if ws_raw is not None else None, role, run),
         call_timeout=call_timeout,
         run_timeout=run_timeout,
     )
@@ -212,6 +215,7 @@ def call_broker(
     *,
     workspace: Path | None = None,
     role: str | None = None,
+    run: str | None = None,
     timeout: float = LIMITS.mcp_call_timeout_seconds,
 ) -> dict[str, Any]:
     """Send one JSON-line request to a running MCP broker and return its decoded JSON reply."""
@@ -219,6 +223,7 @@ def call_broker(
         "op": op,
         "workspace": None if workspace is None else str(workspace),
         "role": role,
+        "run": run,
         "request": {} if request is None else request,
     }
     encoded = json.dumps(envelope, ensure_ascii=True, sort_keys=True).encode("utf-8")

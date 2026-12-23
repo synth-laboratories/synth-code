@@ -43,6 +43,16 @@ pub(crate) fn fire(tx: &Transaction<'_>, run: &str, msg_seq: i64) -> Result<()> 
     Ok(())
 }
 
+/// Whether Core's turns have read every request that the Manager queued.
+pub(crate) fn all_read(tx: &Transaction<'_>, run: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT count(*)>0 AND count(*)=count(i.consumed) FROM inbox i JOIN events e ON e.run=i.run AND e.seq=i.seq
+         WHERE i.run=?1 AND i.recipient=?2 AND e.kind='agent.message' AND json_extract(e.payload,'$.from')=?3",
+        params![run, CORE, MANAGER],
+        |row| row.get(0),
+    )?)
+}
+
 /// In a Core step's request transaction, after its inbox drain is consumed by `requested_seq`:
 /// when that step delivered a Manager request and none is still pending, supersede the queued
 /// Manager wake.

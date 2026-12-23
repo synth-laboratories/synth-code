@@ -27,18 +27,30 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from . import bubblewrap
+from .bubblewrap import SandboxRefused, SandboxUnavailable
+from .credential_files import (
+    CredentialHomes,
+    credential_directory,
+    credential_file,
+    credential_homes,
+    seatbelt_directory_rules,
+    seatbelt_file_rules,
+    seatbelt_rename_rules,
+)
+from .credential_links import with_links
 from .limits import LIMITS
 from .plugin_envs import plugin_envs_root
+from .seatbelt import CONFINED_PROGRAM, HOMEBREW_LIBRARIES, OWN_SIGNALS, OWN_TERMINALS
 
 __all__ = (
-    "COMMAND_CREDENTIAL_PATHS",
     "Builder",
     "CommandConfinement",
     "CommandPathCode",
@@ -46,10 +58,13 @@ __all__ = (
     "Confinement",
     "EnvInstallFailed",
     "PackageEnv",
+    "SandboxRefused",
     "SandboxUnavailable",
+    "Surface",
     "builder",
     "command",
     "command_confinement",
+    "command_mounts",
     "command_path",
     "command_run_argv",
     "command_search_path",
@@ -60,6 +75,7 @@ __all__ = (
     "package_env",
     "prepare_command_writes",
     "requirement_refusal",
+    "runtime_state",
 )
 
 _MAC_PROFILE = """(version 1)
@@ -82,13 +98,19 @@ _MAC_NETWORK = """(allow network-outbound (remote ip) (literal "/private/var/run
 (allow file-read* (subpath "/private/etc") (subpath "/private/var/run") (literal "/etc") (literal "/var"))
 """
 # Applied inside the sandbox before the script runs: CPU seconds and the largest file it may write.
-_BOOTSTRAP = """import resource, runpy, sys
+# Approved credentials arrive on standard input (`credential_pipe`), so the environment the process
+# started with, which other programs can read, never holds them. The script finds them in os.environ.
+_BOOTSTRAP = """import json, os, resource, runpy, sys
 cpu, fsize = int(sys.argv[1]), int(sys.argv[2])
 resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
 resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
 script, *roots = sys.argv[3:]
 sys.argv = [script]
 sys.path[0:0] = [".", *roots]
+os.environ.update(json.loads(sys.stdin.buffer.read() or b"{}"))
+empty = os.open(os.devnull, os.O_RDONLY)
+os.dup2(empty, 0)
+os.close(empty)
 runpy.run_path(script, run_name="__main__")
 """
 # A PEP 508 project name with optional ==, >= or < pins; no URLs, paths, extras, markers or flags.
@@ -99,23 +121,15 @@ _PTH = "synth-code-host.pth"
 _READY = "ready.json"
 # Where the builders are looked for: the worker's own environment carries no PATH.
 _SYSTEM_BIN = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
+# Where MacTeX puts `pdflatex` and `latexmk`; nothing links them into a system directory.
+_MACTEX_BIN = "/Library/TeX/texbin"
 
 
 # SYN-6712 `command_run`: an owner-approved shell command reads anything except the user's
 # credential locations, writes only the card's paths and its private temp directory, may exec
-# binaries anywhere, and has no network unless the card says `on`. Mach services are limited to
-# the ones libc and the toolchains need (never the keychain's SecurityServer).
-_COMMAND_MAC_PROFILE = """(version 1)
-(deny default)
-(allow process-fork process-exec process-info* signal)
-(allow sysctl-read)
-(allow ipc-posix-shm-read* ipc-posix-shm-write-data ipc-posix-sem)
-(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
-  (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger")
-  (global-name "com.apple.logd") (global-name "com.apple.diagnosticd")
+# binaries anywhere, and has no network unless the card says `on`.
+_COMMAND_MAC_PROFILE = CONFINED_PROGRAM + """(allow mach-lookup
   (global-name "com.apple.CoreServices.coreservicesd") (global-name "com.apple.coreservices.launchservicesd"))
-(allow file-read*)
-(allow file-ioctl)
 """
 # Outbound IP and name resolution only, as for scripts: no Unix-domain sockets (agent.sock, Docker's).
 _COMMAND_MAC_NETWORK = """(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
@@ -123,29 +137,42 @@ _COMMAND_MAC_NETWORK = """(allow network-outbound (remote ip) (literal "/private
 (allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent"))
 """
-# Home-relative credential locations a command never reads, on either platform.
-COMMAND_CREDENTIAL_PATHS = (
-    ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".docker", ".kube", ".codex",
-    ".synth-code", ".config/gcloud", ".config/gh", ".azure", ".pypirc", ".npmrc", "Library/Keychains",
-)
+# What a command may read of its own workspace's state: the outputs of its jobs.
+_JOB_OUTPUTS = "research-effects"
+
+
+def runtime_state(home: Path, environ: Mapping[str, str]) -> tuple[Path, ...]:
+    """Where the runtimes keep every workspace's journal and their sockets. Whoever connects to a
+    runtime's socket acts as the owner, so no confined process reaches one.
+    """
+    states = environ.get("XDG_STATE_HOME")
+    places = [(Path(states).expanduser() if states else home / ".local" / "state") / "synth-code"]
+    if moved := environ.get("SYNTH_CODE_STATE_DIR"):
+        places.append(Path(moved).expanduser())
+    return tuple(dict.fromkeys(Path(os.path.abspath(place)).resolve() for place in places))
+
+
+def _private_state(home: Path, environ: Mapping[str, str], state: Path | None) -> tuple[Path, ...]:
+    """What a command never reads of Synth Code: its settings, every runtime's state and STATE, the
+    state of the command's own workspace. Credentials are a separate, shared list: `credential_files`.
+    """
+    settings = [home / ".synth-code"]
+    if moved := environ.get("SYNTH_CODE_HOME"):
+        settings.append(Path(moved).expanduser())
+    own = [] if state is None else [state]
+    return tuple(dict.fromkeys((*(Path(os.path.abspath(place)).resolve() for place in (*settings, *own)),
+                                *runtime_state(home, environ))))
 
 
 def _search_path() -> tuple[str, ...]:
-    """The user's tool directories (uv's standalone installer, cargo), then the system's."""
+    """The user's tool directories (uv's standalone installer, cargo, Lean's elan), then the system's and MacTeX's."""
     home = Path.home()
-    return (str(home / ".local" / "bin"), str(home / ".cargo" / "bin"), *_SYSTEM_BIN)
+    return (*(str(home / tools / "bin") for tools in (".local", ".cargo", ".elan")), *_SYSTEM_BIN, _MACTEX_BIN)
 
 
 def command_search_path() -> tuple[str, ...]:
     """The PATH an approved command runs with: the user's tool directories, then the system's."""
     return _search_path()
-
-
-class SandboxUnavailable(StrEnum):
-    """Why this host cannot confine a script (a typed refusal code)."""
-
-    PLATFORM = "script_sandbox_platform_unsupported"
-    BWRAP_MISSING = "script_sandbox_bwrap_missing"
 
 
 class EnvInstallFailed(Exception):
@@ -363,7 +390,7 @@ def ensure_env(env: PackageEnv, tool: Builder, log: Path, *, secrets: list[str])
 
 
 def command(confinement: Confinement, python: Path) -> list[str]:
-    """The argv that runs ``confinement.script`` confined. Raises ValueError(SandboxUnavailable)."""
+    """The argv that runs ``confinement.script`` confined. Raises SandboxRefused."""
     prefix = Path(sys.base_prefix).resolve(strict=True)
     venv = Path(sys.prefix).resolve(strict=True)
     code = host_import_roots()
@@ -378,7 +405,7 @@ def command(confinement: Confinement, python: Path) -> list[str]:
     # The package environment, or (no packages) a path already readable.
     env = confinement.env if confinement.env is not None else venv
     if sys.platform == "darwin":
-        profile = _MAC_PROFILE + (_MAC_NETWORK if confinement.network else "")
+        profile = _MAC_PROFILE + HOMEBREW_LIBRARIES + (_MAC_NETWORK if confinement.network else "")
         params = {"python": prefix, "venv": venv, "code": code[0], "env": env,
                   "snapshot": confinement.snapshot, "glyph": confinement.glyph, "output": confinement.output}
         if len(code) > 1:
@@ -387,12 +414,9 @@ def command(confinement: Confinement, python: Path) -> list[str]:
         defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
         return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *entrypoint]
     if sys.platform == "linux":
-        bwrap = Path("/usr/bin/bwrap")
-        if not bwrap.exists():
-            raise ValueError(SandboxUnavailable.BWRAP_MISSING.value)
         # No --clearenv: the caller's environment is already a literal dict, and --setenv would
         # put credential values on the command line.
-        argv = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
+        argv = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
         if confinement.network:
             argv.extend(("--share-net", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
                          "--ro-bind-try", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/hosts", "/etc/hosts"))
@@ -409,7 +433,7 @@ def command(confinement: Confinement, python: Path) -> list[str]:
                      "--bind", str(confinement.output), str(confinement.output),
                      "--chdir", str(confinement.snapshot)))
         return [*argv, "--", *entrypoint]
-    raise ValueError(SandboxUnavailable.PLATFORM.value)
+    raise SandboxRefused(SandboxUnavailable.PLATFORM)
 
 
 class CommandPathCode(StrEnum):
@@ -417,6 +441,8 @@ class CommandPathCode(StrEnum):
     ESCAPES_WORKSPACE = "command_path_escapes_workspace"
     CWD_MISSING = "command_cwd_missing"
     WRITE_UNAVAILABLE = "command_write_path_unavailable"
+    # CODEX_HOME or a similar variable names the home folder or one above it.
+    CREDENTIAL_HOME_TOO_WIDE = "command_credential_home_too_wide"
 
 
 class CommandPathRefused(ValueError):
@@ -429,6 +455,15 @@ class CommandPathRefused(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class Surface:
+    """What one approved panel program shares with its panel: a socket and a frame file, or one local port."""
+
+    socket: Path | None = None
+    frame: Path | None = None
+    port: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CommandConfinement:
     """Where one approved command runs: all paths are resolved real paths."""
 
@@ -438,6 +473,10 @@ class CommandConfinement:
     tmp: Path
     home: Path
     network: bool
+    credentials: CredentialHomes
+    private: tuple[Path, ...]
+    outputs: Path | None
+    surface: Surface = Surface()
 
 
 def command_path(workspace: Path, relative: str) -> Path:
@@ -464,15 +503,25 @@ def command_path(workspace: Path, relative: str) -> Path:
     return current
 
 
-def command_confinement(workspace: Path, cwd: str, writes: list[str], tmp: Path, home: Path,
-                        network: bool) -> CommandConfinement:
-    """Resolve a card's cwd and writes. Raises CommandPathRefused."""
+def command_confinement(workspace: Path, cwd: str, writes: list[str], tmp: Path, home: Path, network: bool, *,
+                        environ: Mapping[str, str] | None = None, state: Path | None = None) -> CommandConfinement:
+    """Resolve a card's cwd and writes. ENVIRON says where credentials were moved to (default: this
+    process's), STATE is the runtime state of the workspace. Raises CommandPathRefused.
+    """
+    variables = os.environ if environ is None else environ
     real = workspace.resolve(strict=True)
     directory = real if cwd in ("", ".") else command_path(real, cwd)
     if not directory.is_dir():
         raise CommandPathRefused(CommandPathCode.CWD_MISSING, cwd)
+    owner = home.resolve()
+    credentials = credential_homes(owner, variables)
+    for place, _ in credentials.directories:
+        if owner.is_relative_to(place):
+            raise CommandPathRefused(CommandPathCode.CREDENTIAL_HOME_TOO_WIDE, str(place))
     return CommandConfinement(real, directory, tuple(command_path(real, path) for path in writes),
-                              tmp.resolve(strict=True), home.resolve(), network)
+                              tmp.resolve(strict=True), owner, network, credentials,
+                              _private_state(owner, variables, state),
+                              None if state is None else state.resolve() / _JOB_OUTPUTS)
 
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -532,51 +581,107 @@ def prepare_command_writes(confinement: CommandConfinement, *, bind: bool) -> No
         os.close(root)
 
 
+def _opened(confinement: CommandConfinement) -> tuple[Path, ...]:
+    """Card paths inside a closed directory: naming one opens it. One that only contains a closed
+    directory opens nothing.
+    """
+    return tuple(path for path in confinement.writes
+                 if credential_directory(path, confinement.credentials)
+                 or any(path.is_relative_to(place) for place in confinement.private))
+
+
+def _surface_mac(surface: Surface, params: dict[str, Path]) -> str:
+    """The frame file exists already: a program changes its bytes, and cannot replace it by a link."""
+    rules = ""
+    if surface.socket is not None:
+        params["socket"] = surface.socket.resolve()
+        rules += '(allow network-outbound (literal (param "socket")))\n'
+    if surface.frame is not None:
+        params["frame"] = surface.frame.resolve()
+        params["frames"] = params["frame"].parent
+        rules += ('(allow file-read* (literal (param "frame")) (literal (param "frames")))\n'
+                  '(allow file-write-data file-write-mode (literal (param "frame")))\n'
+                  '(allow file-write-mode (literal (param "frames")))\n')
+    if surface.port is not None:
+        local = f'(local ip "localhost:{surface.port}")'
+        rules += (f"(allow network-bind {local})\n(allow network-inbound {local})\n"
+                  f'(allow network-outbound (remote ip "localhost:{surface.port}"))\n')
+    return rules
+
+
 def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[str]:
+    credentials = with_links(confinement.credentials, confinement.home, confinement.workspace)
     params: dict[str, Path] = {"tmp": confinement.tmp}
     params.update({f"w{i}": path for i, path in enumerate(confinement.writes)})
-    credentials = [confinement.home / relative for relative in COMMAND_CREDENTIAL_PATHS]
-    params.update({f"c{i}": path for i, path in enumerate(credentials)})
-    denied = " ".join(f'(subpath (param "c{i}"))' for i in range(len(credentials)))
-    writable = " ".join(f'(subpath (param "w{i}"))' for i in range(len(confinement.writes)))
+    params.update({f"s{i}": path for i, path in enumerate(confinement.private)})
+    above = dict.fromkeys(path for place in confinement.private for path in place.parents
+                          if any(path.is_relative_to(write) for write in confinement.writes))
+    params.update({f"a{i}": path for i, path in enumerate(above)})
+    if confinement.outputs is not None:
+        params["outputs"] = confinement.outputs
+    names = {path: f'(param "w{i}")' for i, path in enumerate(confinement.writes)}
+    writable = " ".join(f"(subpath {name})" for name in names.values())
+    state = " ".join(f'(subpath (param "s{i}"))' for i in range(len(confinement.private)))
+    inside = [names[path] for path in _opened(confinement)]
+    opened = " ".join(f"(subpath {name})" for name in inside)
+    named = [name for path, name in names.items() if credential_file(str(path), credentials)]
+    surface = _surface_mac(confinement.surface, params)
     profile = (_COMMAND_MAC_PROFILE
-               + f"(deny file-read* {denied})\n"
-               # The job's temp dir and the card's writes stay readable even under a denied home path.
-               + f'(allow file-read* (subpath (param "tmp")) {writable})\n'
-               + f'(allow file-write* (subpath (param "tmp")) {writable} (literal "/dev/null")'
-               + ' (literal "/dev/tty") (regex #"^/dev/fd/"))\n'
-               + (_COMMAND_MAC_NETWORK if confinement.network else ""))
+               + OWN_SIGNALS
+               + seatbelt_directory_rules(credentials)
+               + f"(deny file-read* {state})\n"
+               + ('(allow file-read* (subpath (param "outputs")))\n' if confinement.outputs is not None else "")
+               + "".join(f"(allow file-read* (subpath {name}))\n" for name in inside)
+               + seatbelt_file_rules(credentials)
+               # A credential file is readable only when the card names that file, or the job made it in its temp.
+               + "".join(f"(allow file-read* file-read-data file-read-xattr (literal {name}))\n" for name in named)
+               + '(allow file-read* file-read-data file-read-xattr (subpath (param "tmp")))\n'
+               + (f"(allow file-write* {writable})\n" if writable else "")
+               # The card's folder may contain a closed one. That one stays closed, and nothing above it gets another name.
+               + f"(deny file-write* {state})\n"
+               + "".join(f'(deny file-write-unlink (literal (param "a{i}")))\n' for i in range(len(above)))
+               + f'(allow file-write* (subpath (param "tmp")) {opened} (literal "/dev/null") (regex #"^/dev/fd/"))\n'
+               + seatbelt_rename_rules(credentials)
+               + "".join(f"(allow file-write-unlink (subpath {name}))\n" for name in (*inside, *named))
+               + '(allow file-write-unlink (subpath (param "tmp")))\n'
+               + OWN_TERMINALS
+               + (_COMMAND_MAC_NETWORK if confinement.network else "")
+               + surface)
     defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
     return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *program]
 
 
+def _bind(paths: Iterable[Path]) -> list[str]:
+    return [part for path in paths for part in ("--bind", str(path), str(path))]
+
+
 def _command_linux(confinement: CommandConfinement, program: list[str]) -> list[str]:
-    bwrap = Path("/usr/bin/bwrap")
-    if not bwrap.exists():
-        raise ValueError(SandboxUnavailable.BWRAP_MISSING.value)
-    argv = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
+    argv = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
     if confinement.network:
         argv.append("--share-net")
-    # Everything read-only, then the credential locations hidden, then the card's writes bound.
-    argv.extend(("--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"))
-    system_tmp = Path("/tmp")
-    if system_tmp in confinement.workspace.parents:
-        # The private tmp mount masks host files, including temporary git worktrees.
-        workspace = str(confinement.workspace)
-        argv.extend(("--ro-bind", workspace, workspace))
-    for relative in COMMAND_CREDENTIAL_PATHS:
-        hidden = confinement.home / relative
-        if hidden.is_dir():
-            argv.extend(("--tmpfs", str(hidden)))
-        elif hidden.exists():
-            argv.extend(("--ro-bind", "/dev/null", str(hidden)))
-    for path in (confinement.tmp, *confinement.writes):
-        argv.extend(("--bind", str(path), str(path)))
+    argv.extend(command_mounts(confinement))
     return [*argv, "--chdir", str(confinement.cwd), "--", *program]
 
 
+def command_mounts(confinement: CommandConfinement, *, sockets: Path = bubblewrap.SOCKET_TABLE) -> list[str]:
+    """What an approved command sees on Linux. A later mount covers an earlier one, so the order is the rule:
+    the disk, the card's writes, everything closed, then only what a card or the job itself opens again.
+    """
+    closed = bubblewrap.hidden(confinement.home, confinement.workspace, confinement.credentials, confinement.writes)
+    argv = [*bubblewrap.host_view((confinement.workspace,), network=confinement.network, table=sockets),
+            *_bind(confinement.writes), *closed.masks()]
+    for place in confinement.private:
+        if place.is_dir():
+            argv.extend(("--tmpfs", str(place)))
+    if confinement.outputs is not None and confinement.outputs.is_dir():
+        argv.extend(("--ro-bind", str(confinement.outputs), str(confinement.outputs)))
+    shared = (path for path in (confinement.surface.socket, confinement.surface.frame) if path is not None)
+    return [*argv, *_bind((*_opened(confinement), confinement.tmp)), *closed.closed_files(confinement.writes),
+            *_bind(shared)]
+
+
 def command_run_argv(confinement: CommandConfinement, program: list[str]) -> list[str]:
-    """The argv that runs ``program`` under the command profile. Raises ValueError(SandboxUnavailable).
+    """The argv that runs ``program`` under the command profile. Raises SandboxRefused.
 
     On Linux every write path must exist first (bwrap binds existing paths); the launcher creates
     missing ones as directories. On macOS the seatbelt rule covers a path that does not exist yet.
@@ -585,4 +690,4 @@ def command_run_argv(confinement: CommandConfinement, program: list[str]) -> lis
         return _command_mac(confinement, program)
     if sys.platform == "linux":
         return _command_linux(confinement, program)
-    raise ValueError(SandboxUnavailable.PLATFORM.value)
+    raise SandboxRefused(SandboxUnavailable.PLATFORM)

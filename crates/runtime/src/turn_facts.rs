@@ -516,9 +516,13 @@ impl TurnFacts<'_> {
         edit_ref: Option<&BlobRef>,
         failure_fact: Option<FailureSettlementFact<'_>>,
     ) -> Result<FinishedTurn> {
-        let reason = match lifecycle {
-            Turn::Stopping { reason, .. } => *reason,
-            _ => CancelReason::User,
+        // A stop the owner asked for keeps its own reason, whatever was revoked before it.
+        let (reason, plugin) = match lifecycle {
+            Turn::Stopping { reason, .. } => (*reason, None),
+            _ => match crate::plugin_revocation::turn_revoked(self.tx, self.run, self.turn)? {
+                Some(package) => (CancelReason::PluginRevoked, Some(package)),
+                None => (CancelReason::User, None),
+            },
         };
         let outcome = match fault.map(|fault| fault.detail.code) {
             Some(FaultCode::OutputBudgetExceeded) => TurnOutcome::Cancelled {
@@ -541,7 +545,10 @@ impl TurnFacts<'_> {
         let outcome = match outcome {
             TurnOutcome::Completed => Outcome::Completed,
             TurnOutcome::Failed => Outcome::Failed,
-            TurnOutcome::Cancelled { reason } => Outcome::Cancelled { reason },
+            TurnOutcome::Cancelled { reason: CancelReason::PluginRevoked } => {
+                Outcome::Cancelled { reason: CancelReason::PluginRevoked, plugin }
+            }
+            TurnOutcome::Cancelled { reason } => Outcome::Cancelled { reason, plugin: None },
         };
         if let Some(receipt) = receipt {
             for (index, message) in receipt.messages().iter().enumerate() {
@@ -673,21 +680,24 @@ impl TurnFacts<'_> {
         })
     }
 
+    /// Close every call still open at the turn's end, under the provider its start names: 0.0.6
+    /// started every stepped call as `inkling-2-mini`, whatever ran the turn.
     pub fn close_open_tools(&self, cancelled: bool) -> Result<()> {
         let mut statement = self.tx.prepare(
-            "SELECT payload,elapsed_ms FROM (
+            "SELECT payload,elapsed_ms,opener FROM (
                 SELECT e.payload,e.kind,CAST(max(0,(julianday('now')-julianday(t.at))*86400000) AS INTEGER) elapsed_ms,
+                    json_extract(f.actor,'$.id') AS opener,
                     row_number() OVER (PARTITION BY json_extract(payload,'$.tool_id') ORDER BY e.seq DESC) AS rank
-                FROM events e JOIN event_time t USING(run,seq)
+                FROM events e JOIN event_time t USING(run,seq) LEFT JOIN fact_metadata f USING(run,seq)
                 WHERE e.run=? AND e.cause=? AND e.kind IN ('tool.started','tool.finished')
             ) WHERE rank=1 AND kind='tool.started' ORDER BY json_extract(payload,'$.tool_id')",
         )?;
         let open = statement
             .query_map(params![self.run, self.reservation], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, Option<String>>(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        for (raw, elapsed) in open {
+        for (raw, elapsed, opener) in open {
             let prior = CoreTool::Started {
                 turn: EntityId(self.turn.to_owned()),
             };
@@ -697,7 +707,11 @@ impl TurnFacts<'_> {
                     inferred: true,
                 },
             })?;
-            self.append_inferred_finish(&raw, cancelled)?;
+            TurnFacts {
+                tx: self.tx, run: self.run, turn: self.turn, reservation: self.reservation, role: self.role,
+                provider: opener.as_deref().unwrap_or(self.provider),
+            }
+            .append_inferred_finish(&raw, cancelled)?;
         }
         Ok(())
     }
@@ -738,13 +752,14 @@ impl TurnFacts<'_> {
                     .any(|line| line.chars().any(char::is_control)),
             "invalid_tool_preview"
         );
-        let prior: Option<(String, String, u64)> = self.tx.query_row(
-            "SELECT e.kind,e.payload,CAST(max(0,(julianday('now')-julianday(t.at))*86400000) AS INTEGER)
-             FROM events e JOIN event_time t USING(run,seq)
+        let prior: Option<(String, String, u64, Option<String>)> = self.tx.query_row(
+            "SELECT e.kind,e.payload,CAST(max(0,(julianday('now')-julianday(t.at))*86400000) AS INTEGER),
+                    json_extract(f.actor,'$.id')
+             FROM events e JOIN event_time t USING(run,seq) LEFT JOIN fact_metadata f USING(run,seq)
              WHERE e.run=? AND e.cause=? AND e.kind IN ('tool.started','tool.finished')
              AND json_extract(e.payload,'$.tool_id')=? ORDER BY e.seq DESC LIMIT 1",
             params![self.run, self.reservation, tool.tool_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?;
         match kind {
             ToolFact::Started => ensure!(
@@ -757,7 +772,7 @@ impl TurnFacts<'_> {
                 "invalid_tool_start"
             ),
             ToolFact::Finished => {
-                let (prior_kind, payload, elapsed) = prior.context("tool_finish_without_start")?;
+                let (prior_kind, payload, elapsed, opener) = prior.context("tool_finish_without_start")?;
                 let identity = EntityId(self.turn.to_owned());
                 let prior = if prior_kind == ToolFact::Started.kind() {
                     CoreTool::Started { turn: identity }
@@ -778,7 +793,8 @@ impl TurnFacts<'_> {
                 })?;
                 let start: ToolScope = serde_json::from_str(&payload)?;
                 ensure!(
-                    start.tool_kind == tool.tool_kind
+                    opener.as_deref().is_none_or(|opener| opener == self.provider)
+                        && start.tool_kind == tool.tool_kind
                         && start.target == tool.target
                         && start.parent_tool_id == tool.parent_tool_id
                         && start.actions == tool.actions,
@@ -877,12 +893,18 @@ pub(crate) fn finished_was_cancelled(payload: &str) -> Result<bool> {
     Ok(matches!(finished.outcome, Outcome::Cancelled { .. }))
 }
 
-#[derive(Deserialize, Serialize)]
+/// How a turn ended, as `turn.finished` records it and the owner view repeats it.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
-enum Outcome {
+pub(crate) enum Outcome {
     Completed,
     Failed,
-    Cancelled { reason: CancelReason },
+    Cancelled {
+        reason: CancelReason,
+        /// The package whose access was revoked. Only with `plugin_revoked`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
+    },
 }
 
 #[cfg(test)]

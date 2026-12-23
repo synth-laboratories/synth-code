@@ -10,6 +10,7 @@ values: ``AuthorityRefused.cause`` and ``AdapterError.code`` are token-free by c
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TypedDict
 
 from .account_http import AdapterError
@@ -31,6 +32,11 @@ _AUTHORITY_HINTS = {
     AuthorityRefusal.CREDENTIAL_FILE_PERMISSIONS: "The Synth credential file is readable by other users; restrict it with `chmod 600 ~/.config/synth/credentials.json`",
     AuthorityRefusal.CREDENTIAL_STORE_BUSY: "Wait for the other Synth sign-in or credential refresh to finish, then retry",
     AuthorityRefusal.TOKEN_REFRESH_UNAVAILABLE: "The Synth sign-in service is unreachable; check the network and retry",
+}
+# The account client raises one class for both; `account_refusal` tells them apart.
+_SDK_HINTS = {
+    "invalid_api_base_url": "SYNTH_API_BASE_URL is not a usable address; correct it or remove it",
+    "account_sdk_error": "You are not signed in to Synth; run `synth-code login`",
 }
 _DEFAULT_HINT = "The Synth account service refused the request; retry, or sign in again with `synth-code login --device`"
 
@@ -83,7 +89,7 @@ def account_refusal(error: BaseException) -> AccountRefusalPayload | None:
             "stage": "account_client",
             "upstream_status": None,
             "cause": detail,
-            "hint": "Check SYNTH_API_BASE_URL and Synth account configuration, then retry.",
+            "hint": _SDK_HINTS[code],
         }
     if adapter is not None:
         code = adapter.code
@@ -104,3 +110,12 @@ def account_refusal(error: BaseException) -> AccountRefusalPayload | None:
         "cause": cause,
         "hint": hint,
     }
+
+
+def signed_out_line(receipt: Mapping[str, object]) -> str:
+    """The receipt of `logout` as one line; what is still open is named with its command."""
+    if receipt.get("source") == "customer_environment":
+        return "Signed out · your own provider key is still set"
+    grant = receipt.get("side_grant")
+    later = grant.get("revoke_later") if isinstance(grant, Mapping) else None
+    return f"Signed out · side agent access ends with `{later}`" if later else "Signed out"

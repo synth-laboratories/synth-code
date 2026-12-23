@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+from synth_code.labels import said_words
 from synth_code.views import Pill, Style, StyledLine
 from synth_code.views.primitives import render_content, tier_width
 
@@ -26,6 +27,7 @@ from synth_code_plugins._sdk.optimizer_render import (
     _render_diff_section,
     _render_meters,
     _row_budget,
+    _run_state,
     _short_id,
     _signed_delta,
     _wrap_line,
@@ -78,7 +80,7 @@ def render_ar_single_spec(data: dict[str, Any], context, *, compact: bool) -> It
     state = data.get("ar_single") or {}
     title = f"{spec['icon']} {spec['name']}"
     role = Style(spec["role"])
-    lifecycle = _format_label(state.get("lifecycle"), "Waiting")
+    lifecycle = _run_state(state)
     if compact:
         stage = _format_label(state.get("stage"), "stage ?")
         inc = state.get("incumbent")
@@ -87,7 +89,7 @@ def render_ar_single_spec(data: dict[str, Any], context, *, compact: bool) -> It
             if isinstance(inc, dict)
             else "incumbent ?"
         )
-        pill = Pill(f"{title} · {stage} · {inc_text}", (state.get("lifecycle") or "waiting"))
+        pill = Pill(f"{title} · {stage} · {inc_text}", lifecycle.lower() if state.get("heard_at") else state.get("lifecycle") or "waiting")
         for index, line in enumerate(render_content(pill, context)):
             styled = StyledLine(line.text, role, line.key) if index == 0 else line
             yield from _wrap_line(styled, context.columns)
@@ -160,7 +162,7 @@ def render_ar_single_widget(widget: str, data: dict[str, Any], context) -> Itera
             status = _format_label(entry["status"])
             detail = f" · {entry['detail']}" if entry.get("detail") else ""
             yield from _wrap_line(
-                StyledLine(f"{entry['stage']} · {status}{detail}", _disposition_style(entry["status"])),
+                StyledLine(f"{said_words(entry['stage'])} · {status}{detail}", _disposition_style(entry["status"])),
                 context.columns,
             )
     elif widget == "critic-review":

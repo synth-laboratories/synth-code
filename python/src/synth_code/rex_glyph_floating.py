@@ -1,15 +1,15 @@
-"""Glyph floating-panel controller and plain-text fallback cards over Rex API 37.
+"""Glyph floating-panel controller and plain-text fallback cards over Rex.
 
 Builds comparison and pending-question floating panels on top of ``rex_layers`` and
 ``rex_client_ops`` with:
 - immutable evidence identities (never keyed by row index or screen coordinates),
 - deterministic plain-text fallback cards (with mismatched-seed warnings and
   regressed-case retention),
-- idempotent, non-focus-stealing native floating layers on Rex API >= 37,
+- idempotent, non-focus-stealing native floating layers where the server lists their methods,
 - job-preserving dismiss/reopen via ``session.detach_block`` / ``session.move_block`` /
   ``session.float_block``,
 - strict label resolution via ``target.resolve``,
-- clean API < 37 plain-text fallback when native floating layers are unavailable.
+- a plain-text card where the server lists no floating layers.
 """
 
 from __future__ import annotations
@@ -605,7 +605,7 @@ def _render_generic_fallback_text(evidence: EvidenceIdentity, label: str, reason
 
 @dataclass(frozen=True, slots=True)
 class GlyphPanelHandle:
-    """Handle describing a native floating Glyph panel or an API < 37 plain-text fallback."""
+    """Handle describing a native floating Glyph panel or its plain-text card."""
 
     session_id: str
     evidence: EvidenceIdentity
@@ -711,7 +711,7 @@ class GlyphPanelReopenResult:
 
 
 class GlyphFloatingPanelController:
-    """Shared comparison & question floating-panel controller on Rex API 37."""
+    """Shared comparison & question floating-panel controller on Rex."""
 
     def __init__(
         self,
@@ -796,7 +796,7 @@ class GlyphFloatingPanelController:
         card: ComparisonCard | QuestionCard | None = None,
         check_capability: bool = True,
     ) -> GlyphPanelHandle:
-        """Open a floating Glyph panel without stealing focus, or return plain-text fallback on API < 37."""
+        """Open a floating Glyph panel without stealing focus, or return its plain-text card where the server has no layers."""
         if not isinstance(evidence, EvidenceIdentity):
             raise RexLayerValidationError(
                 "invalid_evidence",
@@ -863,7 +863,7 @@ class GlyphFloatingPanelController:
                     attempts=0,
                     fallback_text=fallback_text,
                     fallback_reason=exc.detail,
-                    api_revision=exc.api_revision,
+                    api_revision=exc.version.api_revision,
                 )
 
         opened = self.layer_client.open_floating_layer(
@@ -1101,6 +1101,7 @@ class GlyphFloatingPanelController:
         reply = close_block_undoable(
             session_id,
             block_id,
+            undo=self.layer_client.schema().undo_close_field,
             undoable_for_secs=undoable_for_secs,
             keep_last=keep_last,
             server=self._server,

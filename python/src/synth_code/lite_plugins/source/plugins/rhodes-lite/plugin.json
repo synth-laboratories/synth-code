@@ -1,0 +1,21 @@
+{
+  "id": "rhodes-lite",
+  "name": "Rhodes Lite",
+  "group": "Research",
+  "version": "0.0.7",
+  "command": "/rhodes",
+  "cli": [
+    "synth-research",
+    "rhodes"
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "args": [
+      "rhodes",
+      "mcp"
+    ]
+  },
+  "requires": [],
+  "network": true,
+  "inference": ["synth", "codex"]
+}

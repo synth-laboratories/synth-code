@@ -94,6 +94,7 @@ _AR_SINGLE_BASE = record(
     ("cursor", "lifecycle", "stage", "hypothesis", "incumbent", "next_decision"),
     cursor=_SEQ,
     lifecycle=_optional(text(32)),
+    heard_at=_optional(text(32)),
     stage=_optional(text(64)),
     hypothesis=_optional(text(_REASON_CHARS_MAX)),
     plan_status=_optional(text(64)),
@@ -105,6 +106,7 @@ _AR_SINGLE_BASE = record(
     consult_escalations=_optional(_SEQ),
     consult_notes=_optional(sequence(text(160), _FEEDBACK_ROWS_MAX)),
     held_out=_HELD_OUT,
+    rows_not_shown=_SEQ,
 )
 
 _BLOCKED_ITEM = record(
@@ -200,9 +202,19 @@ _AR_SWARM_BASE = record(
     ("cursor", "lifecycle", "shared_incumbent"),
     cursor=_SEQ,
     lifecycle=_optional(text(32)),
+    heard_at=_optional(text(32)),
     shared_incumbent=_CANDIDATE,
+    next_decision=_optional(text(_REASON_CHARS_MAX)),
+    controls=_optional(
+        record(
+            ("pack", "verbs"),
+            pack=text(64),
+            verbs=sequence({"enum": ["pause", "resume", "cancel"]}, 3),
+        )
+    ),
     spend=_SWARM_SPEND,
     held_out=_HELD_OUT,
+    rows_not_shown=_SEQ,
     source_id=_optional(text(128)),
     content_sha256=_optional(text(96)),
 )
@@ -279,6 +291,51 @@ _CHECKPOINT_PROMOTION = record(
 )
 
 
+_LANE_STATE = {"enum": ["working", "settled", "failed", "cancelled", "disqualified", "stale"]}
+
+_LANE_ATTEMPT = record(
+    ("slot", "state", "source_event_seq"),
+    slot=text(95),
+    state=_LANE_STATE,
+    score=NUMBER,
+    change=_optional(text(_REASON_CHARS_MAX)),
+    failure=_optional(text(_REASON_CHARS_MAX)),
+    source_event_seq=_SEQ,
+)
+
+_SWARM_LANE = record(
+    ("worker", "state", "slot", "step", "leads", "attempts"),
+    worker=text(95),
+    state=_LANE_STATE,
+    slot=text(95),
+    step=_SEQ,
+    activity=_optional(text(160)),
+    model=_optional(text(95)),
+    best_score=NUMBER,
+    best_candidate=_optional(text(95)),
+    leads={"type": "boolean"},
+    failure=_optional(text(_REASON_CHARS_MAX)),
+    cost_usd=NUMBER,
+    cost_unreported=_optional(_SEQ),
+    attempts=sequence(_LANE_ATTEMPT, _METERS_MAX),
+)
+
+_SWARM_CONFLICT = record(
+    ("id", "candidate", "workers", "verdict", "reason", "outcome", "source_event_seq"),
+    id=text(64),
+    candidate=text(95),
+    workers=sequence(text(95), _BOARD_ITEMS_MAX),
+    score=NUMBER,
+    scores=sequence(NUMBER, 4),
+    leader=_optional(text(95)),
+    leader_score=NUMBER,
+    verdict={"enum": ["accept", "reject", "rerun"]},
+    reason=text(_REASON_CHARS_MAX),
+    reviewer=_optional(text(95)),
+    outcome={"enum": ["promoted", "not_promoted"]},
+    source_event_seq=_SEQ,
+)
+
 _SWARM_FRONTIER = record(
     ("id",),
     id=text(95),
@@ -328,6 +385,8 @@ AR_CATALOG = SchemaCatalog(
         "ar-swarm-usage": _ATTEMPT_USAGE,
         "ar-swarm-checkpoint-cancellation": _CHECKPOINT_CANCELLATION,
         "ar-swarm-checkpoint-promotion": _CHECKPOINT_PROMOTION,
+        "ar-swarm-lane": _SWARM_LANE,
+        "ar-swarm-conflict": _SWARM_CONFLICT,
         "ar-swarm-frontier": _SWARM_FRONTIER,
         "ar-swarm-report": _SWARM_REPORT,
         "ar-swarm-provider": _SWARM_PROVIDER,
@@ -345,6 +404,8 @@ _AR_SWARM_LIST_FIELDS = {
     "awaiting_researcher": ("ar-swarm-awaiting", _BOARD_ITEMS_MAX),
     "meters": ("ar-meter", _METERS_MAX),
     "workers": ("ar-swarm-worker", _BOARD_ITEMS_MAX),
+    "lanes": ("ar-swarm-lane", _BOARD_ITEMS_MAX),
+    "conflicts": ("ar-swarm-conflict", _BOARD_ITEMS_MAX),
     "checkpoint_cancellations": ("ar-swarm-checkpoint-cancellation", _BOARD_ITEMS_MAX),
     "checkpoint_promotions": ("ar-swarm-checkpoint-promotion", _BOARD_ITEMS_MAX),
     "frontier": ("ar-swarm-frontier", _BOARD_ITEMS_MAX),

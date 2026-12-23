@@ -16,6 +16,16 @@ RUNTIME_NAME = "synth-code-runtime"
 MANIFEST_NAME = "manifest.json"
 
 
+_WORDS = {
+    "package_metadata_missing": "The installed Synth Code package is incomplete",
+    "native_runtime_missing": "The Synth Code runtime is missing",
+    "native_manifest_missing": "The record of the Synth Code runtime is missing",
+    "native_manifest_invalid": "The record of the Synth Code runtime is damaged",
+    "native_version_mismatch": "The Synth Code runtime is from another version",
+    "native_runtime_tampered": "The Synth Code runtime is not the one that was installed",
+}
+
+
 class NativeRuntimeRefused(RuntimeError):
     """The runtime bytes cannot be trusted as the ones this package shipped."""
 
@@ -26,6 +36,11 @@ class NativeRuntimeRefused(RuntimeError):
         self.actual = actual
         detail = f" (expected {expected}, found {actual})" if expected or actual else ""
         super().__init__(f"{code}: {path}{detail}")
+
+    def payload(self) -> dict[str, str]:
+        """The command line's refusal: `cause` keeps the code, `detail` is for a person."""
+        return {"code": "native_runtime_refused", "service": "synth-code-runtime", "stage": "cli", "cause": str(self),
+                "detail": f"{_WORDS[self.code]}: {self.path}", "hint": "Install Synth Code again"}
 
 
 @dataclass(frozen=True)
