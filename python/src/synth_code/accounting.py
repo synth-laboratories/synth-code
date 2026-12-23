@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 __all__ = [
     "AccountingField",
@@ -18,6 +19,7 @@ __all__ = [
     "AccountingInvalid",
     "AccountingName",
     "UnreportedReason",
+    "cut_without_count",
     "from_envelope",
     "from_receipt",
     "receipt_accounting",
@@ -148,3 +150,12 @@ def from_receipt(receipt: Mapping[str, object], name: AccountingName) -> Account
         raise
     except ValueError as error:
         raise AccountingInvalid(name, str(error)) from error
+
+
+def cut_without_count(finished: Mapping[str, Any]) -> bool:
+    """Whether a turn ended before its answer did, and nobody reported what that answer used."""
+    if (finished.get("outcome") or {}).get("kind") not in ("cancelled", "failed"):
+        return False
+    before = finished.get("completed_step_usage") or {}
+    counted = finished.get("usage") is not None or finished.get("usage_ref") is not None
+    return not counted and before.get("failed_attempt_usage") != "retained_in_completed_steps"

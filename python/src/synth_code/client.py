@@ -441,7 +441,7 @@ class Client:
             # The upsert carries the canonical display row, including its original anchor.
             block = self._hydrate_block(block, resolved)
             event = {**event, "history_change": {**change, "upsert": block}}
-        if event["kind"] not in {"message.completed", "reasoning.summary"}:
+        if event["kind"] not in {"message.completed", "reasoning.summary", "history.carried"}:
             return event
         payload = event["payload"]
         if payload.get("text_ref") is None or isinstance(payload.get("text"), str):

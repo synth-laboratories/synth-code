@@ -73,7 +73,7 @@ def _places(group: Group, listed: str, rare: str = "") -> dict[str, Place]:
 
 # The order here is the order on screen.
 PLACES: Mapping[str, Place] = {
-    **_places(Group.SESSION, "status context usage new resume compact memory help exit",
+    **_places(Group.SESSION, "status context usage new resume fork compact memory help exit",
               "back trace steer cancel failed rerun withdraw checkpoint version"),
     **_places(Group.AGENTS, "subagents sideagents manager", "agents ask angel sidebar"),
     **_places(Group.MODEL, "model permissions approvals login", "approve deny later yolo service-tier providers keys settings-apply profile"),

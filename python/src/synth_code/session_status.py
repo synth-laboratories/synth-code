@@ -36,6 +36,8 @@ class ContextFill:
 
     tokens: int | None
     window: int | None
+    # How the answer after this reading ended, when nobody reported what it used.
+    unreported: str | None = None
 
     @property
     def over(self) -> bool:
@@ -43,6 +45,15 @@ class ContextFill:
 
     @property
     def label(self) -> str:
+        if self.unreported is None:
+            return self._reading
+        answer = "last answer" if self.unreported == "completed" else "cut answer"
+        if self.tokens is None:
+            return f"–  Not reported for the {answer}"
+        return f"{self._reading} · before the {answer}, which has no count"
+
+    @property
+    def _reading(self) -> str:
         if self.tokens is None:
             return "–  Not measured yet"
         if self.window is None:
@@ -59,9 +70,12 @@ def context_window(model: str | None) -> int | None:
 
 
 def fill_of(view: Mapping, model: str | None) -> ContextFill:
-    report = (view.get("context_usage") or {}).get("last_report") or {}
-    tokens = report.get("input_tokens")
-    return ContextFill(tokens if type(tokens) is int and tokens >= 0 else None, context_window(model))
+    usage = view.get("context_usage") or {}
+    tokens = (usage.get("last_report") or {}).get("input_tokens")
+    uncounted = usage.get("unreported")
+    return ContextFill(
+        tokens if type(tokens) is int and tokens >= 0 else None, context_window(model),
+        None if uncounted is None else uncounted["outcome"] or "completed")
 
 
 def _count(number: int, one: str, many: str = "") -> str:

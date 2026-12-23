@@ -4,7 +4,7 @@ import AppKit
 enum NotebookCommand: Equatable {
   case zoom, fold, indent, outdent, merge, moveBelow(blockID: String), copyMarkdown, delete
   case question, analyst, reviewer, followLinks, backlinks, complete, paste
-  case rename, search, reload, recover(String), drop(String), undo, redo
+  case rename, deletePage, restorePage(String), search, reload, recover(String), drop(String), undo, redo
 
   /// The command works on the project, so the open text is saved before it.
   var needsSavedText: Bool {
@@ -89,11 +89,16 @@ extension NotebookWorkspace {
     }
     var last: [NotebookMenuEntry] = [
       .init(title: "Rename page", action: .run(.rename), isEnabled: page),
+      .init(title: "Delete page", action: .run(.deletePage), isEnabled: page),
       .init(title: "Search notes", action: .run(.search), key: "f"),
       .init(title: "Reload page", action: .run(.reload), isEnabled: settled),
       .init(title: "Undo edit", action: .run(.undo), isEnabled: settled && steps.last(.undo, on: state.pageID) != nil, key: "z"),
       .init(title: "Redo edit", action: .run(.redo), isEnabled: settled && steps.last(.redo, on: state.pageID) != nil, key: "z", modifiers: [.command, .shift]),
     ]
+    let deleted = restorablePages.map {
+      NotebookMenuEntry(title: NotebookDay.shown($0.title, .short), action: .run(.restorePage($0.id)), isEnabled: settled)
+    }
+    if !deleted.isEmpty { last.append(.init(title: "Restore page", action: .choose(deleted))) }
     let kept = state.putAside.map { text in
       NotebookMenuEntry(title: text.shown, action: .choose([
         .init(title: "Put back", action: .run(.recover(text.text)), isEnabled: settled, key: ""),
@@ -183,6 +188,8 @@ extension NotebookWorkspace {
     case .complete: completeReference()
     case .paste: _ = pasteOutlineFromPasteboard(NSPasteboard.general, forceOutline: true)
     case .rename: renamePage()
+    case .deletePage: confirmDeletePage()
+    case .restorePage(let page): restorePage(page)
     case .search: promptSearch()
     case .reload: reloadIfClean()
     case .recover(let text): recoverDraft(text)

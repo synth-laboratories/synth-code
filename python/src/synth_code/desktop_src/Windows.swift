@@ -339,14 +339,18 @@ final class ReplyEditor: NSTextView {
 
   /// A picture means nothing in another app: a selection with a formula is copied as text only.
   override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
-    selected?.containsAttachments == true ? [.string] : super.writablePasteboardTypes
+    let types = selected?.containsAttachments == true ? [.string] : super.writablePasteboardTypes
+    return selected == nil ? types : types + [Self.dragType]
   }
 
+  /// Marks words of the conversation, for a page of the notebook that they are dragged to.
+  static let dragType = NSPasteboard.PasteboardType("ai.usesynth.code.conversation-text")
+
   override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-    guard type == .string, let selected, selected.containsAttachments else {
+    guard let selected, type == Self.dragType || type == .string && selected.containsAttachments else {
       return super.writeSelection(to: pasteboard, type: type)
     }
-    return pasteboard.setString(FormulaText.source(of: selected), forType: .string)
+    return pasteboard.setString(FormulaText.source(of: selected), forType: type)
   }
 }
 

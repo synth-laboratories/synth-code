@@ -1,12 +1,15 @@
 # Changelog
 
-**Build** `0.0.8.dev2`
+**Build** `0.0.8.dev3`
 
 ## 0.0.8 (in development)
 
 ### Security
 
-- An agent's commands and direct file reads could open a notebook's own store, also when the notebook was not shared with the agent, and also in another project. They no longer can. One case remains on Linux: a command can still open the store of a notebook outside the open project.
+- An agent's commands, direct file reads and monitor probes could open a notebook's own store, also when the notebook was not shared with the agent. Commands and direct file reads could also open the store of another project, and the folder where Synth Code keeps your notebook threads and access records.
+  - Direct file reads, monitor probes and, on macOS, commands no longer can.
+  - On Linux a command no longer opens your notebook threads and access records, nor the store of a notebook in the open project or in a folder above it, of one that Synth Code has on record (a project opened in Synth Code, a notebook in the notebook library, one connected to a session or shared with an agent), or of one whose folder the command names. One case remains: a command can still open the store of any other notebook outside the open project, for example when it searches a folder that contains the notebook's folder.
+- MCP servers that you add yourself are programs of your own choice. This protection does not cover them: such a server can read your notebooks, also with its sandbox on, which limits what it changes and closes sign-in files.
 
 ### Mac app
 
@@ -23,10 +26,18 @@
 - The inspector in Split is open again after a restart if it was open before.
 - Disconnect says when the notebook of another session cannot be read, and keeps the connection for that session.
 - An agent works from the notebook lines that were sent to it and does not look for them in the folder.
+- Delete a page from More, and restore it from there. Agents lose access to a deleted page, and restoring it does not give the access back.
+- An agent can no longer read a line that you deleted, also not in the version that you shared.
+- Drag selected text from an answer onto a page to add it as a line where you drop it.
+- A counterexample pinned from the Proof page is stored as evidence against the claim. Earlier versions stored it as supporting evidence. "Update pin" on its check corrects an earlier pin.
+- After a change of a claim's words, assumptions, scope, quantifiers or definitions, an earlier review shows "Correspondence: stale" instead of "agrees". A change elsewhere in the notebook no longer asks for a new check.
 
 ### Terminal
 
 - The footer names the account that pays, also before its limits were read.
+- `synth-code --resume <thread>` opens that thread, also when nothing is running yet. When this folder has no such thread it says so. It no longer opens the main conversation instead.
+- `/fork` goes on from the conversation with the agent in a new thread. The new thread has the questions and answers so far, and the original stays as it is.
+- An answer that was cut off says that its usage was not reported. Status, context and the Mac app no longer show the count of the answer before it as its own.
 
 ## 0.0.7 (2026-12-22)
 

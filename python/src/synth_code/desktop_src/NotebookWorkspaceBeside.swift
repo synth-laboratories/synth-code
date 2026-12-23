@@ -62,6 +62,7 @@ final class NotebookBesidePane: NSView {
     page = NotebookWorkspace(agents: NSView(), defaults: kept)
     super.init(frame: .zero)
     page.host = host
+    page.registerDrops()
     page.heading.font = .systemFont(ofSize: 14, weight: .semibold)
     page.tableScroll.isWhole = true
     for view in [page, closeButton, openButton] as [NSView] { addSubview(view) }

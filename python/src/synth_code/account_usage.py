@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .account_summary import local_time_text, parse_instant
+from .accounting import cut_without_count
 from .chatgpt_usage import UsageReadFault
 from .labels import code_label
 from .model_ui.rate_limits import AccountUsageSummary, RateLimitTracker
@@ -221,11 +222,13 @@ def last_turn_price(events: Sequence[Mapping[str, Any]], role: str) -> str | Non
     A turn on a ChatGPT subscription carries no price. For a provider without an account here the
     amount is not in the journal, so the label says that. None means nothing to add: no finished turn,
     its start is not in EVENTS, or it ran on Synth, where only the account's own row (`_price_label`)
-    knows whether the allowance covers it.
+    knows whether the allowance covers it. An answer that was cut off has no count, and that is said.
     """
     for event in reversed(events):
         if event["kind"] != "turn.finished" or event["payload"].get("role") != role:
             continue
+        if cut_without_count(event["payload"]):
+            return "Usage of the cut answer not reported"
         turn = event.get("turn")
         for start in events:
             row = start["payload"]

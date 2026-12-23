@@ -4,7 +4,7 @@ use crate::turn_actor::JobPhase;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -249,6 +249,20 @@ pub(crate) fn configure_with_initial_models(
     expected_revision: Option<&str>,
     initial_side_models: &[SideModelBinding],
 ) -> Result<ConfigureReceipt> {
+    let tx = db.transaction()?;
+    let receipt = configure_in(&tx, run, profile, expected_revision, initial_side_models)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+/// As [`configure_with_initial_models`], in a transaction that the caller commits.
+pub(crate) fn configure_in(
+    tx: &Transaction<'_>,
+    run: &str,
+    profile: Profile,
+    expected_revision: Option<&str>,
+    initial_side_models: &[SideModelBinding],
+) -> Result<ConfigureReceipt> {
     ensure!(
         profile.protocol == 1,
         DomainRefusalCode::InvalidProfile.limit(
@@ -319,7 +333,6 @@ pub(crate) fn configure_with_initial_models(
     )?;
     let config = serde_json::to_string(&profile)?;
     let revision = format!("{:x}", Sha256::digest(config.as_bytes()));
-    let tx = db.transaction()?;
     let prev = tx
         .query_row(
             "SELECT rev FROM profiles WHERE run=? ORDER BY seq DESC LIMIT 1",
@@ -345,7 +358,7 @@ pub(crate) fn configure_with_initial_models(
     let scope = ConfigScope::Run { run };
     let old_profile = prev
         .as_deref()
-        .map(|rev| load_revision(&tx, run, rev))
+        .map(|rev| load_revision(tx, run, rev))
         .transpose()?;
     let previous = prev
         .as_deref()
@@ -385,7 +398,7 @@ pub(crate) fn configure_with_initial_models(
             r.get(0)
         })?;
         let cursor = rule_paused(
-            &tx,
+            tx,
             run,
             source,
             "panel.changed",
@@ -393,7 +406,7 @@ pub(crate) fn configure_with_initial_models(
             json!({"revision": revision, "cause": "self_trigger", "rule": "panel.changed"}),
         )?;
         config_changed(
-            &tx,
+            tx,
             run,
             Some(cursor),
             scope,
@@ -423,7 +436,7 @@ pub(crate) fn configure_with_initial_models(
             DomainRefusalCode::ProfileBoundaryBusy.limit(Some(run), "active_jobs_eq", 0, active)
         );
         let seq = config_changed(
-            &tx,
+            tx,
             run,
             None,
             scope,
@@ -431,9 +444,9 @@ pub(crate) fn configure_with_initial_models(
             previous,
             Some(candidate),
         )?;
-        let subagents_ended = crate::delegation::waiting_wake(&tx, run)?;
+        let subagents_ended = crate::delegation::waiting_wake(tx, run)?;
         crate::composition::install(
-            &tx,
+            tx,
             run,
             &revision,
             seq,
@@ -443,14 +456,13 @@ pub(crate) fn configure_with_initial_models(
             "INSERT INTO profiles VALUES(?,?,?,?)",
             params![run, seq, revision, config],
         )?;
-        crate::wakes::policy::configure_agents(&tx, run, &profile)?;
+        crate::wakes::policy::configure_agents(tx, run, &profile)?;
         if let Some(after_pause_of) = subagents_ended {
-            crate::delegation::wake_under_profile(&tx, run, seq, after_pause_of.as_deref())?;
+            crate::delegation::wake_under_profile(tx, run, seq, after_pause_of.as_deref())?;
         }
-        crate::models::apply_initial_side_models(&tx, run, profile.side, initial_side_models)?;
+        crate::models::apply_initial_side_models(tx, run, profile.side, initial_side_models)?;
         seq
     };
-    tx.commit()?;
     Ok(ConfigureReceipt {
         revision,
         active: profile.wake != "panel.changed",

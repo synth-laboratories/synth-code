@@ -423,6 +423,8 @@ mod provider_pause;
 mod notice_pause;
 #[path = "routing_tests/shared_conversation.rs"]
 mod shared_conversation;
+#[path = "routing_tests/forked_run.rs"]
+mod forked_run;
 #[path = "routing_tests/subagent_endings.rs"]
 mod subagent_endings;
 #[cfg(not(feature = "public-edition"))]

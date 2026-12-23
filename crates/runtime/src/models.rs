@@ -399,6 +399,19 @@ pub(crate) fn write_selection(
     Ok(seq)
 }
 
+/// Give the new run `into` the models, efforts and tiers a person chose in `source`.
+pub(crate) fn copy_choices(tx: &rusqlite::Transaction<'_>, source: &str, into: &str) -> Result<()> {
+    for sql in [
+        "INSERT OR REPLACE INTO role_providers SELECT ?2,role,provider FROM role_providers WHERE run=?1",
+        "INSERT OR REPLACE INTO model_overrides SELECT ?2,role,provider,model FROM model_overrides WHERE run=?1",
+        "INSERT OR REPLACE INTO model_efforts SELECT ?2,role,provider,effort FROM model_efforts WHERE run=?1",
+        "INSERT OR REPLACE INTO model_service_tiers SELECT ?2,role,provider,model,tier FROM model_service_tiers WHERE run=?1",
+    ] {
+        tx.execute(sql, params![source, into])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_initial_side_models(
     tx: &rusqlite::Transaction<'_>,
     run: &str,

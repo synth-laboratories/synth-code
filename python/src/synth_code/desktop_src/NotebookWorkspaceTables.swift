@@ -361,15 +361,16 @@ extension NotebookWorkspace {
     proposedRow row: Int,
     proposedDropOperation dropOperation: NSTableView.DropOperation
   ) -> NSDragOperation {
-    guard tableView === table, matches == nil, !busy, draftConflict == nil,
-      planDrop(draggedBlocks(info.draggingPasteboard), targetRow: row, dropOperation: dropOperation) != nil
+    let answer = droppedAnswer(info.draggingPasteboard) != nil
+    guard tableView === table, matches == nil, !busy, draftConflict == nil, response != nil,
+      answer || planDrop(draggedBlocks(info.draggingPasteboard), targetRow: row, dropOperation: dropOperation) != nil
     else { return [] }
     if dropOperation == .on, visibleBlocks.indices.contains(row) {
       tableView.setDropRow(row, dropOperation: .on)
     } else {
       tableView.setDropRow(min(row, visibleBlocks.count), dropOperation: .above)
     }
-    return .move
+    return answer ? .copy : .move
   }
 
   func tableView(
@@ -379,6 +380,7 @@ extension NotebookWorkspace {
     dropOperation: NSTableView.DropOperation
   ) -> Bool {
     guard tableView === table, matches == nil, !busy, draftConflict == nil else { return false }
+    if let answer = droppedAnswer(info.draggingPasteboard) { return dropAnswer(answer, row: row, dropOperation) }
     return dropBlocks(draggedBlocks(info.draggingPasteboard), toRow: row, dropOperation: dropOperation)
   }
 

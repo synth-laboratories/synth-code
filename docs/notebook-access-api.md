@@ -68,7 +68,8 @@ Every call includes agent_id and grant_id from the trusted session.
 | `agent/propose`, `agent/capture`, `agent/attach`, `agent/complete` | target, event_id, revision, text, optional evidence (list of authorized anchors) |
 
 Read access covers current content and the precise project revision at grant
-creation. The agent receives only the block text, ID and revision. Search and
+creation. A block that its owner deleted can no longer be read, at any
+revision; undo brings it back. The agent receives only the block text, ID and revision. Search and
 backlinks filter to granted block IDs before returning results. Page titles,
 adjacent blocks and resolved embedded content require independent authority.
 Evidence requires explicit access to the evidence revision, associated blocks,

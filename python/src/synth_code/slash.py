@@ -562,6 +562,14 @@ def _new_run(command: Command, client: Client) -> OpenRun:
     return OpenRun(RunOpening.NEW, command.rest or ("run-" + uuid4().hex[:RUN_SUFFIX_HEX]))
 
 
+def _fork(command: Command, client: Client) -> OpenRun:
+    """`/fork`: go on from this conversation in a new run. A thread of the app forks into one the app can open."""
+    if command.rest:
+        return OpenRun(RunOpening.FORK, command.rest)
+    named = f"code-{uuid4()}" if client.run.startswith("code-") else "run-" + uuid4().hex[:RUN_SUFFIX_HEX]
+    return OpenRun(RunOpening.FORK, named)
+
+
 def _pauses(client: Client) -> list[str]:
     """The paused providers that `/resume` lets go on; a viewer cannot."""
     if client.viewer is not None:
@@ -986,6 +994,7 @@ _COMMANDS = (
     _Spec("notify", "off|bell|osc9", "Alert when a turn ends or an approval waits", handler=notify_handler),
     _Spec("new", "[RUN]", "Start a new run", ("clear",), destructive=True, handler=_new_run),
     _Spec("resume", "[RUN]", "Open an earlier run", handler=_resume),
+    _Spec("fork", "[RUN]", "Go on from here in a new run; this one stays as it is", destructive=True, handler=_fork),
     _Spec("trace", "", "Every recorded event of this run", handler=_view(View.TRACE)),
     _Spec("back", "", "Back to the conversation", handler=_view(View.BACK)),
     _Spec("diff", "[EFFECT]", "Review a pending edit", handler=_diff_overlay),

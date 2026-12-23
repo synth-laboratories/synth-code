@@ -152,14 +152,23 @@ compiled modules, not from Lean's messages.
   bytes as UTF-8 after verifying the original digest.
 - `review` records a separate human judgment against the check and retains past reviews.
 - `pin` with `receipt_id` and `author` promotes checked evidence against the
-  unchanged claim revision and source digests. Its run identity references the
-  check receipt. Repeated promotion of the same receipt returns the same pin.
+  unchanged claim and source digests. A change elsewhere in the notebook does not
+  matter. Its run identity references the check receipt. Repeated promotion of the
+  same receipt returns the same pin.
+- The pin's relation follows the declaration's role on the claim: a linked
+  counterexample is `contrary`, every other role is `supporting`. The receipt shows it
+  as `evidence_relation`. After a change of role, `pin` appends a corrected revision.
+- `claim_changed` says that the claim's words, assumptions, scope, quantifiers or
+  definitions differ from those at the check.
 
 ```json
 {"action":"review","params":{"receipt_id":"returned-receipt-id","author":"Researcher","correspondence":"uncertain","rationale":"Check covers two reports. Need the continuous valuation domain."}}
 ```
 
-Correspondence states are agrees, disagrees and uncertain. Question resolution
+Correspondence states are agrees, disagrees and uncertain. The summary shows `stale`
+when the claim changed after the judgment, and keeps the judgment beside it. A receipt
+from before 0.0.8 records no claim identity: any change of its notebook makes its review
+stale. Question resolution
 is independent. Propose assumption changes through the ordinary reviewed
 source or block edit mechanism.
 

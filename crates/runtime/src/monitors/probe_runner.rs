@@ -228,8 +228,10 @@ pub(crate) fn run_probe(
         .map(|program| probe_macos_python::resolve_python_shim(program, config))
         .transpose()
         .map_err(fail)?;
+    let closed = config.run_within_pass(config.timeout, |limit| closed_folders(&workspace_real, limit)).map_err(fail)?;
     let mut cmd = build_sandboxed_command(
         &workspace_real,
+        &closed,
         rel_cwd.as_deref(),
         &ephemeral,
         &argv,
@@ -244,6 +246,22 @@ pub(crate) fn run_probe(
         })
         .map_err(fail)?;
     parse_probe_output(&stdout, observed_at_ms)
+}
+
+/// The folders of WORKSPACE that hold a person's notebooks. macOS closes stores by name, so only
+/// the owner's folders are listed there.
+fn closed_folders(workspace: &Path, limit: Duration) -> Result<Vec<PathBuf>, ProbeObservationError> {
+    let mut closed = crate::notebook_privacy::owner_folders();
+    closed.retain(|folder| folder.starts_with(workspace));
+    #[cfg(target_os = "linux")]
+    closed.extend(crate::notebook_privacy::stores_in(workspace, Instant::now() + limit).map_err(|error| {
+        ProbeObservationError::ProbeSpawnFailed {
+            cause: sanitize_line(&format!("notebook_stores_not_searched: {error}")),
+        }
+    })?);
+    #[cfg(not(target_os = "linux"))]
+    let _ = limit;
+    Ok(closed)
 }
 
 fn canonical_workspace(workspace: &Path) -> Result<PathBuf, ProbeObservationError> {
@@ -281,7 +299,7 @@ fn normalize_workspace_rel(
             Component::CurDir => {}
             Component::Normal(part) => {
                 let text = part.to_str().ok_or_else(escape)?;
-                if text.is_empty() || text.contains('\0') {
+                if text.is_empty() || text.contains('\0') || crate::notebook_privacy::is_store(part) {
                     return Err(escape());
                 }
                 parts.push(text.to_owned());

@@ -1452,6 +1452,13 @@ def send_terminal_manager(local, arguments):
     return _submit_native_manager(local.client, owner, targets, target, arguments, direct=True)
 
 
+def _core_last_usage(owner):
+    """The last turn's own count: none for an answer that was cut off, and never the count of the one before it."""
+    usage = owner.get("context_usage") or {}
+    report = {} if usage.get("unreported") else usage.get("last_report") or {}
+    return {key: report[key] for key in ("input_tokens", "output_tokens") if key in report}
+
+
 def _manager_last_usage(events):
     """Token totals belong to a role. They are never a provider charge."""
     for event in reversed(events):
@@ -1749,7 +1756,6 @@ def _desktop_thread(local, action, args):
     from .desktop_jobs import desktop_local_jobs, desktop_pack_runs
     from .picker_bridge import desktop_thread_picker_payload
 
-    report = (owner.get("context_usage") or {}).get("last_report") or {}
     delegation = {}
     progress = agent_progress(local, head.epoch, owner, events, reservations or ())
     agents = _desktop_agents(client, owner, roster_events, targets, delegation, progress) + _desktop_swarms(events)
@@ -1762,7 +1768,7 @@ def _desktop_thread(local, action, args):
             "manager_last_usage": _manager_last_usage(events),
             "last_price": last_turn_price(events, "core"),
             "manager_last_price": last_turn_price(events, "manager"),
-            "last_usage": {key: report[key] for key in ("input_tokens", "output_tokens") if key in report},
+            "last_usage": _core_last_usage(owner),
             "side_models": {role: target.get("model", "") for role, target in targets.items()},
             "agents": agents, "agents_reading": totals_partial(local), "local_jobs": local_jobs, **delegation,
             **automation_thread_payload(local),

@@ -120,7 +120,7 @@ pub(crate) fn append_explicit(
     crate::composition::fire(tx, run, kind, seq, raw)?;
     Ok(seq)
 }
-fn validate_run_id(run: &str) -> Result<()> {
+pub(crate) fn validate_run_id(run: &str) -> Result<()> {
     let run_bytes = run.len();
     let code = DomainRefusalCode::InvalidRun;
     ensure!(
@@ -180,6 +180,7 @@ pub(crate) fn validate_run_policy(db: &Connection, request: &Request) -> Result<
             | Command::Events { .. }
             | Command::Acknowledge { .. }
             | Command::Start
+            | Command::Fork { .. }
             | Command::Snapshot { .. }
             | Command::OwnerView { .. }
             | Command::MonitorControlStatus { .. }
@@ -562,6 +563,9 @@ pub(crate) fn apply_writer_with_checked_denial(
         Command::Viewer { id, digest, revoke } => {
             return crate::stream::viewer(db, run, &id, &digest, revoke);
         }
+        Command::Fork { into } => {
+            return CommandReply::encoded(&crate::turn_conversation::forked::fork(db, run, &into)?);
+        }
         Command::Resume => return Ok(CommandReply::from(crate::advice::resume(db, run)?)),
         Command::Acknowledge { notice } => {
             return Ok(CommandReply::from(crate::advice::acknowledge(
@@ -677,6 +681,7 @@ pub(crate) fn apply_writer_with_checked_denial(
         Command::Watch { .. }
         | Command::Viewer { .. }
         | Command::Resume
+        | Command::Fork { .. }
         | Command::Acknowledge { .. }
         | Command::Events { .. }
         | Command::Checkpoint { .. }

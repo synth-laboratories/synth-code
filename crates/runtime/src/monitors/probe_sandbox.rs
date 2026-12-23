@@ -45,6 +45,8 @@ const MAC_SEATBELT_PROFILE: &str = r#"(version 1)
   (literal "/dev/zero"))
 (allow file-read-metadata)
 (allow file-write-data (literal "/dev/null"))
+(deny file-read* (regex #"/([.][sS][yY][nN][tT][hH]-[nN][oO][tT][eE][bB][oO][oO][kK]|[.][sS][yY][nN][tT][hH]-[eE][vV][iI][dD][eE][nN][cC][eE])/"))
+(deny file-read-data file-read-xattr file-write* (regex #"/([.][sS][yY][nN][tT][hH]-[nN][oO][tT][eE][bB][oO][oO][kK]|[.][sS][yY][nN][tT][hH]-[eE][vV][iI][dD][eE][nN][cC][eE])(/|$)"))
 "#;
 
 static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +107,7 @@ impl Drop for EphemeralProbeDir {
 #[cfg(target_os = "macos")]
 pub(super) fn build_sandboxed_command(
     workspace_real: &Path,
+    closed: &[PathBuf],
     rel_cwd: Option<&str>,
     ephemeral: &EphemeralProbeDir,
     argv: &[String],
@@ -138,6 +141,12 @@ pub(super) fn build_sandboxed_command(
         profile.push_str(concat!(
             r#"(allow file-read* (subpath (param "python_framework")))"#,
             "\n",
+        ));
+    }
+    for (index, folder) in closed.iter().enumerate() {
+        cmd.arg("-D").arg(param_kv(&format!("closed{index}="), folder));
+        profile.push_str(&format!(
+            "(deny file-read-data file-read-xattr (subpath (param \"closed{index}\")))\n"
         ));
     }
     cmd.args([
@@ -176,6 +185,7 @@ fn param_kv(prefix: &str, path: &Path) -> OsString {
 #[cfg(target_os = "linux")]
 pub(super) fn build_sandboxed_command(
     workspace_real: &Path,
+    closed: &[PathBuf],
     rel_cwd: Option<&str>,
     ephemeral: &EphemeralProbeDir,
     argv: &[String],
@@ -231,6 +241,10 @@ pub(super) fn build_sandboxed_command(
             cmd.args(["--ro-bind", sys_dir, sys_dir]);
         }
     }
+    // After the script, so that no mount opens a notebook again.
+    for folder in closed.iter().filter_map(|folder| folder.strip_prefix(workspace_real).ok()) {
+        cmd.arg("--tmpfs").arg(Path::new("/workspace").join(folder));
+    }
     let inner = inner_argv(argv, resolved_prog, script_op, mounted_script.as_deref())?;
     cmd.args([
         "--chdir",
@@ -271,6 +285,7 @@ pub(super) fn build_sandboxed_command(
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn build_sandboxed_command(
     _workspace_real: &Path,
+    _closed: &[PathBuf],
     _rel_cwd: Option<&str>,
     _ephemeral: &EphemeralProbeDir,
     _argv: &[String],

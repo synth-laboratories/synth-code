@@ -6,7 +6,8 @@ Authority: none here. An agent gets the pages that a person shared, through Agen
 only; a command with ``writes=[]`` runs without a card, so the store cannot depend on an approval.
 
 macOS closes the names everywhere. Bubblewrap binds paths, not names, so Linux closes what
-:func:`synth_code.bubblewrap.hidden` finds in the workspace.
+:func:`synth_code.bubblewrap.hidden` finds in the workspace, and outside it what
+:func:`synth_code.known_notebooks.known_stores` has a record of or the command names.
 """
 
 from __future__ import annotations
@@ -30,14 +31,15 @@ def _named(name: str) -> str:
     return "".join(f"[{ch}{ch.upper()}]" if ch.isalpha() else "[.]" if ch == "." else ch for ch in name)
 
 
-def seatbelt_rules() -> str:
-    """Close every store. Its own name stays visible, so ``ls -la`` and ``git status`` still work.
+def seatbelt_rules(folders: Iterable[str] = ()) -> str:
+    """Close every store, and the folders that the parameters FOLDERS name. Its own name stays visible, so ``ls -la`` and ``git status`` still work.
 
     Place this last: an approved write to the whole project opens no store.
     """
     names = "|".join(map(_named, STORES))
     return (f'(deny file-read* (regex #"/({names})/"))\n'
-            f'(deny file-read-data file-read-xattr file-write* (regex #"/({names})(/|$)"))\n')
+            f'(deny file-read-data file-read-xattr file-write* (regex #"/({names})(/|$)"))\n'
+            + "".join(f'(deny file-read-data file-read-xattr file-write* (subpath (param "{name}")))\n' for name in folders))
 
 
 def bubblewrap_masks(folders: Iterable[Path]) -> list[str]:

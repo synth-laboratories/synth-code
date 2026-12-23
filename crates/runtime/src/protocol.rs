@@ -334,6 +334,10 @@ pub enum Command {
     },
     Describe,
     Start,
+    /// Go on from this run's settled conversation with Core in the new run `into`. This run is unchanged.
+    Fork {
+        into: String,
+    },
     Trace {
         after: u64,
     },

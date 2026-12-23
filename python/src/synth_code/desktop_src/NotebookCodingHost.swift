@@ -244,6 +244,7 @@ final class NotebookCodingHost {
     desktop.acceptDrops(of: NotebookWorkspace.blockDragType) { [weak self] in
       self?.controller.workspace.dropOnChat($0) ?? false
     }
+    controller.workspace.acceptAnswers(of: ReplyEditor.dragType)
     controller.onCodingTreeCommand = { [weak self] action, id in
       self?.handleCodingTreeCommand(action, id: id) ?? false
     }

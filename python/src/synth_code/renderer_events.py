@@ -101,6 +101,8 @@ class EventKind(StrEnum):
     REASONING_SUMMARY = "reasoning.summary"
     ROW_SET_ASIDE = "row.set_aside"
     RUN_FINISHED = "run.finished"
+    RUN_FORKED = "run.forked"
+    HISTORY_CARRIED = "history.carried"
     SIDE_INTERVENTION_UNRESOLVED = "side.intervention.unresolved"
     SIDE_RECOMMENDATION = "side.recommendation"
     SOURCE_FACT = "source.fact"

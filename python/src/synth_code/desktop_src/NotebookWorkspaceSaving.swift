@@ -19,6 +19,8 @@ struct NotebookSaving {
   var again: (() -> Void)? { didSet { if again == nil { redo = nil } } }
   /// Makes the change that runs anew from the page as it is then, where its text may be an older one.
   var redo: (() -> Void)?
+  /// The last dropped words that the store has, though their answer was lost.
+  var dropped: String?
   /// Why the text is not in the project. It stays until a save succeeds.
   var failure: String?
   /// Why a change other than a text may not be made. The page says so when it was not.
@@ -192,7 +194,7 @@ extension NotebookWorkspace {
 
   /// An agent wrote to the project in between. The page is read, and the person's change is made on it, once.
   func sendAgain(after action: String, _ change: @escaping () -> Void) -> Bool {
-    guard saving.again == nil, ["append", "edit", "split", "join", "capture"].contains(action) else { return false }
+    guard saving.again == nil, ["append", "edit", "split", "join", "capture", "capture-at", "page-restore"].contains(action) else { return false }
     saving.again = saving.redo ?? onPageAsRead(action, change)
     reload()
     return true
@@ -206,7 +208,7 @@ extension NotebookWorkspace {
     let writes = ["edit", "split", "join"].contains(action)
     return { [weak self] in
       guard let self else { return }
-      if ["append", "capture"].contains(action) || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
+      if ["append", "capture", "capture-at", "page-restore"].contains(action) || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
       self.remake(action, line: line, above: above, atStart: caret == 0, atEnd: caret == (text as NSString).length)
     }
   }
@@ -242,13 +244,16 @@ extension NotebookWorkspace {
   }
 
   /// A change whose answer was lost is found out about before ACTION is sent. CHANGE sends it, on the page as it is then.
-  func asksFirst(before action: String, _ change: @escaping () -> Void) -> Bool {
+  /// The same words dropped again are the same try. NOTE holds them.
+  func asksFirst(before action: String, note: String? = nil, _ change: @escaping () -> Void) -> Bool {
     guard state.sent != nil else { return false }
     let again = onPageAsRead(action, change)
     let tried = action == "capture" && state.captureDraft != nil && state.captureDraft == state.sent?.note
+    let dropped = action == "capture-at" && state.sent?.action == action && state.sent?.note == note ? state.sent?.id : nil
     saving.again = { [weak self] in
       self?.saving.again = nil
       self?.state.sent = nil
+      if let dropped, self?.saving.dropped == dropped { return }
       // The same note is not made twice. Its text is gone from here when the store has it.
       if tried, self?.state.captureDraft == nil { return }
       again()
@@ -282,6 +287,7 @@ extension NotebookWorkspace {
     (saving.failure, saving.unmade) = (nil, nil)
     if sent.action == "capture", sent.note == nil || sent.note == state.captureDraft { state.captureDraft = nil }
     if sent.action == "question-details" { state.questionDraft = nil }
+    if sent.action == "capture-at" { saving.dropped = sent.id }
     guard let text = sent.text else { return }
     // Words written after it stay a draft against what was sent.
     state.original = text

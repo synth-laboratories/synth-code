@@ -99,3 +99,62 @@ fn probe_that_writes_to_workspace_fails_with_command_run_hint() {
     );
     assert!(!tw.workspace.join("out.txt").exists());
 }
+
+/// Prints the bytes a probe gets from each path under its folder; a closed one counts as none.
+const READS_ALL: &str = r#"import json, os
+seen = {}
+for folder, _, names in os.walk("."):
+    for name in names:
+        try:
+            seen[name.split(".")[0]] = len(open(os.path.join(folder, name)).read())
+        except OSError:
+            pass
+for name in (".synth-notebook/page.json", "papers/.Synth-Evidence/deep.json", "Library/Application Support/Synth Code/Notebook/threads.json"):
+    try:
+        seen[os.path.basename(name).split(".")[0]] = len(open(name).read())
+    except OSError:
+        pass
+print(json.dumps({"status": "running", "fields": {key: seen.get(key, 0) for key in ("page", "deep", "threads", "plain")}}))
+"#;
+
+#[test]
+fn a_probe_reads_the_project_and_no_notebook() {
+    let test = "monitors::probe_runner::tests::probe_workspace_tests::a_probe_reads_the_project_and_no_notebook";
+    let Some(home) = std::env::var_os("PROBE_NOTEBOOK_CHILD") else {
+        // The owner's notebook folder is found from HOME, so the case runs in a process of its own.
+        let tw = TempWorkspace::new("notebook");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("HOME", &tw.workspace)
+            .env("PROBE_NOTEBOOK_CHILD", &tw.root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test} failed in its child");
+        return;
+    };
+    let root = PathBuf::from(home);
+    let tw = TempWorkspace { workspace: root.join("workspace"), outside: root.join("outside"), root };
+    // The project is the home folder here: only then does the owner's folder lie in the project.
+    for name in [
+        ".synth-notebook/page.json",
+        "papers/.synth-evidence/deep.json",
+        "Library/Application Support/Synth Code/Notebook/threads.json",
+        "papers/plain.txt",
+    ] {
+        tw.write(name, "made up");
+    }
+    tw.write("run.py", READS_ALL);
+    let reading = run_approved("python3 run.py", &tw).unwrap();
+    let seen = ["page", "deep", "threads", "plain"].map(|name| reading.observation.fields.get(name).copied());
+    assert_eq!(seen, [Some(0.0), Some(0.0), Some(0.0), Some(7.0)]);
+}
+
+#[test]
+fn a_probe_runs_no_script_of_a_notebook_store() {
+    let tw = TempWorkspace::new("notebook-script");
+    tw.write("papers/.synth-notebook/page.json", "made up private line\n");
+    assert!(matches!(
+        compute_approval_pin("sh papers/.synth-notebook/page.json", Some(&tw.workspace)),
+        Err(ProbeObservationError::ProbePathEscape { .. })
+    ));
+}
