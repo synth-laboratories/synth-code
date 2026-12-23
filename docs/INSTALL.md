@@ -1,6 +1,6 @@
 # Install
 
-**Build** `0.0.7`
+**Build** `0.0.8.dev1`
 
 Official releases and docs live at [www.usesynth.ai/synth-code](https://www.usesynth.ai/synth-code).
 

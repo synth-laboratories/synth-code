@@ -25,7 +25,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from . import advisor_bubblewrap, bubblewrap, side_grant
+from . import advisor_bubblewrap, bubblewrap, private_notes, side_grant
 from .client import Client
 from .credential_files import seatbelt_directory_rules, seatbelt_file_rules
 from .enrollment import SHOAL
@@ -201,6 +201,7 @@ def _seatbelt(state: Path, workspace: Path, grant: Path, gate: Gate, programs: S
         + f'(allow network-outbound (remote ip "localhost:{gate.server_address[1]}"))\n'
         + seatbelt_directory_rules() + seatbelt_file_rules()
         + '(allow file-read* (literal (param "grant")))\n'
+        + private_notes.seatbelt_rules()
     )
     defines = [item for name, value in params.items() for item in ("-D", f"{name}={value}")]
     return (str(_SEATBELT), *defines, "-p", profile)

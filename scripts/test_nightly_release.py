@@ -21,9 +21,9 @@ class ReleaseChannelTests(unittest.TestCase):
     def test_only_nightly_accepts_a_stamped_dev_version_without_a_tag(self) -> None:
         nightly = publisher.Channel.NIGHTLY
         stable = _stable_version()
-        version = f"{stable}.dev2026121800"
+        version = f"{stable}.dev1"
         publisher.request(None, "a" * 64, version=version, channel=nightly)
-        for refused_version in (stable, f"{stable}.dev0", f"{stable}.dev2026023000", version + "+g1"):
+        for refused_version in (stable, f"{stable}.dev0", f"{stable}.dev01", f"{stable}.dev10000", version + "+g1"):
             with self.subTest(version=refused_version), self.assertRaises(publisher.PublishRefused):
                 publisher.request(None, "a" * 64, version=refused_version, channel=nightly)
         with self.assertRaises(publisher.PublishRefused):

@@ -34,7 +34,7 @@ from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from . import bubblewrap
+from . import bubblewrap, private_notes
 from .bubblewrap import SandboxRefused, SandboxUnavailable
 from .credential_files import (
     CredentialHomes,
@@ -646,7 +646,8 @@ def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[st
                + '(allow file-write-unlink (subpath (param "tmp")))\n'
                + OWN_TERMINALS
                + (_COMMAND_MAC_NETWORK if confinement.network else "")
-               + surface)
+               + surface
+               + private_notes.seatbelt_rules())
     defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
     return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *program]
 
@@ -677,7 +678,7 @@ def command_mounts(confinement: CommandConfinement, *, sockets: Path = bubblewra
         argv.extend(("--ro-bind", str(confinement.outputs), str(confinement.outputs)))
     shared = (path for path in (confinement.surface.socket, confinement.surface.frame) if path is not None)
     return [*argv, *_bind((*_opened(confinement), confinement.tmp)), *closed.closed_files(confinement.writes),
-            *_bind(shared)]
+            *_bind(shared), *private_notes.bubblewrap_masks(closed.stores)]
 
 
 def command_run_argv(confinement: CommandConfinement, program: list[str]) -> list[str]:

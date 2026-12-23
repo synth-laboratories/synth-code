@@ -1,6 +1,16 @@
 # Changelog
 
-**Build** `0.0.7`
+**Build** `0.0.8.dev1`
+
+## 0.0.8 (in development)
+
+### Security
+
+- An agent's commands and direct file reads could open a notebook's own store, also when the notebook was not shared with the agent, and also in another project. They no longer can. One case remains on Linux: a command can still open the store of a notebook outside the open project.
+
+### Mac app
+
+- The message box shows its own focus, without a square frame inside it.
 
 ## 0.0.7 (2026-12-22)
 

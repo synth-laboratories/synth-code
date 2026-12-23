@@ -2,6 +2,8 @@ name: build-wheels
 on:
   workflow_dispatch:
   pull_request:
+    # nightly.yml builds that branch's packages itself, with a development version.
+    branches-ignore: [nightly]
   workflow_call:
     inputs:
       channel:

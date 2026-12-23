@@ -2473,6 +2473,20 @@ mod tests {
                 assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::CredentialFileRefused, "credential_file_refused"));
             }
         }
+        // A notebook of another project, by its own name and through a link.
+        let store = external_dir.join(".synth-notebook");
+        std::fs::create_dir_all(&store)?;
+        std::fs::write(store.join("project.json"), "{}\n")?;
+        std::os::unix::fs::symlink(&store, external_dir.join("pages"))?;
+        for tool in ["read_file", "count_bytes"] {
+            for path in [store.join("project.json"), external_dir.join("pages/project.json")] {
+                assert_eq!(
+                    dispatch(&registry, tool, &args(&path))?,
+                    ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::HiddenTargetRefused) },
+                    "{tool} {path:?}"
+                );
+            }
+        }
         let credential_alias = external_dir.join("notes.txt");
         let select = serde_json::json!({"path": credential_alias, "json_index": 0}).to_string();
         assert!(matches!(

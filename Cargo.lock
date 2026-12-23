@@ -136,7 +136,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "engine-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "sha2",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "engine-store-sqlite"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "engine-core",
  "rusqlite",
@@ -344,7 +344,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lua-host"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "cc",
 ]
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "synth-code-runtime"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "engine-core",

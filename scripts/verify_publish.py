@@ -18,7 +18,6 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date
 from dataclasses import dataclass
 from enum import StrEnum
 from email.parser import BytesParser
@@ -44,7 +43,7 @@ __all__ = [
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
 STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-NIGHTLY = re.compile(STABLE.pattern + r"\.dev([0-9]{8})[0-9]{2}")
+NIGHTLY = re.compile(STABLE.pattern + r"\.dev[1-9][0-9]{0,3}")
 
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
@@ -154,13 +153,9 @@ class Channel(StrEnum):
 
 def release_version(version: str, channel: Channel) -> str:
     pattern = NIGHTLY if channel is Channel.NIGHTLY else STABLE
-    match = pattern.fullmatch(version)
-    refuse_unless(match is not None, PublishRefusal.REQUEST_INVALID, "request", f"invalid {channel} version: {version}")
-    if channel is Channel.NIGHTLY and match is not None:
-        try:
-            date.fromisoformat(match[1])
-        except ValueError as error:
-            raise PublishRefused(PublishRefusal.REQUEST_INVALID, "request", "nightly date is invalid") from error
+    refuse_unless(
+        pattern.fullmatch(version), PublishRefusal.REQUEST_INVALID, "request", f"invalid {channel} version: {version}",
+    )
     return version
 
 

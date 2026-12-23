@@ -66,7 +66,7 @@ else:  # Run as a file. Its folder goes last, so nothing beside it can stand in 
     )
 
 # The release this installer ships with. The site cannot offer a new install anything older.
-INSTALLER_RELEASE = "0.0.7"
+INSTALLER_RELEASE = "0.0.8"
 RELEASES_URL = "https://www.usesynth.ai/synth-code"
 RELEASE_HOSTS = frozenset({"www.usesynth.ai", "usesynth.ai"})
 WHEEL_HOST = "files.pythonhosted.org"
@@ -93,7 +93,7 @@ WHEEL_LOCK_BYTES_MAX = 512 * 1024
 UV_CAUSE_CHARS_MAX = 400
 PROGRESS_BAR_CELLS_MAX = 32
 STABLE_VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
-NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d{10}", re.ASCII)
+NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev[1-9]\d{0,3}", re.ASCII)
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GLYPH_WHEEL = re.compile(
     r"synth_glyph-\d+\.\d+\.\d+-py3-none-(macosx_11_0_arm64|linux_x86_64|manylinux_2_28_x86_64)\.whl",

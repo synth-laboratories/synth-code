@@ -43,11 +43,24 @@ private final class WorkspaceCanvas: NSView {
   override var isFlipped: Bool { true }
   /// Takes lines of the notebook that are dropped here.
   var onDrop: ((NSPasteboard) -> Bool)?
-  private var underDrag = false { didSet { layer?.borderColor = underDrag ? StateTone.accent.color.cgColor : restingBorder } }
-  private var restingBorder: CGColor?
+  private var underDrag = false { didSet { showEdge() } }
+  /// The message field in this box. The box shows its focus, so the field has no ring of its own.
+  weak var field: ComposerField? {
+    didSet {
+      field?.focusRingType = .none
+      field?.onFocus = { [weak self] in self?.showEdge() }
+    }
+  }
+  /// The accent under a drop and while the cursor is in the field, the calm edge otherwise.
+  func showEdge() {
+    let lit = underDrag || field?.currentEditor() != nil
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.borderColor = (lit ? StateTone.accent.color : WorkspaceType.edge).cgColor
+    }
+    layer?.borderWidth = lit ? 2 : 1
+  }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     guard onDrop != nil else { return [] }
-    if !underDrag { restingBorder = layer?.borderColor }
     underDrag = true
     return .copy
   }
@@ -176,11 +189,19 @@ final class ComposerField: NSTextField {
   static let maxDraftBytes = 40_960
   /// Manager, and a turn that goes on, take a short text.
   static let maxShortBytes = 2_048
+  /// The cursor came into the field or left it.
+  var onFocus: (() -> Void)?
 
   override func becomeFirstResponder() -> Bool {
     guard super.becomeFirstResponder() else { return false }
     (currentEditor() as? NSTextView)?.insertionPointColor = StateTone.accent.color
+    onFocus?()
     return true
+  }
+
+  override func textDidEndEditing(_ notification: Notification) {
+    super.textDidEndEditing(notification)
+    onFocus?()
   }
 
   // AppKit's default accessibility setter can change the exposed value without
@@ -2857,7 +2878,6 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     input.placeholderString = "Message Manager…"
     input.setAccessibilityLabel("Message Manager")
     input.isBordered = false
-    input.focusRingType = .exterior
     input.drawsBackground = false
     input.font = WorkspaceType.reading(14)
     input.textColor = WorkspaceType.body
@@ -2874,7 +2894,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     railToggle.symbol("sidebar.right", help: "Show or hide side agents", size: 15)
     composer.wantsLayer = true
     composer.layer?.cornerRadius = 22
-    composer.layer?.borderWidth = 1
+    composer.field = input
     composer.layer?.shadowOffset = CGSize(width: 0, height: -3)
     composer.layer?.shadowRadius = 10
     composer.layer?.shadowOpacity = 0.045
@@ -5226,10 +5246,9 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     for v in [sideInput, sideSend, sideMic] as [NSView] { sideBox.addSubview(v) }
     sideBox.wantsLayer = true
     sideBox.layer?.cornerRadius = 20
-    sideBox.layer?.borderWidth = 1
+    sideBox.field = sideInput
     sideInput.isBordered = false
     sideInput.drawsBackground = false
-    sideInput.focusRingType = .exterior
     sideInput.font = WorkspaceType.reading(14)
     sideInput.textColor = WorkspaceType.body
     sideInput.cell?.wraps = true
@@ -6381,7 +6400,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     resumeSession.frame = NSRect(x: notice.frame.maxX + 6, y: notice.frame.minY - 4, width: 100, height: 24)
     reconnect.frame = NSRect(x: notice.frame.maxX + 6, y: notice.frame.minY - 4, width: 80, height: 24)
     composer.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-    composer.layer?.borderColor = WorkspaceType.edge.cgColor
+    composer.showEdge()
     input.frame = NSRect(x: 16, y: 17, width: max(0, cw - 32), height: 37 + extra)
     pendingHint.isHidden = !input.isHidden
     pendingHint.stringValue = input.placeholderString ?? ""
@@ -6459,7 +6478,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       history.frame = NSRect(x: width + 13, y: historyY, width: railWidth - 26,
                              height: max(1, floor - (note.words.isEmpty ? 12 : 34) - historyY))
       sideBox.frame = NSRect(x: width + 14, y: height - 123 - growth, width: railWidth - 28, height: 101 + growth)
-      sideBox.layer?.borderColor = WorkspaceType.edge.cgColor
+      sideBox.showEdge()
       sideInput.frame = NSRect(x: 12, y: 17, width: draftWidth, height: 37 + growth)
       sideSend.frame = NSRect(x: sideBox.bounds.width - 39, y: 56 + growth, width: 32, height: 32)
       sideMic.frame = NSRect(x: sideBox.bounds.width - 73, y: 56 + growth, width: 32, height: 32)

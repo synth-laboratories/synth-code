@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Final
 
-from . import advisor_relay, bubblewrap
+from . import advisor_relay, bubblewrap, private_notes
 from .credential_files import process_homes
 from .credential_links import walk
 from .limits import LIMITS
@@ -68,12 +68,13 @@ def _project(workspace: Path) -> list[str]:
     answering = [Path(entry.path) for entry in walk(workspace)
                  if not (entry.is_symlink() or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False))]
     files = [path for path in dict.fromkeys((*closed.files, *answering)) if path.is_relative_to(workspace)]
-    if len(folders) + len(files) > LIMITS.command_credential_hidden_max:
+    if len(folders) + len(files) + len(closed.stores) > LIMITS.command_credential_hidden_max:
         raise bubblewrap.CredentialScanLimit
     argv = _show(workspace)
     argv.extend(part for path in folders for part in ("--tmpfs", str(path)))
     argv.extend(part for path in closed.restored if path.is_relative_to(workspace) for part in _show(path))
     argv.extend(part for path in files for part in ("--ro-bind", _CLOSED, str(path)))
+    argv.extend(private_notes.bubblewrap_masks(closed.stores))
     return argv
 
 

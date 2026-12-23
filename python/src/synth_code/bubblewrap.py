@@ -34,6 +34,7 @@ from .credential_links import (
     walk,
 )
 from .limits import LIMITS
+from .private_notes import is_store
 
 __all__ = ("BWRAP", "CredentialScanLimit", "Hidden", "SandboxRefused", "SandboxUnavailable", "hidden", "host_view", "require")
 
@@ -129,6 +130,8 @@ class Hidden:
     directories: tuple[Path, ...]
     files: tuple[Path, ...]
     restored: tuple[Path, ...]
+    # Notebook stores in the workspace. Commands and Advisor close them; a notebook's own server does not.
+    stores: tuple[Path, ...] = ()
 
     def masks(self) -> list[str]:
         """Empty the directories, then put their public files back."""
@@ -155,9 +158,12 @@ def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: t
     files.extend(homes.files)
     if home.is_dir():
         files.extend(entry for entry in home.iterdir() if credential_file(str(entry), homes))
+    stores: list[Path] = []
     if workspace is not None:
         for entry in walk(workspace):
             if entry.is_dir(follow_symlinks=False):
+                if is_store(entry.name):
+                    stores.append(Path(entry.path))
                 if (directory := usual_place(Path(entry.path))) is not None:
                     places.append((Path(entry.path), directory))
                 continue
@@ -171,10 +177,10 @@ def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: t
         closed.update(dict.fromkeys(other_names(workspace, {*closed, *placed_files(home, homes)})))
     shut = tuple(path for path in closed
                  if not any(path.is_relative_to(place) for place in directories) and not _installed(path, writes))
-    if len(shut) + len(directories) > LIMITS.command_credential_hidden_max:
+    if len(shut) + len(directories) + len(stores) > LIMITS.command_credential_hidden_max:
         raise CredentialScanLimit
     restored = (path for place, directory in places for path in public_files(place, directory) if path.exists())
-    return Hidden(directories, shut, tuple(restored))
+    return Hidden(directories, shut, tuple(restored), tuple(stores))
 
 
 def _installed(path: Path, writes: tuple[Path, ...]) -> bool:
