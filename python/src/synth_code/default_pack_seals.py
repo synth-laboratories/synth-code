@@ -31,6 +31,7 @@ from .side_agents_preference import (
 __all__ = [
     "SEALS_FILENAME",
     "SEALS_SCHEMA",
+    "bootstrap_again",
     "bootstrap_default_on_packs",
     "read_default_on_seal",
     "remove_default_on_seals",
@@ -272,3 +273,13 @@ def bootstrap_default_on_packs(
             results[pack] = {"status": "sealed", "digest": backend.digest}
     write_default_on_seals(root, results)
     return results
+
+
+def bootstrap_again(state_dir: Path, pack: str, *, envs_root: Path | None = None) -> dict[str, str] | None:
+    """Ask for PACK once more. None: the person switched it off.
+
+    The receipts are written as one file, so the packs that already have one are asked for with it.
+    """
+    root = Path(state_dir)
+    packs = [each for each in DEFAULT_ON_PACKS if each == pack or read_default_on_seal(root, each) is not None]
+    return bootstrap_default_on_packs(root, envs_root=envs_root, packs=packs).get(pack)

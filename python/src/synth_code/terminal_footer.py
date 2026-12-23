@@ -429,6 +429,7 @@ class Footer:
     # The Views pane's own counts: mounted panels and those the router had no room to place.
     mounted_panels: int | None = None
     hidden_panels: int = 0
+    core: str | None = None
 
     @classmethod
     def project(
@@ -491,6 +492,7 @@ class Footer:
             panel_labels,
             mounted_panels,
             hidden_panels,
+            provider,
         )
 
     def fit(self, width: int) -> str:
@@ -504,15 +506,14 @@ class Footer:
         return label + _SEPARATOR + self._fit_detail(rest)
 
     def _fit_detail(self, width: int) -> str:
+        from .account_usage import paying_account
+
         # An absent lease or quota is not a blocker: no such limit applies to this
         # route, so the footer shows nothing rather than an alarming "unavailable".
+        usage = _usage_cell(self.core_usage)
         facts = tuple(
             cell
-            for cell in (
-                _lease_cell(self.accounting),
-                _quota_cell(self.accounting.quota),
-                _usage_cell(self.core_usage),
-            )
+            for cell in (_lease_cell(self.accounting), _quota_cell(self.accounting.quota), usage)
             if cell is not None
         )
         panels = self.rex_panels
@@ -555,6 +556,11 @@ class Footer:
             )
         )
         full = _line(detail + wide)
+        if usage is None and (account := paying_account(self.core)) is not None:
+            # A reading names the account that pays. Until there is one its name stands alone, where it costs no other cell.
+            named = _line((full, account))
+            if cell_width(named) <= width:
+                return named
         if cell_width(full) <= width:
             return full
         compact = (self.approval, *compact_panels, *compact_tray, *compact_facts)

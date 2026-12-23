@@ -73,7 +73,8 @@ extension NotebookWorkspace {
     if let change {
       let moves = ["split", "join"].contains(action) && blockID == state.blockID
       state.sent = NotebookSentChange(
-        id: change, action: action, text: sends || moves ? editor.string : nil, into: action == "join" ? suffix : nil)
+        id: change, action: action, text: sends || moves ? editor.string : nil, into: action == "join" ? suffix : nil,
+        note: action == "capture" ? text : nil)
       remember()
     }
     onRequest(payload) { [weak self] result in
@@ -132,7 +133,11 @@ extension NotebookWorkspace {
               self.planSave()
             }
           }
-          if action == "today" || action == "page" { self.needsLoad = true }
+          if action == "today" || action == "page" {
+            self.needsLoad = true
+            // The page a person chose meanwhile needs this one first, and would ask for it for ever.
+            if self.response == nil || pageID == self.state.pageID { self.pendingNavigation = nil }
+          }
           if self.state.dirty && self.matches == nil {
             self.refreshOutline(focus: true, scroll: false)
           }

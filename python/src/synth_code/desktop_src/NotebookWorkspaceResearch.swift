@@ -141,8 +141,8 @@ extension NotebookWorkspace {
     shouldChangeTextIn affectedCharRange: NSRange,
     replacementString: String?
   ) -> Bool {
-    guard textView === editor, replacementString == "/", affectedCharRange.length == 0,
-      !editor.hasMarkedText(), window != nil,
+    guard textView === editor, replacementString?.hasPrefix("/") == true, affectedCharRange.length == 0,
+      !editor.hasMarkedText(), !editor.pastes, window != nil,
       let at = Range(affectedCharRange, in: editor.string)
     else { return true }
     let prefix = editor.string[..<at.lowerBound]
@@ -152,11 +152,24 @@ extension NotebookWorkspace {
     return true
   }
 
+  /// The slash and the word after it, up to the caret. A slash with a word is only one when nothing else is in the line,
+  /// so a path in a sentence is text.
+  private func slashWord() -> (place: NSRange, word: String)? {
+    guard let start = slashAnchor?.location else { return nil }
+    let caret = editor.selectedRange()
+    guard caret.length == 0, caret.location > start else { return nil }
+    let place = NSRange(location: start, length: caret.location - start)
+    guard let span = Range(place, in: editor.string), editor.string[span].hasPrefix("/"),
+      place.length == 1 || editor.string[span] == editor.string[...]
+    else { return nil }
+    return (place, String(editor.string[span].dropFirst()))
+  }
+
+  /// Offers what begins with the word after the slash. Keys that came all at once have written it already.
   private func showInsertMenu() {
-    guard let anchor = slashAnchor,
-      let span = Range(anchor, in: editor.string), editor.string[span] == "/",
-      editor.selectedRange().location == anchor.location + 1
-    else { return }
+    defer { slashAnchor = nil }
+    guard let (place, word) = slashWord() else { return }
+    slashAnchor = place
     let menu = NSMenu()
     for (title, action) in [
       ("Page link", "[["), ("Block reference", "(("), ("Embed", "{{embed: (("),
@@ -181,16 +194,17 @@ extension NotebookWorkspace {
       item.submenu = choices
       menu.addItem(item)
     }
-    let rect = editor.firstRect(forCharacterRange: anchor, actualRange: nil)
+    for item in menu.items where !word.isEmpty && !item.title.lowercased().hasPrefix(word.lowercased()) { menu.removeItem(item) }
+    guard menu.numberOfItems > 0 else { return }
+    let rect = editor.firstRect(forCharacterRange: place, actualRange: nil)
     let line = editor.window.map { editor.convert($0.convertFromScreen(rect), from: nil) }
     open(menu, by: line ?? NSRect(x: 8, y: 8, width: 0, height: 0), in: editor)
-    slashAnchor = nil
   }
 
   /// The lines go after the open one, which is saved first, or where the new line stands.
   @objc private func insertTemplate(_ sender: NSMenuItem) {
     guard let template = sender.representedObject as? String, let anchor = slashAnchor,
-      let range = Range(anchor, in: editor.string), editor.string[range] == "/"
+      let range = Range(anchor, in: editor.string), editor.string[range].hasPrefix("/")
     else { return }
     editor.insertText("", replacementRange: anchor)
     afterSave { [weak self] in
@@ -203,7 +217,7 @@ extension NotebookWorkspace {
 
   @objc private func insertAction(_ sender: NSMenuItem) {
     guard let action = sender.representedObject as? String, let anchor = slashAnchor,
-      let range = Range(anchor, in: editor.string), editor.string[range] == "/"
+      let range = Range(anchor, in: editor.string), editor.string[range].hasPrefix("/")
     else { return }
     let literal = ["[[", "((", "{{embed: (("].contains(action)
     editor.insertText(literal ? action : "", replacementRange: anchor)

@@ -29,6 +29,14 @@ enum PluginLifecycle {
     let ver = version.flatMap { $0.isEmpty ? nil : "v\($0)" }
     return [states[action] ?? "Updated", plugin, ver].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
+  /// A plugin that was switched on and still waits is not `On`: the line has what it waits for.
+  static func line(changed event: Object, in entries: [PluginListEntry]) -> String {
+    let action = event["action"] as? String ?? "", id = event["plugin_id"] as? String ?? ""
+    guard action == "enable", let waiting = entries.first(where: { $0.id == id && $0.canTryAgain }) else {
+      return line(action: action, plugin: id)
+    }
+    return [line(action: "awaiting_environment", plugin: id), waiting.waitsFor].compactMap { $0 }.joined(separator: " · ")
+  }
 }
 
 enum PluginSourceTab: String, CaseIterable, Sendable {

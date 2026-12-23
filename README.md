@@ -1,6 +1,6 @@
 # Synth Code
 
-**Build** `0.0.8.dev1`
+**Build** `0.0.8.dev2`
 
 Synth Code is a terminal coding agent for researchers. The Rust/Temper runtime
 owns turns, tool calls, approvals, monitors, and the durable journal. Inkling

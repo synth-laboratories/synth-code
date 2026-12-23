@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Context;
 
-use std::{os::unix::fs::PermissionsExt, path::Path};
+use std::path::Path;
 
 const KEY: &str = "loop-run/turn-1/step-0";
 
@@ -27,8 +27,7 @@ impl Fixture {
         std::fs::create_dir_all(state.join("pgids"))?;
         std::fs::create_dir_all(state.join("adapters"))?;
         let script = state.join("adapter.sh");
-        std::fs::write(&script, format!("#!/bin/sh\nread -r request\n{body}\n"))?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &format!("#!/bin/sh\nread -r request\n{body}\n"))?;
         Ok(Self { state })
     }
 
@@ -849,7 +848,7 @@ fn budget_fixture(label: &str, first: &str) -> Result<Fixture> {
         "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> '{state}/requests'\nn=$(cat '{state}/count' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '{state}/count'\nif [ $n -eq 1 ]; then\n{first}\nexit 0\nfi\n[ -f '{state}/settled' ] || exit 9\n{}\n",
         echo(&receipt(KEY, ""))
     );
-    std::fs::write(fixture.state.join("adapter.sh"), script)?;
+    crate::test_program::write_program(&fixture.state.join("adapter.sh"), &script)?;
     Ok(fixture)
 }
 

@@ -72,6 +72,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apparmor-profiles apparmor-utils bubblewrap netcat-openbsd
           sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      - name: Install the pinned toolchain for the nightly checks (rust-toolchain.toml)
+        if: inputs.channel == 'nightly'
+        run: rustup toolchain install 1.97.1 --profile minimal --component clippy
       - name: Qualify the nightly public source
         if: inputs.channel == 'nightly'
         run: |

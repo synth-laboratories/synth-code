@@ -149,6 +149,8 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
 struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
   let provider: AuthProviderKind
   let authenticated: Bool
+  /// The service's own id of the organization that is signed in. Its name can change, and two can have one name.
+  let accountID: String?
   let identityLabel: String?
   let planLabel: String?
   let inferenceGrantState: String
@@ -214,7 +216,7 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
   var debugDescription: String { description }
 
   init(
-    provider: AuthProviderKind, authenticated: Bool, identityLabel: String? = nil,
+    provider: AuthProviderKind, authenticated: Bool, accountID: String? = nil, identityLabel: String? = nil,
     planLabel: String? = nil, inferenceGrantState: String = "signed_out",
     effectiveModelEligible: Bool = false, fundingLabel: String? = nil, resetAtISO: String? = nil,
     accountGeneration: String = "", reasonCategory: String? = nil, retryAction: String? = nil,
@@ -222,6 +224,7 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
   ) {
     self.provider = provider
     self.authenticated = authenticated
+    self.accountID = accountID
     self.identityLabel = identityLabel
     self.planLabel = planLabel
     self.inferenceGrantState = inferenceGrantState
@@ -265,7 +268,7 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
       ?? (payload["account_generation"] as? NSNumber)?.stringValue
       ?? (payload["generation"] as? String) ?? ""
     self.init(
-      provider: provider, authenticated: authBool,
+      provider: provider, authenticated: authBool, accountID: payload["organization_id"] as? String,
       identityLabel: (payload["identity_label"] as? String)
         ?? (payload["identity"] as? String) ?? (payload["email"] as? String),
       planLabel: (payload["plan_label"] as? String) ?? (payload["plan"] as? String),

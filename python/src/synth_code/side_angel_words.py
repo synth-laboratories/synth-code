@@ -322,6 +322,7 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "notebook connection not readable": "notebook_setup_record_invalid",
     "disconnected · connection file not readable": "notebook_ended_run_file_unread",
     "connection file not readable": "notebook_unknown_run_file_unread",
+    "disconnected · notebook of another session not readable": "notebook_other_run_unread",
 })
 
 

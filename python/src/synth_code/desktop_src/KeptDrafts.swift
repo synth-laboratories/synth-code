@@ -171,6 +171,15 @@ struct DraftFile {
 
   func read(account: String) -> DraftBook { contents().books[account] ?? DraftBook() }
 
+  /// Moves the words kept under FORMER to ACCOUNT. What still stands under FORMER is the newer of two.
+  func move(_ former: String, to account: String) throws {
+    var found = contents()
+    guard let words = found.books.removeValue(forKey: former) else { return }
+    found.books[account] = (found.books[account] ?? DraftBook()).applying(from: DraftBook(), to: words)
+    if found.account == former { found.account = account }
+    try store(found)
+  }
+
   /// Another copy of the app may have written since, so only what changed here is changed there.
   func write(_ after: DraftBook, since before: DraftBook, account: String, replacing former: String? = nil) throws {
     var found = contents()
@@ -178,6 +187,10 @@ struct DraftFile {
     let merged = (found.books[account] ?? DraftBook()).applying(from: before, to: after).trimmed()
     found.books[account] = merged.isEmpty ? nil : merged
     found.account = account
+    try store(found)
+  }
+
+  private func store(_ found: Contents) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let folder = url.deletingLastPathComponent()
@@ -217,7 +230,7 @@ final class DraftKeeper {
     self.desktop = desktop
     desktop.takeDrafts(written)
     desktop.onDraftsChange = { [weak self] in self?.changed() }
-    desktop.onIdentity = { [weak self] in self?.use($0) }
+    desktop.onIdentity = { [weak self] in self?.use($0, named: $1) }
   }
 
   func saw(_ seq: Int, in session: Destination) {
@@ -257,10 +270,21 @@ final class DraftKeeper {
   }
 
   /// The words of one account are not shown to another. They stay in the file until it signs in again.
-  private func use(_ identity: String) {
-    let next = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+  /// Up to 0.0.7 they were kept under the account's NAME, and are moved from there to its ID.
+  private func use(_ id: String, named name: String?) {
+    func key(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
+    let older = name.map(key)
+    var next = key(id)
     guard next != account, let file, Self.isAllowed else { return }
     save()
+    do {
+      if let older, older != next { try file.move(older, to: next) }
+    } catch {
+      // They stay in use where they are. The next word of the sign-in asks again.
+      NSLog("Synth Code drafts: not moved to the account's id: %@", String(describing: error))
+      next = older ?? next
+      if next == account { return }
+    }
     let former = account
     account = next
     if former.isEmpty {
@@ -270,6 +294,7 @@ final class DraftKeeper {
       return
     }
     let theirs = file.read(account: next)
+    if former == older, theirs == written { return }
     pill.dropDrafts()
     desktop?.dropDrafts()
     seen = PerSession(theirs)

@@ -41,13 +41,19 @@ from .model_ui.rate_limits_schema import (
 
 __all__ = [
     "CHATGPT_PROVIDER", "SYNTH_PROVIDER", "SynthReadFault", "UsagePorts", "UsageReading",
-    "chatgpt_limits", "command_text", "last_turn_price", "read_usage_document",
+    "chatgpt_limits", "command_text", "last_turn_price", "paying_account", "read_usage_document",
 ]
 
 SYNTH_PROVIDER = "inkling-2-mini"
 CHATGPT_PROVIDER = "chatgpt-subscription"
 _NO_CORE = "none"
 _SOURCES = {SYNTH_PROVIDER: RateLimitSource.SYNTH, CHATGPT_PROVIDER: RateLimitSource.CHATGPT}
+
+
+def paying_account(core: str | None) -> str | None:
+    """The name of the account that pays for CORE; None when it is none that a person signs in to here."""
+    source = None if core is None else _SOURCES.get(core)
+    return None if source is None else source_display_label(source)
 
 
 class SynthReadFault(StrEnum):
