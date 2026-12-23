@@ -38,7 +38,7 @@ def _identity(info):
 
 
 def _parts(path):
-    if (not isinstance(path, str) or not path or len(path.encode()) > 512 or "\0" in path or
+    if (not isinstance(path, str) or not path or not path.isprintable() or len(path.encode()) > 512 or
             any(not p or p.startswith(".") for p in path.split("/"))):
         raise IndexRefused("outside_project")
     return path.split("/")

@@ -6,10 +6,30 @@ import Darwin
 struct Main {
   static func main() {
     signal(SIGPIPE, SIG_IGN)
+    #if SYNTH_NOTEBOOK
+      let route = NotebookLaunchRoute.resolve(arguments: CommandLine.arguments)
+      switch route {
+      case .cliSessionsPreview, .cliTerminal, .cliRPC:
+        NotebookApplication.runCLI(route)
+        return
+      case .standaloneNotebook:
+        NotebookApplication.launchStandalone()
+        return
+      case .unifiedWorkspace(_, let savedSession):
+        if savedSession {
+          do { try NotebookSavedSessions.prepareCompanion(CommandLine.arguments) }
+          catch { exit(1) }
+        }
+      }
+    #endif
     let application = NSApplication.shared
     let delegate = Companion()
-    let background = UserDefaults.standard.bool(forKey: "accessory")
-    application.setActivationPolicy(background ? .accessory : .regular)
+    #if SYNTH_NOTEBOOK
+      application.setActivationPolicy(.regular)
+    #else
+      let background = UserDefaults.standard.bool(forKey: "accessory")
+      application.setActivationPolicy(background ? .accessory : .regular)
+    #endif
     application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }
   }
@@ -30,7 +50,8 @@ final class Companion: NSObject, NSApplicationDelegate {
     hide: { [weak self] in self?.hide() }
   )
   private var item: NSStatusItem!
-  private var desktop: Desktop?
+  private var desktop: Desktop? { didSet { if let desktop { draftKeeper.attach(desktop) } } }
+  private lazy var draftKeeper = DraftKeeper(pill: pill)
   private var desktopAudio = false
   private var desktopCursor: Int?
   private var desktopAttempt: DraftAttempt?
@@ -38,11 +59,12 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var visualPanelBridge: VisualPanelBridge?
   private let pushCoordinator = BridgePushCoordinator()
   private var latestAutomationProjection: AutomationDrawerProjection?
-  private var pushReconnectWaiter: CheckedContinuation<Void, Never>?
+  private var sessionStream: SessionStream?
   private var pendingPushRefresh = false
   private var forceDesktopThreadRefresh = false
   private var standalonePluginsSheet: PluginsSheet?
   private let standaloneAuth = AuthSessionCoordinator()
+  private let signInHelper = SignInHelper()
   private lazy var standaloneDeviceSheet = DeviceCodeChallengeSheet()
   private var launchGrant = PanelLaunchGrant.receive()
   private var current: Object = [:]
@@ -50,6 +72,8 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var observations: [String: (String, Date)] = [:]
   private var poll: Task<Void, Never>?
   private var priorApplication: NSRunningApplication?
+  /// The app that was in front before this one.
+  private var lastApplication: NSRunningApplication?
   private var pending: String?
   private var voiceTarget: ManagerVoiceTarget?
   // Only the digest and identity live past an interrupted click. Retrying a
@@ -65,6 +89,8 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var lastManagerCard: String?
   private var nativeManagerTarget: NativeManagerTarget?
   private var nativeManagerActive = false
+  /// Core waits for the owner's word on one action. Its card is in the workspace.
+  private var coreApproval = false
   private var nativeManagerTranscript: [(role: String, text: String)] = []
   private let sessionCache = PillSessionCache()
   private let monitor = SessionMonitor()
@@ -83,9 +109,29 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var hiddenPanels = Set<String>()
   private var refreshing = false
   private var cliState: CliInstallState = CliBootstrap.status()
+  private var clientSetup: ClientSetup?
+  /// The setup is still open: its window comes instead of one that would start the client.
+  private var presentsSetup: Bool {
+    guard let clientSetup, !clientSetup.isDone else { return false }
+    clientSetup.present()
+    return true
+  }
   private var updateState: AppUpdateState = .disabled
+  #if SYNTH_NOTEBOOK
+    private var notebookHost: NotebookCodingHost?
+    private var activeNotebookWorkspace: String?
+    /// Read at the start for the last project, then used by the notebook.
+    private var notebookService: NotebookService?
+    private lazy var unifiedLaunchPolicy: NotebookLaunchPolicy = NotebookLaunchPolicy.evaluate(
+      arguments: CommandLine.arguments,
+      environment: ProcessInfo.processInfo.environment,
+      hasSavedCodingSessions: !Setup.saved.isEmpty,
+      resumingSavedSession: NotebookSavedSessions.resuming != nil
+    )
+  #endif
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    _ = draftKeeper
     installKeyboardCommands()
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     item.button?.image = NSImage(
@@ -105,15 +151,27 @@ final class Companion: NSObject, NSApplicationDelegate {
     }
     pill.onRoute = { [weak self] in self?.updateControls() }
     pill.onSessions = { [weak self] in self?.toggleSessions() }
+    pill.onChooseSession = { [weak self] button in
+      self?.sessionsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
+    }
+    pill.onNewSession = { [weak self] in
+      guard let self else { return }
+      self.offerSession(self.pill.draft.stringValue)
+    }
     pill.onWorkspace = { [weak self] in self?.showWorkspace() }
     pill.onManagerDraftChange = { [weak self] in self?.refreshManagerDraft() }
     pill.onPanels = { [weak self] in self?.syncWorkspace() }
+    pill.panelMux.messageBox = { [weak self] draft in
+      self?.addPanelDraft(draft) ?? .refused(.unavailable)
+    }
     pill.onCardDismiss = { [weak self] in
       self?.sessionCache.markCardHidden(for: self?.runtime?.destination)
     }
     pill.onProposal = { [weak self] goal in
       guard let self else { return }
-      guard self.pill.draft.stringValue.isEmpty else {
+      // The card may hold the draft itself.
+      let draft = self.pill.draft.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard draft.isEmpty || draft == goal else {
         self.pill.setStatus("Current draft still open")
         return
       }
@@ -127,6 +185,8 @@ final class Companion: NSObject, NSApplicationDelegate {
           return
         }
         self.messageManager(approved: offer)
+      } else if command == "Open decision", self.waitingCount == 0, self.coreApproval {
+        self.showWorkspace()
       } else if command == "Open decision" {
         let active = (self.current["questions"] as? [Object] ?? []).filter {
           ["waiting", "deferred"].contains($0["status"] as? String ?? "")
@@ -212,6 +272,8 @@ final class Companion: NSObject, NSApplicationDelegate {
           self.pill.updateSend()
           if NSApp.isActive { self.pill.focusDraft() }
           self.pill.setStatus(status)
+        } else if delivery == "manager", let destination, destination.run.hasPrefix("code-") {
+          self.keepSpoken(text, for: destination)
         } else {
           self.pill.parkTranscript(text, for: destination, recipient: delivery)
           self.pill.setStatus(status)
@@ -219,7 +281,12 @@ final class Companion: NSObject, NSApplicationDelegate {
       }
     }
     cliState = CliBootstrap.status()
-    if AppUpdateCheck.isEnabled() {
+    #if SYNTH_NOTEBOOK
+      let allowUpdates = unifiedLaunchPolicy.allowUpdateCheckOnLaunch && AppUpdateCheck.isEnabled()
+    #else
+      let allowUpdates = AppUpdateCheck.isEnabled()
+    #endif
+    if allowUpdates {
       updateState = .checking
       Task(priority: .utility) { [weak self] in
         let state = await AppUpdateCheck.check()
@@ -233,7 +300,11 @@ final class Companion: NSObject, NSApplicationDelegate {
     rebuildMenu()
     let choice =
       Shortcut.Choice(rawValue: UserDefaults.standard.string(forKey: "shortcut") ?? "") ?? .space
-    installShortcut(choice, onLaunch: true)
+    #if SYNTH_NOTEBOOK
+      if unifiedLaunchPolicy.allowGlobalShortcutOnLaunch { installShortcut(choice, onLaunch: true) }
+    #else
+      installShortcut(choice, onLaunch: true)
+    #endif
     let center = NSWorkspace.shared.notificationCenter
     for name in [
       NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification,
@@ -241,6 +312,9 @@ final class Companion: NSObject, NSApplicationDelegate {
     ] {
       center.addObserver(self, selector: #selector(suspendCapture(_:)), name: name, object: nil)
     }
+    center.addObserver(
+      self, selector: #selector(leftApplication(_:)),
+      name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(suspendCapture(_:)),
       name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
@@ -254,14 +328,53 @@ final class Companion: NSObject, NSApplicationDelegate {
       NotificationCenter.default.addObserver(
         self, selector: #selector(handleDictationFocusResign(_:)), name: name, object: nil)
     }
-    let workspace = UserDefaults.standard.bool(forKey: "workspaceOnLaunch")
-    if let last = Setup.saved.first {
-      connect(last, restoring: true)
+    #if SYNTH_NOTEBOOK
+      let workspace = unifiedLaunchPolicy.openUnifiedWindowOnLaunch
+    #else
+      let workspace = UserDefaults.standard.bool(forKey: "workspaceOnLaunch")
+    #endif
+    let explicitOffline =
+      CommandLine.arguments.contains("--offline")
+      || ProcessInfo.processInfo.environment["SYNTH_CODE_OFFLINE"] == "1"
+    let begin: () -> Void = { [weak self] in self?.begin(workspace: workspace, explicitOffline: explicitOffline) }
+    guard !explicitOffline, let client = try? Setup.usageClient(),
+      let setup = try? ClientSetup(client: client, begin: begin) else { return begin() }
+    setup.onChange = { [weak self] in self?.syncWorkspace() }
+    clientSetup = setup
+    setup.start()
+  }
+
+  /// Everything that may start the client comes after its setup.
+  private func begin(workspace: Bool, explicitOffline: Bool) {
+    #if SYNTH_NOTEBOOK
+      let allowAutoConnect = !explicitOffline || NotebookSavedSessions.resuming != nil
+    #else
+      let allowAutoConnect = !explicitOffline
+    #endif
+    if allowAutoConnect, let last = sessionToConnect() {
+      #if SYNTH_NOTEBOOK
+        let reopen = NotebookSavedSessions.resuming == last && last.privateConversation
+        connect(last, restoring: true, inApp: true, reopenSavedThread: reopen)
+      #else
+        connect(last, restoring: true)
+      #endif
     } else {
       updatingState("Synth Code")
       if !workspace { reveal() }
     }
     if workspace { showWorkspace() }
+  }
+
+  private func sessionToConnect() -> Destination? {
+    let saved = Setup.saved
+    #if SYNTH_NOTEBOOK
+      guard unifiedLaunchPolicy.returnsToLastProject, !saved.isEmpty else { return saved.first }
+      notebookService = try? NotebookService()
+      let last = notebookService.flatMap { NotebookLocalState(directory: $0.owner).lastFolder }
+      return unifiedLaunchPolicy.session(from: saved, last: last)
+    #else
+      return saved.first
+    #endif
   }
 
   private func syncVisualPanelBridge(_ snapshot: Object, client: Runtime) {
@@ -288,8 +401,20 @@ final class Companion: NSObject, NSApplicationDelegate {
       else { return }
       self.schedulePushRefresh(for: client)
     }
+    bridge.fetchBlockAnswers { [weak self, weak client] in
+      guard let client, self?.runtime === client else { throw Refusal("detached") }
+      try await client.savePanels(in: directory)
+    }
     visualPanelBridge = bridge
     bridge.start()
+  }
+
+  /// The panels on screen always belong to the attached session, so its message box takes the draft.
+  private func addPanelDraft(_ draft: String) -> MessagePlacement {
+    guard let session = runtime?.destination else { return .refused(.unavailable) }
+    showWorkspace()
+    guard let desktop, desktop.visible else { return .refused(.unavailable) }
+    return desktop.addToMessage(draft, session: session)
   }
 
   private func stopVisualPanelBridge() {
@@ -302,9 +427,14 @@ final class Companion: NSObject, NSApplicationDelegate {
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
-    if let desktop, desktop.visible { desktop.present() }
-    else if UserDefaults.standard.bool(forKey: "workspaceOnLaunch") { showWorkspace() }
-    else { reveal() }
+    #if SYNTH_NOTEBOOK
+      if let desktop, desktop.visible { desktop.present() }
+      else { showWorkspace() }
+    #else
+      if let desktop, desktop.visible { desktop.present() }
+      else if UserDefaults.standard.bool(forKey: "workspaceOnLaunch") { showWorkspace() }
+      else { reveal() }
+    #endif
     return false
   }
 
@@ -316,6 +446,48 @@ final class Companion: NSObject, NSApplicationDelegate {
     voiceTarget = nil
     pill.dictationGuard.reset()
     pill.dismissCard(reset: true)
+  }
+
+  /// A closed session is asked through a connection of its own, which ends with the request.
+  private lazy var spoken = SpokenOutbox { [weak self] session, action, arguments in
+    if let shown = self?.runtime, shown.destination == session {
+      return try await shown.request(action, arguments)
+    }
+    let own = Runtime(session)
+    defer { own.close() }
+    return try await own.request(action, arguments)
+  }
+
+  private func keepSpoken(_ text: String, for session: Destination) {
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let hold = await self.spoken.add(text, to: session)
+      self.showSpoken(hold, for: session)
+    }
+  }
+
+  /// Words a session could not take are offered to it again each time it is read.
+  private func offerSpoken(to session: Destination) {
+    let before = spoken.held[session]
+    guard before != nil, Date().timeIntervalSince(spokenOffered) > 5 else { return }
+    spokenOffered = Date()
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let hold = await self.spoken.deliver(to: session)
+      if self.spoken.held[session] != before { self.showSpoken(hold, for: session) }
+    }
+  }
+
+  private var spokenOffered = Date.distantPast
+
+  private func showSpoken(_ hold: SpokenHold?, for session: Destination) {
+    if let words = spoken.takeBack(from: session) {
+      pill.parkTranscript(words, for: session, recipient: "manager")
+    }
+    let shown = runtime?.destination == session
+    let place = shown ? "Manager draft" : sessionLabel(session)
+    pill.setStatus(hold?.label ?? "Dictation added · " + place)
+    if shown, let hold { desktop?.managerDraftHeld(hold) }
   }
 
   private var dictationFocusResignPolicy: DictationFocusGuard.FocusResignPolicy {
@@ -400,7 +572,23 @@ final class Companion: NSObject, NSApplicationDelegate {
     workerRevision = nil
   }
 
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard !draftKeeper.save() else { return .terminateNow }
+    let alert = Dialog()
+    alert.messageText = "Unsent messages not saved"
+    alert.informativeText = "Quitting now loses them."
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Quit anyway")
+    return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
+    draftKeeper.close()
+    clientSetup?.stop()
+    #if SYNTH_NOTEBOOK
+      notebookHost?.close()
+    #endif
+    signInHelper.cancel()
     desktop?.cancelAccountAction()
     standaloneDeviceSheet.dismiss()
     Task { @MainActor [weak self] in await self?.standaloneAuth.cancel() }
@@ -415,96 +603,118 @@ final class Companion: NSObject, NSApplicationDelegate {
 
   // Scope shortcuts to this app's responder chain.
   private func installKeyboardCommands() {
-    let main = NSMenu()
-    let app = NSMenu(title: "Synth Code")
-    let edit = NSMenu(title: "Edit")
-    for submenu in [app, edit] {
-      let entry = NSMenuItem()
-      entry.submenu = submenu
-      main.addItem(entry)
-    }
-    app.addItem(withTitle: "New thread", action: #selector(newWorkspaceThread), keyEquivalent: "n").target = self
-    app.addItem(withTitle: "Search threads", action: #selector(searchWorkspace), keyEquivalent: "k").target = self
-    app.addItem(withTitle: "Show pill", action: #selector(reveal), keyEquivalent: "j").target = self
-    app.addItem(withTitle: "Open Synth Code", action: #selector(showWorkspace), keyEquivalent: "0").target = self
-    app.addItem(withTitle: "Close Window", action: #selector(hideWorkspace), keyEquivalent: "w").target = self
-    app.addItem(.separator())
-    app.addItem(withTitle: "Plugins…", action: #selector(openPlugins), keyEquivalent: "").target =
-      self
-    app.addItem(withTitle: "Settings…", action: #selector(preferences), keyEquivalent: ",").target =
-      self
-    app.addItem(.separator())
-    app.addItem(withTitle: "Quit Synth Code", action: #selector(quit), keyEquivalent: "q")
-      .target = self
-    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-    edit.addItem(
-      withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-    let threads = NSMenu(title: "Threads")
-    let threadItem = NSMenuItem()
-    threadItem.submenu = threads
-    main.addItem(threadItem)
-    let pin = threads.addItem(withTitle: "Toggle pin", action: #selector(toggleWorkspacePin), keyEquivalent: "p")
-    pin.keyEquivalentModifierMask = [.command, .shift]
-    pin.target = self
-    threads.addItem(.separator())
-    for index in 1...9 {
-      let item = threads.addItem(withTitle: "Thread \(index)", action: #selector(selectWorkspaceThread(_:)), keyEquivalent: String(index))
-      item.tag = index - 1
-      item.target = self
-    }
-    NSApp.mainMenu = main
+    #if SYNTH_NOTEBOOK
+      NSApp.mainMenu = NotebookApplication.buildMenu(
+        notebookTarget: self,
+        notebookAction: #selector(performNotebookMenu(_:)),
+        populateAppMenu: { app in
+          app.addItem(withTitle: "Show pill", action: #selector(Self.reveal), keyEquivalent: "j").target = self
+          app.addItem(withTitle: "Usage", action: #selector(Self.showBalance), keyEquivalent: "").target = self
+          app.addItem(withTitle: "Plugins…", action: #selector(Self.openPlugins), keyEquivalent: "").target = self
+          app.addItem(withTitle: "Settings…", action: #selector(Self.preferences), keyEquivalent: ",").target = self
+        },
+        insertCompanionMenus: { main in
+          let threads = NSMenuItem()
+          threads.submenu = NotebookThreadCommand.menu(target: self, action: #selector(Self.performNotebookMenu(_:)))
+          main.addItem(threads)
+        }
+      )
+      return
+    #else
+      let main = NSMenu()
+      let app = NSMenu(title: "Synth Code")
+      let edit = NSMenu(title: "Edit")
+      for submenu in [app, edit] {
+        let entry = NSMenuItem()
+        entry.submenu = submenu
+        main.addItem(entry)
+      }
+      app.addItem(withTitle: "New thread", action: #selector(newWorkspaceThread), keyEquivalent: "n").target = self
+      app.addItem(withTitle: "Search threads", action: #selector(searchWorkspace), keyEquivalent: "k").target = self
+      app.addItem(withTitle: "Show pill", action: #selector(reveal), keyEquivalent: "j").target = self
+      app.addItem(withTitle: "Open Synth Code", action: #selector(showWorkspace), keyEquivalent: "0").target = self
+      app.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+      app.addItem(.separator())
+      app.addItem(withTitle: "Plugins…", action: #selector(openPlugins), keyEquivalent: "").target =
+        self
+      app.addItem(withTitle: "Settings…", action: #selector(preferences), keyEquivalent: ",").target =
+        self
+      app.addItem(.separator())
+      app.addItem(withTitle: "Quit Synth Code", action: #selector(quit), keyEquivalent: "q")
+        .target = self
+      edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+      edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+      edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+      edit.addItem(
+        withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+      let threads = NSMenu(title: "Threads")
+      let threadItem = NSMenuItem()
+      threadItem.submenu = threads
+      main.addItem(threadItem)
+      let pin = threads.addItem(withTitle: "Toggle pin", action: #selector(toggleWorkspacePin), keyEquivalent: "p")
+      pin.keyEquivalentModifierMask = [.command, .shift]
+      pin.target = self
+      threads.addItem(.separator())
+      for index in 1...9 {
+        let item = threads.addItem(withTitle: "Thread \(index)", action: #selector(selectWorkspaceThread(_:)), keyEquivalent: String(index))
+        item.tag = index - 1
+        item.target = self
+      }
+      NSApp.mainMenu = main
+    #endif
   }
 
+  private lazy var statusMenu = StatusMenuPresenter(
+    state: { [weak self] in self?.statusMenuState ?? .init() }, perform: { [weak self] in self?.perform($0) })
+
   private func rebuildMenu() {
-    let menu = NSMenu()
-    func add(_ label: String, _ action: Selector, value: Destination? = nil) {
-      let entry = NSMenuItem(title: label, action: action, keyEquivalent: "")
-      entry.target = self
-      entry.representedObject = value
-      menu.addItem(entry)
+    statusMenu.refresh()
+    item?.menu = statusMenu.menu
+  }
+
+  private var statusMenuState: StatusMenu.State {
+    var state = StatusMenu.State()
+    state.waiting = runtime == nil ? 0 : decisionCount
+    state.pillShown = pill.window.isVisible
+    state.shortcut = selectedShortcut?.rawValue
+    state.sessions = visibleRoutes.map {
+      .init(name: sessionLabel($0), destination: $0, current: $0 == runtime?.destination)
     }
-    add("Show pill   " + (selectedShortcut?.rawValue ?? "No shortcut"), #selector(reveal))
-    add("Hide pill", #selector(hide))
-    let openApp = NSMenuItem(title: "Open Synth Code", action: #selector(showWorkspace), keyEquivalent: "0")
-    openApp.target = self
-    menu.addItem(openApp)
-    if managesAgents { add(monitorTitle, #selector(toggleSessions)) }
-    add("New local session", #selector(newSession))
-    add("New metered session…", #selector(modelSession))
-    add("Attach project…", #selector(openProject))
-    for destination in visibleRoutes {
-      add(sessionLabel(destination), #selector(chooseProject(_:)), value: destination)
+    state.attached = runtime != nil
+    state.sessionList = managesAgents ? monitor.shown : nil
+    state.panelsHidden = hidden
+    state.somePanelsClosed = !hiddenPanels.isEmpty
+    if case .updateAvailable(let latest, let address) = updateState { state.update = .init(version: latest, address: address) }
+    state.commandLine = .init(words: cliState.isManaged ? cliState.statusLabel : cliState.actionLabel, managed: cliState.isManaged)
+    state.remembers = Setup.historyEditable ? !UserDefaults.standard.bool(forKey: "noHistory") : nil
+    return state
+  }
+
+  private func perform(_ command: StatusMenu.Command) {
+    switch command {
+    case .decide: if waitingCount == 0, coreApproval { showWorkspace() } else { chooseQuestion() }
+    case .openApp: showWorkspace()
+    case .pill: if pill.window.isVisible { hide() } else { reveal() }
+    case .session(let destination): if routes.contains(destination) { connect(destination) }
+    case .newSession: newSession()
+    case .meteredSession: modelSession()
+    case .attachProject: openProject()
+    case .sessionList: toggleSessions()
+    case .stopReview: stop()
+    case .detach: detach()
+    case .panels: togglePanels()
+    case .hiddenPanels: restorePanels()
+    case .reviewSelection: review()
+    case .settings: preferences()
+    case .plugins: openPlugins()
+    case .usage: readiness()
+    case .projectContext:
+      break  // a build without the context window has no such entry in its menu
+    case .update: openAppUpdate()
+    case .commandLine: installCLI()
+    case .connections: forgetConnections()
+    case .quit: quit()
     }
-    menu.addItem(.separator())
-    add(hidden ? "Show panels" : "Hide panels", #selector(togglePanels))
-    if !hidden && !hiddenPanels.isEmpty { add("Show hidden panels", #selector(restorePanels)) }
-    add("Review selection", #selector(review))
-    add("Pending questions", #selector(chooseQuestion))
-    add("Access and usage", #selector(readiness))
-    add("Plugins…", #selector(openPlugins))
-    if cliState.isManaged {
-      let cliItem = NSMenuItem(title: cliState.statusLabel, action: nil, keyEquivalent: "")
-      cliItem.isEnabled = false
-      menu.addItem(cliItem)
-    } else {
-      add(cliState.actionLabel, #selector(installCLI))
-    }
-    if case .updateAvailable(let latest, _) = updateState {
-      add("Update \(latest)", #selector(openAppUpdate))
-    }
-    add("Settings…", #selector(preferences))
-    if Setup.historyEditable {
-      add(
-        UserDefaults.standard.bool(forKey: "noHistory")
-          ? "Remember connections" : "Forget saved connections", #selector(forgetConnections))
-    }
-    add("Stop review…", #selector(stop))
-    add("Detach", #selector(detach))
-    menu.addItem(.separator())
-    add("Quit Synth Code", #selector(quit))
-    item.menu = menu
   }
 
   private func installShortcut(_ choice: Shortcut.Choice, onLaunch: Bool = false) {
@@ -525,11 +735,26 @@ final class Companion: NSObject, NSApplicationDelegate {
     guard let route = sender.representedObject as? Destination, routes.contains(route) else {
       return
     }
+    connectWithDraft(route)
+  }
+
+  /// A draft written without a session belongs to none, so it goes to the one that the person opens for it.
+  private func connectWithDraft(_ route: Destination) {
+    let text = runtime == nil && draftDestination == nil && pill.delivery == "manager" ? pill.draft.stringValue : ""
+    if !text.isEmpty { pill.draft.stringValue = "" }
     connect(route)
+    if !text.isEmpty, pill.draft.stringValue.isEmpty { pill.draft.stringValue = text }
+    updateControls()
+  }
+
+  private func offerSession(_ goal: String) {
+    let title = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+    let brief = title.isEmpty ? "New session" : title
+    pill.present(.init(heading: "Local session", text: brief, goal: brief))
   }
 
   @objc private func openProject() {
-    chooseProjectDestination { connect($0) }
+    chooseProjectDestination { connectWithDraft($0) }
   }
 
   private func chooseProjectDestination(_ chosen: (Destination) -> Void) {
@@ -566,13 +791,22 @@ final class Companion: NSObject, NSApplicationDelegate {
     pill.title.stringValue = sessionLabel(destination) + " · attaching"
     pill.setStatus(Pill.standby)
     updateControls()
-    if restoring && !UserDefaults.standard.bool(forKey: "workspaceOnLaunch") {
-      // An automatic reconnect must not take keystrokes from the foreground app.
-      pill.placeForReveal()
-      pill.window.presentUpdate()
-    } else if !restoring && !inApp {
-      reveal()
-    }
+    #if SYNTH_NOTEBOOK
+      if !restoring && !CommandLine.arguments.contains("--offline")
+        && ProcessInfo.processInfo.environment["SYNTH_CODE_OFFLINE"] != "1"
+      {
+        desktop?.setAccountlessOffline(false)
+      }
+      if !restoring && !inApp { reveal() }
+    #else
+      if restoring && !UserDefaults.standard.bool(forKey: "workspaceOnLaunch") {
+        // An automatic reconnect must not take keystrokes from the foreground app.
+        pill.placeForReveal(asked: false)
+        pill.window.presentUpdate()
+      } else if !restoring && !inApp {
+        reveal()
+      }
+    #endif
     pushCoordinator.reset(cursor: 0)
     pushCoordinator.markDisconnected()
     latestAutomationProjection = nil
@@ -600,49 +834,38 @@ final class Companion: NSObject, NSApplicationDelegate {
     pushCoordinator.onPortalChanged = { [weak self] payload in
       self?.desktop?.applyPortalChanged(payload)
     }
-    poll = Task { [weak self] in
-      while !Task.isCancelled {
-        guard let self, self.runtime === next else { break }
-        if !next.isPushStreamConnected {
-          let negotiated: BridgeProtocol? = await Task.detached(priority: .userInitiated) {
-            try? next.connectPushStream(
-              onEvent: { [weak self] event in
-                Task { @MainActor in
-                  guard let self, self.runtime === next else { return }
-                  self.pushCoordinator.handle(event)
-                }
-              },
-              onDisconnect: { [weak self] in
-                Task { @MainActor in
-                  guard let self, self.runtime === next else { return }
-                  self.pushCoordinator.markDisconnected()
-                  self.wakePushReconnectLoop()
-                }
-              }
-            )
-          }.value
-          guard !Task.isCancelled, self.runtime === next else { break }
-          if negotiated == .pushV1 {
-            self.pushCoordinator.markConnected(initialCursor: self.desktopCursor)
-            self.forceDesktopThreadRefresh = true
-            let afterCursor = self.desktopCursor ?? 0
-            Task { _ = try? await next.request("bridge.subscribe", ["after": afterCursor]) }
-            await self.refresh(next)
-          } else {
-            self.pushCoordinator.markDisconnected()
-            await self.refresh(next)
-          }
-        }
-        guard !Task.isCancelled, self.runtime === next else { break }
-        if next.isPushStreamConnected {
-          await self.waitForPushDisconnect(for: next)
-        } else {
-          // Slow fallback reconnect health check only while push stream is disconnected.
-          try? await Task.sleep(nanoseconds: 3_000_000_000)
-        }
-      }
-    }
+    let stream = SessionStream(
+      client: next, coordinator: pushCoordinator,
+      refresh: { [weak self] in
+        guard let self else { return }
+        self.forceDesktopThreadRefresh = true
+        if self.refreshing { self.pendingPushRefresh = true } else { await self.refresh(next) }
+      },
+      lost: { [weak self] in self?.showLink(.reconnecting) })
+    sessionStream = stream
+    poll = Task { await stream.run() }
     rebuildMenu()
+  }
+
+  /// TEXT was sent in SESSION. No field of the app may offer the same words as a draft of that session.
+  private func draftSent(_ text: String, in session: Destination) {
+    pill.sent(text, in: session)
+    desktop?.sent(text, in: session)
+    draftKeeper.save()
+  }
+
+  /// Messages that other clients of the session sent since the last look.
+  private func noteSent(_ rows: [Object], in session: Destination) {
+    let sent = rows.compactMap { row -> (seq: Int, text: String)? in
+      guard row["role"] as? String == "user", let seq = row["seq"] as? Int, let text = row["text"] as? String
+      else { return nil }
+      return (seq, text)
+    }
+    let last = draftKeeper.seen[session]
+    if let seen = last {
+      for message in sent where message.seq > seen { draftSent(message.text, in: session) }
+    }
+    draftKeeper.saw(max(last ?? 0, sent.map(\.seq).max() ?? 0), in: session)
   }
 
   private func refreshManagerDraft() {
@@ -662,27 +885,11 @@ final class Companion: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func waitForPushDisconnect(for client: Runtime) async {
-    await withTaskCancellationHandler {
-      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        guard runtime === client, client.isPushStreamConnected, !Task.isCancelled else {
-          continuation.resume()
-          return
-        }
-        pushReconnectWaiter?.resume()
-        pushReconnectWaiter = continuation
-      }
-    } onCancel: {
-      Task { @MainActor [weak self] in
-        self?.wakePushReconnectLoop()
-      }
-    }
-  }
-
-  private func wakePushReconnectLoop() {
-    let waiter = pushReconnectWaiter
-    pushReconnectWaiter = nil
-    waiter?.resume()
+  /// Every place that shows work as running follows the one state of the connection.
+  private func showLink(_ link: SessionLink) {
+    desktop?.setLink(link)
+    pill.panelMux.confirmed = link == .live
+    if link != .live { pill.busy = false }
   }
 
   private func handlePluginsChanged(_ payload: Object) {
@@ -712,7 +919,8 @@ final class Companion: NSObject, NSApplicationDelegate {
     hide()
     poll?.cancel()
     poll = nil
-    wakePushReconnectLoop()
+    sessionStream?.stop()
+    sessionStream = nil
     pushCoordinator.markDisconnected()
     pushCoordinator.reset(cursor: 0)
     pendingPushRefresh = false
@@ -726,6 +934,7 @@ final class Companion: NSObject, NSApplicationDelegate {
     conversationRevision = nil
     nativeManagerTarget = nil
     nativeManagerActive = false
+    coreApproval = false
     pill.nativeManagerTarget = nil
     pill.nativeManager = nil
     recoveryDetail = ""
@@ -740,13 +949,15 @@ final class Companion: NSObject, NSApplicationDelegate {
   @objc private func quit() { NSApp.terminate(nil) }
 
   @objc private func reveal() {
-    guard NSApp.modalWindow == nil else { return }
+    guard NSApp.modalWindow == nil, !presentsSetup else { return }
     if runtime == nil, let draftDestination {
       connect(draftDestination)
       return
     }
     if !pill.window.isVisible {
-      priorApplication = NSWorkspace.shared.frontmostApplication
+      priorApplication = FocusReturn.target(
+        front: NSWorkspace.shared.frontmostApplication, own: .current, last: lastApplication,
+        windowOpen: desktop?.visible == true)
     }
     pill.placeForReveal()
     // A Dock click or the reveal shortcut is an explicit request, even over another app.
@@ -756,6 +967,13 @@ final class Companion: NSObject, NSApplicationDelegate {
     refreshManagerDraft()
   }
 
+  @objc private func leftApplication(_ notification: Notification) {
+    guard let left = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+      left != .current else { return }
+    lastApplication = left
+  }
+
+  /// Puts the pill away. Work that is under way in the session goes on.
   @objc private func hide() {
     monitor.hide()
     pill.cancelProposal()
@@ -816,12 +1034,19 @@ final class Companion: NSObject, NSApplicationDelegate {
       ready && (pill.delivery == "manager" ? local : (active && !outstanding && !direct))
     balanceLabel()
     pill.canSendVoice = voiceTargetMatches
-    let count = (current["waiting"] as? Int ?? 0) + (current["deferred"] as? Int ?? 0)
-    pill.showEditor(runtime != nil, questions: count,
-                    managerSession: pill.activeSession.map(managerDraftOwnerLabel))
+    let count = waitingCount
+    #if SYNTH_NOTEBOOK
+      notebookHost?.updateWaitingQuestionsCount(count)
+    #endif
+    pill.managerProject = pill.activeSession.map(managerProject) ?? ""
+    pill.showEditor(runtime != nil, questions: decisionCount, managerSession: pill.activeSession.map(managerDraftOwnerLabel))
+    MenuBarMark.show(waiting: runtime == nil ? 0 : decisionCount, on: item?.button)
     syncWorkspace()
   }
 
+  /// The decisions that wait for the owner, by the bridge's count.
+  private var waitingCount: Int { (current["waiting"] as? Int ?? 0) + (current["deferred"] as? Int ?? 0) }
+  private var decisionCount: Int { waitingCount + (coreApproval ? 1 : 0) }
   private var binding: Object { current["binding"] as? Object ?? [:] }
 
   private func updatingState(_ label: String) {
@@ -861,7 +1086,7 @@ final class Companion: NSObject, NSApplicationDelegate {
         desktop?.applyAuthEvent(authEvent)
         standaloneAuth.handlePipeEvent(authEvent)
       }
-      desktop?.setOffline(false)
+      showLink(client.isStreamOpen ? .live : .reconnecting)
       syncVisualPanelBridge(result, client: client)
       if let epoch = current["epoch"] as? String, epoch != result["epoch"] as? String {
         let next = result["binding"] as? Object
@@ -898,15 +1123,7 @@ final class Companion: NSObject, NSApplicationDelegate {
       let waiting = result["waiting"] as? Int ?? 0
       let reason = recovery["reason"] as? String ?? ""
       let issue = !["", "healthy", "unobserved"].contains(reason)
-      recoveryDetail = ""
-      if issue {
-        var detail = reason.replacingOccurrences(of: "_", with: " ").capitalized
-        if let seq = recovery["receipt"] as? Int { detail += " · #\(seq)" }
-        if let action = recovery["action"] as? String {
-          detail += " · " + action.replacingOccurrences(of: "_", with: " ")
-        }
-        recoveryDetail = detail
-      }
+      recoveryDetail = issue ? SessionTrouble.word(reason) : ""
       let unresolved = (result["submissions"] as? [Object] ?? []).contains {
         $0["status"] as? String == "in_doubt"
       }
@@ -919,6 +1136,7 @@ final class Companion: NSObject, NSApplicationDelegate {
         conversationRevision = nil
         nativeManagerTarget = nil
         nativeManagerActive = false
+        coreApproval = false
         pill.nativeManagerTarget = nil
         pill.nativeManager = nil
         pill.busy = false
@@ -940,6 +1158,7 @@ final class Companion: NSObject, NSApplicationDelegate {
           Task { _ = try? await client.acknowledgeResync(cursor: snapshotCursor) }
         }
       }
+      if isNative { offerSpoken(to: client.destination) }
       if isNative, let epoch = result["epoch"] as? String {
         let route = client.destination
         let workspace = desktop?.managerDraftRequest(for: route, epoch: epoch)
@@ -971,6 +1190,8 @@ final class Companion: NSObject, NSApplicationDelegate {
         do {
           let frame = try await client.request("desktop-thread", ["epoch": epoch])
           guard runtime === client else { return }
+          // A long record is added up over several frames, also while nothing else happens.
+          forceDesktopThreadRefresh = frame["agents_reading"] as? Bool == true
           if let frameCursor = frame["cursor"] as? Int {
             pushCoordinator.syncSnapshotCursor(frameCursor)
             if pushCoordinator.pendingResyncAck && client.isPushStreamConnected {
@@ -980,19 +1201,17 @@ final class Companion: NSObject, NSApplicationDelegate {
           }
           func messages(_ target: String) -> [Desktop.Message] {
             (frame["items"] as? [Object] ?? []).compactMap { row -> Desktop.Message? in
-              guard row["recipient"] as? String == target, let text = row["text"] as? String else { return nil }
-              if row["to"] as? String == "core" {
-                return Desktop.Message.sideRequest(from: row["role"] as? String ?? "", text: text)
-              }
-              guard let role = Desktop.Message.Role(rawValue: row["role"] as? String ?? "") else { return nil }
-              return .init(role, text, detail: row["detail"] as? String, model: row["model"] as? String)
+              row["recipient"] as? String == target ? Desktop.Message(row) : nil
             }
           }
+          noteSent(frame["items"] as? [Object] ?? [], in: client.destination)
           let entries = messages("core")
           let managerMessages = messages("manager")
           if let desktop {
-            desktop.updateLive(frame, threads: ["manager": managerMessages, "side": messages("side"),
-                                                "visualizer": messages("visualizer")])
+            let side = (frame["agents"] as? [Object] ?? []).filter { $0["group"] as? String == "side" }
+              .compactMap { $0["id"] as? String }
+            desktop.updateLive(frame, threads: Dictionary(
+              uniqueKeysWithValues: Set(side + ["manager", "side", "visualizer"]).map { ($0, messages($0)) }))
             desktop.setManager(managerMessages)
             if desktopCursor == nil && pending == nil && !desktop.input.isHidden { desktop.setSending(false) }
           }
@@ -1026,8 +1245,10 @@ final class Companion: NSObject, NSApplicationDelegate {
             let manager = (frame["side_models"] as? [String: String])?["manager"]
             pill.nativeManager = manager.flatMap { $0.isEmpty ? nil : "Manager · " + WorkspaceType.modelName($0) }
           }
+          coreApproval = frame["approval"] is Object
           let activeTurns = frame["active"] as? [String: String] ?? [:]
           nativeManagerActive = activeTurns.values.contains("manager")
+          pill.managerWaits(nativeManagerActive ? 0 : (frame["waiting"] as? [String: Int])?["manager"] ?? 0)
           let managerRows = (frame["items"] as? [Object] ?? []).filter {
             $0["recipient"] as? String == "manager"
           }
@@ -1037,8 +1258,14 @@ final class Companion: NSObject, NSApplicationDelegate {
             else { return nil }
             return (role: role, text: text)
           }
-          if nativeManagerActive {
-            pill.waitForManager()
+          if let turn = activeTurns.first(where: { $0.value == "manager" })?.key {
+            // A row without a place in the journal is still being written.
+            let live = managerRows.last { $0["seq"] == nil && $0["role"] as? String == "agent" }
+            if let text = live?["text"] as? String, !text.isEmpty {
+              pill.show(partial: text, turn: turn, model: resolved)
+            } else {
+              pill.waitForManager()
+            }
           } else {
             pill.busy = false
             if let lastAgent = managerRows.last(where: { $0["role"] as? String == "agent" }),
@@ -1061,15 +1288,12 @@ final class Companion: NSObject, NSApplicationDelegate {
           desktop?.setCore(entries, model: frame["model"] as? String ?? "",
                            permission: frame["permissions"] as? String ?? "",
                            agents: (frame["agents"] as? [Object] ?? []).compactMap(Desktop.Agent.init),
-                           canManage: frame["manager_enabled"] as? Bool == true)
+                           manager: .init(reported: frame["manager_enabled"] as? Bool))
           if BridgePushCoordinator.hasAutomationPayload(frame),
             let projection = try? BridgePushCoordinator.decodeAutomationProjection(from: frame)
           {
             latestAutomationProjection = projection
             desktop?.setAutomations(projection)
-          } else if (frame["automations"] as? [Any])?.isEmpty == true {
-            latestAutomationProjection = nil
-            desktop?.setAutomations(nil)
           }
         } catch {
           guard runtime === client else { return }
@@ -1095,6 +1319,7 @@ final class Companion: NSObject, NSApplicationDelegate {
         guard runtime === client else { return }
       }
       updateControls()
+      desktop?.setCodexTurns(attached ? CodexTurns(result) : nil)
       if !hidden {
         guard runtime === client else { return }
         await mirror(result["views"] as? [Object] ?? [], client: client)
@@ -1113,11 +1338,14 @@ final class Companion: NSObject, NSApplicationDelegate {
       }
     } catch {
       guard runtime === client else { return }
+      // The stream ended under this request. `SessionStream` opens the next one and reads again.
+      if (error as? Refusal)?.code == "detached" { return showLink(.reconnecting) }
       saveSessionSnapshot(for: client.destination)
       current = [:]
       desktopCursor = nil
       nativeManagerTarget = nil
       nativeManagerActive = false
+      coreApproval = false
       pill.nativeManagerTarget = nil
       let destination = client.destination
       let offline = (error as? Refusal)?.code == "local_unavailable" && destination.port == nil
@@ -1127,7 +1355,7 @@ final class Companion: NSObject, NSApplicationDelegate {
         desktop?.setCore([], model: "", permission: "")
       }
       if pending == nil && !offline { desktop?.setSending(false, error: error.localizedDescription) }
-      desktop?.setOffline(offline)
+      showLink(offline ? .offline : .unavailable)
       stopVisualPanelBridge()
       voiceTarget = nil
       clearConversation(keepCard: true)
@@ -1139,12 +1367,12 @@ final class Companion: NSObject, NSApplicationDelegate {
   }
 
   static func cost(_ data: Object?, manager: Bool = false) -> String {
-    guard let data else { return "No bound review · speech on device" }
+    guard let data else { return "Voice on this Mac" }
     if data["basis"] as? String == "subscription" {
       return "Subscription · unpriced · \(data["remaining_steps"] as? Int ?? 0) steps left"
     }
     func usd(_ key: String) -> String {
-      guard let value = data[key] as? Int else { return "unknown" }
+      guard let value = data[key] as? Int else { return "Not reported" }
       return "$" + NSDecimalNumber(decimal: Decimal(value) / 1_000_000).stringValue
     }
     return
@@ -1239,6 +1467,7 @@ extension Companion {
         attempt = nil
         pill.draft.stringValue = ""
         pill.turn.stringValue = ""
+        draftSent(text, in: client.destination)
         hide()
       } catch {
         pill.setStatus(claimed ? "Unconfirmed · no automatic retry" : error.localizedDescription)
@@ -1279,22 +1508,17 @@ extension Companion {
         let role = direct ? "Manager" : "Advisor"
         let plugin = value["hillclimb"] as? Object ?? [:]
         let host = value["codex"] as? Object ?? [:]
-        func next(_ row: Object) -> String {
-          (row["next"] as? String ?? "unverified").replacingOccurrences(of: "_", with: " ")
-        }
         var details = [
-          "Account · \(value["identity"] as? String ?? "unverified")",
-          "Usage · \(value["usage"] as? String ?? "unknown")",
-          "\(role) · \(route["access"] as? String ?? "unknown")",
+          "Account · " + AccessWords.word(value["identity"]),
+          "Usage · " + AccessWords.word(value["usage"]),
+          "\(role) · " + AccessWords.word(route["access"]),
           Self.cost(route["budget"] as? Object, manager: direct),
-          "Hillclimb · \(plugin["activation"] as? String ?? "unknown") · separate approval",
-          "Codex · \(host["status"] as? String ?? "unknown") · \(next(host))",
-          "\(role) · \(next(route))",
-          "Hillclimb · \(plugin["parent"] as? String ?? "unverified") · \(next(plugin))",
+          (["Codex · " + AccessWords.word(host["status"])] + [CodexTurns(current)?.standing].compactMap { $0 }).joined(separator: "\n"),
+          "Hillclimb · " + (plugin["parent"] as? String == "missing" ? "Unavailable" : "Asks first"),
           self.mic.availability,
         ]
         if let allowance = value["included"] as? Object {
-          details.append("Included · $\(allowance["remaining_usd"] as? String ?? "?") left")
+          details.append("Included · " + ((allowance["remaining_usd"] as? String).map { "$\($0) left" } ?? "Not reported"))
         }
         Setup.warn("Access and usage", detail: details.joined(separator: "\n"))
       } catch { Setup.warn("Unavailable", detail: error.localizedDescription) }
@@ -1391,7 +1615,7 @@ extension Companion {
         let task = $0.element["task"] as? String ?? ""
         return "\($0.offset + 1) · \(state) · \(task) · \($0.element["prompt"] as? String ?? "")"
       })
-    let dialog = NSAlert()
+    let dialog = Dialog()
     dialog.messageText = "Pending decisions"
     dialog.accessoryView = menu
     dialog.addButton(withTitle: "Open")
@@ -1480,7 +1704,7 @@ extension Companion {
     if pill.window.isVisible { pill.fitToScreen() }
     _ = pill.dictationGuard.handleDisplayChange(phase: mic.phase)
     monitor.place()
-    pill.panelMux.placeVisible(beside: pill.window)
+    pill.panelMux.placeVisible(beside: pill.panelMux.home(pill: pill.window))
     // Keep the previous frame until we can re-attest it or explicitly detach it.
     observations = observations.mapValues { ($0.0, .distantPast) }
     if let client = runtime { Task { await refresh(client) } }
@@ -1553,6 +1777,13 @@ extension Companion {
           let value = try await client.request("panels", args)
           if action == "open_evidence", runtime === client, floating[name]?.frame == frame {
             showEvidence(value, report: report, client: client)
+          } else if action == SearchResult.Act.openFile.rawValue, runtime === client {
+            floating[name]?.open(value)
+          } else if action == "retest" || action == SearchResult.Act.add.rawValue, runtime === client {
+            // Fills the message box and sends nothing, like Enter on the card in the terminal.
+            if case .refused(let refusal) = addPanelDraft(try string(value, "text")) {
+              floating[name]?.notify(refusal.cause)
+            }
           }
         }
         await refresh(client)
@@ -1564,7 +1795,7 @@ extension Companion {
 
   private func showEvidence(_ value: Object, report: Object, client: Runtime) {
     guard let ref = value["ref"] as? Object else { return }
-    let dialog = NSAlert()
+    let dialog = Dialog()
     dialog.messageText = "Evidence · \(ref["item"] as? String ?? "")"
     var rows = [ref["producer"] as? String ?? "", ref["revision"] as? String ?? ""]
     if let comparison = value["comparison"] as? Object {
@@ -1576,9 +1807,9 @@ extension Companion {
         let seed = item["seed"] as? Int ?? 0
         let before = item["before"] as? NSNumber
         let after = item["after"] as? NSNumber
-        rows.append("#\(seed) · \(before?.stringValue ?? "?") → \(after?.stringValue ?? "?")")
+        rows.append("#\(seed) · \(before?.stringValue ?? "Not scored") → \(after?.stringValue ?? "Not scored")")
       }
-      rows.append("Decision · \(comparison["decision"] as? String ?? "retest")")
+      rows.append("Decision · \(humanLabel(comparison["decision"] as? String ?? "retest"))")
     } else {
       rows.append(ref["citation"] as? String ?? "")
     }
@@ -1622,6 +1853,7 @@ extension Companion {
       sessionNames.removeAll()
     }
     UserDefaults.standard.set(!disabled, forKey: "noHistory")
+    draftKeeper.save()
     syncWorkspace()
     rebuildMenu()
   }
@@ -1657,7 +1889,7 @@ extension Companion {
 
   @objc private func followPill() {
     monitor.place()
-    pill.panelMux.placeVisible(beside: pill.window)
+    pill.panelMux.placeVisible(beside: pill.panelMux.home(pill: pill.window))
   }
 
   private func showRoster(focus: Int? = nil) {
@@ -1901,6 +2133,12 @@ extension Companion {
     return String(name.prefix(42)) + suffix + "  ·  " + folder
   }
 
+  /// The project of a thread. Other sessions have it in their name, and a private thread has none.
+  private func managerProject(_ route: Destination) -> String {
+    let folder = URL(fileURLWithPath: route.workspace).lastPathComponent
+    return route.run.hasPrefix("code-") && folder != route.run && !isDualLaunchRoute(route) ? folder : ""
+  }
+
   private func managerDraftOwnerLabel(_ route: Destination) -> String {
     let label = sessionLabel(route)
     let matching = routes.filter { $0 != route && sessionLabel($0) == label }
@@ -1947,40 +2185,7 @@ extension Companion {
         .target = self
     }
     agentMenu(menu)
-    let sessions = NSMenu(title: "Sessions")
-    sessions.addItem(
-      withTitle: "New local session", action: #selector(newSession),
-      keyEquivalent: ""
-    ).target = self
-    sessions.addItem(
-      withTitle: "New metered session…", action: #selector(modelSession), keyEquivalent: ""
-    ).target = self
-    sessions.addItem(withTitle: "Attach project…", action: #selector(openProject), keyEquivalent: "")
-      .target =
-      self
-    let shownRoutes = visibleRoutes
-    if !shownRoutes.isEmpty { sessions.addItem(.separator()) }
-    for destination in shownRoutes {
-      let entry = sessions.addItem(
-        withTitle: sessionLabel(destination),
-        action: #selector(chooseProject(_:)), keyEquivalent: "")
-      entry.target = self
-      entry.state = destination == runtime?.destination ? .on : .off
-      entry.representedObject = destination
-      entry.toolTip = destination.run
-    }
-    if direct {
-      sessions.addItem(.separator())
-      let label = binding["status"] as? String == "paused" ? "Resume Manager" : "Pause Manager"
-      sessions.addItem(withTitle: label, action: #selector(pauseManager), keyEquivalent: "")
-        .target =
-        self
-      sessions.addItem(
-        withTitle: "Disconnect Manager…", action: #selector(revokeManager),
-        keyEquivalent: ""
-      ).target = self
-    }
-    menu.addItem(withTitle: "Sessions", action: nil, keyEquivalent: "").submenu = sessions
+    menu.addItem(withTitle: "Sessions", action: nil, keyEquivalent: "").submenu = sessionsMenu()
     menu.addItem(withTitle: "Usage", action: #selector(showBalance), keyEquivalent: "").target =
       self
     if hidden || !hiddenPanels.isEmpty {
@@ -2008,7 +2213,7 @@ extension Companion {
   }
 
   @objc private func revokeManager() {
-    let dialog = NSAlert()
+    let dialog = Dialog()
     dialog.messageText = "Disconnect Manager?"
     dialog.informativeText = "Session access ends permanently. Existing receipts stay on this Mac."
     dialog.addButton(withTitle: "Cancel")
@@ -2057,6 +2262,44 @@ extension Companion {
     }
   }
 
+  /// The sessions a person can open or start: a submenu of the pill's menu, and the offer beside a draft that has none.
+  private func sessionsMenu() -> NSMenu {
+    let sessions = NSMenu(title: "Sessions")
+    sessions.addItem(
+      withTitle: "New local session", action: #selector(newSession),
+      keyEquivalent: ""
+    ).target = self
+    sessions.addItem(
+      withTitle: "New metered session…", action: #selector(modelSession), keyEquivalent: ""
+    ).target = self
+    sessions.addItem(withTitle: "Attach project…", action: #selector(openProject), keyEquivalent: "")
+      .target =
+      self
+    let shownRoutes = visibleRoutes
+    if !shownRoutes.isEmpty { sessions.addItem(.separator()) }
+    for destination in shownRoutes {
+      let entry = sessions.addItem(
+        withTitle: sessionLabel(destination),
+        action: #selector(chooseProject(_:)), keyEquivalent: "")
+      entry.target = self
+      entry.state = destination == runtime?.destination ? .on : .off
+      entry.representedObject = destination
+      entry.toolTip = destination.run
+    }
+    if direct {
+      sessions.addItem(.separator())
+      let label = binding["status"] as? String == "paused" ? "Resume Manager" : "Pause Manager"
+      sessions.addItem(withTitle: label, action: #selector(pauseManager), keyEquivalent: "")
+        .target =
+        self
+      sessions.addItem(
+        withTitle: "Disconnect Manager…", action: #selector(revokeManager),
+        keyEquivalent: ""
+      ).target = self
+    }
+    return sessions
+  }
+
   @objc private func newSession() {
     reveal()
     guard pill.delivery == "manager" || pill.draft.stringValue.isEmpty else {
@@ -2102,6 +2345,7 @@ extension Companion {
     let confirmation = approved ?? (spoken ? managerOffer : nil)
     let submittedRevision = managesAgents ? teamRevision : nil
     let panelReference = pill.activeVisualPanelContext()?.reference
+    let panelsAlong = isNative ? pill.panelsAlong : nil
     let mode = metered ? "metered" : proposal != nil ? "proposal" : (isNative ? "desktop-manager" : "manager")
     let attemptEpoch = isNative ? (epoch ?? "") : (binding["generation"] as? String ?? "")
     let candidate = DraftAttempt(
@@ -2130,12 +2374,8 @@ extension Companion {
           do {
             pill.busy = true
             defer { pill.busy = false }
-            result = try await client.request("desktop-manager", [
-              "epoch": epoch,
-              "operation": nativeOp,
-              "text": text,
-              "target_revision": target.revision,
-            ])
+            result = try await client.request("desktop-manager", NativeManagerMessage(
+              epoch: epoch, operation: nativeOp, text: text, target: target.revision, panels: panelsAlong).wire)
           }
           guard runtime === client else { throw Refusal("session_changed") }
           guard result["seq"] is Int, result["operation"] as? String == nativeOp else {
@@ -2147,6 +2387,7 @@ extension Companion {
             throw Refusal("manager_target_changed")
           }
           pill.draft.stringValue = ""
+          draftSent(text, in: client.destination)
           managerAttempt = nil
           desktopCursor = nil
           nativeManagerActive = true
@@ -2209,13 +2450,10 @@ extension Companion {
         }
         if kind == "unavailable" || kind == "on_device" {
           managerAttempt = nil
-          pill.managerUnavailable(outcome["reason"] as? String)
+          pill.managerUnavailable(ManagerAbsence(reason: outcome["reason"] as? String, sessionOpen: client != nil))
           return
         } else if kind == "suggest" {
-          let title = (outcome["goal"] as? String ?? "").trimmingCharacters(
-            in: .whitespacesAndNewlines)
-          let brief = title.isEmpty ? "New session" : title
-          pill.present(.init(heading: "Local session", text: brief, goal: brief))
+          offerSession(outcome["goal"] as? String ?? "")
         } else if kind == "reply" {
           let answer = try string(outcome, "reply")
           managerConversation.remember(text, answer)
@@ -2255,7 +2493,10 @@ extension Companion {
           default: throw Refusal("invalid_manager_reply")
           }
         }
-        if proposal == nil { pill.draft.stringValue = "" }
+        if proposal == nil {
+          pill.draft.stringValue = ""
+          if let client { draftSent(text, in: client.destination) }
+        }
         managerAttempt = nil
         if let client { await refresh(client) }
       } catch {
@@ -2282,6 +2523,7 @@ extension Companion {
           "chatgpt_sign_in_required": "ChatGPT sign-in required · Draft kept",
           "delivery_unconfirmed": "Delivery unconfirmed · Draft kept",
           "manager_model_unverified": "Manager model unverified · Draft kept",
+          "manager_panel_not_stored": "Panel not stored · Draft kept",
           "manager_cap_exhausted": "Session limit reached",
           "manager_reply_pending": "Manager is still working",
           "manager_session_changed": "Session changed · draft saved",
@@ -2355,14 +2597,8 @@ extension Companion {
   }
 
   @objc private func showBalance() {
-    let account = direct ? "Manager" : "Advisor"
-    let budget = binding["budget"] as? Object
-    var rows = [self.recoveryDetail, "Speech on device · microphone off"]
-    if !direct { rows.append("Manager controls · local only") }
-    pill.present(
-      .init(
-        heading: account + " usage", text: Self.cost(budget, manager: direct),
-        items: rows.filter { !$0.isEmpty }))
+    showWorkspace()
+    desktop?.openAccountUsage()
   }
 
   private func showSummary(_ info: Object) {
@@ -2558,20 +2794,13 @@ extension Companion {
     let manager = pill.delivery == "manager"
     pill.metered = direct && (data?["cap_micros"] as? Int ?? 0) > 0
     pill.cost.toolTip = Self.cost(data, manager: direct)
-    if pill.metered {
-      let held = data?["held_micros"] as? Int ?? 0
-      let amount = held > 0 ? "held_micros" : "remaining_micros"
-      let left = data?[amount] as? Int ?? 0
-      let price = NSDecimalNumber(decimal: Decimal(left) / 1_000_000).stringValue
-      pill.cost.stringValue =
-        ManagerModel.inkling.name + " · $" + price + (held > 0 ? " held" : " left")
-      pill.cost.textColor = held > 0 || left == 0 ? Ink.coral : Ink.mint
+    if pill.metered || manager {
+      let known = direct ? ManagerCost(data) : nil
+      pill.cost.stringValue = known?.text ?? ""
+      pill.cost.textColor = known?.tint ?? Ink.muted
     } else if mic.phase != .idle {
       pill.cost.stringValue = mic.phase == .recording ? "Listening · on device" : "On device"
       pill.cost.textColor = Ink.coral
-    } else if manager {
-      pill.cost.stringValue = "Local  ·  $0"
-      pill.cost.textColor = Ink.muted
     } else {
       switch pill.delivery {
       case "turn/start": pill.cost.stringValue = "Codex turn · live"
@@ -2587,41 +2816,52 @@ extension Companion {
 extension Companion {
   private func syncWorkspace() {
     guard let desktop else { return }
+    desktop.isUnconnected = runtime == nil && pending == nil && (!Setup.hasClient || clientSetup?.isRefused == true)
     desktop.setUsage(binding["budget"] as? Object)
+    let items = visibleRoutes.map { Desktop.Item(title: sessionLabel($0), destination: $0) }
     desktop.update(
       current: runtime?.destination,
-      recent: visibleRoutes.map { Desktop.Item(title: sessionLabel($0), destination: $0) },
+      recent: items,
       workers: managesAgents ? workers : [], panels: pill.panelMux.chipItems)
+    #if SYNTH_NOTEBOOK
+      let waitingCount = (current["waiting"] as? Int ?? 0) + (current["deferred"] as? Int ?? 0)
+      notebookHost?.desktopDidUpdateRoutes(
+        current: runtime?.destination,
+        recent: items,
+        pins: Setup.pinned,
+        approvalPending: desktop.pendingApprovalCount > 0,
+        busy: desktop.hasBusyTurnOrWorker,
+        waitingQuestions: waitingCount
+      )
+    #endif
   }
 
-  @objc private func newWorkspaceThread() {
-    if desktop?.window.isKeyWindow != true { showWorkspace() }
-    if desktop?.window.isKeyWindow == true { desktop?.onNewThread() }
-  }
+  #if !SYNTH_NOTEBOOK
+    @objc private func newWorkspaceThread() {
+      if desktop?.window.isKeyWindow != true { showWorkspace() }
+      if desktop?.window.isKeyWindow == true { desktop?.onNewThread() }
+    }
 
-  @objc private func selectWorkspaceThread(_ sender: NSMenuItem) {
-    if desktop?.window.isKeyWindow == true { desktop?.selectThread(at: sender.tag) }
-  }
+    @objc private func selectWorkspaceThread(_ sender: NSMenuItem) {
+      if desktop?.window.isKeyWindow == true { desktop?.selectThread(at: sender.tag) }
+    }
 
-  @objc private func toggleWorkspacePin() {
-    if desktop?.window.isKeyWindow == true { desktop?.toggleCurrentPin() }
-  }
+    @objc private func toggleWorkspacePin() {
+      if desktop?.window.isKeyWindow == true { desktop?.toggleCurrentPin() }
+    }
 
-  @objc private func searchWorkspace() {
-    if desktop?.window.isKeyWindow != true { showWorkspace() }
-    if desktop?.window.isKeyWindow == true { desktop?.findThread() }
-  }
-
-  @objc private func hideWorkspace() {
-    if pill.window.isKeyWindow { hide() }
-    else if desktop?.window.isKeyWindow == true { desktop?.conceal() }
-  }
+    @objc private func searchWorkspace() {
+      if desktop?.window.isKeyWindow != true { showWorkspace() }
+      if desktop?.window.isKeyWindow == true { desktop?.findThread() }
+    }
+  #endif
 
   @objc private func showWorkspace() {
-    guard pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil else { return }
+    guard !presentsSetup, pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil else { return }
     if desktop == nil {
       let view = Desktop(mux: pill.panelMux, anchor: pill.window)
       view.onUsage = { [weak self] in self?.readiness() }
+      view.onReturn = { [weak self] in self?.pill.presentPanelsBesideMainWindow() }
       view.onPill = { [weak self] in
         guard let self else { return }
         if self.pill.window.isVisible {
@@ -2650,6 +2890,9 @@ extension Companion {
         self.syncWorkspace()
         self.pill.window.orderOut(nil)
         self.desktop?.showChat(manager: !route.run.hasPrefix("code-") || (!switching && self.desktop?.toManager == true))
+        #if SYNTH_NOTEBOOK
+          self.notebookHost?.desktopDidChooseRoute(route)
+        #endif
       }
       view.onNewThread = { [weak self] in
         guard let self, self.pending == nil, self.mic.phase == .idle,
@@ -2666,7 +2909,7 @@ extension Companion {
       view.onSettings = { [weak self] in self?.preferences() }
       view.onAuthRPC = { [weak self] action, args in
         guard let self else { throw Refusal("app_unavailable") }
-        return try await self.runAuthSessionRPC(action, args)
+        return try await self.runAuthSessionRPC(action, args) { [weak self] in self?.desktop?.applyAuthEvent($0) }
       }
       view.onAuthStateChanged = { [weak self] in
         guard let self, let client = self.runtime else { return }
@@ -2696,6 +2939,7 @@ extension Companion {
       view.onSideSend = { [weak self] id, text in
         self?.sendDesktop(text, manager: false, side: id)
       }
+      view.onSubagentSend = { [weak self] in self?.sendToSubagent($0) }
       view.onPlaybook = { [weak self] role, revision, compare in
         guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
               self.binding["status"] as? String == "unbound" else { throw Refusal("thread_unavailable") }
@@ -2706,6 +2950,12 @@ extension Companion {
               self.binding["status"] as? String == "unbound" else { throw Refusal("thread_changed") }
         return result
       }
+      view.onReconnect = { [weak self] in
+        guard let self else { return }
+        if let setup = self.clientSetup, setup.isRefused { setup.again() }
+        self.syncWorkspace()
+      }
+      view.onStartThread = { [weak self] field in self?.startConversation(.choose(field), manager: false) }
       view.onOptions = { [weak self] field in
         guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
               self.binding["status"] as? String == "unbound", self.pending == nil
@@ -2751,14 +3001,38 @@ extension Companion {
       }
       self.conversationRevision = nil
       view.setAutomations(latestAutomationProjection)
+      view.restorePlace(from: .standard)
       desktop = view
+      #if SYNTH_NOTEBOOK
+        view.setAccountlessOffline(unifiedLaunchPolicy.accountlessOrOffline)
+        attachUnifiedNotebookHost(to: view)
+      #else
+        let explicitOffline =
+          CommandLine.arguments.contains("--offline")
+          || ProcessInfo.processInfo.environment["SYNTH_CODE_OFFLINE"] == "1"
+        if explicitOffline {
+          view.setAccountlessOffline(true)
+        }
+      #endif
     }
     syncWorkspace()
     pill.window.orderOut(nil)
     desktop?.present()
+    pill.presentPanelsBesideMainWindow()
   }
 
-  private func runAuthSessionRPC(_ action: String, _ args: Object) async throws -> Object {
+  private func runAuthSessionRPC(
+    _ action: String, _ args: Object, onEvent: @escaping @MainActor (Object) -> Void
+  ) async throws -> Object {
+    switch (args["operation"] as? String).flatMap(AuthSessionOperation.init(rawValue:)) {
+    case .begin:
+      guard let cli = try Setup.usageClient() else { throw Refusal("paired_client_unavailable") }
+      return try await signInHelper.begin(cli: cli, arguments: args, onEvent: onEvent)
+    case .cancel where signInHelper.isWaiting:
+      signInHelper.cancel()
+      return [:]
+    default: break
+    }
     if let client = runtime {
       return try await client.authSessionRequest(args)
     }
@@ -2775,7 +3049,7 @@ extension Companion {
     }
     standaloneAuth.transport = { [weak self] op, args in
       guard let self else { throw Refusal("app_unavailable") }
-      return try await self.runAuthSessionRPC(op, args)
+      return try await self.runAuthSessionRPC(op, args) { [weak self] in self?.standaloneAuth.handlePipeEvent($0) }
     }
     standaloneAuth.onChallengeChanged = { [weak self] challenge in
       guard let self else { return }
@@ -2794,7 +3068,7 @@ extension Companion {
       case .signIn(let provider):
         await self.standaloneAuth.begin(provider: provider, mode: .auto)
       case .signOut(let provider):
-        let alert = NSAlert()
+        let alert = Dialog()
         alert.messageText = provider == .synth ? "Sign out of Synth?" : "Sign out of ChatGPT?"
         alert.informativeText = provider == .synth
           ? "Shared Synth SDK logout · Local threads and ChatGPT stay intact."
@@ -2823,23 +3097,37 @@ extension Companion {
         if let projection = try? BridgePushCoordinator.decodeAutomationProjection(from: result) {
           self.latestAutomationProjection = projection
           self.desktop?.setAutomations(projection)
-        } else if (result["automations"] as? [Any])?.isEmpty == true {
-          self.latestAutomationProjection = nil
-          self.desktop?.setAutomations(nil)
+        }
+        if let text = (result["refusal"] as? Object)?["text"] as? String {
+          self.desktop?.showAutomationRefusal(text)
         }
       } catch {
         guard self.runtime === client else { return }
-        self.desktop?.showAutomationRefusal(automationRefusalText(action, code: (error as? Refusal)?.code))
+        let label = self.latestAutomationProjection?.detail(for: id)?.control(for: action)?.label
+        self.desktop?.showAutomationRefusal([label, "No reply"].compactMap { $0 }.joined(separator: " · "))
       }
     }
   }
 
   private func controlDesktop(_ action: String, _ values: Object) {
     guard let desktop, let client = runtime, let epoch = current["epoch"] as? String,
-      pending == nil, mic.phase == .idle, binding["status"] as? String == "unbound" else { return }
-    let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+      binding["status"] as? String == "unbound" else { return }
     var args = values
     args["epoch"] = epoch
+    let busy = pending != nil || mic.phase != .idle
+    if busy && action == "desktop-cancel" {
+      // A person can always stop Core. The request that runs keeps `pending` and its own notice.
+      Task {
+        do { _ = try await client.request(action, args) }
+        catch { if runtime === client { pill.setStatus(error.localizedDescription) } }
+        guard runtime === client else { return }
+        desktopCursor = nil
+        await refresh(client)
+      }
+      return
+    }
+    guard !busy else { return }
+    let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
     if action == "desktop-steer" {
       guard client.destination.run.hasPrefix("code-"),
             let turn = values["turn"] as? String, let text = values["text"] as? String,
@@ -2888,11 +3176,32 @@ extension Companion {
     }
   }
 
+  /// A message into a subagent's running turn. Its words stay in the field until the runtime has them.
+  private func sendToSubagent(_ message: SubagentMessage) {
+    guard let desktop, pending == nil, mic.phase == .idle, !contextOpen, let client = runtime,
+      client.destination == message.thread, binding["status"] as? String == "unbound",
+      let epoch = current["epoch"] as? String else { return }
+    pending = message.operation
+    desktop.sendingSide(message.agent)
+    updateControls()
+    Task {
+      defer { pending = nil; updateControls() }
+      let outcome: SendOutcome
+      do { outcome = message.outcome(try await client.request("desktop-agent-send", message.arguments(epoch: epoch))) }
+      catch { outcome = SendOutcome(error) }
+      desktop.settle(message, outcome)
+      if case .taken = outcome { draftSent(message.text, in: message.thread) }
+      guard runtime === client else { return }
+      desktopCursor = nil
+      await refresh(client)
+    }
+  }
+
   private func sendDesktop(_ text: String, manager: Bool, side: String? = nil) {
     guard let desktop, pending == nil, mic.phase == .idle, !contextOpen else { return }
     if runtime == nil {
       guard side == nil else { return }
-      startConversation(text, manager: manager)
+      startConversation(.send(text), manager: manager)
       return
     }
     guard let client = runtime, let epoch = current["epoch"] as? String else {
@@ -2908,16 +3217,17 @@ extension Companion {
     var args: Object = ["epoch": epoch, "operation": id, "text": text]
     if manager && managesAgents { args["team_revision"] = teamRevision }
     let native = client.destination.run.hasPrefix("code-") && binding["status"] as? String == "unbound"
-    let actions = ["manager": "desktop-manager", "side": "desktop-advisor", "visualizer": "desktop-visualizer"]
-    if let side, !native || actions[side] == nil { return }
-    let action = side.flatMap { actions[$0] } ?? (native ? (manager ? "desktop-manager" : "desktop-send") : "manager-send")
+    if side != nil, !native { return }
+    let action = side.map { $0 == "manager" ? "desktop-manager" : "desktop-agent-send" }
+      ?? (native ? (manager ? "desktop-manager" : "desktop-send") : "manager-send")
+    if action == "desktop-agent-send" { args["role"] = side }
     if native { args["operation"] = id.lowercased().replacingOccurrences(of: "-", with: "") }
     if action == "desktop-manager", let rev = nativeManagerTarget?.revision {
       args["target_revision"] = rev
     }
     pending = id
     if side == nil { desktop.presentSubmission(text) }
-    else { desktop.setSending(true) }
+    else if let side { desktop.sendingSide(side) }
     updateControls()
     Task {
       defer {
@@ -2940,7 +3250,7 @@ extension Companion {
             response = (result["worker"] as? Object)?["role"].map { String(describing: $0).capitalized }
               .map { $0 + " · " + (result["action"] as? String ?? "Updated") } ?? "Sessions updated"
           case "reply": response = try string(result, "reply")
-          case "summary": response = "Session · " + (result["phase"] as? String ?? "Active")
+          case "summary": response = "Session · " + humanLabel(result["phase"] as? String ?? "active")
           case "budget": response = Self.cost(binding["budget"] as? Object, manager: direct)
           case "unavailable": throw Refusal(result["reason"] as? String ?? "manager_unavailable")
           default: throw Refusal("open_manager_pill_for_this_action")
@@ -2951,49 +3261,94 @@ extension Companion {
           desktopCursor = nil
         }
         desktopAttempt = nil
-        if let side { desktop.sideAccepted(side, text: text) }
+        if let side { desktop.settleSide(side, text: text, .taken(nil)) }
         else { desktop.accepted(text, response: response) }
+        draftSent(text, in: client.destination)
         if manager || side == "manager", let recipient = result["recipient"] as? String,
            ["side", "visualizer"].contains(recipient) {
           desktop.followAssignment(recipient)
         }
         await refresh(client)
       } catch {
-        if runtime === client { desktop.setSending(false, error: error.localizedDescription) }
+        guard runtime === client else { return }
+        if let side { desktop.settleSide(side, text: text, SendOutcome(error)) }
+        else { desktop.setSending(false, error: error.localizedDescription) }
       }
     }
   }
 
-  private func startConversation(_ text: String, manager: Bool) {
+  /// What a new thread is started for: its first message, or a setting chosen before that message.
+  private enum ThreadStart {
+    case send(String), choose(String)
+
+    /// A message is sent only as it was submitted; a draft may be edited while a setting is chosen.
+    func keeps(_ draft: String) -> Bool {
+      if case .send(let message) = self { return message == draft }
+      return true
+    }
+
+    var unfinished: String {
+      if case .send = self { return "Message unsent · draft kept" }
+      return "Settings unavailable · draft kept"
+    }
+  }
+
+  private func startConversation(_ start: ThreadStart, manager: Bool) {
     guard let desktop, runtime == nil, pending == nil else { return }
     guard pill.draft.stringValue.isEmpty else {
       desktop.setSending(false, error: "Pill draft open · message kept")
       return
     }
     do {
-      let project = try Setup.conversation()
+      let project: Destination
+      #if SYNTH_NOTEBOOK
+        if let workspace = activeNotebookWorkspace {
+          var isDir = ObjCBool(false)
+          guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
+            throw Refusal("workspace_unavailable")
+          }
+          guard let client = try Setup.usageClient() else {
+            throw Refusal("Not_connected")
+          }
+          project = Destination(
+            workspace: URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path,
+            state: nil,
+            run: "code-" + UUID().uuidString.lowercased(),
+            executable: client.path,
+            digest: try Destination.executableDigest(client.path),
+            port: nil
+          )
+        } else {
+          project = try Setup.conversation()
+        }
+      #else
+        project = try Setup.conversation()
+      #endif
       let startup = try project.launch()
       startup.arguments = Array((startup.arguments ?? []).dropLast(2)) + ["start"]
       startup.standardInput = FileHandle.nullDevice
       startup.standardOutput = FileHandle.nullDevice
       pending = project.run
-      desktop.presentSubmission(text)
+      switch start {
+      case .send(let message): desktop.presentSubmission(message)
+      case .choose: desktop.setStarting()
+      }
       startup.terminationHandler = { [weak self] process in
         Task { @MainActor in
           guard let self, self.pending == project.run, let view = self.desktop else { return }
           self.pending = nil
           view.setSending(false)
           guard process.terminationStatus == 0, self.runtime == nil,
-            view.input.stringValue == text, view.toManager == manager else {
+            start.keeps(view.input.stringValue), view.toManager == manager else {
             view.setSending(false, error: "Could not start thread · draft kept")
             return
           }
           self.connect(project, inApp: true)
           guard let client = self.runtime, client.destination == project else { return }
-          self.sessionNames[project] = self.threadTitle(text)
+          if case .send(let message) = start { self.sessionNames[project] = self.threadTitle(message) }
           self.syncWorkspace()
           view.moveInitialDraft(toManager: manager)
-          view.presentSubmission(text)
+          if case .send(let message) = start { view.presentSubmission(message) }
           // Wait for the owner snapshot. Never replay into a changed thread or role.
           for _ in 0..<80 {
             guard self.runtime === client else { return }
@@ -3001,13 +3356,16 @@ extension Companion {
             try? await Task.sleep(nanoseconds: 100_000_000)
           }
           guard self.runtime === client else { return }
-          guard self.desktopCursor != nil, view.visible, view.input.stringValue == text,
+          guard self.desktopCursor != nil, view.visible, start.keeps(view.input.stringValue),
             view.toManager == manager, self.pending == nil, self.mic.phase == .idle,
             !self.contextOpen else {
-            view.setSending(false, error: "Message unsent · draft kept")
+            view.setSending(false, error: start.unfinished)
             return
           }
-          self.sendDesktop(text, manager: manager)
+          switch start {
+          case .send(let message): self.sendDesktop(message, manager: manager)
+          case .choose(let field): view.openSettings(field)
+          }
         }
       }
       try startup.run()
@@ -3036,6 +3394,10 @@ extension Companion {
         }
       }
     }
+    sheet.controller.onRequestAccess = { [weak self] pluginID in
+      guard let client = self?.runtime else { throw Refusal("thread_unavailable") }
+      return try await client.request("plugins-request-access", ["plugin_id": pluginID])
+    }
     sheet.controller.onPreviewMutation = { [weak self] action, pluginID, params in
       guard let self, let client = self.runtime else { return }
       Task {
@@ -3059,6 +3421,7 @@ extension Companion {
             "confirm": true,
             "source_client": "desktop",
           ])
+          sheet.controller.applyCommitResult(result)
           if let snap = result["snapshot"] as? Object {
             sheet.applySnapshot(snap)
           } else {
@@ -3079,7 +3442,7 @@ extension Companion {
     guard let client = runtime else { return }
     Task {
       if let snap = try? await client.request("plugins-list", [
-        "source": source.rawValue, "query": query,
+        "source": source.rawValue, "query": query, "access": true,
       ]) {
         sheet.applySnapshot(snap)
       }
@@ -3087,7 +3450,7 @@ extension Companion {
   }
 
   private func chooseCodingProject() {
-    guard pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil else { return }
+    guard !presentsSetup, pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil else { return }
     guard pill.draft.stringValue.isEmpty else { reveal(); return }
     do {
       guard let project = try Setup.codingProject() else { return }
@@ -3097,6 +3460,9 @@ extension Companion {
       pill.window.orderOut(nil)
       desktop?.present()
       desktop?.showChat(manager: false)
+      #if SYNTH_NOTEBOOK
+        notebookHost?.desktopDidChooseRoute(project)
+      #endif
       let startup = try project.launch()
       startup.arguments = Array((startup.arguments ?? []).dropLast(2)) + ["start"]
       startup.standardInput = FileHandle.nullDevice
@@ -3114,4 +3480,68 @@ extension Companion {
       Setup.warn("Project unavailable", detail: error.localizedDescription)
     }
   }
+
+  #if SYNTH_NOTEBOOK
+    private func attachUnifiedNotebookHost(to view: Desktop) {
+      view.setAccountlessOffline(unifiedLaunchPolicy.accountlessOrOffline)
+      guard notebookHost == nil else { return }
+      NotebookUnavailableController.attempt(in: view.window) { [weak self] in
+        guard let self else { return }
+        let host = try NotebookCodingHost(
+          desktop: view,
+          service: notebookService ?? NotebookService(),
+          policy: unifiedLaunchPolicy
+        )
+        host.onWorkspaceSelectedFromNotebook = { [weak self] workingDirectory, _, _ in
+          guard let self else { return }
+          self.activeNotebookWorkspace = workingDirectory
+          self.desktop?.setActiveNotebookWorkspace(workingDirectory)
+        }
+        host.onSelectCodingRoute = { [weak self] route in
+          self?.desktop?.onChoose(route)
+        }
+        host.onNewCodingThread = { [weak self] workingDirectory in
+          guard let self else { return }
+          if let workingDirectory {
+            self.activeNotebookWorkspace = workingDirectory
+            self.desktop?.setActiveNotebookWorkspace(workingDirectory)
+          }
+          self.desktop?.onNewThread()
+        }
+        host.onOpenManagerChat = { [weak self] in
+          self?.desktop?.showChat(manager: true)
+        }
+        host.onOpenWaitingQuestions = { [weak self] in
+          self?.chooseQuestion()
+        }
+        host.onOpenSavedSessions = { [weak host] in
+          if let controller = host?.controller { NotebookSavedSessions.choose(controller: controller) }
+        }
+        host.onRunRPC = { [weak self] action, arguments in
+          guard let self, let client = self.runtime else { throw Refusal("notebook_run_unattached") }
+          let reply = try await client.request(action, arguments)
+          guard self.runtime === client else { throw Refusal("thread_changed") }
+          return reply
+        }
+        notebookHost = host
+        host.start(initialRoute: runtime?.destination ?? Setup.saved.first, connected: runtime != nil)
+      }
+    }
+
+    @objc private func performNotebookMenu(_ sender: NSMenuItem) {
+      guard let code = sender.representedObject as? String else { return }
+      if let command = NotebookThreadCommand(code: code) {
+        if desktop?.window.isKeyWindow != true { showWorkspace() }
+        guard let desktop, desktop.window.isKeyWindow else { return }
+        if notebookHost == nil { desktop.perform(command) }
+      } else if notebookHost == nil {
+        showWorkspace()
+      }
+      notebookHost?.performMenuCommand(code)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+      if let link = NotebookApplication.parsePublicRevision(urls) { NotebookCodingHost.openPublicRelease(link) }
+    }
+  #endif
 }

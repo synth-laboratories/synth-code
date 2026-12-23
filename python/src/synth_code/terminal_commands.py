@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from . import slash
-from .commands import OpenRun, RunOpening, RunRefusal, RunRefused, SwitchRun
+from .commands import OpenRun, RunOpening, RunRefusal, RunRefused, StatusRow, SwitchRun
+from .fault_words import notice
 from .operator import preview
 from .session import configure_new_run, starter
 from .side_agents_preference import apply_to_starter_profile, preference_state_dir_for
@@ -23,11 +24,13 @@ def command_result(client, pending, command):
                 value = slash.study_result(value)
         if isinstance(value, str):
             return value, ""
+        if isinstance(value, StatusRow):
+            return None, value.text
         if isinstance(value, dict) and value.get("effect") and value.get("digest"):
             return preview(client, value["effect"]), f"Approval {value['effect']} {value['digest']}"
         return None, "" if isinstance(value, dict) else str(value)
     except Exception as error:  # noqa: BLE001 - a background provider failure must leave the composer usable.
-        return None, str(error)
+        return None, notice(error)
 
 
 def switch_run(opening: OpenRun, client, client_type) -> SwitchRun | RunRefused:

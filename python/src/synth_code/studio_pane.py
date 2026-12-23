@@ -23,8 +23,15 @@ from .limits import LIMITS
 from .rex_lab_lua import build_rex_split_argv
 from .session_glyph import GlyphPanelMounts, studio_socket_lease
 from .view_intent import (
-    CustodyContext, IntentAction, IntentRefusalCode, IntentTarget, ViewIntent, ViewIntentRefused,
-    ViewIntentRouter, canonical_json_bytes, compute_intent_idempotency_key,
+    CustodyContext,
+    IntentAction,
+    IntentRefusalCode,
+    IntentTarget,
+    ViewIntent,
+    ViewIntentRefused,
+    ViewIntentRouter,
+    canonical_json_bytes,
+    compute_intent_idempotency_key,
 )
 from .visuals_registry import MAX_UDS_PATH_BYTES, VisualsRegistry, validate_panel_id
 
@@ -213,7 +220,7 @@ def build_studio_child_argv(
 ) -> list[str]:
     """Build shell-free argv launching this module's read-only ``StudioApp`` pane."""
     return [
-        _require_printable(python_bin, "python_bin"), "-m", "synth_code.studio_pane",
+        _require_printable(python_bin, "python_bin"), "-P", "-m", "synth_code.studio_pane",
         "--pack", _require_pack(pack), "--source", _require_printable(str(source), "source"),
         "--control-sock", str(validate_control_socket_path(control_sock)),
         "--panel-id", validate_panel_id(panel_id), "--read-only",

@@ -56,6 +56,10 @@ pub(crate) enum ToolRefusalCode {
     ToolArgumentsInvalid,
     /// The caller's role class has no `[temper.tools.<class>]` grant for this agent tool.
     ToolNotGranted,
+    /// `resolve_handoff` named a number that has no open recommendation (`handoff_disposition::open`).
+    HandoffNotOpen,
+    /// `queue_to` was to forward a number that is no message delivered to the caller.
+    MessageNotDelivered,
     /// A `notify_user` text is empty, multi-line, or over the message bound.
     NoticeTextInvalid,
     /// An `hc://` evidence citation (in a notice, or `hillclimb_evidence`'s `ref`) does not parse
@@ -77,12 +81,16 @@ pub(crate) enum ToolRefusalCode {
     MemoryPackDisabled,
     /// A `research_record_*` tool call was refused by store containment, runtime bounds, or schema/log validation (SYN-6638).
     ResearchRecordRefused,
-    /// A `temper_automation` tool call was refused by validation, bounds, path containment, or missing approval (SUB-635..640).
+    /// A `temper_automation` tool call was refused, or an approved change could not be applied (SUB-635..640).
     TemperAutomationRefused,
     /// `enable_pack` named a pack outside the bundled backend packs.
     PackUnknown,
     /// `enable_pack` named a pack not shipped in this edition or release scope.
     PackUnavailable,
+    /// The owner denied this `enable_pack` offer and has not written since (`pack_offer`).
+    PackOfferDeclined,
+    /// The owner answered Later to this `enable_pack` offer, and nothing asks for it again (`pack_offer`).
+    PackOfferDeferred,
     /// A pack-backed action was called before its pack was enabled and materialized.
     PackNotEnabled,
     /// `read_guide` named no shipped guide; the refusal's cause lists the valid names.
@@ -177,6 +185,8 @@ pub(crate) enum ToolOutput {
         output: Option<Box<RawValue>>,
     },
     Denied,
+    /// The owner answered Later (`pack_offer`).
+    Deferred,
     /// The effect's outcome is in doubt; delivery recovery owns the answer.
     Unknown,
     Refused {
@@ -199,6 +209,7 @@ pub(crate) fn effect_output(receipt: &DeliveryReceipt) -> Result<Option<String>>
             output: output.as_ref().map(to_raw_value).transpose()?,
         },
         DeliveryReceipt::Denied { .. } => ToolOutput::Denied,
+        DeliveryReceipt::Deferred { .. } => ToolOutput::Deferred,
         DeliveryReceipt::Unknown { .. } => ToolOutput::Unknown,
     };
     Ok(Some(output.encode()))
@@ -422,6 +433,13 @@ impl ToolRegistry {
             .filter(|tool| self.kind(tool.name) == Some(ToolKind::Workspace) || granted.iter().any(|g| g == tool.name))
             .collect();
         tools.extend(self.lane_definitions(&granted)?);
+        // An agent that is offered this call files a disposition for any number it can see.
+        let resolve = crate::handoff_disposition::RESOLVE.name;
+        if tools.iter().any(|tool| tool.name == resolve)
+            && crate::handoff_disposition::open(tx, key.run, &crate::step_inbox::delivered(tx, key)?)?.is_empty()
+        {
+            tools.retain(|tool| tool.name != resolve);
+        }
         if crate::research_actions::is_core(tx, key)? {
             if let Some(queue) = tools.iter_mut().find(|tool| tool.name == "queue_to")
                 && crate::profile_agents::store::active(tx, key.run)?.is_some_and(|set|
@@ -434,7 +452,7 @@ impl ToolRegistry {
             }
             tools.extend(crate::research_actions::definitions()?);
             tools.extend(crate::campaign_read::definition(tx, key.run)?); // lane:hcread
-            tools.push(crate::surface::temper_automation_definition()?);
+            tools.push(crate::automations::tool::definition()?);
         }
         if let Some(terminals) = &self.terminals
             && let Some(full) = terminals.tools_for(tx, key)?
@@ -479,9 +497,9 @@ impl ToolRegistry {
                     queue.description = "Queue a message to a permitted role and wake it. For a persistent monitored view, send role visualizer the exact registered source ID, declared view ID and freshness requirement. Confirm its panel_update receipt. Preserve Advisor citations via forward_message_seq. For general Mac panels use ui.swift_panel directly.";
                 }
                 let description = if !full {
-                    "Observe first. Use action swift_panel directly to create Mac charts, metrics or tables. Update by sending the full panel again with the same id and latest revision. Null removes it. Committed means saved, visibility needs host verification."
+                    "Observe first. Use action swift_panel directly to create Mac charts, metrics or tables. Update by sending the full panel again with the same id and latest revision. Null removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it."
                 } else {
-                    "Observe before mutating the owner UI. Use action swift_panel directly for general Mac panels, charts, metrics and tables. Create with a stable id and replace data with the same id. No source, Glyph or visualizer required. Null panel removes it. Committed means saved, visibility needs host verification. The panel action displays a registered source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group."
+                    "Observe before mutating the owner UI. Use action swift_panel directly for general Mac panels, charts, metrics and tables. Create with a stable id and replace data with the same id. No source, Glyph or visualizer required. Null panel removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it. The panel action displays a registered source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group."
                 };
                 (description, cache.get().ok_or_else(|| anyhow::anyhow!("agent_ui_schema"))?.as_ref())
             } else {
@@ -616,8 +634,8 @@ impl ToolRegistry {
         if crate::mcp_bridge::is_bridge_tool(call.name) {
             return recover_refusal(crate::mcp_bridge::dispatch(transaction, step, call)); // lane:mcpbridge
         }
-        if call.name == crate::surface::TEMPER_AUTOMATION_TOOL {
-            return recover_refusal(crate::surface::temper_automation_dispatch(transaction, step, call));
+        if call.name == crate::automations::tool::TOOL_NAME {
+            return recover_refusal(crate::automations::tool::dispatch(transaction, step, call));
         }
         if call.name == "portal" {
             if let Some(terminals) = &self.terminals {
@@ -703,12 +721,16 @@ pub(crate) fn catalog_names() -> impl Iterator<Item = &'static str> {
         .map(|tool| tool.name)
         .chain(crate::agent_tools::LANE_TOOLS.iter().map(|tool| tool.name))
         .chain(crate::side_angel::EVIDENCE_TOOLS)
-        .chain([crate::side_angel::QUESTION_TOOL, crate::surface::TEMPER_AUTOMATION_TOOL])
+        .chain([crate::side_angel::QUESTION_TOOL, crate::automations::tool::TOOL_NAME])
 }
 
 #[cfg(test)]
 #[path = "tool_registry_catalog_tests.rs"]
 mod catalog_tests;
+
+#[cfg(test)]
+#[path = "strict_tool_tests.rs"]
+mod strict_tool_tests;
 
 pub(crate) fn refused(code: ToolRefusalCode) -> ToolDispatch {
     ToolDispatch::Refused { code }
@@ -1107,7 +1129,7 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "replace_file",
-        description: "Propose replacing a workspace file. Pass content, or restore_sha256 to undo: the sha256 of the file before any of this run's applied edits of the same path, or of content one of them wrote. content becomes the whole file: send every line you keep, not only the changed ones. before is the current sha256 from read_file. The owner approves either mode.",
+        description: "Propose replacing a workspace file. Pass content, or restore_sha256 to undo: the sha256 of the file before any of this run's applied edits of the same path, or of content one of them wrote. content becomes the whole file: send every line you keep, not only the changed ones. before is the current sha256: from read_file, or from the result of your own last edit. The owner approves either mode.",
         kind: ToolKind::Workspace,
         parameters: REPLACE_SCHEMA,
     },
@@ -1412,7 +1434,10 @@ mod tests {
         let off = terminals.attach(RUN, Policy::Off)?;
         assert_eq!(send(&create)?, refused(ToolRefusalCode::UiControlDisabled));
         drop(off);
-        assert_eq!(send(&request(0, panel(101)))?, refused(ToolRefusalCode::ToolArgumentsInvalid));
+        let ToolDispatch::RefusedWith { code: ToolRefusalCode::ToolArgumentsInvalid, refusal } = send(&request(0, panel(101)))? else {
+            anyhow::bail!("a bar above 100% was not refused");
+        };
+        assert!(refusal.cause.starts_with("panel.rows[0].value is a number from 0"), "{}", refusal.cause);
         assert!(matches!(send(&create)?, ToolDispatch::Completed { .. }));
         assert_eq!(latest()?.1, Some(30.0));
         assert_eq!(send(&create)?, refused(ToolRefusalCode::UiRevisionConflict));
@@ -1809,10 +1834,13 @@ mod tests {
             Ok(serde_json::from_str(&output_json)?)
         };
         let reply = observe(db, "core")?;
+        let taken = &reply["output"]["owner_mounts"][0]["measurement"]["observed_at"];
+        assert!(taken.as_str().is_some_and(|at| at.ends_with('Z')), "{reply}");
         assert_eq!(reply["output"]["owner_mounts"], json!([{
             "id": "owner-queue", "source_id": "queue-source", "view_id": "queue",
             "measurement": {"journal_seq": own_seq, "source_cursor": 42, "source_time_ms": now - 2000,
-                            "valid_until_ms": now + 120000, "value": 7, "freshness": "fresh"}
+                            "valid_until_ms": now + 120000, "value": 7, "freshness": "fresh",
+                            "observed_at": taken}
         }]));
         assert!(!reply.to_string().contains("private"));
         assert!(!reply.to_string().contains("foreign-queue"));
@@ -1862,7 +1890,7 @@ mod tests {
                 r#"{"type":"function","name":"replace_file","description":"Propose replacing a workspace file. "#,
                 r#"Pass content, or restore_sha256 to undo: the sha256 of the file before any of this run's applied edits of the same path, or of content one of them wrote. "#,
                 r#"content becomes the whole file: send every line you keep, not only the changed ones. "#,
-                r#"before is the current sha256 from read_file. The owner approves either mode.","#,
+                r#"before is the current sha256: from read_file, or from the result of your own last edit. The owner approves either mode.","#,
                 r#""parameters":{"type":"object","oneOf":["#,
                 r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"The complete new file. "#,
                 r#"Every line not in content is deleted."},"before":{"type":"string"},"rewrite":{"type":["boolean","null"],"#,
@@ -2112,6 +2140,20 @@ mod tests {
                 code: ToolRefusalCode::Domain(DomainRefusalCode::EditTooLarge)
             }
         );
+        // A hidden name is refused as one; `.` and `..` stay paths outside the rules.
+        for (path, code) in [
+            (".latexmkrc", DomainRefusalCode::HiddenTargetRefused),
+            ("notes/.git/config", DomainRefusalCode::HiddenTargetRefused),
+            ("../latexmkrc", DomainRefusalCode::InvalidTargetOrEffect),
+            ("notes/../../.latexmkrc", DomainRefusalCode::InvalidTargetOrEffect),
+            ("./latexmkrc", DomainRefusalCode::InvalidTargetOrEffect),
+        ] {
+            let arguments = format!(r#"{{"path":"{path}","content":"x"}}"#);
+            let refused = ToolDispatch::Refused { code: ToolRefusalCode::Domain(code) };
+            assert_eq!(dispatch(&registry, "create_file", &arguments)?, refused, "{path}");
+        }
+        let plain = dispatch(&registry, "create_file", r#"{"path":"latexmkrc","content":"x"}"#)?;
+        assert!(matches!(plain, ToolDispatch::AwaitingApproval { .. }), "{plain:?}");
         Ok(())
     }
 

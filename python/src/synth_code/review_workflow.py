@@ -36,6 +36,7 @@ __all__ = [
     "save_workspace_workflow",
     "set_workspace_workflow_enabled",
     "store",
+    "workspace_ledger",
     "workspace_workflows_dir",
 ]
 
@@ -210,7 +211,7 @@ def _why_arguments(why: argparse.ArgumentParser) -> None:
 def inspect_from_terminal(client, arguments: list[str], workspace: Path) -> str:
     if client.viewer is not None:
         raise ReviewWorkflowRefused("workflow_owner_required", "inspect", "Attach as the workspace owner to inspect a workflow.")
-    parser = _TerminalWorkflowParser(prog="/workflow", add_help=False, allow_abbrev=False)
+    parser = TerminalWorkflowParser(prog="/workflow", add_help=False, allow_abbrev=False)
     verbs = parser.add_subparsers(dest="verb", required=True)
     _why_arguments(verbs.add_parser("why", add_help=False, allow_abbrev=False))
     _preview_diff_arguments(verbs.add_parser("preview-diff", add_help=False, allow_abbrev=False))
@@ -236,7 +237,7 @@ def _save_arguments(save: argparse.ArgumentParser) -> None:
     _edit_arguments(save, required=True)
 
 
-class _TerminalWorkflowParser(argparse.ArgumentParser):
+class TerminalWorkflowParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise ValueError(f"{self.prog}: {message}")
 
@@ -246,7 +247,14 @@ def save_from_terminal(client, arguments: list[str], workspace: Path) -> str:
 
     if client.viewer is not None:
         raise ReviewWorkflowRefused("workflow_owner_required", "save", "Attach as the workspace owner to save a workflow.")
-    parser = _TerminalWorkflowParser(prog="/save-workflow", add_help=False, allow_abbrev=False)
+    if "--demonstrated" in arguments:  # what was taught in this session's Rex pane
+        from .edition import Feature, feature_available
+
+        if not feature_available(Feature.SIDE_AGENTS_MCP):
+            raise ReviewWorkflowRefused("edition_unavailable", "save", "Rex lessons are not in this edition.")
+        from .rex_teach import save_from_terminal as save_demonstrated
+        return save_demonstrated(client, arguments, workspace)
+    parser = TerminalWorkflowParser(prog="/save-workflow", add_help=False, allow_abbrev=False)
     _save_arguments(parser)
     args = vars(parser.parse_args(arguments))
     path = workspace / args["file"]
@@ -804,6 +812,18 @@ def save_workspace_workflow(
     }
 
 
+def workspace_ledger(workspace: Path, workflow_id: str, *, stage: str):
+    """The ledger of one saved workflow. A link anywhere on the way is refused."""
+    from .workflow_runtime import WorkflowLedger
+
+    checked_id = _validate_workflow_id(workflow_id, stage=stage)
+    root = _workflows_root(workspace, create=False, stage=stage)
+    ledger_dir = None if root is None else _ensure_real_dir(root / checked_id, create=False, stage=stage)
+    if ledger_dir is None:
+        raise ReviewWorkflowRefused("workflow_not_found", stage, f"Saved workflow {checked_id!r} was not found")
+    return WorkflowLedger(ledger_dir)
+
+
 def set_workspace_workflow_enabled(
     workspace: Path,
     workflow_id: str,
@@ -812,14 +832,9 @@ def set_workspace_workflow_enabled(
     reason: str | None = None,
 ) -> dict[str, Any]:
     """Enable or pause (disable/undo auto-apply for) a persisted workspace workflow without erasing history."""
-    from .workflow_runtime import TriggerState, WorkflowLedger, WorkflowRuntime
+    from .workflow_runtime import TriggerState, WorkflowRuntime
 
-    checked_id = _validate_workflow_id(workflow_id, stage="toggle")
-    root = _workflows_root(workspace, create=False, stage="toggle")
-    ledger_dir = None if root is None else _ensure_real_dir(root / checked_id, create=False, stage="toggle")
-    if ledger_dir is None:
-        raise ReviewWorkflowRefused("workflow_not_found", "toggle", f"Saved workflow {checked_id!r} was not found")
-    ledger = WorkflowLedger(ledger_dir)
+    ledger = workspace_ledger(workspace, workflow_id, stage="toggle")
     runtime = WorkflowRuntime(ledger)
     if enabled:
         if ledger.trigger_state() is TriggerState.PAUSED:
@@ -828,7 +843,7 @@ def set_workspace_workflow_enabled(
         runtime.pause(reason=reason or "owner_disabled")
     final_state = ledger.trigger_state()
     return {
-        "workflow_id": checked_id,
+        "workflow_id": workflow_id,
         "revision": ledger.active_revision(),
         "enabled": final_state is TriggerState.ACTIVE,
         "trigger_state": final_state.value,
@@ -972,11 +987,15 @@ def run(client, args, *, workspace: Path | None = None):
         if workspace is None:
             raise ReviewWorkflowRefused("workflow_workspace_required", verb, "An attached workspace is required.")
         from .promotion_admission import (
-            arm_next_candidate, deliver_candidate, promotion_guard, promotion_status, routing_key,
+            arm_next_candidate,
+            deliver_candidate,
+            promotion_guard,
+            promotion_status,
+            routing_key,
         )
         from .promotion_local import (
-            _require_workspace,
             LocalPromotionRefused,
+            _require_workspace,
             correct_local_review,
             present_local_review,
             record_local_review_decision,

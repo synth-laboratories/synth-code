@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..terminal_output import visible_text
 from .hosts import glyph
 
 
@@ -24,7 +25,7 @@ def paint(frame, color):
     lines.append(frame["digest"][:12])
     band = "\033[48;2;" + color.replace(",", ";") + "m" + " " * width + "\033[0m"
     print(
-        "\033[?25l\033[2J\033[H" + "\n".join([band, *lines, band]), end="", flush=True
+        "\033[?25l\033[2J\033[H" + "\n".join([band, visible_text("\n".join(lines)), band]), end="", flush=True
     )
 
 

@@ -1,9 +1,9 @@
 # Agent UI receipt and paint constraints. Counts are platform-independent.
 version = 1
 initial = "unavailable"
-actions = ["observe", "notice", "checklist", "pill", "panel", "layout", "expand", "follow", "focus", "group"]
-owner_actions = ["observe", "panel", "layout"]
-confirm_actions = ["panel", "layout"]
+actions = ["observe", "notice", "checklist", "pill", "panel", "swift_panel", "layout", "expand", "follow", "focus", "group"]
+owner_actions = ["observe", "panel", "swift_panel", "layout"]
+confirm_actions = ["panel", "swift_panel", "layout"]
 limits = {panels = 4, pills = 8, actions_per_turn = 10}
 protected = ["approvals", "footer", "composer", "failure_and_quota_notices"]
 

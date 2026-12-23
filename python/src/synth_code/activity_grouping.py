@@ -232,6 +232,44 @@ def _trailing_auto_effects_stop(
     return end
 
 
+def _receipts_between_calls(
+    rows,
+    tools: Sequence[ToolRows],
+    auto_effects: Sequence[AutoEffectRows],
+    *, folds: frozenset[str], expanded: frozenset[str], unfolded: str | None,
+) -> list[tuple[int, int]]:
+    """The receipts of finished effects that stand under calls of one turn, with the blank rows around them.
+
+    Calls stand close together, whether an effect came between them or not. While a turn works its receipts
+    are hidden between any two calls. Once it FOLDS, a call that stays on screen says itself how it ended;
+    EXPANDED turns show every receipt; the UNFOLDED one shows its calls only.
+    """
+    spans = []
+    ordered = sorted(tools, key=lambda item: item.start)
+    for index, call in enumerate(ordered):
+        after = ordered[index + 1] if index + 1 < len(ordered) else None
+        turn = call.anchor.turn
+        if turn in expanded:
+            continue
+        if turn == unfolded and (after is None or after.anchor.turn != turn):
+            spans.append((call.stop, _trailing_auto_effects_stop(rows, call.stop, turn, auto_effects)))
+        elif turn in folds and turn != unfolded:
+            if not call.settled:
+                end = _trailing_auto_effects_stop(rows, call.stop, turn, auto_effects)
+                spans.append((call.stop, end))
+        elif (
+            after is not None and (after.anchor.run, after.anchor.turn) == (call.anchor.run, turn)
+            and _bridgeable_gap(rows, call.stop, after.start, turn, auto_effects)
+        ):
+            spans.append((call.stop, after.start))
+    return [span for span in spans if span[0] < span[1]]
+
+
+def _with_gap(rows, start: int, summary: int) -> int:
+    """Where a folded run begins. The blank row above it goes too, unless the turn's summary stands below it."""
+    return start - 1 if start > summary and rows[start - 1][0] == "blank" else start
+
+
 def _auto_tool_runs(
     rows,
     tools: Sequence[ToolRows],
@@ -271,6 +309,7 @@ def group_activity(
     consolidate_tools: bool = False,
     expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
     auto_effects: Sequence[AutoEffectRows] = (), turn_calls=None, replies: Sequence[TurnReply] = (),
+    unfolded: str | None = None,
 ):
     """Plan the sparse row edits for explicit activity groups and consolidated tool runs.
 
@@ -287,6 +326,8 @@ def group_activity(
     call, a `Workflow · east ✗` result, a Manager note, a cited file) stays painted, below the turn's
     summary, which sits where the turn's work began (qra35: placed at the latest run, it pushed the
     failure above it and off the final screen).
+
+    The turn `unfolded` stands open until the owner closes it: its calls are all that it left behind.
     """
     entries_by_group = group_members(tools, groups)
     hidden = []
@@ -316,13 +357,15 @@ def group_activity(
             turn: f"{AUTO_GROUP_PREFIX}{turn}:{auto_runs[index][0].anchor.tool_id}"
             for turn, index in latest.items()
         }
+        # The owner's key turns a group round: it closes the one that stands open.
+        open_groups = expanded_auto_groups ^ {latest_ids[turn] for turn in latest if turn == unfolded}
         # Where a turn's work began: its one summary sits there, so every row the fold leaves
         # visible (a failed workflow branch, a Manager note, a cited file) reads under it (qra35).
         began: dict[str, int] = {}
         for index, entries in enumerate(auto_runs):
             first = entries[0]
             group_id = f"{AUTO_GROUP_PREFIX}{first.anchor.turn}:{first.anchor.tool_id}"
-            expanded = group_id in expanded_auto_groups
+            expanded = group_id in open_groups
             if (
                 work_times is not None
                 and latest[first.anchor.turn] != index
@@ -333,11 +376,11 @@ def group_activity(
             ):
                 # An earlier run of a turn folds under the turn's one summary.
                 began.setdefault(first.anchor.turn, first.start)
-                if latest_ids[first.anchor.turn] not in expanded_auto_groups:
+                if latest_ids[first.anchor.turn] not in open_groups:
                     end = _trailing_auto_effects_stop(
                         rows, entries[-1].stop, entries[-1].anchor.turn, ordered_effects
                     )
-                    hidden.append((first.start, end))
+                    hidden.append((_with_gap(rows, first.start, began[first.anchor.turn]), end))
                 continue
             key = first.anchor.turn, first.anchor.tool_id
             if work_times is None:
@@ -360,18 +403,28 @@ def group_activity(
                 if turn_calls and latest.get(first.anchor.turn) == index:
                     count = max(count, turn_calls.get(first.anchor.turn, 0))
                 text = f"{count} tool call" + ("s" if count != 1 else "")
-                if seconds is not None:
+                if seconds:
                     # One row keeps both when the turn ends (05B: `3 tool calls` became `Worked for 9s`).
+                    # A time below one second says nothing.
                     duration = f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
                     text = f"Worked for {duration} · {text}"
                 label = text + (" ▾" if expanded else " ›")
-            summaries[began.get(first.anchor.turn, first.start), True] = group_id, _fit_label(label, width)
+            summary = began.get(first.anchor.turn, first.start)
+            summaries[summary, True] = group_id, _fit_label(label, width)
             if not expanded:
                 end = _trailing_auto_effects_stop(
                     rows, entries[-1].stop, entries[-1].anchor.turn, ordered_effects
                 )
-                hidden.append((first.start, end))
+                hidden.append((_with_gap(rows, first.start, summary), end))
 
+        if work_times is not None:
+            answered = {turn for turn, _ in work_times} | replying
+            folds = frozenset(
+                turn for turn, index in latest.items()
+                if turn in replying or (turn, auto_runs[index][0].anchor.tool_id) in work_times)
+            # A turn without a summary has nothing to open, so its receipts stay.
+            shown = {turn for turn in folds if latest_ids[turn] in open_groups and turn != unfolded} | (answered - latest.keys())
+            hidden += _receipts_between_calls(rows, tools, ordered_effects, folds=folds, expanded=frozenset(shown), unfolded=unfolded)
         rowed = {tool.anchor.turn for tool in tools}
         for reply in replies:
             count = (turn_calls or {}).get(reply.turn, 0)

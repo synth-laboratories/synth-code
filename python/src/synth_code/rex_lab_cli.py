@@ -25,7 +25,6 @@ from .rex_lab import (
     LabAction,
     RexLabRefused,
     RunKind,
-    default_capability_snapshot,
     validate_revision,
 )
 from .rex_lab_lua import (
@@ -44,6 +43,7 @@ from .studio_pane import (
     resolve_pack_view,
     validate_control_socket_path,
 )
+from .terminal_output import print_text
 from .visuals_registry import RegistryError, validate_panel_id
 
 __all__ = [
@@ -96,10 +96,7 @@ _LAB_OPEN_FLAG_KEYS: tuple[str, ...] = (
     "as_json",
 )
 _DEFAULT_REX_BIN = "rex"
-
-
-def _min_api_revision() -> int:
-    return default_capability_snapshot().api_revision
+_PANE_METHODS = ("session.new_split",)
 
 
 def _add_common_lab_flags(parser: argparse.ArgumentParser) -> None:
@@ -290,7 +287,7 @@ def build_lab_request(action: str, args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def probe_rex_capabilities(host: IsolatedRexHost) -> CapabilitySnapshot:
-    """Audit the targeted isolated Rex server and fail closed if the API revision is unsupported."""
+    """Audit the targeted isolated Rex server. It must list the method that opens a pane."""
     try:
         caps = host.audit()
     except RexLuaRefused:
@@ -301,14 +298,13 @@ def probe_rex_capabilities(host: IsolatedRexHost) -> CapabilitySnapshot:
             "audit",
             f"Rex capability reply missing required fields: {exc}",
         ) from exc
-    minimum = _min_api_revision()
-    if caps.api_revision < minimum:
+    if missing := sorted(set(_PANE_METHODS) - host.methods()):
         raise RexLabRefused(
-            "rex_api_unsupported",
+            "rex_method_missing",
             "audit",
-            f"Rex API revision {caps.api_revision} is below required revision {minimum}.",
-            expected={"min_api_revision": minimum},
-            observed={"api_revision": caps.api_revision, "rex_version": caps.rex_version},
+            f"Rex {caps.rex_version} does not offer {', '.join(missing)}.",
+            expected={"methods": list(_PANE_METHODS)},
+            observed={"rex_version": caps.rex_version},
         )
     return caps
 
@@ -444,7 +440,8 @@ def _hint_for_code(code: str) -> str:
     hints = {
         "rex_unavailable": "Ensure the `rex` binary is installed and reachable on PATH.",
         "rex_command_failed": "Verify the target Rex server is running at the --socket unix: endpoint.",
-        "rex_api_unsupported": "Upgrade Rex to a build exposing API revision 24 or newer.",
+        "rex_api_unsupported": "Update Rex.",
+        "rex_method_missing": "Update Rex.",
         "explicit_endpoint_required": "Pass an explicit isolated endpoint such as --socket unix:/path/to/rex.sock.",
         "listener_required": "Start a scoped listener with `synth-code rex listen --session ... --block ...`.",
     }
@@ -687,9 +684,9 @@ def run_studio_cli(
 
 def emit_lab_result(receipt: Mapping[str, Any], *, as_json: bool) -> None:
     """Write formatted `rex-view` lab output to stdout."""
-    print(json.dumps(receipt) if as_json else format_lab_receipt(receipt))
+    print_text(json.dumps(receipt) if as_json else format_lab_receipt(receipt))
 
 
 def emit_lab_refusal(refusal: RexLuaRefused, *, as_json: bool) -> None:
     """Write formatted `rex-view` lab refusal to stderr."""
-    print(json.dumps({"error": refusal.payload()}) if as_json else format_lab_refusal(refusal), file=sys.stderr)
+    print_text(json.dumps({"error": refusal.payload()}) if as_json else format_lab_refusal(refusal), file=sys.stderr)

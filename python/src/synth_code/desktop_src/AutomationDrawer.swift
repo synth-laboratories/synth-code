@@ -1,419 +1,193 @@
 import AppKit
 
-/// Strict decode errors for `synth.temper-projection.v1` payloads.
-enum TemperProjectionError: Error, LocalizedError, Equatable {
+/// Strict decode errors for the `synth.automations.v1` payload.
+enum AutomationProjectionError: Error, LocalizedError, Equatable {
   case unsupportedSchema(String)
   case invalidPayload(String)
-  case missingDetail(String)
 
   var errorDescription: String? {
     switch self {
-    case .unsupportedSchema(let found): return "Unsupported projection schema: \(found)"
-    case .invalidPayload(let detail): return "Invalid automation projection: \(detail)"
-    case .missingDetail(let id): return "Missing detail view for automation: \(id)"
+    case .unsupportedSchema(let found): return "Unsupported automations schema: \(found)"
+    case .invalidPayload: return "Automations not readable"
     }
   }
 }
 
-enum AutomationKind: String, Codable, Equatable, Sendable {
-  case stateMachine = "state_machine"
-  case stream = "stream"
-  case cron = "cron"
-  case eventTrigger = "event_trigger"
-  case dag = "dag"
-
-  var displayLabel: String {
-    switch self {
-    case .stateMachine: return "State machine"
-    case .stream: return "Stream"
-    case .cron: return "Schedule"
-    case .eventTrigger: return "Trigger"
-    case .dag: return "DAG"
-    }
-  }
+enum AutomationState: String, Decodable, Sendable {
+  case running, waiting, stale, paused, done, failed, cancelled
 }
 
-enum AutomationStatusBadgeKind: String, Codable, Equatable, Sendable {
-  case live = "live"
-  case watching = "watching"
-  case due = "due"
-  case paused = "paused"
-  case failed = "failed"
-  case limitReached = "limit_reached"
+enum AutomationStepState: String, Decodable, Sendable {
+  case waiting, running, done, failed, blocked, cancelled, unknown
 }
 
-enum AutomationControlAction: String, Codable, Equatable, Sendable {
-  case pause = "pause"
-  case resume = "resume"
+enum AutomationControlAction: String, Decodable, Sendable {
+  case pause, resume, cancel, remove
   case runNow = "run_now"
-  case cancel = "cancel"
-  case inspect = "inspect"
-  case edit = "edit"
-  case remove = "remove"
-
-  var buttonLabel: String {
-    switch self {
-    case .pause: return "Pause"
-    case .resume: return "Resume"
-    case .runNow: return "Run"
-    case .cancel: return "Cancel"
-    case .inspect: return "Inspect"
-    case .edit: return "Edit"
-    case .remove: return "Remove"
-    }
-  }
 }
 
-/// Same words as the terminal's `control_refusal_text`: `Resume refused · check changed`.
-private let automationRefusalReasons: [String: String] = [
-  "monitor_control_identity_changed": "check changed", "monitor_control_revision_changed": "check changed",
-  "monitor_control_identity": "check changed", "monitor_control_in_flight": "change pending",
-  "temper_monitor_control_pending": "change pending", "monitor_control_conflict": "change pending",
-  "monitor_control_operation_replay": "change pending", "monitor_control_missing": "check missing",
-  "monitor_control_binding": "check missing", "monitor_control_panel": "panel changed",
-  "monitor_control_panel_pin": "panel changed",
-]
+// The words below arrive finished from `automation_view.py`, which the terminal draws from too.
 
-/// A refused control as one short row; the wire code never shows.
-func automationRefusalText(_ action: AutomationControlAction, code: String?) -> String {
-  action.buttonLabel + " refused · " + (code.flatMap { automationRefusalReasons[$0] } ?? "not applied")
-}
-
-struct AutomationDrawerRow: Codable, Equatable, Sendable {
+struct AutomationDrawerRow: Decodable, Equatable, Sendable {
   let id: String
   let label: String
-  let kind: AutomationKind
-  let targetSummary: String
-  let statusKind: AutomationStatusBadgeKind
-  let statusBadge: String
-  let nextWakeMs: Int64?
-  let activeAlert: Bool
-
-  var displaySummary: String {
-    targetSummary.isEmpty ? label : targetSummary
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case id, label, kind
-    case targetSummary = "target_summary"
-    case statusKind = "status_kind"
-    case statusBadge = "status_badge"
-    case nextWakeMs = "next_wake_ms"
-    case activeAlert = "active_alert"
-  }
-}
-
-struct AutomationControlAvailability: Codable, Equatable, Sendable {
-  let action: AutomationControlAction
-  let allowed: Bool
-  let refusalCode: String?
-  let refusalReason: String?
-
-  enum CodingKeys: String, CodingKey {
-    case action, allowed
-    case refusalCode = "refusal_code"
-    case refusalReason = "refusal_reason"
-  }
-}
-
-struct AutomationStateSpec: Codable, Equatable, Sendable {
-  let name: String
-  let terminal: Bool
-  let description: String
-}
-
-struct AutomationTransitionAction: Codable, Equatable, Sendable {
+  let title: String
   let kind: String
-  let target: String
+  let state: AutomationState
+  let badge: String
+  let alert: Bool
 }
 
-struct AutomationTransitionSpec: Codable, Equatable, Sendable {
-  let fromState: String
-  let toState: String
-  let onEvent: String
-  let action: AutomationTransitionAction
-  let description: String
-
-  enum CodingKeys: String, CodingKey {
-    case fromState = "from_state"
-    case toState = "to_state"
-    case onEvent = "on_event"
-    case action, description
-  }
+struct AutomationFact: Decodable, Equatable, Sendable {
+  let label: String
+  let value: String
 }
 
-struct AutomationStateMachineModel: Codable, Equatable, Sendable {
-  let states: [AutomationStateSpec]
-  let currentState: String
-  let lifecycle: String
-  let transitions: [AutomationTransitionSpec]
-  let transitionCount: Int
-  let transitionLimit: Int?
+struct AutomationStep: Decodable, Equatable, Sendable {
+  let name: String
+  let state: AutomationStepState
+  let badge: String
+  let command: String
+  let detail: String
+}
+
+struct AutomationMachineState: Decodable, Equatable, Sendable {
+  let name: String
+  let current: Bool
+  let terminal: Bool
+}
+
+struct AutomationMachine: Decodable, Equatable, Sendable {
+  let used: String
   let limitReached: Bool
+  let states: [AutomationMachineState]
+  let transitions: [String]
 
   enum CodingKeys: String, CodingKey {
-    case states, lifecycle, transitions
-    case currentState = "current_state"
-    case transitionCount = "transition_count"
-    case transitionLimit = "transition_limit"
+    case used, states, transitions
     case limitReached = "limit_reached"
   }
 }
 
-struct AutomationTriggerModel: Codable, Equatable, Sendable {
-  let triggerId: String
-  let kind: String
-  let summary: String
-  let nextWakeMs: Int64?
-  let nextWakeLabel: String?
-  let cooldownMs: Int
-  let enabled: Bool
-
-  enum CodingKeys: String, CodingKey {
-    case triggerId = "trigger_id"
-    case kind, summary, enabled
-    case nextWakeMs = "next_wake_ms"
-    case nextWakeLabel = "next_wake_label"
-    case cooldownMs = "cooldown_ms"
-  }
+struct AutomationHistoryEntry: Decodable, Equatable, Sendable {
+  let text: String
+  let outcome: String
+  let when: String
 }
 
-struct AutomationHistoryEntry: Codable, Equatable, Sendable {
-  let seq: Int
-  let timestampMs: Int64
-  let kind: String
-  let summary: String
-  let disposition: String
-  let fromState: String?
-  let toState: String?
-  let reason: String
-
-  enum CodingKeys: String, CodingKey {
-    case seq, kind, summary, disposition, reason
-    case timestampMs = "timestamp_ms"
-    case fromState = "from_state"
-    case toState = "to_state"
-  }
-}
-
-struct AutomationOutputRef: Codable, Equatable, Sendable {
-  let refId: String
-  let kind: String
+struct AutomationControl: Decodable, Equatable, Sendable {
+  let action: AutomationControlAction
   let label: String
-  let summary: String
-  let timestampMs: Int64?
-
-  enum CodingKeys: String, CodingKey {
-    case refId = "ref_id"
-    case kind, label, summary
-    case timestampMs = "timestamp_ms"
-  }
+  let allowed: Bool
+  let refusal: String?
 }
 
-struct AutomationDetailModel: Codable, Equatable, Sendable {
+struct AutomationDetailModel: Decodable, Equatable, Sendable {
   let row: AutomationDrawerRow
-  let revision: Int
-  let specDigest: String
-  let ownerRole: String
-  let grants: [String]
-  let stateMachine: AutomationStateMachineModel?
-  let streamHealth: String?
-  let streamCursor: Int?
-  let dagStatus: String?
-  let dagNodeStatuses: [String: String]
-  let triggers: [AutomationTriggerModel]
-  let nextWakeMs: Int64?
-  let nextWakeLabel: String?
+  let facts: [AutomationFact]
+  let steps: [AutomationStep]
+  let machine: AutomationMachine?
   let history: [AutomationHistoryEntry]
-  let recentOutputs: [AutomationOutputRef]
-  let linkedPanels: [String]
-  let controls: [AutomationControlAvailability]
+  let controls: [AutomationControl]
 
-  func control(for action: AutomationControlAction) -> AutomationControlAvailability? {
+  func control(for action: AutomationControlAction) -> AutomationControl? {
     controls.first { $0.action == action }
   }
-
-  enum CodingKeys: String, CodingKey {
-    case row, revision, grants, triggers, history, controls
-    case specDigest = "spec_digest"
-    case ownerRole = "owner_role"
-    case stateMachine = "state_machine"
-    case streamHealth = "stream_health"
-    case streamCursor = "stream_cursor"
-    case dagStatus = "dag_status"
-    case dagNodeStatuses = "dag_node_statuses"
-    case nextWakeMs = "next_wake_ms"
-    case nextWakeLabel = "next_wake_label"
-    case recentOutputs = "recent_outputs"
-    case linkedPanels = "linked_panels"
-  }
 }
 
-struct AutomationDrawerProjection: Codable, Equatable, Sendable {
-  static let expectedSchemaVersion = "synth.temper-projection.v1"
+struct AutomationDrawerProjection: Decodable, Equatable, Sendable {
+  static let expectedSchemaVersion = "synth.automations.v1"
 
   let schemaVersion: String
   let observedAtMs: Int64
-  let rows: [AutomationDrawerRow]
-  let detailsById: [String: AutomationDetailModel]
+  let automations: [AutomationDetailModel]
 
   enum CodingKeys: String, CodingKey {
     case schemaVersion = "schema_version"
     case observedAtMs = "observed_at_ms"
-    case rows
-    case detailsById = "details_by_id"
+    case automations
   }
 
+  private struct Header: Decodable {
+    let schemaVersion: String
+    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version" }
+  }
+
+  var rows: [AutomationDrawerRow] { automations.map(\.row).inOrder(of: \.shown.urgency, newest: { _ in nil }) }
+
   func detail(for id: String) -> AutomationDetailModel? {
-    detailsById[id]
+    automations.first { $0.row.id == id }
+  }
+
+  /// The same automations while nobody can say whether they still run: `word` stands in for each running state.
+  func lastReported(_ word: String) -> AutomationDrawerProjection {
+    AutomationDrawerProjection(
+      schemaVersion: schemaVersion, observedAtMs: observedAtMs,
+      automations: automations.map { item in
+        AutomationDetailModel(
+          row: AutomationDrawerRow(
+            id: item.row.id, label: item.row.label, title: item.row.title, kind: item.row.kind,
+            state: item.row.state == .running ? .paused : item.row.state,
+            badge: item.row.state == .running ? word : item.row.badge, alert: item.row.alert),
+          facts: item.facts,
+          steps: item.steps.map { step in
+            guard step.state == .running else { return step }
+            return AutomationStep(name: step.name, state: .waiting, badge: word, command: step.command, detail: step.detail)
+          },
+          machine: item.machine, history: item.history, controls: item.controls)
+      })
   }
 
   static func decode(from data: Data) throws -> AutomationDrawerProjection {
-    let decoded: AutomationDrawerProjection
     do {
-      decoded = try JSONDecoder().decode(AutomationDrawerProjection.self, from: data)
-    } catch {
-      throw TemperProjectionError.invalidPayload(error.localizedDescription)
+      let found = try JSONDecoder().decode(Header.self, from: data).schemaVersion
+      guard found == expectedSchemaVersion else { throw AutomationProjectionError.unsupportedSchema(found) }
+      return try JSONDecoder().decode(AutomationDrawerProjection.self, from: data)
+    } catch let error as DecodingError {
+      throw AutomationProjectionError.invalidPayload(String(describing: error))
     }
-    guard decoded.schemaVersion == expectedSchemaVersion else {
-      throw TemperProjectionError.unsupportedSchema(decoded.schemaVersion)
-    }
-    for row in decoded.rows {
-      guard decoded.detailsById[row.id] != nil else {
-        throw TemperProjectionError.missingDetail(row.id)
-      }
-    }
-    return decoded
   }
+}
 
-  static func decode(from json: String) throws -> AutomationDrawerProjection {
-    guard let data = json.data(using: .utf8) else {
-      throw TemperProjectionError.invalidPayload("non-UTF8 input")
+extension AutomationDrawerRow {
+  /// The state in the colors and marks every list shares, in the bridge's own word.
+  var shown: AgentState {
+    switch state {
+    case .running: .working(badge)
+    case .waiting: .idle(badge)
+    case .stale: .stopped(.stalled)
+    case .paused, .cancelled: .off(badge)
+    case .done: .done(badge)
+    case .failed: .failed(badge)
     }
-    return try decode(from: data)
+  }
+}
+
+extension AutomationStep {
+  var shown: AgentState {
+    switch state {
+    case .running: .working(badge)
+    case .waiting: .idle(badge)
+    case .done: .done(badge)
+    case .failed, .unknown: .failed(badge)
+    case .blocked: .stopped(.blocked)
+    case .cancelled: .off(badge)
+    }
   }
 }
 
 @MainActor
-private func automationBadgeColor(_ kind: AutomationStatusBadgeKind) -> NSColor {
-  switch kind {
-  case .live:
-    return NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        ? .systemMint
-        : NSColor(srgbRed: 0.06, green: 0.47, blue: 0.39, alpha: 1)
-    }
-  case .due:
-    return .controlAccentColor
-  case .failed, .limitReached:
-    return .systemRed
-  case .watching:
-    return WorkspaceType.sidebar
-  case .paused:
-    return WorkspaceType.muted
-  }
-}
-
-@MainActor
-private final class AutomationBranchCanvas: NSView {
+private final class AutomationCanvas: NSView {
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
-  var branches = NSBezierPath()
-
-  override func draw(_ dirtyRect: NSRect) {
-    NSColor.labelColor.withAlphaComponent(0.17).setStroke()
-    branches.stroke()
-  }
-
-  func buildBranches(x: CGFloat, centers: [CGFloat]) {
-    branches = NSBezierPath()
-    guard let first = centers.first, let last = centers.last else { return }
-    branches.move(to: NSPoint(x: x, y: max(0, first - 16)))
-    branches.line(to: NSPoint(x: x, y: last - 5))
-    for y in centers {
-      branches.move(to: NSPoint(x: x, y: y - 5))
-      branches.curve(
-        to: NSPoint(x: x + 5, y: y),
-        controlPoint1: NSPoint(x: x, y: y - 1),
-        controlPoint2: NSPoint(x: x + 1, y: y))
-      branches.line(to: NSPoint(x: x + 14, y: y))
-    }
-  }
 }
 
-@MainActor
-private final class AutomationRowButton: NSButton {
-  private let run: () -> Void
-  private let titleField: NSTextField
-  private let badgeField: NSTextField
-  private let isRowSelected: Bool
-  private var hovering = false
-  private var tracking: NSTrackingArea?
-
-  init(row: AutomationDrawerRow, selected: Bool, action: @escaping () -> Void) {
-    run = action
-    isRowSelected = selected
-    titleField = label(row.displaySummary)
-    badgeField = label(row.statusBadge, secondary: true)
-    super.init(frame: .zero)
-    title = ""
-    isBordered = false
-    setButtonType(.momentaryChange)
-    target = self
-    self.action = #selector(pressed)
-    let accessible = "\(row.displaySummary) · \(row.statusBadge)"
-    setAccessibilityLabel(accessible)
-    setAccessibilityValue(selected ? "Selected" : "")
-    toolTip = accessible
-    titleField.font = WorkspaceType.reading(13.5)
-    titleField.textColor = selected ? WorkspaceType.body : WorkspaceType.sidebar
-    titleField.lineBreakMode = .byTruncatingTail
-    badgeField.font = .systemFont(ofSize: 12.5, weight: row.statusKind == .live ? .medium : .regular)
-    badgeField.textColor = automationBadgeColor(row.statusKind)
-    badgeField.alignment = .right
-    badgeField.lineBreakMode = .byTruncatingTail
-    addSubview(titleField)
-    addSubview(badgeField)
-  }
-
-  required init?(coder: NSCoder) { nil }
-
-  override func layout() {
-    super.layout()
-    let badgeWidth = min(max(64, ceil(badgeField.intrinsicContentSize.width) + 8), bounds.width * 0.44)
-    badgeField.frame = NSRect(x: bounds.width - badgeWidth - 6, y: 7, width: badgeWidth, height: 18)
-    titleField.frame = NSRect(
-      x: 8, y: 6, width: max(20, badgeField.frame.minX - 16), height: 19)
-  }
-
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    if let tracking { removeTrackingArea(tracking) }
-    let area = NSTrackingArea(
-      rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
-      owner: self, userInfo: nil)
-    addTrackingArea(area)
-    tracking = area
-  }
-
-  override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
-  override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
-
-  override func draw(_ dirtyRect: NSRect) {
-    guard isRowSelected || hovering || isHighlighted else { return }
-    NSColor.labelColor.withAlphaComponent(isRowSelected || isHighlighted ? 0.055 : 0.029).setFill()
-    NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-  }
-
-  @objc private func pressed() { run() }
-}
-
-/// Scrollable drawer list rendering `AutomationDrawerProjection.rows` with tree branches & badges.
+/// The automations in the drawer, in the rows and the order of the agents.
 @MainActor
 final class AutomationDrawerView: NSView {
   override var isFlipped: Bool { true }
   private let scroll = NSScrollView()
-  private let canvas = AutomationBranchCanvas()
+  private let canvas = AutomationCanvas()
   private var projection: AutomationDrawerProjection?
   private var builtWidth: CGFloat = 0
   private(set) var rowOrder = [String]()
@@ -480,23 +254,25 @@ final class AutomationDrawerView: NSView {
     rowBounds.removeAll()
     let rows = projection?.rows ?? []
     var y: CGFloat = 0
-    var centers = [CGFloat]()
     for row in rows {
       let id = row.id
       rowOrder.append(id)
-      centers.append(y + 16)
-      let button = AutomationRowButton(
-        row: row,
-        selected: id == selectedID || id == highlightedID
-      ) { [weak self] in
+      let view = WorkspaceRow(row.title, icon: "", selected: id == selectedID || id == highlightedID,
+                              detail: [row.title, row.badge, row.kind].joined(separator: " · ")) { [weak self] in
         self?.onSelect?(id)
       }
-      button.frame = NSRect(x: 37, y: y, width: max(40, width - 46), height: 32)
-      canvas.addSubview(button)
-      rowBounds.append(NSRect(x: 0, y: y, width: width, height: 32))
+      view.frame = NSRect(x: 0, y: y, width: width, height: 32)
+      view.setAccessibilityLabel("\(row.title) · \(row.badge)")
+      let column = min(StateBadge.column, width * 0.4)
+      let state = StateBadge(row.shown, word: row.badge)
+      state.frame = NSRect(x: width - column, y: 0, width: column, height: 32)
+      state.standAtEnd(on: view.baseline)
+      view.addSubview(state)
+      view.setAgentCaption(summary: row.kind, available: state.frame.minX - 12)
+      canvas.addSubview(view)
+      rowBounds.append(view.frame)
       y += 32
     }
-    canvas.buildBranches(x: 15, centers: centers)
     canvas.frame = NSRect(x: 0, y: 0, width: width, height: max(y, 1))
     canvas.needsDisplay = true
     scroll.contentView.scroll(to: NSPoint(x: 0, y: min(priorY, max(0, y - scroll.contentSize.height))))
@@ -509,8 +285,7 @@ private final class DetailCanvas: NSView {
   override var isFlipped: Bool { true }
 }
 
-/// Right-rail detail view consuming `AutomationDetailModel` with state machine, triggers,
-/// history, outputs/linked panels, and gated controls.
+/// Right-rail detail of one automation: its facts, steps or states, history and allowed controls.
 @MainActor
 final class AutomationDetailView: NSView {
   override var isFlipped: Bool { true }
@@ -551,18 +326,9 @@ final class AutomationDetailView: NSView {
 
   @discardableResult
   func triggerControl(_ action: AutomationControlAction) -> Bool {
-    guard let detail else { return false }
-    guard let availability = detail.control(for: action) else {
-      lastRefusal = "Unavailable"
-      builtWidth = 0
-      rebuildIfNeeded()
-      return false
-    }
-    guard availability.allowed else {
-      lastRefusal = availability.refusalReason
-        ?? availability.refusalCode.map { automationRefusalText(action, code: $0) } ?? "Unavailable"
-      builtWidth = 0
-      rebuildIfNeeded()
+    guard let detail, let control = detail.control(for: action) else { return false }
+    guard control.allowed else {
+      showRefusal(control.refusal ?? control.label)
       return false
     }
     lastRefusal = nil
@@ -594,8 +360,8 @@ final class AutomationDetailView: NSView {
     let span = width - inset * 2
     var y: CGFloat = 8
 
-    func addLine(_ text: String, secondary: Bool = false, color: NSColor? = nil, size: CGFloat = 12.5,
-                 weight: NSFont.Weight = WorkspaceType.readingWeight, trailing: String = "") {
+    func addLine(_ text: String, secondary: Bool = false, color: NSColor? = nil, size: CGFloat = 12,
+                 weight: NSFont.Weight = WorkspaceType.readingWeight, trailing: String = "", state: AgentState? = nil) {
       let field = NSTextField(wrappingLabelWithString: text)
       field.usesSingleLineMode = false
       field.cell?.wraps = true
@@ -605,15 +371,20 @@ final class AutomationDetailView: NSView {
       field.font = .systemFont(ofSize: size, weight: weight)
       field.textColor = color ?? (secondary ? WorkspaceType.muted : WorkspaceType.body)
       field.toolTip = text
-      let rightWidth: CGFloat = trailing.isEmpty ? 0 : 88
+      let rightWidth: CGFloat = state != nil ? StateBadge.column : trailing.isEmpty ? 0 : 88
       let textWidth = max(40, span - rightWidth)
       let measured = ceil(field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: textWidth, height: 1000)).height ?? 17)
       let h = max(17, measured + 2)
       field.frame = NSRect(x: inset, y: y, width: textWidth, height: h)
       content.addSubview(field)
-      if !trailing.isEmpty {
+      if let state {
+        let badge = StateBadge(state, word: trailing)
+        badge.frame = NSRect(x: width - inset - rightWidth, y: y, width: rightWidth, height: 20)
+        badge.stand(on: ceil(field.firstBaselineOffsetFromTop))
+        content.addSubview(badge)
+      } else if !trailing.isEmpty {
         let badge = label(trailing, secondary: true)
-        badge.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        badge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         badge.alignment = .right
         badge.textColor = color ?? WorkspaceType.muted
         badge.frame = NSRect(x: width - inset - rightWidth, y: y, width: rightWidth, height: 17)
@@ -624,45 +395,48 @@ final class AutomationDetailView: NSView {
 
     func addSection(_ title: String, trailing: String = "") {
       y += 7
-      addLine(title, secondary: true, size: 11.5, weight: .medium, trailing: trailing)
+      addLine(title, size: 13, weight: .semibold, trailing: trailing)
     }
 
-    // Status + metadata strip
-    let shortDigest = String(detail.specDigest.prefix(8))
+    /// What it is, then what it says, in the columns of every other detail.
+    func addFact(_ name: String, _ value: String) {
+      let key = label(name, secondary: true)
+      key.font = .systemFont(ofSize: 12)
+      key.frame = NSRect(x: inset, y: y, width: FactGrid.names, height: 17)
+      content.addSubview(key)
+      let text = NSTextField(wrappingLabelWithString: value)
+      text.font = .systemFont(ofSize: 12)
+      text.textColor = WorkspaceType.body
+      text.isSelectable = true
+      let room = max(40, span - FactGrid.names - 8)
+      let height = ceil(text.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: room, height: 1000)).height ?? 17)
+      text.frame = NSRect(x: inset + FactGrid.names + 8, y: y, width: room, height: height)
+      content.addSubview(text)
+      y += max(17, height) + 5
+    }
+
     addLine(
-      "\(detail.row.kind.displayLabel) · \(detail.ownerRole) · r\(detail.revision)",
-      color: automationBadgeColor(detail.row.statusKind),
-      size: 12.5,
-      weight: .medium,
-      trailing: detail.row.statusBadge)
-    if !shortDigest.isEmpty {
-      addLine(shortDigest, secondary: true, size: 11.5)
-    }
+      detail.row.kind,
+      size: 13,
+      weight: .semibold,
+      trailing: detail.row.badge,
+      state: detail.row.shown)
 
-    // Controls bar (Pause, Resume, Run, Cancel, Remove)
-    let orderedActions: [AutomationControlAction] = [.pause, .resume, .runNow, .cancel, .remove]
-    let visibleControls = orderedActions.compactMap { detail.control(for: $0) }
-      .filter { $0.action != (detail.row.statusKind == .paused ? .pause : .resume) }
-    if !visibleControls.isEmpty {
+    let allowed = detail.controls.filter(\.allowed)
+    if !allowed.isEmpty {
       y += 4
       var cx = inset
       var rowY = y
-      for avail in visibleControls {
-        let action = avail.action
-        let btn = Button(action.buttonLabel) { [weak self] in
+      for control in allowed {
+        let action = control.action
+        let btn = Button(control.label) { [weak self] in
           _ = self?.triggerControl(action)
         }
         btn.bezelStyle = .rounded
         btn.controlSize = .small
-        btn.font = .systemFont(ofSize: 11.5, weight: .medium)
-        btn.isEnabled = avail.allowed
-        btn.setAccessibilityLabel("\(action.buttonLabel) · \(detail.row.label)")
-        if !avail.allowed, let reason = avail.refusalReason ?? avail.refusalCode.map(humanLabel) {
-          btn.toolTip = reason
-          btn.setAccessibilityHelp(reason)
-        } else {
-          btn.toolTip = action.buttonLabel
-        }
+        btn.font = .systemFont(ofSize: 11, weight: .medium)
+        btn.setAccessibilityLabel("\(control.label) · \(detail.row.label)")
+        btn.toolTip = control.label
         let bw = max(56, ceil(btn.intrinsicContentSize.width) + 12)
         if cx > inset && cx + bw > width - inset {
           cx = inset
@@ -673,73 +447,46 @@ final class AutomationDetailView: NSView {
         controlButtons[action] = btn
         cx += bw + 6
       }
-      y = rowY + 30
+      y = rowY + 36
     }
 
     if let lastRefusal {
-      addLine(lastRefusal, color: .systemRed, size: 11.5)
+      addLine(lastRefusal, color: StateTone.err.color)
     }
 
-    // State machine
-    if let sm = detail.stateMachine {
-      let budget = sm.transitionLimit.map { "\(sm.transitionCount)/\($0)" } ?? "\(sm.transitionCount)"
-      let limitSuffix = sm.limitReached ? " · Limit reached" : ""
-      addSection("State machine", trailing: budget)
-      addLine(
-        "Current · \(sm.currentState)\(limitSuffix)",
-        color: sm.limitReached ? .systemRed : WorkspaceType.body,
-        weight: .medium)
-      let statesText = sm.states.map { state in
-        if state.name == sm.currentState { return "● \(state.name)" }
-        return state.terminal ? "\(state.name)*" : state.name
-      }.joined(separator: " · ")
-      addLine(statesText, secondary: true, size: 12)
-      for edge in sm.transitions {
-        addLine("\(edge.fromState) → \(edge.toState) (\(edge.onEvent))", secondary: true, size: 11.5)
+    // The state stands above, so a fact that repeats its word says nothing.
+    for fact in detail.facts where fact.value != detail.row.badge { addFact(fact.label, fact.value) }
+
+    if !detail.steps.isEmpty {
+      addSection("Steps")
+      for (index, step) in detail.steps.enumerated() {
+        if index > 0 { y += 6 }
+        addLine(step.name, trailing: step.badge, state: step.shown)
+        for line in [step.detail, step.command] where !line.isEmpty {
+          addLine(line, secondary: true)
+        }
       }
     }
 
-    // Stream health
-    if let health = detail.streamHealth {
-      let cursor = detail.streamCursor.map { "cursor \($0)" } ?? "cursor —"
-      addSection("Stream", trailing: cursor)
-      addLine(health.capitalized, color: health == "live" ? automationBadgeColor(.live) : .systemRed)
-    }
-
-    // DAG status
-    if let dagStatus = detail.dagStatus {
-      addSection("DAG", trailing: dagStatus)
-      for nodeId in detail.dagNodeStatuses.keys.sorted() {
-        let state = detail.dagNodeStatuses[nodeId] ?? ""
-        addLine(nodeId, secondary: true, size: 12, trailing: humanLabel(state))
+    if let machine = detail.machine {
+      addSection("States", trailing: "\(machine.used) moves")
+      if machine.limitReached {
+        addLine("Limit reached", color: StateTone.err.color, weight: .medium)
+      }
+      for state in machine.states {
+        addLine(
+          state.name + (state.current ? " · Current" : "") + (state.terminal ? " · End" : ""),
+          secondary: !state.current, weight: state.current ? .medium : WorkspaceType.readingWeight)
+      }
+      for transition in machine.transitions {
+        addLine(transition, secondary: true)
       }
     }
 
-    // Triggers & next wake
-    if !detail.triggers.isEmpty || detail.nextWakeLabel != nil {
-      addSection("Triggers", trailing: detail.nextWakeLabel ?? "")
-      for trig in detail.triggers {
-        let suffix = trig.enabled ? "" : " · Paused"
-        addLine(trig.summary + suffix, secondary: !trig.enabled, size: 12)
-      }
-    }
-
-    // Recent history
     if !detail.history.isEmpty {
-      addSection("Recent history")
-      for entry in detail.history.prefix(6) {
-        addLine("#\(entry.seq) · \(entry.summary)", secondary: false, size: 12, trailing: humanLabel(entry.disposition))
-      }
-    }
-
-    // Outputs & linked panels
-    if !detail.linkedPanels.isEmpty || !detail.recentOutputs.isEmpty {
-      addSection("Outputs")
-      if !detail.linkedPanels.isEmpty {
-        addLine("Panels · " + detail.linkedPanels.joined(separator: ", "), size: 12)
-      }
-      for output in detail.recentOutputs.prefix(4) {
-        addLine("\(output.label) · \(output.summary)", secondary: true, size: 11.5)
+      addSection("History")
+      for entry in detail.history {
+        addLine([entry.when, entry.text, entry.outcome].filter { !$0.isEmpty }.joined(separator: " · "))
       }
     }
 

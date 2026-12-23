@@ -10,6 +10,8 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from uuid import uuid4
 
+from .client import Client
+from .history_wire import written_parts
 from .paste_blob import PasteBuffer, paste_tokens
 from .view import InputEventKind, apply_composer_edit, composer_line_move, is_composer_text
 
@@ -104,7 +106,7 @@ def _accepts(event, run, text):
         return False
     body = event["payload"]
     return body.get("target") == "manager" and body.get("from") == "owner" and (
-        body.get("parts") == [{"type": "text", "text": text}]
+        written_parts(body) == [{"type": "text", "text": text}]
     )
 
 
@@ -210,6 +212,23 @@ class ManagerComposer:
         self.caret = len(self.text)
         self._since = self._scanned
         self.status = ""
+        return True
+
+    def adopt_shared(self, client: Client) -> bool:
+        """Take the draft another client left here. One the runtime already received is cleared,
+        so a message whose acknowledgement was lost cannot be sent a second time."""
+        from .manager_drafts import take_accepted
+
+        if not self.sync_draft(client.state):
+            return False
+        try:
+            accepted = take_accepted(client)
+        except (OSError, ValueError):
+            self.status = "Manager delivery uncertain · Draft retained"
+            return True
+        if accepted:
+            self.sync_draft(client.state)
+            self.status = "Manager input accepted"
         return True
 
     def snapshot(self):
@@ -328,10 +347,10 @@ class ManagerComposer:
             result = work.result()
         except (OSError, ValueError, KeyError, sqlite3.Error, TimeoutExpired) as error:
             code = str(error)
-            reason = _REFUSALS.get(code)
-            if self._preparing or (reason and not self._retry):
+            words = _REFUSALS.get(code)
+            if self._preparing or (words and not self._retry):
                 self.attempt = None
-                self.status = f"{reason or 'Manager target unavailable'} · Draft retained"
+                self.status = f"{words or 'Manager target unavailable'} · Draft retained"
                 if code in _TARGET_REFUSALS and self._request_revision is not None:
                     self._target_notice = (self._request_revision, self.status)
                     self.observe_profile(self._profile_revision)

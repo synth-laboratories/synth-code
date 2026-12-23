@@ -30,11 +30,14 @@ from .models import (
     AuthoringErrorCode,
     AuthoringPhase,
     AuthoringReviewPacket,
+    AuthoringTemplate,
     BriefIntent,
     ConfiguredLimits,
     DependencySummary,
     PermissionDiffSummary,
+    require_plugin_id,
 )
+from .templates import template_for
 
 __all__ = (
     "CRAFTAX_ACCEPTANCE_PROMPT",
@@ -74,8 +77,12 @@ def parse_conversational_brief(
     max_steps: int | None = None,
     confidence_level: float | None = None,
     min_survival_gain: float | None = None,
+    revises: AuthoringTemplate | None = None,
 ) -> BriefIntent:
-    """Parse a natural-language plugin request into a bounded, validated `BriefIntent`."""
+    """Parse a natural-language plugin request into a bounded, validated `BriefIntent`.
+
+    ``revises`` is the template of the plugin being changed; a new plugin's comes from its request.
+    """
     if type(prompt) is not str or not prompt.strip():
         raise AuthoringError(
             AuthoringErrorCode.INVALID_BRIEF,
@@ -83,16 +90,13 @@ def parse_conversational_brief(
             "conversational brief prompt must be a non-empty string",
         )
     cleaned = prompt.strip()
-    lower = cleaned.lower()
-
     if plugin_id is not None:
-        resolved_id = plugin_id
-    elif "craftax" in lower:
-        resolved_id = "craftax"
+        require_plugin_id(plugin_id)
+    if revises is None:
+        authored = template_for(cleaned, plugin_id=plugin_id)
+        template, default_id = authored.template, authored.plugin_id
     else:
-        resolved_id = "experiment_monitor"
-
-    domain = "craftax" if "craftax" in lower or resolved_id == "craftax" else "experiment_monitor"
+        template, default_id = revises, revises.value
 
     if max_seeds is None:
         seed_match = _SEEDS_RE.search(cleaned)
@@ -109,19 +113,15 @@ def parse_conversational_brief(
     resolved_confidence = 0.95 if confidence_level is None else confidence_level
     resolved_min_gain = 15.0 if min_survival_gain is None else min_survival_gain
 
-    roles: list[str] = ["advisor", "core", "manager"]
-    if "advisor" not in lower and domain != "craftax":
-        roles = ["core", "manager"]
-
     return BriefIntent(
         prompt=cleaned,
-        plugin_id=resolved_id,
-        domain=domain,
+        plugin_id=default_id if plugin_id is None else plugin_id,
+        template=template,
         max_seeds=resolved_seeds,
         max_steps=resolved_steps,
         confidence_level=resolved_confidence,
         min_survival_gain=resolved_min_gain,
-        target_roles=tuple(sorted(set(roles))),
+        target_roles=("advisor", "core", "manager"),
         trigger_events=("evaluation.completed",),
         workspace_access=WorkspaceAccess.READ_ONLY,
         network=False,

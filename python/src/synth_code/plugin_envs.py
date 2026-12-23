@@ -6,19 +6,25 @@ resolves it without the plugin SDK; ``synth_code_plugins._sdk.backend_environmen
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-__all__ = ("plugin_envs_root",)
+from .synth_home import synth_home
+
+__all__ = ("packages_left_behind", "plugin_envs_root", "plugins_root")
+
+
+def plugins_root() -> Path:
+    return synth_home() / "plugins"
+
+
+def packages_left_behind() -> bool:
+    """Whether packages of an older version lie in the usual home while this login's home is elsewhere."""
+    usual = Path.home() / ".synth-code" / "plugins" / "user"
+    return usual != plugins_root() / "user" and usual.is_dir() and any(usual.iterdir())
 
 
 def plugin_envs_root(explicit: Path | None = None) -> Path:
-    """Resolve the first-party environment cache without changing user-pack discovery."""
+    """Where the environments of first-party packs are kept, or the folder a caller names."""
     if explicit is not None:
         return Path(explicit)
-    override = os.environ.get("SYNTH_CODE_HOME")
-    if override and override.strip():
-        home = Path(override).expanduser()
-    else:
-        home = Path.home() / ".synth-code"
-    return home / "plugins" / "envs"
+    return plugins_root() / "envs"

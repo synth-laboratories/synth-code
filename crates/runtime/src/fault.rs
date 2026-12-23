@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 
 macro_rules! fault_codes {
@@ -13,7 +14,7 @@ macro_rules! fault_codes {
                 match self { $(Self::$variant => $code),+ }
             }
 
-            fn label(self) -> &'static str {
+            pub(crate) fn label(self) -> &'static str {
                 match self { $(Self::$variant => $label),+ }
             }
         }
@@ -44,10 +45,16 @@ fault_codes! {
     Interrupted => ("interrupted", "Provider interrupted the turn"),
     Quota => ("quota", "Provider allowance exhausted"),
     SideRouteBudgetExhausted => ("side_route_budget_exhausted", "Side-agent inference is paused"),
-    SignedOut => ("signed_out", "Sign in to continue"),
+    SignedOut => ("signed_out", "Sign in required"),
     AccessDenied => ("access_denied", "Provider access denied"),
     ProviderUnavailable => ("provider_unavailable", "Provider unavailable"),
-    ProviderError => ("provider_error", "Provider reported an untyped error"),
+    // The service took the request and cannot say whether it answered. Its usage is uncertain, so
+    // nothing asks again by itself: only the owner does.
+    AnswerLost => ("answer_lost", "The model service lost the answer"),
+    // A settled answer that the output limit cut, again after the turn went on from the first one.
+    OutputLimitReached => ("output_limit_reached", "The answer was too long"),
+    // A failure without a code of ours. `ProviderFault::words` says what is known about it.
+    ProviderError => ("provider_error", "The model service failed"),
     UpstreamProviderFundingUnavailable => ("upstream_provider_funding_unavailable", "Upstream provider funding unavailable"),
     UpstreamProviderSpendLimitExceeded => ("upstream_provider_spend_limit_exceeded", "Upstream provider spend limit reached"),
     ProviderDisconnected => ("provider_disconnected", "Provider connection closed"),
@@ -142,6 +149,30 @@ pub struct ProviderFault {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shoal_response_id: Option<String>,
     pub cause: String,
+    /// The service's own sentence, when the adapter found it plain. It is only read for the label,
+    /// which the journal keeps.
+    #[serde(default, skip_serializing)]
+    pub said: Option<String>,
+}
+
+impl ProviderFault {
+    /// What a person reads. A code of ours has its own words; a failure without one says where it
+    /// happened, and what the service said about it.
+    fn words(&self) -> Cow<'static, str> {
+        if self.code != FaultCode::ProviderError {
+            return Cow::Borrowed(self.code.label());
+        }
+        let known = match self.stage {
+            Stage::Request | Stage::Admission => "The model service did not take the request",
+            Stage::Adapter => "The request to the model service failed",
+            Stage::Provider if self.shoal_response_id.is_some() => "The model service failed while answering",
+            Stage::Provider if matches!(self.upstream_status, Some(400..=499)) => {
+                "The model service did not take the request"
+            }
+            Stage::Journal | Stage::Provider | Stage::Settlement => self.code.label(),
+        };
+        self.said.as_deref().map_or(Cow::Borrowed(known), |said| Cow::Owned(format!("{known}: {said}")))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -165,7 +196,7 @@ pub struct EngineFault {
     pub detail: ProviderFault,
     pub service: String,
     pub ids: FaultIds,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_log: Option<String>,
     pub in_doubt: bool,
@@ -188,6 +219,7 @@ impl EngineFault {
                 upstream_status: None,
                 shoal_response_id: None,
                 cause: cause.into(),
+                said: None,
             },
             ids,
         )
@@ -195,7 +227,7 @@ impl EngineFault {
 
     pub fn from_provider(service: &str, detail: ProviderFault, ids: FaultIds) -> Self {
         Self {
-            label: detail.code.label(),
+            label: detail.words(),
             detail,
             service: service.to_owned(),
             ids,
@@ -326,7 +358,53 @@ impl std::error::Error for Refusal {}
 
 #[cfg(test)]
 mod tests {
-    use super::{FaultCode, ProviderFault};
+    use super::{EngineFault, FaultCode, FaultIds, ProviderFault};
+
+    /// The fault as an adapter sends it, and what the runtime shows and journals for it.
+    fn shown(wire: &str) -> anyhow::Result<serde_json::Value> {
+        let detail: ProviderFault = serde_json::from_str(wire)?;
+        Ok(serde_json::to_value(EngineFault::from_provider("inkling-2-mini", detail, FaultIds::default()))?)
+    }
+
+    #[test]
+    fn a_lost_answer_has_its_own_words_and_holds_nothing_back() -> anyhow::Result<()> {
+        let row = shown(r#"{"code":"answer_lost","stage":"provider","retryable":false,"upstream_status":null,"shoal_response_id":"resp_1","cause":"worker_execution_uncertain"}"#)?;
+        assert_eq!(row["label"], "The model service lost the answer");
+        assert_eq!(row["code"], "answer_lost");
+        assert_eq!(row["retryable"], false);
+        // The owner may ask again at once: it is no refusal, and it pauses no provider.
+        assert!(!FaultCode::AnswerLost.is_refusal() && !FaultCode::AnswerLost.pauses_provider());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_without_a_code_says_where_it_happened_and_what_the_service_said() -> anyhow::Result<()> {
+        for (facts, label) in [
+            (r#""stage":"provider","upstream_status":null"#, "The model service failed"),
+            (r#""stage":"provider","upstream_status":409"#, "The model service did not take the request"),
+            (
+                r#""stage":"provider","upstream_status":null,"shoal_response_id":"resp_1""#,
+                "The model service failed while answering",
+            ),
+            (r#""stage":"admission","upstream_status":null"#, "The model service did not take the request"),
+            (r#""stage":"adapter","upstream_status":null"#, "The request to the model service failed"),
+            (
+                r#""stage":"provider","upstream_status":null,"shoal_response_id":"resp_1","said":"Region is closed""#,
+                "The model service failed while answering: Region is closed",
+            ),
+        ] {
+            let row = shown(&format!(
+                r#"{{"code":"provider_error","retryable":false,"cause":"region_closed: Region is closed",{facts}}}"#
+            ))?;
+            assert_eq!(row["label"], label);
+            // Readers of older versions refuse a field they do not know.
+            assert!(row.get("said").is_none(), "{row}");
+        }
+        // Words of our own are never mixed with the service's.
+        let typed = shown(r#"{"code":"quota","stage":"provider","retryable":false,"upstream_status":402,"cause":"x","said":"Pay now"}"#)?;
+        assert_eq!(typed["label"], "Provider allowance exhausted");
+        Ok(())
+    }
 
     #[test]
     fn scoped_funding_refusals_leave_the_provider_unpaused() {

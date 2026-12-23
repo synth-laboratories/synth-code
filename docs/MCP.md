@@ -27,8 +27,15 @@ Set the client's working directory to the intended workspace or pass the absolut
 with the global `--workspace` option. Each MCP connection binds to one run. An owner connection
 can bootstrap a missing server. A viewer connects to an existing server using the global
 `--viewer-key` option and an issued key file. Viewer tools expose the journal and Glyph
-source snapshots permitted by that grant. Owner connections can change the session and decide
-effects, so give that configuration to clients you trust to act as the local owner.
+source snapshots permitted by that grant. Owner connections can send messages to the agent, change
+the session and its settings, and refuse effects. Give that configuration only to clients you trust
+to act for you.
+
+A connected client does not approve effects until you allow it. You answer in Synth Code. To let
+clients approve what this run's agent asks for, run `synth-code --run main mcp approvals on` in a
+terminal and confirm. `off` takes it back from the next decision on. `/mcp` in the terminal,
+`synth-code --run main mcp approvals` and `session_info` show the setting. It holds for one run of
+one workspace. An effect that a client proposed itself always waits for you.
 
 | Task | MCP interface |
 | --- | --- |
@@ -39,7 +46,7 @@ effects, so give that configuration to clients you trust to act as the local own
 | Follow the journal across disconnects | Call `session_events` with the last consumed sequence as `after`. Set `wait_ms` up to 8000 to wait for new events. |
 | Send a prompt and follow its result | `send_message` with a stable `input_id`, then `input_result` |
 | Intervene in a turn | `steer_turn`, `cancel_turn` |
-| Review and decide effects | `pending_approvals`, then `decide_effect` with the reviewed digest |
+| Review and refuse effects | `pending_approvals`, then `decide_effect` with the reviewed digest. It approves only while you allow it. |
 | Invoke another native operation | `session_command` with its wire operation name and argument object. Use `execute` with an approved effect ID to apply it. |
 
 Journal sequence numbers and Glyph source cursors belong to their respective streams.
@@ -57,9 +64,45 @@ For a panel launched with a custom `--control-sock`, add
 and `control_sock` fields from the Studio JSON receipt. Repeat the option to select
 multiple sockets. When supplied, this list is the only set of panels that connection exposes.
 
+## Search saved runs from Python
+
+`LocalIndex` reads one research log or Hillclimb ledger in your project. It is the reader behind
+Local Index, so its citations are the ones the agent's tools give. It works offline and writes
+nothing.
+
+```python
+from pathlib import Path
+
+from synth_code_plugins.hillclimb.local_index import LocalIndex, source
+
+project = Path("/path/to/your/project")
+log = source(project, "research_log", "research_log.jsonl", "craftax-1")
+index = LocalIndex(project, lambda: log | {"generation": "python"})
+for hit in index.search("dead end"):
+    print(hit["ref"]["citation"], index.open(hit["ref"])["record"]["title"])
+```
+
+`craftax-1` is the run that wrote the log. For a ledger, pass `"ledger"` and its path, and no run.
+A search without a match returns an empty list. A missing file, or a reference whose text has
+changed since, raises `IndexRefused` with `source_missing` or `source_changed` as its `code`.
+
 ## Use external MCP servers
 
 Synth Code can use tools from MCP servers. Linear is the first curated server. You add a server once for your user account, sign in once, and then turn it on in each workspace where the agent should use it.
+
+## Add a local server
+
+```sh
+synth-code mcp add --id notes --write ~/notes --stdio /path/to/server
+```
+
+A local server runs in a sandbox. It reads your files except the ones that hold sign-ins, and has no
+network. It changes files only in its own temporary folder, which is removed when it stops, and in
+each folder you name with `--write`. The answer to `add`, `enable` and `synth-code mcp list` shows
+those folders. A server added before v0.0.7 that has to change other files, for example a download
+cache, needs to be added again with `--write`.
+
+`--no-sandbox` lets a server do everything you can do. Use it only for a server you wrote yourself.
 
 ## Connect Linear
 

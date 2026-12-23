@@ -20,6 +20,7 @@ from datetime import date
 from enum import StrEnum
 
 __all__ = [
+    "HOST_RELEASE",
     "BuildKind",
     "VersionRefused",
     "build_kind",
@@ -28,6 +29,11 @@ __all__ = [
     "nightly_version",
     "stamped_kind",
 ]
+
+# The release this source belongs to, also in its nightly and local builds. It is written here and
+# not read from the package metadata, because a sandboxed plugin worker and the notebook inside the
+# Mac app have none. tests/test_one_release.py holds every other place that names the release to it.
+HOST_RELEASE = "0.0.7"
 
 RELEASE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 NIGHTLY = re.compile(r"\d+\.\d+\.\d+\.dev\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{2}", re.ASCII)

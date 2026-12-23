@@ -927,6 +927,37 @@ fn dependency_guard_enforces_upstream_effect_denial_and_unblocks_after_retry_suc
     Ok(())
 }
 
+/// The runtime closes a replaced proposal after it journals the replacement, so the closed row is
+/// the newer one. The file waits on the owner; nobody denied it.
+#[test]
+fn a_replaced_proposal_never_reads_as_a_denied_prerequisite() -> Result<()> {
+    let mut journal = open_journal("effect-replaced")?;
+    let tx = journal.db.transaction()?;
+    for (id, phase, cursor) in [("eff-2", "proposed", 2), ("eff-1", "superseded", 3)] {
+        tx.execute(
+            "INSERT INTO effects(run,id,name,body,digest,phase,cursor)
+             VALUES(?1,?2,'inputs/part_a.json','{}','d',?3,?4)",
+            params![RUN, id, phase, cursor],
+        )?;
+    }
+    let core = step_ctx("core", "turn-1", "run/turn-1", 0, journal.cause);
+    let waiting = registry().dispatch(
+        &tx,
+        &core,
+        &tool_call(
+            "dep",
+            "create_file",
+            &json!({"path": "final_report.md", "content": "Final report",
+                    "prerequisites": ["inputs/part_a.json"]}).to_string(),
+        ),
+    )?;
+    assert!(matches!(
+        &waiting,
+        ToolDispatch::RefusedWith { code: ToolRefusalCode::Domain(DomainRefusalCode::PrerequisiteIncomplete), .. }
+    ), "{waiting:?}");
+    Ok(())
+}
+
 #[test]
 fn remove_fences_a_running_wake_even_when_the_retry_omits_the_fact() -> Result<()> {
     let mut journal = open_journal("monitor-removed")?;

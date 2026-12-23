@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ..terminal_output import print_text
 from . import Refusal, hosts, web
 from .trajectory import document
 
@@ -158,7 +159,7 @@ def main(render=document):
             from .trajectory import open_source
 
             with closing(open_source(args.source, args.cache)) as reader:
-                print(reader.head)
+                print_text(str(reader.head))
             return
         if not args.run:
             p.error("Missing --run")

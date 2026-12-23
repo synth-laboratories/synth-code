@@ -1,12 +1,12 @@
 # Public workspace root. Exported from beta public/Cargo.toml by scripts/export_public.py;
 # beta's own root Cargo.toml becomes crates/runtime/Cargo.toml (export/public-manifest.toml).
 [workspace]
-members = ["crates/runtime", "crates/engine-core", "crates/engine-store-sqlite"]
+members = ["crates/runtime", "crates/engine-core", "crates/engine-store-sqlite", "crates/lua-host"]
 exclude = ["vendor/temper"]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 rust-version = "1.92"
 publish = false

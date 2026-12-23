@@ -15,8 +15,8 @@ the ``econ-trace/1`` manifest contract:
   IDs, topological DAG parentage, cycle detection, ancestry and changed-parent checks,
   failure-over-answer precedence, coverage guarantees, and optional controller-journal
   call-count/order cross-checks.
-- Harbor trial & ATIF v2 canonical interchange (``import_harbor_trial``,
-  ``import_atif_trajectory``, ``export_atif_trajectory``, ``validate_atif_trajectory``)
+- ATIF v2 canonical interchange (``import_atif_trajectory``,
+  ``export_atif_trajectory``, ``validate_atif_trajectory``)
   preserving call order, branch IDs, failed calls, tool outputs, usage, runtime, and
   budgets, plus explicit historical partial imports distinguishing missing data from
   redactions.
@@ -38,6 +38,19 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from .synth_econ_trace_events import (
+    LINE_GAPS_SCHEMA,
+    EventStream,
+    EventStreamError,
+    read_event_stream,
+)
+from .synth_econ_trace_lineage import (
+    LineageError,
+    RunKind,
+    check_lineage,
+    read_lineage_receipt,
+)
 
 __all__ = [
     "ATIF_V2_SCHEMA",
@@ -72,7 +85,6 @@ __all__ = [
     "detect_secret_tokens",
     "export_atif_trajectory",
     "import_atif_trajectory",
-    "import_harbor_trial",
     "import_historical_trace",
     "sha256_bytes",
     "strip_secret_tokens",
@@ -132,14 +144,6 @@ class Visibility(StrEnum):
     PRIVATE = "private"
     PUBLIC = "public"
     REDACTED = "redacted"
-
-
-class RunKind(StrEnum):
-    ROOT = "root"
-    RETRY = "retry"
-    RESUME = "resume"
-    FOLLOW_UP = "follow-up"
-    DOWNSTREAM = "downstream"
 
 
 class PartRole(StrEnum):
@@ -1305,8 +1309,9 @@ class EconTraceStore:
         """Atomically persist ``manifest.json`` and ``trace_meta.json`` with ``0o600`` mode."""
         _ensure_private_dir(self.root)
         manifest_bytes = _encode_json(self.build_manifest())
-        _atomic_write_private(self.manifest_path, manifest_bytes)
+        # Metadata first: a stop between the two writes must not lose the newest call's usage.
         self._persist_meta()
+        _atomic_write_private(self.manifest_path, manifest_bytes)
         return sha256_bytes(manifest_bytes)
 
     def manifest_digest(self) -> str:
@@ -1411,6 +1416,7 @@ class EconTraceStore:
                 new_gaps.append(gap_line)
 
         exported_manifest = _remap_manifest_digests(manifest, remap)
+        _restate_receipts(manifest, exported_manifest, remap, dest_objects)
         exported_visibility = Visibility.REDACTED.value if redacted_any else str(visibility)
         exported_manifest["visibility"] = exported_visibility
         exported_manifest["gaps"] = new_gaps
@@ -1454,6 +1460,43 @@ class EconTraceStore:
             "redaction_count": len(new_redactions),
             "remapped_objects": sum(1 for k, v in remap.items() if k != v),
         }
+
+
+def _restate_receipts(
+    source: Mapping[str, Any],
+    exported: Mapping[str, Any],
+    remap: Mapping[str, str],
+    objects: TraceObjectStore,
+) -> None:
+    """Write new gap and lineage receipts for objects whose digest the export changed."""
+    for old_run, new_run in zip(source["runs"], exported["runs"], strict=True):
+        renamed: dict[str, str] = {}
+        for old_call, new_call in zip(old_run["calls"], new_run["calls"], strict=True):
+            old_events, new_events = old_call["events"], new_call["events"]
+            if old_events is None or old_events == new_events:
+                continue
+            stream = _read_events(
+                objects.get_bytes(new_events), call_id=new_call["id"], digest=new_events
+            )
+            for digest in old_run["evidence"]:
+                raw = objects.get_bytes(remap[digest])
+                if is_event_gap_object(raw, call_id=old_call["id"], digest=old_events):
+                    renamed[remap[digest]] = objects.put_bytes(
+                        event_gap_object(stream, call_id=new_call["id"], digest=new_events)
+                    )
+        for digest in old_run["evidence"]:
+            receipt = read_lineage_receipt(objects.get_bytes(remap[digest]))
+            if receipt is None:
+                continue
+            directions = receipt["directions"]
+            restated = {
+                **receipt,
+                "question": exported["question"],
+                "parents": new_run["parents"],
+                "directions": remap.get(directions, directions),
+            }
+            renamed[remap[digest]] = objects.put_json(restated)
+        new_run["evidence"] = [renamed.get(digest, digest) for digest in new_run["evidence"]]
 
 
 def _collect_manifest_object_digests(manifest: Mapping[str, Any]) -> set[str]:
@@ -1619,43 +1662,50 @@ def _validate_exact_keys(
     return obj
 
 
-def _validate_events_readable(raw: bytes, *, call_id: str, digest: str) -> None:
-    payload = raw
-    if raw.startswith(_GZIP_MAGIC):
-        try:
-            payload = gzip.decompress(raw)
-        except OSError as exc:
-            raise TraceValidationError(
-                "unreadable_events",
-                f"call {call_id!r} gzip events object {digest} is corrupted: {exc}",
-            ) from exc
+def _read_events(raw: bytes, *, call_id: str, digest: str) -> EventStream:
     try:
-        text = payload.decode("utf-8")
-    except UnicodeDecodeError as exc:
+        return read_event_stream(raw)
+    except EventStreamError as exc:
         raise TraceValidationError(
-            "unreadable_events",
-            f"call {call_id!r} events object {digest} is not valid UTF-8: {exc}",
+            exc.code.value, f"call {call_id!r} events object {digest}: {exc.detail}"
         ) from exc
-    stripped = text.strip()
-    if not stripped:
-        return
-    # Accept either a single JSON document (object/array) or JSONL lines.
+
+
+def event_gap_object(stream: EventStream, *, call_id: str, digest: str) -> bytes:
+    """Exact bytes of the object that names each unread line of one event log."""
+    return _encode_json(stream.gap_record(call_id=call_id, events_sha256=digest))
+
+
+def is_event_gap_object(raw: bytes, *, call_id: str, digest: str) -> bool:
+    if LINE_GAPS_SCHEMA.encode() not in raw:
+        return False
     try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, (dict, list)):
-            return
-    except json.JSONDecodeError:
-        pass
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise TraceValidationError(
-                "unreadable_events",
-                f"call {call_id!r} events object {digest} invalid JSONL at line {lineno}: {exc}",
-            ) from exc
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        type(value) is dict
+        and value.get("schema") == LINE_GAPS_SCHEMA
+        and value.get("call") == call_id
+        and value.get("events") == digest
+    )
+
+
+def _check_event_gaps(
+    stream: EventStream, *, call_id: str, digest: str, run: Mapping[str, Any], coverage: str
+) -> None:
+    """An unread line must be declared by the run that holds the log."""
+    if stream.complete:
+        return
+    if coverage == Coverage.COMPLETE.value:
+        raise TraceCoverageError(
+            "complete_with_event_gaps", stream.describe_gaps(call_id)
+        )
+    declared = sha256_bytes(event_gap_object(stream, call_id=call_id, digest=digest))
+    if declared not in run["evidence"]:
+        raise TraceCoverageError(
+            "event_gap_undeclared", stream.describe_gaps(call_id)
+        )
 
 
 def _detect_local_cycles(runs: Sequence[Mapping[str, Any]]) -> None:
@@ -2141,10 +2191,32 @@ def validate_trace_bundle(
                         f"raw secret token ({', '.join(hits)}) found in {visibility} bundle object {digest}",
                     )
 
-    for _, call in ordered_calls:
+    for run in runs:
+        try:
+            directions = check_lineage(
+                run,
+                question=m["question"],
+                evidence=[verified[digest] for digest in run["evidence"]],
+            )
+        except LineageError as exc:
+            raise TraceAncestryError(exc.code.value, exc.detail) from exc
+        if directions is not None and directions not in run["evidence"]:
+            raise TraceAncestryError(
+                "follow_up_directions_missing",
+                f"run {run['id']!r} pins directions {directions} and does not hold them",
+            )
+
+    for run_id, call in ordered_calls:
         ev_digest = call["events"]
         if ev_digest is not None:
-            _validate_events_readable(verified[ev_digest], call_id=call["id"], digest=ev_digest)
+            stream = _read_events(verified[ev_digest], call_id=call["id"], digest=ev_digest)
+            _check_event_gaps(
+                stream,
+                call_id=call["id"],
+                digest=ev_digest,
+                run=runs_by_id[run_id],
+                coverage=coverage,
+            )
 
     # Optional controller journal cross-check (count and exact order)
     journal_checked = False
@@ -2423,7 +2495,13 @@ def _build_call_from_atif_group(
     for to in all_tool_outputs:
         events_lines.append({"kind": "atif.tool_output", "result": to})
 
-    if not parts:
+    prompt_is_missing = (
+        not parts
+        and "prompt" in agent_step
+        and agent_step["prompt"] is None
+        and agent_step.get("parts") == []
+    )
+    if not parts and not prompt_is_missing:
         # Ensure at least one part capturing the rendered prompt or agent invocation context
         fallback_prompt = (
             agent_step.get("prompt")
@@ -2444,7 +2522,7 @@ def _build_call_from_atif_group(
         if isinstance(agent_step.get("prompt"), str)
         else "\n\n".join(rendered_segments)
     )
-    request_sha = store.put_text(rendered_text)
+    request_sha = None if prompt_is_missing else store.put_text(rendered_text)
 
     step_budget = (
         dict(agent_step["budget"])
@@ -2486,7 +2564,7 @@ def _build_call_from_atif_group(
 
     response_text = _extract_step_text(agent_step.get("message"))
     answer_sha: str | None = None
-    if response_text or all_tool_calls or status == CallStatus.COMPLETED.value:
+    if response_text or status == CallStatus.COMPLETED.value:
         answer_payload: dict[str, Any] = {
             "call_id": call_id,
             "model": model,
@@ -2682,7 +2760,12 @@ def import_atif_trajectory(
             ended_at=run_runtime.get("ended_at"),
         )
 
+    carried = payload["extra"].get("gaps") if isinstance(payload.get("extra"), Mapping) else None
     if append:
+        for gap in carried if isinstance(carried, list) else ():
+            store.record_gap(gap, persist=False)
+        if store.gaps and store.coverage == Coverage.COMPLETE.value:
+            store.coverage = Coverage.PARTIAL.value
         store.append_run(
             run,
             select_artifact=(outputs[-1] if select_last_output and outputs else None),
@@ -2710,6 +2793,8 @@ def export_atif_trajectory(
     total_cost = 0.0
     has_usage = False
     has_cost = False
+    unknown_tokens: list[str] = []
+    unknown_cost: list[str] = []
     merged_budget: dict[str, Any] = {}
     primary_model = "unknown"
     primary_runner = target_runs[0].runner
@@ -2763,7 +2848,9 @@ def export_atif_trajectory(
                 try:
                     ans_json = json.loads(raw_ans.decode("utf-8"))
                     if isinstance(ans_json, dict):
-                        answer_message = str(ans_json.get("message", ans_json.get("answer", "")))
+                        # An answer with other fields goes out whole. None of it is dropped.
+                        named = ans_json.get("message", ans_json.get("answer"))
+                        answer_message = named if isinstance(named, str) else raw_ans.decode("utf-8")
                         if not tool_calls and isinstance(ans_json.get("tool_calls"), list):
                             tool_calls = list(ans_json["tool_calls"])
                         if not tool_outputs and isinstance(ans_json.get("tool_outputs"), list):
@@ -2793,6 +2880,11 @@ def export_atif_trajectory(
                 if isinstance(usage.get("cost_usd"), (int, float)):
                     has_cost = True
                     total_cost += float(usage["cost_usd"])
+            known = usage if isinstance(usage, dict) else {}
+            if type(known.get("input_tokens")) is not int or type(known.get("output_tokens")) is not int:
+                unknown_tokens.append(call.id)
+            if not isinstance(known.get("cost_usd"), (int, float)):
+                unknown_cost.append(call.id)
 
             budget = call.budget or (
                 call_cfg.get("budget") if isinstance(call_cfg.get("budget"), dict) else None
@@ -2825,6 +2917,7 @@ def export_atif_trajectory(
                 "duration_ms": duration_ms,
                 "budget": budget,
                 "timestamp": call.started_at,
+                "ended_at": call.ended_at,
                 "extra": {
                     "stage": run.stage,
                     "kind": run.kind,
@@ -2840,11 +2933,11 @@ def export_atif_trajectory(
             steps.append(step_entry)
 
     agg_usage: dict[str, Any] = {}
-    if has_usage:
+    if has_usage and not unknown_tokens:
         agg_usage["input_tokens"] = total_in
         agg_usage["output_tokens"] = total_out
         agg_usage["total_tokens"] = total_in + total_out
-    if has_cost:
+    if has_cost and not unknown_cost:
         agg_usage["cost_usd"] = round(total_cost, 6)
 
     trajectory: dict[str, Any] = {
@@ -2866,536 +2959,13 @@ def export_atif_trajectory(
         "extra": {
             "timed_attempts": [t.to_dict() for t in store.timed_attempts],
             "gaps": list(store.gaps),
+            "calls_with_unknown_tokens": unknown_tokens,
+            "calls_with_unknown_cost": unknown_cost,
+            "hidden_reasoning": "not_captured",
         },
     }
     validate_atif_trajectory(trajectory)
     return trajectory
-
-
-# ---------------------------------------------------------------- Harbor trial importer
-
-
-def _read_json_if_exists(path: Path) -> Any | None:
-    if not path.exists():
-        return None
-    raw = _read_regular_bytes_nofollow(path, label=str(path))
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-
-
-def _extract_pass_sort_key(
-    pass_dir: Path,
-    *,
-    atif_call_meta: Mapping[str, Mapping[str, Any]],
-) -> tuple[int, int, str, str, bool]:
-    """Return deterministic sort key prioritizing explicit dispatch_seq over timestamps.
-
-    Returns ``(priority_tier, dispatch_seq_or_0, timestamp_str, dir_name, used_timestamp_fallback)``.
-    """
-    req = _read_json_if_exists(pass_dir / "request.json")
-    meta = atif_call_meta.get(pass_dir.name, {})
-    req_dict = req if isinstance(req, Mapping) else {}
-    call_id = str(req_dict.get("call_id") or meta.get("call_id") or pass_dir.name)
-    meta = atif_call_meta.get(call_id, meta)
-
-    dispatch_seq = req_dict.get("dispatch_seq")
-    if type(dispatch_seq) is not int:
-        dispatch_seq = meta.get("dispatch_seq")
-    if type(dispatch_seq) is int:
-        return (0, dispatch_seq, "", pass_dir.name, False)
-
-    started_at = req_dict.get("started_at") or meta.get("started_at") or meta.get("timestamp")
-    if isinstance(started_at, str) and started_at:
-        return (1, 0, started_at, pass_dir.name, True)
-
-    return (2, 0, "", pass_dir.name, True)
-
-
-def import_harbor_trial(
-    trial_dir: Path,
-    store: EconTraceStore,
-    *,
-    run_id: str,
-    stage: str = "discovery",
-    kind: str = RunKind.ROOT.value,
-    parents: Sequence[TraceParent] = (),
-    runner: str = "harbor",
-    default_model: str = "unknown",
-    missing_gaps: Sequence[str | GapRecord] = (),
-    redactions: Sequence[RedactionRecord] = (),
-    require_complete: bool = False,
-    append: bool = True,
-    select_last_output: bool = True,
-) -> TraceRun:
-    """Import a Harbor trial directory into an ``econ-trace/1`` run and content-addressed objects.
-
-    Maps:
-    - ``task.toml``, ``instruction.md``, ``result.json``, ``exception.*``, ``verifier/*``,
-      ``inputs/*``, ``progress/*``, ``experiments/*``, ``drafts/*``, ``checkpoints/*`` -> ``evidence``
-      (and checkpoints/outputs -> ``outputs``)
-    - ``agent/trajectory.json`` (ATIF v2/v1.x) -> ``evidence`` + call metadata (or calls when
-      no ``agent/codex-pass-*`` directories exist)
-    - ``agent/codex-pass-*`` -> ordered ``calls`` (``request.json`` -> ``config``, ``prompt.md`` ->
-      ``request``, ``events.jsonl.gz``/``events.jsonl`` -> ``events``, ``answer.json`` -> ``answer``,
-      ``failure.json`` -> ``failure`` with failure taking precedence over any leftover answer!)
-    """
-    tdir = Path(trial_dir)
-    _reject_symlink(tdir, label="Harbor trial directory")
-    if not tdir.is_dir():
-        raise TraceValidationError("missing_trial_dir", f"Harbor trial directory not found: {tdir}")
-
-    evidence: list[str] = []
-    outputs: list[str] = []
-    detected_gaps: list[GapRecord] = []
-
-    def add_evidence_file(path: Path) -> str | None:
-        if path.exists() and path.is_file():
-            sha = store.put_file(path)
-            if sha not in evidence:
-                evidence.append(sha)
-            return sha
-        return None
-
-    def add_output_file(path: Path) -> str | None:
-        if path.exists() and path.is_file():
-            sha = store.put_file(path)
-            if sha not in outputs:
-                outputs.append(sha)
-            return sha
-        return None
-
-    # Core Harbor trial files
-    add_evidence_file(tdir / "task.toml")
-    add_evidence_file(tdir / "instruction.md")
-    result_sha = add_evidence_file(tdir / "result.json")
-    result_data = _read_json_if_exists(tdir / "result.json")
-
-    # Trial exceptions (kept distinct from solver call outcomes!)
-    for exc_name in ("exception.txt", "exception.json", "trial_exception.json"):
-        add_evidence_file(tdir / exc_name)
-
-    # Supporting artifacts directories
-    for ev_dir_name in ("inputs", "progress", "experiments", "drafts"):
-        sub = tdir / ev_dir_name
-        if sub.is_dir():
-            for child in sorted(p for p in sub.rglob("*") if p.is_file()):
-                add_evidence_file(child)
-
-    # Checkpoints are both run evidence and outputs (so resume runs can pin them!)
-    checkpoints_dir = tdir / "checkpoints"
-    if checkpoints_dir.is_dir():
-        for child in sorted(p for p in checkpoints_dir.rglob("*") if p.is_file()):
-            sha = add_evidence_file(child)
-            if sha is not None and sha not in outputs:
-                outputs.append(sha)
-
-    # Verifier receipts: missing verifier output is distinct from an unsuccessful solver call
-    verifier_dir = tdir / "verifier"
-    verifier_files = (
-        sorted(p for p in verifier_dir.rglob("*") if p.is_file()) if verifier_dir.is_dir() else []
-    )
-    if verifier_files:
-        for vf in verifier_files:
-            add_evidence_file(vf)
-    else:
-        detected_gaps.append(
-            GapRecord(
-                kind=GapKind.MISSING.value,
-                description="Missing verifier output (distinct from solver call outcome)",
-                affected_stage=stage,
-                run_id=run_id,
-            )
-        )
-
-    # Explicit outputs directory
-    outputs_dir = tdir / "outputs"
-    if outputs_dir.is_dir():
-        for child in sorted(p for p in outputs_dir.rglob("*") if p.is_file()):
-            add_output_file(child)
-
-    # ATIF trajectory (agent/trajectory.json or trajectory.json)
-    atif_path = tdir / "agent" / "trajectory.json"
-    if not atif_path.is_file():
-        alt_atif = tdir / "trajectory.json"
-        atif_path = alt_atif if alt_atif.is_file() else atif_path
-
-    atif_payload: dict[str, Any] | None = None
-    atif_call_meta: dict[str, dict[str, Any]] = {}
-    if atif_path.is_file():
-        raw_atif = _read_regular_bytes_nofollow(atif_path, label="agent/trajectory.json")
-        try:
-            loaded = json.loads(raw_atif.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise AtifFormatError("atif_invalid_json", f"cannot parse {atif_path}: {exc}") from exc
-        validate_atif_trajectory(loaded)
-        atif_payload = loaded
-        atif_sha = store.put_bytes(raw_atif)
-        if atif_sha not in evidence:
-            evidence.append(atif_sha)
-        for step in loaded.get("steps", ()):
-            if not isinstance(step, Mapping):
-                continue
-            extra = step.get("extra") if isinstance(step.get("extra"), Mapping) else {}
-            cid = step.get("call_id") or extra.get("call_id")
-            if _is_nonempty_str(cid):
-                atif_call_meta[str(cid)] = dict(step)
-
-    # Discover agent/codex-pass-* directories
-    agent_dir = tdir / "agent"
-    pass_dirs = (
-        [
-            p
-            for p in agent_dir.iterdir()
-            if p.is_dir() and not p.is_symlink() and p.name.startswith("codex-pass-")
-        ]
-        if agent_dir.is_dir()
-        else []
-    )
-
-    calls: list[TraceCall] = []
-    if pass_dirs:
-        keyed = [
-            (_extract_pass_sort_key(pdir, atif_call_meta=atif_call_meta), pdir)
-            for pdir in pass_dirs
-        ]
-        keyed.sort(key=lambda pair: pair[0][:4])
-
-        # Disclose timestamp/missing-dispatch ambiguity if fallback ordering was used with ties/missing keys
-        fallback_items = [k for k, _ in keyed if k[4]]
-        if len(pass_dirs) > 1 and fallback_items:
-            timestamps = [k[2] for k in fallback_items]
-            if any(k[0] == 2 for k in fallback_items) or len(set(timestamps)) < len(timestamps):
-                detected_gaps.append(
-                    GapRecord(
-                        kind=GapKind.MISSING.value,
-                        description="Call dispatch order inferred without unique explicit dispatch_seq",
-                        affected_stage=stage,
-                        run_id=run_id,
-                    )
-                )
-
-        atif_agent_model = (
-            str(atif_payload.get("agent", {}).get("model"))
-            if isinstance(atif_payload, Mapping)
-            and isinstance(atif_payload.get("agent"), Mapping)
-            and _is_nonempty_str(atif_payload["agent"].get("model"))
-            else default_model
-        )
-
-        for seq_idx, (sort_key, pdir) in enumerate(keyed, 1):
-            req_path = pdir / "request.json"
-            prompt_path = pdir / "prompt.md"
-            events_gz_path = pdir / "events.jsonl.gz"
-            events_plain_path = pdir / "events.jsonl"
-            answer_path = pdir / "answer.json"
-            failure_path = pdir / "failure.json"
-
-            req_data = _read_json_if_exists(req_path)
-            req_dict = req_data if isinstance(req_data, Mapping) else {}
-            call_id = str(req_dict.get("call_id") or pdir.name)
-            atif_step = atif_call_meta.get(call_id, atif_call_meta.get(pdir.name, {}))
-
-            model = str(
-                req_dict.get("model")
-                or atif_step.get("model")
-                or atif_agent_model
-            )
-
-            config_sha = store.put_file(req_path) if req_path.is_file() else None
-            if config_sha is None:
-                detected_gaps.append(
-                    GapRecord(
-                        kind=GapKind.MISSING.value,
-                        description=f"Missing request.json for call {call_id}",
-                        affected_stage=stage,
-                        run_id=run_id,
-                    )
-                )
-
-            request_sha = store.put_file(prompt_path) if prompt_path.is_file() else None
-            if request_sha is None:
-                detected_gaps.append(
-                    GapRecord(
-                        kind=GapKind.MISSING.value,
-                        description=f"Missing prompt.md for call {call_id}",
-                        affected_stage=stage,
-                        run_id=run_id,
-                    )
-                )
-
-            events_sha: str | None = None
-            if events_gz_path.is_file():
-                events_sha = store.put_file(events_gz_path)
-                _validate_events_readable(
-                    store.objects.get_bytes(events_sha), call_id=call_id, digest=events_sha
-                )
-            elif events_plain_path.is_file():
-                events_sha = store.put_file(events_plain_path)
-                _validate_events_readable(
-                    store.objects.get_bytes(events_sha), call_id=call_id, digest=events_sha
-                )
-            else:
-                detected_gaps.append(
-                    GapRecord(
-                        kind=GapKind.MISSING.value,
-                        description=f"Missing events stream for call {call_id}",
-                        affected_stage=stage,
-                        run_id=run_id,
-                    )
-                )
-
-            # Build ordered parts from explicit request.json parts (or prompt.md)
-            parts: list[TracePart] = []
-            raw_parts = req_dict.get("parts")
-            if isinstance(raw_parts, list) and raw_parts:
-                for rp in raw_parts:
-                    if not isinstance(rp, Mapping):
-                        continue
-                    role = str(rp.get("role", PartRole.USER.value))
-                    origin = str(rp.get("origin", PartOrigin.RUNNER.value))
-                    text_val = rp.get("text")
-                    text_sha: str | None = None
-                    if isinstance(text_val, str):
-                        text_sha = (
-                            text_val
-                            if _is_sha256(text_val) and store.objects.has(text_val)
-                            else store.put_text(text_val)
-                        )
-                    atts: list[str] = []
-                    for att in rp.get("attachments", ()):
-                        if isinstance(att, str):
-                            if _is_sha256(att) and store.objects.has(att):
-                                atts.append(att)
-                            elif (pdir / att).is_file():
-                                atts.append(store.put_file(pdir / att))
-                            elif (tdir / att).is_file():
-                                atts.append(store.put_file(tdir / att))
-                            else:
-                                atts.append(store.put_text(att))
-                    if text_sha is not None or atts:
-                        parts.append(
-                            TracePart(
-                                role=role if role in _VALID_PART_ROLES else PartRole.USER.value,
-                                origin=origin if origin in _VALID_PART_ORIGINS else PartOrigin.RUNNER.value,
-                                text=text_sha,
-                                attachments=tuple(atts),
-                            )
-                        )
-            elif request_sha is not None:
-                parts.append(
-                    TracePart(
-                        role=PartRole.USER.value,
-                        origin=PartOrigin.RUNNER.value,
-                        text=request_sha,
-                    )
-                )
-
-            # Preserve BOTH answer.json and failure.json; failure ALWAYS takes precedence!
-            answer_sha = store.put_file(answer_path) if answer_path.is_file() else None
-            failure_sha = store.put_file(failure_path) if failure_path.is_file() else None
-            failure_data = _read_json_if_exists(failure_path)
-            if failure_sha is not None:
-                raw_fail_status = (
-                    failure_data.get("status") if isinstance(failure_data, Mapping) else None
-                )
-                status = _normalize_call_status(raw_fail_status, has_failure=True)
-            elif answer_sha is not None:
-                status = CallStatus.COMPLETED.value
-            else:
-                status = CallStatus.INTERRUPTED.value
-                detected_gaps.append(
-                    GapRecord(
-                        kind=GapKind.MISSING.value,
-                        description=f"Missing both answer.json and failure.json for call {call_id}",
-                        affected_stage=stage,
-                        run_id=run_id,
-                    )
-                )
-
-            usage = (
-                dict(atif_step["usage"])
-                if isinstance(atif_step.get("usage"), Mapping)
-                else (
-                    dict(req_dict["usage"]) if isinstance(req_dict.get("usage"), Mapping) else None
-                )
-            )
-            budget = (
-                dict(req_dict["budget"])
-                if isinstance(req_dict.get("budget"), Mapping)
-                else (
-                    dict(atif_step["budget"])
-                    if isinstance(atif_step.get("budget"), Mapping)
-                    else None
-                )
-            )
-            branch_id = str(
-                req_dict.get("branch_id") or atif_step.get("branch_id") or "main"
-            )
-            dispatch_seq = sort_key[1] if sort_key[0] == 0 else seq_idx
-            tool_calls = tuple(
-                dict(tc) for tc in atif_step.get("tool_calls", ()) if isinstance(tc, Mapping)
-            )
-            tool_outputs = tuple(_extract_tool_outputs(atif_step))
-
-            call = TraceCall(
-                id=call_id,
-                model=model,
-                parts=tuple(parts),
-                request=request_sha,
-                config=config_sha,
-                events=events_sha,
-                answer=answer_sha,
-                failure=failure_sha,
-                status=status,
-                usage=usage,
-                outcome={
-                    "status": status,
-                    "failure_precedence": bool(answer_sha is not None and failure_sha is not None),
-                },
-                branch_id=branch_id,
-                dispatch_seq=dispatch_seq,
-                started_at=req_dict.get("started_at") or atif_step.get("timestamp"),
-                ended_at=req_dict.get("ended_at") or atif_step.get("ended_at"),
-                duration_ms=(
-                    float(atif_step["duration_ms"])
-                    if isinstance(atif_step.get("duration_ms"), (int, float))
-                    else None
-                ),
-                budget=budget,
-                tool_calls=tool_calls,
-                tool_outputs=tool_outputs,
-            )
-            calls.append(call)
-            if status == CallStatus.COMPLETED.value and answer_sha is not None and answer_sha not in outputs:
-                outputs.append(answer_sha)
-    elif atif_payload is not None:
-        # Fallback to ATIF trajectory calls when no codex-pass-* directories exist
-        atif_run = import_atif_trajectory(
-            atif_payload,
-            store,
-            run_id=run_id,
-            stage=stage,
-            kind=kind,
-            parents=parents,
-            runner=runner,
-            default_model=default_model,
-            append=False,
-        )
-        calls.extend(atif_run.calls)
-        for ev in atif_run.evidence:
-            if ev not in evidence:
-                evidence.append(ev)
-        for out in atif_run.outputs:
-            if out not in outputs:
-                outputs.append(out)
-    else:
-        detected_gaps.append(
-            GapRecord(
-                kind=GapKind.MISSING.value,
-                description="No agent/codex-pass-* directories or agent/trajectory.json found in Harbor trial",
-                affected_stage=stage,
-                run_id=run_id,
-            )
-        )
-
-    # Ensure outputs has at least one artifact if any call produced a failure/answer or result.json
-    if not outputs:
-        for call in reversed(calls):
-            candidate = call.failure or call.answer
-            if candidate is not None:
-                outputs.append(candidate)
-                break
-    if not outputs and result_sha is not None:
-        outputs.append(result_sha)
-
-    # Apply explicit missing gaps and redactions
-    for g in missing_gaps:
-        if isinstance(g, GapRecord):
-            detected_gaps.append(g)
-        elif _is_nonempty_str(g):
-            detected_gaps.append(
-                GapRecord(
-                    kind=GapKind.MISSING.value,
-                    description=g,
-                    affected_stage=stage,
-                    run_id=run_id,
-                )
-            )
-
-    for red in redactions:
-        red_sha = store.record_redaction(red, persist=False)
-        if red_sha not in evidence:
-            evidence.append(red_sha)
-
-    for gap in detected_gaps:
-        store.record_gap(gap, persist=False)
-
-    # Extract timed attempt from result.json if timing/spend is recorded
-    timed_attempt: TimedAttempt | None = None
-    if isinstance(result_data, Mapping):
-        wall = result_data.get("wall_seconds", result_data.get("duration_seconds"))
-        cost = result_data.get("cost_usd")
-        usage = result_data.get("usage") if isinstance(result_data.get("usage"), Mapping) else {}
-        if wall is not None or cost is not None or usage:
-            timed_attempt = TimedAttempt(
-                attempt_id=str(result_data.get("attempt_id") or f"{run_id}-timed"),
-                run_id=run_id,
-                stage=stage,
-                status=(
-                    calls[-1].status
-                    if calls
-                    else str(result_data.get("status", CallStatus.COMPLETED.value))
-                ),
-                wall_seconds=float(wall) if isinstance(wall, (int, float)) else None,
-                cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
-                usage=dict(usage),
-                result_artifact=(outputs[-1] if outputs else None),
-                started_at=result_data.get("started_at"),
-                ended_at=result_data.get("ended_at"),
-            )
-
-    if require_complete:
-        if store.gaps or store.gap_records or store.redactions:
-            raise TraceCoverageError(
-                "complete_with_gaps",
-                f"Harbor trial {tdir.name!r} has {len(store.gaps)} gap(s) and cannot be marked complete",
-            )
-        if not evidence:
-            raise TraceCoverageError(
-                "complete_missing_evidence",
-                f"Harbor trial {tdir.name!r} has no evidence and cannot be marked complete",
-            )
-        for call in calls:
-            if not call.parts or call.request is None or call.config is None or call.events is None:
-                raise TraceCoverageError(
-                    "complete_missing_call_fields",
-                    f"call {call.id!r} missing required fields for coverage='complete'",
-                )
-
-    run = TraceRun(
-        id=run_id,
-        runner=runner,
-        stage=stage,
-        kind=str(kind),
-        parents=tuple(parents),
-        calls=tuple(calls),
-        evidence=tuple(evidence),
-        outputs=tuple(outputs),
-    )
-
-    if append:
-        if require_complete:
-            store.coverage = Coverage.COMPLETE.value
-        elif store.gaps and store.coverage == Coverage.COMPLETE.value:
-            store.coverage = Coverage.PARTIAL.value
-        store.append_run(
-            run,
-            select_artifact=(outputs[-1] if select_last_output and outputs else None),
-            timed_attempt=timed_attempt,
-        )
-    return run
 
 
 # ---------------------------------------------------------------- explicit historical partial import

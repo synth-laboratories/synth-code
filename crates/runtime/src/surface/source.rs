@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 mod live;
 #[path = "source_measurement.rs"]
 mod measurement;
+#[path = "source_standing.rs"]
+mod standing;
 use live::Health;
+pub(super) use standing::{Shown, Standing};
+use standing::Record;
 pub(crate) use live::{FrameReceipt, LiveSource};
 pub(crate) use live::{Feed, FrameRequest, HealthRequest, Notice, NoticeDelivery, SourceReceiver};
 pub(super) use live::{frame, health};
@@ -449,8 +453,9 @@ pub(super) fn register(
     tx.commit()?;
     // Identical same-connection retry preserves live streams, tail, and health (item 3.4);
     // explicit `claim_epoch` or a distinct IPC connection claims the next generation (item 3.5).
+    let record = Record::read(db, run, &stored.source)?;
     let generation =
-        feed.sync_registration_for_connection(run, &stored, !created && claim_epoch, connection_id)?;
+        feed.sync_registration_for_connection(run, &stored, !created && claim_epoch, connection_id, record)?;
     Ok(SourceReceipt {
         source: stored.source,
         seq,
@@ -638,7 +643,7 @@ pub(super) fn record(
     };
     if let Err(error) = validation {
         if let Some(refusal) = error.downcast_ref::<Refusal>() {
-            feed.degrade(run, &registration, Health::Error, refusal)?;
+            feed.degrade(run, &registration, Health::Error, refusal, Record::read(db, run, &fact.source)?)?;
         }
         return Err(error);
     }
@@ -650,6 +655,7 @@ pub(super) fn record(
     {
         feed.note_valid_until(run, &fact.source, until)?;
     }
+    feed.recorded(run, &registration, Record::read(db, run, &fact.source)?)?;
     Ok(SourceReceipt {
         source: fact.source,
         seq,
@@ -906,17 +912,23 @@ fn project_snapshot(
     )?;
     let mut rows = query.query(params![run, registration.source.as_str()])?;
     let mut facts = BTreeMap::new();
+    let mut unreadable_facts = Vec::new();
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let seq: u64 = row.get(1)?;
-        let fact = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        facts.insert(kind, FactHead { seq, fact });
+        match serde_json::from_str(&row.get::<_, String>(2)?) {
+            Ok(fact) => drop(facts.insert(kind, FactHead { seq, fact })),
+            Err(_) => unreadable_facts.push(kind),
+        }
     }
+    let record = Record::read(db, run, &registration.source)?;
     let cursor = crate::stream::source_head(db, run, registration.source.as_str())?;
     Ok(SourceSnapshot {
         registration,
         cursor,
         facts,
+        unreadable_facts,
+        record,
     })
 }
 
@@ -943,15 +955,31 @@ pub(super) struct SourceSnapshot {
     registration: Registration,
     cursor: u64,
     facts: BTreeMap<String, FactHead>,
+    /// Kinds whose latest fact the journal holds but this build cannot read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable_facts: Vec<String>,
+    #[serde(skip)]
+    record: Record,
 }
 
 impl SourceSnapshot {
-    pub(super) fn plugin(&self) -> &str {
-        &self.registration.plugin
+    /// The source's live state and the one state every reader shows for it.
+    pub(super) fn live(&self, run: &str, feed: &Feed) -> Result<(super::LiveState, Shown)> {
+        let now_ms = super::retained_measurement::now_ms()?;
+        Ok(match self.registration.transport {
+            Transport::Journal => (
+                super::LiveState::Journal { health: "connected", streams: BTreeMap::new() },
+                self.record.shown(Health::Connected, false, now_ms),
+            ),
+            Transport::Push => {
+                let (live, shown) = feed.standing(run, &self.registration.source, &self.record, now_ms)?;
+                (super::LiveState::Push(live), shown)
+            }
+        })
     }
 
-    pub(crate) fn transport(&self) -> Transport {
-        self.registration.transport
+    pub(super) fn plugin(&self) -> &str {
+        &self.registration.plugin
     }
 }
 

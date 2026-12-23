@@ -1,6 +1,6 @@
 [package]
 name = "synth-panel-guest"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 license = "Apache-2.0"
 description = "Zero-dependency native Rust guest SDK for the Synth Code panel-surface.v1 protocol."

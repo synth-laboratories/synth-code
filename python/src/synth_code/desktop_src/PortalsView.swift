@@ -6,47 +6,48 @@ import Foundation
 struct PortalSummary: Equatable, Sendable {
   let name, title, digest, writer: String; let revision: Int; let pins: [Int]
   var revisionBadge: String { "r\(revision)" }
-  static func fromDictionary(_ d: Object) -> PortalSummary? {
-    guard let name = d["name"] as? String, !name.isEmpty else { return nil }
-    let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
-    return PortalSummary(
-      name: name, title: title, digest: d["digest"] as? String ?? "", writer: d["writer"] as? String ?? "",
-      revision: strictInt(d["revision"]) ?? 0,
-      pins: (d["pins"] as? [Any] ?? []).compactMap(strictInt).filter { $0 >= 1 }
-    )
+  static func decode(_ d: Object) throws -> PortalSummary {
+    let name = try string(d, "name")
+    return try PortalSummary(
+      name: name, title: (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name,
+      digest: d["digest"] as? String ?? "", writer: d["writer"] as? String ?? "",
+      revision: integer(d, "revision"), pins: integers(d["pins"], "pins"))
   }
 }
 
 struct PortalGraphNode: Equatable, Sendable {
   let name: String; let x, y: Int
-  static func fromDictionary(_ d: Object) -> PortalGraphNode? {
-    guard let name = d["name"] as? String else { return nil }
-    return PortalGraphNode(name: name, x: strictInt(d["x"]) ?? 0, y: strictInt(d["y"]) ?? 0)
+  static func decode(_ d: Object) throws -> PortalGraphNode {
+    try PortalGraphNode(name: string(d, "name"), x: integer(d, "x"), y: integer(d, "y"))
   }
 }
+
+struct PortalSlider: Equatable, Sendable { let low, high, number: Int }
 
 struct PortalBlock: Equatable, Sendable {
   let kind, label: String
   let value, answer: String?
   let editable, directed: Bool
   let options: [String]
-  let minValue, maxValue, number, selected: Int?
+  let slider: PortalSlider?
+  let selected: Int?
   let rows: [[String]]
   let nodes: [PortalGraphNode]
   let edges: [[Int]]
 
-  static func fromDictionary(_ dict: Object) -> PortalBlock? {
-    guard let kind = dict["kind"] as? String, !kind.isEmpty, let label = dict["label"] as? String else { return nil }
-    return PortalBlock(
+  static func decode(_ dict: Object) throws -> PortalBlock {
+    let kind = try string(dict, "kind")
+    guard let label = dict["label"] as? String else { throw Refusal("invalid_label") }
+    return try PortalBlock(
       kind: kind, label: label, value: dict["value"] as? String, answer: dict["answer"] as? String,
       editable: dict["editable"] as? Bool ?? false, directed: dict["directed"] as? Bool ?? false,
       options: dict["options"] as? [String] ?? [],
-      minValue: strictInt(dict["min"]), maxValue: strictInt(dict["max"]),
-      number: strictInt(dict["number"]), selected: strictInt(dict["selected"]),
+      slider: kind == "slider"
+        ? PortalSlider(low: integer(dict, "min"), high: integer(dict, "max"), number: integer(dict, "number")) : nil,
+      selected: kind == "choice" ? integer(dict, "selected") : nil,
       rows: dict["rows"] as? [[String]] ?? [],
-      nodes: (dict["nodes"] as? [Object] ?? []).compactMap(PortalGraphNode.fromDictionary),
-      edges: (dict["edges"] as? [[Any]] ?? []).map { $0.compactMap(strictInt) }
-    )
+      nodes: (dict["nodes"] as? [Object] ?? []).map(PortalGraphNode.decode),
+      edges: (dict["edges"] as? [[Any]] ?? []).map { try integers($0, "edges") })
   }
 }
 
@@ -58,21 +59,16 @@ struct PortalFrame: Equatable, Sendable {
 
   var revisionBadge: String { "r\(revision)" }
   var currentPageID: String? { ids.indices.contains(index) ? ids[index] : nil }
-  var currentPageName: String { names.indices.contains(index) ? names[index] : "" }
 
-  static func fromDictionary(_ dict: Object, name: String) -> PortalFrame? {
-    guard let title = dict["title"] as? String, let ids = dict["ids"] as? [String],
-      let names = dict["names"] as? [String], ids.count == names.count
-    else { return nil }
-    return PortalFrame(
+  static func decode(_ reply: Object, name: String) throws -> PortalFrame {
+    guard let dict = reply["frame"] as? Object, let title = dict["title"] as? String,
+      let ids = dict["ids"] as? [String], let names = dict["names"] as? [String], ids.count == names.count
+    else { throw Refusal("invalid_frame") }
+    return try PortalFrame(
       name: name, title: title, digest: dict["digest"] as? String ?? "",
-      revision: strictInt(dict["revision"]) ?? 0,
-      index: strictInt(dict["index"]) ?? 0,
-      epoch: strictInt(dict["epoch"]) ?? 0,
-      through: strictInt(dict["through"]) ?? 0,
-      ids: ids, names: names,
-      blocks: (dict["blocks"] as? [Object] ?? []).compactMap(PortalBlock.fromDictionary)
-    )
+      revision: integer(dict, "revision"), index: integer(dict, "index"),
+      epoch: integer(dict, "epoch"), through: integer(dict, "through"), ids: ids, names: names,
+      blocks: (dict["blocks"] as? [Object] ?? []).map(PortalBlock.decode))
   }
 }
 
@@ -81,13 +77,11 @@ struct PortalRevisionEntry: Equatable, Sendable {
   let digest, title: String
   let pinned: Bool
 
-  static func fromDictionary(_ dict: Object) -> PortalRevisionEntry? {
-    guard let rev = strictInt(dict["revision"]), rev >= 1 else { return nil }
-    return PortalRevisionEntry(
-      revision: rev, pageCount: strictInt(dict["page_count"]) ?? 0,
+  static func decode(_ dict: Object) throws -> PortalRevisionEntry {
+    try PortalRevisionEntry(
+      revision: integer(dict, "revision"), pageCount: integer(dict, "page_count"),
       digest: dict["digest"] as? String ?? "", title: dict["title"] as? String ?? "",
-      pinned: dict["pinned"] as? Bool ?? false
-    )
+      pinned: dict["pinned"] as? Bool ?? false)
   }
 }
 
@@ -121,6 +115,7 @@ private final class PortalSliderRow: NSView {
     slider.allowsTickMarkValuesOnly = true; slider.numberOfTickMarks = max(0, min(maxValue - minValue + 1, 25))
     slider.isContinuous = false; slider.target = self; slider.action = #selector(sliderChanged)
     slider.setAccessibilityLabel(title)
+    slider.trackFillColor = StateTone.accent.color
     readout.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium); readout.alignment = .right
     readout.setAccessibilityLabel("\(title) value")
     addSubview(slider); addSubview(readout)
@@ -198,10 +193,10 @@ private final class PortalGraphCanvasView: NSView {
       }
       path.stroke()
     }
-    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white]
+    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.textBackgroundColor]
     for (idx, pt) in pts.enumerated() {
       let r: CGFloat = 14
-      NSColor.controlAccentColor.setFill()
+      StateTone.accent.color.setFill()
       NSBezierPath(ovalIn: NSRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)).fill()
       let title = NSAttributedString(string: nodes[idx].name, attributes: attrs)
       let sz = title.size()
@@ -248,7 +243,7 @@ final class PortalsView: NSView {
     revisionBadge.alignment = .right
     revisionBadge.setAccessibilityLabel("Portal revision")
     statusField.font = .systemFont(ofSize: 11)
-    statusField.textColor = .secondaryLabelColor
+    statusField.textColor = WorkspaceType.muted
     statusField.setAccessibilityLabel("Portal status")
     refreshButton.symbol("arrow.clockwise", help: "Refresh", size: 12)
     scroll.drawsBackground = false; scroll.hasVerticalScroller = true
@@ -290,7 +285,10 @@ final class PortalsView: NSView {
       do {
         let reply = try await rpc("portals-list", [:])
         guard self.sessionEpoch == epoch else { return }
-        let items = (reply["portals"] as? [Object] ?? []).compactMap(PortalSummary.fromDictionary)
+        let items: [PortalSummary]
+        do { items = try (reply["portals"] as? [Object] ?? []).map(PortalSummary.decode) } catch {
+          self.display(portals: [], frame: nil, status: error.localizedDescription); return
+        }
         self.portals = items
         guard !items.isEmpty else {
           self.selectedPortalName = nil; self.activeFrame = nil; self.revisions = []; self.statusText = "None"
@@ -335,11 +333,7 @@ final class PortalsView: NSView {
       do {
         let reply = try await rpc(action, params)
         guard self.sessionEpoch == epoch else { return }
-        if let raw = reply["frame"] as? Object, let updated = PortalFrame.fromDictionary(raw, name: name) {
-          self.activeFrame = updated; self.statusText = ""; self.rebuildUI()
-        } else {
-          self.loadFrame(name: name, rev: nil, epoch: epoch)
-        }
+        self.show(reply, name: name)
       } catch {
         guard self.sessionEpoch == epoch else { return }
         if let rejectStatus { self.statusText = rejectStatus }
@@ -358,6 +352,14 @@ final class PortalsView: NSView {
     refreshList()
   }
 
+  /// A frame this app cannot read clears the last one and says what was wrong with it.
+  private func show(_ reply: Object, name: String) {
+    do { activeFrame = try PortalFrame.decode(reply, name: name); statusText = "" } catch {
+      activeFrame = nil; statusText = error.localizedDescription
+    }
+    rebuildUI()
+  }
+
   private func loadFrame(name: String, rev: Int?, epoch: UInt64) {
     guard let rpc = onPortalRPC else { return }
     var params: Object = ["name": name]
@@ -368,11 +370,9 @@ final class PortalsView: NSView {
       do {
         let reply = try await rpc("portals-frame", params)
         guard self.sessionEpoch == epoch, self.selectedPortalName == name else { return }
-        if let raw = reply["frame"] as? Object, let decoded = PortalFrame.fromDictionary(raw, name: name) {
-          self.activeFrame = decoded; self.statusText = ""; self.rebuildUI()
-        }
+        self.show(reply, name: name)
         if let hist = try? await rpc("portals-history", ["name": name]), self.sessionEpoch == epoch, self.selectedPortalName == name {
-          self.revisions = (hist["revisions"] as? [Object] ?? []).compactMap(PortalRevisionEntry.fromDictionary)
+          self.revisions = (try? (hist["revisions"] as? [Object] ?? []).map(PortalRevisionEntry.decode)) ?? []
         }
       } catch {
         guard self.sessionEpoch == epoch else { return }
@@ -395,7 +395,7 @@ final class PortalsView: NSView {
         let active = item.name == selectedPortalName
         let btn = Button("\(item.title) · \(item.revisionBadge)") { [weak self] in self?.selectPortal(item.name) }
         btn.controlSize = .small; btn.bezelStyle = active ? .push : .recessed
-        btn.contentTintColor = active ? .controlAccentColor : .labelColor
+        btn.contentTintColor = active ? StateTone.accent.color : .labelColor
         btn.setAccessibilityValue(active ? "Selected" : "")
         portalStrip.addSubview(btn)
       }
@@ -409,7 +409,7 @@ final class PortalsView: NSView {
         let active = idx == frame.index
         let tab = Button(pageName) { [weak self] in self?.selectPage(at: idx) }
         tab.controlSize = .small; tab.bezelStyle = active ? .push : .recessed
-        tab.contentTintColor = active ? .controlAccentColor : .labelColor
+        tab.contentTintColor = active ? StateTone.accent.color : .labelColor
         tab.setAccessibilityValue(active ? "Selected" : "")
         pageStrip.addSubview(tab)
       }
@@ -429,14 +429,15 @@ final class PortalsView: NSView {
 
   private func buildBlockCard(_ block: PortalBlock, index: Int) -> NSView {
     let card = PortalCardView()
-    let header = label(block.label, secondary: true); header.font = .systemFont(ofSize: 11.5, weight: .semibold)
+    let header = label(block.label, secondary: true); header.font = .systemFont(ofSize: 11, weight: .semibold)
     card.addSubview(header)
     switch block.kind {
     case "slider":
-      let lo = block.minValue ?? 0, hi = max(lo, block.maxValue ?? lo)
-      card.addSubview(PortalSliderRow(title: block.label, minValue: lo, maxValue: hi, current: block.number ?? lo) { [weak self] val in
-        self?.submitInteraction(blockIndex: index, input: ["kind": "slide", "number": val])
-      })
+      if let slider = block.slider {
+        card.addSubview(PortalSliderRow(title: block.label, minValue: slider.low, maxValue: slider.high, current: slider.number) { [weak self] val in
+          self?.submitInteraction(blockIndex: index, input: ["kind": "slide", "number": val])
+        })
+      }
     case "choice":
       let box = PortalFlippedView()
       for (optIdx, title) in block.options.enumerated() {
@@ -466,10 +467,10 @@ final class PortalsView: NSView {
         return block.nodes[edge[0]].name + arrow + block.nodes[edge[1]].name
       }.joined(separator: ", ")
       let legend = textLabel(summary.isEmpty ? "—" : summary, font: .systemFont(ofSize: 11))
-      legend.textColor = .secondaryLabelColor
+      legend.textColor = WorkspaceType.muted
       card.addSubview(legend)
     case "metric":
-      card.addSubview(textLabel(block.value ?? "—", font: .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)))
+      card.addSubview(textLabel(block.value ?? "—", font: .monospacedDigitSystemFont(ofSize: 19, weight: .semibold)))
     case "code":
       card.addSubview(textLabel(block.value ?? "", font: .monospacedSystemFont(ofSize: 12, weight: .regular)))
     default:

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
 import shutil
-import tempfile
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
+from .. import project_file
+from ..companion.storage import decode
+from ..versioning import HOST_RELEASE
+from .approvals import ApprovalBook, StoreApprovals, approves
 from .bundle import DEFAULT_HOST_DEPS, build_bundle, verify_bundle
 from .bundle_models import (
     BUNDLE_LOCK_FILENAME,
@@ -41,14 +43,20 @@ from .contracts import (
     Capability,
     ComputeMode,
     GrantRequestSpec,
-    PluginKind,
     WorkspaceAccess,
 )
 from .manifest import load_plugin_manifest
+from .private_registry import PrivateRegistry, atomic_write_json
+from .store_layout import STATE_FILE, StoreLayout
+from .store_recovery import JOURNALS_MAX, Interrupted, UpdatePhase, read_interrupted
+
+# The runtime reads the same file and stops at the same size (`package_files._FILE_BYTES_MAX`).
+STATE_BYTES_MAX: Final = 256 * 1024
 
 __all__ = (
     "BUNDLE_LOCK_FILENAME",
     "BUNDLE_SCHEMA_VERSION",
+    "STATE_FILE",
     "BundleFormat",
     "BundleMetadata",
     "GrantDiff",
@@ -74,160 +82,21 @@ __all__ = (
 
 _DEFAULT_HOST_DEPS = DEFAULT_HOST_DEPS
 
-def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, indent=2, sort_keys=True).encode("utf-8") + b"\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp_")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-
-
 # The reviewer of a trust decision the owner withdrew with `/plugins revoke` (10B).
 REVOKED_REVIEWER = "owner_revoked"
-
-
-class PrivateRegistry:
-    """Offline filesystem private registry with pinned entries and revocation list."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root.resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._index_path = self.root / "index.json"
-        self._revocations_path = self.root / "revocations.json"
-        if not self._index_path.exists():
-            _atomic_write_json(self._index_path, {"schema": "synth-plugin-registry/v1", "entries": []})
-        if not self._revocations_path.exists():
-            _atomic_write_json(
-                self._revocations_path, {"schema": "synth-plugin-revocations/v1", "revocations": []}
-            )
-
-    def publish(
-        self,
-        plugin_dir: Path,
-        *,
-        publisher: str = "private-registry",
-        bundle_format: BundleFormat = BundleFormat.TAR_GZ,
-        available_dependencies: Mapping[str, str] | None = None,
-    ) -> RegistryEntry:
-        manifest = load_plugin_manifest(plugin_dir)
-        ext = ".tar.gz" if bundle_format is BundleFormat.TAR_GZ else ".zip"
-        rel = f"packages/{manifest.id}/{manifest.version}{ext}"
-        archive_path = self.root / rel
-        prov = PackageProvenance(
-            source_type="private_registry",
-            source_uri=f"registry://{self.root.name}/{rel}",
-            publisher=publisher,
-            built_at=datetime.now(UTC).isoformat(),
-        )
-        meta = build_bundle(
-            plugin_dir,
-            archive_path,
-            bundle_format=bundle_format,
-            provenance=prov,
-            available_dependencies=available_dependencies,
-        )
-        index = json.loads(self._index_path.read_text(encoding="utf-8"))
-        entries = [
-            e
-            for e in index["entries"]
-            if not (e["plugin_id"] == meta.plugin_id and e["version"] == meta.version)
-        ]
-        entries.append(
-            {
-                "plugin_id": meta.plugin_id,
-                "version": meta.version,
-                "content_digest": meta.content_digest,
-                "archive_relpath": rel,
-                "kind": meta.kind.value,
-                "executable": meta.executable,
-                "provenance": meta.provenance.to_dict(),
-                "compatibility": meta.compatibility.to_dict(),
-            }
-        )
-        index["entries"] = sorted(entries, key=lambda e: (e["plugin_id"], e["version"]))
-        _atomic_write_json(self._index_path, index)
-        return RegistryEntry(
-            plugin_id=meta.plugin_id,
-            version=meta.version,
-            content_digest=meta.content_digest,
-            archive_relpath=rel,
-            kind=meta.kind,
-            executable=meta.executable,
-            provenance=meta.provenance,
-            compatibility=meta.compatibility,
-        )
-
-    def revoke(
-        self,
-        plugin_id: str,
-        *,
-        version: str | None = None,
-        content_digest: str | None = None,
-        reason: str,
-    ) -> RevocationRecord:
-        rec = RevocationRecord(
-            plugin_id=plugin_id,
-            version=version,
-            content_digest=content_digest,
-            reason=reason,
-            revoked_at=datetime.now(UTC).isoformat(),
-        )
-        doc = json.loads(self._revocations_path.read_text(encoding="utf-8"))
-        doc["revocations"].append(
-            {
-                "plugin_id": rec.plugin_id,
-                "version": rec.version,
-                "content_digest": rec.content_digest,
-                "reason": rec.reason,
-                "revoked_at": rec.revoked_at,
-            }
-        )
-        _atomic_write_json(self._revocations_path, doc)
-        return rec
-
-    def revocation_sets(self) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
-        doc = json.loads(self._revocations_path.read_text(encoding="utf-8"))
-        digests: set[str] = set()
-        releases: set[tuple[str, str]] = set()
-        for item in doc.get("revocations", []):
-            if item.get("content_digest"):
-                digests.add(str(item["content_digest"]))
-            if item.get("plugin_id") and item.get("version"):
-                releases.add((str(item["plugin_id"]), str(item["version"])))
-        return frozenset(digests), frozenset(releases)
-
-    def resolve(self, plugin_id: str, version: str) -> tuple[Path, RegistryEntry]:
-        index = json.loads(self._index_path.read_text(encoding="utf-8"))
-        for raw in index.get("entries", []):
-            if raw["plugin_id"] == plugin_id and raw["version"] == version:
-                entry = RegistryEntry(
-                    plugin_id=raw["plugin_id"],
-                    version=raw["version"],
-                    content_digest=raw["content_digest"],
-                    archive_relpath=raw["archive_relpath"],
-                    kind=PluginKind(raw["kind"]),
-                    executable=bool(raw["executable"]),
-                    provenance=PackageProvenance.from_dict(raw["provenance"]),
-                    compatibility=PackageCompatibility.from_dict(raw["compatibility"]),
-                )
-                return self.root / entry.archive_relpath, entry
-        raise PackageError(
-            PackageErrorCode.BUNDLE_INVALID,
-            f"{plugin_id}@{version}",
-            "release not found in private registry",
-        )
+# Of a package that asks for nothing: adding it to the project was the whole decision.
+_ADDED_REVIEWER: Final = "owner_added"
+_STATE_SCHEMA: Final = "synth-plugin-store/v1"
 
 
 # ---------------------------------------------------------------------------
 # Stateful Transactional PackageManager
 # ---------------------------------------------------------------------------
+
+
+def _listed(record: InstalledPackageRecord) -> dict[str, object]:
+    """RECORD as the project's store keeps it: what is installed, without anybody's approval."""
+    return replace(record, approved_grants=frozenset(), trust_decision=None).to_dict()
 
 
 def _compute_grant_diff(
@@ -264,50 +133,78 @@ def _compute_grant_diff(
 
 
 class PackageManager:
-    """Offline transactional plugin package manager with crash recovery, rollback, and pinning."""
+    """Offline transactional plugin package manager with crash recovery, rollback, and pinning.
+
+    The store lies in the project and is read as somebody else's text: `StoreLayout` builds every
+    path, and `ApprovalBook` alone says what this person approved.
+    """
 
     def __init__(
         self,
         store_root: Path,
         *,
-        host_version: str = "0.0.6",
+        host_version: str = HOST_RELEASE,
         host_api_version: int = PUBLIC_SDK_API_VERSION,
         available_dependencies: Mapping[str, str] | None = None,
+        approvals: ApprovalBook | None = None,
     ) -> None:
-        self.store_root = store_root.resolve()
+        self.layout = StoreLayout(store_root)
+        self.store_root = self.layout.root
+        self.approvals = ApprovalBook.of_person() if approvals is None else approvals
         self.host_version = host_version
         self.host_api_version = host_api_version
-        self.available_dependencies = dict(_DEFAULT_HOST_DEPS)
-        if available_dependencies:
-            self.available_dependencies.update(available_dependencies)
-        self._state_path = self.store_root / "state.json"
-        self._versions_dir = self.store_root / "versions"
-        self._staging_dir = self.store_root / "staging"
-        self._journal_dir = self.store_root / "journal"
-        self._user_data_dir = self.store_root / "user_data"
-        for d in (self._versions_dir, self._staging_dir, self._journal_dir, self._user_data_dir):
-            d.mkdir(parents=True, exist_ok=True)
-        if not self._state_path.exists():
-            _atomic_write_json(
-                self._state_path, {"schema": "synth-plugin-store/v1", "active": {}, "history": {}}
-            )
-        self.last_recovery_receipts = self.recover_interrupted()
+        self._host_dependencies = {**_DEFAULT_HOST_DEPS, **(available_dependencies or {})}
+        self.last_recovery_receipts, self._refused_notes = self.recover_interrupted()
+
+    @property
+    def available_dependencies(self) -> dict[str, str]:
+        """Installed plugins can be depended on too; one can never stand in for a host package."""
+        installed = {record.plugin_id: record.version for record in self.list_installed()}
+        return {**installed, **self._host_dependencies}
 
     def _read_state(self) -> dict[str, Any]:
-        return json.loads(self._state_path.read_text(encoding="utf-8"))
+        """The store exists from its first install; until then nothing is on disk."""
+        self.layout.require_own()
+        raw = project_file.read(self.store_root, STATE_FILE, limit=STATE_BYTES_MAX)
+        if raw is None:
+            return {"schema": _STATE_SCHEMA, "active": {}, "history": {}}
+        try:
+            state = decode(raw)
+        except ValueError as error:
+            raise PackageError(PackageErrorCode.STORE_INVALID, STATE_FILE, f"cannot be read: {error}") from error
+        tables = (state.get("active"), state.setdefault("history", {}))
+        if state.get("schema") != _STATE_SCHEMA or not all(isinstance(table, dict) for table in tables):
+            raise PackageError(PackageErrorCode.STORE_INVALID, STATE_FILE, "was not written by this program")
+        return state
 
     def _write_state(self, state: Mapping[str, Any]) -> None:
-        _atomic_write_json(self._state_path, state)
+        atomic_write_json(self.layout.confined(self.layout.state), state)
+
+    def _approvals(self) -> StoreApprovals:
+        return self.approvals.of(self.store_root, self.approvals.raw(self.store_root))
 
     def user_data_dir(self, plugin_id: str) -> Path:
-        path = self._user_data_dir / plugin_id
+        path = self.layout.confined(self.layout.user_data(plugin_id))
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     def get_installed(self, plugin_id: str) -> InstalledPackageRecord | None:
-        state = self._read_state()
-        raw = state["active"].get(plugin_id)
-        return InstalledPackageRecord.from_dict(raw) if raw is not None else None
+        raw = self._read_state()["active"].get(plugin_id)
+        return None if raw is None else self._approvals().applied(self.layout.record(plugin_id, raw))
+
+    def previous_installed(self, plugin_id: str) -> InstalledPackageRecord | None:
+        """The version ``rollback`` would restore, or None when no earlier one is kept."""
+        history = self._read_state()["history"].get(plugin_id, [])
+        return self._approvals().applied(self.layout.record(plugin_id, history[-1])) if history else None
+
+    def approve_installed(self, plugin_id: str, trust: TrustDecision) -> InstalledPackageRecord:
+        """Approve the package that lies here, whoever put it there. Its bytes are checked first."""
+        meta = self.verify_installed(plugin_id).metadata
+        record = self.get_installed(plugin_id)
+        assert record is not None  # verify_installed refused otherwise
+        approved = replace(record, approved_grants=self._require_trust(meta, trust), trust_decision=trust)
+        self.approvals.approve(self.store_root, approved, trust)
+        return approved
 
     def withdraw_access(self, plugin_id: str) -> InstalledPackageRecord | None:
         """Withdraw the capabilities the owner approved at install/enable; the package stays installed.
@@ -315,30 +212,41 @@ class PackageManager:
         The record keeps its version and files; its trust decision is no longer approved, so no
         tool of it is served until the owner reviews and approves it again (10B).
         """
-        state = self._read_state()
-        raw = state["active"].get(plugin_id)
-        if raw is None:
+        record = self.get_installed(plugin_id)
+        if record is None:
             return None
-        record = InstalledPackageRecord.from_dict(raw)
         trust = record.trust_decision
         if not record.approved_grants or trust is None or not trust.approved:
             return None
-        withdrawn = replace(
-            record,
-            approved_grants=frozenset(),
-            trust_decision=replace(trust, approved=False, approved_capabilities=frozenset(), reviewer=REVOKED_REVIEWER,
-                                   decided_at=""),
-        )
-        state["active"][plugin_id] = withdrawn.to_dict()
-        self._write_state(state)
+        withdrawn = replace(trust, approved=False, approved_capabilities=frozenset(), reviewer=REVOKED_REVIEWER, decided_at="")
+        self.approvals.approve(self.store_root, replace(record, approved_grants=frozenset()), withdrawn)
         return record
 
+    def _installed(self) -> tuple[tuple[InstalledPackageRecord, ...], tuple[PackageError, ...]]:
+        active = self._read_state()["active"]
+        approvals = self._approvals()
+        records, refusals = [], []
+        for name in sorted(active):
+            try:
+                records.append(approvals.applied(self.layout.record(name, active[name])))
+            except PackageError as error:
+                refusals.append(error)
+        return tuple(records), tuple(refusals)
+
     def list_installed(self) -> tuple[InstalledPackageRecord, ...]:
-        state = self._read_state()
-        return tuple(
-            InstalledPackageRecord.from_dict(state["active"][k])
-            for k in sorted(state["active"])
-        )
+        """Each package that may be used. A store that cannot be read at all is refused."""
+        return self._installed()[0]
+
+    @property
+    def refusals(self) -> tuple[PackageError, ...]:
+        """What lies in the store and is not used, each with its name and the reason."""
+        try:
+            records = self._installed()[1]
+        except PackageError as error:
+            records = (error,)
+        except project_file.ProjectFileRefused as error:
+            records = (PackageError(PackageErrorCode.STORE_INVALID, STATE_FILE, str(error)),)
+        return (*records, *self._refused_notes)
 
     def _resolve_source(
         self,
@@ -393,12 +301,8 @@ class PackageManager:
         meta = verified.metadata
         prior = self.get_installed(meta.plugin_id)
         prior_grants: GrantRequestSpec | None = None
-        if prior is not None:
-            prior_lock = Path(prior.install_dir) / BUNDLE_LOCK_FILENAME
-            if prior_lock.is_file():
-                prior_grants = BundleMetadata.from_dict(
-                    json.loads(prior_lock.read_text(encoding="utf-8"))
-                ).requested_grants
+        if prior is not None and approves(prior):
+            prior_grants = load_plugin_manifest(self.layout.confined(Path(prior.install_dir))).grants
         grant_diff = _compute_grant_diff(
             prior_grants,
             prior.approved_grants if prior else frozenset(),
@@ -435,31 +339,37 @@ class PackageManager:
         )
 
     @staticmethod
-    def _enforce_trust(preview: InstallPreview, meta: BundleMetadata, trust: TrustDecision | None) -> frozenset[Capability]:
+    def _require_trust(meta: BundleMetadata, trust: TrustDecision | None) -> frozenset[Capability]:
+        if trust is None or not trust.approved:
+            raise PackageError(
+                PackageErrorCode.TRUST_REQUIRED,
+                meta.plugin_id,
+                "explicit approved TrustDecision bound to exact content digest is required",
+                expected=meta.content_digest,
+            )
+        if not hmac.compare_digest(trust.expected_digest, meta.content_digest):
+            raise PackageError(
+                PackageErrorCode.TRUST_REQUIRED,
+                meta.plugin_id,
+                "TrustDecision digest does not match candidate content digest; grants never carry across unapproved changes",
+                expected=meta.content_digest,
+                actual=trust.expected_digest,
+            )
+        missing = meta.requested_grants.capabilities - trust.approved_capabilities
+        if missing:
+            raise PackageError(
+                PackageErrorCode.GRANTS_NOT_APPROVED,
+                meta.plugin_id,
+                f"TrustDecision did not approve required capabilities {sorted(c.value for c in missing)}",
+            )
+        return frozenset(meta.requested_grants.capabilities)
+
+    @classmethod
+    def _enforce_trust(
+        cls, preview: InstallPreview, meta: BundleMetadata, trust: TrustDecision | None
+    ) -> frozenset[Capability]:
         if preview.requires_trust_decision:
-            if trust is None or not trust.approved:
-                raise PackageError(
-                    PackageErrorCode.TRUST_REQUIRED,
-                    meta.plugin_id,
-                    "explicit approved TrustDecision bound to exact content digest is required",
-                    expected=meta.content_digest,
-                )
-            if not hmac.compare_digest(trust.expected_digest, meta.content_digest):
-                raise PackageError(
-                    PackageErrorCode.TRUST_REQUIRED,
-                    meta.plugin_id,
-                    "TrustDecision digest does not match candidate content digest; grants never carry across unapproved changes",
-                    expected=meta.content_digest,
-                    actual=trust.expected_digest,
-                )
-            missing = meta.requested_grants.capabilities - trust.approved_capabilities
-            if missing:
-                raise PackageError(
-                    PackageErrorCode.GRANTS_NOT_APPROVED,
-                    meta.plugin_id,
-                    f"TrustDecision did not approve required capabilities {sorted(c.value for c in missing)}",
-                )
-            return frozenset(meta.requested_grants.capabilities)
+            return cls._require_trust(meta, trust)
         if trust is not None and trust.approved:
             if not hmac.compare_digest(trust.expected_digest, meta.content_digest):
                 raise PackageError(
@@ -473,8 +383,7 @@ class PackageManager:
         return frozenset(meta.requested_grants.capabilities)
 
     def _materialize_payload(self, dest: Path, verified: VerifiedBundle) -> None:
-        if dest.exists():
-            shutil.rmtree(dest)
+        self.layout.remove(dest)
         dest.mkdir(parents=True, exist_ok=True)
         for rel, content in sorted(verified.payload_files.items()):
             target = dest / rel
@@ -482,6 +391,18 @@ class PackageManager:
             target.write_bytes(content)
         lock_bytes = json.dumps(verified.metadata.to_dict(), indent=2, sort_keys=True).encode("utf-8") + b"\n"
         (dest / BUNDLE_LOCK_FILENAME).write_bytes(lock_bytes)
+
+    @staticmethod
+    def _decision(meta: BundleMetadata, grants: frozenset[Capability], trust: TrustDecision | None) -> TrustDecision:
+        if trust is not None:
+            return trust
+        return TrustDecision(True, meta.content_digest, grants, _ADDED_REVIEWER)
+
+    def _keep(self, record: InstalledPackageRecord) -> dict[str, object]:
+        """File the approval with the person, and return what the project's store may say."""
+        if record.trust_decision is not None:
+            self.approvals.approve(self.store_root, record, record.trust_decision)
+        return _listed(record)
 
     def install(
         self,
@@ -504,7 +425,7 @@ class PackageManager:
         preview = self.preview_install(source, registry=registry, expected_digest=expected_digest)
         approved_grants = self._enforce_trust(preview, meta, trust)
 
-        version_dir = self._versions_dir / meta.plugin_id / f"{meta.version}-{meta.content_digest[:12]}"
+        version_dir = self.layout.version(meta.plugin_id, meta.version, meta.content_digest)
         self._materialize_payload(version_dir, verified)
         self.user_data_dir(meta.plugin_id)
 
@@ -517,12 +438,12 @@ class PackageManager:
             install_dir=str(version_dir),
             source_ref=source_ref,
             approved_grants=approved_grants,
-            trust_decision=trust,
+            trust_decision=self._decision(meta, approved_grants, trust),
             installed_at=datetime.now(UTC).isoformat(),
             dependency_lock=meta.dependency_lock,
         )
         state = self._read_state()
-        state["active"][meta.plugin_id] = record.to_dict()
+        state["active"][meta.plugin_id] = self._keep(record)
         state["history"].setdefault(meta.plugin_id, [])
         self._write_state(state)
         return record
@@ -556,29 +477,28 @@ class PackageManager:
         approved_grants = self._enforce_trust(preview, meta, trust)
 
         tx_id = f"tx-{uuid.uuid4().hex[:12]}"
-        stage_dir = self._staging_dir / tx_id
-        target_dir = self._versions_dir / meta.plugin_id / f"{meta.version}-{meta.content_digest[:12]}"
-        journal_path = self._journal_dir / f"{tx_id}.json"
+        stage_dir = self.layout.stage(tx_id)
+        target_dir = self.layout.version(meta.plugin_id, meta.version, meta.content_digest)
+        journal_path = self.layout.confined(self.layout.journal(tx_id))
         journal: dict[str, Any] = {
             "tx_id": tx_id,
             "plugin_id": plugin_id,
-            "phase": "staging",
-            "previous": prior.to_dict(),
+            "phase": UpdatePhase.STAGING.value,
+            "previous": _listed(prior),
             "candidate_version": meta.version,
             "candidate_digest": meta.content_digest,
             "stage_dir": str(stage_dir),
             "target_dir": str(target_dir),
         }
-        _atomic_write_json(journal_path, journal)
+        atomic_write_json(journal_path, journal)
 
         self._materialize_payload(stage_dir, verified)
         if _fault_hook is not None:
             _fault_hook("after_staging")
 
-        journal["phase"] = "switching"
-        _atomic_write_json(journal_path, journal)
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
+        journal["phase"] = UpdatePhase.SWITCHING.value
+        atomic_write_json(journal_path, journal)
+        self.layout.remove(target_dir)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(stage_dir), str(target_dir))
         if _fault_hook is not None:
@@ -593,77 +513,68 @@ class PackageManager:
             install_dir=str(target_dir),
             source_ref=source_ref,
             approved_grants=approved_grants,
-            trust_decision=trust,
+            trust_decision=self._decision(meta, approved_grants, trust),
             installed_at=datetime.now(UTC).isoformat(),
             dependency_lock=meta.dependency_lock,
         )
         state = self._read_state()
         history = state["history"].setdefault(plugin_id, [])
-        history.append(prior.to_dict())
-        state["active"][plugin_id] = record.to_dict()
+        history.append(_listed(prior))
+        state["active"][plugin_id] = self._keep(record)
         self._write_state(state)
 
-        journal["phase"] = "committed"
-        _atomic_write_json(journal_path, journal)
+        journal["phase"] = UpdatePhase.COMMITTED.value
+        atomic_write_json(journal_path, journal)
         journal_path.unlink(missing_ok=True)
         return record
 
-    def recover_interrupted(self) -> tuple[RecoveryReceipt, ...]:
-        """Recover any interrupted upgrades to the last verified working version."""
+    def recover_interrupted(self) -> tuple[tuple[RecoveryReceipt, ...], tuple[PackageError, ...]]:
+        """Take back each interrupted upgrade. A note that cannot be followed changes nothing."""
         receipts: list[RecoveryReceipt] = []
-        for journal_path in sorted(self._journal_dir.glob("*.json")):
-            tx = json.loads(journal_path.read_text(encoding="utf-8"))
-            phase = str(tx.get("phase", "unknown"))
-            if phase == "committed":
-                journal_path.unlink(missing_ok=True)
+        refusals: list[PackageError] = []
+        try:
+            self.layout.confined(self.layout.journals)
+        except PackageError as error:
+            return (), (error,)
+        for journal in sorted(self.layout.journals.glob("*.json"))[:JOURNALS_MAX]:
+            try:
+                note = read_interrupted(self.layout, journal, limit=STATE_BYTES_MAX)
+                if note.phase is not UpdatePhase.COMMITTED:
+                    receipts.append(self._take_back(note))
+            except (ValueError, OSError) as error:
+                refusals.append(error if isinstance(error, PackageError) else PackageError(
+                    PackageErrorCode.RECOVERY_FAILED, journal.name, type(error).__name__
+                ))
                 continue
-            plugin_id = str(tx["plugin_id"])
-            previous_raw = tx.get("previous")
-            cleaned = False
-            stage_dir = Path(tx["stage_dir"])
-            if stage_dir.exists():
-                shutil.rmtree(stage_dir)
-                cleaned = True
-            target_dir = Path(tx["target_dir"])
-            if previous_raw is not None:
-                prev_rec = InstalledPackageRecord.from_dict(previous_raw)
-                if target_dir.exists() and str(target_dir) != prev_rec.install_dir:
-                    shutil.rmtree(target_dir)
-                    cleaned = True
-                # Verify previous working version is still intact on disk before restoring.
-                verify_bundle(
-                    Path(prev_rec.install_dir),
-                    expected_digest=prev_rec.content_digest,
-                    host_api_version=self.host_api_version,
-                    host_version=self.host_version,
-                    available_dependencies=self.available_dependencies,
-                )
-                state = self._read_state()
-                state["active"][plugin_id] = prev_rec.to_dict()
-                self._write_state(state)
-                receipts.append(
-                    RecoveryReceipt(
-                        tx_id=str(tx["tx_id"]),
-                        plugin_id=plugin_id,
-                        recovered_to_version=prev_rec.version,
-                        recovered_to_digest=prev_rec.content_digest,
-                        interrupted_phase=phase,
-                        cleaned_staging=cleaned,
-                    )
-                )
-            else:
-                receipts.append(
-                    RecoveryReceipt(
-                        tx_id=str(tx["tx_id"]),
-                        plugin_id=plugin_id,
-                        recovered_to_version=None,
-                        recovered_to_digest=None,
-                        interrupted_phase=phase,
-                        cleaned_staging=cleaned,
-                    )
-                )
-            journal_path.unlink(missing_ok=True)
-        return tuple(receipts)
+            journal.unlink(missing_ok=True)
+        return tuple(receipts), tuple(refusals)
+
+    def _take_back(self, note: Interrupted) -> RecoveryReceipt:
+        previous = note.previous
+        if previous is not None:
+            # The previous version must be intact before anything is removed or restored.
+            verify_bundle(
+                self.layout.confined(Path(previous.install_dir)),
+                expected_digest=previous.content_digest,
+                host_api_version=self.host_api_version,
+                host_version=self.host_version,
+                available_dependencies=self.available_dependencies,
+            )
+        cleaned = self.layout.remove(note.stage)
+        if previous is not None:
+            if str(note.target) != previous.install_dir:
+                cleaned = self.layout.remove(note.target) or cleaned
+            state = self._read_state()
+            state["active"][note.plugin_id] = _listed(previous)
+            self._write_state(state)
+        return RecoveryReceipt(
+            tx_id=note.tx_id,
+            plugin_id=note.plugin_id,
+            recovered_to_version=None if previous is None else previous.version,
+            recovered_to_digest=None if previous is None else previous.content_digest,
+            interrupted_phase=note.phase.value,
+            cleaned_staging=cleaned,
+        )
 
     def rollback(
         self,
@@ -680,32 +591,21 @@ class PackageManager:
                 plugin_id,
                 "no previous installed version available for rollback",
             )
-        prev = InstalledPackageRecord.from_dict(history[-1])
+        prev = self._approvals().applied(self.layout.record(plugin_id, history[-1]))
         rev_digests, rev_releases = (
             registry.revocation_sets() if registry is not None else (frozenset(), frozenset())
         )
-        verify_bundle(
-            Path(prev.install_dir),
+        meta = verify_bundle(
+            self.layout.confined(Path(prev.install_dir)),
             expected_digest=prev.content_digest,
             revoked_digests=rev_digests,
             revoked_releases=rev_releases,
             host_api_version=self.host_api_version,
             host_version=self.host_version,
             available_dependencies=self.available_dependencies,
-        )
+        ).metadata
         effective_trust = trust or prev.trust_decision
-        if prev.executable:
-            if (
-                effective_trust is None
-                or not effective_trust.approved
-                or not hmac.compare_digest(effective_trust.expected_digest, prev.content_digest)
-            ):
-                raise PackageError(
-                    PackageErrorCode.TRUST_REQUIRED,
-                    plugin_id,
-                    "rollback target requires a TrustDecision bound to its content digest",
-                    expected=prev.content_digest,
-                )
+        approved_grants = self._require_trust(meta, effective_trust)
         restored = InstalledPackageRecord(
             plugin_id=prev.plugin_id,
             version=prev.version,
@@ -714,13 +614,13 @@ class PackageManager:
             content_digest=prev.content_digest,
             install_dir=prev.install_dir,
             source_ref=prev.source_ref,
-            approved_grants=prev.approved_grants,
+            approved_grants=approved_grants,
             trust_decision=effective_trust,
             installed_at=datetime.now(UTC).isoformat(),
             dependency_lock=prev.dependency_lock,
         )
         state["history"][plugin_id] = history[:-1]
-        state["active"][plugin_id] = restored.to_dict()
+        state["active"][plugin_id] = self._keep(restored)
         self._write_state(state)
         return restored
 
@@ -733,15 +633,15 @@ class PackageManager:
             raise PackageError(
                 PackageErrorCode.NOT_INSTALLED, plugin_id, "plugin is not installed"
             )
-        rec = InstalledPackageRecord.from_dict(raw)
+        rec = self.layout.record(plugin_id, raw)
+        versions = self.layout.confined(self.layout.versions(plugin_id))
+        udir = self.layout.confined(self.layout.user_data(plugin_id))
         state["history"].pop(plugin_id, None)
         self._write_state(state)
-        pkg_versions_dir = self._versions_dir / plugin_id
-        if pkg_versions_dir.exists():
-            shutil.rmtree(pkg_versions_dir)
-        udir = self._user_data_dir / plugin_id
-        if not preserve_user_data and udir.exists():
-            shutil.rmtree(udir)
+        self.approvals.forget(self.store_root, plugin_id)
+        self.layout.remove(versions)
+        if not preserve_user_data:
+            self.layout.remove(udir)
         return RemovalReceipt(
             plugin_id=plugin_id,
             removed_version=rec.version,
@@ -763,7 +663,7 @@ class PackageManager:
             registry.revocation_sets() if registry is not None else (frozenset(), frozenset())
         )
         return verify_bundle(
-            Path(rec.install_dir),
+            self.layout.confined(Path(rec.install_dir)),
             expected_digest=rec.content_digest,
             revoked_digests=rev_digests,
             revoked_releases=rev_releases,

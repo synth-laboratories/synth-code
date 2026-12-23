@@ -18,7 +18,6 @@ from pathlib import Path
 
 from . import account, enrollment
 from .account_http import (
-    EXPIRED_SESSION_CODES,
     INKLING,
     AdapterCode,
     AdapterError,
@@ -29,6 +28,7 @@ from .account_http import (
 from .edition import beta_env
 from .lease_renewal import LeaseRenewer, session_renewer
 from .limits import LIMITS
+from .shoal import EXPIRED_SESSION_CODES
 from .side_model_bindings import atomic_write_json
 
 __all__ = [

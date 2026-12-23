@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime
 from functools import lru_cache
 from itertools import groupby, repeat
 from operator import itemgetter
@@ -14,30 +14,39 @@ from time import perf_counter
 
 from markdown_it.token import Token
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.segment import Segment
-from rich.style import Style
-from rich.theme import Theme
 
-from . import approvals
-from .account_http import FreeUsageRefusal
+from . import approvals, standing_approvals
 from .activity_grouping import AutoEffectRows, ToolAnchor, ToolRows, TurnReply, group_members
+from .advice_words import advice_text, job_row, stale_mark
+from .agent_labels import AGENT_NAMES
+from .agent_messages import MESSAGE_LABELS
+from .agent_progress import without_handoff_markers, without_live_handoff_markers
+from .agent_stall import Stall
 from .cells import cell_width, fit_cells, graphemes, sanitize_text
-from .job_control import REFUSAL_KEY
+from .codex_turn_notes import STALE, TurnNote, TurnNotes
+from .effect_words import EffectEnd, EffectWords
+from .fault_words import failed_line
 from .file_edit_facts import is_file_edit
-from .history_wire import input_text
+from .history_wire import OwnerSteerStatus, owner_steer_record, received_text
+from .inline_reads import InlineReads
+from .job_control import REFUSAL_KEY
 from .job_tray import job_notice
-from .labels import code_label, code_words, is_refusal, refusal_words
+from .labels import code_label, code_words, event_words, is_refusal, known_refusal, refusal_words
 from .limits import LIMITS
 from .live_markdown import (
-    MARKDOWN_PARSER, LiveMarkdown, TailPart, cited_files, names_the_file, plain_inline, settled_markdown,
+    MARKDOWN_PARSER,
+    LiveMarkdown,
+    cited_files,
+    names_the_file,
+    plain_inline,
+    settled_markdown,
     short_target,
 )
-from .owner_activity import OwnerActivityProjection
 from .memory_labels import memory_command_echo
-from .side_message_ids import plain_side_message
-from .inline_reads import InlineReads
-from .tool_call_paths import ToolCallPaths
+from .owner_activity import OwnerActivityProjection
+from .owner_waits import RUNNING, WAITING, OwnerWaits
+from .panel_rows import PanelChange, PanelRows, Place, panel_change
 from .plugin_read_status import PluginReadStatus
 from .render_types import Row, Span
 from .renderer_events import (
@@ -56,10 +65,19 @@ from .renderer_events import (
     TurnOutcome,
     render_event,
 )
+from .review_figures import review_rows
 from .row_provenance import SourcedSpans, sourced_markdown, without_marker
+from .set_aside import SetAside
+from .side_failures import SideFailures
+from .side_message_ids import plain_side_message
 from .side_quiet import SideRecapTracker, is_quiet_acknowledgement, may_become_quiet_acknowledgement
-from .tool_render import tool_rows, width_cells
+from .tool_call_paths import ToolCallPaths
+from .tool_refusal_words import ADVANCE_BLOCKED_WORDS
+from .tool_render import running_words, tool_rows, width_cells
+from .tool_retries import NOT_NEEDED, RETRIED, ToolRetries, not_needed
 from .transcript_frames import MessageCompleted, ToolOutcome
+from .transcript_markdown import THEME, held_back
+from .transcript_markdown import TranscriptMarkdown as Markdown
 from .transcript_placement import (
     StreamAnchors,
     StreamedAfter,
@@ -69,59 +87,14 @@ from .transcript_placement import (
 )
 from .transcript_rows import Frame, RowPrefix, grouped_frame
 from .transcript_wrap import wrap_sourced, wrap_text
-
-
-def turn_failure_label(data):
-    fault = data.get("fault")
-    if fault is not None:
-        from .policy_config import classify_policy_fault
-
-        policy_label = classify_policy_fault(fault)
-        if policy_label is not None:
-            return policy_label
-        cause = fault.get("cause")
-        if isinstance(cause, str):
-            cause = cause.removeprefix("step_fault: ")
-        if cause == "session_turn_in_flight":
-            return "Inkling grant already has a turn in flight"
-        if cause in {"prior_call_in_flight", "rate_hold"}:
-            return "Gateway reservation still settling a prior call"
-        if cause == "upstream_rate_limit_exceeded":
-            return "Upstream inference rate limit reached"
-        cancel_labels = {
-            "shoal_cancel_confirmed": "Shoal confirmed cancellation",
-            "shoal_cancel_already_finished": "Shoal request already finished",
-            "shoal_cancel_pending": "Shoal cancellation pending",
-            "shoal_cancel_refused": "Shoal refused cancellation",
-            "shoal_cancel_unconfirmed": "Shoal cancellation unconfirmed",
-        }
-        if cause in cancel_labels:
-            return cancel_labels[cause]
-        if cause == "max_tool_calls_exceeded":
-            return "Inkling tool-call budget exhausted"
-        if cause == FreeUsageRefusal.LEASE_CAP_REACHED:
-            return FreeUsageRefusal.LEASE_CAP_REACHED.message
-        return fault["label"]
-    # Older journals stored only the reason. Their cancellation label is kept
-    # so replay preserves the status row shown when the turn originally stopped.
-    reason = data.get("reason") or data.get("outcome")
-    if reason == "cancel_requested":
-        return "Turn stopped"
-    return reason or "Turn did not complete"
-
+from .turn_failure import failed_turn, turn_failure_label
+from .turn_status import NEEDS_YOU
 
 _MARKDOWN_SYNTAX = re.compile(
-    r"[`*_]|~~|\]\(|^ {0,3}(?:\||#{1,6} |[>+-] |\d+[.)] )",
+    r"[`*_]|~~|\]\(|\\[(\[]|\$\$|\$[^$\n]*[\\^{]|^ {0,3}(?:\||#{1,6} |[>+-] |\d+[.)] )",
     re.MULTILINE,
 )
-_MARKDOWN_CONSOLE = Console(
-    theme=Theme(
-        {
-            "markdown.code": Style(meta={"code": True}),
-            "markdown.table.header": Style(bold=True),
-        }
-    )
-)
+_MARKDOWN_CONSOLE = Console(theme=THEME)
 
 
 _LINK_LABEL_STYLE = frozenset({"em", "strong", "s"})
@@ -167,14 +140,17 @@ def _elide_repeated_link_targets(reply: Markdown) -> None:
 @lru_cache(maxsize=128)
 def _markdown_rows(text: str, width: int) -> tuple[tuple[Span, ...], ...]:
     """Render styled Markdown and fit every row to the curses cell budget."""
-    reply = Markdown(sanitize_text(text), hyperlinks=False)
+    reply = Markdown(sanitize_text(text))
     _elide_repeated_link_targets(reply)
     options = _MARKDOWN_CONSOLE.options.update(width=width)
-    return tuple(
+    rows = [
         fitted
         for line in _MARKDOWN_CONSOLE.render_lines(reply, options, pad=False)
         for fitted in _fit_markdown_line(line, width)
-    )
+    ]
+    # Rich opens some blocks with their own blank row; the caller spaces blocks, once.
+    shown = [index for index, row in enumerate(rows) if any(span.text.strip() for span in row)]
+    return tuple(rows[shown[0]:shown[-1] + 1]) if shown else ()
 
 
 def markdown_text(text: str, width: int) -> str:
@@ -189,10 +165,6 @@ def markdown_text(text: str, width: int) -> str:
 # C0, DEL and C1 controls. Rich passes one through raw when it opens the text and
 # a ZWJ joins it (``"\x7f\u200d"``, ``"\x9b\u200d"``); a raw C1 CSI is a terminal
 # command, so every row segment paints controls as one blank cell, as `render_char` does.
-# The engine's failed job phase (engine_core::lifecycle::Job) on an `advice.completed` row.
-ADVICE_JOB_FAILED = "failed"
-# A stopped turn fails its advice job with this code; the turn's own "Turn stopped" row already shows it.
-ADVICE_CANCEL_REQUESTED = "cancel_requested"
 _ROW_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -229,8 +201,7 @@ def _markdown_block_spans(text: str, width: int, prose_width: int) -> tuple[tupl
         if not chunk.strip():
             continue
         rendered = _markdown_rows(chunk, chunk_width)
-        # Rich opens some blocks (lists) with their own separator row; never add a second.
-        if rows and rows[-1] and rendered and rendered[0]:
+        if rows and rendered:
             rows.append(())
         rows.extend(rendered)
     return tuple(rows)
@@ -296,28 +267,44 @@ class NodePresentation:
     opened_by: ToolAnchor | None
 
 
+@dataclass(frozen=True, slots=True)
+class LatestAnswer:
+    """Where the latest answer to the owner starts, and who gave it."""
+
+    row: int
+    style: str
+    speaker: str
+
+
 # A message added to a running turn (`/steer` or a turn-only input).
 STEER_SPEAKER = "Steer"
 STEER_QUEUED = "Steer · queued"
 STEER_NOT_DELIVERED = "Steer · not delivered"
 
-_SHIPPED_SIDE_ROLES = {"advisor": "Advisor", "manager": "Manager", "visualizer": "Visualizer"}
+_SHIPPED_SIDE_ROLES = frozenset({"side", "advisor", "manager", "visualizer"})
 # Committed blocks that may split a live reply: the turn's own tool calls and inputs.
 _STREAM_SPLITTERS = frozenset({"tool", "user"})
 # Owner decisions on a proposal, plus the runtime settling one a newer proposal replaced.
-_OWNER_DECISIONS = frozenset({EventKind.EFFECT_APPROVED, EventKind.EFFECT_DENIED, EventKind.EFFECT_SUPERSEDED})
+_DECISION_ENDS = {
+    EventKind.EFFECT_APPROVED: EffectEnd.APPROVED, EventKind.EFFECT_DENIED: EffectEnd.DENIED,
+    EventKind.EFFECT_DEFERRED: EffectEnd.DEFERRED,
+}
+_OWNER_DECISIONS = frozenset(_DECISION_ENDS) | {EventKind.EFFECT_SUPERSEDED}
 # `effect.approval.refused` reasons; any other reason renders nothing.
 _APPROVAL_REFUSED = {"stale": "request changed", "superseded": "replaced by a newer request"}
 
 
+def side_agent_name(role: str) -> str:
+    """The name a side agent's work and answers carry in the terminal."""
+    return _actor(role, None)[1]
+
+
 def _actor(role, node: NodePresentation | None):
     normalized = role.casefold() if isinstance(role, str) else ""
-    if normalized == "side":
-        return "side", "Side agent"
     if normalized in {"", "core"}:
         return "core", "Agent"
     if normalized in _SHIPPED_SIDE_ROLES:
-        return "side", _SHIPPED_SIDE_ROLES[normalized]
+        return "side", AGENT_NAMES[normalized]
     if node is not None and node.node_class == "side":
         return "side", f"Side agent · {role}"
     if normalized == "swarm-dispatch":
@@ -349,6 +336,9 @@ class ConversationProjection:
         self._next_message_index = {}
         # Side turns that already steered: their later replies are recaps (SYN-6706).
         self._side_recaps = SideRecapTracker()
+        # Which Codex turn an Advisor notice is about, in a session bound to a Codex thread (SUB-235).
+        self._turn_notes = TurnNotes()
+        self._side_failures = SideFailures()
         self.tool_indices = {}
         self._tool_keys = {}
         self.tool_rows = {}
@@ -357,12 +347,16 @@ class ConversationProjection:
         # Streaming state per live block, carried between frames (SYN-6443).
         self._live_markdown: dict[tuple[int, str, str], LiveMarkdown] = {}
         self.tool_links = {}
+        self._command_streams: dict[str, str] = {}  # a command's metric stream and its effect
+        self._command_exits: dict[str, int] = {}
         self.tools_by_block = {}
         self.tool_files = {}
         self.protected_tools = set()
         self._work_start = {}
         self._pending_work = {}
         self._work_times = {}
+        # Core's last turn when it failed: its calls stay in view, for no answer tells of them.
+        self._failed_turn: str | None = None
         # qsa23 05B: Core's turn ended on its delegation. The `Waiting on …` row's block until the
         # wake turn starts, then that block is the wake turn's `Subagent results ›` heading.
         self._waiting_block: int | None = None
@@ -382,18 +376,24 @@ class ConversationProjection:
         self._effect_by_block: dict[int, str] = {}
         # Block of each Core turn's first reply: a turn whose calls left no tool row counts there.
         self._reply_blocks: dict[int, str] = {}
+        self._panel_rows = PanelRows()
+        # Sequences of the messages a side agent answered the owner's own question with.
+        self._side_answers: set[int] = set()
         # Workspace files a Core answer links to: a prompt that carries one never folds it away.
         self._cited_files: set[str] = set()
         # Tool call → its proposal effect, and the effects/tool rows the runtime replaced (qha31).
         self._tool_effects: dict[tuple, str] = {}
+        self._waits = OwnerWaits()
         self._superseded_effects: set[str] = set()
         # Effects whose extension access the owner revoked before they ran (`effect.invalidated`, qha43).
         self._revoked_effects: set[str] = set()
         # Revoked effects something still tried to apply: only these show `Read refused`.
         self._refused_effects: set[str] = set()
         self._replaced_tools: set[int] = set()
+        self._retries = ToolRetries()
         self._effect_turns: dict[str, str] = {}
         self._auto_completed_effects: set[str] = set()
+        self._effect_words = EffectWords()
         self.effect_decisions: dict[str, approvals.Decision] = {}
         self._approval_sources: dict[int, str] = {}
         # The cause of the newest wake of Core, until the turn it starts is reserved.
@@ -403,9 +403,13 @@ class ConversationProjection:
         self._core_wake_sender: str | None = None
         # Steer input id → its block, while the steer waits for delivery.
         self._steer_blocks: dict[str, int] = {}
+        # Steer input id → "You → audit", for a message into a subagent's running turn.
+        self._agent_steers: dict[str, str] = {}
         self._approval_notice_turns: dict[str, str] = {}
         self._approval_notices: dict[str, list[int]] = {}
-        self._active_approval: str | None = None
+        self._carded: frozenset[str] = frozenset()  # The proposals whose cards are on screen.
+        # Effects whose turn ended with the owner's decision still open.
+        self._open_after_turn: set[str] = set()
         self.slash_steers = set()
         # Input id -> its text, held until a terminal disposition, so a withdrawal shows it.
         self.input_texts: dict[str, str] = {}
@@ -429,6 +433,16 @@ class ConversationProjection:
         if isinstance(text, str) and text.strip():
             self.blocks.append((style, speaker, [text]))
 
+    def _add_once(self, style: str, speaker: str, text: str) -> None:
+        """A row that would only repeat the one above it is left out."""
+        if self.blocks[-1:] != [(style, speaker, [text])]:
+            self._add(style, speaker, text)
+
+    def _add_failure(self, what: str, code: object) -> None:
+        """`Approval refused · too many open approvals`; WHAT alone for a code without words."""
+        why = known_refusal(code) if isinstance(code, str) else None
+        self._add("error", what if why else "", why or what)
+
     def _set_effect(self, effect: str | None, style: str, speaker: str, text: object) -> None:
         if not isinstance(text, str) or not text.strip():
             return
@@ -441,6 +455,22 @@ class ConversationProjection:
         if isinstance(effect, str) and effect:
             self.effect_indices[effect] = block
             self._effect_by_block[block] = effect
+
+    def _automation_call(self, turn: str | None) -> str | None:
+        """What TURN's newest automation call that is still open asked for: `deploy`."""
+        for (owner, _), block in reversed(self.tool_indices.items()):
+            _, tool, _ = self.tools_by_block[block]
+            if owner == turn and tool["target"] == "temper_automation" and tool["state"] in (RUNNING, WAITING):
+                return tool.get("subject")
+        return None
+
+    def running_words(self, turn: str) -> str:
+        """What TURN's newest running call does, as its row says it; "" when none runs."""
+        for (owner, _), block in reversed(self.tool_indices.items()):
+            _, tool, _ = self.tools_by_block[block]
+            if owner == turn and tool["state"] == RUNNING:
+                return running_words(tool)
+        return ""
 
     def _extension_read_label(self, effect: object) -> str | None:
         """`invoice-reconcile · read · invoices.csv` for a known extension read, never its
@@ -474,6 +504,17 @@ class ConversationProjection:
         if block is not None:
             self._effect_by_block.pop(block, None)
 
+    def _show_open_decisions(self, turn: str) -> None:
+        """TURN ended with cards still undecided: each says so under the reply, where its decision
+        then settles, so the final reply never reads as if nothing were left to decide (07B)."""
+        for effect, block in tuple(self.effect_indices.items()):
+            if self._effect_turns.get(effect) != turn or self.blocks[block][0] != "approval":
+                continue
+            target = self.blocks[block][2][0]
+            self._release_effect_row(effect)
+            self._open_after_turn.add(effect)
+            self._set_effect(effect, "approval", "Decision pending", target)
+
     def _release_effect_row(self, effect: str, *, preserve_decision: bool = False) -> None:
         block = self.effect_indices.pop(effect, None)
         if block is None:
@@ -489,19 +530,28 @@ class ConversationProjection:
             self.blocks[block] = (style, speaker, parts)
             self._dirty = min(self._dirty, block)
 
+    def _mark_stale(self, note: TurnNote) -> None:
+        """A newer Codex turn is under review: the row of a note about an earlier one says so."""
+        if (block := self._sequence_blocks.get(note.sequence)) is not None:
+            style, speaker, parts = self.blocks[block]
+            self.blocks[block] = (style, f"{speaker.removesuffix(f' · {STALE}')} · {STALE}", parts)
+            self._dirty = min(self._dirty, block)
+
     def _actor_for(self, role):
         return _actor(role, self.nodes.get(role))
 
-    def _address_input(self, input_id: object, role: object) -> None:
-        """Name the agent a "You" block went to when a side or subagent turn answers it."""
+    def _address_input(self, input_id: object, role: object, sequence: int) -> None:
+        """Name the agent a "You" block went to when a side or subagent turn answers it, above that turn."""
         if not isinstance(input_id, str) or (index := self._input_blocks.pop(input_id, None)) is None:
             return
         style, name = self._actor_for(role)
         block_style, speaker, parts = self.blocks[index]
-        if style == "core" or block_style != "user":
+        if block_style != "user":
             return
-        self.blocks[index] = (block_style, f"{speaker} → {name}", parts)
-        self._dirty = min(self._dirty, index)
+        if style != "core":
+            self.blocks[index] = (block_style, f"{speaker} → {name}", parts)
+            self._dirty = min(self._dirty, index)
+        self._place_prompt_at_its_turn(index, sequence)
 
     @staticmethod
     def _approval_notice_result(decision: approvals.Decision) -> str:
@@ -541,22 +591,29 @@ class ConversationProjection:
             now = None
         if event.kind == EventKind.TURN_RESERVED:
             self._work_start[turn] = now
+            if event["payload"].get("role") == "core":
+                self._failed_turn = None
         if isinstance(event.transcript, ToolStarted):
             self._work_start.setdefault(turn, now)
             self._pending_work.setdefault(turn, []).append((turn, event.transcript.tool_id))
         elif isinstance(event.transcript, (MessageCompleted, TurnFinished)):
-            start = self._work_start.pop(turn, None)
+            # Core may write between two calls: the turn's one summary counts from the turn's start, not from that text.
+            ended = isinstance(event.transcript, TurnFinished)
+            start = self._work_start.pop(turn, None) if ended else self._work_start.get(turn)
             elapsed = max(0, int(now - start)) if now is not None and start is not None else None
             calls = self._pending_work.pop(turn, ())
             for key in calls:
                 self._work_times[key] = elapsed
-            if (heading := self._wake_headings.get(turn)) is not None and heading[1] is None and elapsed is not None:
-                # The wake turn's own time; its tool calls (if any) keep their `Worked for` row under it.
+            if elapsed is not None and (heading := self._wake_headings.get(turn)) is not None:
                 self._wake_headings[turn] = heading[0], elapsed
-                if not calls:
+                words = _WAKE_MARKERS["delegation.settled"]
+                if elapsed and not any(key[0] == turn for key in self._work_times):
+                    # Without a tool call no `Worked for` row follows, so the heading has the wake turn's time;
+                    # a time below one second says nothing.
                     duration = f"{elapsed // 60}m" if elapsed >= 60 else f"{elapsed}s"
-                    self.blocks[heading[0]] = ("muted", "", [f"{_WAKE_MARKERS['delegation.settled'].removesuffix(' ›')} · {duration} ›"])
-                    self._dirty = min(self._dirty, heading[0])
+                    words = f"{words.removesuffix(' ›')} · {duration} ›"
+                self.blocks[heading[0]] = ("muted", "", [words])
+                self._dirty = min(self._dirty, heading[0])
         if added := len(self.blocks) - before:
             self._sequence_blocks.setdefault(sequence, before)
             self._block_sequences.extend([sequence] * added)
@@ -592,39 +649,58 @@ class ConversationProjection:
         """Move the newest block to `key`'s place among the blocks committed since."""
         last = len(self.blocks) - 1
         self._block_keys[last] = key
-        position = bisect_right(self._block_keys, key, 0, last)
-        if position == last:
+        self._move_block(last, bisect_right(self._block_keys, key, 0, last))
+
+    def _place_prompt_at_its_turn(self, index: int, sequence: int) -> None:
+        """A prompt that waited in the queue reads above its own answer, not above the one it waited for."""
+        last = len(self._block_keys) - 1
+        if index < last:
+            self._block_keys[index] = committed_key(sequence)
+            self._move_block(index, last)
+
+    def _move_block(self, source: int, position: int) -> None:
+        if position == source:
             return
         for items in (self.blocks, self._block_sequences, self._block_keys):
-            items.insert(position, items.pop())
+            items.insert(position, items.pop(source))
 
         def moved(index: int) -> int:
-            if index == last:
+            if index == source:
                 return position
-            return index + 1 if index >= position else index
+            if source < index <= position:
+                return index - 1
+            return index + 1 if position <= index < source else index
 
         self.tool_indices = {tool: moved(block) for tool, block in self.tool_indices.items()}
         self._tool_keys = {moved(block): tool for block, tool in self._tool_keys.items()}
         self.effect_indices = {effect: moved(block) for effect, block in self.effect_indices.items()}
         self._effect_by_block = {moved(block): effect for block, effect in self._effect_by_block.items()}
         self._reply_blocks = {moved(block): turn for block, turn in self._reply_blocks.items()}
+        self._panel_rows.blocks = {key: moved(block) for key, block in self._panel_rows.blocks.items()}
         self._replaced_tools = {moved(block) for block in self._replaced_tools}
         self._sequence_blocks = {seq: moved(block) for seq, block in self._sequence_blocks.items()}
         self._steer_blocks = {key: moved(block) for key, block in self._steer_blocks.items()}
+        self._input_blocks = {key: moved(block) for key, block in self._input_blocks.items()}
+        self._wake_headings = {turn: (moved(block), seconds) for turn, (block, seconds) in self._wake_headings.items()}
+        if self._waiting_block is not None:
+            self._waiting_block = moved(self._waiting_block)
         self.tools_by_block = {moved(block): tool for block, tool in self.tools_by_block.items()}
         self.tool_links = {moved(block): link for block, link in self.tool_links.items()}
         self.tool_files = {moved(block): paths for block, paths in self.tool_files.items()}
         self._rendered = {moved(block): rendered for block, rendered in self._rendered.items()}
         self.protected_tools = {moved(block) for block in self.protected_tools}
-        self._dirty = min(self._dirty, position)
+        self._dirty = min(self._dirty, source, position)
 
     def _observe(self, event: RenderEvent) -> None:
         kind = event.kind
         data = event["payload"]
+        for note in self._turn_notes.observe(event):
+            self._mark_stale(note)
         identity = event.get("turn") or data.get("id")
         turn = self.turns.get(identity)
         role = data.get("role") or (turn.role if turn is not None else event.get("actor"))
         denied_preview = self._denied_file_previews.observe(event)
+        self._effect_words.observe(event.wire, self._automation_call(event.turn) if kind == EventKind.EFFECT_PROPOSED else None)
         job = job_notice(event) if kind == EventKind.SOURCE_FACT else None
         activity = self._owner_activity.observe(event, job)
         if activity is not None:
@@ -659,7 +735,8 @@ class ConversationProjection:
         elif event.transcript is not None:
             self._observe_transcript(event)
         elif kind == EventKind.WIRE_REFUSED:
-            self._add("error", "wire_refused", data["label"])
+            # The label names the fault by code and the field: `/event` shows it.
+            self._add("error", "Unreadable event", f"#{event.sequence}")
         elif kind == EventKind.NODE_OPENED:
             node = data["node"]
             opened_by = None
@@ -683,7 +760,7 @@ class ConversationProjection:
                 cause.get("kind") == "input",
             )
             owner_prompt = cause.get("kind") == "input" and cause.get("id") in self._input_blocks
-            self._address_input(cause.get("id") if cause.get("kind") == "input" else None, role)
+            self._address_input(cause.get("id") if cause.get("kind") == "input" else None, role, event["seq"])
             if self._actor_for(role)[0] == "core":
                 wake, self._core_wake = self._core_wake, None
                 sender, self._core_wake_sender = self._core_wake_sender, None
@@ -747,9 +824,7 @@ class ConversationProjection:
         ):
             self._add("user", STEER_SPEAKER, data.get("summary"))
         elif kind == EventKind.INPUT_RECEIVED:
-            change = event.get("history_change")
-            block = change["upsert"] if change and change["upsert"] else data
-            text = input_text(block["parts"])
+            text = received_text(event)
             if isinstance(input_id := data.get("id"), str):
                 self.input_texts[input_id] = text
             steer = data.get("delivery") == "turn_only"
@@ -759,7 +834,17 @@ class ConversationProjection:
                 self._input_blocks[input_id] = len(self.blocks)
                 if steer:
                     self._steer_blocks[input_id] = len(self.blocks)
-            self._add("user", STEER_QUEUED if steer else "You", text)
+            speaker = STEER_QUEUED if steer else "You"
+            if steer and isinstance(input_id, str) and self._actor_for(data.get("target"))[0] != "core":
+                self._agent_steers[input_id] = f"You → {data['target']}"
+                speaker = f"{self._agent_steers[input_id]} · {MESSAGE_LABELS[OwnerSteerStatus.PENDING]}"
+            self._add("user", speaker, text)
+        elif kind in INPUT_TERMINAL_KINDS and (addressed := self._agent_steers.pop(data.get("id"), None)) is not None:
+            self.input_texts.pop(data["id"], None)
+            block, record = self._steer_blocks.pop(data["id"]), owner_steer_record(event)
+            status = record.status if record is not None else OwnerSteerStatus.UNKNOWN
+            read = status is OwnerSteerStatus.DELIVERED
+            self._relabel(block, addressed if read else f"{addressed} · {MESSAGE_LABELS[status]}")
         elif kind in INPUT_TERMINAL_KINDS:
             preview = self.input_texts.pop(data.get("id"), None)
             steer_id = data.get("id")
@@ -785,16 +870,19 @@ class ConversationProjection:
             EventKind.USER_STEER,
         }:
             if kind == EventKind.TERMINAL_COMMAND and data.get("summary", "").startswith(
-                "/steer "
+                ("/steer ", "/ask ")
             ):
                 self.slash_steers.add(data.get("operation"))
             self._add("user", "You", data.get("summary"))
         elif kind == EventKind.SIDE_RECOMMENDATION and not self.core_only:
-            self._add("side", "Side agent", data.get("summary"))
-        elif kind == EventKind.AGENT_UI_CHANGED and (event.get("actor_ref") or {}).get("kind") == "agent":
-            if data["action"] == "notice":
+            self._add("side", AGENT_NAMES["side"], data.get("summary"))
+        elif kind == EventKind.AGENT_UI_CHANGED:
+            if (change := panel_change(data)) is not None:
+                self._show_panels(change, event.turn)
+            by_agent = (event.get("actor_ref") or {}).get("kind") == "agent"
+            if by_agent and data["action"] == "notice":
                 self._add("status", "Agent notice", data["text"])
-            elif data["action"] == "checklist":
+            elif by_agent and data["action"] == "checklist":
                 self.checklists[event.turn] = tuple(TaskPhase(item["state"]) for item in data["items"])
         elif kind == EventKind.SOURCE_FACT and job is not None and data.get("plugin") != "jobs":
             source = (data["plugin"], job.identity)
@@ -810,8 +898,10 @@ class ConversationProjection:
             text = data["text"]
             committed_at = event.get("at")
             if isinstance(committed_at, str) and committed_at.endswith("Z"):
-                stamp = datetime.fromisoformat(committed_at).astimezone(timezone.utc).strftime("%H:%M:%S UTC")
-                label = f"{label} · {stamp}"
+                # The same clock as every other row and list on this screen.
+                label = f"{label} · {approvals.local_clock(committed_at)}"
+            if (note := self._turn_notes.of(event["seq"])) is not None:
+                label = f"{label} · {note.words(stale=self._turn_notes.stale(note))}"
             if data["from"] == "manager" and (effect := self._approval_notice_turns.get(identity)) is not None:
                 if (decision := self.effect_decisions.get(effect)) is not None:
                     text = self._approval_notice_result(decision)
@@ -830,9 +920,11 @@ class ConversationProjection:
             trigger = data["trigger"]
             if trigger.get("signal"):
                 cause = trigger["signal"]["kind"]
-                if data["role"] == "manager" and cause == "tool.approval_pending":
-                    if (effect := self._approval_sources.get(trigger["signal"]["seq"])) is not None:
-                        self._approval_sources[event["seq"]] = effect
+                if (
+                    data["role"] == "manager" and cause == "tool.approval_pending"
+                    and (effect := self._approval_sources.get(trigger["signal"]["seq"])) is not None
+                ):
+                    self._approval_sources[event["seq"]] = effect
             elif trigger.get("monitor"):
                 cause = f"monitor {trigger['monitor']['monitor']['id']}"
             else:
@@ -846,7 +938,7 @@ class ConversationProjection:
                 # The native scheduler's recurring cadence is operational trace data.
                 if data["key"] == "cadence" and "deadline" in trigger:
                     return
-                self._add("status", "", f"{self._actor_for(data['role'])[1]} woken · {cause}")
+                self._add("status", "", f"{self._actor_for(data['role'])[1]} woken · {cause if trigger.get('monitor') else event_words(cause)}")
         elif kind == EventKind.MONITOR_FIRED and not self.core_only:
             owner = self._actor_for(data["owner"])[1]
             evidence = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
@@ -857,34 +949,27 @@ class ConversationProjection:
             who = by.get("name") or by["kind"]
             self._add("status", "", f"Agent profile v{data['version']} applied · {data['change']['op']} by {who}")
         elif kind == EventKind.APPROVAL_GRANT_SET:
-            what = data.get("tool") if data.get("rule") == "tool" else "everything"
-            self._add("error", "Auto-approve", f"Approving {what} for this session · /approvals stop")
+            grant = standing_approvals.read_grant(data, "approval.grant.set", seq=event["seq"])
+            self._add("error", "Auto-approve", standing_approvals.set_line(grant))
         elif kind == EventKind.APPROVAL_GRANT_CLEARED:
-            why = "runtime restarted" if data.get("reason") == "restart" else "stopped"
-            self._add("status", "Auto-approve", f"Off · {why} · cards wait for you again")
+            self._add("status", "Auto-approve", standing_approvals.cleared_line(data["reason"]))
         elif kind == EventKind.PROVIDER_PAUSED:
-            self._add("error", "Provider paused", f"{data['provider']} · {data['reason']} — turns waiting")
+            self._add("error", "Provider paused", " · ".join((data["provider"], refusal_words(data["reason"]), "turns wait", "/resume")))
         elif kind == EventKind.PROVIDER_RESUMED:
-            self._add("status", "Provider resumed", f"{data['provider']} · {data['reason']}")
-        elif kind == EventKind.ADVISOR_REVIEW_FINISHED and data["message_seq"] is not None:
-            self._add("status", "Advisor", f"Queued for Core · message #{data['message_seq']}")
+            self._add("status", "Provider resumed", " · ".join((data["provider"], refusal_words(data["reason"]))))
+        elif kind == EventKind.ADVISOR_REVIEW_FINISHED:
+            for row in review_rows(data):
+                self._add(*row)
         elif kind == EventKind.ADVISOR_REVIEW_INCOMPLETE:
-            self._add("error", "Advisor", f"Review incomplete · {data['review_id']}")
+            self._add("error", "Advisor", "Review incomplete")
         elif kind == EventKind.ADVISOR_HANDOFF_INCLUDED:
-            self._add("status", "Advisor", f"Included in Core’s request #{data['request_seq']}")
+            self._add_once("status", "Advisor", "Included in Core’s request")
         elif kind == EventKind.ADVISOR_HANDOFF_RESOLVED:
-            disposition = data["disposition"].replace("_", " ").capitalize()
-            self._add("status", "Core", f"{disposition} · message #{data['message_seq']}")
+            self._add("status", "Core", data["disposition"].replace("_", " ").capitalize())
         elif kind == EventKind.ADVISOR_DECISION_ADVANCED:
-            self._add("status", "Core", f"Advance recorded · {data['decision_id']}")
+            self._add("status", "Core", "Advance recorded")
         elif kind == EventKind.ADVISOR_DECISION_BLOCKED:
-            reason = data["reason"]
-            text = {
-                "deadline_expired": "Review expired",
-                "evidence_stale": "Review evidence stale",
-                "advisor_abstained": "Advance pending · Advisor abstained",
-            }.get(reason, f"Advance pending · {reason.replace('_', ' ').capitalize()}")
-            self._add("status", "Core", text)
+            self._add("status", "Core", ADVANCE_BLOCKED_WORDS.get(data["reason"], "Advance pending"))
         elif kind == EventKind.AGENT_MESSAGE:
             if isinstance(sender_role := data.get("from"), str) and len(self._message_senders) < 512:
                 self._message_senders[event["seq"]] = sender_role
@@ -898,14 +983,14 @@ class ConversationProjection:
             if style == "side" and (not self.core_only or addressed_to_you or addressed_to_core):
                 destination = "You" if addressed_to_you else self._actor_for(recipient)[1]
                 summary = data.get("summary")
-                self._add(style, f"{sender}{_TO_CORE if addressed_to_core else f' → {destination}'}",
-                          plain_side_message(side_message_words(summary), self._owner_activity.job_names)
+                self._add(style, f"{sender}{_TO_CORE if addressed_to_core else f' → {destination}'}{stale_mark(data)}",
+                          plain_side_message(side_message_words(advice_text(data)), self._owner_activity.job_names)
                           if isinstance(summary, str) else summary)
         elif self.core_only and kind in {
             EventKind.CORE_NOTIFICATION_REQUESTED, EventKind.NOTIFICATION_REQUESTED,
             EventKind.CORE_USER_NOTIFIED,
         }:
-            self._add("side", "Side agent → You", data.get("summary"))
+            self._add("side", f"{AGENT_NAMES['side']} → You", data.get("summary"))
         elif kind == EventKind.CONFIG_CHANGED and data["field"] == "model" and not self.core_only:
             scope, model = data["scope"], data["to"]
             self._add(
@@ -922,10 +1007,10 @@ class ConversationProjection:
             if kind == EventKind.EFFECT_PROPOSED:
                 self._add("user", "You", data.get("summary"))
             elif self._show_turn(identity, role):
-                self._add("error", "Edit rejected", data.get("fault"))
+                self._add("error", "Edit rejected", failed_line("", str(data.get("fault") or "")))
         elif kind == EventKind.EFFECT_PROPOSED:
             effect = data.get("effect")
-            target = approvals.effect_target_label(data.get("target"))
+            target = self._effect_words.request(effect) or approvals.effect_target_label(data.get("target"))
             if effect:
                 self._auto_completed_effects.discard(effect)
                 if target:
@@ -934,20 +1019,22 @@ class ConversationProjection:
                     self._effect_turns[effect] = event.turn
                 if target:
                     self._mark_replaced(effect, target)
-            self._set_effect(effect, "approval", "Approval required", target or effect)
+            self._set_effect(effect, "approval", NEEDS_YOU, target or effect)
         elif kind == EventKind.EFFECT_APPROVAL_REFUSED:
             # An approve that reached a proposal no longer current (07B): one notice row.
             target = approvals.effect_target_label(self.effect_targets.get(data.get("proposal") or "", ""))
-            reason = _APPROVAL_REFUSED.get(str(data.get("reason")))
-            if reason and target:
-                self._add("status", "Approval refused", f"{target} · {reason}")
+            words = _APPROVAL_REFUSED.get(str(data.get("reason")))
+            if words and target:
+                self._add("status", "Approval refused", f"{target} · {words}")
         elif kind in _OWNER_DECISIONS or (
             kind in approvals.DECISION_EVENT_KINDS and self._show_turn(identity, role)
         ):
             decision = approvals.decision(event, self.effect_targets)
             effect = data.get("effect") if kind in _OWNER_DECISIONS else None
+            if (automation := self._effect_words.automation(effect)) is not None:
+                decision = replace(decision, actor=automation)
             path = (
-                self._extension_read_label(effect)
+                self._extension_read_label(effect) or self._effect_words.request(effect)
                 or approvals.effect_target_label(decision.path) or decision.path
             )
             if effect:
@@ -960,94 +1047,66 @@ class ConversationProjection:
                 self._settle_approval_notices(decision)
             if denied_preview is not None and effect:
                 self._release_effect_row(effect, preserve_decision=True)
-                detail = denied_preview.summary(decision, path)
-            elif kind == EventKind.EFFECT_SUPERSEDED:
+            if effect and kind != EventKind.EFFECT_SUPERSEDED:
+                self._set_effect(effect, "muted" if decision.told else "status", "", self._effect_words.line(
+                    effect, _DECISION_ENDS[kind], path, data,
+                    self._plugin_reads.context(effect)))
+            else:
                 # The runtime's fact wins over the client's own inference: one `Replaced · <file>` row.
-                detail = path
-            else:
-                detail = decision.detail()
-                if path != decision.path and decision.path:
-                    detail = detail.replace(decision.path, path, 1)
-            decision_style = "muted" if decision.auto_approved else "status"
-            self._set_effect(effect, decision_style, decision.verdict, detail)
-        elif kind in {
-            EventKind.EFFECT_SUCCEEDED,
-            EventKind.EFFECT_REFUSED,
-            EventKind.EFFECT_IN_DOUBT,
-            EventKind.EFFECT_RECONCILED,
-        }:
-            effect = data.get("effect")
-            status = {
-                EventKind.EFFECT_SUCCEEDED: "Effect completed",
-                EventKind.EFFECT_REFUSED: "Effect refused",
-                EventKind.EFFECT_IN_DOUBT: "Effect unresolved",
-                EventKind.EFFECT_RECONCILED: {
-                    "succeeded": "Effect completed",
-                    "refused": "Effect refused",
-                    "definitely_absent": "Approved",
-                }.get(data.get("result"), "Effect unresolved"),
-            }[kind]
-            target = approvals.effect_target_label(self.effect_targets.get(effect, effect))
-            decision = self.effect_decisions.get(effect) if effect else None
-            if effect and event.turn:
+                detail = path if kind == EventKind.EFFECT_SUPERSEDED else decision.detail().replace(decision.path, path, 1)
+                self._set_effect(effect, "muted" if decision.auto_approved else "status", decision.verdict, detail)
+        elif (end := EffectEnd.of(kind, data)) is not None and isinstance(effect := data.get("effect"), str):
+            decision = self.effect_decisions.get(effect)
+            approved = decision is not None and decision.verdict == "Approved"
+            if event.turn:
                 self._effect_turns.setdefault(effect, event.turn)
-            if status == "Effect completed" and decision is not None and decision.verdict == "Approved":
-                approved = " ".join(filter(None, ("approved", decision.by())))
-                subject = f"{target} · {approved}" if target else approved
-            elif status == "Approved" and decision is not None:
-                subject = decision.detail()
+            if approved and end is EffectEnd.DONE:
+                self._auto_completed_effects.add(effect)
             else:
-                subject = target
-            if status == "Effect refused" and not data.get("refusal") and data.get("detail") == "target_already_exists":
-                subject = f"{subject} · File already exists" if subject else "File already exists"
-            if status == "Effect completed":
-                effect_style = "muted"
-                if effect and decision is not None and decision.verdict == "Approved":
-                    self._auto_completed_effects.add(effect)
-                elif effect:
-                    self._auto_completed_effects.discard(effect)
-            else:
-                effect_style = "status"
-                if effect:
-                    self._auto_completed_effects.discard(effect)
-            if status == "Effect refused" and effect and decision is not None and decision.verdict == "Approved":
+                self._auto_completed_effects.discard(effect)
+            if approved and end is EffectEnd.NOT_DONE:
                 # The owner's approval stays on record above the refusal (qfv43: it vanished).
                 self._keep_effect_row(effect)
-            self._set_effect(effect, effect_style, status, _with_refusal(subject, data.get("refusal")))
-        elif (
-            kind == EventKind.SIDE_INTERVENTION_UNRESOLVED
-            and not self.core_only
-            and self._show_turn(identity, role)
-        ):
-            reason = data.get("reason") or data.get("outcome")
-            self._add("error", "Side agent intervention unresolved", reason)
+            self._set_effect(effect, "muted" if end is EffectEnd.DONE else "status", "", self._effect_words.line(
+                effect, end, self.effect_targets.get(effect), data, self._plugin_reads.context(effect)))
+        elif kind == EventKind.SIDE_INTERVENTION_UNRESOLVED:
+            self._add_failure("Advisor recommendation not delivered", data.get("reason") or data.get("outcome"))
         elif kind == EventKind.ADVICE_COMPLETED:
             # A failed advice job is a side agent's advice that never reached Core or the
             # user (SYN-6469): always visible, with its typed reason. Done jobs stay silent.
-            if (data.get("state") == ADVICE_JOB_FAILED and data.get("reason") not in {ADVICE_CANCEL_REQUESTED, "advisor_review_incomplete"}
-                    and not self.core_only):
-                self._add("error", "Side agent intervention unresolved", data.get("reason"))
-        elif kind == EventKind.AGENT_MESSAGE_REFUSED and not self.core_only:
-            self._add("error", "Agent message refused", data.get("reason") or data["refusal"]["code"])
+            # Journals from before the job's role: the turn it became has it, and one that never ran was a review.
+            ran = self.turns.get(data["job"])
+            if (row := job_row(data, *self._actor_for(data.get("role") or getattr(ran, "role", None) or "advisor"))):
+                self._add_once(*row)
+        elif kind == EventKind.AGENT_STALLED:
+            stall = Stall.decode(data)
+            self._add("agent-warning", f"◆ {self._actor_for(stall.role)[1]} stalled", stall.label)
+        elif kind == EventKind.ROW_SET_ASIDE:
+            self._add("error", *SetAside.decode(data).words)
+        elif kind == EventKind.AGENT_MESSAGE_REFUSED:
+            name = self._actor_for(data.get("from"))[1]
+            self._add_failure(f"{name} message refused", data.get("reason") or data["refusal"]["code"])
         elif kind == EventKind.DELEGATION_REFUSED:
             refusal = DelegationRefusal.from_event(data)
             if refusal is not None:
-                # The refused delegate call has no tool row (qfg23: "1 tool call" for two calls);
-                # this row is its own count, so the calls on screen add up.
-                self._add("status", "Subagent limit", " · ".join(("1 call refused", *refusal.labels())))
+                # The call's own row says that it was refused and why, and the list of agents what can start now.
+                # A call without a row is counted here, so the calls on screen add up (qfg23: "1 tool call" for two).
+                if not any(turn == event.turn and self.tools_by_block[block][1]["target"].endswith("delegate_subagents")
+                           for (turn, _), block in self.tool_indices.items()):
+                    self._add("status", "Subagent limit", " · ".join(("1 call refused", *refusal.labels())))
             elif not self.core_only or data.get("parent") == "core":
                 self._add("status", "Delegation declined", "Assignment unavailable")
         elif kind == EventKind.APPROVAL_REFUSED:
-            self._add("error", "Approval refused", data["refusal"]["code"])
+            self._add_failure("Approval refused", data["refusal"]["code"])
         elif kind == EventKind.TURN_STEER_REFUSED:
             if data["code"] == "active_turn_not_steerable" and data.get("requeued_as"):
                 self._add("status", "Message queued", "Core will read it on its next turn")
             else:
-                requeued = " · requeued as a message" if data.get("requeued_as") else ""
-                self._add("error", "Steer refused", data["code"] + requeued)
+                requeued = "requeued as a message" if data.get("requeued_as") else None
+                why = " · ".join(filter(None, (known_refusal(data["code"]), requeued)))
+                self._add("error", "Steer refused" if why else "", why or "Steer refused")
         elif kind == EventKind.UNKNOWN:
-            self._add("status", "Unknown event", event["kind"])
-
+            self._add("status", "Unknown event", f"#{event.sequence}")
 
     def _observe_transcript(self, event: RenderEvent) -> None:
         identity, payload = event.turn, event.transcript
@@ -1070,6 +1129,10 @@ class ConversationProjection:
             self._next_message_index.pop(identity, None)
             self._side_recaps.turn_boundary(role)
         if not self._show_turn(identity, role):
+            if isinstance(payload, TurnFinished) and self._actor_for(role)[0] == "side":
+                style, cause = failed_turn(event["payload"])
+                if self._side_failures.tell(role, event["payload"], payload.outcome, cause):
+                    self._add(style, self._actor_for(role)[1], cause)
             return
         match payload:
             case MessageCompleted():
@@ -1079,11 +1142,7 @@ class ConversationProjection:
                 # message indices restart at zero while journal sequence and IDs
                 # still distinguish its messages from the earlier response.
                 if payload.index not in (0, expected) or key in self.completed_messages:
-                    self._add(
-                        "error", "transcript_order_violation",
-                        f"Out-of-order completed message {payload.message_id} in turn {identity}"
-                        f" · #{event.sequence} index {payload.index}, expected {expected}",
-                    )
+                    self._add("error", "Message out of order", f"#{event.sequence}")
                     return
                 self._next_message_index[identity] = payload.index + 1
                 self.completed_messages.add(key)
@@ -1096,6 +1155,8 @@ class ConversationProjection:
                     return
                 before = len(self.blocks)
                 self._add(style, speaker, payload.text)
+                if style == "side" and turn is not None and turn.owner_input:
+                    self._side_answers.add(event.sequence)
                 if style == "core" and len(self.blocks) > before and identity not in self._reply_blocks.values():
                     self._reply_blocks[before] = identity
                 if style == "core" and (cited := cited_files(payload.text) - self._cited_files):
@@ -1115,11 +1176,7 @@ class ConversationProjection:
                     self._settle_tool_effect(block)
                 elif not payload.projected:
                     # With a projected row, the tool can start before the display page.
-                    self._add(
-                        "error", "transcript_order_violation",
-                        f"Tool {payload.tool_id} finished without a start in turn {identity}"
-                        f" · #{event.sequence}",
-                    )
+                    self._add("error", "Tool result out of order", f"#{event.sequence}")
             case FileChanged():
                 block = self.tool_indices.get((identity, payload.tool_id))
                 if block is not None:
@@ -1135,19 +1192,22 @@ class ConversationProjection:
                     done = sum(state is TaskPhase.DONE for state in items)
                     self._add("status", "Agent checklist", f"{done} of {len(items)} done")
                 speaker = self._actor_for(role)[1]
-                if reservation := event.get("cause"):
-                    speaker = f"{speaker} #{reservation}"
                 match payload.outcome:
+                    case TurnOutcome.COMPLETED:
+                        self._show_open_decisions(identity)
                     case TurnOutcome.CANCELLED:
                         data = event["payload"]
                         label = payload.cancelled_label
                         if data["outcome"].get("reason") == "budget" and data.get("fault"):
                             label = turn_failure_label(data)
                         self._add("status", speaker, label)
-                    case TurnOutcome.FAILED:
-                        self._add("error", speaker, turn_failure_label(event["payload"]))
+                    case TurnOutcome.FAILED | TurnOutcome.REFUSED:
+                        style, cause = failed_turn(event["payload"])
+                        self._add(style, speaker, cause)
+                        if role == "core":
+                            self._failed_turn = identity
                     case TurnOutcome.UNKNOWN:
-                        self._add("status", speaker, "Turn outcome · ?")
+                        self._add("status", speaker, "Ended")
 
     def _observe_tool_start(self, event: RenderEvent, start: ToolStarted, role) -> None:
         identity = event.turn
@@ -1171,6 +1231,10 @@ class ConversationProjection:
         replaced call names its file, and a call the runtime superseded never reads Denied (qha31)."""
         data = event["payload"]
         kind = event.wire.get("kind")
+        waited = self._waits.observe(kind, event.turn, data)
+        # A denied or put off call never runs: its row waits until the call ends.
+        if waited is not None and kind not in (EventKind.EFFECT_DENIED, EventKind.EFFECT_DEFERRED) and (block := self.tool_indices.get(waited)) is not None:
+            self._settle_tool_effect(block)
         if kind in ("tool.settled", "tool.approval_pending"):
             # `tool.approval_pending` links the call before a revoke can arrive (qha43).
             call, effect = data.get("call_id"), data.get("effect_id")
@@ -1180,6 +1244,17 @@ class ConversationProjection:
                     self._settle_tool_effect(block)
         elif kind == EventKind.EFFECT_REFUSED and isinstance(effect := data.get("effect"), str):
             self._refused_effects.add(effect)
+        elif kind == EventKind.EFFECT_PROPOSED and data.get("action") == "command_run" and isinstance(
+            operation := data.get("op_id"), str
+        ):
+            self._command_streams[f"command-{operation[:LIMITS.command_stream_prefix_chars]}"] = data["effect"]
+        elif kind == "glyph.event" and (effect := self._command_streams.get(data.get("source"))) is not None:
+            # A command that failed never reads like one that succeeded.
+            if (data.get("ids") or {}).get("name") == "exit_status" and (status := data["values"].get("last")):
+                self._command_exits[effect] = int(status)
+                for call, linked in self._tool_effects.items():
+                    if linked == effect and (block := self.tool_indices.get(call)) is not None:
+                        self._settle_tool_effect(block)
         elif kind in (EventKind.EFFECT_SUPERSEDED, approvals.EFFECT_INVALIDATED) and isinstance(
             effect := data.get("effect"), str
         ):
@@ -1187,7 +1262,7 @@ class ConversationProjection:
                 self._superseded_effects.add(effect)
             elif data.get("reason") == "grant_revoked":
                 self._revoked_effects.add(effect)
-                # A read revoked while it still awaited approval (qna43): its `Approval required` row
+                # A read revoked while it still awaited approval (qna43): its `Needs you` row
                 # closes; the call's Revoked row is the one row left for it.
                 block = self.effect_indices.get(effect)
                 if block is not None and self.blocks[block][0] == "approval":
@@ -1230,17 +1305,20 @@ class ConversationProjection:
         )
         if replaced:
             self._replaced_tools.add(block)
-        state = "replaced" if replaced and tool["state"] in {"declined", "running", "superseded"} else tool["state"]
-        if effect in self._revoked_effects and tool["state"] in {"running", "failed", "declined"}:
+        state = self._waits.state(self._tool_keys[block], tool["state"])
+        if replaced and state in {"declined", RUNNING, WAITING, "superseded"}:
+            state = "replaced"
+        if effect in self._revoked_effects and tool["state"] in {"failed", "declined", RUNNING, WAITING}:
             state = "revoked"  # stays Revoked when the refused execute finishes it (qha43)
         preview = () if state == "replaced" else tool["preview"]
         if state == "revoked" and effect not in self._refused_effects:
             # A revoke the runtime settled at once (no apply): the Revoked row says it all;
             # its `Refused (plugin_grant_revoked)` preview would repeat it (a4854cda3).
             preview = tuple(line for line in preview if not is_refusal(line, "plugin_grant_revoked"))
-        if subject != tool.get("subject") or state != tool["state"] or preview != tuple(tool["preview"]):
+        exit_code = self._command_exits.get(effect, tool["exit_code"])
+        if (subject, state, preview, exit_code) != (tool.get("subject"), tool["state"], tuple(tool["preview"]), tool["exit_code"]):
             self.tools_by_block[block] = identity, {**tool, "subject": subject or None, "state": state,
-                                                    "preview": preview}, sequence
+                                                    "preview": preview, "exit_code": exit_code}, sequence
             self._dirty = min(self._dirty, block)
 
     def _start_tool(self, identity, tool_id, target, sequence, subject=None):
@@ -1264,11 +1342,36 @@ class ConversationProjection:
         identity, tool, _ = self.tools_by_block[block]
         if finish.retained:
             self.protected_tools.add(block)
+        idle = not_needed(finish.preview)
         self.tools_by_block[block] = identity, {
-            "target": tool["target"], "subject": tool.get("subject"), "state": finish.outcome,
+            "target": tool["target"], "subject": tool.get("subject"), "state": NOT_NEEDED if idle else finish.outcome,
             "exit_code": finish.exit_code, "duration_ms": finish.duration_ms,
-            "preview": finish.preview, "omitted_lines": finish.omitted_lines,
+            "preview": () if idle else finish.preview, "omitted_lines": finish.omitted_lines,
         }, sequence
+        for call in self._retries.finished(identity, self._tool_keys[block][1], self.tools_by_block[block][1]):
+            refused = self.tool_indices[identity, call]
+            _, first, at = self.tools_by_block[refused]
+            self.tools_by_block[refused] = identity, first | {"state": RETRIED, "preview": (), "omitted_lines": 0}, at
+            self._dirty = min(self._dirty, refused)
+
+    def _show_panels(self, change: PanelChange, turn: str | None) -> None:
+        """Each panel that is there has one row; the row of a panel that is gone goes too."""
+        rows, key = self._panel_rows, change.written
+        shown = self.turns.get(turn)
+        if key is not None and rows.place(key, turn, core=shown is not None and shown.role == "core") is Place.HERE:
+            if (earlier := rows.blocks.get(key)) is not None:
+                self.blocks[earlier] = ("muted", "", [])
+                self._tool_keys.pop(earlier, None)
+                self._dirty = min(self._dirty, earlier)
+            block = rows.blocks[key] = len(self.blocks)
+            self._tool_keys[block] = key
+            self.blocks.append(("muted", "Panel", []))
+        for panel, block in rows.blocks.items():
+            title = change.titles.get(panel)
+            parts = [] if title is None else [f"{title} ›"]
+            if self.blocks[block][2] != parts:
+                self.blocks[block] = ("muted", "Panel", parts)
+                self._dirty = min(self._dirty, block)
 
     def _live_rows(self, live_transcript, width):
         pending = {}
@@ -1346,7 +1449,7 @@ class ConversationProjection:
     def rows(
         self, width: int, rewrap_limit: int | None = None, *, live_transcript=None,
         activity_groups=(), rewrap_from: int | None = None, viewport_rows: int | None = None,
-        active_approval: str | None = None, consolidate_tools: bool = False,
+        carded: frozenset[str] = frozenset(), consolidate_tools: bool = False,
         expanded_auto_groups: frozenset[str] = frozenset(),
     ):
         """Styled rows for every visible block, reusing rows of unchanged blocks.
@@ -1365,11 +1468,11 @@ class ConversationProjection:
         """
         screen = viewport_rows or _VIEWPORT_ROWS
         width = max(1, width)
-        if active_approval != self._active_approval:
-            for effect in (self._active_approval, active_approval):
-                if effect is not None and (block_index := self.effect_indices.get(effect)) is not None:
+        if carded != self._carded:
+            for effect in carded ^ self._carded:
+                if (block_index := self.effect_indices.get(effect)) is not None:
                     self._dirty = min(self._dirty, block_index)
-            self._active_approval = active_approval
+            self._carded = carded
         frame = self._frame
         groups = tuple(activity_groups)
         overlays = self._live_rows(live_transcript, width)
@@ -1480,7 +1583,7 @@ class ConversationProjection:
             projected, self.block_rows, self.tool_rows, self.activity_group_rows = grouped_frame(
                 frame, groups, width, work_times=self._work_times, replying=replying,
                 consolidate_tools=consolidate_tools, turn_calls=self._call_paths,
-                expanded_auto_groups=expanded_auto_groups,
+                expanded_auto_groups=expanded_auto_groups, unfolded=self._failed_turn,
             )
             self._overlay = projected
             return projected
@@ -1532,14 +1635,11 @@ class ConversationProjection:
                 if link := self.tool_links.get(index):
                     anchor, kind, parent = link
                     _, tool, _ = self.tools_by_block[index]
-                    success = (
-                        tool["state"] == ToolOutcome.COMPLETED and tool["exit_code"] in (None, 0)
-                        and index not in self.tool_files and index not in self.protected_tools
-                    )
                     settled = (
-                        tool["state"] == ToolOutcome.COMPLETED and tool["exit_code"] in (None, 0)
+                        tool["state"] in (ToolOutcome.COMPLETED, RETRIED, NOT_NEEDED) and tool["exit_code"] in (None, 0)
                         and index not in self.protected_tools
                     )
+                    success = settled and index not in self.tool_files
                     frame.set_tool(index, ToolRows(
                         anchor, parent, kind, success, content_start, len(rows),
                         settled=settled, target=tool["target"],
@@ -1576,15 +1676,19 @@ class ConversationProjection:
                                if tool.anchor != anchor))
         return (key,)
 
-    def latest_answer_row(self) -> int | None:
-        """Find the final Core block, skipping earlier progress before a child completed."""
+    def latest_answer(self) -> LatestAnswer | None:
+        """The final Core block, or the side agent's block that answers the owner's latest question.
+
+        Skips earlier progress before a child completed; a side agent's unasked note is no answer.
+        """
         for index in range(len(self.blocks) - 1, -1, -1):
-            style = self.blocks[index][0]
+            style, speaker, _ = self.blocks[index]
+            sequence = self._block_sequences[index]
             if style == "user":
                 break
-            if style == "core":
-                span = self.block_rows.get(self._block_sequences[index])
-                return span[0] if span else None
+            if style == "core" or (style == "side" and sequence in self._side_answers):
+                span = self.block_rows.get(sequence)
+                return LatestAnswer(span[0], style, speaker) if span else None
         return None
 
     def viewport_anchor(self, offset):
@@ -1685,10 +1789,12 @@ class ConversationProjection:
         return budget
 
     def _is_suppressed_approval(self, index: int, style: str) -> bool:
+        effect = self._effect_by_block.get(index)
         return (
             style == "approval"
-            and self._active_approval is not None
-            and self._effect_by_block.get(index) == self._active_approval
+            and effect is not None
+            and effect in self._carded
+            and effect not in self._open_after_turn
         )
 
     def _validity(self, index, block):
@@ -1717,7 +1823,7 @@ class ConversationProjection:
     def _lead(self, block) -> str:
         """The marker a Core-transcript user block paints before its text."""
         style, speaker, _ = block
-        if self.core_only and style == "side" and speaker and speaker.endswith(_TO_CORE):
+        if self.core_only and style == "side" and speaker and _TO_CORE in speaker:
             return f"{speaker} › "
         return f"{speaker} › " if self.core_only and style == "user" and speaker else ""
 
@@ -1726,6 +1832,9 @@ class ConversationProjection:
         if self._is_suppressed_approval(index, style):
             return style, ()
         text = "".join(parts)
+        if style == "core":
+            # `[used:id]` is Core's word to this screen: F3 shows it as the subagent's state, not as text.
+            text = without_handoff_markers(text) if live is None else without_live_handoff_markers(text)
         if not text.strip():
             return style, ()
         if style == "tool":
@@ -1759,24 +1868,23 @@ class ConversationProjection:
             if live is not None and live.open_fence:
                 # The open fence's code wraps at the pane width, the prose above it does not.
                 cut = live.fence_start - len(settled)
-                return style, _with_tail(
+                return style, _with_tail(style, _with_tail(
                     style, _settled_rows(style, plain, prefix + settled, width, prose),
                     live.wrap(plain, prefix + tail[:cut].removesuffix("\n"), gutter=prefix)
                     if tail[:cut].strip() else (),
-                ) + live.wrap(plain, tail[cut:], TailPart.CODE)
+                ), live.code(plain, tail[cut:]))
             if live is not None:
-                tail = _visible_table_tail(tail)
                 text = settled + tail
             if _MARKDOWN_SYNTAX.search(settled):
                 rows = [Row(style, line) for line in _markdown_block_rows(settled, width, prose)]
-                if tail.strip():
-                    if rows:
-                        rows.append(Row(style, ""))
-                    rows.extend(live.wrap(plain, prefix + plain_inline(tail), gutter=prefix))
-                return style, tuple(rows)
+                return style, _with_tail(style, tuple(rows), _tail_rows(style, plain, prefix, tail, live, prose))
             if live is not None:
-                # No settled markdown yet: the streaming prose shows no raw ** or ` markers.
-                return style, live.wrap(plain, prefix + plain_inline(text), gutter=prefix)
+                if not _MARKDOWN_SYNTAX.search(tail):
+                    return style, live.wrap(plain, prefix + text, gutter=prefix)
+                return style, _with_tail(
+                    style, _settled_rows(style, plain, prefix + settled, width, prose),
+                    _tail_rows(style, plain, "" if settled else prefix, tail, live, prose),
+                )
         if live is not None:
             return style, live.wrap(plain, prefix + text, gutter=prefix)
         rows = tuple(Row(plain, line) for line in wrap_sourced(text, prose, prefix))
@@ -1833,7 +1941,7 @@ def _wake_marker(cause: str | None) -> str:
 _TO_CORE = " → Core"
 
 # `panel_update receipt: {"status":"mounted","panel_id":"live-open-reviews",…}. Mounted …`
-_TOOL_RECEIPT = re.compile(r"\s*(?P<tool>[a-z][a-z_]*) receipt:\s*(?P<body>\{.*?\})(?=\.?\s|\.?$)", re.S)
+_TOOL_RECEIPT = re.compile(r"\s*(?P<tool>[a-z][a-z_]*) receipt:\s*(?P<body>\{.*?\})(?=\.?\s|\.?$)", re.DOTALL)
 _PANEL_STATUS_WORDS = {"mounted": "Panel opened", "unmounted": "Panel closed", "updated": "Panel updated"}
 
 
@@ -1861,6 +1969,9 @@ def side_message_words(summary: str) -> str:
         return f"{_PANEL_STATUS_WORDS.get(status, 'Panel · ' + code_words(status) if status else 'Panel')} · {name}"
     return " · ".join(part for part in (code_label(match["tool"]), code_words(status)) if part)
 
+# A tail longer than this streams as plain text: laying it out on every delta would cost a frame.
+_LIVE_MARKDOWN_CHARS = LIMITS.live_markdown_chars_max
+
 # Painted before every reasoning line; never copied.
 _REASONING_MARKER = "· "
 
@@ -1877,6 +1988,16 @@ def _collapsed(rows, sequence, width):
         return rows
     note = Row("muted", fit_cells(f"  … {hidden} more lines", width))
     return rows[:_PROMPT_PREVIEW_ROWS] + (note,)
+
+
+def _tail_rows(style, plain, prefix, tail, live, prose):
+    """The unfinished end of a streaming reply, laid out as it will be once it is finished."""
+    tail = held_back(tail).rstrip()
+    if not tail.strip():
+        return ()
+    if len(tail) > _LIVE_MARKDOWN_CHARS or not _MARKDOWN_SYNTAX.search(tail):
+        return live.wrap(plain, prefix + plain_inline(tail), gutter=prefix)
+    return tuple(Row(style, line) for line in _markdown_rows(tail, prose))
 
 
 def _with_tail(style, rows, tail_rows):
@@ -1957,20 +2078,6 @@ _MARKDOWN_PARSER = MARKDOWN_PARSER
 _settled_markdown = settled_markdown
 
 
-def _visible_table_tail(tail: str) -> str:
-    """Hold the unfinished data row of a recognized streaming Markdown table."""
-    complete, newline, last = tail.rpartition("\n")
-    if not newline or not last or "|" not in complete or "-" not in complete:
-        return tail
-    last_line = complete.count("\n") + 1
-    for token in _MARKDOWN_PARSER.parse(tail):
-        if token.type == "table_open" and token.map:
-            start, end = token.map
-            if start + 2 <= last_line < end:
-                return complete + newline
-    return tail
-
-
 def conversation_rows(events, width, *, core_only=False, live_transcript=None):
     """Return styled text or Markdown segments for an ordered run history."""
     projection = ConversationProjection(
@@ -1980,12 +2087,3 @@ def conversation_rows(events, width, *, core_only=False, live_transcript=None):
     for event in events:
         projection.observe(event)
     return list(projection.rows(width, live_transcript=live_transcript))
-
-
-def _with_refusal(subject: object, refusal: object) -> object:
-    """lane:refusecause: a refused effect's row names the adapter's typed refusal on one line."""
-    if not isinstance(refusal, dict) or not isinstance(refusal.get("code"), str):
-        return subject
-    cause = refusal.get("cause")
-    reason = refusal["code"] + (f": {cause}" if isinstance(cause, str) and cause else "")
-    return f"{reason} · {subject}" if subject else reason

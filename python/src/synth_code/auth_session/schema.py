@@ -110,6 +110,7 @@ class ReasonCategory(StrEnum):
     REVOKED = "revoked"
     NETWORK_FAILURE = "network_failure"
     UNAVAILABLE_MODEL = "unavailable_model"
+    SIGN_IN_NOT_REMOVED = "sign_in_not_removed"
 
 
 class RetryAction(StrEnum):
@@ -384,6 +385,8 @@ class FinalAuthEvent(_StrictModel):
     remote_revocation: RevocationState | None = None
     revocation_complete: bool | None = None
     shared_sdk_logout_scope: dict[str, Any] | None = None
+    side_grant: dict[str, str] | None = None
+    """Sign-out only: what became of this machine's side grant (`side_grant_retire.Retired`)."""
     inference_verified: bool | None = None
     live_check: bool | None = None
     cancelled: bool | None = None

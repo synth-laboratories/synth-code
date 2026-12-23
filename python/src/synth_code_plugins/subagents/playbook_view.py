@@ -85,7 +85,7 @@ class PlaybookView:
         """Concise collapsed playbook summary for narrow F2 side-agent detail panes."""
         current = self.history.current
         if current is None:
-            return [("muted", _fit("Playbook · not seeded yet", width))]
+            return []
         count = len(self.history.revisions)
         unit = "rev" if count == 1 else "revs"
         header = f"Playbook · r{current.revision} · {count} {unit} · b expand"
@@ -98,7 +98,7 @@ class PlaybookView:
     def rows(self, width: int, wrap) -> list[tuple[str, str]]:
         current = self.history.current
         if current is None:
-            return [("muted", _fit("Playbook · not seeded yet", width))]
+            return []
         if not self.expanded:
             return self.summary_rows(width)
         rows = [("brand", _fit(f"Playbook · r{current.revision}", width))]

@@ -66,7 +66,10 @@ class Pair(Closed):
         if invalid:
             return identity | {"state": "unmatched", "reason": invalid, "decision": "retest",
                                "missing": sorted(left.keys() - right.keys()),
-                               "extra": sorted(right.keys() - left.keys()), "rows": [], "delta": None}
+                               "extra": sorted(right.keys() - left.keys()),
+                               "unscored": {name: sorted(row for row, score in side.items() if score is None)
+                                            for name, side in (("baseline", left), ("candidate", right))},
+                               "rows": [], "delta": None}
         rows = []
         total = Decimal(0)
         for case, seed in sorted(left):

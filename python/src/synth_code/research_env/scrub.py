@@ -11,7 +11,6 @@ Guarantees that exported `.synth-env` bundles contain ZERO:
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from collections.abc import Mapping
@@ -38,22 +37,8 @@ __all__ = (
 
 SCRUB_POLICY_VERSION: Final[str] = "synth.env-scrub.v1"
 
-_PRIVATE_PRODUCT_TOKENS_B64: Final[tuple[str, ...]] = (
-    "RnJvbnRpZXJFY29u",
-    "T3BlbkNocm9uaWNsZQ==",
-    "U3VibGluZWFy",
-    "U2lkZUFuZ2Vs",
-    "TWF0aW5lZQ==",
-    "UGl2b3RSTC",
-    "TWFuZGVyUXVldWU=",
-    "SnN0YWNr",
-    "U2hvYWw=",
-)
-
-DEFAULT_PRIVATE_PRODUCT_NAMES: Final[frozenset[str]] = frozenset(
-    base64.b64decode(token + "=" * (-len(token) % 4)).decode("ascii")
-    for token in _PRIVATE_PRODUCT_TOKENS_B64
-)
+# A caller names what it keeps private in `ScrubPolicy.private_product_names`.
+DEFAULT_PRIVATE_PRODUCT_NAMES: Final[frozenset[str]] = frozenset()
 
 DISALLOWED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {

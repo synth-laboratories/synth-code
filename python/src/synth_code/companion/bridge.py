@@ -12,13 +12,14 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from pydantic import Field, ValidationError
 
-from ..client import Rejected
+from ..client import Client, Rejected
 from . import (
     SOURCE_CONTEXT,
     catalog,
     evidence,
     pairing,
     panels,
+    preferences,
     questions,
     registration,
 )
@@ -62,6 +63,14 @@ class Select(Reference):
     epoch: Sha
 
 
+class Preferences(Closed):
+    """Empty reads. Settings apply to this interaction only and expire with it."""
+
+    settings: dict[str, str] | None = None
+    expected: int | None = None
+    epoch: Sha | None = None
+
+
 class Transport(Closed):
     thread: Id
     host_session: Id
@@ -89,6 +98,7 @@ _TOOLS = {
     "advisor_panels": (panels.Command, "Inspect and request named views without moving human focus."),
     "advisor_evidence": (Reference, "Resolve a shared comparison or explicitly granted local citation."),
     "advisor_select": (Select, "Show a shared citation on the current session when the owner is not focused."),
+    "advisor_preferences": (Preferences, "Read how the owner wants results shown, or record it for this interaction."),
     "advisor_catalog": (Empty, "Inspect integration availability without installing or authorizing anything."),
     "advisor_index_search": (Query, "Search the granted read-only project index."),
     "advisor_index_return": (Empty, "Reopen results around the selected search hit."),
@@ -179,6 +189,13 @@ def _dispatch(session, active, name, value):
     if name == "advisor_panels":
         from .display import control
         return control(session, value, role="codex")
+    if name == "advisor_preferences":
+        shown = (
+            preferences.current(session) if value.settings is None
+            else preferences.choose(session, preferences.PreferenceAction.INTERACTION, settings=value.settings,
+                                    expected=value.expected, epoch=value.epoch)
+        )
+        return {name: shown[name] for name in ("effective", "scope", "why", "interaction_revision", "epoch")}
     if name == "advisor_catalog":
         return {"standard": catalog.catalog(local, False, agent=True),
                 "experimental": catalog.catalog(local, True, agent=True)}
@@ -290,6 +307,8 @@ def refusal(error):
         check = error.refusal.get("failed_check")
         if isinstance(check, str) and check.startswith("manager_"):
             code = check
+    if isinstance(code, str):
+        code = code.partition(":")[0]  # `guidance_text_refused: <why>` keeps its code.
     return code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{2,90}", code) else "request_refused"
 
 
@@ -318,9 +337,13 @@ def server(local: Local):
 
 
 def serve(local: Local):
+    from .codex_turns import following  # It calls `call` above, so it cannot be imported with this module.
+
     registration.registration(local)
     rpc = server(local)
     async def run():
         async with stdio_server() as (reader, writer):
             await rpc.run(reader, writer, rpc.create_initialization_options())
-    anyio.run(run)
+    # Codex starts this server with the thread and ends it with the thread, so the reader lives as long.
+    with Client(local.client.state, local.client.run) as own, following(Local(own, local.workspace)):
+        anyio.run(run)

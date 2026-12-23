@@ -30,6 +30,18 @@ impl Queue {
         }
     }
 
+    /// Whose work the job is. A client must not take a subagent's job for a review.
+    fn role(self, tx: &Transaction<'_>, run: &str, id: &str) -> Result<String> {
+        match self {
+            Self::Advice => super::delivery::queued_role(tx, run, id),
+            Self::Module => Ok(tx.query_row(
+                "SELECT role FROM module_jobs WHERE run=? AND id=?",
+                params![run, id],
+                |row| row.get(0),
+            )?),
+        }
+    }
+
     pub(crate) fn update(
         self,
         tx: &Transaction<'_>,
@@ -120,7 +132,7 @@ pub(crate) fn complete<T: Serialize>(
     let done = Job::Running.advance(&change)?;
     queue.update(tx, run, id, Job::Running.phase(), done.phase())?;
     let payload =
-        json!({"job":id,"state":done.phase(),"reason":reason,"detail":detail,"fault":fault});
+        json!({"job":id,"role":queue.role(tx, run, id)?,"state":done.phase(),"reason":reason,"detail":detail,"fault":fault});
     append_explicit(
         tx,
         run,
@@ -230,6 +242,8 @@ pub(crate) enum Cancellation {
     NewerGrade,
     /// A Ready delegation wake whose results an open turn's step already delivered (lane:wakefix).
     DeliveredAtStep,
+    /// A Ready delegation wake whose results another turn of the parent already began with.
+    DeliveredToTurn,
 }
 
 impl Cancellation {
@@ -239,6 +253,7 @@ impl Cancellation {
             Self::ProfileChanged => "profile_superseded",
             Self::NewerGrade => "grade_superseded",
             Self::DeliveredAtStep => "delivered_at_step",
+            Self::DeliveredToTurn => "delivered_to_turn",
         }
     }
 }
@@ -316,10 +331,12 @@ pub(crate) fn cancel(
         run,
         "advice.completed",
         parent,
-        json!({"job":id,"state":failed.phase(),"reason":reason}),
+        json!({"job":id,"role":queue.role(tx, run, id)?,"state":failed.phase(),"reason":reason}),
         FactMetadata {
             actor: match cancellation {
-                Cancellation::NewerGrade | Cancellation::DeliveredAtStep => ActorRef::Engine,
+                Cancellation::NewerGrade | Cancellation::DeliveredAtStep | Cancellation::DeliveredToTurn => {
+                    ActorRef::Engine
+                }
                 Cancellation::RunEnded | Cancellation::ProfileChanged => ActorRef::Owner,
             },
             ..job_metadata(id, None, CauseRef::System(reason))

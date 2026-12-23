@@ -21,6 +21,16 @@ class TurnPhase(StrEnum):
     STOPPING = "stopping"
 
 
+# The runtime's answers to `cancel` that end the turn: a running step is told to stop, and a
+# turn that waits for the owner has nothing running, so it is over at once.
+_STOP_ANSWERS = frozenset({"stopping", "cancelled"})
+
+
+def stop_taken(reply: Mapping[str, object]) -> bool:
+    """Whether the runtime's reply to `cancel` means the named turn is ending or has ended."""
+    return reply["outcome"] in _STOP_ANSWERS
+
+
 def _event_turn(event: RenderEvent) -> str | None:
     # Same identity derivation as `LiveTurns.observe`.
     return event.turn or event["payload"].get("id")
@@ -78,8 +88,11 @@ OWNER_STEERING_NEXT_STEP = "next_provider_step"
 
 
 def owner_steering(payload: object) -> str | None:
-    """The explicit owner control is separate from automatic composer steering."""
-    if not isinstance(payload, Mapping) or payload.get("role") != "core":
+    """The explicit owner control is separate from automatic composer steering.
+
+    The runtime offers it on the turns that read a message at their next step: Core's and a subagent's.
+    """
+    if not isinstance(payload, Mapping):
         return None
     capabilities = payload.get("capabilities")
     if isinstance(capabilities, Mapping) and capabilities.get("owner_steering") == OWNER_STEERING_NEXT_STEP:

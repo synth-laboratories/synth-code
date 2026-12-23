@@ -338,9 +338,9 @@ fn require_workspace(tx: &Transaction, run: &str, workspace: &str) -> Result<()>
 
 fn require_active(tx: &Transaction, run: &str) -> Result<()> {
     let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM run_state WHERE run=?1 AND phase='active')
+        "SELECT EXISTS(SELECT 1 FROM run_state WHERE run=?1 AND phase=?2)
              AND NOT EXISTS(SELECT 1 FROM endings WHERE run=?1)",
-        [run], |row| row.get(0),
+        params![run, engine_core::lifecycle::Run::Active.phase()], |row| row.get(0),
     )?;
     ensure!(active, Code::RunEnded.required(Some(run), "job_launch_run_active"));
     Ok(())

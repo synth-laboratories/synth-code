@@ -297,8 +297,12 @@ def _invoke(
     foreground: bool = False,
     operator: bool = False,
     terminal_receipt: bool = False,
+    program: str | None = None,
 ) -> dict:
     executable = Path(sys.executable).parent / "hillclimb"
+    command = [str(executable), "--non-interactive", "--json"]
+    if program is not None:
+        command = [sys.executable, "-B", str(Path(__file__).with_name(program))]
     environment = os.environ | {"HILLCLIMB_HOME": str(state)}
     if operator:
         from synth_hillclimb_ar import daemon_path
@@ -313,7 +317,7 @@ def _invoke(
         environment.pop("SHOAL_API_KEY", None)
     try:
         process = subprocess.run(
-            [str(executable), "--non-interactive", "--json", *arguments],
+            [*command, *arguments],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             cwd=state,
@@ -559,19 +563,19 @@ def _retained_results(state: Path, run_id: str) -> dict:
     return {key: value for key, value in result.items() if key != "receipt_paths"}
 
 
-def _has_temper_checkpoint(state: Path, run_id: str) -> bool:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def _temper(state: Path, run_id: str, verb: str, effect: str | None) -> dict | None:
+    """Read or steer a foreground Temper run; ``None`` when a daemon serves this run."""
+    from synth_hillclimb_ar import ArAdmissionRefusal, temper_read
+    from synth_hillclimb_temper_control import CONTROL_VERBS, is_temper_run, steer
+
     try:
-        with ExitStack() as stack:
-            directory = os.open(state, flags)
-            stack.callback(os.close, directory)
-            for name in ("runs", run_id):
-                directory = os.open(name, flags, dir_fd=directory)
-                stack.callback(os.close, directory)
-            os.stat("temper_checkpoint.json", dir_fd=directory, follow_symlinks=False)
-            return True
-    except OSError:
-        return False
+        if verb in ("follow", "results"):
+            return temper_read(state, run_id, verb, max_frame_bytes=_MAX_FRAME_BYTES)
+        if verb in CONTROL_VERBS and is_temper_run(state, run_id):
+            return steer(state, run_id, verb, _approved_operation(effect))
+    except ArAdmissionRefusal as error:
+        raise _refuse(error.code, verb, str(error)) from error
+    return None
 
 
 def dispatch(request: object) -> dict:
@@ -655,7 +659,7 @@ def dispatch(request: object) -> dict:
             raise _refuse(
                 "hillclimb_ar_launch_unavailable",
                 "preflight" if preflight else "launch",
-                "Hillclimb 0.3.0 can plan AR runs. Live local AR-single requires project and target execution support.",
+                "Hillclimb 0.3.2 can plan AR runs. Live local AR-single requires project and target execution support.",
             )
         if preflight:
             return {"preflight": "passed"}
@@ -684,6 +688,7 @@ def dispatch(request: object) -> dict:
             result = _invoke(
                 arguments, verb, state, mutates=True,
                 timeout=wall + TEMPER_DRAIN_SECONDS, terminal_receipt=True,
+                program="synth_hillclimb_temper_run.py",
             )
             try:
                 return temper_verify_receipt(
@@ -727,15 +732,8 @@ def dispatch(request: object) -> dict:
     else:
         command = "status" if verb == "follow" else verb
         identity = _run_id(args["run_id"])
-        if verb in ("follow", "results") and _has_temper_checkpoint(state, identity):
-            from synth_hillclimb_ar import ArAdmissionRefusal, temper_read
-
-            try:
-                temper = temper_read(state, identity, verb, max_frame_bytes=_MAX_FRAME_BYTES)
-            except ArAdmissionRefusal as error:
-                raise _refuse(error.code, verb, str(error)) from error
-            if temper is not None:
-                return temper
+        if (temper := _temper(state, identity, verb, effect)) is not None:
+            return temper
         if verb == "results":
             return _retained_results(state, identity)
         directory = _run_directory(state, identity)

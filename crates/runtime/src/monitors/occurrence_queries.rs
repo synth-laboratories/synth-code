@@ -2,7 +2,7 @@
 use super::MonitorOccurrence;
 use anyhow::{Context, Result};
 use engine_core::limits::PENDING_GLOBAL_MAX;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
 const OCCURRENCE_SELECT: &str = "
     SELECT occurrence_id, monitor_id, owner_role, spec_revision, source_id, monitor_json,
@@ -13,21 +13,30 @@ const OCCURRENCE_SELECT: &str = "
            resolution_delivered, superseded, deleted, updated_at_ms
     FROM monitor_occurrences_v1";
 
-pub(crate) fn list_active_occurrences(tx: &Transaction, run: &str) -> Result<Vec<MonitorOccurrence>> {
+/// The ids of the occurrences that later evidence can still revise, readable or not.
+pub(crate) fn active_occurrence_ids(tx: &Transaction, run: &str) -> Result<Vec<String>> {
     let limit = i64::try_from(PENDING_GLOBAL_MAX).unwrap_or(i64::MAX);
-    let mut statement = tx.prepare(&format!(
-        "{OCCURRENCE_SELECT}
+    Ok(tx.prepare(
+        "SELECT occurrence_id FROM monitor_occurrences_v1
          WHERE run=?1 AND deleted=0 AND superseded=0
            AND NOT EXISTS(SELECT 1 FROM monitor_control_v1 c
                           WHERE c.run=monitor_occurrences_v1.run
                             AND c.id=monitor_occurrences_v1.monitor_id AND c.paused=1)
          ORDER BY initial_monitor_fact_seq ASC
-         LIMIT ?2"
-    ))?;
-    let rows = statement.query_map(params![run, limit], decode_occurrence_row)?;
-    rows.collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .collect()
+         LIMIT ?2",
+    )?
+    .query_map(params![run, limit], |row| row.get(0))?
+    .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn occurrence(tx: &Transaction, run: &str, id: &str) -> Result<Option<MonitorOccurrence>> {
+    tx.query_row(
+        &format!("{OCCURRENCE_SELECT} WHERE run=?1 AND occurrence_id=?2"),
+        params![run, id],
+        decode_occurrence_row,
+    )
+    .optional()?
+    .transpose()
 }
 
 pub(crate) fn list_occurrences(tx: &Transaction, run: &str) -> Result<Vec<MonitorOccurrence>> {

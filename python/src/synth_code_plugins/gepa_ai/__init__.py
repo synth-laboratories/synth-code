@@ -10,6 +10,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from synth_code.cells import fit_cells, sanitize_text
+from synth_code.gepa_ai_glyph import CALLBACK_KIND, candidate_key, proposal_key
+from synth_code.gepa_ai_receipts import Callback
+from synth_code.gepa_ai_state import encoded_size
 from synth_code.limits import LIMITS
 from synth_code.views import Card, Pill, Style, StyledLine
 from synth_code.views.primitives import render_content
@@ -41,6 +44,9 @@ CANDIDATE_VIEW = "gepa-ai-candidate"
 # The panel's phase word for each run lifecycle the producer reports.
 PHASES = {"running": "Optimizing", "evaluating": "Evaluating held-out", "completed": "Complete", "failed": "Failed"}
 _TEXT = LIMITS.gepa_ai_state_text_chars
+_SETTLES_PROPOSAL = frozenset({Callback.CANDIDATE_REJECTED, Callback.ERROR})
+# What each settling callback says of its candidate.
+_DECIDED = {Callback.CANDIDATE_ACCEPTED: "Accepted", Callback.CANDIDATE_REJECTED: "Rejected", Callback.ERROR: "Error"}
 
 
 def project_state(path: Path):
@@ -53,9 +59,41 @@ def project_state(path: Path):
     if lifecycle not in ("running", "completed", "failed"):
         raise GlyphSourceError("Unknown gepa-ai run lifecycle")
     state = {key: value for key, value in snapshot.items() if key in STATE["properties"]}
+    state["producer"] = _producer(fold["records"][fold["run_id"]]["body"].get("upstream"))
+    decided = _deciding_callbacks(fold)
+    state["lineage"] = [row | {"receipt": decided.get(row["candidate"])} for row in state.get("lineage", ())]
     # A running producer's own phase (optimizing or held-out) stands; a terminal lifecycle wins.
     phase = state.get("phase") if lifecycle == "running" else lifecycle
-    return state | {"run": fold["run_id"], "phase": phase, "status": PHASES.get(phase, "Unknown")}
+    state |= {"run": fold["run_id"], "phase": phase, "status": PHASES.get(phase, "Unknown")}
+    # The producer filled the byte bound without these receipts, so the oldest rows make room.
+    while encoded_size(state) > PAYLOAD_BYTES_MAX and state["lineage"]:
+        state["lineage"] = state["lineage"][1:]
+    return state
+
+
+def _producer(upstream) -> str | None:
+    """The upstream build the recorder named, such as ``gepa 0.1.4 · 3f160c295000``."""
+    if not isinstance(upstream, dict) or not upstream.get("version"):
+        return None
+    commit = upstream.get("commit")
+    return f"{upstream['package']} {upstream['version']}" + (f" · {commit[:12]}" if commit else "")
+
+
+def _deciding_callbacks(fold) -> dict[str, str]:
+    """The upstream callback that settled each candidate, by the receipt cursor the producer kept."""
+    decided = {}
+    for row in fold["extensions"]:
+        if row["kind"] != CALLBACK_KIND:
+            continue
+        callback, event = row["body"]["callback"], row["body"]["event"]
+        if callback == Callback.CANDIDATE_ACCEPTED:
+            key = candidate_key(event["new_candidate_idx"])
+        elif callback in _SETTLES_PROPOSAL:
+            key = proposal_key(event["iteration"])
+        else:
+            continue
+        decided[key] = f"{_DECIDED[callback]} · receipt {row['body']['cursor']}"
+    return decided
 
 
 def follow(source, endpoint):
@@ -78,6 +116,7 @@ def _line(text, style=Style.NORMAL, key=None):
 def _run_lines(data, ctx):
     columns = ctx.columns
     yield _line(f"◇ gepa-ai  ·  {data.get('target', 'optimization')}  ·  {data.get('lever', '')}", Style.HEADING)
+    yield from _wrap_line(_line(f"Producer {data.get('producer') or 'unavailable'}", Style.MUTED), columns)
     style = Style.ERROR if data.get("phase") == "failed" else Style.NORMAL
     yield from _wrap_line(_line(f"Phase  {data.get('status', 'Unknown')}", style), columns)
     seed, best = data.get("seed_score"), data.get("valset_best")
@@ -106,9 +145,10 @@ def _run_lines(data, ctx):
             else Style.NORMAL
         )
         parent = _short_id(row.get("parent")) if row.get("parent") else "?"
+        score = row.get("candidate_score")
         yield from _wrap_line(
             _line(f"{_short_id(key)} · {disposition} · {parent} → {_short_id(key)} · "
-                  f"{_measurement(row.get('candidate_score'))}", style, key),
+                  f"{'no score' if score is None else _measurement(score)}", style, key),
             columns,
         )
 
@@ -122,6 +162,9 @@ def _candidate_lines(data, ctx):
     yield _line(f"Candidate {_short_id(selected)}", Style.HEADING)
     if matched is not None:
         yield from _wrap_line(_line(f"{matched['disposition']} · {matched['reason'][:_TEXT]}"), ctx.columns)
+        receipt = matched.get("receipt")
+        evidence = f"Evidence · {receipt}" if receipt else "Evidence unavailable"
+        yield from _wrap_line(_line(evidence, Style.MUTED), ctx.columns)
         title = f"Policy diff · {_short_id(matched.get('parent'))} → {_short_id(selected)}"
         yield from _render_diff_section(title, matched.get("diff"), "Policy diff unavailable", ctx)
     else:
@@ -158,6 +201,7 @@ _LINEAGE = record(
     example_deltas={**_ROWS, "maxItems": LIMITS.gepa_ai_glyph_example_deltas_max},
     feedback=sequence(text(_TEXT), LIMITS.gepa_ai_glyph_feedback_rows),
     lineage_status=text(32),
+    receipt={"type": ["string", "null"], "maxLength": 64},
 )
 STATE = record(
     ("run", "target", "lever", "status", "phase"),
@@ -166,6 +210,7 @@ STATE = record(
     lever=text(_TEXT),
     status=text(32),
     phase=text(32),
+    producer={"type": ["string", "null"], "maxLength": _TEXT},
     cursor={"type": "integer"},
     iteration=COUNT,
     objective_name=text(64),

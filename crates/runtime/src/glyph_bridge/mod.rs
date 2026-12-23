@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+use crate::command_result::{Channel, JobState};
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::set_aside::{self, RowKind};
 use row::{Class, Row};
 
 pub(crate) use observe::{JUDGMENT_FIELD, judgment_backlog, observe};
@@ -66,9 +68,34 @@ pub(crate) fn migrate_lifecycle(tx: &Transaction<'_>) -> Result<()> {
 }
 
 /// Run lifecycles a producer reports when its run failed or cannot say how it ended.
-const FAILED_LIFECYCLES: [&str; 2] = ["failed", "in_doubt"];
+const FAILED_LIFECYCLES: [&str; 2] = [FAILED, IN_DOUBT];
+const COMPLETED: &str = "completed";
+const FAILED: &str = "failed";
+/// The run stopped and nothing recorded how.
+pub(crate) const IN_DOUBT: &str = "in_doubt";
 /// Run lifecycles that end the run; a later non-terminal snapshot never replaces one.
-const TERMINAL_LIFECYCLES: [&str; 4] = ["completed", "failed", "in_doubt", "cancelled"];
+const TERMINAL_LIFECYCLES: [&str; 4] = [COMPLETED, FAILED, IN_DOUBT, "cancelled"];
+
+/// How `stream`'s run ended, as far as the bridge has read.
+pub(crate) struct Closed {
+    pub(crate) in_doubt: bool,
+    /// When the bridge learned of it: the run ended no later than this.
+    pub(crate) seen_ms: i64,
+}
+
+/// The run's ending once the bridge has read a terminal lifecycle, or found its worker gone.
+pub(crate) fn closed(db: &rusqlite::Connection, run: &str, stream: &str) -> Result<Option<Closed>> {
+    let read: Option<(Option<String>, Option<i64>)> = db
+        .query_row(
+            "SELECT lifecycle,progress_ms FROM glyph_sources WHERE run=? AND stream=?",
+            params![run, stream],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(lifecycle), Some(seen_ms))) = read else { return Ok(None) };
+    Ok(TERMINAL_LIFECYCLES.contains(&lifecycle.as_str())
+        .then_some(Closed { in_doubt: lifecycle == IN_DOUBT, seen_ms }))
+}
 
 /// Whether `stream`'s last run lifecycle is a failure (lane:advfail).
 pub(crate) fn lifecycle_failed(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<bool> {
@@ -139,6 +166,7 @@ pub(crate) fn signal_matches(payload: &str, stream: &str, kind: Option<Kind>) ->
 pub(crate) enum State {
     Following,
     Stalled,
+    /// Nothing more will come, whether the run went well or not; the lifecycle says which.
     Ended,
 }
 
@@ -228,27 +256,38 @@ struct Followed {
 
 /// The bridge's share of a ticker pass: observation before wakes.
 pub(crate) fn pass(tx: &Transaction<'_>, observed_ms: i64) -> Result<()> {
-    let sources = {
-        let mut statement = tx.prepare(
-            "SELECT run,stream,endpoint,window_ms,stall_ms,seq,state,progress_ms FROM glyph_sources
-             WHERE state<>? ORDER BY run,stream",
-        )?;
-        let rows = statement.query_map([State::Ended.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, String>(6)?, r.get(7)?))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (run, stream, endpoint, window_ms, stall_ms, cause, state, progress_ms) in sources {
-        let source = Followed { run, stream, endpoint, window_ms, stall_ms, cause, state: State::parse(&state)?, progress_ms };
-        follow_source(tx, &source, observed_ms)?;
+    let sources: Vec<(String, String)> = tx
+        .prepare("SELECT run,stream FROM glyph_sources WHERE state<>? ORDER BY run,stream")?
+        .query_map([State::Ended.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (run, stream) in sources {
+        let row = set_aside::Row::new(RowKind::GlyphSource, &run, &stream);
+        set_aside::guard(tx, row, observed_ms, || follow_source(tx, &followed(tx, &run, &stream)?, observed_ms))?;
     }
     Ok(())
+}
+
+fn followed(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<Followed> {
+    let (endpoint, window_ms, stall_ms, cause, progress_ms, state) = tx.query_row(
+        "SELECT endpoint,window_ms,stall_ms,seq,progress_ms,state FROM glyph_sources WHERE run=?1 AND stream=?2",
+        params![run, stream],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, String>(5)?)),
+    )?;
+    let state = State::parse(&state)?;
+    Ok(Followed { run: run.to_owned(), stream: stream.to_owned(), endpoint, window_ms, stall_ms, cause, state, progress_ms })
 }
 
 fn follow_source(tx: &Transaction<'_>, source: &Followed, observed_ms: i64) -> Result<()> {
     let mut budget = GLYPH_PASS_ROWS_MAX;
     let mut ended = false;
     let mut progressed = false;
+    // Asked before the rows are read: once its writers are gone, nothing can add to them.
+    let channel = crate::command_result::channel(tx, &source.run, &source.stream)?;
+    let script_closed = script_closed(tx, source)?;
+    // Every pass, not only at the end: a killed supervisor writes no terminal row.
+    if crate::command_run::is_job_stream(&source.stream) {
+        crate::evaluated_grade::collect(tx, &source.run, &source.stream, source.cause)?;
+    }
     let files = follow::files(Path::new(&source.endpoint))
         .with_context(|| format!("glyph_source_unreadable: {}", source.stream))?;
     for file in files {
@@ -279,9 +318,27 @@ fn follow_source(tx: &Transaction<'_>, source: &Followed, observed_ms: i64) -> R
             break;
         }
     }
+    let mut lost = None;
+    if !ended && budget > 0 {
+        match channel {
+            Channel::Open => ended = script_closed,
+            // The supervisor recorded the exit and could not write its last row.
+            Channel::Closed { ended: exit, status, duration_ms } => {
+                command_exit(tx, source, status.map(|status| status as f64), duration_ms as f64, observed_ms)?;
+                let lifecycle = if exit.state == JobState::Done { COMPLETED } else { FAILED };
+                set_lifecycle(tx, source, lifecycle)?;
+                ended = true;
+            }
+            Channel::Lost(doubt) => {
+                set_lifecycle(tx, source, IN_DOUBT)?;
+                (ended, lost) = (true, Some(doubt));
+            }
+        }
+    }
     close_windows(tx, source, observed_ms, ended)?;
     if ended {
-        journal(tx, source, Kind::SourceEnded, json!({}), json!({}), observed_ms)?;
+        let values = lost.map_or_else(|| json!({}), |doubt| json!({"reason": doubt.code()}));
+        journal(tx, source, Kind::SourceEnded, json!({}), values, observed_ms)?;
         set_state(tx, source, State::Ended, observed_ms)?;
     } else if progressed {
         set_state(tx, source, State::Following, observed_ms)?;
@@ -297,6 +354,38 @@ fn follow_source(tx: &Transaction<'_>, source: &Followed, observed_ms: i64) -> R
             )?;
         }
     }
+    Ok(())
+}
+
+/// Whether the supervisor of a launched script wrote its receipt, which it does after the last row.
+fn script_closed(tx: &Transaction<'_>, source: &Followed) -> Result<bool> {
+    if !crate::surface::native::is_script_launch(tx, &source.run, &source.stream)? {
+        return Ok(false);
+    }
+    let Some(root) = Path::new(&source.endpoint).parent() else { return Ok(false) };
+    root.join(crate::script_result::EXIT_RECORD).try_exists()
+        .with_context(|| format!("glyph_source_unreadable: {}", source.stream))
+}
+
+/// A command's terminal samples. The job's last grades come first, so the wake its ending
+/// causes carries both.
+fn command_exit(
+    tx: &Transaction<'_>, source: &Followed, status: Option<f64>, duration_ms: f64, observed_ms: i64,
+) -> Result<()> {
+    crate::evaluated_grade::collect(tx, &source.run, &source.stream, source.cause)?;
+    sample(tx, source, "exit_status", status, observed_ms)?;
+    sample(tx, source, "duration_ms", Some(duration_ms), observed_ms)?;
+    close_windows(tx, source, observed_ms, true)
+}
+
+/// Keep what the run last said of itself. A terminal lifecycle is never replaced by another kind.
+fn set_lifecycle(tx: &Transaction<'_>, source: &Followed, lifecycle: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE glyph_sources SET lifecycle=?1 WHERE run=?2 AND stream=?3
+         AND (?1 IN (?4,?5,?6,?7) OR lifecycle IS NULL OR lifecycle NOT IN (?4,?5,?6,?7))",
+        params![lifecycle, source.run, source.stream,
+            TERMINAL_LIFECYCLES[0], TERMINAL_LIFECYCLES[1], TERMINAL_LIFECYCLES[2], TERMINAL_LIFECYCLES[3]],
+    )?;
     Ok(())
 }
 
@@ -338,22 +427,14 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
         // closes it after a kill) are read in directory order, not write order, so a terminal
         // lifecycle is never replaced by a non-terminal one read later in the same pass.
         Class::Progress { lifecycle } => {
-            // A failed worker never emits finalize. Close the two samples in this
-            // transaction so even the first failed wake carries the terminal values.
-            if source.stream.starts_with(crate::command_run::STREAM_PREFIX)
-                && let Some((status, duration_ms)) = row.command_exit()
-            {
-                crate::command_result::record_finished_grades(tx, &source.run, &source.stream, source.cause)?;
-                sample(tx, source, "exit_status", Some(f64::from(status)), observed_ms)?;
-                sample(tx, source, "duration_ms", Some(f64::from(duration_ms)), observed_ms)?;
-                close_windows(tx, source, observed_ms, true)?;
+            // The supervisor's last row ends a command, however it ended: only a clean one is
+            // also finalized.
+            let exit = source.stream.starts_with(crate::command_run::STREAM_PREFIX).then(|| row.command_exit()).flatten();
+            if let Some((status, duration_ms)) = exit {
+                command_exit(tx, source, Some(f64::from(status)), f64::from(duration_ms), observed_ms)?;
             }
-            tx.execute(
-                "UPDATE glyph_sources SET lifecycle=?1 WHERE run=?2 AND stream=?3
-                 AND (?1 IN (?4,?5,?6,?7) OR lifecycle IS NULL OR lifecycle NOT IN (?4,?5,?6,?7))",
-                params![lifecycle, source.run, source.stream,
-                    TERMINAL_LIFECYCLES[0], TERMINAL_LIFECYCLES[1], TERMINAL_LIFECYCLES[2], TERMINAL_LIFECYCLES[3]],
-            )?;
+            set_lifecycle(tx, source, &lifecycle)?;
+            return Ok(exit.is_some());
         }
         Class::Ended => return Ok(true),
         Class::Skipped => {}

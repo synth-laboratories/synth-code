@@ -39,6 +39,15 @@ __all__ = [
 ]
 
 
+def _given_back(record: TrackedInput) -> TrackedInput:
+    """The provider paused before the message was answered: the runtime queues it again, and a later turn answers it."""
+    return replace(record, phase=InputPhase.QUEUED, outcome_reason=None) if record.phase is InputPhase.FAILED else record
+
+
+def _failed(result: object) -> bool:
+    return isinstance(result, Mapping) and result.get("outcome") == "failed"
+
+
 class InputTracker:
     """Manages authored drafts, operation IDs, reconciliation, and duplicate prevention."""
 
@@ -370,6 +379,8 @@ class InputTracker:
             return None
         record = self._records[op]
 
+        if kind == "input.queued" and turn_id is not None and turn_id == record.turn_id:
+            record = _given_back(record)
         if kind in {"input.received", "input.queued"}:
             receipt_seq = seq if type(seq) is int else record.receipt_seq
             if receipt_seq is not None:
@@ -527,6 +538,8 @@ class InputTracker:
             "refused": InputPhase.REFUSED, "failed": InputPhase.FAILED,
         }
         next_phase = phase_map.get(status, InputPhase.QUEUED)
+        if status == "queued" or turn_id != existing.turn_id:
+            existing = _given_back(existing)
         return replace(
             existing,
             phase=advance_phase(existing.phase, next_phase),
@@ -545,6 +558,8 @@ class InputTracker:
         disposition = result_info.get("input") if isinstance(result_info.get("input"), Mapping) else {}
         if disposition:
             existing = self._reconcile_from_runtime_record(existing, disposition)
+        if existing.phase is InputPhase.QUEUED and _failed(result_info.get("result")):
+            return existing  # The receipt is of the turn that met a provider pause.
         result = result_info.get("result")
         if not isinstance(result, Mapping):
             return existing

@@ -264,7 +264,7 @@ pub(crate) fn spec_write_claimed(tx: &Transaction, run: &str, id: &str) -> Resul
     if !has_control {
         return Ok(false);
     }
-    crate::monitor_control::monitor_claimed(tx, run, id, None)
+    Ok(crate::monitor_control::monitor_claimed(tx, run, id, None)? || crate::automations::owns_monitor(tx, run, id)?)
 }
 
 /// Same as [`update`], recording `edit_cause` when a source or condition edit resets the baseline.
@@ -432,6 +432,14 @@ fn save_probe_pin(tx: &Transaction, run: &str, id: &str, pin: &ProbeApprovalPin)
         params![run, id, pin.command_sha256, pin.script_path, pin.script_sha256],
     )?;
     Ok(())
+}
+
+/// The ids of `run`'s monitors in the order of [`list`], readable or not.
+pub(crate) fn ids(tx: &Transaction, run: &str) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare("SELECT id FROM monitors_v1 WHERE run=?1 ORDER BY owner_role,id")?
+        .query_map([run], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn list(tx: &Transaction, run: &str) -> Result<Vec<StoredMonitor>> {
@@ -664,6 +672,16 @@ pub(crate) fn mark_occurrence_admitted(tx: &Transaction, run: &str, input_id: &s
     Ok(())
 }
 
+/// Whether the occurrence that `input_id` carries has ended: the owner paused or removed its monitor, or
+/// the monitor fired again. An agent that deletes its own monitor does not take back what it was told.
+pub(crate) fn occurrence_ended(tx: &Transaction, run: &str, input_id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM monitor_occurrences_v1 WHERE run=?1 AND active_input_id=?2 AND superseded=1)",
+        params![run, input_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Mark occurrences whose active wake input matches any superseded input id as superseded.
 pub(crate) fn mark_occurrences_superseded_by_inputs(tx: &Transaction, run: &str, input_ids: &[String]) -> Result<()> {
     for input_id in input_ids {
@@ -699,7 +717,7 @@ fn sync_live_monitor_revision(
 
 #[path = "occurrence_queries.rs"]
 mod occurrence_queries;
-pub(crate) use occurrence_queries::{list_active_occurrences, list_occurrences};
+pub(crate) use occurrence_queries::{active_occurrence_ids, list_occurrences, occurrence};
 
 type RowParts = (String, String, String, String, String);
 

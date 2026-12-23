@@ -79,11 +79,11 @@ version_range = ">=0.0.6,<1.0.0"
 id = "statistician"
 display_name = "Statistician"
 purpose = "Compare matched Craftax trials with paired confidence intervals without widening permissions."
-context_sources = ["craftax_trials"]
+context_sources = ["evidence_cohort", "prior_recommendations"]
 context_budget_tokens = 8192
 skills = ["paired_comparison"]
-wake_conditions = ["evaluation.completed"]
-allowed_tools = ["craftax_evaluate"]
+wake_conditions = ["grade.recorded"]
+allowed_tools = ["read_journal", "glyph_summarize", "hillclimb_evidence"]
 message_targets = ["core", "manager"]
 denied_actions = ["policy_edit", "job_submit"]
 delegation_limit = 0

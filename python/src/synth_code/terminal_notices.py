@@ -9,6 +9,7 @@ from typing import TextIO
 from .job_tray import job_notice
 from .limits import LIMITS
 from .omission import clip_chars
+from .turn_status import NEEDS_YOU
 
 __all__ = ["DesktopNotices"]
 
@@ -35,7 +36,7 @@ class DesktopNotices:
             identity = payload.get("effect")
             if event["kind"] == "approval.requested":
                 identity = f"{payload.get('id')}:{payload.get('request')}"
-            title = "Approval required"
+            title = NEEDS_YOU
             key = ("approval", identity) if isinstance(identity, str) else None
         elif event["kind"] == "source.fact" and (row := job_notice(event)) is not None:
             title = row.summary

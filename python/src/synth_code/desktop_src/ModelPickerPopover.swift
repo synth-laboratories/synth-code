@@ -48,6 +48,8 @@ struct UnifiedModelOption: Equatable, Sendable {
   let disabledReason: String?
 
   var canonicalKey: String { "\(providerID)/\(modelID)" }
+  /// The runtime's own name, in the words the message box uses.
+  var title: String { WorkspaceType.modelName(displayName == modelID ? modelID : displayName) }
 
   init?(payload: Object) {
     guard let providerID = payload["provider_id"] as? String,
@@ -57,7 +59,7 @@ struct UnifiedModelOption: Equatable, Sendable {
     self.providerLabel = payload["provider_label"] as? String ?? providerID
     self.modelID = modelID
     self.displayName = displayName
-    self.costBasis = payload["cost_basis"] as? String ?? "Unknown"
+    self.costBasis = payload["cost_basis"] as? String ?? ""
     let caps = payload["capabilities"] as? Object
     self.capabilitiesSummary = caps?["summary"] as? [String] ?? []
     self.supportedEfforts = payload["supported_efforts"] as? [String] ?? []
@@ -90,6 +92,7 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
   let plusRoleTarget: String
   let permissionMode: String
   let emptyStateReason: String?
+  let signIn: [ModelSignIn]
 
   init?(payload: Object) {
     guard let role = payload["role"] as? String else { return nil }
@@ -118,6 +121,7 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
     self.plusRoleTarget = payload["plus_role_target"] as? String ?? "core"
     self.permissionMode = payload["permission_mode"] as? String ?? "approval_required"
     self.emptyStateReason = payload["empty_state_reason"] as? String
+    self.signIn = (payload["sign_in"] as? [Object] ?? []).compactMap(ModelSignIn.init(payload:))
   }
 
   static func formatEffortLabel(_ effort: String) -> String {
@@ -128,7 +132,23 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
   }
 }
 
-// MARK: - SUB-616: Provider/Account-Scoped Usage, Reset Windows & Core Ring
+/// An account whose models Core can use after a sign-in.
+struct ModelSignIn: Equatable, Sendable {
+  let provider: AuthProviderKind
+  let label: String
+  let models: [String]
+  /// What this Mac lacks for the sign-in, such as "Codex not installed".
+  let missing: String?
+
+  init?(payload: Object) {
+    guard let raw = payload["provider"] as? String, let provider = AuthProviderKind(rawValue: raw),
+          let label = payload["label"] as? String else { return nil }
+    (self.provider, self.label, models) = (provider, label, payload["models"] as? [String] ?? [])
+    missing = payload["missing"] as? String
+  }
+}
+
+// MARK: - SUB-616: One usage window
 
 struct UsageWindowModel: Equatable, Sendable {
   let windowID: String
@@ -153,23 +173,23 @@ struct UsageWindowModel: Equatable, Sendable {
     Self.formatRemaining(remainingFraction)
   }
 
-  /// "37% used"; "Unavailable" when the window has no measurement.
+  /// "37% used"; "Not reported" when the window has no measurement.
   var usedLabel: String {
-    guard let usedFraction else { return "Unavailable" }
+    guard let usedFraction else { return "Not reported" }
     let pct = usedFraction * 100.0
     if pct > 0.0 && pct < 1.0 { return "<1% used" }
     return "\(Int(pct.rounded()))% used"
   }
 
   static func formatRemaining(_ remaining: Double?) -> String {
-    guard let remaining else { return "Unavailable" }
+    guard let remaining else { return "Not reported" }
     let pct = remaining * 100.0
     if pct > 0.0 && pct < 1.0 { return "<1% left" }
     return "\(Int(pct.rounded()))% left"
   }
 
   static func formatReset(_ date: Date?) -> String {
-    guard let date else { return "Reset time unavailable" }
+    guard let date else { return "Reset time not reported" }
     return "Resets " + DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
   }
 
@@ -203,278 +223,12 @@ struct UsageWindowModel: Equatable, Sendable {
   }
 }
 
-struct SynthAllowanceModel: Equatable, Sendable {
-  let plan: String?
-  let includedLimitMicros: Int64?
-  let includedUsedMicros: Int64?
-  let includedRemainingMicros: Int64?
-  let purchasedCreditsMicros: Int64?
-  let autoReloadEnabled: Bool?
-  let resetAt: Date?
-  let priceUnitLabel: String?
-
-  var remainingFraction: Double? {
-    guard let limit = includedLimitMicros, limit > 0,
-          let remaining = includedRemainingMicros else { return nil }
-    return min(1.0, max(0.0, Double(remaining) / Double(limit)))
-  }
-
-  static func formatMicrosUSD(_ micros: Int64?) -> String {
-    guard let micros else { return "Unavailable" }
-    let dollars = Double(micros) / 1_000_000.0
-    return String(format: "$%.2f", dollars)
-  }
-
-  private static func strictInt64(_ raw: Any?) -> Int64? {
-    guard let num = raw as? NSNumber, !(raw is Bool) else { return nil }
-    return num.int64Value
-  }
-
-  init?(payload: Object) {
-    self.plan = payload["plan"] as? String
-    self.includedLimitMicros = Self.strictInt64(payload["included_limit_micros"])
-    self.includedUsedMicros = Self.strictInt64(payload["included_used_micros"])
-    self.includedRemainingMicros = Self.strictInt64(payload["included_remaining_micros"])
-    self.purchasedCreditsMicros = Self.strictInt64(payload["purchased_credits_micros"])
-    self.autoReloadEnabled = payload["auto_reload_enabled"] as? Bool
-    self.resetAt = (payload["reset_at"] as? String).flatMap(UsageWindowModel.parseISO8601)
-    if let pu = payload["price_units"] as? Object, let unit = pu["unit"] as? String {
-      var parts = [String]()
-      if let inM = Self.strictInt64(pu["input_micros_per_unit"]) {
-        parts.append("in " + Self.formatMicrosUSD(inM))
-      }
-      if let outM = Self.strictInt64(pu["output_micros_per_unit"]) {
-        parts.append("out " + Self.formatMicrosUSD(outM))
-      }
-      self.priceUnitLabel = parts.isEmpty ? nil : parts.joined(separator: " ") + " " + unit.replacingOccurrences(of: "per_", with: "/")
-    } else {
-      self.priceUnitLabel = nil
-    }
-  }
-}
-
-struct AccountRateLimitSnapshot: Equatable, Sendable {
-  let source: String
-  let sourceLabel: String
-  let provider: String
-  let accountID: String?
-  let isActiveCore: Bool
-  let state: String
-  /// Measured remaining fraction in [0.0, 1.0]; `nil` distinguishes missing data from `0.0`.
-  let remainingFraction: Double?
-  let resetAt: Date?
-  let resetLabel: String
-  let windows: [UsageWindowModel]
-  let synthAllowance: SynthAllowanceModel?
-  let unavailableReason: String?
-  let isPartial: Bool
-  let reasonCode: String?
-
-  var usedFraction: Double? {
-    guard let remainingFraction else { return nil }
-    return min(1.0, max(0.0, 1.0 - remainingFraction))
-  }
-
-  var remainingLabel: String {
-    if state == "signed_out" { return "Signed out" }
-    if state == "revoked" { return "Revoked" }
-    if state == "unavailable" { return unavailableReason ?? "Usage unavailable" }
-    return UsageWindowModel.formatRemaining(remainingFraction)
-  }
-
-  init?(payload: Object) {
-    guard let source = payload["source"] as? String,
-          let scope = payload["scope"] as? Object,
-          let provider = scope["provider"] as? String else { return nil }
-    self.source = source
-    self.sourceLabel = payload["source_label"] as? String ?? source.capitalized
-    self.provider = provider
-    self.accountID = scope["account_id"] as? String
-    self.isActiveCore = payload["is_active_core"] as? Bool ?? false
-    self.state = payload["state"] as? String ?? "connected"
-    let rawWindows = payload["windows"] as? [Object] ?? []
-    let parsedWindows = rawWindows.compactMap(UsageWindowModel.init(payload:))
-    self.windows = parsedWindows
-    let measuredWindows = parsedWindows.filter { $0.remainingFraction != nil }
-    let bindingWindow = measuredWindows.min {
-      ($0.remainingFraction ?? 1.0) < ($1.remainingFraction ?? 1.0)
-    }
-    if let raw = payload["remaining_fraction"] as? NSNumber, !(payload["remaining_fraction"] is Bool) {
-      self.remainingFraction = min(1.0, max(0.0, raw.doubleValue))
-    } else {
-      self.remainingFraction = bindingWindow?.remainingFraction
-    }
-    let parsedReset = (payload["reset_at"] as? String).flatMap(UsageWindowModel.parseISO8601)
-      ?? bindingWindow?.resetAt
-    self.resetAt = parsedReset
-    self.resetLabel = payload["reset_label"] as? String
-      ?? bindingWindow?.resetLabel
-      ?? UsageWindowModel.formatReset(parsedReset)
-    self.synthAllowance = (payload["synth_allowance"] as? Object).flatMap(SynthAllowanceModel.init(payload:))
-    self.unavailableReason = payload["unavailable_reason"] as? String
-    self.isPartial = payload["partial"] as? Bool ?? false
-    self.reasonCode = payload["reason"] as? String
-  }
-}
-
-struct CoreUsageRingModel: Equatable, Sendable {
-  let activeCoreProvider: String
-  let activeCoreAccountID: String?
-  let ringState: String
-  /// Used fraction strictly from the active Core subscription; `nil` when missing or signed out.
-  let usedFraction: Double?
-  let remainingFraction: Double?
-  let resetLabel: String
-  let connectedSubscriptions: [AccountRateLimitSnapshot]
-
-  /// Strictly isolates the Core sidebar ring to the active Core subscription only.
-  init(
-    activeCoreProvider: String,
-    activeCoreAccountID: String?,
-    connectedSubscriptions: [AccountRateLimitSnapshot]
-  ) {
-    self.activeCoreProvider = activeCoreProvider
-    self.activeCoreAccountID = activeCoreAccountID
-    self.connectedSubscriptions = connectedSubscriptions
-    // Prefer the exact account; a snapshot without an account id still names the Core provider.
-    let active = connectedSubscriptions.filter(\.isActiveCore)
-    let core = active.first { $0.provider == activeCoreProvider && $0.accountID == activeCoreAccountID }
-      ?? active.first { $0.provider == activeCoreProvider && ($0.accountID == nil || activeCoreAccountID == nil) }
-      ?? (active.count == 1 ? active.first : nil)
-    if let core {
-      self.remainingFraction = core.state == "signed_out" || core.state == "unavailable"
-        ? nil
-        : core.remainingFraction
-      self.usedFraction = self.remainingFraction.map { min(1.0, max(0.0, 1.0 - $0)) }
-      if core.state == "signed_out" {
-        self.ringState = "signed_out"
-      } else if let rem = self.remainingFraction {
-        self.ringState = rem <= 0.0 ? "exhausted" : "measured"
-      } else {
-        self.ringState = "unavailable"
-      }
-      self.resetLabel = core.resetLabel
-    } else {
-      self.remainingFraction = nil
-      self.usedFraction = nil
-      self.ringState = "unavailable"
-      self.resetLabel = "Reset time unavailable"
-    }
-  }
-
-  init?(desktopPayload: Object) {
-    guard let scope = desktopPayload["active_core_scope"] as? Object,
-          let provider = scope["provider"] as? String else { return nil }
-    let accountID = scope["account_id"] as? String
-    let rawSubs = desktopPayload["connected_subscriptions"] as? [Object] ?? []
-    let subs = rawSubs.compactMap(AccountRateLimitSnapshot.init(payload:))
-    self.init(
-      activeCoreProvider: provider,
-      activeCoreAccountID: accountID,
-      connectedSubscriptions: subs
-    )
-  }
-
-  @MainActor
-  func renderRingImage() -> NSImage {
-    let fraction = usedFraction
-    let image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { _ in
-      let track = NSBezierPath(ovalIn: NSRect(x: 2, y: 2, width: 20, height: 20))
-      track.lineWidth = 2
-      NSColor.black.withAlphaComponent(0.23).setStroke()
-      track.stroke()
-      NSColor.black.setStroke()
-      if let fraction, fraction > 0 {
-        let arc = NSBezierPath()
-        arc.appendArc(
-          withCenter: NSPoint(x: 12, y: 12),
-          radius: 10,
-          startAngle: 90,
-          endAngle: 90 - 360 * fraction,
-          clockwise: true
-        )
-        arc.lineWidth = 2
-        arc.lineCapStyle = .round
-        arc.stroke()
-      }
-      let dot = NSBezierPath(roundedRect: NSRect(x: 8.5, y: 8.5, width: 7, height: 7), xRadius: 1.5, yRadius: 1.5)
-      var rotation = AffineTransform.identity
-      rotation.translate(x: 12, y: 12)
-      rotation.rotate(byDegrees: 45)
-      rotation.translate(x: -12, y: -12)
-      dot.transform(using: rotation)
-      if fraction == nil {
-        dot.stroke()
-      } else {
-        NSColor.black.setFill()
-        dot.fill()
-      }
-      return true
-    }
-    image.isTemplate = true
-    return image
-  }
-}
-
-// MARK: - SUB-616: Hover-Preview / Click-Pin / Click-Dismiss Popover State Machine
-
-enum UsagePopoverState: String, Equatable, Sendable {
-  case closed
-  case hoverPreview
-  case pinned
-}
-
-@MainActor
-final class UsagePopoverController {
-  private(set) var state: UsagePopoverState = .closed
-  private(set) var instanceID: Int = 0
-  private(set) var model: CoreUsageRingModel?
-
-  var isOpen: Bool { state != .closed }
-  var isPinned: Bool { state == .pinned }
-
-  func onHoverEnter(model: CoreUsageRingModel) {
-    self.model = model
-    if state == .closed {
-      instanceID += 1
-      state = .hoverPreview
-    }
-  }
-
-  func onHoverExit() {
-    if state == .hoverPreview {
-      state = .closed
-    }
-  }
-
-  func onClick(model: CoreUsageRingModel) {
-    if state == .pinned {
-      state = .closed
-      return
-    }
-    self.model = model
-    if state == .closed {
-      instanceID += 1
-    }
-    // Transitioning hoverPreview -> pinned retains the exact same instanceID.
-    state = .pinned
-  }
-
-  func onEscape() { state = .closed }
-  func onClickOutside() { state = .closed }
-  func onAppResign() { state = .closed }
-
-  func refreshIfOpen(model: CoreUsageRingModel) {
-    guard isOpen else { return }
-    self.model = model
-  }
-}
-
 // MARK: - SUB-615: Native AppKit Model Picker Popover View Controller
 
 @MainActor
 final class ModelPickerPopoverViewController: NSViewController {
   var onSelectModel: ((String, String, String?, Bool, String?) -> Void)?
+  var onSignIn: ((AuthProviderKind) -> Void)?
   var onCancelPendingEffort: (() -> Void)?
   var onRevisePendingEffort: ((String) -> Void)?
   var onDismiss: (() -> Void)?
@@ -490,23 +244,27 @@ final class ModelPickerPopoverViewController: NSViewController {
   private(set) var pendingCancelButton: NSButton?
   private(set) var pendingReviseButton: NSButton?
   private(set) var reviseEffortButtons: [NSButton] = []
+  private(set) var signInButtons: [NSButton] = []
   private(set) var isRevisingPending: Bool = false
   private var userSelectedEffort: Bool = false
 
   private let stack = NSStackView()
+  static let width: CGFloat = 340
 
   override func loadView() {
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 240))
+    // Six effort levels need more room than three.
+    container.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.width).isActive = true
     stack.orientation = .vertical
     stack.alignment = .leading
-    stack.spacing = 6
+    stack.spacing = 8
     stack.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(stack)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-      stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-      stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-      stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+      stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+      stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+      stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+      stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
     ])
     self.view = container
   }
@@ -544,98 +302,152 @@ final class ModelPickerPopoverViewController: NSViewController {
     rebuildUI()
   }
 
+  /// The popover is as tall as what it lists.
   private func rebuildUI() {
+    fill()
+    view.layoutSubtreeIfNeeded()
+    preferredContentSize = view.fittingSize
+    view.setFrameSize(preferredContentSize)
+  }
+
+  private func fill() {
     stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
     effortControl = nil; speedControl = nil; persistentCheckbox = nil
-    pendingCancelButton = nil; pendingReviseButton = nil; reviseEffortButtons = []
+    pendingCancelButton = nil; pendingReviseButton = nil; reviseEffortButtons = []; signInButtons = []
     guard let snapshot else { return }
 
-    let headerText = snapshot.catalogOrigin.map { "\(snapshot.targetLabel) · \($0)" } ?? snapshot.targetLabel
-    stack.addArrangedSubview(makeLabel(headerText, size: 12, weight: .semibold, color: WorkspaceType.body))
-
-    let activeOpt = highlightedOption
-    if let pending = snapshot.pendingEffort {
-      let row = NSStackView(); row.orientation = .horizontal; row.spacing = 6
-      row.addArrangedSubview(makeLabel(pending.displayState, size: 11, weight: .medium, color: WorkspaceType.body))
-      if pending.canCancel {
-        let btn = NSButton(title: "Cancel", target: self, action: #selector(handleCancelPending))
-        btn.bezelStyle = .inline; btn.setAccessibilityLabel("Cancel pending effort"); pendingCancelButton = btn; row.addArrangedSubview(btn)
-      }
-      if pending.canRevise {
-        let btn = NSButton(title: "Revise", target: self, action: #selector(handleRevisePending))
-        btn.bezelStyle = .inline; btn.setAccessibilityLabel("Revise pending effort"); pendingReviseButton = btn; row.addArrangedSubview(btn)
-      }
-      stack.addArrangedSubview(row)
-      if isRevisingPending, let activeOpt, !activeOpt.supportedEfforts.isEmpty {
-        let targetRow = NSStackView(); targetRow.orientation = .horizontal; targetRow.spacing = 4
-        targetRow.addArrangedSubview(makeLabel("Target", size: 10, weight: .medium, color: WorkspaceType.muted))
-        for (idx, effort) in activeOpt.supportedEfforts.enumerated() {
-          let label = UnifiedModelPickerSnapshot.formatEffortLabel(effort)
-          let chip = NSButton(title: label, target: self, action: #selector(handleReviseTargetClicked(_:)))
-          chip.tag = idx; chip.bezelStyle = .inline; chip.setAccessibilityLabel("Revise effort · \(label)")
-          chip.state = (effort == pending.pendingEffort) ? .on : .off
-          reviseEffortButtons.append(chip); targetRow.addArrangedSubview(chip)
-        }
-        stack.addArrangedSubview(targetRow)
-      }
-    }
-
+    let heading = makeLabel(snapshot.role == "core" ? "Model" : snapshot.targetLabel, size: 13, weight: .semibold, color: WorkspaceType.body)
+    heading.toolTip = snapshot.catalogOrigin
+    stack.addArrangedSubview(heading)
     if snapshot.options.isEmpty {
-      stack.addArrangedSubview(makeLabel(snapshot.emptyStateReason ?? "No models available", size: 11, weight: .regular, color: WorkspaceType.muted))
-      return
+      stack.addArrangedSubview(makeLabel(snapshot.emptyStateReason ?? "No models available", size: 12, weight: .regular, color: WorkspaceType.muted))
     }
-
-    for (idx, option) in snapshot.options.enumerated() {
-      let title = option.displayName + (option.isCurrent ? " · Active" : "")
-      let button = NSButton(title: title, target: self, action: #selector(handleModelClicked(_:)))
-      button.tag = idx; button.bezelStyle = .recessed; button.isEnabled = option.selectable
-      button.setAccessibilityLabel(title); button.setAccessibilityValue(option.isCurrent ? "Selected" : "")
-      stack.addArrangedSubview(button)
-      var meta = [option.providerLabel, option.costBasis]
-      if !option.capabilitiesSummary.isEmpty { meta.append(option.capabilitiesSummary.joined(separator: " · ")) }
-      if !option.selectable, let reason = option.disabledReason { meta.append(reason) }
-      stack.addArrangedSubview(makeLabel(meta.joined(separator: " · "), size: 10, weight: .regular, color: WorkspaceType.muted))
+    let providers = snapshot.options.map(\.providerLabel).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+    let named = providers.count + snapshot.signIn.count > 1
+    for provider in providers {
+      let models = NSStackView()
+      models.orientation = .vertical; models.alignment = .leading; models.spacing = 2
+      if named { models.addArrangedSubview(makeLabel(provider, size: 11, weight: .medium, color: WorkspaceType.muted)) }
+      for (idx, option) in snapshot.options.enumerated() where option.providerLabel == provider {
+        let choice = ModelChoice(option, named: named, target: self, action: #selector(handleModelClicked(_:)))
+        choice.tag = idx
+        models.addArrangedSubview(choice)
+        choice.widthAnchor.constraint(equalTo: models.widthAnchor).isActive = true
+      }
+      addFull(models)
     }
-
-    if let activeOpt {
-      if !activeOpt.supportedEfforts.isEmpty {
-        let selectedIdx = previewPersistent ? nil : (previewEffort ?? activeOpt.defaultEffort).flatMap { activeOpt.supportedEfforts.firstIndex(of: $0) }
-        let (row, ctrl) = makeSegmentedRow(
-          "Effort", labels: activeOpt.supportedEfforts.map(UnifiedModelPickerSnapshot.formatEffortLabel),
-          selectedIndex: selectedIdx, enabled: activeOpt.selectable && !previewPersistent, action: #selector(handleEffortChanged(_:))
-        )
-        effortControl = ctrl; stack.addArrangedSubview(row)
-      }
-      if activeOpt.persistentModeAvailable {
-        let toggle = NSButton(checkboxWithTitle: "Persistent", target: self, action: #selector(handleTogglePersistent(_:)))
-        toggle.state = previewPersistent ? .on : .off; toggle.setAccessibilityLabel("Persistent mode")
-        persistentCheckbox = toggle; stack.addArrangedSubview(toggle)
-      } else if activeOpt.modelID == "gpt-6.3-astra", let reason = activeOpt.persistentModeDisabledReason {
-        stack.addArrangedSubview(makeLabel("Persistent · \(reason)", size: 10, weight: .regular, color: WorkspaceType.muted))
-      }
-      if !activeOpt.supportedTiers.isEmpty {
-        let selectedIdx = (previewTier ?? activeOpt.defaultTier).flatMap { activeOpt.supportedTiers.firstIndex(of: $0) }
-        let (row, ctrl) = makeSegmentedRow(
-          "Speed", labels: activeOpt.supportedTiers.map { $0.capitalized },
-          selectedIndex: selectedIdx, enabled: activeOpt.selectable, action: #selector(handleSpeedChanged(_:))
-        )
-        speedControl = ctrl; stack.addArrangedSubview(row)
-      }
-    }
-
-    for window in snapshot.usageWindows {
-      stack.addArrangedSubview(makeLabel("\(window.label) · \(window.remainingLabel)", size: 10, weight: .regular, color: WorkspaceType.muted))
+    for (idx, account) in snapshot.signIn.enumerated() { addSignIn(account, tag: idx) }
+    if let activeOpt = highlightedOption { addControls(activeOpt, snapshot) }
+    if !snapshot.usageWindows.isEmpty {
+      addRule()
+      for window in snapshot.usageWindows { addFull(FactGrid.row(window.label, window.remainingLabel)) }
     }
   }
 
-  private func makeSegmentedRow(_ title: String, labels: [String], selectedIndex: Int?, enabled: Bool, action: Selector) -> (NSStackView, NSSegmentedControl) {
-    let row = NSStackView(); row.orientation = .horizontal; row.spacing = 6
-    row.addArrangedSubview(makeLabel(title, size: 11, weight: .medium, color: WorkspaceType.body))
-    let ctrl = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: self, action: action)
-    ctrl.controlSize = .small; ctrl.isEnabled = enabled; ctrl.setAccessibilityLabel(title)
-    if let selectedIndex { ctrl.selectedSegment = selectedIndex }
-    row.addArrangedSubview(ctrl)
-    return (row, ctrl)
+  private func addFull(_ row: NSView) {
+    stack.addArrangedSubview(row)
+    row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+  }
+
+  /// The account's name, what it opens, and its sign-in.
+  private func addSignIn(_ account: ModelSignIn, tag: Int) {
+    let name = makeLabel(account.label, size: 13, weight: .regular, color: WorkspaceType.body)
+    let models = makeLabel(account.missing ?? account.models.joined(separator: ", "), size: 11, weight: .regular, color: WorkspaceType.muted)
+    models.toolTip = account.models.joined(separator: "\n")
+    models.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    let words = NSStackView(views: [name, models]); words.orientation = .vertical; words.alignment = .leading; words.spacing = 1
+    let button = NSButton(title: "Sign in", target: self, action: #selector(handleSignIn(_:)))
+    button.tag = tag
+    button.isEnabled = account.missing == nil
+    button.setAccessibilityLabel("Sign in with \(account.label)")
+    button.setContentHuggingPriority(.required, for: .horizontal)
+    signInButtons.append(button)
+    let row = NSStackView(views: [words, button]); row.alignment = .centerY; row.distribution = .fill
+    addRule()
+    addFull(row)
+  }
+
+  @objc private func handleSignIn(_ sender: NSButton) {
+    guard let accounts = snapshot?.signIn, accounts.indices.contains(sender.tag) else { return }
+    onSignIn?(accounts[sender.tag].provider)
+  }
+
+  private func addRule() {
+    let rule = NSBox(); rule.boxType = .separator
+    addFull(rule)
+  }
+
+  private func addControls(_ option: UnifiedModelOption, _ snapshot: UnifiedModelPickerSnapshot) {
+    guard !option.supportedEfforts.isEmpty || !option.supportedTiers.isEmpty || option.persistentModeAvailable
+            || snapshot.pendingEffort != nil else { return }
+    addRule()
+    if !option.supportedEfforts.isEmpty {
+      let selected = previewPersistent ? nil : (previewEffort ?? option.defaultEffort).flatMap { option.supportedEfforts.firstIndex(of: $0) }
+      effortControl = addSegments("Effort", labels: option.supportedEfforts.map(UnifiedModelPickerSnapshot.formatEffortLabel),
+                                  selectedIndex: selected, isOpen: option.selectable, action: #selector(handleEffortChanged(_:)))
+    }
+    if let pending = snapshot.pendingEffort { addPending(pending, option) }
+    if option.persistentModeAvailable {
+      let toggle = AccentButton(checkboxWithTitle: "Persistent", target: self, action: #selector(handleTogglePersistent(_:)))
+      toggle.state = previewPersistent ? .on : .off; toggle.setAccessibilityLabel("Persistent mode")
+      persistentCheckbox = toggle
+      addControl("", toggle)
+    } else if option.modelID == "gpt-6.3-astra", let reason = option.persistentModeDisabledReason {
+      addControl("Persistent", makeLabel(reason, size: 12, weight: .regular, color: WorkspaceType.muted))
+    }
+    if !option.supportedTiers.isEmpty {
+      let selected = (previewTier ?? option.defaultTier).flatMap { option.supportedTiers.firstIndex(of: $0) }
+      speedControl = addSegments("Speed", labels: option.supportedTiers.map { $0.capitalized },
+                                 selectedIndex: selected, isOpen: option.selectable, action: #selector(handleSpeedChanged(_:)))
+    }
+  }
+
+  /// The change that has not happened yet, under the control it belongs to.
+  private func addPending(_ pending: UnifiedPendingEffortBanner, _ option: UnifiedModelOption) {
+    addControl("", makeLabel(pending.displayState, size: 12, weight: .regular, color: StateTone.warn.color))
+    var actions = [NSView]()
+    if pending.canCancel {
+      let button = NSButton(title: "Cancel", target: self, action: #selector(handleCancelPending))
+      button.setAccessibilityLabel("Cancel pending effort"); pendingCancelButton = button; actions.append(button)
+    }
+    if pending.canRevise {
+      let button = NSButton(title: "Revise", target: self, action: #selector(handleRevisePending))
+      button.setAccessibilityLabel("Revise pending effort"); pendingReviseButton = button; actions.append(button)
+    }
+    if !actions.isEmpty { addControl("", NSStackView(views: actions)) }
+    guard isRevisingPending, !option.supportedEfforts.isEmpty else { return }
+    reviseEffortButtons = option.supportedEfforts.enumerated().map { idx, effort in
+      let label = UnifiedModelPickerSnapshot.formatEffortLabel(effort)
+      let chip = AccentButton(title: label, target: self, action: #selector(handleReviseTargetClicked(_:)))
+      chip.tag = idx; chip.setButtonType(.pushOnPushOff); chip.setAccessibilityLabel("Revise effort · \(label)")
+      chip.state = (effort == pending.pendingEffort) ? .on : .off
+      return chip
+    }
+    let choices = NSStackView(views: reviseEffortButtons); choices.spacing = 4
+    addControl("Change to", choices)
+  }
+
+  /// One column of names, one of controls, on one baseline.
+  private func addControl(_ title: String, _ control: NSView) {
+    let name = makeLabel(title, size: 13, weight: .regular, color: WorkspaceType.body)
+    name.widthAnchor.constraint(equalToConstant: 68).isActive = true
+    let row = NSStackView(views: [name, control]); row.alignment = .firstBaseline; row.spacing = 8
+    stack.addArrangedSubview(row)
+    row.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+  }
+
+  /// A choice. With nothing to choose its value stands in words: AppKit writes a closed choice in grey on grey.
+  private func addSegments(_ title: String, labels: [String], selectedIndex: Int?, isOpen: Bool, action: Selector) -> NSSegmentedControl? {
+    guard isOpen, labels.count > 1 else {
+      let words = selectedIndex.map { labels[$0] } ?? labels.joined(separator: " · ")
+      addControl(title, makeLabel(words, size: 13, weight: .regular, color: WorkspaceType.muted))
+      return nil
+    }
+    let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: self, action: action)
+    control.setAccessibilityLabel(title)
+    if let selectedIndex { control.selectedSegment = selectedIndex }
+    addControl(title, control)
+    return control
   }
 
   @objc private func handleModelClicked(_ sender: NSButton) {
@@ -655,7 +467,7 @@ final class ModelPickerPopoverViewController: NSViewController {
     guard let snapshot, let opt = highlightedOption,
           sender.selectedSegment >= 0, sender.selectedSegment < opt.supportedEfforts.count else { return }
     let chosen = opt.supportedEfforts[sender.selectedSegment]
-    previewPersistent = false; previewEffort = chosen; userSelectedEffort = true
+    previewEffort = chosen; userSelectedEffort = true
     if snapshot.pendingEffort != nil {
       if isRevisingPending {
         isRevisingPending = false; userSelectedEffort = false
@@ -663,6 +475,8 @@ final class ModelPickerPopoverViewController: NSViewController {
       }
       return
     }
+    // The client takes a fixed effort or Persistent, never both: choosing one ends the other.
+    previewPersistent = false; persistentCheckbox?.state = .off
     if opt.isCurrent && opt.selectable {
       userSelectedEffort = false
       onSelectModel?(opt.providerID, opt.modelID, chosen, false, previewTier ?? opt.defaultTier)
@@ -680,9 +494,11 @@ final class ModelPickerPopoverViewController: NSViewController {
 
   @objc private func handleTogglePersistent(_ sender: NSButton) {
     previewPersistent = (sender.state == .on)
-    if previewPersistent { previewEffort = nil; userSelectedEffort = false; effortControl?.selectedSegment = -1 }
-    effortControl?.isEnabled = !previewPersistent
-    guard let opt = highlightedOption, opt.isCurrent && opt.selectable else { return }
+    if previewPersistent { previewEffort = nil; userSelectedEffort = false }
+    guard let opt = highlightedOption else { return }
+    let shown = previewPersistent ? nil : (previewEffort ?? opt.defaultEffort).flatMap { opt.supportedEfforts.firstIndex(of: $0) }
+    effortControl?.selectedSegment = shown ?? -1
+    guard opt.isCurrent && opt.selectable else { return }
     onSelectModel?(opt.providerID, opt.modelID, previewPersistent ? nil : (previewEffort ?? opt.defaultEffort), previewPersistent, previewTier ?? opt.defaultTier)
   }
 
@@ -722,70 +538,63 @@ final class ModelPickerPopoverViewController: NSViewController {
   }
 }
 
-// MARK: - SUB-616: Native AppKit Usage Summary Popover View Controller
-
+/// One model: a check mark, its name, and what it costs. The whole row is the button.
 @MainActor
-final class UsageSummaryPopoverViewController: NSViewController {
-  private let stack = NSStackView()
+private final class ModelChoice: NSButton {
+  private let ground = NSColor.labelColor.withAlphaComponent(0.06)
+  private var hovering = false { didSet { needsDisplay = true } }
 
-  override func loadView() {
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 140))
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = 6
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    container.addSubview(stack)
+  /// NAMED: the provider stands over the group, so the row need not repeat it.
+  init(_ option: UnifiedModelOption, named: Bool, target: AnyObject, action: Selector) {
+    super.init(frame: .zero)
+    self.target = target; self.action = action
+    title = option.title; isBordered = false; isEnabled = option.selectable
+    setButtonType(.momentaryChange)
+    attributedTitle = NSAttributedString(string: "")
+    let payer = [option.providerLabel, option.costBasis].filter { !$0.isEmpty && !(named && $0 == option.providerLabel) }
+    let price = payer.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: " · ")
+    let meta = option.selectable ? price : option.disabledReason ?? price
+    setAccessibilityLabel(option.title + (option.isCurrent ? " · Active" : ""))
+    setAccessibilityValue(option.isCurrent ? "Selected" : "")
+    setAccessibilityHelp(meta)
+    toolTip = ([option.title, meta] + option.capabilitiesSummary).joined(separator: "\n")
+    let check = NSImageView()
+    check.image = option.isCurrent ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)) : nil
+    check.contentTintColor = StateTone.accent.color
+    check.widthAnchor.constraint(equalToConstant: 16).isActive = true
+    let name = NSTextField(labelWithString: option.title)
+    name.font = .systemFont(ofSize: 13, weight: option.isCurrent ? .semibold : .regular)
+    name.textColor = option.selectable ? WorkspaceType.body : WorkspaceType.muted
+    let sub = NSTextField(labelWithString: meta)
+    sub.font = .systemFont(ofSize: 11); sub.textColor = WorkspaceType.muted
+    for field in [name, sub] {
+      field.lineBreakMode = .byTruncatingTail
+      field.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    }
+    sub.isHidden = meta.isEmpty
+    let words = NSStackView(views: [name, sub]); words.orientation = .vertical; words.alignment = .leading; words.spacing = 1
+    let row = NSStackView(views: [check, words]); row.spacing = 6; row.alignment = .centerY
+    row.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(row)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-      stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-      stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-      stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+      heightAnchor.constraint(equalToConstant: 40),
+      row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+      row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+      row.centerYAnchor.constraint(equalTo: centerYAnchor),
     ])
-    self.view = container
+    addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
   }
 
-  func update(model: CoreUsageRingModel) {
-    stack.arrangedSubviews.forEach {
-      stack.removeArrangedSubview($0)
-      $0.removeFromSuperview()
-    }
-    if model.connectedSubscriptions.isEmpty {
-      stack.addArrangedSubview(makeLabel("Usage unavailable", size: 11, weight: .regular, color: WorkspaceType.muted))
-      return
-    }
-    for sub in model.connectedSubscriptions {
-      let badge = sub.isActiveCore ? " · Core" : ""
-      let heading = "\(sub.sourceLabel)\(badge) · \(sub.remainingLabel)"
-      stack.addArrangedSubview(makeLabel(heading, size: 12, weight: sub.isActiveCore ? .semibold : .medium, color: WorkspaceType.body))
-      if sub.state == "connected" || sub.state == "exhausted" {
-        let measuredWindows = sub.windows.filter { $0.remainingFraction != nil }
-        for window in measuredWindows {
-          let line = "\(window.label) · \(window.usedLabel) · \(window.resetLabel)"
-          stack.addArrangedSubview(makeLabel(line, size: 11, weight: .regular, color: WorkspaceType.muted))
-        }
-        if let synth = sub.synthAllowance {
-          var parts = [String]()
-          if let plan = synth.plan { parts.append(plan) }
-          if let rem = synth.includedRemainingMicros, let limit = synth.includedLimitMicros {
-            parts.append("\(SynthAllowanceModel.formatMicrosUSD(rem)) / \(SynthAllowanceModel.formatMicrosUSD(limit))")
-          }
-          if let price = synth.priceUnitLabel { parts.append(price) }
-          if !parts.isEmpty {
-            stack.addArrangedSubview(makeLabel(parts.joined(separator: " · "), size: 11, weight: .regular, color: WorkspaceType.muted))
-          }
-        }
-        if sub.windows.isEmpty && sub.resetAt != nil {
-          stack.addArrangedSubview(makeLabel(sub.resetLabel, size: 10, weight: .regular, color: WorkspaceType.muted))
-        }
-      }
-    }
-  }
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { nil }
 
-  private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
-    let field = NSTextField(labelWithString: text)
-    field.font = .systemFont(ofSize: size, weight: weight)
-    field.textColor = color
-    field.lineBreakMode = .byTruncatingTail
-    return field
+  override func mouseEntered(with event: NSEvent) { hovering = isEnabled }
+  override func mouseExited(with event: NSEvent) { hovering = false }
+  override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+  override func draw(_ dirtyRect: NSRect) {
+    guard hovering else { return }
+    ground.setFill()
+    NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
   }
 }

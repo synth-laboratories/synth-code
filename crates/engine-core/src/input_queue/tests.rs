@@ -211,3 +211,23 @@ fn cancelled_turn_withdraws_pending_steer_instead_of_requeueing() -> Result<(), 
     assert_eq!(unbound, pending);
     Ok(())
 }
+
+#[test]
+fn only_the_paused_turn_puts_its_input_back() -> Result<(), QueueError> {
+    let turn = EntityId("paused".into());
+    let other = EntityId("other".into());
+    let queued = Entry::submit(request("input", None), None, 0, None)?;
+    assert!(queued.evidence(Delivery::ProviderPaused { turn: &turn }).is_err());
+    let admitted = queued.evidence(Delivery::Admit { turn: &turn })?;
+    assert!(admitted.evidence(Delivery::ProviderPaused { turn: &other }).is_err());
+
+    let waiting = admitted.evidence(Delivery::ProviderPaused { turn: &turn })?;
+    assert!(waiting.ready());
+    assert_eq!(waiting.submission(), queued.submission());
+    let again = waiting.evidence(Delivery::Admit { turn: &other })?;
+    assert_eq!(again.outcome(), &Input::Admitted { turn: other });
+    // The turn that met the pause has no hold on the input any more.
+    assert!(again.evidence(Delivery::ProviderPaused { turn: &turn }).is_err());
+    assert_eq!(waiting.evidence(Delivery::Withdraw)?.outcome(), &Input::Withdrawn);
+    Ok(())
+}

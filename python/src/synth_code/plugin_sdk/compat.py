@@ -11,20 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..versioning import HOST_RELEASE
 from .bundle import DEFAULT_HOST_DEPS, verify_bundle
 from .bundle_models import BundleFormat, PackageError
 from .compat_examples import CompatExampleSet, build_compat_examples
-from .compat_suite import run_behavioral_checks, run_isolated_plugin_pytest
+from .compat_suite import run_behavioral_checks, run_plugin_pytest
 from .contracts import (
     PUBLIC_SDK_API_VERSION,
-    ApprovalTier,
     Capability,
     ClientSurface,
     JsonObject,
     PlatformTarget,
     PluginKind,
     PluginManifest,
-    SdkErrorCode,
     SdkValidationError,
     parse_semver,
     version_satisfies,
@@ -50,7 +49,7 @@ COMPAT_REPORT_SCHEMA_VERSION = "synth-plugin-compat-report/v1"
 
 @dataclass(frozen=True, slots=True)
 class HostCompatibilityProfile:
-    host_version: str = "0.0.6"
+    host_version: str = HOST_RELEASE
     sdk_api_version: int = PUBLIC_SDK_API_VERSION
     python_version: str = f"{sys.version_info.major}.{sys.version_info.minor}"
     supported_surfaces: frozenset[ClientSurface] = frozenset(ClientSurface)
@@ -626,13 +625,13 @@ def check_plugin_compatibility(
                     passed=False,
                     severity="error",
                     diagnostic="behavioral tests for third-party plugins require explicit authorized=True",
-                    remediation="Review plugin code/grants and re-run with authorized=True in an isolated environment.",
+                    remediation="Review the plugin's code and grants, then re-run with authorized=True. It runs as you, without a sandbox.",
                 )
             )
         elif all(c.passed for c in checks if c.severity == "error"):
             run_behavioral_checks(target, manifest, prof, checks, behavioral_sample_inputs)
             if run_plugin_tests:
-                run_isolated_plugin_pytest(target, checks)
+                run_plugin_pytest(target, checks)
 
     return _build_report(
         plugin_id=manifest.id,

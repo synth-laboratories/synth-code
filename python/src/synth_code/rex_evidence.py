@@ -6,6 +6,7 @@ import curses
 import json
 from typing import Any
 
+from .edition import Feature, feature_available
 from .view import fit_cells, run_curses
 
 _PIN_CONTEXT_KEYS = ("job", "harbor_job_id", "glyph_run_id", "status")
@@ -206,6 +207,7 @@ def show_revision(client, source, view_id, revision, trial=None):
 def _card(screen, lines, show_canvas):
     first = 0
     offer = None
+    remote = feature_available(Feature.REX_REMOTE)
     while True:
         height, width = screen.getmaxyx()
         capacity = max(1, height - (4 if offer else 1))
@@ -215,7 +217,7 @@ def _card(screen, lines, show_canvas):
             if width > 1:
                 screen.addstr(row, 0, fit_cells(line, width - 1))
         if height >= 2 and width > 12:
-            screen.addnstr(height - 1, 0, "c  Canvas   t  Tunnel", width - 1)
+            screen.addnstr(height - 1, 0, "c  Canvas   t  Tunnel" if remote else "c  Canvas", width - 1)
         if offer and height >= 5 and width >= 32:
             token, port = offer
             screen.addstr(height - 4, 0, "Canvas A " + token[:22])
@@ -223,7 +225,7 @@ def _card(screen, lines, show_canvas):
             screen.addstr(height - 2, 0, f"Canvas port {port}")
         screen.refresh()
         key = screen.getch()
-        if key == ord("t"):
+        if key == ord("t") and remote:
             offer = show_canvas(tunnel=True)
         if key == ord("c"):
             show_canvas()

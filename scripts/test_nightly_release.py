@@ -14,7 +14,7 @@ def _stable_version() -> str:
     if project.is_file():
         raw = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
         return raw.split(".dev", 1)[0]
-    return "0.0.6"
+    return "0.0.7"
 
 
 class ReleaseChannelTests(unittest.TestCase):

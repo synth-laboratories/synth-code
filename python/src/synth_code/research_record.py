@@ -20,8 +20,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .memory.paths import PROJECTS_DIR, RepoKey, memory_home
-from .memory.redact import SecretKind, redact
+from .memory_paths import PROJECTS_DIR, RepoKey, memory_home
+from .redact import SecretKind, redact
 
 __all__ = [
     "CITED_REQUIRED_KINDS", "DEFAULT_BRIEF_BYTES", "DEFAULT_QUERY_BYTES", "DEFAULT_QUERY_RESULTS", "MAX_BRIEF_BYTES", "MAX_ENTRIES", "MAX_ENTRY_BYTES", "MAX_LOG_BYTES", "MAX_QUERY_BYTES", "MAX_QUERY_RESULTS",
@@ -282,7 +282,9 @@ def _append_line_nofollow(dir_fd: int, filename: str, line: bytes) -> None:
 def _locked_dir(root_dir: Path, *, exclusive: bool, create: bool, create_lock: bool = False) -> Iterator[int]:
     with open_private_dir_nofollow(root_dir, create=create) as dir_fd:
         make_lock = create or create_lock
-        lock_fd = _open_private_fd(_LOCK_FILE, _LOCK_FILE, os.O_RDWR | (os.O_CREAT if make_lock else 0), expect_dir=False, dir_fd=dir_fd, allow_missing=not make_lock, io_code=RecordErrorCode.LOCK_ERROR)
+        # A reader changes no file, so it also works where the record may only be read.
+        flags = os.O_RDWR | os.O_CREAT if make_lock else os.O_RDWR if exclusive else os.O_RDONLY | os.O_NONBLOCK
+        lock_fd = _open_private_fd(_LOCK_FILE, _LOCK_FILE, flags, expect_dir=False, dir_fd=dir_fd, allow_missing=not make_lock, io_code=RecordErrorCode.LOCK_ERROR)
         if lock_fd is None:
             yield dir_fd; return
         try:
@@ -725,8 +727,14 @@ class ResearchRecordStore:
             if exc.code is RecordErrorCode.ENTRY_NOT_FOUND and exc.detail.startswith("missing:dir:"):
                 return self._empty_state()
             raise
-        with _locked_dir(self.root_dir, exclusive=True, create=False, create_lock=True) as dir_fd:
-            return _load_and_repair(dir_fd)
+        try:
+            with _locked_dir(self.root_dir, exclusive=True, create=False, create_lock=True) as dir_fd:
+                return _load_and_repair(dir_fd)
+        except ResearchRecordError as exc:
+            # The index only repeats the log. Whoever may not write it still read the whole record.
+            if isinstance(exc.__cause__, OSError) and exc.__cause__.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
+                return state
+            raise
     @staticmethod
     def _check_replay(state: _LoadedState, body: Mapping[str, Any]) -> AppendReceipt | None:
         idem_key = body["idempotency_key"]

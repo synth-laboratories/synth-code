@@ -4,14 +4,14 @@
 //! [`admit_step`] checks it against what the loop asked for; the turn receipt
 //! is then `{provider, thread:null, steps:[…], messages:<final step messages>}`
 //! ([`StepsTurnReceipt`]).
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
     adapter_frames::{Message, ProviderPayload},
-    provider_receipt::{ProviderReceipt, ProviderUsage, canonical},
+    provider_receipt::{ProviderReceipt, ProviderUsage, Wire, canonical},
     roles::DispatchProvider,
 };
 
@@ -61,17 +61,20 @@ pub(crate) struct StepAccounting {
     pub(crate) funding_source: AccountingField,
 }
 
-/// A provider-completed ordinary step that produced no visible output.
+/// A settled ordinary step that produced no visible output, so that the turn may go on from it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StepDisposition {
     CompletedEmpty,
+    /// The output limit ended the answer before any text or whole tool call.
+    OutputLimit,
 }
 
 impl StepDisposition {
     pub(crate) const fn wire_name(self) -> &'static str {
         match self {
             Self::CompletedEmpty => "completed_empty",
+            Self::OutputLimit => "output_limit",
         }
     }
 }
@@ -118,14 +121,21 @@ pub(crate) struct StepReceipt {
 }
 
 impl StepReceipt {
-    pub(crate) fn confirmed_empty(&self) -> bool {
-        self.disposition == Some(StepDisposition::CompletedEmpty)
+    /// The receipt proves what its disposition says: a measured answer, and nothing that could start a tool.
+    pub(crate) fn confirmed_unanswered(&self) -> bool {
+        let usage = self.usage.as_ref().and_then(MeasuredUsage::read);
+        let proven = match self.disposition {
+            None => false,
+            Some(StepDisposition::CompletedEmpty) => {
+                self.model == STEP_MODEL && usage.is_some_and(|usage| usage.only_reasoning())
+            }
+            Some(StepDisposition::OutputLimit) => usage.is_some(),
+        };
+        proven
             && self.provider == DispatchProvider::Inkling
-            && self.model == STEP_MODEL
             && self.messages.is_empty()
             && self.function_calls.is_empty()
             && valid_shoal_response_id(&self.turn)
-            && self.usage.as_ref().is_some_and(valid_completed_empty_usage)
     }
 }
 
@@ -172,6 +182,21 @@ impl PartialStepReceipt {
             return Err(StepRefusal::PartialWithFunctionCalls);
         }
         Ok(frame.receipt)
+    }
+
+    /// The partial receipt a failed turn keeps: the text the person already read.
+    /// `None` when the step had shown none.
+    pub(crate) fn turn_receipt(&self) -> Option<ProviderReceipt> {
+        (!self.messages.is_empty()).then(|| ProviderReceipt {
+            provider: self.provider,
+            model: Wire::Absent,
+            thread: Wire::Null,
+            turn: Wire::Value(self.turn.clone()),
+            messages: Wire::Value(self.messages.clone()),
+            usage: self.usage.clone().map_or(Wire::Null, Wire::Value),
+            session_reusable: Wire::Absent,
+            extra: BTreeMap::new(),
+        })
     }
 }
 
@@ -306,8 +331,8 @@ pub(crate) fn admit_step(
         return Err(StepRefusal::MalformedFunctionCall { index: 0, cause: "checkpoint requested without tools" });
     }
     let empty = receipt.messages.is_empty() && receipt.function_calls.is_empty();
-    if receipt.disposition == Some(StepDisposition::CompletedEmpty) {
-        if !expected.allow_completed_empty || expected.checkpoint_request || !receipt.confirmed_empty() {
+    if receipt.disposition.is_some() {
+        if !expected.allow_completed_empty || expected.checkpoint_request || !receipt.confirmed_unanswered() {
             return Err(StepRefusal::InvalidCompletedEmptyReceipt);
         }
     } else if !expected.checkpoint_request && empty && !expected.awaiting_own_work {
@@ -334,26 +359,30 @@ pub(crate) fn valid_shoal_response_id(id: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct CompletedEmptyUsage {
+struct MeasuredUsage {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,
-    output_tokens_details: Option<CompletedEmptyOutputTokenDetails>,
+    output_tokens_details: Option<OutputTokenDetails>,
 }
 
 #[derive(Deserialize)]
-struct CompletedEmptyOutputTokenDetails {
+struct OutputTokenDetails {
     reasoning_tokens: u64,
 }
 
-fn valid_completed_empty_usage(usage: &ProviderUsage) -> bool {
-    let parsed = serde_json::to_string(usage)
-        .and_then(|encoded| serde_json::from_str::<CompletedEmptyUsage>(&encoded));
-    parsed.is_ok_and(|usage| {
-        usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens)
-            && usage.output_tokens_details.map_or(0, |details| details.reasoning_tokens)
-                == usage.output_tokens
-    })
+impl MeasuredUsage {
+    /// The usage, when its counts agree with each other.
+    fn read(usage: &ProviderUsage) -> Option<Self> {
+        let encoded = serde_json::to_string(usage).ok()?;
+        serde_json::from_str::<Self>(&encoded)
+            .ok()
+            .filter(|usage| usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens))
+    }
+
+    fn only_reasoning(&self) -> bool {
+        self.output_tokens_details.as_ref().map_or(0, |details| details.reasoning_tokens) == self.output_tokens
+    }
 }
 
 /// The persisted turn receipt of a stepped turn (contract §4).

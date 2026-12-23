@@ -22,6 +22,7 @@ from enum import StrEnum
 
 from .blobs import read_blob
 from .client import Rejected
+from .fault_words import failed_line, why
 from .limits import LIMITS
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "PastedTextUnreadable",
     "display_draft",
     "expand_draft",
+    "long_message_parts",
     "message_parts",
     "paste_token_text",
     "paste_tokens",
@@ -107,7 +109,7 @@ def readable_draft(text: str) -> str:
 
 def pending_draft_status(error: object) -> str:
     """The composer status for a draft kept after ``error``, paste tokens shown as labels."""
-    return readable_draft(f"Pending draft · {error}")
+    return readable_draft(failed_line("Pending draft", error if isinstance(error, BaseException) else str(error)))
 
 
 def split_at_lines(text: str, chunk_max: int) -> list[str] | None:
@@ -255,6 +257,31 @@ def plan_paste(
     return InlinePaste(paste_token_text(lines, tuple(stored)))
 
 
+def long_message_parts(text: str, upload: Callable[[str], BlobPart | PasteRefusal]) -> list[dict]:
+    """``submit_input`` parts for TEXT of any size a client may send, or ``ValueError`` in a person's words.
+
+    Text the input queue takes inline stays inline. A longer one begins inline, so the transcript shows the
+    person's own first words, and its rest is stored; the daemon joins the parts with the newline each split used.
+    """
+    if not text.strip():
+        raise ValueError("Empty message")
+    if len(text.encode()) <= PASTE_BLOB_BYTES_MAX:
+        return [{"type": "text", "text": text}]
+    chunks = split_at_lines(text, PASTE_BLOB_BYTES_MAX)
+    if chunks is None:
+        raise ValueError(f"One line is longer than {PASTE_BLOB_BYTES_MAX} bytes.")
+    if len(chunks) > PASTE_MESSAGE_PARTS_MAX or len(text.encode()) > PASTE_MESSAGE_BLOB_BYTES_MAX:
+        raise ValueError(f"Message is {len(text.encode())} UTF-8 bytes. Maximum is {PASTE_MESSAGE_BLOB_BYTES_MAX}.")
+    inline, stored = ([chunks[0]], chunks[1:]) if chunks[0].strip() else ([], chunks)
+    parts = [{"type": "text", "text": chunk} for chunk in inline]
+    for chunk in stored:
+        blob = upload(chunk)
+        if isinstance(blob, PasteRefusal):
+            raise ValueError(f"Message not stored · {blob.detail or blob.code}")
+        parts.append(blob.wire())
+    return parts
+
+
 def message_parts(text: str) -> list[dict]:
     """Split a draft into ``submit_input`` parts; whitespace-only text between blobs is dropped."""
     parts: list[dict] = []
@@ -365,7 +392,7 @@ class DraftBlobs:
                 except (Rejected, OSError, ValueError) as error:
                     return PasteRefusal(
                         PasteRefusalCode.FOREIGN_BLOB, blob.bytes, PASTE_BLOB_BYTES_MAX,
-                        f"{token.label} · {type(error).__name__}",
+                        f"{token.label} · {why(error)}",
                     )
         return None
 

@@ -2,7 +2,7 @@
 name = "input"
 states = ["received", "queued", "admitted", "steered", "withdrawn", "not_delivered", "quarantined"]
 initial = "received"
-allow_indefinite_states = ["received", "queued"]
+allow_indefinite_states = ["received", "queued", "admitted"]
 
 [[action]]
 name = "queue"
@@ -33,3 +33,8 @@ to = "not_delivered"
 name = "quarantine"
 from = ["queued"]
 to = "quarantined"
+
+[[action]]
+name = "requeue"
+from = ["admitted"]
+to = "queued"

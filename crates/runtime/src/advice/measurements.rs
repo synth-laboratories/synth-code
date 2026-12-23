@@ -1,5 +1,5 @@
 //! Compare distinct measured candidates, then revisit spaced plateaus on matching inputs.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,7 +29,19 @@ struct Observation {
     seq: i64,
     candidate: String,
     value: f64,
-    job: String,
+    /// Null when no single job can be shown to have produced the measurement.
+    job: Option<String>,
+    /// The evaluator record; absent on a measurement Core reported itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evaluation_receipt: Option<String>,
+}
+
+impl Observation {
+    /// The identifier in the fact's payload that a review can cite.
+    fn record(&self) -> Result<&str> {
+        self.job.as_deref().or(self.evaluation_receipt.as_deref())
+            .with_context(|| format!("measurement_record_missing: seq={}", self.seq))
+    }
 }
 
 impl Comparison {
@@ -42,7 +54,7 @@ impl Comparison {
         let mut producer = tx.prepare(
             "SELECT json_extract(payload,'$.source') FROM events
              WHERE run=? AND seq=? AND kind='source.fact' AND json_extract(payload,'$.kind')=?
-               AND json_extract(payload,'$.payload.job')=?",
+               AND json_extract(payload,'$.payload.job') IS ?",
         )?;
         let mut citations = Vec::with_capacity(self.observations.len());
         for point in &self.observations {
@@ -50,7 +62,7 @@ impl Comparison {
                 params![run, point.seq, MEASUREMENT_GRADE, point.job],
                 |row| row.get(0),
             )?;
-            citations.push(json!({"source":source,"seq":point.seq,"record":point.job}));
+            citations.push(json!({"source":source,"seq":point.seq,"record":point.record()?}));
         }
         Ok(citations)
     }
@@ -81,7 +93,7 @@ pub(crate) fn schedule(
     // Use the last recorded value per candidate. Re-reading a job cannot buy another review.
     let query = format!(
         "SELECT seq,json_extract(payload,'$.candidate'),json_extract(payload,'$.value'),
-                json_extract(payload,'$.job')
+                json_extract(payload,'$.job'),json_extract(payload,'$.evaluation_receipt')
          FROM native_domain_events WHERE run=?1 AND seq IN (
            SELECT max(seq) FROM native_domain_events n WHERE {eligible}
            GROUP BY json_extract(payload,'$.candidate'))
@@ -108,6 +120,7 @@ pub(crate) fn schedule(
             candidate: row.get(1)?,
             value: row.get(2)?,
             job: row.get(3)?,
+            evaluation_receipt: row.get(4)?,
         };
         if point.candidate == BASELINE {
             baseline = Some(point);
@@ -151,7 +164,7 @@ pub(crate) fn schedule(
     }
 
     let history = format!(
-        "SELECT count(*),coalesce(max(seq),0),coalesce(max(a.state IN ('ready','running')),0)
+        "SELECT count(*),coalesce(max(seq),0),coalesce(max(a.state IN (?8,?9)),0)
          FROM native_domain_events n JOIN advice a ON a.run=n.run AND a.grade=n.seq
          WHERE {} AND a.revision=?7",
         eligible
@@ -165,7 +178,9 @@ pub(crate) fn schedule(
             measurement.metric,
             measurement.higher_is_better,
             seeds,
-            rev
+            rev,
+            engine_core::lifecycle::Job::Ready.phase(),
+            engine_core::lifecycle::Job::Running.phase()
         ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;

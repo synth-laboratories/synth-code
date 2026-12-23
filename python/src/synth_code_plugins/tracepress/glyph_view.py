@@ -6,8 +6,10 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from synth_code.cells import wrap_cells
+from synth_code.labels import code_words, said_words
 from synth_code.views import Card, Pill, Style, StyledLine, Table, TableRow
 from synth_code.views.primitives import TieredRenderContext
+
 from synth_code_plugins._sdk.research_overview import (
     completion,
     field,
@@ -198,7 +200,7 @@ def render_report_text(
     status = _overall_status(report)
     lines = [
         f"TracePress · {status} · digest {report.report_digest[:12]}",
-        f"Provenance: {report.provenance.value} (native grades read-only) · route: {report.provider_route}",
+        f"Provenance: {code_words(report.provenance.value)} (native grades read-only) · route: {report.provider_route}",
         (
             f"Coverage: {cov['fresh']} fresh, {cov['stale']} stale, {cov['missing']} missing, "
             f"{cov['corrupt']} corrupt, {cov['oversized']} oversized "
@@ -216,14 +218,14 @@ def render_report_text(
         lines.append("Failure clusters:")
         for cluster in report.clusters:
             bar = _bar(cluster.count, max_count, monochrome=True)
-            lines.append(f"  {cluster.category.value:<24} {bar} {cluster.count}")
+            lines.append(f"  {code_words(cluster.category.value):<24} {bar} {cluster.count}")
     else:
         lines.append("Findings: none (0 critical).")
     for finding in report.findings:
         marker = "▸" if finding.finding_id == selected_finding_id else " "
         grade = "—" if finding.native_grade is None else f"{finding.native_grade:.4g}"
         lines.append(
-            f"{marker} [{finding.finding_id}] {finding.severity.value} {finding.category.value} "
+            f"{marker} [{finding.finding_id}] {code_words(finding.severity.value)} {code_words(finding.category.value)} "
             f"| {finding.step_ref.uri()} | grade={grade}"
         )
         lines.append(f"    {sanitize_display(finding.summary)}")
@@ -289,7 +291,7 @@ def pack_state_payload(
 def present(view: str, fact: Mapping[str, Any], frame: Mapping[str, Any], selected: str | None) -> object:
     """SDK view renderer shared by the terminal and scoped Rex source viewer."""
     data = dict(fact) | dict(frame)
-    status = str(data.get("status", "empty"))
+    status = said_words(str(data.get("status", "empty")))
     if view == "tracepress-pill":
         crit = data.get("critical_count")
         detail = status if crit is None else f"{status} · {crit} critical"
@@ -297,7 +299,7 @@ def present(view: str, fact: Mapping[str, Any], frame: Mapping[str, Any], select
     if view == "tracepress-findings":
         rows = tuple(
             TableRow(
-                (row["id"], row["category"], row["step_uri"], row.get("native_grade")),
+                (row["id"], said_words(row["category"]), row["step_uri"], row.get("native_grade")),
                 row["id"],
             )
             for row in data.get("findings", ())
@@ -318,7 +320,7 @@ def layout(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str 
     if isinstance(ctx, TieredRenderContext) and ctx.inspecting:
         yield from _inspection(data, ctx)
         return
-    yield heading(f"◇ TracePress  ·  {data.get('status', 'empty')}  ·  {data.get('provenance', '—')}")
+    yield heading(f"◇ TracePress  ·  {said_words(data.get('status', 'empty'))}  ·  {said_words(data.get('provenance') or '—')}")
     yield field("Sources", completion(data.get("sources_parsed"), data.get("sources_total"), ctx.columns))
     yield field(
         "Issues",
@@ -333,7 +335,7 @@ def layout(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style, str 
     if insufficient := data.get("insufficient_model_evidence"):
         yield field("Insufficient evidence", value(insufficient))
     if stages := data.get("stages"):
-        summary = " · ".join(f"{stage['name']} {stage['status']}" for stage in stages)
+        summary = " · ".join(f"{said_words(stage['name'])} {said_words(stage['status'])}" for stage in stages)
         for line in wrap_cells(f"Stages  {summary}", ctx.columns):
             yield line, Style.NORMAL, None
     clusters = data.get("clusters", ())
@@ -371,7 +373,7 @@ def _inspection(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style,
     for line in wrap_cells(row["step_uri"], ctx.columns):
         yield line, Style.NORMAL, None
     yield field("Position", f"step {step['step_index']} · line {row['line_number']} · byte {row['byte_offset']}")
-    yield field("Event", f"{step['event']} · {step['kind']}")
+    yield field("Event", f"{said_words(step['event'])} · {said_words(step['kind'])}")
     if step.get("exit_code") is not None:
         yield field("Exit code", value(step["exit_code"]))
     for line in wrap_cells(step["output"], ctx.columns):
@@ -385,7 +387,7 @@ def _inspection(data: Mapping[str, Any], ctx: Any) -> Iterable[tuple[str, Style,
         yield line, Style.NORMAL, None
     yield field("Native grade", value(grader.get("native_grade")))
     if grader["status"]:
-        yield field("Status", grader["status"])
+        yield field("Status", said_words(str(grader["status"])))
     for line in wrap_cells(grader["output"], ctx.columns):
         yield line, Style.NORMAL, None
 

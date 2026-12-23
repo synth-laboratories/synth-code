@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from ..terminal_output import print_text
 from .entry import EntryId
 from .errors import MemoryRefusal
 from .index import render_index, store_names, write_index
@@ -62,10 +63,10 @@ def run(args: dict, *, workspace: Path) -> int:
             names = [args["store"]] if args["store"] else [s.value for s in store_names(home)]
             for name in names:
                 for resolved in open_store(home, name, owner=_LIST_OWNER).walk():
-                    print(f"{resolved.key}\t{resolved.scope}\t{resolved.entry.title}")
+                    print_text(f"{resolved.key}\t{resolved.scope}\t{resolved.entry.title}")
         else:
             write_index(home)
-            print(render_index(home), end="")
+            print_text(render_index(home), end="")
     except MemoryRefusal as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)
         return 2

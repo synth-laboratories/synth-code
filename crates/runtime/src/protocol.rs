@@ -161,12 +161,23 @@ pub enum Command {
         effect: String,
         digest: String,
     },
+    /// Later: the owner's third answer to a pack offer (`effect_delivery::defer`).
+    Defer {
+        effect: String,
+        digest: String,
+    },
     #[serde(rename = "monitor.control")]
     MonitorControl(crate::monitor_control::Control),
     #[serde(rename = "monitor.control_status")]
     MonitorControlStatus { subscription_id: String },
     #[serde(rename = "monitor.control_identity")]
     MonitorControlIdentity { monitor_id: String },
+    #[serde(rename = "automation.list")]
+    AutomationList,
+    #[serde(rename = "automation.control")]
+    AutomationControl(crate::automations::Control),
+    #[serde(rename = "automation.link")]
+    AutomationLink(crate::automations::Link),
     BuildWakeAuthority {
         turn: String,
         revision: String,
@@ -181,6 +192,9 @@ pub enum Command {
         after: Option<u64>,
         limit: u64,
     },
+    /// Whether each panel Core shows is live, finished, stale or unavailable.
+    #[serde(rename = "panels.standing")]
+    PanelsStanding,
     Snapshot {
         at: Option<u64>,
         before: Option<u64>,
@@ -290,6 +304,8 @@ pub enum Command {
         provider: crate::models::Provider,
         model: Option<String>,
         effort: Option<String>,
+        #[serde(default)]
+        mode: crate::model_catalog::ExecutionMode,
     },
     SetSettingsApply {
         role: String,
@@ -336,13 +352,17 @@ pub enum Command {
     Approve {
         effect: String,
         digest: String,
-        /// Also approve later cards from this tool, or every later card, for the rest of this
-        /// runtime process (SYN-6659).
+        /// Also approve later cards from this tool until the standing approval expires
+        /// (SUB-583), or every later card for the rest of this process (SYN-6659, beta).
         #[serde(default)]
         scope: crate::approval_grants::ApprovalScope,
     },
-    /// End every approval grant for the run (SYN-6659).
-    ClearGrants,
+    /// End one approval grant by its `approval.grant.set` sequence, or every grant for the run
+    /// when `grant` is absent.
+    ClearGrants {
+        #[serde(default)]
+        grant: Option<u64>,
+    },
     Execute {
         effect: String,
     },

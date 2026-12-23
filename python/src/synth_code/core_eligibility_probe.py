@@ -13,20 +13,23 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .limits import LIMITS
 from . import account, enrollment
-from .account_http import EXPIRED_SESSION_CODES, INKLING, AdapterCode, AdapterError, api
+from .account_http import INKLING, AdapterCode, AdapterError, api
 from .auth_session.classify import classify_error
 from .auth_session.locking import AccountGenerationStore, ProviderStateRecord
 from .auth_session.profiles import resolve_profile
 from .auth_session.schema import AuthContractError, AuthProvider, ReasonCategory
 from .edition import beta_env, qualification_shoal_origin
+from .limits import LIMITS
+from .shoal import EXPIRED_SESSION_CODES
 from .synth_authority import AuthorityRefused
 
 if TYPE_CHECKING:
     from synth_ai._auth_models import CredentialRecord
 
-__all__ = ["AccountScope", "Observation", "inspect_scope", "observe"]
+__all__ = [
+    "AccountScope", "LocalAccount", "Observation", "inspect_scope", "managed_route", "observe", "read_local_account",
+]
 
 _REQUEST_BYTES_MAX = LIMITS.core_eligibility_request_bytes_max
 _MODEL_LENGTH_MAX = LIMITS.core_eligibility_model_chars_max
@@ -100,7 +103,7 @@ class Observation:
 
 
 @dataclass(frozen=True, slots=True)
-class _LocalAccount:
+class LocalAccount:
     scope: AccountScope
     state: ProviderStateRecord = field(repr=False)
     oauth: CredentialRecord = field(repr=False)
@@ -108,15 +111,33 @@ class _LocalAccount:
     lease_binding: Mapping[str, object] | None = field(repr=False)
 
 
+def renewal_due() -> int | None:
+    """The account's generation when a sign-in is saved but its short access token has run out.
+
+    The next turn renews it. Reading a model list never does.
+    """
+    try:
+        profile, sdk = resolve_profile(), account.authority()
+        oauth = sdk.read_tokens().get(account.PRODUCTION)
+        if oauth is None or not oauth.refresh_token or oauth.expires_at > time.time():
+            return None
+        store = AccountGenerationStore(
+            profile.state_dir, lock_target=sdk.token_path(), profile_name=profile.name,
+        )
+        return store.read(AuthProvider.SYNTH).account_generation
+    except (AdapterError, AuthContractError, AuthorityRefused, OSError, ValueError):
+        return None
+
+
 def inspect_scope(provider: str) -> AccountScope | None:
     """Read the provider process's current account fence without network I/O."""
-    local = _read_local_account(provider)
+    local = read_local_account(provider)
     return local.scope if local is not None else None
 
 
 def observe(provider: str, model: str) -> Observation:
     """Return only a fresh, exact-model denial for an unchanged credential scope."""
-    local = _read_local_account(provider)
+    local = read_local_account(provider)
     if local is None:
         return Observation()
     try:
@@ -137,16 +158,21 @@ def _file_epoch(path: Path) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def _read_local_account(provider: str) -> _LocalAccount | None:
+def managed_route(provider: str) -> bool:
+    """Whether `provider` runs on the signed-in Synth account, not an explicit key or grant."""
     if provider != INKLING or os.environ.get("SYNTH_API_KEY"):
-        return None
+        return False
     if any(beta_env(name) is not None for name in (
         "SYNTH_CODE_CUSTOMER_KEY",
         "SYNTH_CODE_INFERENCE_GRANT_FILE",
         "SYNTH_CODE_INFERENCE_SESSION",
     )):
-        return None
-    if beta_env("SYNTH_CODE_SHOAL_ORIGIN", enrollment.SHOAL) != enrollment.SHOAL:
+        return False
+    return beta_env("SYNTH_CODE_SHOAL_ORIGIN", enrollment.SHOAL) == enrollment.SHOAL
+
+
+def read_local_account(provider: str) -> LocalAccount | None:
+    if not managed_route(provider):
         return None
     try:
         if qualification_shoal_origin() is not None:
@@ -156,7 +182,7 @@ def _read_local_account(provider: str) -> _LocalAccount | None:
         return None
 
 
-def _read_oauth_account() -> _LocalAccount | None:
+def _read_oauth_account() -> LocalAccount | None:
     profile = resolve_profile()
     sdk = account.authority()
     path = sdk.token_path()
@@ -205,7 +231,7 @@ def _read_oauth_account() -> _LocalAccount | None:
     scope = AccountScope(
         profile.name, state.account_generation, source, hashlib.sha256(version).hexdigest(),
     )
-    return _LocalAccount(scope, state, oauth, lease, binding)
+    return LocalAccount(scope, state, oauth, lease, binding)
 
 
 def _explicit_denial(code: object, *, reason: object) -> ReasonCategory | None:
@@ -219,7 +245,7 @@ def _explicit_denial(code: object, *, reason: object) -> ReasonCategory | None:
     return category if category in _DENIAL_REASONS else None
 
 
-def _live_denial(local: _LocalAccount, model: str) -> ReasonCategory | None:
+def _live_denial(local: LocalAccount, model: str) -> ReasonCategory | None:
     base, bearer = account.PRODUCTION, local.oauth.access_token
     binding = enrollment.verify_scoped_identity(base, bearer, typed_core_errors=True)
     if local.state.organization_id is not None and local.state.organization_id != binding["org_id"]:

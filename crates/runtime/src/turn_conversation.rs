@@ -18,7 +18,12 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
 
 use crate::adapter_frames::MessagePhase;
+use crate::blobs::BlobRef;
+use crate::budgets::LIMITS;
 use crate::delegation::bounded;
+use crate::turn_facts::StoredText;
+
+pub(crate) mod shared;
 
 /// Exchanges carried: enough to reach the turn that delegated or scheduled the wake.
 const EXCHANGES: u32 = 4;
@@ -44,6 +49,8 @@ enum Reply {
 }
 
 struct Exchange {
+    turn: String,
+    cause: i64,
     prompt: Prompt,
     reply: Reply,
 }
@@ -73,22 +80,40 @@ struct SavedResult {
 #[derive(Deserialize)]
 struct SavedMessage {
     phase: MessagePhase,
-    text: String,
+    #[serde(flatten)]
+    text: StoredText,
 }
 
-/// The text of `role`'s latest owner-submitted turn caused before `before`, after the
-/// role's latest compaction boundary.
-fn latest_owner_request(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -> Result<Option<String>> {
+/// How `turn` ended, from its saved result.
+fn reply(tx: &Transaction<'_>, run: &str, turn: &str, result: Option<&str>) -> Result<Reply> {
+    let Some(raw) = result else { return Ok(Reply::Unfinished) };
+    let saved: SavedResult =
+        serde_json::from_str(raw).with_context(|| format!("read conversation result of turn {turn}"))?;
+    let mut texts = Vec::new();
+    for message in saved.messages.into_iter().filter(|message| message.phase == MessagePhase::Final) {
+        texts.push(match message.text {
+            StoredText::Inline(text) => text,
+            StoredText::Stored(BlobRef { sha256, bytes }) => {
+                crate::blobs::text(tx, run, &sha256, bytes as u64, LIMITS.text_bytes as u64)
+                    .with_context(|| format!("read conversation text of turn {turn}"))?
+            }
+        });
+    }
+    Ok(if texts.is_empty() { Reply::Silent } else { Reply::Final(texts.join("\n")) })
+}
+
+/// The text of `role`'s latest owner-submitted turn caused before `before`, after the turn `covered`.
+fn latest_owner_request(
+    tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64,
+) -> Result<Option<String>> {
     let turn: Option<String> = tx
         .query_row(
             "SELECT t.id FROM turns t
-             JOIN input_queue q ON q.run=t.run AND q.id=t.id
+             JOIN input_queue q ON q.run=t.run AND q.message_seq=t.cause AND q.target=t.role
              JOIN events e ON e.run=q.run AND e.seq=q.message_seq AND e.kind='input.received'
-             WHERE t.run=?1 AND t.role=?2 AND t.cause<?3
-               AND t.rowid>(SELECT COALESCE(MAX(c.turn_rowid),0) FROM role_compactions c
-                            WHERE c.run=t.run AND c.role=t.role)
+             WHERE t.run=? AND t.role=? AND t.cause<? AND t.rowid>?
              ORDER BY t.cause DESC LIMIT 1",
-            params![run, role, before],
+            params![run, role, before, covered],
             |row| row.get(0),
         )
         .optional()?;
@@ -101,16 +126,21 @@ fn latest_owner_request(tx: &Transaction<'_>, run: &str, role: &str, before: i64
 /// The last `EXCHANGES` turns of `role` caused before `before`, oldest first, after the
 /// role's latest compaction boundary (the recap carries the turns at or before it).
 pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -> Result<Conversation> {
+    after(tx, run, role, before, crate::compaction::covered_through(tx, run, role)?)
+}
+
+/// As [`recent`], but after the turn whose rowid is `covered`: a reader without the role's recap passes 0.
+/// A request that waited out a provider pause is one exchange: its last turn.
+fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64) -> Result<Conversation> {
     let rows = tx
-        .prepare(
+        .prepare(&format!(
             "SELECT t.id,t.result,e.kind,e.payload,t.cause FROM turns t
              JOIN events e ON e.run=t.run AND e.seq=t.cause
-             WHERE t.run=? AND t.role=? AND t.cause<?
-               AND t.rowid>(SELECT COALESCE(MAX(c.turn_rowid),0) FROM role_compactions c
-                            WHERE c.run=t.run AND c.role=t.role)
-             ORDER BY t.cause DESC LIMIT ?",
-        )?
-        .query_map(params![run, role, before, EXCHANGES], |row| {
+             WHERE t.run=?1 AND t.role=?2 AND t.cause<?3 AND t.rowid>?4 AND t.rowid NOT IN ({replaced})
+             ORDER BY t.cause DESC LIMIT ?5",
+            replaced = crate::input_queue::pause::replaced_turns_sql()
+        ))?
+        .query_map(params![run, role, before, covered, EXCHANGES], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -122,9 +152,9 @@ pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let oldest = rows.last().map(|row| row.4);
     let mut exchanges = Vec::with_capacity(rows.len());
-    for (turn, result, kind, payload, _) in rows.into_iter().rev() {
+    for (turn, result, kind, payload, cause) in rows.into_iter().rev() {
         let prompt = match crate::input_queue::admitted_text(tx, run, &turn)? {
-            Some(text) if crate::input_queue::owner_submitted(tx, run, &turn)? => Prompt::Owner(text),
+            Some(text) if crate::input_queue::owner_submitted(tx, run, cause)? => Prompt::Owner(text),
             Some(text) => Prompt::Wake(text),
             None => match serde_json::from_str::<CauseGoal>(&payload)
                 .with_context(|| format!("read conversation cause of turn {turn}"))?
@@ -135,25 +165,12 @@ pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -
                 None => Prompt::Event(kind),
             },
         };
-        let reply = match result {
-            None => Reply::Unfinished,
-            Some(raw) => {
-                let saved: SavedResult = serde_json::from_str(&raw)
-                    .with_context(|| format!("read conversation result of turn {turn}"))?;
-                let text: Vec<String> = saved
-                    .messages
-                    .into_iter()
-                    .filter(|message| message.phase == MessagePhase::Final)
-                    .map(|message| message.text)
-                    .collect();
-                if text.is_empty() { Reply::Silent } else { Reply::Final(text.join("\n")) }
-            }
-        };
-        exchanges.push(Exchange { prompt, reply });
+        let reply = reply(tx, run, &turn, result.as_deref())?;
+        exchanges.push(Exchange { turn, cause, prompt, reply });
     }
     let anchor = match oldest {
         Some(oldest) if !exchanges.iter().any(|exchange| matches!(exchange.prompt, Prompt::Owner(_))) => {
-            latest_owner_request(tx, run, role, oldest)?
+            latest_owner_request(tx, run, role, oldest, covered)?
         }
         _ => None,
     };

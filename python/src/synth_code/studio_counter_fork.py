@@ -26,7 +26,7 @@ _ANCHOR_FIELDS = ("attempt_id", "event_id", "source_id", "state_id", "step")
 _MAX_STEPS = LIMITS.studio_counter_policy_steps_max
 _CONTROL = {"action": "increment", "termination": "native_done", "steps_max": _MAX_STEPS}
 _VARIANT = {"action": "stop", "termination": "native_done", "steps_max": 1}
-_EVALUATOR = {"runtime": "synth-containers/counter", "version": "0.5.0", "channel": "terminal_reward"}
+_EVALUATOR = {"runtime": "synth-containers/counter", "version": "0.5.1", "channel": "terminal_reward"}
 
 
 def _digest(value):
@@ -310,9 +310,9 @@ def run_counter_producer(client, workspace, source, panel, seed, checkpoint_coun
     try:
         from synth_containers.reference_runtime import CounterRuntime
     except ImportError as error:
-        raise ValueError("counter_producer_requires_synth_containers_0.5.0") from error
+        raise ValueError("counter_producer_requires_synth_containers_0.5.1") from error
     if version("synth-containers") != _EVALUATOR["version"]:
-        raise ValueError("counter_producer_requires_synth_containers_0.5.0")
+        raise ValueError("counter_producer_requires_synth_containers_0.5.1")
     if not 0 <= checkpoint_count < target <= _MAX_STEPS:
         raise ValueError("counter_checkpoint_count_out_of_bounds")
     validate_panel_id(panel)

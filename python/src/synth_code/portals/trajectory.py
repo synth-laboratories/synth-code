@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..history import events
-from ..history_wire import input_text, message_text
+from ..history_wire import message_text, shown_input
+from ..redact import redact
 from ..side_quiet import is_quiet_side_message
+from ..synth_extra import SynthExtraMissing
 from . import Portal
 
 if TYPE_CHECKING:
@@ -53,7 +55,7 @@ def project(journal: Journal, records, *, client=None, portal_name=None):
         elif portal_name:
             continue
         elif kind == "input.received":
-            role, text = "user", input_text(p["parts"])
+            role, text = "user", shown_input(p)
         elif kind == "message.completed" and not is_quiet_side_message(p):
             role, text = "agent", message_text(client, p)
         elif kind == "step.answered":
@@ -99,7 +101,7 @@ def project(journal: Journal, records, *, client=None, portal_name=None):
             at,
             kind,
             actor="synth-code",
-            text=text,
+            text=redact(text)[0],
             source=role,
             actions=tuple(actions),
             metrics=metrics or None,
@@ -135,8 +137,11 @@ def sync(client, journal: Journal, *, portal_name=None):
 
 
 def export(client, format_name):
-    from synth_containers.tracing.adapters.atif_v2 import consolidated
-    from synth_containers.tracing.trajectory import Journal
+    try:
+        from synth_containers.tracing.adapters.atif_v2 import consolidated
+        from synth_containers.tracing.trajectory import Journal
+    except ModuleNotFoundError as error:
+        raise SynthExtraMissing(f"export --format {format_name}", extra="trajectories", module="synth_containers") from error
 
     with tempfile.TemporaryDirectory() as root:
         j = Journal(Path(root) / "projection.db", client.run)

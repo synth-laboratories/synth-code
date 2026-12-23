@@ -11,22 +11,26 @@ from os import environ
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
+from .account_summary import parse_instant
+from .blocks import BLOCK_SURFACE_PREFIX
 from .cells import cell_width, fit_cells, sanitize_text
+from .effort_state import EffortState
 from .labels import fit_name
 from .limits import LIMITS
+from .model_catalog_schema import ReasoningEffort
 from .model_picker import configured_binding
-from .subscriptions import preview_tier
 from .redact import redact
 from .rex_panel_count import RexPanelStatus
+from .subscriptions import preview_tier
 from .turn_status import IDLE, TurnStatus
 
 if TYPE_CHECKING:
     from .job_tray import JobRow
+    from .model_ui.rate_limits import AccountUsageSummary, RateLimitTracker
     from .subscriptions import Allowance
 
 _SEPARATOR = " · "
 _REFRESH_SECONDS = LIMITS.footer_accounting_refresh_seconds
-_UNKNOWN = "?"
 _JOB_SURFACE = re.compile(r"job-[0-9a-f]{32}")
 _JOB_ID = re.compile(r"[0-9a-f]{64}")
 _OPAQUE_JOB_LABEL = re.compile(r"(?:job-)?[0-9a-f]{32,64}(?=$|[: ·])")
@@ -67,10 +71,12 @@ def read_accounting() -> Accounting:
     return Accounting(quota=quota)
 
 
-def accounting_enabled(viewer, profile, connection_status):
+def accounting_enabled(viewer, profile, connection, connection_status):
+    """Costs are read over a live link only; a lost one may have no words of its own."""
     return (
         viewer is None
         and profile.get("core") == "inkling-2-mini"
+        and not connection.reconnecting
         and not connection_status
         and environ.get("SYNTH_CODE_FIXTURE") != "1"
     )
@@ -107,14 +113,17 @@ class FooterAccounting:
         return max(0, round((self.refresh_at - now) * 1000))
 
 
-def _dollars(amount: Decimal | None) -> str:
-    if amount is None:
-        return _UNKNOWN
+def _dollars(amount: Decimal) -> str:
     return "$" + (format(amount, "f").rstrip("0").rstrip(".") if amount % 1 else str(int(amount)))
 
 
-def _micros(amount: int | None) -> str:
-    return _dollars(Decimal(amount).scaleb(-6) if amount is not None else None)
+def _micros(amount: int) -> str:
+    return _dollars(Decimal(amount).scaleb(-6))
+
+
+def _line(cells: Iterable[str]) -> str:
+    """CELLS in one row. A cell nobody has read yet is left out."""
+    return _SEPARATOR.join(filter(None, cells))
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +148,7 @@ def _lease_cell(budget: Accounting) -> _FactCell | None:
 
 def _quota_cell(quota: Allowance | None) -> _FactCell | None:
     """Return the quota cell, or None when no quota applies."""
-    if quota is None:
+    if quota is None or quota.remaining is None:
         return None
     remaining = _dollars(quota.remaining)
     reset = datetime.fromisoformat(quota.reset_at).astimezone(UTC)
@@ -150,7 +159,7 @@ def _surface_tray_entry(
     surface: Any, jobs: Mapping[str, JobRow] | None = None, stale_sources: frozenset[str] = frozenset(),
     panel_labels: Mapping[str, str] | None = None,
 ) -> tuple[str, str, bool, bool, bool, str] | None:
-    """Read panel visibility independently of the job's outcome."""
+    """The name and state of a panel that is on a screen or has news; None for every other."""
     if isinstance(surface, Mapping):
         intent = surface.get("intent")
         raw_vis = (
@@ -158,7 +167,7 @@ def _surface_tray_entry(
             if isinstance(intent, Mapping) and intent.get("visibility") is not None
             else surface.get("visibility")
         )
-        visibility = str(raw_vis.value if hasattr(raw_vis, "value") else (raw_vis or "hidden_warm")).lower()
+        visibility = str(raw_vis.value if hasattr(raw_vis, "value") else (raw_vis or "visible")).lower()
         status = str(surface.get("status") or "active").lower()
         if visibility == "retired" or status == "retired":
             return None
@@ -212,6 +221,8 @@ def _surface_tray_entry(
         raw_title = "Job"
     elif _OPAQUE_QUEUE_LABEL.match(str(raw_title)):
         raw_title = (panel_labels or {}).get(identity, "Queue")
+    if visibility != "visible" and not badged and not outcome:
+        return None  # Closed, with nothing new to say: its name is in the talk and in `/panels`.
     cleaned, _ = redact(str(raw_title))
     title = sanitize_text(cleaned).strip() or "Panel"
     return title, visibility, badged, stale, crashed, outcome
@@ -226,9 +237,9 @@ def format_panel_tray(
     stale_sources: frozenset[str] = frozenset(),
     panel_labels: Mapping[str, str] | None = None,
 ) -> str:
-    """Format a compact live panel tray such as ``[1: Proof & Review ●] [2: Tutor ○]``.
+    """The open panels by name, with a state only where it matters: ``Runs, Import Failed, Tutor Stale, +2``.
 
-    Returns ``""`` when no live (non-retired) surfaces exist so the standard footer
+    Returns ``""`` when none is open so the standard footer
     remains completely unchanged when no dynamic panels are registered.
     """
     if not surfaces:
@@ -242,29 +253,27 @@ def format_panel_tray(
         return ""
 
     limit = max(1, int(max_items))
-    shown = live[:limit]
-    chips: list[str] = []
+    names: list[str] = []
     seen: dict[str, int] = {}
-    for idx, (title, visibility, badged, stale, crashed, outcome) in enumerate(shown, start=1):
-        # Two chips of one name are told apart as the job rows are: `merchant-…-export · 2` (qia27).
+    for title, visibility, badged, stale, crashed, outcome in live[:limit]:
+        # Two panels of one name are told apart as the job rows are: `merchant-…-export · 2` (qia27).
         seen[title] = seen.get(title, 0) + 1
         if seen[title] > 1:
             title = f"{title} · {seen[title]}"
-        title_display = fit_name(title, max_title_chars) if max_title_chars > 1 else title
-        dot = "●" if visibility == "visible" else "◉" if badged else "○"
-        if crashed:
-            reachability = "✕"
-        elif outcome:
-            # A finished job's state is final; a bare `!` for its stalled view read as a fault (qfu27 D5),
-            # and a hidden panel's `○` beside `Failed` read as an unexplained mark (02B).
-            reachability = ""
-        else:
-            reachability = f"{dot} stale" if stale else dot
-        badge = " ".join(filter(None, (outcome, reachability)))
-        chips.append(f"[{idx}: {title_display} {badge}]")
+        name = fit_name(title, max_title_chars) if max_title_chars > 1 else title
+        # A finished job's state is final: the staleness of its view says nothing more (qfu27 D5).
+        news = "New" if badged and visibility != "visible" else ""
+        state = "Unavailable" if crashed else outcome or ("Stale" if stale else news)
+        names.append(f"{name} {state}" if state else name)
     if len(live) > limit:
-        chips.append(f"+{len(live) - limit}")
-    return " ".join(chips)
+        names.append(f"+{len(live) - limit}")
+    return ", ".join(names)
+
+
+def _panel_command(surfaces: Iterable[Any]) -> str:
+    """The command that opens these panels in the terminal, when no Rex shows them."""
+    identities = [item.get("surface_id") if isinstance(item, Mapping) else item.surface_id for item in surfaces]
+    return "/blocks" if all(str(identity or "").startswith(BLOCK_SURFACE_PREFIX) for identity in identities) else "/panels"
 
 
 def panel_count_cell(live: int, mounted: int | None = None, hidden: int = 0) -> str:
@@ -329,10 +338,22 @@ def _usage_cell(usage: Any) -> _FactCell | None:
     return _FactCell(wide, sanitize_text(compact))
 
 
-def _resolve_picker_core_state(model_picker: Any) -> tuple[str | None, str | None, str | None]:
-    """Read `(model_id, effort, pending_effort_display)` from a live `UnifiedModelPicker`."""
+def _pending_core_effort(row: Mapping[str, Any] | None, running: Mapping[str, Any] | None) -> str | None:
+    """`Low · High after compaction` when a chosen Core effort has not reached the model yet."""
+    state = EffortState.of(row) if row else None
+    if state is None:
+        return None
+    if running and running["model"] != row["model"]:
+        return None  # The footer names the running model; this effort belongs to the next one.
+    if running and running["effort"]:
+        state = state.during(ReasoningEffort(running["effort"]))
+    return state.label if state.pending is not None else None
+
+
+def _resolve_picker_core_state(model_picker: Any) -> tuple[str | None, str | None]:
+    """Read `(model_id, effort)` from a live `UnifiedModelPicker`."""
     if model_picker is None:
-        return None, None, None
+        return None, None
     from .model_ui import TuiModelPicker, UnifiedModelPicker
 
     if isinstance(model_picker, TuiModelPicker):
@@ -340,16 +361,35 @@ def _resolve_picker_core_state(model_picker: Any) -> tuple[str | None, str | Non
     elif isinstance(model_picker, UnifiedModelPicker):
         picker = model_picker
     else:
-        return None, None, None
+        return None, None
     if "core" not in picker.roles:
-        return None, None, None
+        return None, None
     binding = picker.binding("core")
-    pending = binding.pending_effort.display_state if binding.pending_effort is not None else None
     effort = binding.effort.value if binding.effort is not None else None
-    return binding.model_id, effort, pending
+    return binding.model_id, effort
 
 
-def _resolve_core_usage(rate_limits: Any) -> Any:
+def _current_limits(
+    tracker: RateLimitTracker, core: str | None, moment: datetime
+) -> AccountUsageSummary | None:
+    """The reading, unless Core changed provider or the window renewed since it was made."""
+    if core is not None and tracker.active_core_scope.provider != core:
+        return None
+    summary = tracker.summary()
+    reset = parse_instant(summary.core_reset_at)
+    return None if reset is not None and reset <= moment else summary
+
+
+def limits_row(
+    tracker: RateLimitTracker | None, core: str | None, moment: datetime | None = None
+) -> str:
+    """`/status`: the last `/usage` reading that still holds."""
+    now = moment or datetime.now(UTC)
+    summary = None if tracker is None or core is None else _current_limits(tracker, core, now)
+    return "–  Not read" if summary is None else summary.tui_status_line()
+
+
+def _resolve_core_usage(rate_limits: Any, core: str | None, moment: datetime) -> Any:
     if rate_limits is None:
         return None
     if isinstance(rate_limits, str):
@@ -357,7 +397,7 @@ def _resolve_core_usage(rate_limits: Any) -> Any:
     from .model_ui.rate_limits import AccountUsageSummary, RateLimitTracker
 
     if isinstance(rate_limits, RateLimitTracker):
-        return rate_limits.summary()
+        return _current_limits(rate_limits, core, moment)
     if isinstance(rate_limits, AccountUsageSummary):
         return rate_limits
     return None
@@ -406,7 +446,7 @@ class Footer:
         service_tiers=None,
         model_picker: Any = None,
         rate_limits: Any = None,
-        pending_effort: str | None = None,
+        moment: datetime | None = None,
         panel_jobs: Iterable[JobRow] = (),
         stale_panel_sources: frozenset[str] = frozenset(),
         panel_labels: Mapping[str, str] | None = None,
@@ -422,12 +462,13 @@ class Footer:
         else:
             model, effort = configured_model, configured_effort
             tier = (service_tiers or {}).get(("core", provider, model or provider))
-        picker_model, picker_effort, picker_pending = _resolve_picker_core_state(model_picker)
+        picker_model, picker_effort = _resolve_picker_core_state(model_picker)
         if model is None and picker_model is not None:
             model = picker_model
         if effort is None and picker_effort is not None:
             effort = picker_effort
-        resolved_pending = pending_effort if pending_effort is not None else picker_pending
+        running = turn if turn and turn["role"] == "core" else None
+        resolved_pending = _pending_core_effort(models.get(("core", provider)), running)
         permission = profile.get("permissions", "manual") if profile else None
         approval = {"manual": "Manual", "yolo": "YOLO"}.get(permission)
         folder = PurePath(workspace).name if workspace else None
@@ -443,7 +484,7 @@ class Footer:
             tuple(panel_surfaces or ()),
             preview_tier(tier, details) if tier else None,
             resolved_pending,
-            _resolve_core_usage(rate_limits),
+            _resolve_core_usage(rate_limits, provider, moment or datetime.now(UTC)),
             {f"job-{job.identity[:32]}": job for job in panel_jobs
              if job.source is None and _JOB_ID.fullmatch(job.identity)},
             stale_panel_sources,
@@ -463,7 +504,6 @@ class Footer:
         return label + _SEPARATOR + self._fit_detail(rest)
 
     def _fit_detail(self, width: int) -> str:
-        approval = self.approval or _UNKNOWN
         # An absent lease or quota is not a blocker: no such limit applies to this
         # route, so the footer shows nothing rather than an alarming "unavailable".
         facts = tuple(
@@ -476,9 +516,7 @@ class Footer:
             if cell is not None
         )
         panels = self.rex_panels
-        if panels is RexPanelStatus.NO_REX:
-            panel_cells = compact_panels = ("no Rex",)
-        elif panels is None:
+        if not isinstance(panels, int) or panels == 0:
             panel_cells = compact_panels = ()
         else:
             label = "Rex panel" if panels == 1 else "Rex panels"
@@ -494,6 +532,10 @@ class Footer:
                 panel_labels=self.panel_labels,
             ),)
             count_tray = (panel_count_cell(live_count, self.mounted_panels, self.hidden_panels),)
+            if panels is RexPanelStatus.NO_REX:
+                # No Rex draws the panel, so the footer names the command that opens it here.
+                opens = _panel_command(self.panel_surfaces)
+                tray_cells, compact_tray, count_tray = ((*cells, opens) for cells in (tray_cells, compact_tray, count_tray))
         elif self.mounted_panels:
             # The Views list draws a panel the tray has not read yet (qra19: `0 Rex panels` beside
             # the Atlas card): the footer counts what the Views list draws, never 0.
@@ -501,43 +543,40 @@ class Footer:
                 panel_count_cell(0, self.mounted_panels, self.hidden_panels),)
         else:
             tray_cells = compact_tray = count_tray = ()
-        if panels == 0 and tray_cells:
-            # "0 Rex panels" beside an open panel reads as "no panel open": the tray counts them.
-            panel_cells = compact_panels = ()
-        wide = (approval, *panel_cells, *tray_cells, *(cell.wide for cell in facts))
+        wide = (self.approval, *panel_cells, *tray_cells, *(cell.wide for cell in facts))
         compact_facts = tuple(cell.compact for cell in facts)
         effort_display = self.pending_effort or self.effort
         detail = tuple(
             sanitize_text(value)
             for value in (
-                " ".join(filter(None, (self.model or _UNKNOWN, self.service_tier))),
+                " ".join(filter(None, (self.model, self.service_tier))),
                 *([effort_display] if effort_display else ()),
-                self.folder or _UNKNOWN,
+                self.folder or "",
             )
         )
-        full = _SEPARATOR.join(detail + wide)
+        full = _line(detail + wide)
         if cell_width(full) <= width:
             return full
-        compact = (approval, *compact_panels, *compact_tray, *compact_facts)
-        combined = _SEPARATOR.join(detail + compact)
+        compact = (self.approval, *compact_panels, *compact_tray, *compact_facts)
+        combined = _line(detail + compact)
         if cell_width(combined) <= width:
             return combined
         if tray and live_count > 1:
-            compact = (approval, *compact_panels, *count_tray, *compact_facts)
-        core = _SEPARATOR.join(compact)
+            compact = (self.approval, *compact_panels, *count_tray, *compact_facts)
+        core = _line(compact)
         # Whole segments drop by priority (effort, then the session folder, then the model); none
         # is cut mid-word (qhb23: `gpt-6.… · medi…` at 80 columns). The session name outlasts the
         # effort (qvb23: `qvb23` dropped at 80 columns once subagents showed).
         model, *middle, folder = detail
         for kept in ((model, folder), (model,)) if middle else ((model,),):
-            shown = _SEPARATOR.join((*kept, core))
+            shown = _line((*kept, core))
             if cell_width(shown) <= width:
                 return shown
         if cell_width(core) <= width:
             return core
         cells = [cell for cell in compact if cell]
-        while len(cells) > 1 and cell_width(_SEPARATOR.join(cells)) > width:
+        while len(cells) > 1 and cell_width(_line(cells)) > width:
             cells.pop()
-        line = _SEPARATOR.join(cells)
+        line = _line(cells)
         # Only a lone segment wider than the pane is cut, and it ends with `…`.
         return line if cell_width(line) <= width else fit_cells(line, width - 1) + "…"

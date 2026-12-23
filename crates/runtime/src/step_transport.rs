@@ -30,6 +30,7 @@ use crate::{
     provider_session::ProviderSession,
     step_loop::{StepJournal, StepRole, StepTransport},
     step_receipt::{PartialStepReceipt, StepReceipt, StepRefusal},
+    worker::AdapterOutcome,
 };
 
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -169,6 +170,15 @@ impl StepTransportError {
             | Self::SingleFlightExhausted { fault, .. } => fault.retryable,
             _ => false,
         }
+    }
+
+    /// How a turn ends on this error: its typed fault and the text it had already shown.
+    pub(crate) fn turn_failure(&self, service: &str, stage: Stage, ids: FaultIds) -> AdapterOutcome {
+        let partial = match self {
+            Self::Fault { partial: Some(partial), .. } => partial.turn_receipt(),
+            _ => None,
+        };
+        AdapterOutcome::Failed { fault: self.engine_fault(service, stage, ids), partial }
     }
 
     pub(crate) fn engine_fault(&self, service: &str, stage: Stage, ids: FaultIds) -> EngineFault {
@@ -719,7 +729,7 @@ impl<S: StepSink> AdapterStepTransport<S> {
                     continue;
                 }
                 StepFrame::StepReceipt(receipt) => {
-                    if receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty)
+                    if receipt.disposition.is_some()
                         && accepted_response.as_deref().is_some_and(|id| id != receipt.turn.as_str())
                     {
                         return Err(StepTransportError::Protocol {

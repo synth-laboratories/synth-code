@@ -31,6 +31,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 
+from .plugin_registry_types import LOCAL_EXPERIMENTS
+from .readiness_words import experimental_lines, readiness_lines
 from .redact import redact as _base_redact
 
 __all__ = [
@@ -90,7 +92,7 @@ EXPERIMENTAL_CATALOG_SCHEMA = "synth.experimental-catalog.v1"
 LOCAL_SPEECH_PROVIDER_CHARGE: Literal["none_local_only"] = "none_local_only"
 
 STANDARD_PLUGIN_IDS: tuple[str, ...] = ("gepa-ai",)
-SUPPORTED_EXPERIMENT_IDS: tuple[str, ...] = ("hillclimb-gepa", "local-index")
+SUPPORTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(LOCAL_EXPERIMENTS)
 _SUPPORTED_EXPERIMENT_SET: frozenset[str] = frozenset(SUPPORTED_EXPERIMENT_IDS)
 
 _micro_usd_scale = Decimal(1_000_000)
@@ -1401,102 +1403,7 @@ def render_readiness_text(snapshot: ReadinessSnapshot) -> str:
     if not isinstance(snapshot, ReadinessSnapshot):
         raise ReadinessValidationError("snapshot must be a ReadinessSnapshot")
 
-    lines: list[str] = ["Readiness (/keys — observational, redacted)"]
-
-    acct = snapshot.account_route
-    principal = acct.verified_principal or "signed out"
-    plan_text = f", plan={acct.plan}" if acct.plan else ""
-    stale_text = " [stale/unavailable]" if acct.stale_or_unavailable else ""
-    allowance_text = (
-        f", allowance={_format_usd_from_micro_units(acct.allowance_remaining_micros)}"
-        if acct.allowance_remaining_micros is not None
-        else ""
-    )
-    lines.append(
-        f"- Account route ({acct.configured_route}): {principal}{plan_text}{allowance_text}{stale_text}"
-    )
-    if acct.reason:
-        lines.append(f"  why: {acct.reason}")
-
-    adv = snapshot.advisor_funding
-    adv_parts = [f"status={adv.status.value}"]
-    if adv.effective_grant:
-        adv_parts.append(f"grant={adv.effective_grant}")
-    if adv.served_model:
-        adv_parts.append(f"model={adv.served_model}")
-    if adv.remaining_cap_micros is not None:
-        adv_parts.append(f"remaining={_format_usd_from_micro_units(adv.remaining_cap_micros)}")
-    lines.append("- Advisor funding: " + ", ".join(adv_parts))
-    if adv.reason:
-        lines.append(f"  why: {adv.reason}")
-    if adv.next_action:
-        lines.append(f"  next: {adv.next_action}")
-
-    opt = snapshot.optimizer_launch
-    lines.append(
-        "- Optimizer launch (customer key): "
-        f"status={opt.status.value}, "
-        f"customer_key={'yes' if opt.customer_api_key_present else 'no'}, "
-        f"docker={'yes' if opt.docker_available else 'no'}, "
-        f"consent={'yes' if opt.launch_consent_granted else 'no'}"
-    )
-    if opt.reason:
-        lines.append(f"  why: {opt.reason}")
-    if opt.next_action:
-        lines.append(f"  next: {opt.next_action}")
-
-    host = snapshot.external_host
-    lines.append(
-        f"- External host ({host.host_kind}): "
-        f"status={host.status.value}, "
-        f"registered={'yes' if host.registered else 'no'}, "
-        f"binding={'active' if host.binding_active else 'inactive'}, "
-        f"gen={host.generation}"
-    )
-    if host.reason:
-        lines.append(f"  why: {host.reason}")
-    if host.next_action:
-        lines.append(f"  next: {host.next_action}")
-
-    speech = snapshot.local_speech
-    lines.append(
-        f"- Local speech: route={speech.route.value}, "
-        f"mic={speech.microphone_permission.value}, "
-        f"charge={speech.provider_charge}, "
-        f"text_fallback=available"
-    )
-    if speech.reason:
-        lines.append(f"  why: {speech.reason}")
-    if speech.next_action:
-        lines.append(f"  next: {speech.next_action}")
-
-    rex = snapshot.rex_integration
-    rev_text = f", api_rev={rex.api_revision}" if rex.api_revision else ""
-    lines.append(
-        f"- Rex integration: status={rex.status.value}, "
-        f"installed={'yes' if rex.installed else 'no'}{rev_text}, "
-        f"floating_layers={'yes' if rex.floating_layers_supported else 'no'}, "
-        f"idempotent_split={'yes' if rex.idempotent_split_supported else 'no'}"
-    )
-    if rex.reason:
-        lines.append(f"  why: {rex.reason}")
-    if rex.next_action:
-        lines.append(f"  next: {rex.next_action}")
-
-    if snapshot.plugins:
-        lines.append("- Plugins:")
-        for plugin in snapshot.plugins:
-            scope_tag = "experimental" if plugin.experimental else "standard"
-            lines.append(
-                f"  * {plugin.name} ({scope_tag}): status={plugin.status.value}, "
-                f"authority={plugin.data_authority}"
-            )
-            if plugin.next_action:
-                lines.append(f"    next: {plugin.next_action}")
-    else:
-        lines.append("- Plugins: none reported")
-
-    return scrub_secret_text("\n".join(lines))
+    return scrub_secret_text("\n".join(readiness_lines(snapshot)))
 
 
 # ---------------------------------------------------------------------------
@@ -1629,6 +1536,23 @@ class LocalIndexProbe:
     snapshot_present: bool = True
     snapshot_readable: bool = True
     incompatibility_reason: str | None = None
+    # The two commands that turn it on, complete for this session.
+    preview_command: str = "synth-code side-angel index-preview"
+    enable_command: str = "synth-code side-angel index-enable"
+    # Result files of the project the index can read; None when nobody looked.
+    result_files: tuple[str, ...] | None = None
+
+    @property
+    def turn_on(self) -> str:
+        return f"Run `{self.preview_command}`, then `{self.enable_command}`."
+
+    @property
+    def files_line(self) -> str:
+        if self.result_files is None:
+            return ""
+        return " Found " + ", ".join(self.result_files) + "." if self.result_files else (
+            " No run ledger or research log found in this project."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1840,7 +1764,7 @@ def _evaluate_hillclimb_gepa(
             state=ExperimentState.DISABLED,
             data_authority="local_workspace_hillclimb",
             why=why,
-            next_action="Enable local experiments and opt in to `hillclimb-gepa` via `/experimental`.",
+            next_action="Run `/experimental enable hillclimb`.",
             prerequisites=prereqs,
         )
 
@@ -1897,14 +1821,30 @@ def _evaluate_local_index(
             prerequisites=prereqs,
         )
 
+    if not experiments_enabled or not probe.opt_in_enabled:
+        why = (
+            "Local experiments are off by default; local-index is disabled."
+            if not experiments_enabled
+            else "local-index is not enabled in local experimental settings."
+        )
+        return ExperimentEntry(
+            experiment_id="local-index",
+            title="Local Index (read-only workspace ledger)",
+            state=ExperimentState.DISABLED,
+            data_authority="workspace_sqlite_ledger",
+            why=why + probe.files_line,
+            next_action=probe.turn_on,
+            prerequisites=prereqs,
+        )
+
     if not probe.snapshot_present:
         return ExperimentEntry(
             experiment_id="local-index",
             title="Local Index (read-only workspace ledger)",
             state=ExperimentState.MISSING,
             data_authority="workspace_sqlite_ledger",
-            why="No owner-selected local index snapshot or workspace ledger is present.",
-            next_action="Select or create a local workspace ledger snapshot, then re-check `/experimental`.",
+            why="No owner-selected local index snapshot or workspace ledger is present." + probe.files_line,
+            next_action=probe.turn_on,
             prerequisites=prereqs,
         )
 
@@ -1927,22 +1867,6 @@ def _evaluate_local_index(
                 "Verify the local snapshot file is readable and Python 3.11+ is available, "
                 "then re-check `/experimental`."
             ),
-            prerequisites=prereqs,
-        )
-
-    if not experiments_enabled or not probe.opt_in_enabled:
-        why = (
-            "Local experiments are off by default; local-index is disabled."
-            if not experiments_enabled
-            else "local-index is not enabled in local experimental settings."
-        )
-        return ExperimentEntry(
-            experiment_id="local-index",
-            title="Local Index (read-only workspace ledger)",
-            state=ExperimentState.DISABLED,
-            data_authority="workspace_sqlite_ledger",
-            why=why,
-            next_action="Enable local experiments and opt in to `local-index` via `/experimental`.",
             prerequisites=prereqs,
         )
 
@@ -2022,16 +1946,4 @@ def render_experimental_text(catalog: ExperimentalCatalog) -> str:
     if not isinstance(catalog, ExperimentalCatalog):
         raise ReadinessValidationError("catalog must be an ExperimentalCatalog")
 
-    mode_label = "ON" if catalog.experiments_enabled else "OFF (default)"
-    lines = [
-        f"Local Experiments (/experimental — mode: {mode_label})",
-        "Standard /plugins includes: " + ", ".join(p.plugin_id for p in catalog.standard_plugins),
-    ]
-    for entry in catalog.experiments:
-        lines.append(
-            f"- {entry.experiment_id} [{entry.state.value}] ({entry.scope}, authority={entry.data_authority})"
-        )
-        lines.append(f"  why: {entry.why}")
-        if entry.next_action:
-            lines.append(f"  next: {entry.next_action}")
-    return scrub_secret_text("\n".join(lines))
+    return scrub_secret_text("\n".join(experimental_lines(catalog)))

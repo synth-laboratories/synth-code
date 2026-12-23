@@ -1,13 +1,17 @@
 //! The run writer commits an effect transition before invoking its delivery authority.
 
+pub(crate) mod decider;
+pub(crate) mod defer; // SUB-328
 pub(crate) mod file_authority;
 mod store;
 pub(crate) mod supersede; // 07B replaced proposals
 
+use self::decider::Decider;
 use self::file_authority::{ApplyFailure, FileLookup, FileWitness, Prepared};
 use self::store::{FileEffect, append_change};
 use crate::domain_refusal::DomainRefusalCode;
 use crate::fault::{Refusal, RefusalCode};
+use crate::set_aside::{self, Row, RowKind};
 use crate::tool_registry::{ToolRefusalCode, effect_refusal_code};
 use crate::turn_actor::JobPhase;
 use anyhow::{Context, Result, ensure};
@@ -51,6 +55,10 @@ pub(crate) enum DeliveryReceipt {
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_by: Option<String>,
     },
+    /// The owner answered Later: nothing changed.
+    Deferred {
+        seq: u64,
+    },
     Unknown {
         seq: u64,
         op_id: OperationId,
@@ -72,7 +80,11 @@ pub(crate) fn approve<'a>(
         return Err(crate::plugin_revocation::refusal(run));
     }
     ensure!(
-        effect.state != Effect::Denied,
+        effect.state != Effect::Deferred,
+        DomainRefusalCode::ApprovalDeferred.required(Some(run), "effect_awaits_decision")
+    );
+    ensure!(
+        !matches!(effect.state, Effect::Denied | Effect::Superseded),
         DomainRefusalCode::ApprovalDenied.required(Some(run), "effect_allows_approval")
     );
     if effect.state == Effect::Proposed {
@@ -94,11 +106,15 @@ pub(crate) fn approve_yolo(
 ) -> Result<()> {
     let effect = FileEffect::read(transaction, run, id)?;
     ensure!(
-        effect.state != Effect::Denied,
+        effect.state != Effect::Deferred,
+        DomainRefusalCode::ApprovalDeferred.required(Some(run), "effect_awaits_decision")
+    );
+    ensure!(
+        !matches!(effect.state, Effect::Denied | Effect::Superseded),
         DomainRefusalCode::ApprovalDenied.required(Some(run), "effect_allows_approval")
     );
     if effect.state == Effect::Proposed && effect.action != crate::files::Action::PluginRead {
-        store::append_yolo_approve(transaction, &effect)?;
+        store::append_policy_approve(transaction, &effect, Decider::Yolo)?;
     }
     Ok(())
 }
@@ -108,8 +124,8 @@ pub(crate) const READ_ONLY_COMMAND_ACTOR: &str = "read_only_command";
 
 /// Owner, 2026-12-11: a `command_run` card that writes nothing and keeps the network off needs
 /// no owner decision, in both editions (`command_run::is_read_only`). Only a card still awaiting
-/// its first decision. Records `effect.approved` with actor `read_only_command`, under owner
-/// authority like every standing policy; returns whether it approved.
+/// its first decision. Records `effect.approved` with actor `read_only_command` as the engine's
+/// own fact, never the owner's; returns whether it approved.
 pub(crate) fn approve_read_only_command(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
     let effect = FileEffect::read(transaction, run, id)?;
     if effect.state != Effect::Proposed
@@ -118,8 +134,19 @@ pub(crate) fn approve_read_only_command(transaction: &Transaction, run: &str, id
     {
         return Ok(false);
     }
-    store::append_policy_approve(transaction, &effect, READ_ONLY_COMMAND_ACTOR)?;
+    store::append_policy_approve(transaction, &effect, Decider::ReadOnlyCommand)?;
     Ok(true)
+}
+
+/// Approve the command `id` of an automation: the owner approved its exact text on that card.
+/// A replayed proposal is already past `proposed` and keeps its first decision.
+pub(crate) fn approve_automation_command(transaction: &Transaction, run: &str, id: &str) -> Result<()> {
+    let effect = FileEffect::read(transaction, run, id)?;
+    ensure!(effect.action == crate::files::Action::CommandRun, "automation_effect_not_a_command: {id}");
+    if effect.state == Effect::Proposed {
+        store::append_policy_approve(transaction, &effect, Decider::Automation)?;
+    }
+    Ok(())
 }
 
 /// A read-only command can resume delivery after its approval has committed.
@@ -130,15 +157,14 @@ pub(crate) fn read_only_command_approved(connection: &Connection, run: &str, id:
         && crate::command_run::is_read_only(&effect.body)?)
 }
 
-/// Approval by a session grant (SYN-6659): only a card still awaiting its first decision.
+/// Approval by a standing approval or a beta grant: only a card still awaiting its first decision.
 /// Records `effect.approved` with actor `session_grant`; returns whether it approved.
-#[cfg(not(feature = "public-edition"))]
 pub(crate) fn approve_granted(transaction: &Transaction, run: &str, id: &str) -> Result<bool> {
     let effect = FileEffect::read(transaction, run, id)?;
     if effect.state != Effect::Proposed || matches!(effect.action, crate::files::Action::WorkspaceCompare | crate::files::Action::PluginRead) {
         return Ok(false);
     }
-    store::append_policy_approve(transaction, &effect, crate::approval_grants::GRANT_ACTOR)?;
+    store::append_policy_approve(transaction, &effect, Decider::SessionGrant)?;
     Ok(true)
 }
 
@@ -161,9 +187,13 @@ pub(crate) fn deny(
         return Err(crate::plugin_revocation::refusal(run));
     }
     ensure!(
+        effect.state != Effect::Deferred,
+        DomainRefusalCode::ApprovalDeferred.required(Some(run), "effect_awaits_decision")
+    );
+    ensure!(
         matches!(
             effect.state,
-            Effect::Proposed | Effect::Approved | Effect::Claimed { .. } | Effect::Denied
+            Effect::Proposed | Effect::Approved | Effect::Claimed { .. } | Effect::Denied | Effect::Superseded
         ),
         DomainRefusalCode::EffectAlreadyDispatched.required(Some(run), "effect_allows_denial")
     );
@@ -173,32 +203,33 @@ pub(crate) fn deny(
         None
     };
     let cursor = match (&effect.state, &replacement) {
-        (Effect::Denied, _) => effect.cursor,
+        (Effect::Denied | Effect::Superseded, _) => effect.cursor,
         (_, Some(replaced_by)) => store::append_superseded(transaction, &effect, replaced_by)?,
         (_, None) => append_change(transaction, &effect, &EffectChange::Deny, None)?,
     };
-    let replaced_by = match (&effect.state, replacement.clone()) {
-        (Effect::Denied, _) => supersede::superseded_by(transaction, run, id)?,
-        (_, replacement) => replacement,
+    let replaced_by = match effect.state {
+        Effect::Superseded => supersede::superseded_by(transaction, run, id)?,
+        _ => replacement,
     };
-    let receipt = DeliveryReceipt::Denied { seq: cursor, replaced_by };
-    let verdict = match &replacement {
+    let verdict = match &replaced_by {
         Some(replaced_by) => crate::step_wake::StepVerdict::Superseded { replaced_by },
         None => crate::step_wake::StepVerdict::Denied,
     };
     let wake = crate::step_wake::settle_step_effect(transaction, run, id, verdict)?;
-    Ok((receipt, wake))
+    Ok((DeliveryReceipt::Denied { seq: cursor, replaced_by }, wake))
 }
 
 /// The owner's revoke ends a still-undelivered read (proposed or approved, 10B): the record goes
 /// to the terminal phase with `effect.invalidated {reason, package, operation, actor:"owner"}`.
 /// Returns whether it was undelivered and is now closed.
-pub(crate) fn invalidate(transaction: &Transaction, run: &str, id: &str, reason: &str, package: &str) -> Result<bool> {
+pub(crate) fn invalidate(
+    transaction: &Transaction, run: &str, id: &str, reason: &str, package: &str, refusal: &anyhow::Error,
+) -> Result<bool> {
     let effect = FileEffect::read(transaction, run, id)?;
     if !matches!(effect.state, Effect::Proposed | Effect::Approved) {
         return Ok(false);
     }
-    store::append_invalidated(transaction, &effect, reason, package)?;
+    store::append_invalidated(transaction, &effect, reason, package, &refusal.to_string())?;
     Ok(true)
 }
 
@@ -209,13 +240,37 @@ pub fn deny_for_run_cancel(
     cancellation_seq: i64,
     operation: &str,
 ) -> Result<()> {
+    close_cancelled(transaction, run, id, store::Cancellation { cause: cancellation_seq, operation, plugin: None })
+}
+
+/// As [`deny_for_run_cancel`], for a turn that ends because the owner revoked `package`.
+pub(crate) fn deny_for_plugin_revoke(
+    transaction: &Transaction,
+    run: &str,
+    id: &str,
+    cause: i64,
+    operation: &str,
+    package: &str,
+) -> Result<()> {
+    close_cancelled(transaction, run, id, store::Cancellation { cause, operation, plugin: Some(package) })
+}
+
+fn close_cancelled(
+    transaction: &Transaction,
+    run: &str,
+    id: &str,
+    cancellation: store::Cancellation<'_>,
+) -> Result<()> {
     let effect = FileEffect::read(transaction, run, id)?;
-    store::append_denied_by_cancellation(transaction, &effect, cancellation_seq, operation)?;
+    store::append_denied_by_cancellation(transaction, &effect, cancellation)?;
     // Cancellation ends the turn: the call settles as denied, but no wake.
     let _settled =
         crate::step_wake::settle_step_effect(transaction, run, id, crate::step_wake::StepVerdict::Denied)?;
     Ok(())
 }
+
+/// The fact of one hand-over to a launcher or file step.
+pub(crate) const DISPATCHING: &str = "effect.dispatching";
 
 /// The writer's answer to an Execute command.
 pub(crate) enum Step {
@@ -229,6 +284,17 @@ pub(crate) struct Pending {
     attempt: Attempt,
     probe: Probe,
     state: Option<std::path::PathBuf>,
+    unclaimed: Unclaimed,
+}
+
+/// What a lookup makes of a command whose launcher never claimed its directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unclaimed {
+    /// The automation ticker launches it again. The claim is exclusive, so of two launchers for
+    /// one operation only one ever starts the command.
+    Relaunch,
+    /// Nothing would launch it again, so its outcome stays unknown.
+    InDoubt,
 }
 
 enum Probe {
@@ -447,11 +513,14 @@ impl Pending {
         let retained = prior.action.is_research() || prior.action == crate::files::Action::CommandRun;
         let state = retained.then(|| crate::research_actions::state_directory(connection)).transpose()?;
         let attempt = prior.attempt()?;
+        let relaunched = prior.action == crate::files::Action::CommandRun
+            && crate::automations::jobs::follows(connection, &prior.run, &prior.id)?;
         Ok(Self {
             prior,
             attempt,
             probe,
             state,
+            unclaimed: if relaunched { Unclaimed::Relaunch } else { Unclaimed::InDoubt },
         })
     }
 
@@ -556,7 +625,10 @@ impl Pending {
                 witness = Some(staged_witness);
                 #[cfg(feature = "qualification")]
                 qualification_crash_at("staged");
-                staged.publish().map(|()| None)
+                match staged.publish() {
+                    Ok(receipt) => Ok(Some(to_raw_value(&receipt)?)),
+                    Err(failure) => Err(failure),
+                }
             }
             Err(error) => Err(ApplyFailure::Refused(error)),
         };
@@ -620,7 +692,7 @@ impl Pending {
     /// An approved MCP write: one host `call`. A pre-send refusal settles refused; any other
     /// failure is in doubt, and an in-doubt write is only ever looked up, never re-sent.
     fn dispatch_mcp(&self, commit: &mut dyn FnMut(Checkpoint) -> Result<Ack>) -> Result<Finished> {
-        let result = crate::mcp_bridge::deliver(&crate::mcp_bridge::HostSource::Provider, &self.prior.body);
+        let result = crate::mcp_bridge::deliver(&crate::mcp_bridge::HostSource::Provider, &self.prior.run, &self.prior.body);
         let (outcome, output, failure) = match result {
             Ok(output) => (DispatchOutcome::Succeeded, Some(output), None),
             Err(ApplyFailure::Refused(error)) => (
@@ -673,7 +745,15 @@ impl Pending {
         }
         if let Some(state) = &self.state {
             let output = crate::research_actions::retained_output(state, &self.prior.operation)?;
-            let outcome = if output.is_some() { LookupOutcome::Succeeded } else { LookupOutcome::Pending };
+            let outcome = if output.is_some() {
+                LookupOutcome::Succeeded
+            } else if self.unclaimed == Unclaimed::Relaunch
+                && !crate::research_actions::launch_claimed(state, &self.prior.operation)?
+            {
+                LookupOutcome::DefinitelyAbsent
+            } else {
+                LookupOutcome::Pending
+            };
             commit(Checkpoint::LookedUp(self.settlement(Outcome::Lookup(outcome), output, None)))?;
             return Ok(self.current());
         }
@@ -691,14 +771,17 @@ impl Pending {
             Some(witness) => file_authority::lookup(&self.prior.name, witness, &self.attempt),
             None => Ok(FileLookup::Unknown),
         };
-        let (outcome, failure) = match lookup {
-            Ok(FileLookup::Applied) => (LookupOutcome::Succeeded, None),
-            Ok(FileLookup::Unknown) => (LookupOutcome::Pending, None),
-            Err(error) => (LookupOutcome::Pending, Some(DeliveryFailure::from_error(&error))),
+        let (outcome, output, failure) = match lookup {
+            Ok(FileLookup::Applied) => {
+                let receipt = file_authority::WriteReceipt::of(&self.prior.body);
+                (LookupOutcome::Succeeded, Some(to_raw_value(&receipt)?), None)
+            }
+            Ok(FileLookup::Unknown) => (LookupOutcome::Pending, None, None),
+            Err(error) => (LookupOutcome::Pending, None, Some(DeliveryFailure::from_error(&error))),
         };
         let settled = commit(Checkpoint::LookedUp(self.settlement(
             Outcome::Lookup(outcome),
-            None,
+            output,
             failure,
         )))?;
         if matches!(settled, Ack::Committed) && outcome == LookupOutcome::Succeeded {
@@ -821,6 +904,15 @@ impl Settlement {
                     crate::monitors::probe::deliver(&transaction, &self.run, &current.body)?,
                     ToolRefusalCode::MonitorProbeRefused,
                 ),
+                crate::files::Action::Automation => {
+                    use crate::wakes::ticker::{Observe, SystemObserver};
+                    (
+                        crate::automations::approval::deliver(
+                            &transaction, &self.run, &self.id, &current.body, SystemObserver.observed_ms(),
+                        )?,
+                        ToolRefusalCode::TemperAutomationRefused,
+                    )
+                }
                 crate::files::Action::MemoryAdopt => (
                     crate::memory_effect::deliver(&current.body)?,
                     ToolRefusalCode::MemoryAdoptRefused,
@@ -956,58 +1048,54 @@ pub fn recover(connection: &mut Connection) -> Result<()> {
             break;
         }
         for (run, id) in page {
-            let effect = FileEffect::read(connection, &run, &id)?;
-            if let Effect::Claimed { .. } = effect.state {
-                // A claim precedes any possible external receipt. Validate that there
-                // is no dispatch record and leave lease re-claim to an explicit execute.
-                effect.check_undispatched_claim()?;
-            } else {
-                let step = Step::Perform(Box::new(Pending::new(connection, effect, Probe::Lookup)?));
-                crate::effect_worker::settle_inline(
-                    connection,
-                    crate::effect_worker::Step::file(step),
-                    &|| {},
-                )?;
-            }
+            set_aside::guard_startup(connection, Row::new(RowKind::Effect, &run, &id), |db| recover_one(db, &run, &id))?;
             after = (run, id);
         }
     }
     repair_refused_parked_calls(connection)
 }
 
+fn recover_one(connection: &mut Connection, run: &str, id: &str) -> Result<()> {
+    let effect = FileEffect::read(connection, run, id)?;
+    if let Effect::Claimed { .. } = effect.state {
+        // A claim precedes any possible external receipt. Validate that there
+        // is no dispatch record and leave lease re-claim to an explicit execute.
+        return effect.check_undispatched_claim();
+    }
+    let step = Step::Perform(Box::new(Pending::new(connection, effect, Probe::Lookup)?));
+    crate::effect_worker::settle_inline(connection, crate::effect_worker::Step::file(step), &|| {}).map(|_| ())
+}
+
 /// Older runtimes committed the refusal without settling the parked call.
 /// The legacy row retains a delivery verdict and prose, so recover with a generic code.
 fn repair_refused_parked_calls(connection: &mut Connection) -> Result<()> {
-    loop {
-        let transaction = connection.transaction()?;
-        let stranded = transaction
-            .prepare(
-                "SELECT c.run,c.effect_id FROM turn_step_calls c
-                 JOIN effects e ON e.run=c.run AND e.id=c.effect_id
-                 JOIN jobs j ON j.run=c.run AND j.id=c.turn
-                 WHERE c.state=?4 AND e.phase=?1 AND j.phase=?2
-                 ORDER BY c.run,c.turn,c.step,c.ordinal LIMIT ?3",
-            )?
-            .query_map(
-                params![
-                    EffectPhase::Refused.as_str(),
-                    JobPhase::AwaitingApproval.as_str(),
-                    RECOVERY_PAGE,
-                    crate::turn_steps::CALL_AWAITING_APPROVAL
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if stranded.is_empty() {
-            return Ok(());
-        }
-        for (run, effect) in stranded {
+    let stranded = connection
+        .prepare(
+            "SELECT c.run,c.effect_id FROM turn_step_calls c
+             JOIN effects e ON e.run=c.run AND e.id=c.effect_id
+             JOIN jobs j ON j.run=c.run AND j.id=c.turn
+             WHERE c.state=?3 AND e.phase=?1 AND j.phase=?2
+             ORDER BY c.run,c.turn,c.step,c.ordinal",
+        )?
+        .query_map(
+            params![
+                EffectPhase::Refused.as_str(),
+                JobPhase::AwaitingApproval.as_str(),
+                crate::turn_steps::CALL_AWAITING_APPROVAL
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (run, effect) in stranded {
+        set_aside::guard_startup(connection, Row::new(RowKind::RefusedCall, &run, &effect), |db| {
+            let transaction = db.transaction()?;
             let wake = settle_step_call(&transaction, &run, &effect, None)?; // lane:refusecause: legacy rows keep the generic code
             ensure!(wake.is_some(), "refused_parked_call_not_settled run={run} effect={effect}");
-        }
-        // The startup sweep resumes these turns once the node waker is installed.
-        transaction.commit()?;
+            // The startup sweep resumes these turns once the node waker is installed.
+            Ok(transaction.commit()?)
+        })?;
     }
+    Ok(())
 }
 
 /// Settle a step-proposed effect's call from its just-committed terminal state,

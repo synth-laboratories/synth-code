@@ -1,10 +1,8 @@
-//! Queued model and effort changes (SYN-5244), now a legacy drain.
+//! `set_settings_apply`: the owner forces a role's compaction boundary (SYN-5244, SUB-631).
 //!
-//! Runs recorded before the retired provider was removed may hold a change
-//! queued (`settings.queued`) behind a provider-side thread. No dispatchable
-//! provider keeps such a thread, so nothing queues new changes; a role's
-//! leftover change applies at its next compaction or when the owner forces it
-//! with `set_settings_apply` (`settings.applied`).
+//! A held effort change belongs to `effort_policy`. The `pending_settings` table is a legacy
+//! drain: runs recorded before the retired provider was removed may hold a change there, and
+//! nothing writes new rows.
 use crate::domain_refusal::DomainRefusalCode;
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -190,13 +188,16 @@ pub(crate) fn apply_now<'a>(
             active
         )
     );
-    let Some(change) = pending(&tx, run, role)? else {
+    let applied = match pending(&tx, run, role)? {
+        Some(change) => Some(apply_change(&tx, run, role, &change, change.seq, Boundary::ApplyNow)?),
+        None => crate::models::apply_held_effort(&tx, run, role)?,
+    };
+    let Some(seq) = applied else {
         return Ok(ApplyReceipt {
             role,
             outcome: ApplyOutcome::NothingQueued,
         });
     };
-    let seq = apply_change(&tx, run, role, &change, change.seq, Boundary::ApplyNow)?;
     tx.commit()?;
     Ok(ApplyReceipt {
         role,

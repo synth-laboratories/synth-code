@@ -98,7 +98,7 @@ def _read_effect(client, effect: str) -> dict:
         (
             event
             for event in history
-            if event["kind"] in ("effect.approved", "effect.denied", "effect.superseded")
+            if event["kind"] in ("effect.approved", "effect.denied", "effect.deferred", "effect.superseded")
         ),
         None,
     )

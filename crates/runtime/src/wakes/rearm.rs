@@ -13,10 +13,11 @@
 //! settled-turn join below never selects them.
 
 use anyhow::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{Condition, WAKE_FIRED, WOKEN_INPUT_PREFIX, WakeState, register, register_after};
+use super::{Condition, WAKE_FIRED, WOKEN_INPUT_PREFIX, WakeState, pending, register, register_after};
 use crate::profile_agents::{Cadence, store};
+use crate::set_aside::{self, RowKind};
 
 /// The wake key an agent's cadence timer occupies. A mechanism name, not an agent.
 pub(crate) const CADENCE_KEY: &str = "cadence";
@@ -36,57 +37,46 @@ struct Settled {
 /// policy names it. Returns how many wakes were re-armed.
 pub(crate) fn settled(tx: &Transaction<'_>, observed_ms: i64) -> Result<usize> {
     let mut rearmed = 0;
-    for wake in settled_fired(tx)? {
-        let Some(next) = policy_condition(tx, &wake, observed_ms)? else {
-            continue;
-        };
-        match &next {
-            // lane:followups: a delayed signal resumes from the card it fired on, so a card
-            // committed between that card and the turn's settle still arms it.
-            Condition::Signal { source } if source.delay_ms().is_some() => {
-                register_after(tx, &wake.run, &wake.role, &wake.key, &next, wake.after_seq)?;
-            }
-            _ => register(tx, &wake.run, &wake.role, &wake.key, &next)?,
-        }
-        rearmed += 1;
+    for key in pending::fired(tx)? {
+        let row = key.row(RowKind::WakeRearm);
+        rearmed += usize::from(set_aside::guard(tx, row, observed_ms, || rearm(tx, &key, observed_ms))?.unwrap_or(false));
     }
     Ok(rearmed)
 }
 
-fn settled_fired(tx: &Transaction<'_>) -> Result<Vec<Settled>> {
-    let mut statement = tx.prepare(
-        "SELECT w.run,w.role,w.key,w.condition,w.after_seq FROM wakes w WHERE w.state=?1
+fn rearm(tx: &Transaction<'_>, key: &pending::Key, observed_ms: i64) -> Result<bool> {
+    let Some(wake) = settled_wake(tx, key)? else { return Ok(false) };
+    let Some(next) = policy_condition(tx, &wake, observed_ms)? else { return Ok(false) };
+    match &next {
+        // lane:followups: a delayed signal resumes from the card it fired on, so a card
+        // committed between that card and the turn's settle still arms it.
+        Condition::Signal { source } if source.delay_ms().is_some() => {
+            register_after(tx, &wake.run, &wake.role, &wake.key, &next, wake.after_seq)?;
+        }
+        _ => register(tx, &wake.run, &wake.role, &wake.key, &next)?,
+    }
+    Ok(true)
+}
+
+fn settled_wake(tx: &Transaction<'_>, key: &pending::Key) -> Result<Option<Settled>> {
+    let stored: Option<(String, i64)> = tx.query_row(
+        "SELECT w.condition,w.after_seq FROM wakes w
+         WHERE w.state=?1 AND w.run=?4 AND w.role=?5 AND w.key=?6
          AND EXISTS(SELECT 1 FROM turns t WHERE t.run=w.run AND t.result IS NOT NULL
              AND t.id=?2 || (SELECT max(e.seq) FROM events e WHERE e.run=w.run AND e.kind=?3
                  AND json_extract(e.payload,'$.key')=w.key
-                 AND json_extract(e.payload,'$.role')=w.role))
-         ORDER BY w.run,w.role,w.key",
-    )?;
-    let raw = statement
-        .query_map(
-            params![WakeState::Fired.as_str(), WOKEN_INPUT_PREFIX, WAKE_FIRED],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    raw.into_iter()
-        .map(|(run, role, key, condition, after_seq)| {
-            Ok(Settled {
-                run,
-                role,
-                key,
-                condition: Condition::decode(&condition)?,
-                after_seq,
-            })
-        })
-        .collect()
+                 AND json_extract(e.payload,'$.role')=w.role))",
+        params![WakeState::Fired.as_str(), WOKEN_INPUT_PREFIX, WAKE_FIRED, key.run, key.role, key.key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((condition, after_seq)) = stored else { return Ok(None) };
+    Ok(Some(Settled {
+        run: key.run.clone(),
+        role: key.role.clone(),
+        key: key.key.clone(),
+        condition: Condition::decode(&condition)?,
+        after_seq,
+    }))
 }
 
 fn policy_condition(

@@ -10,9 +10,9 @@ from enum import StrEnum
 from importlib.resources import files
 from typing import TypedDict
 
+from .cells import sanitize_text
 from .limits import LIMITS
 from .provider_fault import Code, Fault, ProviderFault
-from .view import sanitize_text
 
 __all__ = ["AdapterBudgets", "MessagePhase", "ProviderFrames", "frame", "wire_bytes"]
 

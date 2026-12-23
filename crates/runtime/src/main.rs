@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, os::unix::fs::PermissionsExt};
+use std::{env, ffi::OsString, fs, path::Path};
 use tokio::{net::UnixListener, task::JoinSet};
 mod adapter_frames;
 mod adapter_stream;
 mod advice;
+mod agent_progress;
 mod agent_tools;
 mod agent_tools_legacy;
+mod automations;
 mod blobs;
 mod budgets;
 mod budget_settle; // lane:budget402
@@ -19,6 +21,7 @@ mod delegation;
 mod domain_refusal;
 mod edition;
 mod effect_delivery;
+mod effort_policy;
 mod effect_refusal; // lane:refusecause
 mod file_restore; // SYN-6694
 #[cfg(all(test, not(feature = "public-edition")))]
@@ -29,8 +32,11 @@ mod core_plugin;
 mod mcp_bridge; // lane:mcpbridge
 mod memory_read_op;
 mod pack_activation;
+mod pack_offer;
 mod guides;
 mod research_actions;
+mod call_output;
+mod output_status;
 mod campaign_read; // lane:hcread
 mod approval_summary; // lane:cardux
 mod experiments;
@@ -58,6 +64,8 @@ mod journal_reply;
 mod lifecycle;
 mod messaging;
 mod review_handoff;
+mod review_standing;
+mod figures;
 mod handoff_disposition;
 mod handoff_decision;
 // lane:monitors: wired into the ticker by the wakes lane (SYN-6424).
@@ -71,12 +79,20 @@ mod script_launch; // lane:scriptlaunch SYN-6629
 mod command_run; // SYN-6712
 mod command_result; // SYN-6713
 mod grade_record; // SYN-6714
+mod evaluated_grade;
+mod command_custody;
+mod command_wake;
 mod script_result; // lane:scriptlaunch SYN-6629
 mod core_eligibility;
 mod model_catalog;
+mod model_discovery;
+mod model_lists;
+mod model_routes;
 mod models;
 mod node_actor;
 mod pidfile;
+mod project_file;
+mod project_file_notice;
 mod playbooks;
 mod profile_agents;
 mod profiles;
@@ -94,16 +110,24 @@ mod rex_custody;
 mod role_migration;
 mod roles;
 mod step_receipt;
+mod set_aside;
 mod settings_boundary;
+mod secret_fields;
+mod secret_shapes;
 mod side_digest; // lane:manager
 mod run_facts;
 mod run_supervisor;
 mod runtime_idle; // SYN-6658
+mod runtime_roots;
 mod state_view;
 mod stream;
 mod surface;
+mod system_refusal;
 mod temper_config;
 mod tool_registry;
+#[cfg(test)]
+mod tool_arguments_depth_tests;
+mod settlement_cause;
 mod topology;
 mod turn_actor;
 mod side_angel;
@@ -129,12 +153,23 @@ mod step_wake;
 mod turn_steps;
 mod wakes;
 mod worker;
+mod worker_stall; // SUB-241
+mod review_limit; // SUB-684
 use journal_actor::{Dispatch, JOURNAL_RETRY, Journal, call, journal_contention};
+use runtime_roots::RuntimeRoots;
 use turn_live::LiveRetries;
 
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1).peekable();
+    // The Lua host closes its own process to the kernel, so it starts before any other thread does.
+    if args.next_if(|command| command == lua_host::COMMAND).is_some() {
+        lua_host::run(args);
+    }
+    serve(args.collect())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+async fn serve(args: Vec<OsString>) -> Result<()> {
     if args.first().is_some_and(|command| command == "rex-job") {
         return rex_custody::job::dispatch(&args[1..]);
     }
@@ -147,16 +182,8 @@ async fn main() -> Result<()> {
         "usage: synth-code-runtime PRIVATE_STATE TARGET"
     );
     gateway::runtime_sha256()?;
-    let directory = fs::canonicalize(&args[0])?;
-    let target = fs::canonicalize(&args[1])?;
-    ensure!(
-        directory.is_dir() && directory.metadata()?.permissions().mode() & 0o077 == 0,
-        "state_directory_must_be_private"
-    );
-    ensure!(
-        !directory.starts_with(&target) && !target.starts_with(&directory),
-        "overlapping_roots"
-    );
+    let RuntimeRoots { state: directory, workspace: target } =
+        RuntimeRoots::resolve(Path::new(&args[0]), Path::new(&args[1]))?;
     crate::history_startup::open_existing(&directory.join("journal.sqlite"))?;
     env::set_current_dir(&target)?;
     let lock = fs::OpenOptions::new()
@@ -173,7 +200,7 @@ async fn main() -> Result<()> {
     )?;
     let bound: String = db.query_row("SELECT target FROM binding WHERE id=1", [], |r| r.get(0))?;
     ensure!(
-        std::path::Path::new(&bound) == target,
+        Path::new(&bound) == target,
         "workspace_binding_conflict"
     );
     surface::view::recover_detached_panels(&mut db)?;
@@ -227,7 +254,6 @@ async fn main() -> Result<()> {
     let claims = runs.clone();
     let nudges = runs.clone(); // lane:delivery
     claim_nudge::install(Box::new(move || nudges.wake_advice()))?; // lane:delivery
-    #[cfg(not(feature = "public-edition"))]
     approval_grants::install(actor.clone())?; // SYN-6659
     step_settle::install_node_waker(
         actor.clone(),

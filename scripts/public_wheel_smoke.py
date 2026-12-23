@@ -59,6 +59,9 @@ def check_base_imports(module_names, requirements):
         except Exception as error:
             if name == "dspy_callback" and isinstance(error, ModuleNotFoundError) and error.name == "dspy":
                 optional_boundary = True
+            elif (name == "release_verifier" and isinstance(error, ModuleNotFoundError)
+                  and error.name == "pypi_attestations"):
+                continue  # release_check runs it as a script, in an environment of its own
             else:
                 failures.append(f"{name}: {type(error).__name__}: {error}")
     declared_in_base = any(
@@ -99,7 +102,7 @@ except (ImportError, LookupError, ValueError) as error:
     record("base:bundled_packs", False, f"{type(error).__name__}: {error}")
 else:
     record("base:bundled_packs", packs == {pack: pack for pack in expected_packs}, packs)
-allowed_codex_modules = frozenset(['codex_sub'])
+allowed_codex_modules = frozenset(['codex_sub', 'codex_turn_notes'])
 codex_found = [p.name for p in Path(sys.executable).parent.iterdir() if "codex" in p.name.lower()]
 codex_found += ["synth_code." + item.name for item in pkgutil.iter_modules(synth_code.__path__)
                 if ("codex" in item.name and item.name not in allowed_codex_modules)

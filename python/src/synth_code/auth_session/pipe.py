@@ -149,6 +149,10 @@ def serve_pipe_session(
 
     for worker in workers:
         worker.join(timeout=LIMITS.oauth_http_timeout_seconds)
+    # The caller is gone. A browser sign-in it started must not wait on without it.
+    active_service.cancel_all()
+    for worker in workers:
+        worker.join(timeout=LIMITS.oauth_http_timeout_seconds)
 
 
 def service_for_local(local: Any) -> AuthSessionService:

@@ -24,14 +24,15 @@ estimates (bytes / 4) and are marked `~`; provider counts are exact.
 
 from __future__ import annotations
 
+import curses
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import downloaded_packs, skills
+from . import downloaded_packs, project_file, skills
 from .cells import cell_width, fit_cells, wrap_cells
 from .context_transparency import (
     CONTEXT_TRANSPARENCY_SCHEMA,
@@ -45,6 +46,7 @@ from .context_transparency import (
     gather_roles_summary,
     is_plugin_enabled,
     plugin_tier,
+    read_role_settings,
     read_workspace_toml,
     redact_text,
     short_digest,
@@ -52,11 +54,15 @@ from .context_transparency import (
 )
 from .edition import Feature, feature_available
 from .extension_downloads import DownloadRefused
+from .instruction_history import CHANGE_WORDS, InstructionChange, changes
+from .labels import code_words, event_words
+from .limits import LIMITS
 
 INSTRUCTIONS_FILE = "AGENTS.md"
 # AGENTS.md files listed, nearest the workspace first.
 _INSTRUCTION_FILES_MAX = 3
 CLOSE_HINT = "Esc to close"
+SCROLL_HINT = "↑↓ scroll"
 # Transcript rows the dock always leaves on screen.
 TRANSCRIPT_ROWS_MIN = 4
 # Cells in the usage bar at full width.
@@ -67,7 +73,10 @@ _LABEL_CELLS = 14
 _TOKEN_CELLS = 7
 _NAME_CELLS = 12
 _UNREPORTED = "this runtime does not report it · update Synth Code"
-_FULL = "⛁"
+# Whose copy of its instructions an agent reads. A project's copy takes the place of the shipped one.
+_COPIES = {"workspace": "this project's", "pack": "shipped"}
+# In Menlo and in every Mac fallback font; `⛁` is in one font for formulas and drew an empty box.
+CATEGORY_MARK = "■"
 # Doc states whose body reached the turn; `truncated` is read but capped (AGENTS.md at 32 KiB).
 _READ_STATES = ("used", "truncated")
 
@@ -116,6 +125,8 @@ class InstructionFile:
     scope: str = "workspace"
     # Machine-readable effective status (`loaded`, `truncated`, `pending_first_turn`, `not_loaded`, ...).
     status: str = ""
+    # Against the last session that read this file, from the digests the runtime recorded.
+    change: InstructionChange = InstructionChange.NO_RECORD
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,13 +173,29 @@ class ContextModel:
 # Category colours: styles every terminal theme defines (`terminal_layout.styles`).
 _FAMILIES = (
     ("Skills", "approval", ("skill.pin",)),
-    ("Tanha", "side", ("tanha.constraint", "tanha.standard", "tanha.contract")),
-    ("Pressure", "context-pink", ("pressure.correction", "pressure.decision")),
+    ("Standards", "side", ("tanha.constraint", "tanha.standard", "tanha.contract")),
+    ("Feedback", "context-pink", ("pressure.correction", "pressure.decision")),
 )
 _RESEARCH = ("Research notes", "context-teal")
-_GUIDE_INDEX = ("Guide index", "task-running")
+_GUIDE_INDEX = ("Guides", "task-running")
 # The rest of the core request: messages, tool results and inline journal state.
 _CONVERSATION = ("Conversation", "context-purple")
+
+
+def _copy(origin: object) -> str:
+    return _COPIES.get(str(origin), str(origin))
+
+
+def _instructions(path: object, origin: object = None) -> str:
+    """What an agent reads as its instructions. The shipped ones are no file that the person has."""
+    if origin == "pack":
+        return "shipped instructions"
+    return f"{path} ({_copy(origin)})" if origin else str(path)
+
+
+def _name_cells(names: Iterable[str]) -> int:
+    """The width of a column of NAMES: two cells at least stay free before what follows a long one."""
+    return max(_NAME_CELLS, *(cell_width(name) + 2 for name in names))
 
 
 def _estimate(size: object) -> int | None:
@@ -205,10 +232,10 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
     index = next((doc for doc in core if doc.get("kind") == "memory_index"), None)
     rows = [
         Category(
-            "Instructions",
+            "Synth Code",
             "code",
             sum(_estimate(doc.get("bytes")) or 0 for doc in role_docs) if role_docs else None,
-            " · ".join(f"{doc.get('path')} ({doc.get('origin')})" for doc in role_docs)
+            " · ".join(_instructions(doc.get("path"), doc.get("origin")) for doc in role_docs)
             or ("no core turn yet" if reported_docs else _UNREPORTED),
             absent=not role_docs,
         )
@@ -229,12 +256,15 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
         rows.append(Category(INSTRUCTIONS_FILE, "context-grey", None, "none read by the last core turn", absent=True))
     failed = [doc for doc in core if doc.get("kind") == "agents_md" and doc.get("state") not in _READ_STATES]
     if failed:
-        detail = " · ".join(f"✗ {_home_relative(Path(str(doc.get('path'))))} ({doc.get('state')})" for doc in failed)
+        detail = " · ".join(
+            f"✗ {_home_relative(Path(str(doc.get('path'))))} ({project_file.refusal_words(str(doc.get('state')))})"
+            for doc in failed
+        )
         rows.append(Category(f"{INSTRUCTIONS_FILE} not read", "error", None, detail, absent=True))
     guide_index = next((doc for doc in core if doc.get("kind") == "guide_index" and doc.get("state") == "used"), None)
     if guide_index is not None:
         count = sum(_in_guide_index(guide) for guide in view.get("guides") or ())
-        rows.append(Category(*_GUIDE_INDEX, _estimate(guide_index.get("bytes")), f"{count} guides · read_guide NAME"))
+        rows.append(Category(*_GUIDE_INDEX, _estimate(guide_index.get("bytes")), f"{count} guide{'' if count == 1 else 's'}"))
     if index is not None and index.get("state") == "used":
         rows.append(Category("Memory index", "task-done", _estimate(index.get("bytes")), str(index.get("path"))))
     elif memory is not None:
@@ -289,11 +319,12 @@ def _memory(workspace: Path | None) -> MemoryView | None:
 def _project_memory_rows(workspace: Path | None) -> tuple[str, ...]:
     if workspace is None:
         return ()
-    from .memory_command import MemoryCommandError, run_memory_command
+    from .memory_command import MemoryCommandError, MemoryStores, run_memory_command
     from .session import project_id_for
 
     try:
-        return run_memory_command("", project_id=project_id_for(workspace), client=None).rows
+        stores = replace(MemoryStores.from_home(), workspace=workspace)
+        return run_memory_command("", project_id=project_id_for(workspace), client=None, stores=stores).rows
     except MemoryCommandError as error:
         return (str(error),)
 
@@ -339,9 +370,11 @@ def _instruction_file(
         except (ValueError, OSError):
             scope = "ancestor"
     try:
-        body = path.read_bytes()
-    except OSError:
-        err = error or "agents_md_unreadable"
+        head = project_file.read_head(path.parent, path.name, limit=LIMITS.context_config_bytes)
+    except project_file.ProjectFileRefused as refused:
+        head, error = None, error or refused.code
+    if head is None:
+        err = error or project_file.ProjectFileRefusal.CHANGED
         return InstructionFile(
             home_path,
             0,
@@ -353,8 +386,9 @@ def _instruction_file(
             scope=scope,
             status=err,
         )
+    body = head.data
     lines = body.count(b"\n") + (bool(body) and not body.endswith(b"\n"))
-    digest = hashlib.sha256(body).hexdigest()
+    digest = hashlib.sha256(body).hexdigest() if head.whole else None
     if error is not None:
         status = error
     elif doc_state == "truncated":
@@ -370,7 +404,7 @@ def _instruction_file(
     return InstructionFile(
         home_path,
         lines,
-        len(body),
+        head.size,
         loaded,
         error,
         sha256=digest,
@@ -406,10 +440,15 @@ def _recorded_state(recorded: Mapping[str, str], path: Path) -> str | None:
         return None
 
 
-def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> ContextModel:
-    """Everything `/context` shows, read freshly from disk and the owner view when invoked."""
-    workspace_toml, toml_path, toml_sha256 = read_workspace_toml(workspace)
-    memory_status = gather_memory_transparency(workspace, view, workspace_toml=workspace_toml)
+def gather(
+    run: str, view: Mapping, workspace: Path | None, core_model: str, *, state: Path | None = None
+) -> ContextModel:
+    """Everything `/context` shows, read freshly from disk and the owner view when invoked.
+
+    `state` is the runtime's state folder, which holds the person's own role settings.
+    """
+    workspace_toml, _, _ = read_workspace_toml(workspace)
+    memory_status = gather_memory_transparency(workspace, view)
     memory = _memory(workspace) if memory_status.enabled else None
     docs_by_role: dict[str, list[Mapping]] = {}
     for doc in view.get("context_docs") or ():
@@ -444,6 +483,8 @@ def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> 
                 core_turn_recorded=core_turn_recorded,
             )
         )
+    history = changes(state, run, {path: row.sha256 for path, row in zip(visible, rows, strict=True)})
+    rows = [replace(row, change=history[path]) for path, row in zip(visible, rows, strict=True)]
     available_bundled = skills.available_skills()
     operator_bundled = skills.operator_guides()
     skill_sources = discover_skill_sources(
@@ -455,14 +496,7 @@ def gather(run: str, view: Mapping, workspace: Path | None, core_model: str) -> 
     )
     mcp_servers = gather_mcp_servers(workspace, workspace_toml=workspace_toml)
     safe_core_model = redact_text(str(core_model))
-    roles = gather_roles_summary(
-        workspace,
-        view,
-        safe_core_model,
-        workspace_toml=workspace_toml,
-        workspace_toml_path=toml_path,
-        workspace_toml_sha256=toml_sha256,
-    )
+    roles = gather_roles_summary(workspace, view, safe_core_model, read_role_settings(state))
     if safe_core_model == "unconfigured" and roles.roles and roles.roles[0].binding != "unconfigured":
         safe_core_model = roles.roles[0].binding
     effective_available = tuple(dict.fromkeys((*(s.name for s in skill_sources), *available_bundled)))
@@ -633,29 +667,29 @@ def _wrapped(prefix: Sequence[Segment], text: str, style: str, width: int, *, ha
     return [(*prefix, Segment(lines[0], style)), *((Segment(pad, "muted"), Segment(line, style)) for line in lines[1:])]
 
 
-def _total(model: ContextModel) -> int | None:
+def total_tokens(model: ContextModel) -> int | None:
     total = model.report.get("input_tokens") if model.report else None
     return total if type(total) is int and total > 0 else None
 
 
-def _slices(model: ContextModel) -> list[tuple[str, str, int]]:
+def slices(model: ContextModel) -> list[tuple[str, str, int]]:
     """(label, style, tokens) for every non-empty slice, conversation last."""
-    slices = [(c.label, c.style, c.tokens) for c in model.categories if c.tokens]
-    total = _total(model)
-    known = sum(tokens for _, _, tokens in slices)
+    parts = [(c.label, c.style, c.tokens) for c in model.categories if c.tokens]
+    total = total_tokens(model)
+    known = sum(tokens for _, _, tokens in parts)
     if total is not None and total > known:
-        slices.append((*_CONVERSATION, total - known))
-    return slices
+        parts.append((*_CONVERSATION, total - known))
+    return parts
 
 
 def _grid(model: ContextModel) -> list[Line]:
     """10×10 cells: the last core request split by category (largest remainder rounding)."""
     cells = _GRID_SIDE * _GRID_SIDE
-    total = _total(model)
+    total = total_tokens(model)
     styles: list[str] = []
     if total is not None:
-        slices = _slices(model)
-        exact = [cells * tokens / max(total, sum(t for _, _, t in slices)) for _, _, tokens in slices]
+        parts = slices(model)
+        exact = [cells * tokens / max(total, sum(t for _, _, t in parts)) for _, _, tokens in parts]
         counts = [max(1, int(share)) if share > 0 else 0 for share in exact]
         while sum(counts) > cells:
             counts[counts.index(max(counts))] -= 1
@@ -664,12 +698,12 @@ def _grid(model: ContextModel) -> list[Line]:
             if sum(counts) >= cells:
                 break
             counts[index] += 1
-        for (_, style, _), count in zip(slices, counts, strict=True):
+        for (_, style, _), count in zip(parts, counts, strict=True):
             styles.extend([style] * count)
     if total is None:
         # Nothing to split yet: one row of free cells, not ten.
         return [tuple(Segment(_FREE + " ", "muted") for _ in range(_GRID_SIDE))]
-    glyphs = [(_FULL, style) for style in styles] + [(_FREE, "muted")] * (cells - len(styles))
+    glyphs = [(CATEGORY_MARK, style) for style in styles] + [(_FREE, "muted")] * (cells - len(styles))
     return [
         tuple(Segment(glyph + " ", style) for glyph, style in glyphs[row * _GRID_SIDE : (row + 1) * _GRID_SIDE])
         for row in range(_GRID_SIDE)
@@ -684,11 +718,13 @@ def _percent(tokens: int, total: int | None) -> str:
 
 
 def _legend(model: ContextModel) -> list[Line]:
-    total = _total(model)
+    total = total_tokens(model)
+    # Doc sizes are estimates: together they can exceed what the provider counted.
+    whole = max(total or 0, sum(tokens for _, _, tokens in slices(model)))
     report = model.report or {}
     lines: list[Line] = [
         (Segment(model.core_model, bold=True),),
-        (Segment(f"{model.run} · journal #{model.cursor}", "muted"),),
+        (Segment(model.run, "muted"),),
     ]
     if total is None:
         lines.append((Segment("No core request yet", "muted"),))
@@ -699,11 +735,11 @@ def _legend(model: ContextModel) -> list[Line]:
         if tail:
             lines.append((Segment(" · ".join(tail), "muted"),))
     lines.extend([(), (Segment("Estimated tokens by category", "muted"),)])
-    for label, style, tokens in _slices(model):
+    for label, style, tokens in slices(model):
         lines.append((
-            Segment(_FULL + " ", style),
+            Segment(CATEGORY_MARK + " ", style),
             Segment(label + ": "),
-            Segment(_tokens(tokens) + _percent(tokens, total), "muted"),
+            Segment(_tokens(tokens) + _percent(tokens, whole), "muted"),
         ))
     for category in model.categories:
         if category.absent:
@@ -745,7 +781,7 @@ def _tree(items: Sequence[tuple[Sequence[Segment], str, str]], width: int) -> li
 
 def _core_lines(model: ContextModel, width: int) -> list[Line]:
     items = [
-        ((Segment(_FULL + " ", "muted" if c.absent else c.style), Segment(c.label + "  ", bold=not c.absent)),
+        ((Segment(CATEGORY_MARK + " ", "muted" if c.absent else c.style), Segment(c.label + "  ", bold=not c.absent)),
          c.detail, "muted")
         for c in model.categories
     ]
@@ -756,18 +792,19 @@ def _agent_docs(agent: SideAgentView) -> str:
     docs = []
     for doc in agent.docs:
         if doc.get("state") != "used":
-            docs.append(f"{doc.get('path')} not read ({doc.get('state')})")
+            named = "playbook" if doc.get("kind") == "playbook" else _instructions(doc.get("path"), doc.get("origin"))
+            docs.append(f"{named} not read ({project_file.refusal_words(str(doc.get('state')))})")
         elif doc.get("kind") == "playbook":
             revision = doc.get("revision")
             named = f"playbook r{revision}" if type(revision) is int else "playbook"
             docs.append(f"{named} {_tokens(_estimate(doc.get('bytes')))}")
         else:
-            docs.append(f"{doc.get('path')} {_tokens(_estimate(doc.get('bytes')))}")
-    if docs:
-        return "read " + " · ".join(docs)
-    settings = agent.settings or {}
-    configured = [doc for doc in (settings.get("context_doc"), settings.get("playbook")) if doc]
-    return " · ".join([*configured, "no turn yet"])
+            docs.append(f"{_instructions(doc.get('path'), doc.get('origin'))} {_tokens(_estimate(doc.get('bytes')))}")
+    return "read " + " · ".join(docs) if docs else "no turn yet"
+
+
+# The settings of a side agent as the rows above them say them.
+_SETTING_WORDS = {"budget_share": "budget", "enabled": "on or off", "heartbeat": "schedule", "signals": "wakes"}
 
 
 def _side_lines(model: ContextModel, width: int) -> list[Line]:
@@ -777,6 +814,7 @@ def _side_lines(model: ContextModel, width: int) -> list[Line]:
         return []
     items = []
     planned: set[str] = set()
+    name_cells = _name_cells(agent.name for agent in model.side_agents)
     for agent in model.side_agents:
         settings = agent.settings or {}
         off = settings.get("enabled") is False
@@ -784,14 +822,14 @@ def _side_lines(model: ContextModel, width: int) -> list[Line]:
         if settings.get("heartbeat"):
             parts.append(f"every {settings['heartbeat']}")
         if signals := settings.get("signals"):
-            parts.append("wakes on " + ", ".join(signals))
+            parts.append("wakes on " + ", ".join(event_words(signal.replace(":", " ")) for signal in signals))
         planned.update(settings.get("planned") or ())
-        lead = (Segment(agent.name.ljust(_NAME_CELLS), "muted" if off else "side", bold=not off),)
+        lead = (Segment(agent.name.ljust(name_cells), "muted" if off else "side", bold=not off),)
         items.append((lead, " · ".join(parts) or "shipped defaults", ""))
-        items.append(((Segment(" " * _NAME_CELLS),), _agent_docs(agent), "muted"))
-    lines = [_heading("Side agents", f"{len(model.side_agents)} configured · F2 to view"), *_side_tree(items, width)]
+        items.append(((Segment(" " * name_cells),), _agent_docs(agent), "muted"))
+    lines = [_heading("Side agents", f"{len(model.side_agents)} configured"), *_side_tree(items, width)]
     if planned:
-        note = ", ".join(sorted(planned)) + " are configured but not enforced yet"
+        note = "Not in effect yet · " + ", ".join(sorted(_SETTING_WORDS.get(name) or code_words(name) for name in planned))
         lines.extend(_wrapped((Segment("  "),), note, "muted", width))
     return lines
 
@@ -825,17 +863,16 @@ def _subagent_lines(model: ContextModel, width: int) -> list[Line]:
         items.append(((Segment("limits  ", bold=True),), " · ".join(limits), ""))
     used = [doc for doc in view.docs if doc.get("state") == "used"]
     if used:
-        reads = " · ".join(f"{doc.get('path')} {_tokens(_estimate(doc.get('bytes')))}" for doc in used)
+        reads = " · ".join(f"{_instructions(doc.get('path'), doc.get('origin'))} {_tokens(_estimate(doc.get('bytes')))}" for doc in used)
     else:
-        configured = (view.policy or {}).get("context_doc")
-        reads = f"{configured} · no subagent turn yet" if configured else "no subagent turn yet"
+        reads = "no subagent turn yet"
     items.append(((Segment("reads   ", bold=True),), reads, "muted"))
     run = f"{view.opened} delegated · {view.open_now} open" if view.opened else "none delegated yet"
     items.append(((Segment("run     ", bold=True),), run, "muted"))
     guide = "subagent-delegation" in model.skills_pinned
-    detail = "pinned" if guide else "/skills pin subagent-delegation to add the guide"
+    detail = "pinned" if guide else "not pinned"
     items.append(((Segment("guide   ", bold=True),), detail, "approval" if guide else "muted"))
-    return [_heading("Subagents", "core delegates with delegate_subagents"), *_tree(items, width)]
+    return [_heading("Subagents"), *_tree(items, width)]
 
 
 _PLUGIN_MARKS = {
@@ -864,26 +901,22 @@ def _role_lines(model: ContextModel, width: int) -> list[Line]:
         return []
     meta_parts = [f"source {summary.profile_source}"]
     if summary.profile_path:
-        digest = f" sha256:{summary.profile_sha256_short}" if summary.profile_sha256_short else ""
-        meta_parts.append(f"{summary.profile_path}{digest}")
+        meta_parts.append(summary.profile_path)
     if summary.temper_config_path:
-        digest = f" sha256:{summary.temper_config_sha256_short}" if summary.temper_config_sha256_short else ""
-        meta_parts.append(f"{summary.temper_config_path}{digest}")
+        meta_parts.append(summary.temper_config_path)
     items = []
+    name_cells = _name_cells(role.label for role in summary.roles)
     for role in summary.roles:
         mark = Segment("● ", "task-running") if role.enabled else Segment("○ ", "muted")
-        lead = (mark, Segment(role.label.ljust(_NAME_CELLS), bold=role.enabled))
+        lead = (mark, Segment(role.label.ljust(name_cells), bold=role.enabled))
         parts = [role.binding]
         if role.effort:
             parts.append(f"{role.effort} effort")
         if role.context_doc:
-            parts.append(role.context_doc)
+            parts.append(_instructions(role.context_doc, role.context_doc_origin))
         if not role.enabled:
             parts.append("off")
-        source_tag = role.source
-        if role.override_sha256_short:
-            source_tag = f"{source_tag} sha256:{role.override_sha256_short}"
-        parts.append(source_tag)
+        parts.append(role.source)
         items.append((lead, " · ".join(parts), "muted" if not role.enabled else ""))
     return [_heading("Role profiles", " · ".join(meta_parts)), *_tree(items, width)]
 
@@ -892,10 +925,11 @@ def _mcp_lines(model: ContextModel, width: int) -> list[Line]:
     if not model.mcp_servers:
         return []
     enabled_count = sum(1 for server in model.mcp_servers if server.enabled)
+    name_cells = _name_cells(server.name for server in model.mcp_servers)
     items = []
     for server in model.mcp_servers:
         mark = Segment("● ", "task-running") if server.enabled else Segment("○ ", "muted")
-        lead = (mark, Segment(server.name.ljust(_NAME_CELLS), bold=server.enabled))
+        lead = (mark, Segment(server.name.ljust(name_cells), bold=server.enabled))
         if server.enabled:
             state = "enabled" if server.trusted is not False else "enabled in repo · not trusted"
         else:
@@ -922,10 +956,9 @@ def _memory_lines(model: ContextModel, width: int) -> list[Line]:
         return [_heading("Memory & research record", "disabled"), *_tree(items, width)]
     status_parts = [mem.opt_in_status, f"scope {mem.workspace_scope}"]
     if mem.index_exists and mem.index_bytes is not None:
-        idx_digest = f" sha256:{mem.index_sha256_short}" if mem.index_sha256_short else ""
         status_parts.append(
             f"index {_kib(mem.index_bytes)} / {_kib(mem.index_budget_bytes)} "
-            f"({_tokens(mem.index_estimated_tokens)}){idx_digest}"
+            f"({_tokens(mem.index_estimated_tokens)})"
         )
     else:
         status_parts.append("index not set up")
@@ -942,8 +975,6 @@ def _memory_lines(model: ContextModel, width: int) -> list[Line]:
                 f"{rec.omitted_entries} omitted",
                 f"{_kib(rec.used_bytes)} / {_kib(rec.budget_bytes)} ({_tokens(rec.estimated_tokens)})",
             ]
-            if rec.log_sha256_short:
-                rec_parts.append(f"sha256:{rec.log_sha256_short}")
             rec_mark = Segment("✓ ", "task-running") if rec.active_entries else Segment("○ ", "muted")
             items.append(((rec_mark, Segment("Research record  ", bold=True)), " · ".join(rec_parts), "muted"))
     return [_heading("Memory & research record", f"scope {mem.workspace_scope}"), *_tree(items, width)]
@@ -953,9 +984,10 @@ def _plugin_lines(model: ContextModel, width: int) -> list[Line]:
     if not model.plugins:
         return []
     items = []
+    name_cells = _name_cells(plugin.name for plugin in model.plugins)
     for plugin in model.plugins:
         mark, style = _PLUGIN_MARKS.get(plugin.state, ("?", "muted"))
-        lead = (Segment(mark + " ", style), Segment(plugin.name.ljust(_NAME_CELLS), bold=plugin.state != "none"))
+        lead = (Segment(mark + " ", style), Segment(plugin.name.ljust(name_cells), bold=plugin.state != "none"))
         if plugin.guide_bytes is None:
             items.append((lead, plugin.summary, "muted"))
             continue
@@ -966,7 +998,7 @@ def _plugin_lines(model: ContextModel, width: int) -> list[Line]:
             # A pin made before the guide was marked operator still reaches core turns.
             "pinned, first ~600 characters in context"
             if plugin.pinned
-            else "operator-only, not given to core" + (" · a skill guide read this run" if plugin.read else "")
+            else "for you, not given to Core" + (" · a skill guide read this run" if plugin.read else "")
             if plugin.operator_only
             else "read this run"
             if plugin.read
@@ -975,20 +1007,19 @@ def _plugin_lines(model: ContextModel, width: int) -> list[Line]:
         state = _PLUGIN_STATES.get(plugin.state, plugin.state)
         tier_suffix = " · experimental" if plugin.tier == "experimental" else ""
         items.append((lead, f"{state} · {where} · {plugin.summary}{tier_suffix}", "muted"))
-    return [_heading("Plugins", "core reads a guide in full with read_guide NAME"), *_tree(items, width)]
+    return [_heading("Plugins"), *_tree(items, width)]
 
 
 def _format_skill_tag(skill: SkillSourceView) -> str:
-    parts = [skill.scope]
-    if skill.sha256_short:
-        parts.append(f"sha256:{skill.sha256_short}")
-    if skill.status not in ("available", "pinned"):
-        parts.append(skill.status)
-    return f"{skill.name} ({' · '.join(parts)})"
+    """A skill as one name in a list; the heading above already says shipped ones and who they are for."""
+    parts = [skill.scope] if skill.scope != "bundled" else []
+    if skill.status not in ("available", "pinned", "operator_only"):
+        parts.append(code_words(skill.status))
+    return f"{skill.name} ({' · '.join(parts)})" if parts else skill.name
 
 
 def _skill_lines(model: ContextModel, width: int) -> list[Line]:
-    lines = [_heading("Skills", "/skills pin NAME")]
+    lines = [_heading("Skills")]
     # Plugin guides are listed with their plugin, not again here (unless overridden locally).
     guides = {plugin.name for plugin in model.plugins if plugin.guide_bytes is not None}
     if not model.skill_sources:
@@ -1003,7 +1034,7 @@ def _skill_lines(model: ContextModel, width: int) -> list[Line]:
             lines.append((Segment("  Available", "muted"),))
             lines.extend(_tree([((), ", ".join(available), "")], width))
         if operator:
-            lines.append((Segment("  Operator-only, not given to core · /skills read NAME", "muted"),))
+            lines.append((Segment("  For you, not given to Core", "muted"),))
             lines.extend(_tree([((), ", ".join(operator), "")], width))
         return lines
 
@@ -1021,30 +1052,24 @@ def _skill_lines(model: ContextModel, width: int) -> list[Line]:
         lines.append((Segment("  Pinned", "muted"),))
         pinned_items = []
         for skill in pinned_skills:
-            meta_parts = [skill.scope]
-            if skill.sha256_short:
-                meta_parts.append(f"sha256:{skill.sha256_short}")
-            detail = f"  ({' · '.join(meta_parts)})"
-            pinned_items.append(((Segment(skill.name, "approval", bold=True),), detail, "muted"))
+            pinned_items.append(((Segment(skill.name + "  ", "approval", bold=True),), skill.scope, "muted"))
         lines.extend(_tree(pinned_items, width))
     if local_skills:
         lines.append((Segment("  Workspace & user", "muted"),))
         local_items = []
         for skill in local_skills:
             parts = [skill.scope]
-            if skill.sha256_short:
-                parts.append(f"sha256:{skill.sha256_short}")
             if skill.path:
                 parts.append(skill.path)
             if skill.status != "available":
-                parts.append(skill.status)
+                parts.append(code_words(skill.status))
             local_items.append(((Segment(skill.name + "  ", bold=True),), " · ".join(parts), "muted"))
         lines.extend(_tree(local_items, width))
     if bundled_avail:
         lines.append((Segment("  Available", "muted"),))
         lines.extend(_tree([((), ", ".join(_format_skill_tag(skill) for skill in bundled_avail), "")], width))
     if operator_skills:
-        lines.append((Segment("  Operator-only, not given to core · /skills read NAME", "muted"),))
+        lines.append((Segment("  For you, not given to Core", "muted"),))
         lines.extend(_tree([((), ", ".join(_format_skill_tag(skill) for skill in operator_skills), "")], width))
     return lines
 
@@ -1068,7 +1093,7 @@ def _file_lines(model: ContextModel, width: int) -> list[Line]:
         display_path = file.workspace_path or file.path
         if file.error is not None:
             lead = (Segment("✗ ", "error"), Segment(f"{INSTRUCTIONS_FILE}  ", bold=True), Segment("not read  ", "error"))
-            items.append((lead, f"{display_path} · {file.error}", "muted"))
+            items.append((lead, f"{display_path} · {project_file.refusal_words(file.error)}", "muted"))
             continue
         if file.loaded:
             state = Segment("loaded into core turns  ", "task-running")
@@ -1080,8 +1105,8 @@ def _file_lines(model: ContextModel, width: int) -> list[Line]:
         else:
             state, mark = Segment("not loaded by this runtime  ", "error"), Segment("✗ ", "error")
         lead = (mark, Segment(f"{INSTRUCTIONS_FILE}  ", bold=True), state)
-        digest_part = f" · sha256:{short_digest(file.sha256)}" if file.sha256 else ""
-        items.append((lead, f"{display_path}{digest_part} · {file.lines:,} lines · {_kib(file.size)}", "muted"))
+        changed = f" · {words.text()}" if (words := CHANGE_WORDS.get(file.change)) else ""
+        items.append((lead, f"{display_path}{changed} · {file.lines:,} line{'' if file.lines == 1 else 's'} · {_kib(file.size)}", "muted"))
     total = len(model.instruction_files) if model.instruction_files_total is None else model.instruction_files_total
     hidden = max(0, total - len(model.instruction_files))
     if hidden:
@@ -1133,6 +1158,7 @@ def to_payload(model: ContextModel) -> dict[str, Any]:
             "bytes": file.size,
             "sha256": file.sha256,
             "sha256_short": short_digest(file.sha256),
+            "change": file.change.value,
             "error": file.error,
         }
         for file in model.instruction_files
@@ -1220,8 +1246,8 @@ def _clip(line: Line, width: int) -> Line:
     return tuple(clipped)
 
 
-def fit(lines: Sequence[Line], room: int) -> list[Line]:
-    """The dock in at most ``room`` rows; a clipped dock ends with how many rows it hid."""
+def fit(lines: Sequence[Line], room: int, offset: int = 0) -> list[Line]:
+    """The dock from row ``offset`` in at most ``room`` rows; a clipped dock ends with how many rows are below."""
     if room <= 0 or not lines:
         return []
     shown = list(lines)
@@ -1229,15 +1255,45 @@ def fit(lines: Sequence[Line], room: int) -> list[Line]:
         return [*shown, (Segment(CLOSE_HINT, "muted"),)]
     if room == 1:
         return [shown[0]]
-    hidden = len(shown) - (room - 1)
-    return [*shown[: room - 1], (Segment(f"+{hidden} more rows · {CLOSE_HINT}", "muted"),)]
+    page = room - 1
+    start = max(0, min(offset, len(shown) - page))
+    below = len(shown) - start - page
+    more = [f"+{below} more {'row' if below == 1 else 'rows'}"] if below else []
+    return [*shown[start : start + page], (Segment(" · ".join([*more, SCROLL_HINT, CLOSE_HINT]), "muted"),)]
 
 
-def fit_below_transcript(lines: Sequence[Line], room: int) -> list[Line]:
+def fit_below_transcript(lines: Sequence[Line], room: int, offset: int = 0) -> list[Line]:
     """`fit`, led by one blank row taken from the dock's own rows, so the dock never sits flush
     against the last transcript row (qya51 12B)."""
-    docked = fit(lines, room - 1)
-    return [(), *docked] if docked else fit(lines, room)
+    docked = fit(lines, room - 1, offset)
+    return [(), *docked] if docked else fit(lines, room, offset)
+
+
+@dataclass(slots=True)
+class DockScroll:
+    """Where the open dock stands. A dock that fits whole takes no key."""
+
+    offset: int = 0
+    page: int = 0
+    end: int = 0
+
+    def paint(self, lines: Sequence[Line], room: int) -> list[Line]:
+        """The dock's rows in ROOM rows below the transcript."""
+        self.page = max(1, room - 2)
+        # Below three rows there is no room for the hint, so nothing says that it scrolls.
+        self.end = max(0, len(lines) - self.page) if room > 2 and len(lines) + 2 > room else 0
+        self.offset = min(self.offset, self.end)
+        return fit_below_transcript(lines, room, self.offset)
+
+    def move(self, rows: int) -> bool:
+        """Scroll by ROWS; whether this dock scrolls at all."""
+        self.offset = max(0, min(self.end, self.offset + rows))
+        return self.end > 0
+
+    def press(self, key: int | str) -> bool:
+        """The arrows and the page keys, as in every other view that is longer than the screen."""
+        rows = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -self.page, curses.KEY_NPAGE: self.page}.get(key)
+        return rows is not None and self.move(rows)
 
 
 def plain(lines: Sequence[Line]) -> str:

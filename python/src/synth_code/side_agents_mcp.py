@@ -5,17 +5,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import fcntl
-import hashlib
 import json
 import math
 import os
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from mcp.server.fastmcp import FastMCP
@@ -29,16 +28,21 @@ from pydantic import (
     model_validator,
 )
 
-from .limits import LIMITS
 from .advisor_outbox import AdvisorOutbox, OutboxMessage
+from .advisor_sandbox import SandboxRefused, side_inference
 from .advisor_spend_cap import (
     SpendCapError,
     SpendCapLedger,
     format_shoal_max_charge_usd,
     usd_to_micros_ceil,
 )
+from .block_mcp import block_tools
 from .client import Client, Rejected
+from .edition import Feature, require_feature
 from .history import events
+from .limits import LIMITS
+from .outside_panel_server import PanelServer
+from .outside_panels import STATE_FILE, run_key, run_state_dir
 from .panel_mux_runner import (
     PanelKind,
     PanelMuxError,
@@ -46,6 +50,7 @@ from .panel_mux_runner import (
     SupervisedPanelManager,
     TrustState,
 )
+from .panel_proposal import PanelPrograms
 from .panel_screenshot import (
     DEFAULT_MAX_SCREENSHOT_BYTES,
     capture_multiplexer_overview_screenshot,
@@ -53,6 +58,7 @@ from .panel_screenshot import (
     validate_png_bytes,
 )
 from .redact import redact
+from .review_agents import AdvisorProfile, Role, agent_digest, review_agent
 from .scoped_root_reader import (
     ReadOnlyRoot,
     RootAccessRevokedError,
@@ -60,7 +66,11 @@ from .scoped_root_reader import (
     ScopedRootReader,
 )
 from .session import connect, starter, validate_message
+from .side_grant import GrantRefused
 from .subscriptions import BINDINGS
+
+if TYPE_CHECKING:
+    from .notebook_mcp import NotebookGrantBinding
 
 __all__ = [
     "BindReceipt",
@@ -84,7 +94,17 @@ __all__ = [
     "serve",
 ]
 
-Role = Literal["advisor", "manager", "visualizer"]
+_NOTEBOOK_MCP_EXPORTS = frozenset({"NotebookGrantBinding", "register_notebook_tools"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _NOTEBOOK_MCP_EXPORTS:
+        require_feature(Feature.NOTEBOOK)
+        from . import notebook_mcp
+
+        return getattr(notebook_mcp, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 Provider = Literal["synth", "codex"]
 BindingStatus = Literal["active", "revoked"]
 
@@ -92,7 +112,6 @@ _BIND_RECEIPT_FILENAME = "side_agents_bind_receipt.json"
 _BIND_RECEIPT_LOCK = "side_agents_bind_receipt.lock"
 _SPEND_CAP_LEDGER_FILENAME = "advisor_spend_cap.json"
 _SCOPED_READ_RECEIPTS_FILENAME = "scoped_read_receipts.jsonl"
-_PANEL_MUX_STATE_FILENAME = "panel_mux_state.json"
 _READ_ONLY_TOOL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
@@ -117,37 +136,6 @@ _DESTRUCTIVE_IDEMPOTENT_TOOL_ANNOTATIONS = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=False,
 )
-_ROLE_TOOLS = {
-    "advisor": ("memory_read", "glyph_summarize"),
-    "manager": (),
-    "visualizer": ("glyph_summarize",),
-}
-_CONTEXT_ITEMS = {
-    "advisor": ["evidence_cohort", "hypothesis", "prior_recommendations"],
-    "manager": ["goal", "journal_digest_since_last_review", "previous_review_notes"],
-    "visualizer": ["active_sources", "panel_specs", "width_tiers", "glyph_skills"],
-}
-
-
-def _agent(role: Role) -> dict[str, object]:
-    # The host explicitly requests each review. Leave native workspace edits, spontaneous
-    # wakes, and changes to other agents outside this review profile.
-    return {
-        "name": role,
-        "role": "side",
-        "enabled": True,
-        "prompt": {"document": {"id": f"agent.playbook/{role}"}},
-        "tools": ["notify_user", "read_journal", *_ROLE_TOOLS[role]],
-        "wake": {"cadence": "none", "signals": [], "skip_when_unchanged": False},
-        "context": {"items": _CONTEXT_ITEMS[role]},
-        "grants": {
-            "queue_to": [],
-            "revise_others": False,
-            "workspace_write": False,
-            "manage_monitors": False,
-        },
-        "self_tune": False,
-    }
 
 
 class BindingRefused(ValueError):
@@ -165,6 +153,10 @@ class BindingConflict(BindingRefused):
     """Raised when rebinding a run with conflicting session metadata."""
 
     code = "side_agents_mcp_binding_conflict"
+
+
+# What `serve` refuses with, each with its own code.
+SERVE_REFUSALS = (BindingRefused, GrantRefused, SandboxRefused)
 
 
 class BindingRevoked(BindingRefused):
@@ -195,6 +187,8 @@ class BindReceipt(BaseModel):
     provider: str | None = None
     roles: list[str] = Field(default_factory=list)
     profile_revision: str | None = None
+    advisor_profile: AdvisorProfile | None = None
+    advisor_profile_digest: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -226,15 +220,6 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _run_key(run: str) -> str:
-    return hashlib.sha256(run.encode("utf-8")).hexdigest()
-
-
-def run_state_dir(state: Path, run: str) -> Path:
-    """Return the per-run persistence directory for external side-agent MCP metadata."""
-    return Path(state) / "side-agents-mcp" / _run_key(run)
-
-
 def bind_receipt_path(state: Path, run: str) -> Path:
     """Return the atomic bind receipt file path for ``run``."""
     return run_state_dir(state, run) / _BIND_RECEIPT_FILENAME
@@ -247,7 +232,7 @@ def scoped_read_receipts_path(state: Path, run: str) -> Path:
 
 def panel_mux_state_path(state: Path, run: str) -> Path:
     """Return the per-run 0o600 dynamic panel multiplexer registry path."""
-    return run_state_dir(state, run) / _PANEL_MUX_STATE_FILENAME
+    return run_state_dir(state, run) / STATE_FILE
 
 
 def _client_run_dir(client: object) -> Path | None:
@@ -672,7 +657,9 @@ def _upsert_bind_receipt(
     read_only_roots: list[str],
     spend_cap_usd_micros: int | None,
     spend_cap_usd: Decimal | None,
+    advisor: tuple[AdvisorProfile, str] | None,
 ) -> BindReceipt:
+    advisor_profile, advisor_digest = advisor or (None, None)
     run_dir = run_state_dir(client.state, client.run)
     path = run_dir / _BIND_RECEIPT_FILENAME
     canonical_workspace = str(Path(workspace).expanduser().resolve())
@@ -696,6 +683,9 @@ def _upsert_bind_receipt(
                 ("provider", existing.provider, BINDINGS[provider]),
                 ("roles", existing.roles, list(selected)),
                 ("profile_revision", existing.profile_revision, profile_revision),
+                # A receipt from before profiles had names is pinned by its profile revision alone.
+                ("advisor_profile", existing.advisor_profile or advisor_profile, advisor_profile),
+                ("advisor_profile_digest", existing.advisor_profile_digest or advisor_digest, advisor_digest),
             )
             for field_name, prior_val, next_val in comparisons:
                 if prior_val != next_val:
@@ -723,6 +713,8 @@ def _upsert_bind_receipt(
             provider=BINDINGS[provider],
             roles=list(selected),
             profile_revision=profile_revision,
+            advisor_profile=advisor_profile,
+            advisor_profile_digest=advisor_digest,
         )
         _atomic_write_json(path, receipt.model_dump(mode="json"))
         return receipt
@@ -741,6 +733,7 @@ def bind_review_run(
     read_only_roots: Sequence[str | Path] = (),
     spend_cap_usd: float | Decimal | str | None = None,
     spend_cap_usd_micros: int | None = None,
+    advisor_profile: AdvisorProfile = AdvisorProfile.EVIDENCE,
 ):
     """Hold one standalone review run under a pinned role, provider, and external session receipt."""
     if client.run == "main":
@@ -756,8 +749,8 @@ def bind_review_run(
 
     claims = client.state / "side-agents-mcp"
     _ensure_private_dir(claims)
-    run_key = _run_key(client.run)
-    with (claims / f"{run_key}.lock").open("a", encoding="utf-8") as claim:
+    folder_name = run_key(client.run)
+    with (claims / f"{folder_name}.lock").open("a", encoding="utf-8") as claim:
         try:
             fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -765,12 +758,15 @@ def bind_review_run(
                 "This run already has an active review connection"
             ) from error
         require_active_binding(client)
+        entries = {role: review_agent(role, advisor_profile) for role in selected}
+        if advisor_profile is not AdvisorProfile.EVIDENCE and "advisor" not in entries:
+            raise BindingRefused(f"The {advisor_profile.value} profile requires enabling Advisor")
         profile = starter() | {
             "wake": "manual",
             "advisor": False,
             "side": BINDINGS[provider],
             "subagents": "on",
-            "agents": [_agent(role) for role in selected],
+            "agents": list(entries.values()),
         }
         connect(client, workspace, profile)
         active = client.send("owner_view")
@@ -792,6 +788,7 @@ def bind_review_run(
             read_only_roots=canonical_roots,
             spend_cap_usd_micros=clean_cap_micros,
             spend_cap_usd=clean_cap_usd,
+            advisor=(advisor_profile, agent_digest(entries["advisor"])) if "advisor" in entries else None,
         )
         yield revision
 
@@ -810,12 +807,16 @@ def serve(
     read_only_roots: Sequence[str | Path] = (),
     spend_cap_usd: float | Decimal | str | None = None,
     spend_cap_usd_micros: int | None = None,
+    notebook_grant: NotebookGrantBinding | None = None,
+    advisor_profile: str = "evidence",
+    inference_grant: Path | None = None,
+    confined: bool = False,
 ) -> None:
     """Bind once, then serve review requests, bind status, and outbox receipts over stdio."""
     selected = sorted(set(roles or ["advisor"]))
     if structured_verifier and "advisor" not in selected:
         raise BindingRefused("Structured verification requires enabling Advisor")
-    with bind_review_run(
+    with side_inference(client, workspace, inference_grant, confined=confined), bind_review_run(
         client,
         workspace,
         provider,
@@ -827,9 +828,16 @@ def serve(
         read_only_roots=read_only_roots,
         spend_cap_usd=spend_cap_usd,
         spend_cap_usd_micros=spend_cap_usd_micros,
+        advisor_profile=AdvisorProfile(advisor_profile),
     ) as revision:
         _serve_bound_run(
-            client, workspace, provider, selected, revision, structured_verifier
+            client,
+            workspace,
+            provider,
+            selected,
+            revision,
+            structured_verifier,
+            notebook_grant=notebook_grant,
         )
 
 
@@ -893,9 +901,10 @@ def build_server(
     selected: list[Role],
     revision: str,
     structured_verifier: bool = False,
+    *,
+    notebook_grant: NotebookGrantBinding | None = None,
 ) -> FastMCP:
     """Build the FastMCP server for an already-bound standalone side-agent run."""
-    server = FastMCP("Synth Code Side Agents", json_response=True)
 
     def check_binding() -> BindReceipt | None:
         receipt = require_active_binding(client)
@@ -904,6 +913,19 @@ def build_server(
                 "The side-agent profile changed. Reconnect to the bound run."
             )
         return receipt
+
+    panel_server_box: list[PanelServer] = []
+
+    @asynccontextmanager
+    async def panels_end_with_the_server(_server: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            for panels in panel_server_box:
+                panels.close()
+
+    server = FastMCP("Synth Code Side Agents", json_response=True, tools=block_tools(client, check_binding),
+                     lifespan=panels_end_with_the_server)
 
     @server.tool(structured_output=True, annotations=_READ_ONLY_TOOL_ANNOTATIONS)
     def session() -> dict[str, object]:
@@ -1224,8 +1246,6 @@ def build_server(
             **descriptor.to_dict(),
         }
 
-    panel_manager_box: list[SupervisedPanelManager] = []
-
     def _require_panel_manager() -> tuple[BindReceipt, SupervisedPanelManager]:
         # Enforce active binding FIRST — missing or revoked binding fails closed
         # before spawning or reading any panel state.
@@ -1255,11 +1275,15 @@ def build_server(
                 "side_agents_mcp_binding_refused: cannot open panel manager without a valid client state and run"
             )
         _ensure_private_dir(run_dir)
-        if not panel_manager_box:
-            panel_manager_box.append(
-                SupervisedPanelManager(run_dir, workspace=bound_workspace)
-            )
-        return receipt, panel_manager_box[0]
+        if not panel_server_box:
+            panel_server_box.append(PanelServer(client, SupervisedPanelManager(
+                run_dir, workspace=bound_workspace, programs=PanelPrograms(client, bound_workspace)
+            )))
+        return receipt, panel_server_box[0].manager
+
+    def _panel_reply(binding: BindReceipt, panel: dict[str, Any]) -> dict[str, object]:
+        require_active_binding(client)
+        return {"run": client.run, "binding_id": binding.binding_id, "panel": panel_server_box[0].published(panel)}
 
     def _validate_panel_roots(
         binding: BindReceipt, requested_roots: Sequence[str] | None
@@ -1297,7 +1321,17 @@ def build_server(
         width: int | None = None,
         height: int | None = None,
     ) -> dict[str, object]:
-        """Register a dynamic popup panel (`glyph`, `local_app`, `rune_app`, or `terminal`)."""
+        """Register a dynamic popup panel (`glyph`, `local_app`, `rune_app`, or `terminal`).
+
+        A `launch_command` does not start here. It becomes a request that a person accepts or declines
+        in Synth Code, and `status` says `awaiting_approval`. Read it again with `panel_snapshot`, or by
+        the same call: `active` (running), `declined`, `expired`, `refused` or `crashed`. The program runs
+        confined, without network, and cannot write in the workspace.
+
+        `screen` in the reply says what the person has now: `visible`, `hidden`, `waiting_for_approval`,
+        `closed_by_person`, `no_room`, `refused` or `not_drawn`. `spec` may hold `text`, `rows` (a list of `label`
+        and `value`) and `html` (drawn by the Mac app without scripts and network); other plain values become rows.
+        """
         binding, manager = _require_panel_manager()
         approved_roots = _validate_panel_roots(binding, read_only_roots)
         try:
@@ -1318,12 +1352,7 @@ def build_server(
             )
         except PanelMuxError as error:
             raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        return {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            "panel": panel,
-        }
+        return _panel_reply(binding, panel)
 
     @server.tool(structured_output=True, annotations=_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     def panel_show(
@@ -1332,7 +1361,10 @@ def build_server(
         bounds: dict[str, int] | None = None,
         focus: bool = False,
     ) -> dict[str, object]:
-        """Show a registered dynamic panel without stealing focus by default (`focus=False`)."""
+        """Show a registered dynamic panel without stealing focus by default (`focus=False`).
+
+        A panel whose program still waits for a person appears after the person accepts it.
+        """
         binding, manager = _require_panel_manager()
         try:
             panel = manager.show(
@@ -1343,12 +1375,7 @@ def build_server(
             )
         except PanelMuxError as error:
             raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        return {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            "panel": panel,
-        }
+        return _panel_reply(binding, panel)
 
     @server.tool(structured_output=True, annotations=_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     def panel_hide(
@@ -1361,12 +1388,7 @@ def build_server(
             panel = manager.hide(panel_id, minimized=minimized)
         except PanelMuxError as error:
             raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        return {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            "panel": panel,
-        }
+        return _panel_reply(binding, panel)
 
     @server.tool(structured_output=True, annotations=_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
     def panel_update(
@@ -1393,12 +1415,7 @@ def build_server(
             )
         except PanelMuxError as error:
             raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        return {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            "panel": panel,
-        }
+        return _panel_reply(binding, panel)
 
     @server.tool(annotations=_READ_ONLY_TOOL_ANNOTATIONS)
     def panel_snapshot(
@@ -1417,6 +1434,7 @@ def build_server(
             "run": client.run,
             "binding_id": binding.binding_id,
             **snap,
+            "panel": panel_server_box[0].published(snap["panel"]),
         }
         content: list[TextContent | ImageContent] = [
             TextContent(
@@ -1579,12 +1597,7 @@ def build_server(
             panel = manager.retire(panel_id)
         except PanelMuxError as error:
             raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        return {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            "panel": panel,
-        }
+        return _panel_reply(binding, panel)
 
     if structured_verifier:
         from . import draft_verifier
@@ -1601,6 +1614,16 @@ def build_server(
             check_binding()
             return result
 
+    if notebook_grant is not None:
+        require_feature(Feature.NOTEBOOK)
+        from .notebook_mcp import register_notebook_tools
+        from .writeup_advisor import advisor_reviewer
+
+        register_notebook_tools(
+            server, notebook_grant, require_active=check_binding, workspace=workspace,
+            reviewer=advisor_reviewer(client, enabled="advisor" in selected),
+        )
+
     return server
 
 
@@ -1611,9 +1634,17 @@ def _serve_bound_run(
     selected: list[Role],
     revision: str,
     structured_verifier: bool,
+    *,
+    notebook_grant: NotebookGrantBinding | None = None,
 ) -> None:
     server = build_server(
-        client, workspace, provider, selected, revision, structured_verifier
+        client,
+        workspace,
+        provider,
+        selected,
+        revision,
+        structured_verifier,
+        notebook_grant=notebook_grant,
     )
     server.run(transport="stdio")
 
@@ -1633,6 +1664,8 @@ def review_result_for(
     initial = require_active_binding(client)
     receipt = client.send("get_input_result", id=identity)
     result = receipt["result"]
+    # A review that waited out a provider pause has a turn with an id of its own.
+    turn = receipt["input"].get("turn") or identity
     deliveries = []
     journal_evidence: list[dict[str, Any]] = []
     outcome = None
@@ -1641,7 +1674,7 @@ def review_result_for(
     failure = None
     if result is not None:
         for event in events(client, after=receipt["input"]["message_seq"]):
-            if event["turn"] != identity:
+            if event["turn"] != turn:
                 continue
             if event["kind"] == "turn.finished":
                 finished = event["payload"]

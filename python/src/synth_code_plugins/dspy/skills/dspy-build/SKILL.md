@@ -78,7 +78,7 @@ Otherwise no scores are recorded and only the script's exit wakes you.
                {"path": "data/val.jsonl", "sha256": "<sha256>"}],
     "timeout_seconds": 1800, "network": true,
     "credentials": [{"name": "OPENAI_API_KEY", "source": {"type": "env"}}],
-    "packages": ["dspy==3.5.0"]}
+    "packages": ["dspy==3.5.1"]}
    ```
 
    `timeout_seconds` is at most 1800. The owner approves the launch. Keep the

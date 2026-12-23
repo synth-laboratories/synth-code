@@ -8,6 +8,8 @@ from itertools import islice
 from typing import Any
 
 from ..cells import cell_width, fit_cells, sanitize_text
+from ..labels import code_words
+from ..source_standing import Shown, ShownSnapshot, Standing
 from ..transcript_wrap import wrap_line
 from .model import (
     MAX_LINE_SPANS,
@@ -53,28 +55,42 @@ STALE_BADGE = "View out of date"
 BADGE_JOIN = " · "
 
 
-def health_badge(health: Health) -> str:
-    """The badge row a degraded source's view leads with."""
-    return STALE_BADGE if health is Health.STALE else f"[{health.value}]"
+def health_badge(health: Health, shown: Shown | None = None) -> str:
+    """The badge row a degraded source's view leads with. A stale one says when its value was recorded."""
+    if health is not Health.STALE:
+        return f"[{code_words(health.value)}]"
+    recorded = None if shown is None else shown.recorded()
+    return STALE_BADGE if recorded is None else f"{STALE_BADGE}{BADGE_JOIN}{recorded}"
 
 
 def badged(badge: str, text: str) -> str:
     """BADGE and a view's first row on one line."""
-    return f"{badge}{BADGE_JOIN if badge == STALE_BADGE else ' '}{text}"
+    return f"{badge}{BADGE_JOIN if badge.startswith(STALE_BADGE) else ' '}{text}"
 
 
 _SOURCE_TIME = "Source time "
+# On the source time of a reading taken after Core's latest answer.
+AFTER_ANSWER = ", after the answer"
 # Measurement segments that give way, in order, so the source time always shows (qib19: `Source time 3:4`).
 _YIELDING_SEGMENTS = (re.compile(r"Source cursor \S+"), re.compile(r"(?:Last value|Fresh) .+"))
+
+
+def _time_wrapped(parts: list[str], time: str, columns: int) -> tuple[str, ...]:
+    """The card with its source time on a second indented line; empty when that does not fit."""
+    head, second = BADGE_JOIN.join(part for part in parts if part is not time), "  " + time
+    return (head, second) if max(cell_width(head), cell_width(second)) <= columns else ()
 
 
 def fit_measurement_line(text: str, columns: int) -> tuple[str, ...]:
     """A one-line measurement card in COLUMNS: whole segments drop (`Source cursor N`, then the
     value), never the source time and never mid-token; past that the time wraps to a second
-    indented line. Other lines are unchanged."""
+    indented line. A reading marked AFTER_ANSWER wraps before it drops its value. Other lines
+    are unchanged."""
     if cell_width(text) <= columns or _SOURCE_TIME not in text:
         return (text,)
     parts = text.split(BADGE_JOIN)
+    time = next(part for part in parts if part.startswith(_SOURCE_TIME))
+    marked = time.endswith(AFTER_ANSWER)
     for pattern in _YIELDING_SEGMENTS:
         index = next((i for i, part in enumerate(parts) if pattern.fullmatch(part)), None)
         if index is None:
@@ -84,11 +100,12 @@ def fit_measurement_line(text: str, columns: int) -> tuple[str, ...]:
             del parts[index - 1]  # `Value · Fresh 5` goes as one segment
         if cell_width(BADGE_JOIN.join(parts)) <= columns:
             return (BADGE_JOIN.join(parts),)
-    time = next(part for part in parts if part.startswith(_SOURCE_TIME))
-    head = BADGE_JOIN.join(part for part in parts if part is not time)
-    second = "  " + time
-    if cell_width(head) <= columns and cell_width(second) <= columns:
-        return (head, second)
+        if marked and (rows := _time_wrapped(parts, time, columns)):
+            return rows
+    if rows := _time_wrapped(parts, time, columns):
+        return rows
+    if marked:
+        return fit_measurement_line(text.replace(AFTER_ANSWER, ""), columns)
     # One row: the lead (the badge or the project) and the time, then the time alone.
     for kept in ((parts[0], time), (time,)):
         line = BADGE_JOIN.join(dict.fromkeys(kept))
@@ -276,12 +293,11 @@ class ViewEngine:
             )
         try:
             lines, frame_ir = self._render_source(mount, placement, source, selected)
-        except Exception as error:  # noqa: BLE001 - isolate arbitrary plugin renderers
+        except Exception:  # noqa: BLE001 - isolate arbitrary plugin renderers
             # The fault belongs to this renderer invocation. Exception text can
             # contain unbounded input or private source data.
-            reason = type(error).__name__[:64]
             line = _fit(
-                StyledLine(f"[error] View failed ({reason})", Style.ERROR), placement.columns
+                StyledLine("View failed", Style.ERROR), placement.columns
             )
             return RenderedSlot(
                 mount, placement, capture, (line,), source.health, SlotFault.VIEW_FAILED
@@ -300,9 +316,12 @@ class ViewEngine:
     def _render_source(
         self, mount: ViewMount, placement: Placement, source: SourceSnapshot, selected: str | None
     ) -> tuple[tuple[StyledLine, ...], Mapping[str, Any] | None]:
-        badge = health_badge(source.health)
+        shown = source.shown if isinstance(source, ShownSnapshot) else None
+        badge = health_badge(source.health, shown)
         style = _HEALTH_STYLE[source.health]
-        retained = _retained_result(mount, source.content)
+        # A runtime older than 0.0.7 sends no state, so the view still reads the result itself.
+        retained = (_retained_result(mount, source.content) if shown is None
+                    else shown.standing is Standing.FINISHED)
         if source.health is Health.ERROR and retained:
             badge = "Feed stopped · retained result"
         elif source.health is Health.UNAVAILABLE and retained:
@@ -383,6 +402,8 @@ class ViewEngine:
         if degraded:
             line = body[0]
             text = line.text if first_text is None or criterion else first_text
+            if cell_width(badged(badge, text)) > placement.columns:
+                badge = health_badge(source.health)  # the value goes before the recorded time
             fitted = fit_measurement_line(badged(badge, text), placement.columns)
             return tuple(_fit(StyledLine(part, style, line.key), placement.columns) for part in fitted), frame_ir
         if first_text is not None and not criterion and _SOURCE_TIME in first_text:

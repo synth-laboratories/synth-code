@@ -19,14 +19,18 @@ enum WorkspaceType {
 
   static let sidebar = ink(0x484A4D, 0xC9CBCE)
   static let body = ink(0x292C30, 0xE3E4E6)
-  static let muted = ink(0x747679, 0xA7A9AC)
+  static let muted = ink(0x5F6266, 0xA7A9AC)
+  /// The edge of a field or a card that stands on the page: 3:1 on every ground of the workspace.
+  static let edge = ink(0x8A8D90, 0x74777A)
+  /// The ground of a list beside the page. The notebook's side list and `studio.css` hold the same.
+  static let sideList = ink(0xFAFAFA, 0x242424)
   static let readingWeight = NSFont.Weight(rawValue: -0.055)
   static func reading(_ size: CGFloat) -> NSFont {
     .systemFont(ofSize: size, weight: readingWeight)
   }
 
   static func modelName(_ id: String) -> String {
-    if id == "inkling-2-mini" { return "Inkling 2 Mini" }
+    if id.lowercased().hasPrefix("inkling-2-mini") { return "Inkling 2 Mini" + id.dropFirst("inkling-2-mini".count) }
     let parts = id.split(separator: "-", omittingEmptySubsequences: false)
     guard parts.count >= 2, parts[0] == "gpt", parts[1].first?.isNumber == true,
           parts.dropFirst(2).allSatisfy({ !$0.isEmpty }) else { return id }
@@ -37,7 +41,21 @@ enum WorkspaceType {
 @MainActor
 private final class WorkspaceCanvas: NSView {
   override var isFlipped: Bool { true }
+  /// Takes lines of the notebook that are dropped here.
+  var onDrop: ((NSPasteboard) -> Bool)?
+  private var underDrag = false { didSet { layer?.borderColor = underDrag ? StateTone.accent.color.cgColor : restingBorder } }
+  private var restingBorder: CGColor?
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard onDrop != nil else { return [] }
+    if !underDrag { restingBorder = layer?.borderColor }
+    underDrag = true
+    return .copy
+  }
+  override func draggingExited(_ sender: NSDraggingInfo?) { if underDrag { underDrag = false } }
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { onDrop?(sender.draggingPasteboard) ?? false }
+  override func concludeDragOperation(_ sender: NSDraggingInfo?) { if underDrag { underDrag = false } }
   var arrange: (() -> Void)?
+  var onAppearance: (() -> Void)?
   var fill: NSColor?
   override func draw(_ rect: NSRect) {
     guard let fill else { return }
@@ -48,6 +66,12 @@ private final class WorkspaceCanvas: NSView {
   override func layout() {
     super.layout()
     arrange?()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    onAppearance?()
+    needsLayout = true
   }
 }
 
@@ -62,15 +86,57 @@ private final class Divider: NSView {
   }
 }
 
+/// What a host puts beside the model name. It gives up its words when the line under the message is short.
+@MainActor
+protocol ComposerChip: NSView {
+  var iconOnly: Bool { get set }
+  /// The width of the mark and its words, whichever of the two is shown.
+  var wordsWidth: CGFloat { get }
+}
+
+/// Text that goes on over the head or the foot of a conversation fades out instead of being cut through a line.
+@MainActor
+private final class ConversationEdge: NSView {
+  enum End: String { case head = "conversation.head", foot = "conversation.foot" }
+  static let height: CGFloat = 20
+  private let end: End
+
+  init(_ end: End) {
+    self.end = end
+    super.init(frame: .zero)
+    identifier = NSUserInterfaceItemIdentifier(end.rawValue)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError("Use init(_:)") }
+
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func draw(_ rect: NSRect) {
+    let ground = NSColor.controlBackgroundColor
+    NSGradient(colors: [ground, ground.withAlphaComponent(0.85), ground.withAlphaComponent(0)], atLocations: [0, 0.35, 1],
+      colorSpace: .sRGB)?.draw(in: bounds, angle: end == .head ? 90 : -90)
+  }
+}
+
 /// Only the workspace intercepts function keys. Text editing and terminal input stay native.
 @MainActor
-final class WorkspaceWindow: NSWindow {
+final class WorkspaceWindow: NSWindow, WorkspaceKeyboardNavigation {
   var handleAgentKey: ((NSEvent) -> Bool)?
   var pointerMoved: ((NSPoint) -> Void)?
+  var onUse: ((NSEvent) -> Void)?
+
+  /// The Tab key reaches a view added after the window was made.
+  override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
+    super.init(contentRect: contentRect, styleMask: style, backing: backing, defer: flag)
+    autorecalculatesKeyViewLoop = true
+  }
+
   override func sendEvent(_ event: NSEvent) {
     if event.type == .mouseMoved || event.type == .leftMouseDragged || event.type == .scrollWheel {
       pointerMoved?(event.locationInWindow)
     }
+    if event.isUse { onUse?(event) }
     if event.type == .keyDown, handleAgentKey?(event) == true { return }
     super.sendEvent(event)
   }
@@ -91,45 +157,60 @@ private final class AgentList: NSView {
     branches.stroke()
   }
 
-  func branch(x: CGFloat, top: CGFloat, last: CGFloat, rows: [CGFloat], right: Bool) {
-    let direction: CGFloat = right ? -1 : 1
+  func branch(x: CGFloat, top: CGFloat, last: CGFloat, rows: [CGFloat]) {
     branches.move(to: NSPoint(x: x, y: top))
     branches.line(to: NSPoint(x: x, y: last - 5))
     for y in rows {
       branches.move(to: NSPoint(x: x, y: y - 5))
-      branches.curve(to: NSPoint(x: x + direction * 5, y: y),
+      branches.curve(to: NSPoint(x: x + 5, y: y),
                      controlPoint1: NSPoint(x: x, y: y - 1),
-                     controlPoint2: NSPoint(x: x + direction, y: y))
-      branches.line(to: NSPoint(x: x + direction * 14, y: y))
+                     controlPoint2: NSPoint(x: x + 1, y: y))
+      branches.line(to: NSPoint(x: x + 14, y: y))
     }
   }
 }
 
 @MainActor
 final class ComposerField: NSTextField {
-  static let maxDraftBytes = 4096
+  /// What one request to the client holds: `DESKTOP_MESSAGE_BYTES_MAX` there.
+  static let maxDraftBytes = 40_960
+  /// Manager, and a turn that goes on, take a short text.
+  static let maxShortBytes = 2_048
+
+  override func becomeFirstResponder() -> Bool {
+    guard super.becomeFirstResponder() else { return false }
+    (currentEditor() as? NSTextView)?.insertionPointColor = StateTone.accent.color
+    return true
+  }
 
   // AppKit's default accessibility setter can change the exposed value without
   // editing the draft. Notify the same observers as typing, without sending.
   override func setAccessibilityValue(_ value: Any?) {
+    if let text = value as? String { replaceText(text) }
+  }
+
+  /// Edits the draft as typing does. Returns whether the field now holds `text`.
+  @discardableResult
+  func replaceText(_ text: String) -> Bool {
+    guard text != stringValue else { return true }
     guard isEnabled, isEditable, !isHiddenOrHasHiddenAncestor,
-          let text = value as? String, !text.utf8.contains(0), text.utf8.count <= ComposerField.maxDraftBytes,
-          text != stringValue else { return }
+          !text.utf8.contains(0), text.utf8.count <= ComposerField.maxDraftBytes else { return false }
     if let editor = currentEditor() as? NSTextView {
-      guard !editor.hasMarkedText(), editor.isEditable else { return }
+      guard !editor.hasMarkedText(), editor.isEditable else { return false }
       let range = NSRange(location: 0, length: (editor.string as NSString).length)
-      guard editor.shouldChangeText(in: range, replacementString: text) else { return }
+      guard editor.shouldChangeText(in: range, replacementString: text) else { return false }
       editor.replaceCharacters(in: range, with: text)
       editor.didChangeText()
     } else {
       stringValue = text
       NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: self)
     }
+    return true
   }
 }
 
 @MainActor
-private final class WorkspaceRow: NSButton {
+final class WorkspaceRow: NSButton {
   private let run: () -> Void
   private let caption: NSTextField
   var trailingInset: CGFloat = 0
@@ -152,35 +233,38 @@ private final class WorkspaceRow: NSButton {
     setAccessibilityLabel(name)
     setAccessibilityValue(selected ? "Selected" : "")
     toolTip = detail ?? name
-    caption.font = WorkspaceType.reading(14)
+    caption.font = WorkspaceType.reading(13)
     caption.lineBreakMode = .byTruncatingTail
     caption.textColor = selected ? WorkspaceType.body : WorkspaceType.sidebar
     caption.attributedStringValue = spacedTitle(name)
     glyph.image = icon.isEmpty ? nil : NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-    glyph.contentTintColor = selected ? .labelColor : .secondaryLabelColor
+    glyph.contentTintColor = selected ? .labelColor : WorkspaceType.muted
     addSubview(glyph)
     addSubview(caption)
   }
 
   required init?(coder: NSCoder) { nil }
 
+  /// The line that every word in this row stands on, whatever its size.
+  var baseline: CGFloat { ((bounds.height + WorkspaceType.reading(13).capHeight) / 2).rounded() }
+
   private func spacedTitle(_ title: String) -> NSAttributedString {
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = .byTruncatingTail
     return NSAttributedString(string: title, attributes: [.kern: 0.13, .paragraphStyle: style,
-                                                    .font: caption.font ?? WorkspaceType.reading(14),
+                                                    .font: caption.font ?? WorkspaceType.reading(13),
                                                     .foregroundColor: caption.textColor ?? WorkspaceType.sidebar])
   }
 
   func styleActivity() {
-    caption.font = WorkspaceType.reading(13.5)
+    caption.font = WorkspaceType.reading(13)
     caption.textColor = WorkspaceType.muted
     caption.attributedStringValue = spacedTitle(caption.stringValue)
   }
 
   func setAgentCaption(summary: String, available: CGFloat) {
-    caption.font = WorkspaceType.reading(13.5)
+    caption.font = WorkspaceType.reading(13)
     caption.attributedStringValue = spacedTitle(caption.stringValue)
     trailingInset = max(0, bounds.width - available)
     needsLayout = true
@@ -188,9 +272,9 @@ private final class WorkspaceRow: NSButton {
     guard !summary.isEmpty, available - start > 62 else { return }
     let note = label(summary, secondary: true)
     note.identifier = Self.agentDecoration
-    note.font = .systemFont(ofSize: 13)
+    note.font = WorkspaceType.reading(13)
     note.lineBreakMode = .byTruncatingTail
-    note.frame = NSRect(x: start, y: 8, width: available - start, height: 18)
+    note.stand(on: baseline, x: start, width: available - start)
     addSubview(note)
   }
 
@@ -201,7 +285,7 @@ private final class WorkspaceRow: NSButton {
     setAccessibilityValue(value ? "Selected" : "")
     caption.textColor = value ? WorkspaceType.body : WorkspaceType.sidebar
     caption.attributedStringValue = spacedTitle(caption.stringValue)
-    glyph.contentTintColor = value ? .labelColor : .secondaryLabelColor
+    glyph.contentTintColor = value ? .labelColor : WorkspaceType.muted
     needsDisplay = true
   }
 
@@ -229,9 +313,10 @@ private final class WorkspaceRow: NSButton {
 
   override func layout() {
     super.layout()
-    glyph.frame = NSRect(x: 10, y: 8, width: 17, height: 17)
+    glyph.frame = NSRect(x: 10, y: floor((bounds.height - 17) / 2), width: 17, height: 17)
     let inset: CGFloat = glyph.image == nil ? 8 : 36
-    caption.frame = NSRect(x: inset, y: floor((bounds.height - 19) / 2), width: max(20, bounds.width - inset - 5 - trailingInset), height: 19)
+    caption.stand(on: baseline, x: inset, width: max(20, bounds.width - inset - 5 - trailingInset))
+    caption.isHidden = bounds.width < inset + 20
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
@@ -304,7 +389,7 @@ private final class MemoryRows: NSView {
     self.run = run
     super.init(frame: .zero)
     for (view, id) in [(units, "memory.units"), (recall, "memory.recall"), (result, "memory.result")] as [(NSTextField, String)] {
-      view.font = .systemFont(ofSize: 11.5)
+      view.font = .systemFont(ofSize: 11)
       view.lineBreakMode = .byTruncatingTail
       view.identifier = NSUserInterfaceItemIdentifier(id)
       view.setAccessibilityIdentifier(id)
@@ -330,7 +415,7 @@ private final class MemoryRows: NSView {
     remember.setAccessibilityIdentifier("memory.remember")
     for button in [undo, recallToggle, remember] {
       button.controlSize = .small
-      button.font = .systemFont(ofSize: 11.5)
+      button.font = .systemFont(ofSize: 11)
       addSubview(button)
     }
     addSubview(unitsMenu)
@@ -417,6 +502,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   struct Item: Equatable {
     let title: String
     let destination: Destination
+
+    func matches(_ query: String) -> Bool {
+      query.isEmpty || title.localizedCaseInsensitiveContains(query)
+        || URL(fileURLWithPath: destination.workspace).lastPathComponent.localizedCaseInsensitiveContains(query)
+    }
   }
 
   let window = WorkspaceWindow(
@@ -434,13 +524,16 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     set { authCoordinator.transport = newValue }
   }
   var onAuthStateChanged: (() -> Void)?
-  private var connected = false
+  /// Shows an account's message where the composer is out of sight. False leaves it to the composer.
+  var onAccountMessage: (String) -> Bool = { _ in false }
 
   private func wireAuthCoordinator() {
     authCoordinator.onSnapshotsChanged = { [weak self] _ in
       guard let self else { return }
       self.syncAuthIndicators()
       self.renderUsage()
+      let synth = self.authCoordinator.snapshot(for: .synth)
+      if synth.authenticated, let identity = synth.identityLabel, !identity.isEmpty { self.onIdentity(identity) }
       self.onAuthStateChanged?()
     }
     authCoordinator.onChallengeChanged = { [weak self] challenge in
@@ -453,32 +546,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       self.syncAuthIndicators()
     }
     authCoordinator.onStatusMessage = { [weak self] message in
-      guard let self, !self.sending else { return }
+      guard let self, !self.onAccountMessage(message), !self.sending else { return }
       self.notice.stringValue = message
     }
     authCoordinator.onProviderInvalidated = { [weak self] provider, _ in
       guard let self else { return }
       // Invalidate only the affected provider's cached usage; preserve active run, recipient, and draft.
-      self.advanceUsageAccountEpoch(clearingStaleData: false, provider: provider)
-      switch provider {
-      case .synth:
-        if let read = self.usageRead, read.isRunning { read.terminate() }
-        self.usageRead = nil
-        self.weekly = nil
-        if self.explicitRateLimits?.activeCoreProvider != "chatgpt-subscription" {
-          self.explicitRateLimits = nil
-        }
-      case .chatgpt:
-        if let read = self.chatRead, read.isRunning { read.terminate() }
-        self.chatRead = nil
-        self.chatWindows = []
-        if !Self.resolvedChatUsageHome(environment: self.usageEnvironment).isAttachedCLI {
-          self.connected = false
-        }
-        if self.explicitRateLimits?.activeCoreProvider == "chatgpt-subscription" {
-          self.explicitRateLimits = nil
-        }
-      }
+      self.usageReader.forget(provider)
+      self.invalidateSettings()
       self.syncAuthIndicators()
       self.renderUsage()
     }
@@ -491,9 +566,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func syncAuthIndicators() {
+    signIn.title = authCoordinator.isSigningIn ? "Cancel sign-in" : "Sign in"
+    placeComposerActions()
     let synth = authCoordinator.snapshot(for: .synth)
     let chatgpt = authCoordinator.snapshot(for: .chatgpt)
-    connected = chatgpt.authenticated
     if authCoordinator.inFlightOperation == "begin" || authCoordinator.activeAttemptId != nil {
       settingsRow.rename("Signing in…")
     } else if authCoordinator.inFlightOperation == "sign-out" {
@@ -582,10 +658,118 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   @objc private func accountPlugins() { openPlugins() }
   @objc private func accountSettings() { onSettings() }
 
+  // MARK: - SUB-1143: Unified Option A Host Hooks
+  private var unifiedHosted = false
+  private var accountlessOfflineMode = false
+  private var activeNotebookWorkspace: String?
+  var isUnifiedHosted: Bool { unifiedHosted }
+  var isAccountlessOffline: Bool { accountlessOfflineMode }
+  var onDelegateResearchSurface: ((String) -> Void)?
+  var onPendingStateChanged: (() -> Void)?
+  var onUnifiedToggleSidebar: (() -> Void)?
+  var pendingApprovalCount: Int { approval != nil ? 1 : 0 }
+  var hasBusyTurnOrWorker: Bool { link == .live && (coreBusy || workers.contains(where: \.running)) }
+  private var researchHostMode: ResearchHostMode {
+    #if SYNTH_NOTEBOOK
+      return unifiedHosted ? .unifiedNotebook : .standaloneLite
+    #else
+      return .standaloneLite
+    #endif
+  }
+
+  /// For the shell of the one window, which shows them in all its modes.
+  var accountControls: (account: NSView, usage: NSView) { (settingsRow, usage) }
+
+  func setUnifiedHost(hosted: Bool) {
+    guard unifiedHosted != hosted else { return }
+    unifiedHosted = hosted
+    researchPanel.hostMode = researchHostMode
+    if hosted {
+      window.styleMask.remove(.fullSizeContentView)
+      window.titleVisibility = .visible
+      window.titlebarAppearsTransparent = false
+      window.titlebarSeparatorStyle = .automatic
+      activeResearchSurface = nil
+      if drawer == .experiments { drawer = nil }
+    } else {
+      window.styleMask.insert(.fullSizeContentView)
+      window.titleVisibility = .hidden
+      window.titlebarAppearsTransparent = true
+      window.titlebarSeparatorStyle = .none
+    }
+    buildMenu()
+    arrange()
+  }
+
+  func setAccountlessOffline(_ offline: Bool) {
+    accountlessOfflineMode = offline
+    usageReader.offline = offline
+  }
+
+  func setActiveNotebookWorkspace(_ path: String?) {
+    activeNotebookWorkspace = path
+    if current == nil { refresh() }
+  }
+
+  /// A control its host keeps beside the model name.
+  private var composerChip: (any ComposerChip)?
+
+  func setComposerChip(_ chip: any ComposerChip) {
+    composerChip?.removeFromSuperview()
+    composerChip = chip
+    composer.addSubview(chip)
+    composerChipResized()
+  }
+
+  func composerChipResized() { root.needsLayout = true }
+
+  func openPendingApproval() {
+    if approval != nil { reviewRequest() }
+  }
+
+  static func formatNotebookAskDraft(context: Object, instruction: String?) -> String {
+    let excerpt = (context["excerpt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let target = (context["target_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let kind = (context["kind"] as? String ?? "block").trimmingCharacters(in: .whitespacesAndNewlines)
+    let note = (instruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    var parts = [String]()
+    if !note.isEmpty { parts.append(note) }
+    if !excerpt.isEmpty {
+      let place = (context["place"] as? String).map { " · " + $0 } ?? ""
+      let ref = place + (target.isEmpty ? "" : " [\(kind):\(target)]")
+      parts.append("Notebook\(ref):\n> " + excerpt.replacingOccurrences(of: "\n", with: "\n> "))
+    } else if !target.isEmpty {
+      parts.append("Notebook [\(kind):\(target)]")
+    }
+    return parts.joined(separator: "\n\n")
+  }
+
+  /// Lines of the notebook were dropped on the message box.
+  func acceptDrops(of type: NSPasteboard.PasteboardType, _ drop: @escaping (NSPasteboard) -> Bool) {
+    composer.onDrop = drop
+    composer.registerForDraggedTypes([type])
+  }
+
+  func acceptNotebookAsk(context: Object, instruction: String? = nil) {
+    let addition = Self.formatNotebookAskDraft(context: context, instruction: instruction)
+    guard !addition.isEmpty else { return }
+    if showCode { showCode = false }
+    steeringDraftRevision &+= 1
+    let existing = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    input.stringValue = existing.isEmpty ? addition : input.stringValue + "\n\n" + addition
+    saveDraft()
+    notice.stringValue = restingNotice
+    updateComposer()
+    arrange()
+    if window.isVisible && !root.isHiddenOrHasHiddenAncestor {
+      window.makeFirstResponder(input)
+      input.currentEditor()?.selectedRange = NSRange(location: (input.stringValue as NSString).length, length: 0)
+    }
+  }
+
   // MARK: - SUB-651..654: Lite Research Integration
   var onResearchRPC: ((String, Object) async throws -> Object)?
   private(set) var researchState = ResearchSidebarState()
-  private var hillclimbResearchEnabled = false
   private var activeResearchSurface: ResearchSurfaceKind?
   private var researchEpoch: UInt64 = 0
   private let researchPanel = ResearchLitePanelView()
@@ -595,14 +779,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   var researchPanelView: ResearchLitePanelView { researchPanel }
   var experimentsDrawerView: ExperimentsDrawerView { experimentsDrawer }
 
-  func setHillclimbResearchEnabled(_ enabled: Bool) {
-    hillclimbResearchEnabled = enabled
-    if enabled { researchState.enabled.insert(.hillclimb) } else { researchState.enabled.remove(.hillclimb) }
-    researchPanel.updateSidebarState(researchState)
-    buildMenu()
-  }
-
   func openResearchSurface(_ surface: ResearchSurfaceKind) {
+    if researchHostMode == .unifiedNotebook, let target = surface.unifiedNotebookTarget {
+      activeResearchSurface = nil
+      onDelegateResearchSurface?(target)
+      buildMenu()
+      arrange()
+      return
+    }
     if let oldSide = sideID, let route = current {
       sideDrafts[route, default: [:]][oldSide] = sideInput.stringValue
     }
@@ -616,7 +800,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     portalsOpen = false
     activeResearchSurface = surface
     railPreference = true
-    if root.bounds.width < 704 { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
+    makeRailRoom()
     agentTitle.stringValue = surface.headerTitle
     researchPanel.show(surface: surface)
     if surface == .plugins { refreshResearch() }
@@ -642,10 +826,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     activeResearchSurface = nil
     experimentsDrawer.update(trials: [])
     let collapsed = researchState.collapsed
-    let baseline = ResearchSidebarState(
-      installed: [],
-      enabled: hillclimbResearchEnabled ? [.hillclimb] : [],
-      collapsed: collapsed)
+    let baseline = ResearchSidebarState(collapsed: collapsed)
     researchState = baseline
     guard let workspace, !workspace.isEmpty else {
       researchPanel.resetWorkspace("", state: baseline)
@@ -659,30 +840,26 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func fetchResearchStatus(workspace: String, runner: ResearchLiteRunner = ResearchLiteRunner()) {
+    guard researchHostMode == .standaloneLite else { return }
     researchEpoch &+= 1
     let epoch = researchEpoch
     Task { @MainActor [weak self] in
       guard let self else { return }
       var fetched: ResearchSidebarState?
-      let hc = self.hillclimbResearchEnabled
       if let rpc = self.onResearchRPC {
         do {
-          let dict = try await rpc("research-status", [
-            "workspace": workspace,
-            "hillclimb_enabled": hc,
-          ])
-          fetched = ResearchSidebarState.fromRPC(dict, hillclimbEnabled: hc, collapsed: self.researchState.collapsed)
+          let dict = try await rpc("research-status", ["workspace": workspace])
+          fetched = ResearchSidebarState.fromRPC(dict, collapsed: self.researchState.collapsed)
         } catch let refusal as Refusal where refusal.code == "thread_unavailable" || refusal.code == "detached" {
-          fetched = await runner.fetchStatus(workspace: workspace, hillclimbEnabled: hc)
+          fetched = await runner.fetchStatus(workspace: workspace)
         } catch {
           return
         }
       } else {
-        fetched = await runner.fetchStatus(workspace: workspace, hillclimbEnabled: hc)
+        fetched = await runner.fetchStatus(workspace: workspace)
       }
       guard self.researchEpoch == epoch, var next = fetched else { return }
       next.collapsed = self.researchState.collapsed
-      if self.hillclimbResearchEnabled { next.enabled.insert(.hillclimb) } else { next.enabled.remove(.hillclimb) }
       self.researchState = next
       self.researchPanel.updateSidebarState(next)
       self.pluginsSheet.controller.applyResearchState(next)
@@ -693,33 +870,39 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func toggleResearchPlugin(_ kind: ResearchEntryKind, enable: Bool) {
-    guard kind.isLite, let workspace = current?.workspace else { return }
+    guard kind.isLite else { return }
+    guard let workspace = current?.workspace else {
+      return pluginsSheet.controller.show(kind.pickerTitle + " · No project open")
+    }
     let runner = ResearchLiteRunner()
     let epoch = researchEpoch
     Task { @MainActor [weak self] in
       guard let self else { return }
-      let hc = self.hillclimbResearchEnabled
-      var updated: ResearchSidebarState?
-      if let rpc = self.onResearchRPC {
-        do {
-          let dict = try await rpc("research-toggle", [
-            "workspace": workspace,
-            "plugin": kind.rawValue,
-            "enabled": enable,
-            "hillclimb_enabled": hc,
-          ])
-          updated = ResearchSidebarState.fromRPC(dict, hillclimbEnabled: hc, collapsed: self.researchState.collapsed)
-        } catch let refusal as Refusal where refusal.code == "thread_unavailable" || refusal.code == "detached" {
-          updated = try? await runner.toggle(workspace: workspace, plugin: kind, enable: enable, hillclimbEnabled: hc)
-        } catch {
-          return
-        }
-      } else {
-        updated = try? await runner.toggle(workspace: workspace, plugin: kind, enable: enable, hillclimbEnabled: hc)
+      func local() async throws -> ResearchSidebarState {
+        try await runner.toggle(workspace: workspace, plugin: kind, enable: enable)
       }
-      guard self.researchEpoch == epoch, var next = updated else { return }
+      var next: ResearchSidebarState
+      do {
+        if let rpc = self.onResearchRPC {
+          do {
+            let dict = try await rpc("research-toggle", [
+              "workspace": workspace,
+              "plugin": kind.rawValue,
+              "enabled": enable,
+            ])
+            next = ResearchSidebarState.fromRPC(dict, collapsed: self.researchState.collapsed)
+          } catch let refusal as Refusal where refusal.code == "thread_unavailable" || refusal.code == "detached" {
+            next = try await local()
+          }
+        } else {
+          next = try await local()
+        }
+      } catch {
+        guard self.researchEpoch == epoch else { return }
+        return self.pluginsSheet.controller.show(kind.pickerTitle + " · " + error.localizedDescription)
+      }
+      guard self.researchEpoch == epoch else { return }
       next.collapsed = self.researchState.collapsed
-      if self.hillclimbResearchEnabled { next.enabled.insert(.hillclimb) } else { next.enabled.remove(.hillclimb) }
       self.researchState = next
       self.researchPanel.updateSidebarState(next)
       self.pluginsSheet.controller.applyResearchState(next)
@@ -732,6 +915,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private func wireResearchPanels() {
     closeResearch.symbol("xmark", help: "Close research panel", size: 12)
+    researchPanel.hostMode = researchHostMode
+    researchPanel.onDelegateToNotebook = { [weak self] target in
+      self?.onDelegateResearchSurface?(target)
+    }
     researchPanel.onRPC = { [weak self] action, args in
       guard let self, let rpc = self.onResearchRPC else { throw Refusal("thread_unavailable") }
       return try await rpc(action, args)
@@ -745,6 +932,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     experimentsDrawer.onSelectTrial = { [weak self] trialID in
       guard let self else { return }
+      if self.researchHostMode == .unifiedNotebook {
+        self.onDelegateResearchSurface?("experiment")
+        return
+      }
       self.openResearchSurface(.rhodes)
       self.researchPanel.openRhodesTrial(trialID)
     }
@@ -776,7 +967,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     activeResearchSurface = nil
     portalsOpen = true
     railPreference = true
-    if root.bounds.width < 704 { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
+    makeRailRoom()
     agentTitle.stringValue = "Portals"
     portalsPanel.refreshList()
     buildMenu()
@@ -811,7 +1002,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private(set) lazy var pluginsSheet = PluginsSheet()
   private var pluginsWired = false
 
-  private func wirePluginsSheetIfNeeded() {
+  func wirePluginsSheetIfNeeded() {
     guard !pluginsWired else { return }
     pluginsWired = true
     pluginsSheet.controller.onFilterChanged = { [weak self] source, query in
@@ -819,6 +1010,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     pluginsSheet.controller.onInspect = { [weak self] pluginID in
       self?.inspectPlugin(pluginID)
+    }
+    pluginsSheet.controller.onRequestAccess = { [weak self] pluginID in
+      guard let self else { throw Refusal("app_unavailable") }
+      return try await self.onPluginsRPC("plugins-request-access", ["plugin_id": pluginID])
     }
     pluginsSheet.controller.onPreviewMutation = { [weak self] action, pluginID, params in
       self?.previewPluginMutation(action: action, pluginID: pluginID, params: params)
@@ -852,6 +1047,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         let snap = try await self.onPluginsRPC("plugins-list", [
           "source": source.rawValue,
           "query": query,
+          "access": true,
         ])
         self.pluginsSheet.applySnapshot(snap)
       } catch {
@@ -962,7 +1158,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   func confirmSynthSignOutAlert() -> NSAlert {
-    let alert = NSAlert()
+    let alert = Dialog()
     alert.messageText = "Sign out of Synth?"
     alert.informativeText = "Shared Synth SDK logout · Local threads and ChatGPT stay intact."
     alert.addButton(withTitle: "Cancel")
@@ -971,7 +1167,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   func confirmChatGPTSignOutAlert() -> NSAlert {
-    let alert = NSAlert()
+    let alert = Dialog()
     alert.messageText = "Sign out of ChatGPT?"
     alert.informativeText = "Local threads, Synth, and Codex app stay intact."
     alert.addButton(withTitle: "Cancel")
@@ -979,12 +1175,46 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return alert
   }
 
-  func beginAuth(_ provider: AuthProviderKind, mode: AuthInteractionMode = .auto, reasonCategory: String? = nil) {
+  /// The models of the new account are the reason for the sign-in, so they are shown when it succeeds.
+  func signInForModels(_ provider: AuthProviderKind) {
+    let thread = current
+    beginAuth(provider) { [weak self] in
+      guard let self, self.current == thread, !self.toManager, self.coreProvider != provider.wire else { return }
+      self.openSettings("model")
+    }
+  }
+
+  /// Core's last message ended without a sign-in. With no account at all, either one will do.
+  private func signInForCore() {
+    if authCoordinator.isSigningIn { return cancelAccountAction() }
+    let route = authCoordinator.activeCoreProvider
+    let none = AuthProviderKind.allCases.allSatisfy { !authCoordinator.snapshot(for: $0).authenticated }
+    guard none, route == .synth else { return signInForModels(route) }
+    let menu = NSMenu()
+    for provider in AuthProviderKind.allCases {
+      let item = menu.addItem(withTitle: provider.displayName, action: #selector(chooseAccount(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = provider.rawValue
+    }
+    onAccountChoice(menu, signIn)
+  }
+  var onAccountChoice: (NSMenu, NSView) -> Void = { $0.popUp(positioning: nil, at: .zero, in: $1) }
+
+  @objc private func chooseAccount(_ item: NSMenuItem) {
+    if let provider = AuthProviderKind.parse(item.representedObject as? String) { signInForModels(provider) }
+  }
+
+  func beginAuth(_ provider: AuthProviderKind, mode: AuthInteractionMode = .auto, reasonCategory: String? = nil,
+                 then connected: @escaping () -> Void = {}) {
     syncAuthIndicators()
     Task { @MainActor [weak self] in
       guard let self else { return }
-      await self.authCoordinator.begin(provider: provider, mode: mode, reasonCategory: reasonCategory)
-      self.advanceUsageAccountEpoch(clearingStaleData: true, provider: provider)
+      async let end: Void = self.authCoordinator.begin(provider: provider, mode: mode, reasonCategory: reasonCategory)
+      await Task.yield()
+      self.syncAuthIndicators()
+      await end
+      if self.authCoordinator.snapshot(for: provider).authenticated { connected() }
+      self.usageReader.forget(provider)
       self.syncAuthIndicators()
       self.refreshUsage(force: true)
     }
@@ -1019,13 +1249,12 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   func switchCoreProvider(_ provider: AuthProviderKind) {
-    let wireProvider = provider == .chatgpt ? "chatgpt-subscription" : "inkling-2-mini"
+    let wireProvider = provider.wire
     let changed = coreProvider != wireProvider
     coreProvider = wireProvider
     if changed {
       advanceUsageAccountEpoch(clearingStaleData: false)
     }
-    if explicitRateLimits?.activeCoreProvider != wireProvider { explicitRateLimits = nil }
     if let current { knownProviders[current] = wireProvider }
     authCoordinator.setActiveCoreProvider(provider)
     syncAuthIndicators()
@@ -1076,24 +1305,65 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private let bay = WorkspaceCanvas()
   private let stage = WorkspaceCanvas()
   struct Message: Equatable {
-    enum Role: String { case user, agent, activity, handoff }
+    /// `notice` is an agent's own alert to the owner; the bridge labels it with the agent's name.
+    enum Role: String { case user, agent, activity, handoff, notice }
     let role: Role
     let text: String
     let detail: String?
     /// The reply's model, sent only when it differs from the thread's current model.
     let model: String?
-    init(_ role: Role, _ text: String, detail: String? = nil, model: String? = nil) {
+    /// The label that is the first line of `text`.
+    let heading: String?
+    /// The message to a subagent that `text` is, with how far it got.
+    var sent: AgentMessage?
+    /// The text for a place with one line: the bridge reads its formulas as the terminal does.
+    let brief: String?
+    /// A newer turn started since the one this note is about.
+    var stale = false
+    /// The mark beside a notice.
+    var symbol = "bell"
+    init(_ role: Role, _ text: String, detail: String? = nil, model: String? = nil, heading: String? = nil, brief: String? = nil) {
+      self.heading = heading
+      self.brief = brief
       self.role = role
       self.text = text
       self.detail = detail
       self.model = model
     }
 
-    /// A side agent's request to Core: one quiet labelled row ("Manager → Core") in the Core thread.
-    static func sideRequest(from sender: String, text: String) -> Message? {
-      let names = ["manager": "Manager", "side": "Advisor", "advisor": "Advisor", "visualizer": "Visualizer"]
-      guard let name = names[sender] else { return nil }
-      return Message(.handoff, name + " → Core\n" + text)
+    /// How a turn ended without an answer. The bridge puts the state word first and the cause after it.
+    enum End: Equatable {
+      /// `notSent`: nothing ran, so it is a warning and not a failure.
+      case failed(cause: String), notSent, other
+
+      init?(_ text: String) {
+        let parts = text.components(separatedBy: " · ")
+        switch parts[0] {
+        case "Failed":
+          let cause = parts.dropFirst().joined(separator: " · ").trimmingCharacters(in: .whitespacesAndNewlines)
+          self = .failed(cause: cause.isEmpty ? "Cause not reported" : cause)
+        case "Cancelled", "Canceled", "Usage limit reached", Message.signInRequired: self = .other
+        case "Message not delivered": self = .notSent
+        // A refusal by the workspace's own policy: the terminal's sentence, and not "Failed".
+        case let word where word.hasPrefix("Policy configuration error: "): self = .notSent
+        default: return nil
+        }
+      }
+    }
+    static let signInRequired = "Sign in required"
+    var end: End? { role == .activity ? End(text) : nil }
+
+    /// One row of the bridge's thread. A labelled row opens with its label: a side agent's request
+    /// to Core ("Manager → Core") or its alert ("Manager · Warning").
+    init?(_ row: Object) {
+      guard let text = row["text"] as? String else { return nil }
+      if let heading = row["label"] as? String {
+        self.init(row["role"] as? String == Role.notice.rawValue ? .notice : .handoff, heading + "\n" + text,
+                  heading: heading)
+        return
+      }
+      guard let role = Role(rawValue: row["role"] as? String ?? "") else { return nil }
+      self.init(role, text, detail: row["detail"] as? String, model: row["model"] as? String, brief: row["brief"] as? String)
     }
   }
 
@@ -1111,10 +1381,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
     }
 
-    private static func date(_ value: Any?) -> Date? {
-      guard let stamp = value as? String else { return nil }
-      return (try? Date(stamp, strategy: .iso8601.time(includingFractionalSeconds: true)))
-        ?? (try? Date(stamp, strategy: .iso8601))
+    static func date(_ value: Any?) -> Date? {
+      (value as? String).flatMap(Moment.recorded)
     }
 
     let changes: [Change]
@@ -1132,7 +1400,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let delegationLimit: Int?
     let delegationWarning: Bool
     var latest: String {
-      if running && !activity.isEmpty { return activity }
+      if running || needsApproval, !activity.isEmpty { return activity }
       let recent = changes.prefix(2)
       return recent.first(where: { $0.title != "Completed" && $0.title != "Started" })?.title
         ?? recent.first?.title ?? ""
@@ -1146,20 +1414,51 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let status: String
     let goal: String
     let result: String
+    /// RESULT for a place with one line, when it has formulas.
+    let brief: String?
     let activity: String
     let started: Date?
     let elapsed: Int?
     let settings: [String: String]
-    var canMessage: Bool { side && ["manager", "side", "visualizer"].contains(id) }
+    /// Labels of the latest step and turn, worded by the bridge as in F2 and F3.
+    let progress: [String: String]
+    let output: [String]
+    /// Where the words in the agent's panel go. A swarm has none.
+    let route: AgentRoute?
+    /// What the person sent to this subagent, in the order the runtime took it.
+    let messages: [AgentMessage]
     var running: Bool { ["running", "dispatching", "stopping"].contains(status.lowercased()) }
     var finished: Bool { ["completed", "succeeded", "closed", "done"].contains(status.lowercased()) }
-    var failed: Bool { ["blocked", "failed", "timed out", "budget exceeded", "errored"].contains(status.lowercased()) }
-    var stateLabel: String {
-      // The decision wake policy says when Advisor runs, not that Core owes a reply.
-      status == "Waiting for a decision" ? "On decision" : status
+    var refused: Bool { status == "Refused" }
+    private var failedWord: Bool {
+      refused || ["blocked", "failed", "timed out", "budget exceeded", "errored", "status unavailable"].contains(status.lowercased())
     }
+    var failed: Bool { failedWord || shownIncident?.kind.needsOwner == true }
+    /// The work ended with this word, so no later report changes it. A blocked or unknown one can still go on.
+    var settled: Bool {
+      finished || failedWord && !["blocked", "status unavailable"].contains(status.lowercased())
+        || ["stopped", "denied", "superseded", "restarted", "run closed"].contains(status.lowercased())
+    }
+    /// Who or what stopped it, in the terminal's words.
+    var stoppedBy: String? { status == "Stopped" ? progress["stopped_by"] : nil }
+    /// The bridge's word for a member that stopped on a request only the owner can answer.
+    static let approvalNeeded = "Approval needed"
+    var needsApproval: Bool { status == Self.approvalNeeded }
+    let incident: AgentIncident?
+    /// A turn that runs now is newer than what stopped the last one.
+    var shownIncident: AgentIncident? { running ? nil : incident }
+    var state: AgentState {
+      if needsApproval { return .needsYou }
+      if running { return .working(status) }
+      if let shownIncident { return .stopped(shownIncident.kind) }
+      if failed { return .failed(status) }
+      return finished ? .done(status) : AgentState(resting: status)
+    }
+    var stateLabel: String { state.word }
 
     func activityDetail(now: Date) -> String {
+      if let shownIncident { return shownIncident.cause }
+      if let stoppedBy { return stoppedBy }
       guard !failed, !running, activeTurn == nil else { return latest }
       if let machine = machines.first { return machine.title }
       guard let due = deadline, due > now else { return latest }
@@ -1171,82 +1470,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
     }
     var summary: String {
-      let text = running ? (activity.isEmpty ? goal : activity) : (result.isEmpty ? goal : result)
-      return text
-    }
-
-    var delegationCapacityFull: Bool {
-      guard let limit = delegationLimit, limit >= 0 else { return false }
-      let open = max(0, delegationOpen ?? 0)
-      return limit == 0 ? open > 0 : open >= limit
-    }
-
-    var delegationCapacityNearLimit: Bool {
-      guard let limit = delegationLimit, limit > 0 else { return false }
-      let open = max(0, delegationOpen ?? 0)
-      return !delegationCapacityFull && (delegationWarning || (limit >= 2 && open >= limit - 1))
-    }
-
-    var delegationCapacityLabel: String? {
-      guard let limit = delegationLimit, limit >= 0 else { return nil }
-      let open = max(0, delegationOpen ?? 0)
-      if limit == 0 {
-        return open > 0 ? "Capacity full" : nil
-      }
-      if open >= limit {
-        return "Capacity full (\(open)/\(limit))"
-      }
-      if delegationWarning || (limit >= 2 && open >= limit - 1) {
-        return "Slots: \(open)/\(limit) · Near limit"
-      }
-      return "Slots: \(open)/\(limit)"
-    }
-
-    func provenanceLabels(now: Date = Date()) -> [String] {
-      var tags = [String]()
-      if !wakeReason.isEmpty {
-        tags.append("Wake: " + wakeReason)
-      }
-      if !monitorScope.isEmpty {
-        tags.append("Scope: " + monitorScope)
-      }
-      let nextValue: String
-      if !nextScheduled.isEmpty {
-        nextValue = nextScheduled
-      } else if let due = deadline, due > now {
-        nextValue = due.formatted(date: .omitted, time: .shortened)
-      } else {
-        nextValue = ""
-      }
-      if !nextValue.isEmpty {
-        tags.append("Next: " + nextValue)
-      }
-      if let capacity = delegationCapacityLabel {
-        tags.append(capacity)
-      }
-      return tags
-    }
-
-    private static func normalizeScope(_ raw: String?) -> String {
-      guard let raw else { return "" }
-      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      switch trimmed.lowercased() {
-      case "own_only": return "Own monitors"
-      case "cross_agent": return "All monitors"
-      default: return trimmed
-      }
-    }
-
-    private static func scopeFromPolicy(_ policy: [String]) -> String {
-      for item in policy {
-        if item.hasPrefix("Monitor access · ") {
-          return String(item.dropFirst("Monitor access · ".count))
-        }
-        if item.hasPrefix("Monitors · ") {
-          return String(item.dropFirst("Monitors · ".count))
-        }
-      }
-      return ""
+      if let shownIncident { return shownIncident.cause }
+      // While it waits for the person, its activity is the call to answer.
+      if running || needsApproval { return activity.isEmpty ? goal : activity }
+      return [stoppedBy ?? "", result.isEmpty ? goal : brief ?? result].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     init?(_ row: Object) {
@@ -1261,8 +1488,15 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       swarm = group == "swarm"
       goal = row["goal"] as? String ?? ""
       result = row["result"] as? String ?? ""
+      brief = row["brief"] as? String
       activity = row["activity"] as? String ?? ""
       settings = stringFields(row["settings"])
+      let shown = row["progress"] as? Object ?? [:]
+      progress = shown.compactMapValues { $0 as? String }
+      output = shown["output"] as? [String] ?? []
+      route = AgentRoute(side: side, row: row)
+      messages = (row["messages"] as? [Object] ?? []).compactMap { AgentMessage($0) }
+      incident = AgentIncident(progress: progress)
       elapsed = row["elapsed_ms"] as? Int
       started = Agent.date(row["started"])
       let facts = row["lifecycle"] as? Object ?? [:]
@@ -1310,55 +1544,6 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   /// Active owned local background job surfaced in the workspace with a direct Stop control (06A).
-  struct LocalJob: Equatable {
-    let id: String
-    let operation: String
-    let title: String
-    let state: String
-    let canStop: Bool
-    let detail: String
-    let elapsed: Int?
-    let started: Date?
-
-    private static let terminalStates: Set<String> = [
-      "succeeded", "failed", "stopped", "timed_out", "launch_failed", "in_doubt", "idle",
-    ]
-
-    var running: Bool { !Self.terminalStates.contains(state.lowercased()) }
-    var stopping: Bool { state.lowercased() == "stop_requested" }
-    var statusLabel: String {
-      switch state.lowercased() {
-      case "running": return "Running"
-      case "stop_requested": return "Stopping"
-      case "dispatch_pending": return "Starting"
-      default: return state.replacingOccurrences(of: "_", with: " ").capitalized
-      }
-    }
-
-    init?(_ row: Object) {
-      guard let id = (row["id"] as? String) ?? (row["job"] as? String) ?? (row["job_id"] as? String),
-            !id.isEmpty,
-            let state = (row["state"] as? String) ?? (row["status"] as? String),
-            !state.isEmpty else { return nil }
-      let op = (row["operation"] as? String) ?? (row["title"] as? String) ?? id
-      let name = (row["title"] as? String) ?? op
-      self.id = id
-      operation = op
-      title = name.isEmpty ? id : name
-      self.state = state
-      detail = (row["detail"] as? String) ?? (row["progress"] as? String) ?? ""
-      elapsed = row["elapsed_ms"] as? Int
-      if let stamp = row["started"] as? String {
-        started = (try? Date(stamp, strategy: .iso8601.time(includingFractionalSeconds: true)))
-          ?? (try? Date(stamp, strategy: .iso8601))
-      } else {
-        started = nil
-      }
-      let active = !Self.terminalStates.contains(state.lowercased())
-      canStop = (row["can_stop"] as? Bool) ?? active
-    }
-  }
-
   private var localJobs = [LocalJob]()
   private let localJobsBar = WorkspaceCanvas()
   private var localJobStopButtons = [String: Button]()
@@ -1392,8 +1577,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private var clockLabels = [(NSTextField, Date)]()
   /// What one tray row shows, apart from selection. An equal spec keeps the row's views as they are.
   private struct TrayRowSpec: Equatable {
-    enum Tone: Equatable { case plain, running, failed, finding }
-    var name: String, status: String, detail: String, caption: String, mark: String, tone: Tone
+    var name: String, state: AgentState, detail: String, caption: String
     var x: CGFloat, span: CGFloat, elapsed: Int?, started: Date?, showsClock: Bool
   }
   /// Tray rows keyed by agent id. A roster update restyles, moves, inserts or removes only rows that changed.
@@ -1409,6 +1593,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private lazy var closeAutomation = Button("Close automation detail") { [weak self] in self?.closeAutomationDetail() }
   var onAutomationControl: (String, AutomationControlAction) -> Void = { _, _ in }
   var visibleAgentIDs: [String] { tray.isHidden ? [] : rowOrder }
+  func shownAgentState(_ id: String) -> AgentState? { trayRows[id]?.spec.state }
   var visibleAutomationIDs: [String] { automationDrawer.isHidden ? [] : automationDrawer.rowOrder }
   var automationDrawerFrame: NSRect? { automationDrawer.isHidden ? nil : automationDrawer.frame }
   var automationDetailVisible: Bool { !automationDetail.isHidden }
@@ -1422,10 +1607,22 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     case .closed: return "closed"
     }
   }
-  private var managerEnabled = false
+  /// What the open thread's runtime has said about its Manager. Until it says anything the view
+  /// is loading; only a Manager reported off is unavailable (qzf3 01B: a healthy one read so).
+  enum ManagerAccess: Equatable {
+    case unreported, enabled, disabled
+
+    init(reported: Bool?) {
+      switch reported {
+      case nil: self = .unreported
+      case true?: self = .enabled
+      case false?: self = .disabled
+      }
+    }
+  }
+  private var managerAccess = ManagerAccess.unreported
   var taskFrame: NSRect? { tray.isHidden ? nil : tray.frame }
   var composerFrame: NSRect { composer.frame }
-  private var inspecting: String?
   private var modelSettings = [String: [String: String]]()
   private(set) lazy var modelLabel = Button("Model settings") { [weak self] in self?.openSettings("model") }
   private lazy var permissionButton = Button("Permissions") { [weak self] in self?.openSettings("permissions") }
@@ -1446,12 +1643,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   @objc private func updateJump() {
     jump.isHidden = scroll.isHidden || !notice.stringValue.isEmpty || atLatest
+    conversationHead.isHidden = scroll.isHidden || scroll.contentView.bounds.minY <= 0
+    conversationFoot.isHidden = scroll.isHidden || atLatest
   }
 
   private let scroll = NSScrollView()
+  private let conversationHead = ConversationEdge(.head)
+  private let conversationFoot = ConversationEdge(.foot)
   private let transcript = WorkspaceCanvas()
   private let notice = label("", secondary: true)
-  private var offline = false
+  private(set) var link = SessionLink.live
+  private var offline: Bool { link == .offline }
   private var resuming = false
   var onResume: (Destination) async throws -> Void = { _ in throw Refusal("local_unavailable") }
   private lazy var resumeSession: Button = Button("Resume session") { [weak self] in
@@ -1479,12 +1681,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
   }
 
-  func setOffline(_ value: Bool) {
-    guard value != offline else { return }
-    offline = value
-    taskWidth = 0
-    notice.stringValue = value ? "Session offline" : ""
+  func setLink(_ value: SessionLink) {
+    guard value != link else { return }
+    link = value
+    (taskWidth, localJobsWidth) = (0, 0)
+    notice.stringValue = value == .offline ? "Session offline" : value == .live ? restingNotice : value.word
     notice.toolTip = nil
+    drawAutomations()
+    buildMenu()
     updateComposer()
     arrange()
   }
@@ -1492,16 +1696,36 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private var entries = [Message]()
   private var managerEntries = [Message]()
   private var coreEntries = [Message]()
+  private var codexTurns: CodexTurns?
   private var expandedGroups = Set<Int>()
   private var displayedWidth: CGFloat = 0
   private var displayedWorker: Int?
   private var model = ""
   private var permission = ""
   private var recording = false
-  private(set) var toManager = false
+  private(set) var toManager = false {
+    didSet { if oldValue != toManager { onManagerChanged?(toManager) } }
+  }
+  /// The chat went to Manager or back to a thread.
+  var onManagerChanged: ((Bool) -> Void)?
   private var sending = false
+  /// No client can start a thread for this chat.
+  var isUnconnected = false {
+    didSet {
+      guard oldValue != isUnconnected else { return }
+      notice.stringValue = restingNotice
+      updateComposer()
+      root.needsLayout = true
+    }
+  }
+  var onReconnect: () -> Void = {}
+  private lazy var reconnect: Button = Button("Reconnect") { [weak self] in self?.onReconnect() }
+  /// What the line above the field says when nothing happens.
+  private var restingNotice: String { isUnconnected && !offline ? "Not connected" : "" }
   private var managerDraft = ""
-  private var sharedManagerDrafts = [Destination: (revision: String, text: String)]()
+  private var sharedManagerDrafts = PerSession<(revision: String, text: String)>()
+  var onDraftsChange: () -> Void = {}
+  var onIdentity: (String) -> Void = { _ in }
   private var codingDraft = ""
   private var coreThread: Bool { current?.run.hasPrefix("code-") == true }
   private lazy var plus = Button("Add and select role") { [weak self] in self?.openAddMenu() }
@@ -1537,6 +1761,9 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       item.representedObject = node.id
     }
     menu.addItem(.separator())
+    let rerun = add("Rerun", "arrow.clockwise", #selector(fillLastRequest))
+    rerun.isEnabled = rerun.isEnabled && lastRequest != nil
+    rerun.toolTip = lastRequest
     _ = add("Open project…", "folder", #selector(addProject))
     return menu
   }
@@ -1553,13 +1780,15 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   var onOptions: (String) async throws -> Object = { _ in throw Refusal("thread_unavailable") }
+  /// A new thread has no runtime yet, and only a runtime knows its models: it starts, then opens the setting.
+  var onStartThread: (String) -> Void = { _ in }
   private var settingsGeneration = 0
   private var loadingOptions: Int?
 
   private func invalidateSettings() {
     settingsGeneration &+= 1
     loadingOptions = nil
-    if notice.stringValue == "Loading options…" { notice.stringValue = "" }
+    if notice.stringValue == "Loading options…" { notice.stringValue = restingNotice }
     modelPickerSnapshot = nil
     modelPickerWired = false
     dismissModelPicker()
@@ -1620,6 +1849,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         "revision": revision,
       ])
     }
+    modelPickerController.onSignIn = { [weak self] provider in
+      self?.dismissModelPicker()
+      self?.signInForModels(provider)
+    }
     modelPickerController.onDismiss = { [weak self] in
       self?.dismissModelPicker()
     }
@@ -1655,13 +1888,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   @objc private func selectAgents() { openSettings("agents") }
 
-  private func openSettings(_ requested: String, forAgent agent: String? = nil) {
+  func openSettings(_ requested: String, forAgent agent: String? = nil) {
     let field = toManager && requested != "permissions" ? "agents" : requested
     guard !offline, loadingOptions == nil, !sending, !recording else { return }
+    if current == nil, !toManager, agent == nil { onStartThread(field); return }
     let anchor = agent != nil ? agentSettings : (field == "permissions" ? permissionButton : modelLabel)
     if !coreThread || (toManager && field != "agents") || model.isEmpty {
       let menu = NSMenu()
-      let reason = toManager ? "Manager · No tools" : "Available in a connected Core thread"
+      let reason = toManager ? "Manager · No tools" : coreThread ? "Loading" : "Available in a connected Core thread"
       menu.addItem(withTitle: reason, action: nil, keyEquivalent: "")
       menu.popUp(positioning: nil, at: .zero, in: anchor)
       return
@@ -1677,7 +1911,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       defer {
         if loadingOptions == generation {
           loadingOptions = nil
-          if notice.stringValue == "Loading options…" { notice.stringValue = "" }
+          if notice.stringValue == "Loading options…" { notice.stringValue = restingNotice }
         }
       }
       do {
@@ -1821,7 +2055,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
           let args = item.representedObject as? [String: String],
           !toManager || args["field"] == "agents" else { return }
     if args["field"] == "permissions" && args["value"] == "yolo" {
-      let alert = NSAlert()
+      let alert = Dialog()
       alert.messageText = "Allow automatic workspace actions?"
       alert.informativeText = "Core can write files and run commands without asking for approval."
       alert.addButton(withTitle: "Cancel")
@@ -1846,10 +2080,19 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     if closing && self.sideID != nil { self.openSide(nil) }
     if closing && self.selectedAutomationID != nil { self.closeAutomationDetail() }
     self.railPreference = !closing
+    if !closing { self.makeRailRoom() }
     self.arrange()
   }
   private var railPreference: Bool?
-  private var drafts = [Destination?: (String, String)]()
+  /// The one window makes the room that this view's own window would.
+  var onNeedsWidth: ((CGFloat) -> Void)?
+
+  private func makeRailRoom() {
+    guard root.bounds.width < 704 else { return }
+    if unifiedHosted { onNeedsWidth?(704) }
+    else { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
+  }
+  private var drafts = PerSession<(String, String)>()
   private var savedTranscripts = [Destination: (core: [Message], manager: [Message], sides: [String: [Message]])]()
   private var pins = Setup.pinned
   private var allowsPins = Setup.allowsPins
@@ -1877,7 +2120,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private var current: Destination?
   private var split: CGFloat = 0.50
   private var sidebarWidth: CGFloat {
-    min(378, max(264, floor(root.bounds.width * 0.275)))
+    min(320, max(248, floor(root.bounds.width * 0.23)))
   }
   private var orderedThreads = [Destination]()
   private var lastRailVisibility = false
@@ -1919,597 +2162,85 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private(set) lazy var usage = Button("Usage") { [weak self] in self?.showUsage() }
   private var usageSummary = ""
 
-  struct WeeklyUsage {
-    let used: Double
-    let limit: Double
-    let remaining: Double
-    let reset: Date
-    let plan: String
-    var title: String { plan == "Synth" || plan.isEmpty ? "Synth" : "Synth · " + plan }
-    var fraction: Double { min(1, max(0, used / limit)) }
-    var left: String {
-      let percent = min(100, max(0, remaining / limit * 100))
-      return (percent > 0 && percent < 1 ? "<1" : String(Int(percent.rounded()))) + "% left"
-    }
-
-    init?(_ receipt: Object) {
-      let account = receipt["account"] as? Object
-      func funding(_ obj: Object?) -> Object? { (obj?["usage"] as? Object)?["funding"] as? Object }
-      guard receipt["authenticated"] as? Bool == true,
-            let values = (funding(receipt) ?? funding(account))?["included_allowance"] as? Object
-      else { return nil }
-      func amount(_ key: String) -> Double? {
-        guard let price = values[key] as? Object, price["currency"] as? String == "USD",
-              let raw = price["amount"], let n = Double(String(describing: raw)), n.isFinite else { return nil }
-        return n
-      }
-      guard let spent = amount("used"), spent >= 0, let left = amount("remaining"),
-            let stamp = values["reset_at"] as? String,
-            let date = (try? Date(stamp, strategy: .iso8601.time(includingFractionalSeconds: true)))
-              ?? (try? Date(stamp, strategy: .iso8601)) else { return nil }
-      used = spent
-      remaining = max(0, left)
-      limit = amount("limit") ?? spent + remaining
-      guard limit > 0 && limit.isFinite else { return nil }
-      reset = date
-      plan = (account?["plan"] as? String)?.capitalized ?? "Synth"
-    }
-  }
-
-  private var weekly: WeeklyUsage?
-  private var usageRead: Process?
-  private var checkedUsage = Date.distantPast
-  private var accountState = "Checking allowance…"
-  private(set) var synthUsagePartial = false
-  private(set) var synthUsageReason: String?
-  private(set) var chatUsagePartial = false
-  private(set) var chatUsageReason: String?
+  let usageReader = UsageReader()
   private var sessionSummary = ""
   private var coreLastTurn = ""
   private var managerLastTurn = ""
-  private var lastTurn: String { toManager ? managerLastTurn : coreLastTurn }
+  private var corePrice: String?
+  private var managerPrice: String?
+  /// Tokens and price of the last finished turn. A price nobody reported says so in words.
+  private var lastTurn: String {
+    let (tokens, price) = toManager ? (managerLastTurn, managerPrice) : (coreLastTurn, corePrice)
+    return [tokens, price ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+  }
   private let usagePanel = NSPopover()
   private lazy var memoryRows = MemoryRows { [weak self] command in self?.runMemory(command) }
   var onMemory: (String, String?) async throws -> Object = { _, _ in throw Refusal("thread_unavailable") }
   let usageController = UsagePopoverController()
-  let usageSummaryController = UsageSummaryPopoverViewController()
-  private var explicitRateLimits: CoreUsageRingModel?
+  private let usageCard = UsageCard()
   private(set) var coreUsageRing: CoreUsageRingModel?
-  var usageEnvironment: [String: String] = ProcessInfo.processInfo.environment
-  private(set) var usageAccountEpoch: UInt64 = 1 {
-    didSet {
-      if oldValue != usageAccountEpoch { invalidateSettings() }
+  var usageAccountEpoch: UInt64 { usageReader.epoch }
+
+  private func wireUsage() {
+    usageReader.onChange = { [weak self] in
+      self?.askAuthAboutUsage()
+      self?.renderUsage()
     }
   }
-  private var usageRequestGeneration: [AuthProviderKind: UInt64] = [.synth: 0, .chatgpt: 0]
-  private var attachedChatConnected: Bool?
 
-  static func resolvedChatUsageHome(
-    environment: [String: String] = ProcessInfo.processInfo.environment
-  ) -> (path: String, isAttachedCLI: Bool) {
-    if let raw = environment["SYNTH_ATTACHED_USAGE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !raw.isEmpty
-    {
-      return (raw, true)
-    }
-    return (ChatGPTAccount.directory.path, false)
-  }
-
-  /// Monotonically advances the usage account epoch so any delayed reply from a previous
-  /// account or earlier refresh generation is discarded rather than overwriting the current ring.
   @discardableResult
-  func advanceUsageAccountEpoch(
-    clearingStaleData: Bool = true,
-    provider: AuthProviderKind? = nil
-  ) -> UInt64 {
-    usageAccountEpoch &+= 1
-    let targets: [AuthProviderKind] = provider.map { [$0] } ?? [.synth, .chatgpt]
-    for kind in targets {
-      usageRequestGeneration[kind] = (usageRequestGeneration[kind] ?? 0) &+ 1
-      switch kind {
-      case .synth:
-        if let read = usageRead, read.isRunning { read.terminate() }
-        usageRead = nil
-        if clearingStaleData {
-          weekly = nil
-          synthUsagePartial = false
-          synthUsageReason = nil
-        }
-      case .chatgpt:
-        if let read = chatRead, read.isRunning { read.terminate() }
-        chatRead = nil
-        if clearingStaleData {
-          chatWindows = []
-          attachedChatConnected = nil
-          chatUsagePartial = false
-          chatUsageReason = nil
-        }
-      }
-    }
-    if clearingStaleData {
-      explicitRateLimits = nil
-      renderUsage()
-    }
-    return usageAccountEpoch
-  }
-
-  private func nextUsageRequestGeneration(for provider: AuthProviderKind) -> UInt64 {
-    let next = (usageRequestGeneration[provider] ?? 0) &+ 1
-    usageRequestGeneration[provider] = next
-    return next
+  func advanceUsageAccountEpoch(clearingStaleData: Bool = true) -> UInt64 {
+    invalidateSettings()
+    let epoch = usageReader.advance(clearing: clearingStaleData)
+    if clearingStaleData { renderUsage() }
+    return epoch
   }
 
   private func refreshUsage(force: Bool = false) {
-    refreshChatUsage(force: force)
+    guard !usageReader.blocked, authCoordinator.activeAttemptId == nil else { return }
     if force, authCoordinator.transport != nil {
       Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
     }
-    guard usageRead == nil, force || Date().timeIntervalSince(checkedUsage) > 120 else { return }
-    checkedUsage = Date()
-    guard let cli = try? Setup.usageClient() else {
-      accountState = authCoordinator.snapshot(for: .synth).authenticated
-        ? authCoordinator.snapshot(for: .synth).conciseStatusLabel
-        : "No paired client"
-      renderUsage()
-      return
-    }
-    let (generation, fence) = authCoordinator.usageFence(for: .synth)
-    let accountEpoch = usageAccountEpoch
-    let reqGen = nextUsageRequestGeneration(for: .synth)
-    usageRead = readUsage(cli, chat: false, requestEpoch: accountEpoch) { [weak self] result in
-      guard let self else { return }
-      self.usageRead = nil
-      _ = self.applyUsageResponse(
-        result, provider: .synth, accountGeneration: generation, fence: fence,
-        accountEpoch: accountEpoch, requestGeneration: reqGen)
-    }
-    accountState = usageRead == nil ? "Usage unavailable" : "Checking allowance…"
-    renderUsage()
+    usageReader.refresh(core: coreProvider, force: force, client: Setup.usageClient)
   }
 
-  struct ChatWindow {
-    let seconds: Int
-    let remaining: Double
-    let reset: Date?
-    var title: String {
-      if seconds == 604800 { return "Weekly" }
-      if seconds < 86400 { return String(max(1, Int((Double(seconds) / 3600).rounded()))) + "-hour" }
-      return String(Int((Double(seconds) / 86400).rounded())) + "-day"
-    }
-    var left: String {
-      (remaining > 0 && remaining < 1 ? "<1" : String(Int(remaining.rounded()))) + "% left"
-    }
-    var resetLabel: String {
-      guard let reset else { return "Reset time unavailable" }
-      return "Resets " + DateFormatter.localizedString(from: reset, dateStyle: .medium, timeStyle: .short)
-    }
-    init?(_ raw: Object) {
-      let duration: Int?
-      let rawSeconds = raw["seconds"] ?? raw["duration_seconds"]
-      if let rawDuration = rawSeconds as? NSNumber, CFGetTypeID(rawDuration) == CFBooleanGetTypeID() {
-        duration = nil
-      } else if let intVal = rawSeconds as? Int {
-        duration = intVal
-      } else if let numVal = rawSeconds as? NSNumber {
-        duration = numVal.intValue
-      } else {
-        duration = nil
+  /// A reading that contradicts the known sign-in proves neither: the auth service decides. An
+  /// attached Codex CLI may use another account, so it says nothing about this app's own.
+  private func askAuthAboutUsage() {
+    let attached = UsageReader.attachedHome(usageReader.environment) != nil
+    let differs = (usageReader.document?.accounts ?? []).contains { account in
+      guard let provider = UsageProvider(account.provider)?.auth, !(attached && provider == .chatgpt) else {
+        return false
       }
-      let percent: Double?
-      if let rawPercent = raw["remaining"] as? NSNumber, CFGetTypeID(rawPercent) == CFBooleanGetTypeID() {
-        percent = nil
-      } else if let doubleVal = raw["remaining"] as? Double {
-        percent = doubleVal
-      } else if let intVal = raw["remaining"] as? Int {
-        percent = Double(intVal)
-      } else if let numVal = raw["remaining"] as? NSNumber {
-        percent = numVal.doubleValue
-      } else {
-        percent = nil
-      }
-      guard let duration, (60...(366 * 86400)).contains(duration),
-            let percent, (0...100).contains(percent) else { return nil }
-      seconds = duration
-      remaining = percent
-      if let rawReset = raw["reset"] as? NSNumber, CFGetTypeID(rawReset) != CFBooleanGetTypeID() {
-        reset = Date(timeIntervalSince1970: rawReset.doubleValue)
-      } else if let resetVal = raw["reset"] as? Double {
-        reset = Date(timeIntervalSince1970: resetVal)
-      } else {
-        reset = nil
+      let signedIn = authCoordinator.snapshot(for: provider).authenticated
+      switch account.state {
+      case .signedOut: return signedIn
+      case .connected, .exhausted: return !signedIn
+      case .unavailable, .stale: return false
       }
     }
+    guard differs, authCoordinator.transport != nil else { return }
+    Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
   }
 
   private var coreProvider: String? = "inkling-2-mini"
-  private var coreChatGPT: Bool { coreProvider == "chatgpt-subscription" }
   private var knownProviders: [Destination: String] = [:]
-  private var chatWindows = [ChatWindow]()
-  private var chatRead: Process?
-  private var checkedChat = Date.distantPast
-  private var chatState: String { chatRead == nil ? "Usage unavailable" : "Checking limits…" }
-
-  private func refreshChatUsage(force: Bool) {
-    // The TUI can finish OAuth while the workspace is already open.
-    // A signed-out paired client returns locally without a network request.
-    guard chatRead == nil, authCoordinator.activeAttemptId == nil,
-          force || Date().timeIntervalSince(checkedChat) > 120 ||
-            chatWindows.contains(where: { ($0.reset ?? .distantFuture) <= Date() }),
-          let cli = try? Setup.usageClient() else { return }
-    checkedChat = Date()
-    let (generation, fence) = authCoordinator.usageFence(for: .chatgpt)
-    let accountEpoch = usageAccountEpoch
-    let reqGen = nextUsageRequestGeneration(for: .chatgpt)
-    chatRead = readUsage(cli, chat: true, requestEpoch: accountEpoch) { [weak self] result in
-      guard let self else { return }
-      self.chatRead = nil
-      _ = self.applyUsageResponse(
-        result, provider: .chatgpt, accountGeneration: generation, fence: fence,
-        accountEpoch: accountEpoch, requestGeneration: reqGen)
-    }
-    renderUsage()
-  }
-
-  /// Applies a usage/account response only when its `accountGeneration`, `accountEpoch`,
-  /// `requestGeneration`, and local fence are still current.
-  /// Never clears an authenticated provider identity on a transient usage fetch failure.
-  @discardableResult
-  func applyUsageResponse(
-    _ result: Object?,
-    provider: AuthProviderKind,
-    accountGeneration: String?,
-    fence: UInt64,
-    accountEpoch: UInt64? = nil,
-    requestGeneration: UInt64? = nil
-  ) -> Bool {
-    if let accountEpoch, accountEpoch != usageAccountEpoch {
-      return false
-    }
-    if let requestGeneration, requestGeneration < (usageRequestGeneration[provider] ?? 0) {
-      return false
-    }
-    if let rawEpoch = result?["account_epoch"] as? NSNumber, !(result?["account_epoch"] is Bool),
-       rawEpoch.uint64Value != usageAccountEpoch
-    {
-      return false
-    }
-    let responseGen = (result?["account_generation"] as? String)
-      ?? (result?["account_generation"] as? NSNumber)?.stringValue
-      ?? accountGeneration
-    let attachedCLI = provider == .chatgpt && Self.resolvedChatUsageHome(environment: usageEnvironment).isAttachedCLI
-    if !attachedCLI {
-      guard authCoordinator.acceptsUsageResponse(
-        provider: provider, accountGeneration: responseGen, fence: fence)
-      else { return false }
-    } else if fence != authCoordinator.currentFence(for: .chatgpt) {
-      return false
-    }
-
-    switch provider {
-    case .synth:
-      if let result {
-        let hasAuthGrantFields = result["inference_grant_state"] != nil
-          || result["inference_grant"] != nil
-          || result["effective_model_eligible"] != nil
-        if hasAuthGrantFields,
-           let snap = AuthProviderSnapshot(payload: result, defaultProvider: .synth)
-        {
-          _ = authCoordinator.applySnapshotIfFresh(snap, expectedFence: fence)
-        } else if let signedIn = result["authenticated"] as? Bool {
-          let existing = authCoordinator.snapshot(for: .synth)
-          let accountObj = result["account"] as? Object
-          let principalObj = accountObj?["principal"] as? Object
-          let email = (principalObj?["email"] as? String)
-            ?? (result["identity_label"] as? String)
-            ?? existing.identityLabel
-          let plan = ((accountObj?["plan"] as? String) ?? (result["plan_label"] as? String))?.capitalized
-            ?? existing.planLabel
-          if signedIn && !existing.authenticated {
-            // The meter found a Synth sign-in the account state has not confirmed: ask the auth
-            // service rather than guess "unverified", which read Sign-in needed.
-            Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
-          } else if existing.authenticated != signedIn || existing.identityLabel != email
-            || existing.planLabel != plan {
-            let sameIdentity = signedIn && existing.authenticated && existing.identityLabel == email
-            let updated = AuthProviderSnapshot(
-              provider: .synth,
-              authenticated: signedIn,
-              identityLabel: email,
-              planLabel: plan,
-              inferenceGrantState: sameIdentity ? existing.inferenceGrantState
-                : (signedIn ? "unverified" : "signed_out"),
-              effectiveModelEligible: sameIdentity && existing.effectiveModelEligible,
-              fundingLabel: sameIdentity ? existing.fundingLabel : nil,
-              resetAtISO: sameIdentity ? existing.resetAtISO : nil,
-              accountGeneration: responseGen ?? existing.accountGeneration,
-              reasonCategory: sameIdentity ? existing.reasonCategory : nil,
-              retryAction: sameIdentity ? existing.retryAction : nil,
-              recoveryTitle: sameIdentity ? existing.recoveryTitle : nil
-            )
-            _ = authCoordinator.applySnapshotIfFresh(updated, expectedFence: fence)
-          }
-        }
-        weekly = WeeklyUsage(result)
-        let snap = authCoordinator.snapshot(for: .synth)
-        let usageState = (result["usage_state"] as? String)?.lowercased()
-        let explicitPartial = result["partial"] as? Bool == true
-        let rawReason = (result["reason"] as? String) ?? (result["usage_error"] as? String)
-        let reason = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nonEmptyReason = (reason?.isEmpty == false) ? reason : nil
-        let isPartial = explicitPartial || usageState == "partial" || usageState == "unavailable"
-        if weekly != nil {
-          synthUsagePartial = false
-          synthUsageReason = nil
-        } else if !snap.authenticated && result["authenticated"] as? Bool == false {
-          synthUsagePartial = false
-          synthUsageReason = nil
-          accountState = "Signed out"
-        } else if snap.needsRecovery {
-          synthUsagePartial = isPartial
-          synthUsageReason = nonEmptyReason
-          accountState = snap.conciseSummaryLine
-        } else if isPartial || nonEmptyReason != nil {
-          synthUsagePartial = true
-          synthUsageReason = nonEmptyReason ?? "usage_unavailable"
-          accountState = "Usage unavailable"
-        } else {
-          synthUsagePartial = false
-          synthUsageReason = nil
-          accountState = "Usage unavailable"
-        }
-      } else {
-        // Usage outage must leave signed-in identity intact.
-        let snap = authCoordinator.snapshot(for: .synth)
-        synthUsagePartial = snap.authenticated
-        synthUsageReason = snap.authenticated ? "usage_unavailable" : nil
-        accountState = snap.authenticated ? "Usage unavailable" : "Couldn’t check allowance"
-      }
-      renderUsage()
-      return true
-
-    case .chatgpt:
-      if let result {
-        if let signedIn = result["connected"] as? Bool {
-          if attachedCLI {
-            // An attached CLI may use a different account. Its meter must never
-            // change the action offered for the desktop's own sign-in.
-            attachedChatConnected = signedIn
-          } else {
-            connected = signedIn
-            let existing = authCoordinator.snapshot(for: .chatgpt)
-            if signedIn && !existing.authenticated {
-              // The meter found a sign-in the account state has not confirmed yet: ask the auth
-              // service, which reads the same sign-in as the helper. Never guess "unverified" here,
-              // which read Sign-in needed for a working account.
-              Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
-            } else if existing.authenticated != signedIn {
-              let updated = AuthProviderSnapshot(
-                provider: .chatgpt, authenticated: signedIn,
-                identityLabel: existing.identityLabel ?? (result["identity_label"] as? String),
-                planLabel: existing.planLabel ?? (result["plan_label"] as? String),
-                inferenceGrantState: signedIn ? "unverified" : "signed_out",
-                accountGeneration: responseGen ?? existing.accountGeneration,
-                profileSource: existing.profileSource)
-              _ = authCoordinator.applySnapshotIfFresh(updated, expectedFence: fence)
-            }
-            if signedIn && notice.stringValue == "ChatGPT sign-in failed" {
-              notice.stringValue = ""
-            }
-          }
-        }
-        let rawWindows = result["windows"] as? [Object] ?? []
-        applyChatWindows(rawWindows)
-        let isSignedIn = (result["connected"] as? Bool) ?? (attachedCLI ? (attachedChatConnected ?? false) : connected)
-        let explicitPartial = result["partial"] as? Bool == true
-        let rawReason = (result["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nonEmptyReason = (rawReason?.isEmpty == false) ? rawReason : nil
-        if chatWindows.isEmpty && (explicitPartial || isSignedIn) {
-          chatUsagePartial = true
-          chatUsageReason = nonEmptyReason ?? "usage_unavailable"
-        } else {
-          chatUsagePartial = false
-          chatUsageReason = nil
-        }
-        renderUsage()
-      } else {
-        chatUsagePartial = connected
-        chatUsageReason = connected ? "usage_unavailable" : nil
-        renderUsage()
-      }
-      return true
-    }
-  }
-
-  func applyChatWindows(_ windows: [Object]) {
-    var seenSeconds = Set<Int>()
-    var deduped = [ChatWindow]()
-    for raw in windows {
-      guard let parsed = ChatWindow(raw), !seenSeconds.contains(parsed.seconds) else { continue }
-      seenSeconds.insert(parsed.seconds)
-      deduped.append(parsed)
-    }
-    chatWindows = deduped.sorted { $0.seconds < $1.seconds }
-    renderUsage()
-  }
-
-  private static func usageProviderFamily(_ provider: String) -> AuthProviderKind {
-    provider == "chatgpt-subscription" || provider == "chatgpt" ? .chatgpt : .synth
-  }
 
   @discardableResult
   func applyRateLimitSnapshot(_ payload: Object) -> Bool {
-    if let scope = payload["active_core_scope"] as? Object,
-       let incomingProvider = scope["provider"] as? String,
-       let activeProvider = coreProvider,
-       Self.usageProviderFamily(incomingProvider) != Self.usageProviderFamily(activeProvider)
-    {
-      return false
-    }
-    if let rawEpoch = payload["account_epoch"] as? NSNumber, !(payload["account_epoch"] is Bool) {
-      let incomingEpoch = rawEpoch.uint64Value
-      if incomingEpoch < usageAccountEpoch {
-        return false
-      }
-      if incomingEpoch > usageAccountEpoch {
-        usageAccountEpoch = incomingEpoch
-      }
-    }
-    explicitRateLimits = CoreUsageRingModel(desktopPayload: payload)
+    let applied = usageReader.apply(payload, core: coreProvider)
+    if applied { askAuthAboutUsage() }
     renderUsage()
-    return true
+    return applied
   }
 
-  func currentUsageRingModel() -> CoreUsageRingModel {
-    if let explicit = explicitRateLimits {
-      return explicit
-    }
-    var subscriptions = [AccountRateLimitSnapshot]()
-    let synthSnap = authCoordinator.snapshot(for: .synth)
-    let chatSnap = authCoordinator.snapshot(for: .chatgpt)
-    let synthProvider = coreChatGPT ? "synth" : (coreProvider ?? "synth")
-    let synthRemaining: Double? = weekly.map { max(0.0, min(1.0, 1.0 - $0.fraction)) }
-      ?? sessionFraction.map { max(0.0, min(1.0, 1.0 - $0)) }
-    let synthState: String
-    if weekly != nil || sessionFraction != nil {
-      synthState = "connected"
-    } else if synthSnap.authenticated {
-      synthState = "unavailable"
-    } else {
-      synthState = accountState == "Signed out" ? "signed_out" : "unavailable"
-    }
-    let synthReason = synthSnap.authenticated
-      ? (synthSnap.needsRecovery ? synthSnap.conciseSummaryLine : accountState)
-      : accountState
-    let synthLabel = weekly?.title ?? (synthSnap.planLabel.map { "Synth · \($0)" } ?? "Synth")
-    var synthPayload: Object = [
-      "source": "synth",
-      "source_label": synthLabel,
-      "scope": ["provider": synthProvider],
-      "is_active_core": coreProvider != nil && !coreChatGPT,
-      "state": synthState,
-      "unavailable_reason": synthReason,
-      "partial": synthUsagePartial,
-    ]
-    if let synthUsageReason { synthPayload["reason"] = synthUsageReason }
-    if let synthRemaining { synthPayload["remaining_fraction"] = synthRemaining }
-    if let weekly {
-      let formatter = ISO8601DateFormatter()
-      let resetISO = formatter.string(from: weekly.reset)
-      synthPayload["reset_at"] = resetISO
-      synthPayload["synth_allowance"] = [
-        "plan": weekly.plan,
-        "included_limit_micros": Int64((weekly.limit * 1_000_000).rounded()),
-        "included_used_micros": Int64((weekly.used * 1_000_000).rounded()),
-        "included_remaining_micros": Int64((weekly.remaining * 1_000_000).rounded()),
-        "reset_at": resetISO,
-      ] as Object
-    }
-    if let synthSnapModel = AccountRateLimitSnapshot(payload: synthPayload) {
-      subscriptions.append(synthSnapModel)
-    }
+  func currentUsageRingModel() -> CoreUsageRingModel { usageReader.accounts(core: coreProvider) }
 
-    let attachedCLI = Self.resolvedChatUsageHome(environment: usageEnvironment).isAttachedCLI
-    let chatAuthenticated = attachedCLI
-      ? (attachedChatConnected ?? !chatWindows.isEmpty)
-      : (connected || chatSnap.authenticated)
-    if coreChatGPT || chatAuthenticated || !chatWindows.isEmpty {
-      let bindingWindow = chatWindows.min { $0.remaining < $1.remaining }
-      let chatRemaining = bindingWindow.map { max(0.0, min(1.0, $0.remaining / 100.0)) }
-      let chatStateValue = !chatAuthenticated && chatWindows.isEmpty
-        ? "signed_out"
-        : (chatWindows.isEmpty ? "unavailable" : "connected")
-      let formatter = ISO8601DateFormatter()
-      let rawWindows: [Object] = chatWindows.map { win in
-        var row: Object = [
-          "window_id": win.seconds == 18000 ? "5h" : win.seconds == 604800 ? "7d" : "\(win.seconds)s",
-          "label": win.title,
-          "duration_seconds": win.seconds,
-          "remaining_fraction": max(0.0, min(1.0, win.remaining / 100.0)),
-          "reset_label": win.resetLabel,
-        ]
-        if let reset = win.reset { row["reset_at"] = formatter.string(from: reset) }
-        return row
-      }
-      let chatReason = !attachedCLI && chatSnap.needsRecovery ? chatSnap.conciseSummaryLine : chatState
-      var chatPayload: Object = [
-        "source": "chatgpt",
-        "source_label": "ChatGPT",
-        "scope": ["provider": "chatgpt-subscription"],
-        "is_active_core": coreChatGPT,
-        "state": chatStateValue,
-        "windows": rawWindows,
-        "unavailable_reason": chatReason,
-        "partial": chatUsagePartial,
-      ]
-      if let chatUsageReason { chatPayload["reason"] = chatUsageReason }
-      if let chatRemaining { chatPayload["remaining_fraction"] = chatRemaining }
-      if let bindingReset = bindingWindow?.reset {
-        chatPayload["reset_at"] = formatter.string(from: bindingReset)
-      }
-      if let bindingLabel = bindingWindow?.resetLabel {
-        chatPayload["reset_label"] = bindingLabel
-      }
-      if let chatSnapModel = AccountRateLimitSnapshot(payload: chatPayload) {
-        if coreChatGPT {
-          subscriptions.insert(chatSnapModel, at: 0)
-        } else {
-          subscriptions.append(chatSnapModel)
-        }
-      }
-    }
-    return CoreUsageRingModel(
-      activeCoreProvider: coreProvider ?? "unknown",
-      activeCoreAccountID: nil,
-      connectedSubscriptions: subscriptions
-    )
-  }
-
+  /// Used part of Core's own limit, or of the session's spending cap while no limit is known.
   var ringFraction: Double? {
-    if let explicit = explicitRateLimits { return explicit.usedFraction }
-    guard coreProvider != nil else { return nil }
-    if coreChatGPT { return currentUsageRingModel().usedFraction }
-    return weekly?.fraction ?? sessionFraction
-  }
-
-  private func readUsage(
-    _ cli: URL,
-    chat: Bool,
-    requestEpoch: UInt64,
-    completion: @escaping (Object?) -> Void
-  ) -> Process? {
-    let task = Process()
-    task.executableURL = cli
-    task.arguments = chat ? ["account", "--chatgpt-usage"] : ["account", "--json"]
-    let allowed = ["HOME", "TMPDIR", "USER", "LANG", "XDG_CONFIG_HOME", "XDG_STATE_HOME"]
-    var env = usageEnvironment.filter { allowed.contains($0.key) }
-    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-    env["PYTHONNOUSERSITE"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["SYNTH_USAGE_REQUEST_EPOCH"] = String(requestEpoch)
-    // An attached CLI names its account; otherwise the usage read resolves the same sign-in as the helper.
-    if chat, case let home = Self.resolvedChatUsageHome(environment: usageEnvironment), home.isAttachedCLI {
-      env["CODEX_HOME"] = home.path
-    }
-    task.environment = env
-    task.currentDirectoryURL = cli.deletingLastPathComponent()
-    task.standardInput = FileHandle.nullDevice
-    task.standardError = FileHandle.nullDevice
-    let pipe = Pipe()
-    task.standardOutput = pipe
-    do { try task.run() } catch { return nil }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak task] in
-      if let task, task.isRunning { task.terminate() }
-    }
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      let data = pipe.fileHandleForReading.readDataToEndOfFile()
-      task.waitUntilExit()
-      let result = task.terminationStatus == 0 ? (try? JSONSerialization.jsonObject(with: data)) as? Object : nil
-      DispatchQueue.main.async {
-        guard let self, (chat ? self.chatRead : self.usageRead) === task else { return }
-        completion(result)
-      }
-    }
-    return task
+    guard let coreProvider else { return nil }
+    if let used = currentUsageRingModel().usedFraction { return used }
+    return UsageProvider(coreProvider) == .synth ? sessionFraction : nil
   }
 
   func setUsage(_ budget: Object?) {
@@ -2540,28 +2271,24 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     coreUsageRing = model
     usageController.refreshIfOpen(model: model)
     let fraction = ringFraction
-    let synth = weekly.map { $0.title + " · Weekly · " + $0.left } ?? "Synth · " + accountState
-    let chat = chatWindows.map { "ChatGPT · " + $0.title + " · " + $0.left + " · " + $0.resetLabel }
-    let chatSummary = chat.isEmpty ? ["ChatGPT · " + (connected ? chatState : "Signed out")] : chat
-    var lines = [synth]
-    if let weekly {
-      lines.append(String(format: "$%.2f of $%.2f used", weekly.used, weekly.limit))
-      lines.append("Resets " + DateFormatter.localizedString(from: weekly.reset, dateStyle: .medium, timeStyle: .short))
+    var lines = model.connectedSubscriptions.sorted { model.isCore($0) && !model.isCore($1) }.flatMap { account in
+      let windows = account.windows.map { "\($0.label) · \($0.remainingLabel) · \($0.resetLabel)" }
+      return ["\(account.title) · \(account.remainingLabel)", account.unavailableReason].compactMap { $0 } + windows
     }
-    if coreChatGPT { lines = chatSummary + lines } else if connected || !chatWindows.isEmpty { lines += chatSummary }
+    if lines.isEmpty { lines.append(usageReader.status) }
     if !sessionSummary.isEmpty { lines.append(sessionSummary) }
     if !lastTurn.isEmpty { lines.append("Last turn · " + lastTurn) }
     let summary = lines.joined(separator: "\n")
     if usagePanel.isShown { populateUsage() }
-    let identity = (coreProvider ?? "") + summary + String(describing: fraction) + model.ringState
+    let identity = (coreProvider ?? "") + summary + String(describing: fraction)
     guard usageSummary != identity else { return }
     usageSummary = identity
     usage.setAccessibilityHelp(summary)
-    let provider = coreChatGPT ? "ChatGPT" : "Synth"
-    let value = fraction.map { "\(Int(($0 * 100).rounded()))% used" } ?? "Usage unavailable"
-    usage.setAccessibilityLabel(coreProvider == nil && explicitRateLimits == nil ? "Usage" : "Usage · " + provider + " · " + value)
+    let value = fraction.map { "\(Int(($0 * 100).rounded()))% used" } ?? "Not reported"
+    let provider = coreProvider.flatMap(UsageProvider.init).map { $0 == .chatgpt ? "ChatGPT" : "Synth" }
+    usage.setAccessibilityLabel(["Usage", provider, provider == nil ? nil : value].compactMap { $0 }.joined(separator: " · "))
     usage.setAccessibilityValue(summary)
-    usage.image = model.renderRingImage()
+    usage.image = CoreUsageRingModel.ringImage(used: fraction)
   }
 
   private var usageDismissal: DispatchWorkItem?
@@ -2660,6 +2387,22 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     if usagePanel.isShown { usagePanel.close() }
   }
 
+  /// The figures of `/usage`, also while the notebook covers the ring.
+  func openAccountUsage() {
+    guard window.isVisible else { return }
+    refreshUsage(force: true)
+    if !usageController.isPinned { showUsage() }
+    else if !usagePanel.isShown { presentUsage() }
+  }
+
+  /// Where the figures open: at the ring, or low in the window while the ring is not on screen.
+  func usageAnchor() -> (view: NSView, rect: NSRect)? {
+    if usage.window != nil, !usage.isHiddenOrHasHiddenAncestor { return (usage, usage.bounds) }
+    return window.contentView.map { content in
+      (content, NSRect(x: content.bounds.midX, y: content.isFlipped ? content.bounds.maxY - 42 : 42, width: 1, height: 1))
+    }
+  }
+
   private func showUsage() {
     usageDismissal?.cancel()
     let wasPinned = usageController.isPinned
@@ -2703,8 +2446,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       usagePanel.contentViewController = NSViewController()
     }
     populateUsage()
-    if usage.window != nil {
-      usagePanel.show(relativeTo: usage.bounds, of: usage, preferredEdge: .maxY)
+    if let anchor = usageAnchor() {
+      usagePanel.show(relativeTo: anchor.rect, of: anchor.view, preferredEdge: .maxY)
     }
     runMemory("")
     guard usagePanel.isShown else { return }
@@ -2734,14 +2477,18 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   func buildUsagePopoverContent() -> NSView {
     let model = currentUsageRingModel()
-    usageSummaryController.loadViewIfNeeded()
-    usageSummaryController.update(model: model)
-    let summaryView = usageSummaryController.view
+    let attached = UsageReader.attachedHome(usageReader.environment) != nil
+    var identities = Dictionary(uniqueKeysWithValues: AuthProviderKind.allCases.compactMap { provider in
+      authCoordinator.snapshot(for: provider).identityLabel.map { (provider, $0) }
+    })
+    if attached { identities[.chatgpt] = "Codex CLI account" }
+    let summaryView = usageCard
+    summaryView.update(
+      model, identities: identities, status: usageReader.reading || usageReader.fault != nil ? usageReader.status : nil)
     summaryView.layoutSubtreeIfNeeded()
-    let summarySize = summaryView.fittingSize
-    let width: CGFloat = max(280, summarySize.width)
-    let summaryHeight: CGFloat = max(84, summarySize.height)
-    let inset: CGFloat = 12
+    let width = UsageCard.width
+    let summaryHeight = max(44, summaryView.fittingSize.height)
+    let inset = UsageCard.inset
     let view = WorkspaceCanvas()
     view.fill = .controlBackgroundColor
     summaryView.removeFromSuperview()
@@ -2755,8 +2502,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       .map { authCoordinator.snapshot(for: $0) }
       .filter(\.needsRecovery)
     // The summary row already names a signed-out, revoked or unavailable provider's state; never repeat it below.
-    let statedProviders = Set(model.connectedSubscriptions.filter { ["signed_out", "revoked", "unavailable"].contains($0.state) }
-      .map { Self.usageProviderFamily($0.provider) })
+    let statedProviders = Set(model.connectedSubscriptions.filter { [.signedOut, .unavailable].contains($0.state) }
+      .compactMap { UsageProvider($0.provider)?.auth })
     let shownLines = Set(model.connectedSubscriptions.map { $0.sourceLabel + " · " + $0.remainingLabel })
     if !recoveryProviders.isEmpty {
       let rule = WorkspaceCanvas(frame: NSRect(x: inset, y: y, width: width - 2 * inset, height: 1))
@@ -2770,7 +2517,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         }
         if !repeated {
           let field = label(identityText, secondary: true)
-          field.font = .systemFont(ofSize: 11.5)
+          field.font = .systemFont(ofSize: 11)
           field.frame = NSRect(x: inset, y: y, width: width - 2 * inset, height: 16)
           view.addSubview(field)
           y += 18
@@ -2783,8 +2530,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
             self?.recoverProvider(snap.provider, reasonCategory: snap.reasonCategory)
           }
           recoverBtn.controlSize = .regular
-          recoverBtn.bezelColor = .controlAccentColor
-          recoverBtn.contentTintColor = .white
+          recoverBtn.bezelColor = StateTone.accent.color
+          recoverBtn.contentTintColor = .textBackgroundColor
           recoverBtn.frame = NSRect(x: inset, y: y, width: min(190, width - 2 * inset), height: 28)
           view.addSubview(recoverBtn)
           y += 34
@@ -2799,7 +2546,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       y += 8
       for line in [sessionSummary, lastTurn.isEmpty ? "" : "Last turn · " + lastTurn] where !line.isEmpty {
         let field = label(line, secondary: true)
-        field.font = .systemFont(ofSize: 11.5)
+        field.font = .systemFont(ofSize: 11)
+        field.toolTip = line
         field.frame = NSRect(x: inset, y: y, width: width - 2 * inset, height: 16)
         view.addSubview(field)
         y += 18
@@ -2823,8 +2571,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let footerY = y + 10
     let refresh = Button("Refresh usage") { [weak self] in self?.refreshUsage(force: true) }
     refresh.symbol("arrow.clockwise", help: "Refresh usage", size: 13)
-    refresh.isEnabled = usageRead == nil && chatRead == nil
-    refresh.frame = NSRect(x: width - 36, y: footerY, width: 30, height: 26)
+    refresh.isEnabled = !usageReader.reading
+    refresh.frame = NSRect(x: width - inset - 26, y: footerY, width: 30, height: 26)
     view.addSubview(refresh)
     if current != nil {
       let access = Button("Manage usage") { [weak self] in
@@ -2837,7 +2585,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       access.contentTintColor = .labelColor
       access.isBordered = false
       access.alignment = .left
-      access.frame = NSRect(x: inset + 2, y: footerY, width: 172, height: 26)
+      access.frame = NSRect(x: inset - 2, y: footerY, width: 172, height: 26)
       view.addSubview(access)
     }
     view.frame = NSRect(x: 0, y: 0, width: width, height: footerY + 34)
@@ -2891,23 +2639,66 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     self?.syncPillButton()
   }
 
+  /// The session's panels, where no side bar lists them.
+  private(set) lazy var panelsButton = Button("Panels") { [weak self] in self?.openPanelsMenu() }
+  /// The main window came back from the Dock.
+  var onReturn: () -> Void = {}
+
+  private func openPanelsMenu() {
+    panelsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: panelsButton.bounds.maxY), in: panelsButton)
+  }
+
+  func panelsMenu() -> NSMenu {
+    let menu = NSMenu()
+    for chip in chips {
+      let item = menu.addItem(withTitle: chip.title, action: #selector(choosePanel(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = chip.panelId
+      item.state = chip.visible ? .on : .off
+      if chip.crashed || chip.stale || unseenPanelFailures.contains(chip.panelId) {
+        item.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Needs attention")
+      }
+    }
+    return menu
+  }
+
+  @objc private func choosePanel(_ item: NSMenuItem) {
+    guard let id = item.representedObject as? String else { return }
+    unseenPanelFailures.remove(id)
+    _ = mux.toggle(id, beside: anchor.map(mux.home) ?? window)
+  }
+
+  @objc private func cameBack() { onReturn() }
+
   @objc private func syncPillButton() {
     let showing = anchor?.isVisible == true
     let action = showing ? "Hide pill" : "Show pill"
     voice.setAccessibilityLabel(action)
     voice.toolTip = action
-    voice.contentTintColor = showing ? .controlAccentColor : .secondaryLabelColor
+    voice.contentTintColor = showing ? StateTone.accent.color : WorkspaceType.muted
   }
 
   private(set) lazy var hide = Button("Hide Window") { [weak self] in self?.conceal() }
   private lazy var stop = Button("Detach coding view") { [weak self] in self?.detachCode() }
   var visible: Bool { window.isVisible }
   var activePanel: String? { embedded?.panelId }
-  private let railWidth: CGFloat = 334
-  private var hasRail: Bool {
-    root.bounds.width >= 704 && railPreference == true
+  /// A pane without room for two has the open agent's panel in the place of the conversation.
+  /// The room for panels while the shell of the one window shows no conversation.
+  var roomWithoutConversation: () -> NSRect? = { nil }
+  /// Below the bar and above the message box or its approval card, on the screen.
+  var panelRoom: NSRect? {
+    guard let host = root.window, !root.isHiddenOrHasHiddenAncestor else { return roomWithoutConversation() }
+    host.contentView?.layoutSubtreeIfNeeded()
+    let bottom = [composer, approvalCard].filter { !$0.isHidden && $0.frame.height > 0 }.map(\.frame.minY).min()
+    let room = NSRect(x: 0, y: bar.frame.maxY, width: root.bounds.width, height: (bottom ?? root.bounds.height) - bar.frame.maxY)
+    return host.convertToScreen(root.convert(room, to: nil))
   }
-  private var hasSidebar: Bool { showSidebar && (!hasRail || root.bounds.width >= 1000) }
+  private var panelCovers: Bool { root.bounds.width < 704 && railPreference == true && sideID != nil }
+  private var railWidth: CGFloat { panelCovers ? root.bounds.width : 334 }
+  private var hasRail: Bool {
+    railPreference == true && (root.bounds.width >= 704 || sideID != nil)
+  }
+  private var hasSidebar: Bool { !unifiedHosted && showSidebar && (!hasRail || root.bounds.width >= 1000) }
   private var usableWidth: CGFloat {
     root.bounds.width - (hasSidebar ? sidebarWidth : 0) - (hasRail ? railWidth : 0)
   }
@@ -2929,6 +2720,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     window.contentView = root
     window.delegate = self
     root.arrange = { [weak self] in self?.arrange() }
+    // Job rows are kept between passes, with the colors they were built with.
+    root.onAppearance = { [weak self] in self?.localJobsWidth = 0 }
     sidebar.drawsBackground = false
     sidebar.hasVerticalScroller = true
     sidebar.autohidesScrollers = true
@@ -2944,7 +2737,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     tray.automaticallyAdjustsContentInsets = false
     tray.documentView = tasks
     tray.setAccessibilityLabel("Subagents and swarms")
-    delegationNotice.font = .systemFont(ofSize: 12.5, weight: .medium)
+    delegationNotice.font = .systemFont(ofSize: 12, weight: .medium)
     delegationNotice.lineBreakMode = .byTruncatingTail
     delegationNotice.isHidden = true
     window.handleAgentKey = { [weak self] in self?.handleAgentKey($0) ?? false }
@@ -2956,9 +2749,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     trayToggle.isBordered = false
     sideToggle.isBordered = false
     automationToggle.isBordered = false
-    sideToggle.alignment = .right
-    trayToggle.alignment = .left
-    automationToggle.alignment = .left
+    experimentsToggle.isBordered = false
     automationDrawer.onSelect = { [weak self] id in self?.openAutomationDetail(id) }
     automationDetail.onControl = { [weak self] id, action in self?.onAutomationControl(id, action) }
     closeAutomation.symbol("xmark", help: "Close automation detail", size: 12)
@@ -2978,23 +2769,24 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     brand.font = .systemFont(ofSize: 19, weight: .medium)
     brand.textColor = WorkspaceType.sidebar
     managerShortcut.isBordered = false
-    managerShortcut.font = .systemFont(ofSize: 13.5, weight: .medium)
+    managerShortcut.font = .systemFont(ofSize: 13, weight: .medium)
     managerShortcut.toolTip = "Message Manager"
     managerShortcut.setAccessibilityLabel("Message Manager")
     resumeSession.isHidden = true
     resumeSession.isBordered = false
     resumeSession.font = .systemFont(ofSize: 12, weight: .medium)
     resumeSession.contentTintColor = .labelColor
+    reconnect.isHidden = true
+    reconnect.isBordered = false
+    reconnect.font = .systemFont(ofSize: 12, weight: .medium)
+    reconnect.contentTintColor = StateTone.accent.color
     notice.font = .systemFont(ofSize: 12)
     notice.lineBreakMode = .byTruncatingTail
     notice.alignment = .center
     terminal.symbol("terminal", help: "Terminal", size: 14)
     plus.symbol("plus", help: "Add and select role", size: 16, tint: .labelColor)
     root.fill = .controlBackgroundColor
-    menu.fill = NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        ? NSColor(white: 0.14, alpha: 1) : NSColor(white: 0.98, alpha: 1)
-    }
+    menu.fill = WorkspaceType.sideList
     sidebar.automaticallyAdjustsContentInsets = false
     agents.automaticallyAdjustsContentInsets = false
     scroll.automaticallyAdjustsContentInsets = false
@@ -3003,7 +2795,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     agents.hasVerticalScroller = true
     agents.autohidesScrollers = true
     agents.documentView = roster
-    agentTitle.font = .systemFont(ofSize: 13.5, weight: .medium)
+    agentTitle.font = .systemFont(ofSize: 13, weight: .medium)
     agentTitle.textColor = WorkspaceType.sidebar
     bar.fill = .controlBackgroundColor
     splitLine.fill = NSColor.labelColor.withAlphaComponent(0.075)
@@ -3012,9 +2804,16 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     root.addSubview(sidebarBack)
     root.addSubview(settingsRow)
     wireAuthCoordinator()
+    wireUsage()
     root.addSubview(usage)
     // A trackpad gesture can cross the ring without an AppKit enter event.
     window.acceptsMouseMovedEvents = true
+    window.onUse = { [weak self] event in
+      guard let self, let shown = self.embedded else { return }
+      let reached = event.type == .keyDown ? self.window.firstResponder as? NSView
+        : self.window.contentView?.hitTest(event.locationInWindow)
+      if reached?.isDescendant(of: self.bay) == true { self.mux.attend(shown.panelId) }
+    }
     window.pointerMoved = { [weak self] point in
       guard let self else { return }
       self.trackUsageRing(!self.usage.isHidden && self.usage.bounds.contains(self.usage.convert(point, from: nil)))
@@ -3023,7 +2822,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
                                         owner: self, userInfo: ["ring": true]))
     usage.isBordered = false
     usage.imagePosition = .imageOnly
-    usage.contentTintColor = .secondaryLabelColor
+    usage.contentTintColor = WorkspaceType.muted
     setUsage(nil)
     root.addSubview(findButton)
     search.target = self
@@ -3031,36 +2830,36 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     search.sendsWholeSearchString = true
     search.placeholderString = "Search threads"
     search.setAccessibilityLabel("Search threads")
-    search.focusRingType = .none
+    search.focusRingType = .exterior
     search.delegate = self
-    for v: NSView in [brand, search, sidebar, splitLine, bar, header, managerShortcut, toggle, layout, voice, hide, stop, stage,
-                      code, bay, divider, agents, automationDetail, closeAutomation, researchPanel, closeResearch, portalsPanel, closePortals, railLine, agentTitle, railToggle, terminal, localJobsBar, composer, notice, resumeSession, tray, automationDrawer, experimentsDrawer, trayToggle, sideToggle, automationToggle, experimentsToggle, delegationNotice] { root.addSubview(v) }
+    for v: NSView in [brand, search, sidebar, splitLine, bar, header, managerShortcut, toggle, layout, voice, panelsButton, hide, stop, stage,
+                      code, bay, divider, agents, automationDetail, closeAutomation, researchPanel, closeResearch, portalsPanel, closePortals, railLine, agentTitle, railToggle, terminal, localJobsBar, composer, notice, resumeSession, reconnect, tray, automationDrawer, experimentsDrawer, trayToggle, sideToggle, automationToggle, experimentsToggle, delegationNotice] { root.addSubview(v) }
     localJobsBar.isHidden = true
     localJobsBar.setAccessibilityLabel("Active local jobs")
     wireResearchPanels()
     wirePortalsPanel()
-    for v: NSView in [scroll, project, line, jump] { stage.addSubview(v) }
+    for v: NSView in [scroll, conversationHead, conversationFoot, project, line, jump] { stage.addSubview(v) }
     for v: NSView in [input, pendingHint, plus, shield, access, permissionButton, modelLabel, microphone, submit] { composer.addSubview(v) }
     setupSide()
     access.font = .systemFont(ofSize: 13)
     access.lineBreakMode = .byTruncatingTail
     shield.image = NSImage(systemSymbolName: "shield", accessibilityDescription: "Permissions")
-    shield.contentTintColor = .secondaryLabelColor
+    shield.contentTintColor = WorkspaceType.muted
     permissionButton.title = ""
     permissionButton.isBordered = false
     modelLabel.isBordered = false
     modelLabel.imagePosition = .imageLeading
     modelLabel.contentTintColor = WorkspaceType.sidebar
     modelLabel.cell?.lineBreakMode = .byTruncatingTail
-    pendingHint.font = WorkspaceType.reading(14.5)
+    pendingHint.font = WorkspaceType.reading(14)
     pendingHint.textColor = .placeholderTextColor
     pendingHint.isHidden = true
     input.placeholderString = "Message Manager…"
     input.setAccessibilityLabel("Message Manager")
     input.isBordered = false
-    input.focusRingType = .none
+    input.focusRingType = .exterior
     input.drawsBackground = false
-    input.font = WorkspaceType.reading(14.5)
+    input.font = WorkspaceType.reading(14)
     input.textColor = WorkspaceType.body
     input.usesSingleLineMode = false
     input.cell?.wraps = true
@@ -3086,15 +2885,20 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     voice.symbol("waveform", help: "Show pill", size: 16)
     NotificationCenter.default.addObserver(self, selector: #selector(syncPillButton),
       name: NSWindow.didChangeOcclusionStateNotification, object: anchor)
+    NotificationCenter.default.addObserver(self, selector: #selector(cameBack),
+      name: NSWindow.didDeminiaturizeNotification, object: window)
+    panelsButton.symbol("macwindow.on.rectangle", help: "Panels", size: 14)
+    mux.mainWindow = window
+    mux.mainRoom = { [weak self] in self?.panelRoom }
     hide.symbol("chevron.down", help: "Hide Window", size: 14)
     stop.symbol("rectangle.portrait.and.arrow.right", help: "Detach coding view", size: 14)
     project.alignment = .center
-    project.font = .systemFont(ofSize: 26, weight: .medium)
+    project.font = .systemFont(ofSize: 27, weight: .medium)
     project.lineBreakMode = .byTruncatingMiddle
     line.alignment = .center
     line.font = .systemFont(ofSize: 13)
     line.lineBreakMode = .byTruncatingTail
-    header.font = .systemFont(ofSize: 13.5, weight: .regular)
+    header.font = .systemFont(ofSize: 13, weight: .regular)
     header.textColor = WorkspaceType.body
     header.lineBreakMode = .byTruncatingTail
     divider.move = { [weak self] x in
@@ -3127,6 +2931,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       invalidateSettings()
       coreLastTurn = ""
       managerLastTurn = ""
+      corePrice = nil
+      managerPrice = nil
       // Do not flash Synth usage while a ChatGPT thread reconnects.
       let visible = Set(recent.map(\.destination)).union(pins)
       knownProviders = knownProviders.filter { visible.contains($0.key) || $0.key == current }
@@ -3193,9 +2999,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         coreEntries = []
         conversations = [:]
       }
+      codexTurns = nil
       seenFindings = conversations.mapValues { $0.filter { $0.role == .agent }.count }
       nodes = []
-      rosterTree = Roster([])
+      rosterTree = AgentRoster([])
       delegationStatus = nil
       drawer = nil
       automationProjection = nil
@@ -3217,16 +3024,15 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       localJobsBar.isHidden = true
       tasks.subviews.forEach { $0.removeFromSuperview() }
       tray.contentView.scroll(to: .zero)
-      managerEnabled = false
+      managerAccess = .unreported
       taskWidth = 0
-      inspecting = nil
       model = ""
       permission = ""
       displayedWorker = nil
-      offline = false
+      link = .live
       resuming = false
       resumeSession.isEnabled = true
-      notice.stringValue = ""
+      notice.stringValue = restingNotice
       sending = false
       pendingBubble = nil
       input.isHidden = false
@@ -3254,13 +3060,26 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     refresh()
   }
 
+  private var place: WindowPlace?
+  /// The next time the window comes on screen it stands where the last run left it.
+  private var isPlaced = false
+
+  func restorePlace(from defaults: UserDefaults) {
+    let place = WindowPlace(window, in: defaults, key: "workspaceFrame")
+    isPlaced = place.restore()
+    self.place = place
+  }
+
   func present() {
-    refreshUsage()
-    if authCoordinator.transport != nil {
-      Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
+    defer { isPlaced = false }
+    if !usageReader.blocked {
+      refreshUsage()
+      if authCoordinator.transport != nil {
+        Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }
+      }
     }
     syncPillButton()
-    if !window.isVisible {
+    if !window.isVisible, !isPlaced {
       let screens = NSScreen.screens
       let index = Pill.displayIndex(at: NSEvent.mouseLocation, frames: screens.map(\.frame))
       if let area = (index.map { screens[$0] } ?? NSScreen.main)?.visibleFrame {
@@ -3280,8 +3099,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     refresh()
     NSApp.activate()
     window.makeKeyAndOrderFront(nil)
-    if showCode && !code.isHidden { window.makeFirstResponder(code) }
-    else if !composer.isHidden { window.makeFirstResponder(input) }
+    if !root.isHiddenOrHasHiddenAncestor {
+      if showCode && !code.isHidden { window.makeFirstResponder(code) }
+      else if !composer.isHidden { window.makeFirstResponder(input) }
+    }
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool { conceal(); return false }
@@ -3305,8 +3126,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   func reset() {
-    advanceUsageAccountEpoch(clearingStaleData: false)
-    explicitRateLimits = nil
+    advanceUsageAccountEpoch(clearingStaleData: true)
     restorableEmbedded = nil
     embedded?.hideWarm()
     code.detach()
@@ -3317,7 +3137,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   func confirmSwitch(to destination: Destination?) -> Bool {
     guard code.running, code.target != destination else { return true }
-    let alert = NSAlert()
+    let alert = Dialog()
     alert.messageText = "Detach coding view?"
     alert.informativeText = "The run continues. Unsent terminal input may be lost."
     alert.addButton(withTitle: "Keep open")
@@ -3333,6 +3153,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func toggleSidebar() {
+    if unifiedHosted {
+      onUnifiedToggleSidebar?()
+      return
+    }
     if hasRail && root.bounds.width < 1000 {
       railPreference = false
       showSidebar = true
@@ -3418,17 +3242,19 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     drafts.removeAll()
     sharedManagerDrafts.removeAll()
     sideDrafts.removeAll()
+    outbox = AgentOutbox()
+    onDraftsChange()
     savedTranscripts.removeAll()
     pins = []
     refresh()
   }
 
   func setCore(_ messages: [Message], model: String, permission: String, agents: [Agent] = [],
-               canManage: Bool = false) {
-    managerEnabled = canManage
+               manager: ManagerAccess = .unreported) {
+    managerAccess = manager
     if nodes != agents {
       nodes = agents
-      rosterTree = Roster(agents)
+      rosterTree = AgentRoster(agents)
       let ids = Set(agents.map(\.id))
       selectedPath = Array(selectedPath.prefix(while: ids.contains))
       if let highlighted, !ids.contains(highlighted) { self.highlighted = nil }
@@ -3439,7 +3265,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
       taskWidth = 0
       rosterRevision &+= 1
-      if !nodes.contains(where: { $0.id == inspecting }) { inspecting = nil }
+      settleMessages()
       buildMenu()
       buildRoster()
     }
@@ -3449,16 +3275,23 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     refreshChat()
   }
 
+  /// Nil: no Codex thread is paired with the session on screen.
+  func setCodexTurns(_ turns: CodexTurns?) {
+    guard turns != codexTurns else { return }
+    codexTurns = turns
+    refreshChat()
+  }
+
   func setAutomations(_ projection: AutomationDrawerProjection?) {
-    // An unchanged projection changes nothing visible: no drawer update and no window layout.
-    guard projection != automationProjection else { return }
+    // Unchanged automations change nothing visible, whenever they were read: no drawer update, no window layout.
+    guard projection?.automations != automationProjection?.automations else { return }
     let toggleBefore = Self.automationToggleState(automationProjection)
     automationProjection = projection
-    automationDrawer.update(projection: projection)
+    let shown = drawAutomations()
     let hasRows = !(projection?.rows.isEmpty ?? true)
     if drawer == .automations && !hasRows { drawer = nil }
     if let id = selectedAutomationID {
-      if let updated = projection?.detail(for: id) {
+      if let updated = shown?.detail(for: id) {
         agentTitle.stringValue = updated.row.label
         automationDetail.display(updated)
       } else {
@@ -3474,9 +3307,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     arrange()
   }
 
+  @discardableResult
+  private func drawAutomations() -> AutomationDrawerProjection? {
+    let shown = link == .live ? automationProjection : automationProjection?.lastReported(link.word)
+    automationDrawer.update(projection: shown)
+    if let detail = selectedAutomationID.flatMap({ shown?.detail(for: $0) }) { automationDetail.display(detail) }
+    return shown
+  }
+
   private static func automationToggleState(_ projection: AutomationDrawerProjection?) -> [Int] {
     let rows = projection?.rows ?? []
-    return [rows.count, rows.filter(\.activeAlert).count]
+    return [rows.count, rows.filter(\.alert).count]
   }
 
   func setAutomations(jsonData: Data) throws {
@@ -3509,7 +3350,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     selectedAutomationID = id
     automationDrawer.selectedID = id
     railPreference = true
-    if root.bounds.width < 704 { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
+    makeRailRoom()
     agentTitle.stringValue = detail.row.label
     automationDetail.display(detail)
     arrange()
@@ -3559,7 +3400,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       pendingBubble = nil
       input.isHidden = false
     }
-    notice.stringValue = value ? (pendingBubble == nil ? "Sending…" : "") : error
+    notice.stringValue = value ? (pendingBubble == nil ? "Sending…" : "") : (error.isEmpty ? restingNotice : error)
     notice.toolTip = error.isEmpty ? nil : error
     updateComposer()
     if completed {
@@ -3571,9 +3412,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
   }
 
+  func setStarting() {
+    setSending(true)
+    notice.stringValue = "Starting…"
+  }
+
   func setVoice(_ phase: Dictation.Phase, label: String) {
     recording = phase != .idle
-    notice.stringValue = label
+    notice.stringValue = label.isEmpty ? restingNotice : label
     microphone.setAccessibilityLabel(recording ? "Finish dictation" : "Dictate")
     microphone.symbol(phase == .recording ? "stop.circle.fill" : "mic",
                       help: recording ? "Finish dictation" : "Dictate", size: 16,
@@ -3590,13 +3436,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     steeringDraftRevision &+= 1
     input.stringValue += (input.stringValue.isEmpty ? "" : " ") + text
-    notice.stringValue = ""
+    notice.stringValue = restingNotice
     updateComposer()
     if window.isKeyWindow { window.makeFirstResponder(input) }
   }
 
   // Only the Manager text crosses clients. Keep recipient, cursor and send attempts local.
   func managerDraftUnavailable() { notice.stringValue = "Manager draft unavailable" }
+  func managerDraftHeld(_ hold: SpokenHold) { notice.stringValue = hold.label }
 
   func managerDraftRequest(for route: Destination, epoch: String) -> Object? {
     guard current == route, !recording, !sending,
@@ -3618,6 +3465,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let previous = sharedManagerDrafts[route]?.text ?? ""
     let expected = request["text"] as? String ?? previous
     let local = toManager ? input.stringValue : managerDraft
+    // The runtime never had a draft, so nobody emptied this one. It is offered again.
+    if revision.isEmpty, request["text"] == nil, !local.isEmpty { sharedManagerDrafts[route] = nil; return }
     guard local == expected || request["text"] != nil else { return }
     sharedManagerDrafts[route] = (revision, text)
     guard local == expected, !recording, !sending,
@@ -3631,6 +3480,84 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     updateComposer()
     arrange()
+  }
+
+  /// TEXT was sent in SESSION, from here or elsewhere. Every draft of the session with these words goes; others stay.
+  func sent(_ text: String, in session: Destination) {
+    if let kept = drafts[session] {
+      let left = (SentWords.same(kept.0, text) ? "" : kept.0, SentWords.same(kept.1, text) ? "" : kept.1)
+      drafts[session] = left.0.isEmpty && left.1.isEmpty ? nil : left
+    }
+    sideDrafts[session] = sideDrafts[session]?.filter { !SentWords.same($0.value, text) }
+    guard current == session, !sending else { return }
+    if SentWords.same(sideInput.stringValue, text) { sideInput.stringValue = "" }
+    saveDraft()
+    if SentWords.same(managerDraft, text) { managerDraft = "" }
+    if SentWords.same(codingDraft, text) { codingDraft = "" }
+    let shown = toManager ? managerDraft : codingDraft
+    if input.stringValue != shown {
+      input.stringValue = shown
+      input.currentEditor()?.string = shown
+    }
+    updateComposer()
+    arrange()
+  }
+
+  func addDrafts(to book: inout DraftBook) {
+    func add(_ text: String, at place: String, _ field: DraftBook.Field) {
+      if !text.isEmpty { book[.init(place: place, field: field)] = .init(text: text) }
+    }
+    let here = PerSession<Void>.place(current)
+    var main = drafts.values, sides = sideDrafts.values
+    main[here] = toManager ? (input.stringValue, codingDraft) : (managerDraft, input.stringValue)
+    if let sideID { sides[here, default: [:]][sideID] = sideInput.stringValue }
+    for (place, texts) in main {
+      add(texts.0, at: place, .manager)
+      add(texts.1, at: place, .core)
+    }
+    for (place, agents) in sides { for (id, text) in agents { add(text, at: place, .agent(id)) } }
+    for (place, shared) in sharedManagerDrafts.values {
+      book[.init(place: place, field: .agreed)] = .init(text: shared.text, revision: shared.revision)
+    }
+    for (panel, messages) in outbox.waiting {
+      guard let last = messages.last else { continue }
+      book[.init(place: panel.place, field: .unsettled(panel.agent))] =
+        .init(text: last.text, turn: last.turn, operation: last.operation)
+    }
+  }
+
+  /// The drafts of BOOK, behind whatever is already written here.
+  func takeDrafts(_ book: DraftBook) {
+    for slot in book.slots {
+      guard let entry = book[slot] else { continue }
+      switch slot.field {
+      case .core: drafts[place: slot.place] = (drafts[place: slot.place]?.0 ?? "", entry.text)
+      case .manager: drafts[place: slot.place] = (entry.text, drafts[place: slot.place]?.1 ?? "")
+      case .agreed: sharedManagerDrafts[place: slot.place] = (entry.revision ?? "", entry.text)
+      case .agent(let id): sideDrafts[place: slot.place] = (sideDrafts[place: slot.place] ?? [:]).merging([id: entry.text]) { $1 }
+      case .unsettled(let id): outbox.resume(entry, in: .init(place: slot.place, agent: id))
+      case .pill, .pillAgreed, .pillRoute, .seen: break
+      }
+    }
+    saveDraft()
+    if managerDraft.isEmpty && codingDraft.isEmpty, let kept = drafts.removeValue(forKey: current) {
+      (managerDraft, codingDraft) = kept
+      input.stringValue = toManager ? managerDraft : codingDraft
+    }
+    if let sideID, sideInput.stringValue.isEmpty { sideInput.stringValue = sideDrafts[current]?[sideID] ?? "" }
+    updateComposer()
+    arrange()
+  }
+
+  /// Another account is signed in.
+  func dropDrafts() {
+    input.abortEditing()
+    sideInput.abortEditing()
+    (managerDraft, codingDraft, input.stringValue, sideInput.stringValue) = ("", "", "", "")
+    drafts.removeAll()
+    sharedManagerDrafts.removeAll()
+    sideDrafts.removeAll()
+    outbox = AgentOutbox()
   }
 
   private func saveDraft() {
@@ -3653,12 +3580,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     toManager = manager
     renderUsage()
-    inspecting = nil
     taskWidth = 0
     displayedWorker = worker
     input.stringValue = manager ? managerDraft : codingDraft
     if manager { onManagerDraftChange() }
-    notice.stringValue = ""
+    notice.stringValue = restingNotice
     refresh()
     if window.isVisible {
       window.makeFirstResponder(input)
@@ -3666,18 +3592,22 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
   }
 
-  func inspect(_ id: String) {
-    guard !recording && !sending, nodes.contains(where: { $0.id == id }) else { return }
-    showChat(manager: false)
-    inspecting = id
-    taskWidth = 0
-    refresh()
+  /// Adds a panel's draft after the typed text of its session. Nothing is sent.
+  func addToMessage(_ draft: String, session: Destination) -> MessagePlacement {
+    guard current == session else { return .refused(.unavailable) }
+    let manager = !coreThread
+    let typed = toManager == manager ? input.stringValue : manager ? managerDraft : codingDraft
+    guard let message = MessageDraft.adding(draft, to: typed, limit: ComposerField.maxDraftBytes)
+    else { return .refused(.full) }
+    // The chat hides a panel that covers it, so a draft that does not fit must refuse first.
+    if composer.isHidden || toManager != manager { showChat(manager: manager) }
+    return input.replaceText(message) ? .placed : .refused(.busy)
   }
 
   private func updateModelBar(_ role: String) {
     let settings = modelSettings[role.lowercased()]
-    let managerAvailable = !coreThread || managerEnabled
-    let name = toManager ? (managerAvailable ? (settings?["model"] ?? (coreThread ? "" : "inkling-2-mini")) : "") : model
+    let managerOff = toManager && coreThread && managerAccess == .disabled
+    let name = toManager ? (managerOff ? "" : (settings?["model"] ?? (coreThread ? "" : "inkling-2-mini"))) : model
     let display = WorkspaceType.modelName(name)
     let details = settings?["model"] == name ? settings : nil
     let speed = details?["speed"] ?? (name == "inkling-2-mini" ? "standard" : "default")
@@ -3690,25 +3620,33 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     access.toolTip = shield.toolTip
     permissionButton.toolTip = shield.toolTip
     permissionButton.setAccessibilityLabel(shield.toolTip)
-    shield.contentTintColor = policy.lowercased() == "yolo" ? .systemOrange : .secondaryLabelColor
+    shield.contentTintColor = policy.lowercased() == "yolo" ? .systemOrange : WorkspaceType.muted
     plus.toolTip = "Role · " + role
-    // Only a Manager that is off is Unavailable; a Core view whose model has not arrived yet
-    // (attach, restore) is still loading, not unavailable.
+    // Only a Manager that is off is Unavailable; a view whose model has not arrived yet
+    // (attach, restore, a thread just opened) is still loading, not unavailable.
     let title = display.isEmpty
-      ? (current == nil ? "Default model" : (toManager && !managerAvailable ? "Unavailable" : "Loading"))
+      ? (current == nil ? "Default model" : (managerOff ? "Unavailable" : "Loading"))
       : display
     let text = NSMutableAttributedString(string: " " + title, attributes: [
-      .font: WorkspaceType.reading(13.5), .foregroundColor: WorkspaceType.body])
-    if !display.isEmpty {
+      .font: WorkspaceType.reading(13), .foregroundColor: WorkspaceType.body])
+    // An effort nobody reported is not worth a word next to the model.
+    if !display.isEmpty && effort != "default" {
       text.append(NSAttributedString(string: " " + effort.capitalized, attributes: [
-        .font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: NSColor.secondaryLabelColor]))
+        .font: NSFont.systemFont(ofSize: 13), .foregroundColor: WorkspaceType.muted]))
+    }
+    // A subscription spends the person's own allowance, so its name stands beside the model.
+    let account = toManager ? nil : coreProvider.flatMap(UsageProvider.init)?.auth
+    if !display.isEmpty, account == .chatgpt {
+      text.append(NSAttributedString(string: " · " + AuthProviderKind.chatgpt.displayName, attributes: [
+        .font: NSFont.systemFont(ofSize: 13), .foregroundColor: WorkspaceType.muted]))
     }
     modelLabel.attributedTitle = text
     let fast = ["fast", "ultrafast"].contains(speed)
     modelLabel.image = NSImage(systemSymbolName: fast ? "bolt.fill" : "speedometer",
                                accessibilityDescription: speed.capitalized)?
       .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-    modelLabel.toolTip = ([title, "Speed · " + speed.capitalized, "Effort · " + effort.capitalized]
+    modelLabel.toolTip = ([title] + (account.map { ["Account · " + $0.displayName] } ?? [])
+                          + ["Speed · " + speed.capitalized, "Effort · " + effort.capitalized]
                           + (policy.isEmpty ? [] : ["Permissions · " + policy])).joined(separator: "\n")
     modelLabel.setAccessibilityLabel(modelLabel.toolTip)
   }
@@ -3716,19 +3654,14 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func refreshChat() {
     var messages = toManager ? managerEntries : coreEntries
     header.stringValue = recent.first(where: { $0.destination == current })?.title ?? "New thread"
-    if let agent = nodes.first(where: { $0.id == inspecting }) {
-      header.stringValue = agent.name
-      messages = []
-      if !agent.goal.isEmpty { messages.append(Message(.user, agent.goal)) }
-      messages.append(Message(.activity, agent.status))
-      if !agent.result.isEmpty { messages.append(Message(.agent, agent.result)) }
-    } else if let id = displayedWorker, let worker = workers.first(where: { $0.number == id }) {
+    if let id = displayedWorker, let worker = workers.first(where: { $0.number == id }) {
       messages = [Message(.user, worker.task), Message(.activity, worker.activity)]
       if let text = worker.answer ?? worker.preview { messages.append(Message(.agent, text)) }
       header.stringValue = worker.name
     } else if toManager && current != nil {
       header.stringValue = "Manager"
     }
+    if displayedWorker == nil, !(coreThread && toManager) { messages += codexTurns?.messages ?? [] }
     if let pendingBubble {
       messages.append(pendingBubble)
       messages.append(Message(.activity, "Sending…"))
@@ -3743,8 +3676,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     submit.setAccessibilityLabel("Send to " + role)
     submit.toolTip = "Send to " + role
-    line.stringValue = failure ?? ""
-    if coreTurn != nil, !toManager, inspecting == nil, displayedWorker == nil,
+    line.stringValue = failure ?? (current == nil ? activeNotebookWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "" : "")
+    if coreTurn != nil, !toManager, displayedWorker == nil,
        let last = messages.last, last.role == .agent, last.text.utf8.count < 5,
        entries.last == Message(.activity, "Working") {
       // Avoid replacing progress with a lone initial token. Final frames always win.
@@ -3799,7 +3732,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   /// What the window layout reads from a chat refresh. A chunk that leaves it unchanged skips arrange().
   private struct ChatArrangeKey: Equatable {
     var size: CGSize, model: CGFloat, access: CGFloat, placeholder: String?, inputHidden: Bool
-    var offline: Bool, sending: Bool, notice: String, draft: CGFloat, roster: Int
+    var link: SessionLink, sending: Bool, notice: String, draft: CGFloat, roster: Int
   }
   private var arrangedChat: ChatArrangeKey?
   /// Counts roster changes, so a streamed chunk that arrives with a subagent change still lays out the tray.
@@ -3807,7 +3740,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private var chatArrangeKey: ChatArrangeKey {
     ChatArrangeKey(size: root.bounds.size, model: modelLabel.intrinsicContentSize.width, access: access.intrinsicContentSize.width,
-                   placeholder: input.placeholderString, inputHidden: input.isHidden, offline: offline,
+                   placeholder: input.placeholderString, inputHidden: input.isHidden, link: link,
                    sending: sending, notice: notice.stringValue, draft: arrangedDrafts.main,
                    roster: rosterRevision)
   }
@@ -3825,7 +3758,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func codeText(_ body: String, language: String, compact: Bool,
                         style: NSParagraphStyle) -> NSAttributedString {
     let result = NSMutableAttributedString(string: body, attributes: [
-      .font: NSFont.monospacedSystemFont(ofSize: compact ? 12 : 13.5, weight: .regular),
+      .font: NSFont.monospacedSystemFont(ofSize: compact ? 12 : 13, weight: .regular),
       .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
     guard result.length <= 24000,
           ["python", "py", "js", "javascript", "ts", "typescript", "swift", "json"].contains(language.lowercased())
@@ -3836,7 +3769,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       let first = (body as NSString).character(at: match.range.location)
       let color: NSColor
       switch first {
-      case 35, 47: color = .secondaryLabelColor
+      case 35, 47: color = WorkspaceType.muted
       case 34, 39: color = dark ? .systemMint : NSColor(srgbRed: 0.04, green: 0.41, blue: 0.33, alpha: 1)
       case 48...57: color = dark ? .systemOrange : NSColor(srgbRed: 0.62, green: 0.28, blue: 0.06, alpha: 1)
       default: color = dark ? .systemPurple : NSColor(srgbRed: 0.42, green: 0.22, blue: 0.67, alpha: 1)
@@ -3884,80 +3817,71 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
       if !line.trimmingCharacters(in: .whitespaces).isEmpty { prose.append(line) }
     }
-    let body = ConversationCard.replyText(prose.joined(separator: "\n"), compact: true).string
+    let body = FormulaText.source(of: ConversationCard.replyText(prose.joined(separator: "\n"), compact: true))
     return String(body.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(320))
   }
 
-  private func layoutTable(_ rows: [[String]], in transcript: WorkspaceCanvas, x: CGFloat,
+  private func layoutTable(_ rows: [[String]], formulas: FormulaText, in transcript: WorkspaceCanvas, x: CGFloat,
                            y: CGFloat, width: CGFloat) -> CGFloat {
     let compact = transcript === sideTranscript
-    let count = rows[0].count
-    let padding: CGFloat = compact ? 4 : 8
-    let fontSize: CGFloat = compact ? 12 : 13.5
-    let table = WorkspaceCanvas()
-    let total = max(width, CGFloat(count) * (compact ? 68 : 116))
-    let first = floor(total * (count == 2 ? 0.48 : count == 3 ? 0.37 : 1.0 / CGFloat(count)))
-    let columnWidth = (total - first) / CGFloat(count - 1)
-    var bottom: CGFloat = 0
-    for (index, row) in rows.enumerated() {
-      var height: CGFloat = 0
-      var left: CGFloat = 0
-      for (col, text) in row.enumerated() {
-        let w = col == 0 ? first : columnWidth
+    let fontSize: CGFloat = compact ? 12 : 13
+    let figures = rows[0].indices.map { col in col > 0 && rows.dropFirst().allSatisfy { ConversationTable.isFigure($0[col]) } }
+    let cells = rows.enumerated().map { index, row in
+      row.enumerated().map { col, text in
         let content = NSMutableAttributedString(attributedString: ConversationCard.replyText(
-          text, compact: compact, workspace: current?.workspace ?? ""))
+          text, compact: compact, workspace: current?.workspace ?? "", formulas: formulas,
+          ink: index == 0 ? WorkspaceType.muted : WorkspaceType.body, formulaSize: fontSize))
         let font: NSFont = index == 0 ? .systemFont(ofSize: fontSize, weight: .medium)
           : .monospacedDigitSystemFont(ofSize: fontSize, weight: WorkspaceType.readingWeight)
         let style = NSMutableParagraphStyle()
-        style.alignment = col == 0 ? .left : .right
+        style.alignment = figures[col] ? .right : .left
         style.lineBreakMode = .byWordWrapping
         content.addAttributes([
           .font: font, .foregroundColor: index == 0 ? WorkspaceType.muted : WorkspaceType.body,
           .paragraphStyle: style,
         ], range: NSRange(location: 0, length: content.length))
-        let field = NSTextField(wrappingLabelWithString: "")
-        field.isSelectable = true
-        field.allowsEditingTextAttributes = true
-        field.attributedStringValue = content
-        let measure = NSRect(x: 0, y: 0, width: w - 2 * padding, height: 100000)
-        let h = ceil(field.cell?.cellSize(forBounds: measure).height ?? 18) + 2
-        field.frame = NSRect(x: left + padding, y: bottom + 7, width: measure.width, height: h)
-        table.addSubview(field)
-        height = max(height, h)
-        left += w
+        return content as NSAttributedString
       }
-      bottom += height + 14
-      let rule = WorkspaceCanvas()
-      rule.fill = .separatorColor
-      rule.frame = NSRect(x: 0, y: bottom, width: total, height: 0.5)
-      table.addSubview(rule)
     }
-    if total > width {
-      let scroller = NSScrollView(frame: NSRect(x: x, y: y, width: width, height: bottom + 15))
-      scroller.drawsBackground = false
-      scroller.hasHorizontalScroller = true
-      scroller.autohidesScrollers = true
-      table.frame = NSRect(x: 0, y: 0, width: total, height: bottom + 1)
-      scroller.documentView = table
-      transcript.addSubview(scroller)
-      bottom += 15
-    } else {
-      table.frame = NSRect(x: x, y: y, width: width, height: bottom + 1)
-      transcript.addSubview(table)
-    }
-    return y + bottom + 18
+    let table = ConversationTable(cells, padding: compact ? 4 : 8, width: width)
+    table.setFrameOrigin(NSPoint(x: x, y: y))
+    transcript.addSubview(table)
+    return table.frame.maxY + 17
   }
 
-  private func layoutReply(_ source: String, in transcript: WorkspaceCanvas, x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+  /// A formula much wider than the text scrolls in its own box, as a wide table does.
+  private func layoutWide(_ picture: FormulaPicture, _ formula: Formula, in transcript: WorkspaceCanvas, x: CGFloat,
+                          y: CGFloat, width: CGFloat) -> CGFloat {
+    let field = ReplyField(labelWithString: "")
+    field.isSelectable = true
+    field.allowsEditingTextAttributes = true
+    field.attributedStringValue = NSAttributedString(attachment: FormulaAttachment(formula, picture: picture, ink: WorkspaceType.body, scale: 1))
+    field.setFrameSize(field.fittingSize)
+    let scroller = NSScrollView(frame: NSRect(x: x, y: y, width: width, height: field.frame.height + 15))
+    scroller.drawsBackground = false
+    scroller.hasHorizontalScroller = true
+    scroller.autohidesScrollers = true
+    scroller.documentView = field
+    transcript.addSubview(scroller)
+    return scroller.frame.maxY + 8
+  }
+
+  private func layoutReply(_ source: String, arriving: Bool, in transcript: WorkspaceCanvas, x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
     let compact = transcript === sideTranscript
+    let read = FormulaReader.shared.read(source, arriving: arriving)
+    if read.holdsEnd { heldEnds.insert(compact ? .side : .conversation) }
+    func wide(_ formula: Formula) -> FormulaPicture? {
+      FormulaPictures.shared.picture(formula).flatMap { $0.size.width * FormulaAttachment.smallest > width ? $0 : nil }
+    }
     var top = y
     var language: String?
     var lines = [String]()
     func flush() {
-      let body = lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+      let joined = lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
       lines.removeAll(keepingCapacity: true)
-      guard !body.isEmpty else { return }
-      let labelView = NSTextField(wrappingLabelWithString: "")
+      guard !joined.isEmpty else { return }
+      let body = language == nil ? joined : read.written(joined)
+      let labelView = ReplyField(wrappingLabelWithString: "")
       labelView.isSelectable = true
       let inset: CGFloat = language == nil ? 0 : 15
       let measure = width - inset * 2
@@ -3970,7 +3894,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       } else {
         labelView.allowsEditingTextAttributes = true
         labelView.attributedStringValue = ConversationCard.replyText(
-          body, compact: compact, workspace: current?.workspace ?? "")
+          body, compact: compact, workspace: current?.workspace ?? "", formulas: read)
       }
       let size = labelView.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: measure, height: 100000))
       let h = ceil(size.height) + 4
@@ -4002,7 +3926,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
     }
     var fences = 0
-    let parts = source.components(separatedBy: "\n")
+    let parts = read.lines { $0.display || wide($0) != nil }
     var next = 0
     var remainingCells = 160
     while next < parts.count {
@@ -4021,12 +3945,15 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         if rows.count > 1 && rows.count * header.count <= remainingCells {
           remainingCells -= rows.count * header.count
           flush()
-          top = layoutTable(rows, in: transcript, x: x, y: top, width: width)
+          top = layoutTable(rows, formulas: read, in: transcript, x: x, y: top, width: width)
           next = end
           continue
         }
       }
-      if line.hasPrefix("```") && fences < 32 {
+      if language == nil, let formula = read.only(in: line), let picture = wide(formula) {
+        flush()
+        top = layoutWide(picture, formula, in: transcript, x: x, y: top, width: width)
+      } else if line.hasPrefix("```") && fences < 32 {
         flush()
         language = language == nil ? String(line.dropFirst(3)) : nil
         fences += 1
@@ -4038,6 +3965,44 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   // Retain selectable history while the last response grows.
   private var rendered = [Message]()
+  /// The transcripts whose last reply ends before a formula that has not closed yet.
+  private var heldEnds = Set<FormulaPictures.Waiter>()
+
+  /// The reply that is still arriving, if the running turn has begun one.
+  private func arrivingReply(_ entries: [Message], side: Bool) -> Int? {
+    let running: Bool
+    if side { running = nodes.first { $0.id == sideID }?.running == true }
+    else { running = toManager || displayedWorker != nil ? activeConversation : coreTurn != nil }
+    guard running, let last = entries.lastIndex(where: { $0.role == .agent || $0.role == .user }) else { return nil }
+    return entries[last].role == .agent ? last : nil
+  }
+
+  /// False while a formula in ENTRIES is being typeset. What is on screen stays until then, so a
+  /// formula never shows as source first and the text below it never moves.
+  private func formulasReady(_ entries: [Message], side: Bool, width: CGFloat) -> Bool {
+    let arriving = arrivingReply(entries, side: side)
+    let kept = side || checkpointWidth != width ? 0 : zip(rendered, entries).prefix(while: { $0 == $1 }).count
+    let formulas = entries.indices.dropFirst(max(0, kept - 1)).flatMap { index in
+      [.agent, .notice, .handoff].contains(entries[index].role) ? FormulaReader.shared.read(entries[index].text, arriving: index == arriving).formulas : []
+    }
+    return FormulaPictures.shared.ready(formulas, for: side ? .side : .conversation) { [weak self] in
+      guard let self else { return }
+      if side { sideWidth = 0; renderSide() } else { displayedWidth = 0; layoutMessages(); updateJump() }
+    }
+  }
+
+  /// Shows the end that was held back once the turn that wrote it is over.
+  private func releaseHeldEnds() {
+    if heldEnds.contains(.conversation), arrivingReply(entries, side: false) == nil {
+      displayedWidth = 0
+      checkpoints = []
+      layoutMessages()
+    }
+    if heldEnds.contains(.side), arrivingReply(sideRendered, side: true) == nil {
+      sideWidth = 0
+      renderSide()
+    }
+  }
   /// Where each transcript group started at `checkpointWidth`: entry index, y and subview count.
   /// A frame that changes only later entries resumes from the group before the first change.
   private struct Checkpoint { var index: Int, y: CGFloat, views: Int }
@@ -4064,10 +4029,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func layoutMessages(side: Bool = false) {
     let scroll = side ? history : self.scroll
     let transcript = side ? sideTranscript : self.transcript
-    let entries = side ? (sideID.flatMap { conversations[$0] } ?? []) : self.entries
+    let entries = side ? sideEntries : self.entries
     let previous = side ? sideRendered : rendered
     let width = scroll.contentSize.width
-    guard width > 100 else { return }
+    guard width > 100, !side && displayedWidth == width || formulasReady(entries, side: side, width: width) else { return }
+    let arriving = arrivingReply(entries, side: side)
     let following = transcript.frame.height - scroll.contentView.bounds.maxY < (side ? 12 : 40)
     if side {
       sideWidth = width
@@ -4076,6 +4042,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       if displayedWidth == width { return }
       displayedWidth = width
     }
+    heldEnds.remove(side ? .side : .conversation)
     let measure = side ? width - 20 : min(748, width - 62)
     let x = floor((width - measure) / 2)
     var y: CGFloat = 20
@@ -4098,8 +4065,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       let entry = entries[index]
       let start = index
       index += 1
-      if entry.role == .activity {
-        while index < entries.count && entries[index].role == .activity &&
+      let end = entry.end
+      // The end of a turn stands on its own row, so a group of steps never folds its cause away.
+      if entry.role == .activity && end == nil {
+        while index < entries.count && entries[index].role == .activity && entries[index].end == nil &&
           entries[index - 1].detail == nil && entries[index].detail == nil { index += 1 }
         if !side && index - start > 1 {
           let expanded = expandedGroups.contains(start)
@@ -4119,23 +4088,33 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
           if !expanded { continue }
         }
       }
-      let textValue = entries[start..<index].map(\.text).joined(separator: "\n")
+      var textValue = entries[start..<index].map(\.text).joined(separator: "\n")
+      // The mark of a turn that ended badly, its color, and the words that take the color.
+      var fault: (symbol: String, tone: StateTone, words: String)?
+      if case .failed(let cause) = end {
+        textValue = "Failed · " + cause
+        fault = (AgentState.failed("").symbol, .err, "Failed")
+      } else if end == .notSent {
+        fault = (AgentIncident.Kind.blocked.symbol, .warn, textValue.components(separatedBy: ": ")[0])
+      }
       let mine = entry.role == .user
-      let quiet = entry.role == .activity || entry.role == .handoff
+      let quiet = entry.role == .activity || entry.role == .handoff || entry.role == .notice
       if entry.role == .agent {
         if let model = entry.model {
           let tag = label(WorkspaceType.modelName(model), secondary: true)
-          tag.font = .systemFont(ofSize: 11.5)
+          tag.font = .systemFont(ofSize: 11)
           tag.textColor = WorkspaceType.muted
           tag.frame = NSRect(x: x, y: y, width: measure, height: 16)
           transcript.addSubview(tag)
           y += 20
         }
-        y = layoutReply(textValue, in: transcript, x: x, y: y, width: measure)
+        y = layoutReply(textValue, arriving: start == arriving, in: transcript, x: x, y: y, width: measure)
         continue
       }
       let waiting = quiet && (textValue == "Sending…" || textValue == "Working")
-      let text = NSTextField(wrappingLabelWithString: textValue == "Sending…" ? "Sending" : textValue)
+      // An agent's alert or request may hold formulas. What the person wrote and what a tool did stay as they are.
+      let read = entry.role == .notice || entry.role == .handoff ? FormulaReader.shared.read(textValue) : .plain(textValue)
+      let text = ReplyField(wrappingLabelWithString: textValue == "Sending…" ? "Sending" : read.lines(standing: \.display).joined(separator: "\n"))
       if let detail = entry.detail {
         text.toolTip = detail
         text.setAccessibilityHelp(detail)
@@ -4143,23 +4122,38 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       let style = NSMutableParagraphStyle()
       style.lineSpacing = quiet ? 2 : 4
       text.attributedStringValue = NSAttributedString(string: text.stringValue, attributes: [
-        .font: WorkspaceType.reading(quiet ? 13.5 : (side ? 14 : 14.5)), .kern: 0.1, .paragraphStyle: style
+        .font: WorkspaceType.reading(quiet ? 13 : 14), .kern: 0.1, .paragraphStyle: style
       ])
       text.textColor = quiet ? WorkspaceType.muted : WorkspaceType.body
       if quiet {
         // `code` reads as code, as in the terminal and in replies; the marks never show.
-        text.attributedStringValue = Self.inlineCode(text.attributedStringValue, size: 12.5)
+        text.attributedStringValue = Self.inlineCode(text.attributedStringValue, size: 12)
       }
-      if entry.role == .handoff, let label = textValue.components(separatedBy: "\n").first, label.hasSuffix(" → Core") {
+      if let label = entry.heading {
         let styled = NSMutableAttributedString(attributedString: text.attributedStringValue)
         styled.addAttribute(.foregroundColor, value: WorkspaceType.muted, range: NSRange(location: 0, length: styled.length))
-        styled.addAttribute(.font, value: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+        styled.addAttribute(.font, value: NSFont.systemFont(ofSize: 12, weight: .medium),
                             range: NSRange(location: 0, length: (label as NSString).length))
+        text.attributedStringValue = entry.marked(styled)
+      }
+      if !read.formulas.isEmpty {
+        let styled = NSMutableAttributedString(attributedString: text.attributedStringValue)
+        read.drawn(styled, size: 13, ink: WorkspaceType.muted)
+        text.allowsEditingTextAttributes = true
+        text.attributedStringValue = styled
+      }
+      if let fault {
+        let styled = NSMutableAttributedString(attributedString: text.attributedStringValue)
+        styled.addAttribute(.foregroundColor, value: WorkspaceType.body, range: NSRange(location: 0, length: styled.length))
+        styled.addAttributes([.foregroundColor: fault.tone.color, .font: NSFont.systemFont(ofSize: 13, weight: .medium)],
+                             range: NSRange(location: 0, length: (fault.words as NSString).length))
         text.attributedStringValue = styled
       }
       text.isSelectable = true
       text.lineBreakMode = .byWordWrapping
-      let limit = mine ? measure * (side ? 0.94 : 0.82) - 30 : measure - (quiet ? 24 : 0)
+      let offersEdit = !side && end != nil && index == entries.count
+      let editWidth = offersEdit ? ceil(restore.intrinsicContentSize.width) : 0
+      let limit = mine ? measure * (side ? 0.94 : 0.82) - 30 : measure - (quiet ? 24 : 0) - (offersEdit ? editWidth + 12 : 0)
       let size = text.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: limit, height: 100000))
       let w = min(limit, ceil(size.width) + 3), h = ceil(size.height) + 4
       if mine {
@@ -4168,7 +4162,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         bubble.layer?.cornerRadius = 20
         bubble.fill = NSColor.labelColor.withAlphaComponent(0.046)
         bubble.frame = NSRect(x: x + measure - w - 29, y: y, width: w + 29, height: h + 18)
-        text.frame = NSRect(x: 14, y: 9, width: w, height: h)
+        text.frame = NSRect(x: 14, y: 11, width: w, height: h)
         if side { sidePrompt = bubble.frame } else { corePrompt = bubble.frame }
         bubble.addSubview(text)
         transcript.addSubview(bubble)
@@ -4176,27 +4170,43 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
           appear(bubble)
         }
         y += h + (side ? 40 : 53)
+        if let sent = entry.sent {
+          let word = label(sent.label, secondary: true)
+          word.font = .systemFont(ofSize: 12)
+          word.textColor = sent.status.tone.color
+          word.alignment = .right
+          word.frame = NSRect(x: x, y: bubble.frame.maxY + 4, width: measure - 4, height: 17)
+          transcript.addSubview(word)
+          y += 14
+        }
       } else {
         if waiting && index == entries.count {
-          let progress = NSProgressIndicator(frame: NSRect(x: x + 1, y: y + 2, width: 13, height: 13))
-          progress.style = .spinning
-          progress.controlSize = .small
-          progress.startAnimation(nil)
+          let progress = BusyMark()
+          progress.setFrameOrigin(NSPoint(x: x + 1, y: y + 2))
           transcript.addSubview(progress)
         } else if quiet {
           let icon = NSImageView()
-          let symbol = entry.role == .handoff ? "bubble.left.and.bubble.right" :
-            (textValue == "No reply" ? "bubble.left" : (waiting ? "ellipsis" : "terminal"))
+          let symbol = entry.role == .notice ? entry.symbol : entry.role == .handoff ? "bubble.left.and.bubble.right" :
+            fault?.symbol ?? (textValue == "No reply" ? "bubble.left" : (waiting ? "ellipsis" : "terminal"))
           icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-          icon.contentTintColor = .secondaryLabelColor
+          icon.contentTintColor = fault?.tone.color ?? WorkspaceType.muted
           icon.frame = NSRect(x: x, y: y + 1, width: 16, height: 16)
           transcript.addSubview(icon)
         }
         text.frame = NSRect(x: x + (quiet ? 24 : 0), y: y, width: limit, height: h)
         transcript.addSubview(text)
+        if textValue == "Working", index == entries.count {
+          let clock = ElapsedLabel(since: workingStart(side: side))
+          clock.stand(on: y + text.firstBaselineOffsetFromTop, x: text.frame.minX + w - 4, width: 120)
+          transcript.addSubview(clock)
+          if side { sideClock = clock } else { workingClock = clock }
+        }
+        if offersEdit { restore.frame = NSRect(x: text.frame.minX + w + 12, y: y - 3, width: editWidth, height: 24) }
         y += h + (quiet ? 14 : 26)
       }
     }
+    // Last, so that the counts of the checkpoints hold. `placeComposerActions` says when it shows.
+    if !side { transcript.addSubview(restore) }
     // The composer already reserves a gap after the last paragraph.
     if entries.last?.role == .agent { y = max(0, y - 22) }
     transcript.frame = NSRect(x: 0, y: 0, width: width, height: y)
@@ -4215,7 +4225,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private func refresh() {
     project.stringValue = ""
-    line.stringValue = failure ?? ""
+    line.stringValue = failure ?? (current == nil ? activeNotebookWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "" : "")
     buildMenu()
     buildRoster()
     refreshChat()
@@ -4226,7 +4236,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private struct MenuModel: Equatable {
     var width: CGFloat, toManager: Bool, portalsOpen: Bool, research: ResearchSurfaceKind?
     var researchEntries: [ResearchEntryKind], researchCollapsed: Bool
-    var current: Destination?, inspecting: Bool, recent: [Item], creationTimes: [Destination: Date]
+    var current: Destination?, recent: [Item], creationTimes: [Destination: Date]
     var needsInput: Bool, busy: Bool, allowsPins: Bool, pins: [Destination], query: String
     var chips: [PanelChipItem], unseenFailures: Set<String>, embedded: String?
   }
@@ -4238,7 +4248,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func menuLayoutKey(_ model: MenuModel) -> MenuModel {
     var key = model
     key.toManager = false; key.portalsOpen = false; key.research = nil
-    key.inspecting = false; key.needsInput = false; key.busy = false; key.embedded = nil
+    key.needsInput = false; key.busy = false; key.embedded = nil
     // The current blank private thread is listed only while it is current.
     key.current = model.current.flatMap { current in
       model.recent.first { $0.destination == current }.map(isBlankPrivate) == true ? current : nil
@@ -4258,19 +4268,16 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     view.subviews.filter { $0.identifier == Self.menuStatusID }.forEach { $0.removeFromSuperview() }
     view.trailingInset = 4
     if active && model.needsInput {
-      let status = label("Needs input")
+      let status = StateBadge(.needsYou)
       status.identifier = Self.menuStatusID
-      status.textColor = .controlAccentColor
-      status.font = .systemFont(ofSize: 12, weight: .medium)
-      status.frame = NSRect(x: width - 92, y: 8, width: 85, height: 17)
-      view.trailingInset += 86
+      status.frame = NSRect(x: width - 94, y: 0, width: 92, height: view.bounds.height)
+      status.stand(on: view.baseline)
+      view.trailingInset += 94
       view.addSubview(status)
     } else if active && model.busy {
-      let busy = NSProgressIndicator(frame: NSRect(x: width - 22, y: 10, width: 13, height: 13))
+      let busy = BusyMark()
+      busy.setFrameOrigin(NSPoint(x: width - 22, y: 10))
       busy.identifier = Self.menuStatusID
-      busy.style = .spinning
-      busy.controlSize = .small
-      busy.startAnimation(nil)
       view.trailingInset += 23
       view.addSubview(busy)
     }
@@ -4279,9 +4286,9 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private var menuModel: MenuModel {
     MenuModel(width: sidebarWidth, toManager: toManager, portalsOpen: portalsOpen, research: activeResearchSurface,
-              researchEntries: researchState.orderedVisibleEntries, researchCollapsed: researchState.collapsed,
-              current: current, inspecting: inspecting != nil, recent: recent, creationTimes: creationTimes,
-              needsInput: approval != nil, busy: coreBusy || workers.contains(where: \.running),
+              researchEntries: researchState.visibleEntries(hostMode: researchHostMode), researchCollapsed: researchState.collapsed,
+              current: current, recent: recent, creationTimes: creationTimes,
+              needsInput: approval != nil, busy: hasBusyTurnOrWorker,
               allowsPins: allowsPins, pins: pins, query: search.stringValue,
               chips: chips, unseenFailures: unseenPanelFailures, embedded: embedded?.panelId)
   }
@@ -4329,7 +4336,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     row("Portals", "square.grid.2x2", selectedWhen: { $0.portalsOpen }) { [weak self] in
       self?.openPortals()
     }
-    let researchEntries = researchState.orderedVisibleEntries
+    let researchEntries = researchState.visibleEntries(hostMode: researchHostMode)
     if !researchEntries.isEmpty {
       let chevron = researchState.collapsed ? "chevron.right" : "chevron.down"
       row("Research", chevron) { [weak self] in
@@ -4361,10 +4368,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       self?.openResearchSurface(.plugins)
     }
 
-    func thread(_ item: Item, pinned: Bool) {
+    func thread(_ item: Item) {
       orderedThreads.append(item.destination)
       let destination = item.destination
-      let view = WorkspaceRow(item.title, icon: "", selected: destination == current && inspecting == nil,
+      let view = WorkspaceRow(item.title, icon: "", selected: destination == current,
                               detail: item.destination.run) { [weak self] in
         self?.onChoose(item.destination)
       }
@@ -4373,33 +4380,20 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       decorateThread(view, active: destination == current, model: model, width: width)
       menuRowUpdates.append { [weak self, weak view] next in
         guard let self, let view else { return }
-        view.setSelected(destination == next.current && !next.inspecting)
+        view.setSelected(destination == next.current)
         self.decorateThread(view, active: destination == next.current, model: next, width: width)
       }
       if let created = creationTimes[item.destination] {
         view.toolTip = item.title + "  ·  " + DateFormatter.localizedString(from: created, dateStyle: .medium, timeStyle: .short)
       }
-      if allowsPins {
-        let options = NSMenu()
-        let rename = options.addItem(withTitle: "Rename…", action: #selector(renameThread(_:)), keyEquivalent: "")
-        rename.representedObject = item.destination
-        rename.target = self
-        let toggle = options.addItem(withTitle: pinned ? "Unpin" : "Pin", action: #selector(pinFromMenu(_:)), keyEquivalent: "")
-        toggle.representedObject = item.destination
-        toggle.target = self
-        view.menu = options
-        toggle.isEnabled = pinned || pins.count < 64
-      }
+      view.menu = threadMenu(item.destination)
       y += 31
     }
-    let matches = recent.filter { item in
-      search.stringValue.isEmpty || item.title.localizedCaseInsensitiveContains(search.stringValue)
-        || URL(fileURLWithPath: item.destination.workspace).lastPathComponent.localizedCaseInsensitiveContains(search.stringValue)
-    }
+    let matches = recent.filter { $0.matches(search.stringValue) }
     let pinned = pins.compactMap { destination in matches.first { $0.destination == destination } }
     if !pinned.isEmpty {
       heading("Pinned")
-      for item in pinned { thread(item, pinned: true) }
+      for item in pinned { thread(item) }
     }
     let loose = matches.filter { item in
       guard !pins.contains(item.destination) else { return false }
@@ -4407,7 +4401,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     if !loose.isEmpty {
       heading("Recent")
-      for item in loose { thread(item, pinned: false) }
+      for item in loose { thread(item) }
     }
     firstMatch = orderedThreads.first
     if matches.isEmpty && !search.stringValue.isEmpty {
@@ -4437,14 +4431,36 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   var onRename: (Destination, String) -> Void = { _, _ in }
 
+  /// What a thread's row offers. None: this app keeps no list of its own.
+  func threadMenu(_ destination: Destination) -> NSMenu? {
+    guard allowsPins else { return nil }
+    let options = NSMenu()
+    options.autoenablesItems = false
+    let pinned = pins.contains(destination)
+    for (title, action) in [("Rename…", #selector(renameThread(_:))), (pinned ? "Unpin" : "Pin", #selector(pinFromMenu(_:)))] {
+      let item = options.addItem(withTitle: title, action: action, keyEquivalent: "")
+      item.representedObject = destination
+      item.target = self
+    }
+    options.items.last?.isEnabled = pinned || pins.count < 64
+    return options
+  }
+
+  func renameCurrentThread() {
+    if let current { rename(current) }
+  }
+
   @objc private func pinFromMenu(_ sender: NSMenuItem) {
     if let route = sender.representedObject as? Destination { togglePin(route) }
   }
 
   @objc private func renameThread(_ sender: NSMenuItem) {
-    guard let target = sender.representedObject as? Destination, allowsPins,
-          let item = recent.first(where: { $0.destination == target }) else { return }
-    let prompt = NSAlert()
+    if let target = sender.representedObject as? Destination { rename(target) }
+  }
+
+  private func rename(_ target: Destination) {
+    guard allowsPins, let item = recent.first(where: { $0.destination == target }) else { return }
+    let prompt = Dialog()
     prompt.messageText = "Rename thread"
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
     field.stringValue = item.title
@@ -4456,6 +4472,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       onRename(target, String(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)))
     }
   }
+
+  var onPinsChanged: (() -> Void)?
 
   func togglePin(_ destination: Destination) {
     guard Setup.allowsPins, recent.contains(where: { $0.destination == destination }) else { return }
@@ -4469,12 +4487,15 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     Setup.pinned = list
     pins = Setup.pinned
     buildMenu()
+    onPinsChanged?()
   }
 
   private var restoreRecipient = false
   private var sideModels = [String: String]()
+  /// The agent whose panel is open: a side agent or a subagent.
   private var sideID: String?
-  private var sideDrafts = [Destination: [String: String]]()
+  private var openNode: Agent? { nodes.first { $0.id == sideID } }
+  private var sideDrafts = PerSession<[String: String]>()
   private var conversations = [String: [Message]]()
   /// Side-agent replies the user has seen, per agent; a larger count in `conversations` is a new finding.
   private var seenFindings = [String: Int]()
@@ -4501,7 +4522,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
   static let voiceLabel = "Voice"
   private let sideBox = WorkspaceCanvas()
-  private let sideInput = NSTextField()
+  private let sideInput = ComposerField()
   private let history = NSScrollView()
   private let sideTranscript = WorkspaceCanvas()
   private let sideRule = WorkspaceCanvas()
@@ -4509,6 +4530,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private let stateRows = WorkspaceCanvas()
   private var stateExpanded = false
   private var displayedAgent: Agent?
+  private var displayedLink = SessionLink.live
   private lazy var stateToggle = Button("Agent activity") { [weak self] in
     guard let self else { return }
     self.stateExpanded.toggle()
@@ -4536,14 +4558,41 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     self.openSettings("agents", forAgent: id)
   }
   private lazy var stopAgent = Button("Stop agent") { [weak self] in
-    guard let self, !self.sending, !self.recording, let id = self.sideID,
-      let turn = self.nodes.first(where: { $0.id == id && $0.side })?.activeTurn else { return }
-    self.onControl("desktop-agent-stop", ["role": id, "turn": turn])
+    guard let self, let node = self.openNode else { return }
+    self.stopTurn(of: node)
+  }
+  private func stopTurn(of node: Agent) {
+    guard !sending, !recording, let turn = node.activeTurn else { return }
+    onControl("desktop-agent-stop", ["role": node.id, "turn": turn])
+  }
+
+  private var resends = AgentResends()
+  private let stateReason = NSTextField(wrappingLabelWithString: "")
+  private(set) lazy var recoverAgent = Button("Recover") { [weak self] in self?.recoverSideAgent() }
+
+  private func recoverSideAgent() {
+    guard !sending, !recording, let node = openNode,
+      let recovery = node.shownIncident?.recovery else { return }
+    switch recovery {
+    case .signIn(let provider): beginAuth(provider)
+    case .resumeProvider(let provider): onControl("desktop-provider-resume", ["provider": provider])
+    case .resumeWork: onControl("desktop-work-resume", [:])
+    case .grantAccess: openPlugins()
+    case .stop: stopTurn(of: node)
+    case .sendAgain(let input):
+      onControl("desktop-agent-resend",
+                ["role": node.id, "input": input, "operation": resends.operation(for: input)])
+    }
+  }
+
+  /// The agents the panel can go on to: the side agents, or the subagents with their members.
+  private var peers: [Agent] {
+    openNode?.side == false ? rosterMembers(rosterTree.tasks).filter { !$0.swarm || $0.id == sideID } : rosterTree.sides
   }
 
   private func chooseSideAgent() {
     let menu = NSMenu()
-    for node in nodes where node.canMessage {
+    for node in peers {
       let item = menu.addItem(withTitle: node.name, action: #selector(selectSideAgent(_:)), keyEquivalent: "")
       item.target = self
       item.representedObject = node.id
@@ -4554,7 +4603,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   @objc private func selectSideAgent(_ item: NSMenuItem) {
     guard let id = item.representedObject as? String, id != sideID,
-          nodes.contains(where: { $0.id == id && $0.canMessage }) else { return }
+          nodes.contains(where: { $0.id == id }) else { return }
     openSide(id)
   }
 
@@ -4569,8 +4618,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private func updateStateRows(_ node: Agent) -> Bool {
     let switching = displayedAgent?.id != node.id
-    guard displayedAgent != node else { return false }
-    displayedAgent = node
+    guard displayedAgent != node || displayedLink != link || stateRows.frame.width != railWidth - 38 else { return false }
+    (displayedAgent, displayedLink) = (node, link)
     var y: CGFloat = 3
     var index = 0
     let width = railWidth - 48
@@ -4606,9 +4655,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       ["Replied", "No chat reply", "Stayed quiet", "Abstained", "Recommendation queued"].contains($0.title)
     }
     let last = (node.lastInference ?? previous?.time)?.formatted(date: .abbreviated, time: .shortened)
-    line([harness, last.map { "Last inference " + $0 } ?? "No inference recorded"]
-      .filter { !$0.isEmpty }.joined(separator: " · "), secondary: true, wrap: true)
-    let provenance = node.provenanceLabels()
+    let ran = [harness, node.clock ?? last.map { "Last inference " + $0 } ?? ""].filter { !$0.isEmpty }
+    if !ran.isEmpty { line(ran.joined(separator: " · "), secondary: true, wrap: true) }
+    // Why it woke and what it may watch stand below, under their own headings.
+    let provenance = node.provenanceLabels().filter { !$0.hasPrefix("Wake: ") && !$0.hasPrefix("Scope: ") }
     if !provenance.isEmpty {
       y += 5
       for tag in provenance {
@@ -4618,9 +4668,12 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         line(tag, secondary: !isCapacity, wrap: true, tint: tint)
       }
     }
+    // The live state above these lines says what stopped it.
+    let said = link == .live ? node.shownIncident?.cause : nil
+    node.turnFacts.filter { $0 != said }.forEach { line($0, wrap: true) }
     if !node.machines.isEmpty {
       y += 5
-      line("State machines", secondary: true)
+      line("Rules", secondary: true)
       node.machines.forEach(change)
     }
     if !node.wakes.isEmpty || node.partial {
@@ -4668,8 +4721,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     view.font = WorkspaceType.reading(12)
     switch key.tint {
-    case .full: view.textColor = .systemRed
-    case .nearLimit: view.textColor = .systemOrange
+    case .full: view.textColor = StateTone.err.color
+    case .nearLimit: view.textColor = StateTone.warn.color
     case .none: view.textColor = key.secondary ? WorkspaceType.muted : WorkspaceType.sidebar
     }
     view.toolTip = text
@@ -4684,7 +4737,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     views.append(view)
     if !trailing.isEmpty {
       let value = label(trailing, secondary: true)
-      value.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+      value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
       value.alignment = .right
       value.textColor = WorkspaceType.muted
       value.frame = NSRect(x: width - 82, y: y, width: 82, height: 17)
@@ -4695,40 +4748,66 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func arrangeAgentState(left: CGFloat, top: CGFloat, available: CGFloat) -> CGFloat {
-    let node = nodes.first { $0.id == sideID && $0.side }
-    let active = !offline && node?.activeTurn != nil
-    switchAgent.isHidden = nodes.filter(\.canMessage).count < 2
+    let node = openNode
+    let subagent = node?.side == false
+    let recovery = link == .live ? node?.shownIncident?.recovery : nil
+    // A silent agent has its Stop in words, beside the reason.
+    let active = link == .live && node?.activeTurn != nil && recovery != .stop
+    switchAgent.isHidden = peers.count < 2
+    switchAgent.symbol("chevron.down", help: subagent ? "Switch subagent" : "Switch side agent", size: 10)
+    switchAgent.setAccessibilityLabel(switchAgent.toolTip)
+    // A subagent has no playbook, and its model was chosen when it began.
+    playbookButton.isHidden = subagent
+    agentSettings.isHidden = subagent
+    let tools: CGFloat = subagent ? 64 : 0
     let heading = agentTitle.stringValue as NSString
     let measured = heading.size(withAttributes: [.font: agentTitle.font ?? WorkspaceType.reading(14)])
-    let titleWidth = min(railWidth - (active ? 188 : 158), ceil(measured.width) + 10)
+    let titleWidth = min(railWidth - (active ? 188 : 158) + tools, ceil(measured.width) + 10)
     agentTitle.frame.size.width = titleWidth
-    switchAgent.frame = NSRect(x: left + 20 + titleWidth, y: 11, width: 22, height: 24)
+    switchAgent.frame = NSRect(x: left + 20 + titleWidth, y: 11, width: 24, height: 24)
     agentSettings.frame = NSRect(x: left + railWidth - 73, y: 9, width: 28, height: 28)
     stopAgent.isHidden = !active
     playbookButton.frame = NSRect(x: left + railWidth - 105, y: 9, width: 28, height: 28)
-    stopAgent.frame = NSRect(x: left + railWidth - 137, y: 9, width: 28, height: 28)
+    stopAgent.frame = NSRect(x: left + railWidth - 137 + tools, y: 9, width: 28, height: 28)
     stopAgent.setAccessibilityLabel("Stop " + (node?.name ?? "agent"))
     stateScroll.isHidden = !stateExpanded || node == nil
     stateToggle.isEnabled = node != nil
-    stateToggle.frame = NSRect(x: left + 19, y: top - 6, width: railWidth - 39, height: 26)
-    let name = offline ? "Offline" : node?.stateLabel ?? "Unavailable"
-    let detail = offline ? "Last reported" : node?.activityDetail(now: Date()) ?? ""
-    let color: NSColor = !offline && node?.failed == true ? .systemRed : (active ? .systemTeal : WorkspaceType.sidebar)
+    recoverAgent.isHidden = recovery == nil
+    recoverAgent.title = recovery?.title ?? ""
+    recoverAgent.setAccessibilityLabel([recovery?.title ?? "", node?.name ?? ""].joined(separator: " · "))
+    let recoverWidth = recovery == nil ? 0 : ceil(recoverAgent.intrinsicContentSize.width)
+    recoverAgent.frame = NSRect(x: left + railWidth - 17 - recoverWidth, y: top - 6, width: recoverWidth, height: 26)
+    stateToggle.frame = NSRect(x: left + 19, y: top - 6, width: railWidth - 39 - recoverWidth, height: 26)
+    let shown = node.map(shownState)
+    let name = shown?.word ?? (link == .live ? "Unavailable" : link.word)
+    let detail = link == .live || node?.settled == true ? node?.activityDetail(now: Date()) ?? "" : "Last reported"
+    let tone = active ? .accent : shown?.tone ?? .muted
     let title = NSMutableAttributedString(string: " " + name, attributes: [
-      .font: NSFont.systemFont(ofSize: 12.5, weight: .medium), .foregroundColor: color
+      .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: tone.color
     ])
+    let word = NSAttributedString(attributedString: title)
     if !detail.isEmpty && detail != name {
       title.append(NSAttributedString(string: "  ·  " + detail, attributes: [
-        .font: WorkspaceType.reading(12.5), .foregroundColor: WorkspaceType.muted
+        .font: WorkspaceType.reading(12), .foregroundColor: WorkspaceType.muted
       ]))
     }
-    stateToggle.attributedTitle = title
+    // What stopped an agent is never cut: a long reason has its own lines below the word.
+    let long = node?.shownIncident != nil && title.size().width > stateToggle.frame.width - 24
+    stateReason.isHidden = !long
+    stateReason.stringValue = long ? detail : ""
+    stateToggle.attributedTitle = long ? word : title
     stateToggle.image = NSImage(systemSymbolName: stateExpanded ? "chevron.down" : "chevron.right",
                                 accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
     let action = stateExpanded ? "Hide" : "Show"
     stateToggle.setAccessibilityLabel("\(action) agent activity · \(title.string)")
     stateToggle.setAccessibilityExpanded(stateExpanded)
     var bottom = top + 26
+    if long {
+      let room = railWidth - 58
+      let height = ceil(stateReason.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: room, height: 400)).height ?? 0)
+      stateReason.frame = NSRect(x: left + 39, y: top + 21, width: room, height: height)
+      bottom += height + 1
+    }
     if let node, stateExpanded {
       let offset = stateScroll.contentView.bounds.minY
       let switching = updateStateRows(node)
@@ -4755,17 +4834,52 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
   private lazy var sideSend = Button("Send") { [weak self] in self?.sendSide() }
   var onSideSend: (String, String) -> Void = { _, _ in }
+  var onSubagentSend: (SubagentMessage) -> Void = { _ in }
+  private var outbox = AgentOutbox()
+  private var sendingPanel: AgentOutbox.Panel?
+  private let sideStatus = label("", secondary: true)
   var onControl: (String, Object) -> Void = { _, _ in }
-  private lazy var restore = Button("Edit last message") { [weak self] in
-    guard let self, self.input.stringValue.isEmpty,
-          let message = self.entries.last(where: { $0.role == .user }) else { return }
-    self.input.stringValue = message.text
-    self.updateComposer()
-    self.arrange()
-    self.window.makeFirstResponder(self.input)
+  private lazy var restore = Button("Edit last message") { [weak self] in self?.fillLastRequest() }
+  /// The request of the last turn that ended, while the composer holds nothing it would replace.
+  private var lastRequest: String? {
+    guard input.stringValue.isEmpty, coreTurn == nil else { return nil }
+    return entries.last { $0.role == .user }?.text
+  }
+
+  /// Puts that request in the composer, as the terminal's /rerun does. Nothing is sent.
+  @objc private func fillLastRequest() {
+    guard let request = lastRequest else { return }
+    input.stringValue = request
+    updateComposer()
+    arrange()
+    window.makeFirstResponder(input)
   }
   private let queueStatus = label("", secondary: true)
+  /// The paused provider that holds the messages of each thread, by the agent. Only a press resumes it.
+  private var pausedProviders = [String: String]()
+  private var pausedProvider: String? { pausedProviders[toManager ? "manager" : "core"] }
+  private(set) lazy var resumeProvider = Button("Resume") { [weak self] in
+    guard let self, !self.sending, !self.recording, let provider = self.pausedProvider else { return }
+    self.onControl("desktop-provider-resume", ["provider": provider])
+  }
+  /// The owner's question behind Core's failed turn, while the bridge says that it may be sent again.
+  private var unanswered: String?
+  private(set) lazy var sendAgain = Button("Send again") { [weak self] in
+    guard let self, !self.sending, !self.recording, let question = self.unanswered else { return }
+    self.onControl("desktop-ask-again", ["input": question])
+  }
+  private(set) lazy var signIn = Button("Sign in") { [weak self] in self?.signInForCore() }
   private var coreTurn: String?
+  /// When each agent's running turn began, by the runtime's own record.
+  private var turnStarts = [String: Date]()
+  private weak var workingClock: ElapsedLabel?
+  private weak var sideClock: ElapsedLabel?
+
+  /// The start of the turn behind "Working", or nil when it is not known.
+  private func workingStart(side: Bool) -> Date? {
+    if side { return sideID.flatMap { turnStarts[$0] } }
+    return displayedWorker == nil ? turnStarts[toManager ? "manager" : "core"] : nil
+  }
   private var nextStepSteeringTurn: String?
   private let steeringStatus = label("", secondary: true)
   private var steeringDraftRevision: UInt64 = 0
@@ -4800,7 +4914,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private var savedSteeringAttempts = [Destination: SteeringAttempt]()
 
   private var canSteerCurrentTurn: Bool {
-    coreThread && !toManager && !offline && approval == nil && inspecting == nil
+    coreThread && !toManager && !offline && approval == nil
       && displayedWorker == nil && coreTurn != nil && coreTurn == nextStepSteeringTurn
   }
   private var approval: Object?
@@ -4813,8 +4927,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   var hasActiveTurns: Bool {
     activeConversation || nodes.contains { !$0.side && !$0.swarm && $0.running }
   }
-  private lazy var interrupt = Button("Stop Core") { [weak self] in
-    guard let self, let turn = self.coreTurn else { return }
+  private(set) lazy var interrupt = Button("Stop Core") { [weak self] in
+    guard let self, !self.toManager, let turn = self.coreTurn else { return }
     self.onControl("desktop-cancel", ["turn": turn])
   }
   private lazy var steer = Button("Steer next step") { [weak self] in self?.submitSteering() }
@@ -4881,8 +4995,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     arrange()
   }
 
-  private lazy var review = Button("Review request") { [weak self] in self?.reviewRequest() }
-  private let approvalSummary = label("", secondary: false)
+  private lazy var review = Button("Review…") { [weak self] in self?.reviewRequest() }
+  private lazy var approvalCard = ApprovalCard(review: review)
 
   /// TEXT with each `code` span set in a monospaced face of SIZE and its backticks removed.
   /// An unpaired backtick stays as written.
@@ -4917,6 +5031,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return (title.isEmpty ? text("action_summary") : title, text("access_label"))
   }
 
+  private static func requestText(_ title: String) -> NSAttributedString {
+    inlineCode(NSAttributedString(string: title.isEmpty ? "Request" : title,
+                                  attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium)]), size: 12)
+  }
+
   /// The request the open review sheet shows; a control there applies to it alone.
   private var reviewingEffect: String?
   /// The runtime settled the request under the open sheet (replaced, revoked): reopen on the next one.
@@ -4930,47 +5049,26 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func reviewRequest() {
-    guard let card = approval, let preview = card["preview"] as? String,
-          let effect = card["effect"], let digest = card["digest"], reviewingEffect == nil else { return }
-    let alert = NSAlert()
-    let headline = Self.approvalHeadline(card)
-    alert.messageText = headline.title.isEmpty ? "Review request" : headline.title
-    alert.informativeText = headline.access
-    let box = NSTextView.scrollableTextView()
-    box.frame = NSRect(x: 0, y: 0, width: 650, height: 380)
-    if let text = box.documentView as? NSTextView {
-      text.isEditable = false
-      text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-      text.string = preview
-    }
-    alert.accessoryView = box
-    alert.addButton(withTitle: "Later")
-    let deny = alert.addButton(withTitle: "Deny")
-    let allow = alert.addButton(withTitle: "Approve")
-    let complete = card["complete"] as? Bool == true
-    // A card takes no decision until it has been shown: a key press meant for the card it
-    // replaced must not land on this one.
-    deny.isEnabled = false
-    allow.isEnabled = false
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-      deny.isEnabled = true
-      allow.isEnabled = complete
-    }
+    guard let card = approval, reviewingEffect == nil, let request = ApprovalRequest(card),
+          let effect = card["effect"], let digest = card["digest"] else { return }
+    let sheet = ApprovalReviewSheet(request)
     let key = Self.approvalKey(card)
     reviewingEffect = key
     reviewSettled = false
-    let choice = alert.runModal()
+    let choice = sheet.run()
     reviewingEffect = nil
     if reviewSettled {
       // The runtime replaced or revoked this request while it was on screen; the next one opens now.
       reviewSettled = false
-      if approval != nil { DispatchQueue.main.async { [weak self] in self?.reviewRequest() } }
+      // Not from the main queue: it would stand still, and with it the app, while the next review is open.
+      if approval != nil {
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in MainActor.assumeIsolated { self?.reviewRequest() } }
+      }
       return
     }
-    guard Self.approvalKey(approval) == key,
-          choice == .alertSecondButtonReturn || choice == .alertThirdButtonReturn else { return }
-    onControl("desktop-decision", ["effect": effect, "digest": digest,
-                                  "choice": choice == .alertSecondButtonReturn ? "deny" : "approve"])
+    guard Self.approvalKey(approval) == key, let choice else { return }
+    onControl("desktop-decision", ["effect": effect, "digest": digest, "choice": choice.rawValue,
+                                  "reviewed_pages": sheet.pagesRead])
   }
 
   /// Close the open review sheet when its request is no longer the focused one.
@@ -4994,10 +5092,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     if let authEvent = (frame["auth_session"] as? Object) ?? (frame["auth_invalidation"] as? Object) {
       authCoordinator.handlePipeEvent(authEvent)
     }
+    let formerProvider = coreProvider
     if let provider = frame["core_provider"] as? String, coreProvider != provider {
       coreProvider = provider
       advanceUsageAccountEpoch(clearingStaleData: false)
-      if explicitRateLimits?.activeCoreProvider != provider { explicitRateLimits = nil }
       if let current { knownProviders[current] = provider }
       authCoordinator.setActiveCoreProvider(provider == "chatgpt-subscription" ? .chatgpt : .synth)
       syncAuthIndicators()
@@ -5020,6 +5118,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       let previous = lastTurn
       coreLastTurn = usageDetail("last_usage")
       managerLastTurn = usageDetail("manager_last_usage")
+      corePrice = frame["last_price"] as? String
+      managerPrice = frame["manager_last_price"] as? String
       if previous != lastTurn { renderUsage() }
     }
     if restoreRecipient, frame["cursor"] != nil {
@@ -5032,10 +5132,13 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
     }
     modelSettings = (frame["model_settings"] as? Object)?.mapValues { stringFields($0) } ?? [:]
+    if coreProvider != formerProvider { updateModelBar(toManager ? "Manager" : "Core") }
     let previousModels = sideModels
     sideModels = frame["side_models"] as? [String: String] ?? [:]
     let count = frame["queued"] as? Int ?? 0
     queueStatus.stringValue = count > 0 ? "\(count) queued" : ""
+    pausedProviders = frame["resume"] as? [String: String] ?? [:]
+    unanswered = frame["unanswered"] as? String
     let active = frame["active"] as? [String: String] ?? [:]
     let wasRunning = hasActiveTurns
     activeConversation = !active.isEmpty
@@ -5043,15 +5146,23 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     if wasRunning != hasActiveTurns { buildMenu() }
     let coreTurns = active.filter { $0.value == "core" }
     coreTurn = coreTurns.count == 1 ? coreTurns.first?.key : nil
+    let since = frame["active_since"] as? [String: String] ?? [:]
+    // An agent with two open turns has no one start.
+    turnStarts = Dictionary(grouping: active, by: \.value).compactMapValues { $0.count == 1 ? Agent.date(since[$0[0].key]) : nil }
+    workingClock?.start = workingStart(side: false)
+    sideClock?.start = workingStart(side: true)
     nextStepSteeringTurn = frame["owner_steering"] as? String == "next_provider_step"
       ? coreTurn : nil
-    if coreTurn == nil && notice.stringValue == "Stopping…" { notice.stringValue = "" }
+    if coreTurn == nil && notice.stringValue == "Stopping…" { notice.stringValue = restingNotice }
+    releaseHeldEnds()
     let hadApproval = approval != nil
     approval = frame["approval"] as? Object
-    let headline = approval.map(Self.approvalHeadline)
-    approvalSummary.stringValue = [headline?.title ?? "", headline?.access ?? ""]
-      .filter { !$0.isEmpty }.joined(separator: " · ")
-    approvalSummary.setAccessibilityLabel(approvalSummary.stringValue)
+    var cardChanged = hadApproval != (approval != nil)
+    if let approval {
+      let headline = Self.approvalHeadline(approval)
+      let reworded = approvalCard.show(request: Self.requestText(headline.title), access: headline.access)
+      cardChanged = cardChanged || reworded
+    }
     closeSettledReview()
     applySteering(frame["steering"] as? [Object] ?? [])
     if let rawJobs = (frame["local_jobs"] as? [Object]) ?? (frame["jobs"] as? [Object]) {
@@ -5061,7 +5172,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     if previousModels != sideModels { taskWidth = 0 }
     if previousModels != sideModels || hadApproval != (approval != nil) { buildRoster() }
-    if hadApproval != (approval != nil) { buildMenu() }
+    if hadApproval != (approval != nil) {
+      buildMenu()
+      onPendingStateChanged?()
+    }
     let changed = sideID.map { conversations[$0] != threads[$0] } ?? false
     let unreadBefore = unreadFindings
     conversations = threads
@@ -5074,12 +5188,25 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
     if changed { renderSide() }
     updateComposer()
-    placeComposerActions()
+    // The card takes room above the composer, and how much depends on the request.
+    if cardChanged { arrange() } else { placeComposerActions() }
   }
 
   private func setupSide() {
-    for v in [history, sideRule, sideBox, back, review, approvalSummary, interrupt, steer, steeringStatus, queueStatus, restore] as [NSView] { root.addSubview(v) }
-    for v in [stateToggle, stateScroll, switchAgent, playbookButton, stopAgent, agentSettings] as [NSView] { root.addSubview(v) }
+    for v in [history, sideRule, sideStatus, sideBox, back, approvalCard, interrupt, steer, steeringStatus, queueStatus, resumeProvider, sendAgain, signIn, restore] as [NSView] { root.addSubview(v) }
+    for v in [stateToggle, stateReason, recoverAgent, stateScroll, switchAgent, playbookButton, stopAgent, agentSettings] as [NSView] {
+      root.addSubview(v)
+    }
+    sideStatus.font = .systemFont(ofSize: 12)
+    sideStatus.lineBreakMode = .byTruncatingTail
+    stateReason.font = WorkspaceType.reading(12)
+    stateReason.textColor = WorkspaceType.muted
+    recoverAgent.controlSize = .small
+    for button in [resumeProvider, sendAgain, signIn] {
+      button.controlSize = .small
+      button.font = .systemFont(ofSize: 12, weight: .medium)
+    }
+    recoverAgent.font = .systemFont(ofSize: 12, weight: .medium)
     stateToggle.isBordered = false
     stateToggle.imagePosition = .imageLeading
     stateToggle.alignment = .left
@@ -5102,8 +5229,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     sideBox.layer?.borderWidth = 1
     sideInput.isBordered = false
     sideInput.drawsBackground = false
-    sideInput.focusRingType = .none
-    sideInput.font = WorkspaceType.reading(14.5)
+    sideInput.focusRingType = .exterior
+    sideInput.font = WorkspaceType.reading(14)
     sideInput.textColor = WorkspaceType.body
     sideInput.cell?.wraps = true
     sideInput.cell?.isScrollable = false
@@ -5125,10 +5252,10 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   func followAssignment(_ id: String) {
-    guard coreThread, nodes.contains(where: { $0.side && $0.id == id }) else { return }
+    guard coreThread, nodes.contains(where: { $0.id == id }) else { return }
     if toManager { showChat(manager: false) }
     railPreference = true
-    if root.bounds.width < 704 { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
+    if !unifiedHosted, root.bounds.width < 704 { window.setContentSize(NSSize(width: 770, height: root.bounds.height)) }
     openSide(id)
   }
 
@@ -5169,6 +5296,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     arrange()
     renderSide()
     if window.isVisible {
+      // An agent that takes no message has no field, so the panel's first control has the focus.
+      guard id == nil || !sideBox.isHidden else { window.makeFirstResponder(stateToggle); return }
       let field = id == nil ? input : sideInput
       window.makeFirstResponder(field)
       field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
@@ -5197,38 +5326,95 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   private func renderSide() {
     markFindingsSeen()
-    guard let id = sideID, !history.isHidden else { return }
-    let rows = conversations[id] ?? []
+    guard sideID != nil, !history.isHidden else { return }
+    let rows = sideEntries
     guard rows != sideRendered || sideWidth != history.contentSize.width else { return }
     layoutMessages(side: true)
   }
 
   @objc private func sendSide() {
     updateComposer()
-    guard let id = sideID, sideSend.isEnabled else { return }
-    onSideSend(id, sideInput.stringValue)
+    guard let id = sideID, let current, sideSend.isEnabled else { return }
+    let text = sideInput.stringValue
+    if case .running(let turn) = openNode?.route {
+      onSubagentSend(outbox.message(text, to: id, turn: turn, in: current))
+    } else { onSideSend(id, text) }
   }
 
-  func sideAccepted(_ id: String, text: String) {
-    if sideID == id && sideInput.stringValue == text { sideInput.stringValue = "" }
+  /// The words are on their way. They stay in the field until the runtime has them.
+  func sendingSide(_ id: String) {
+    sendingPanel = current.map { .init(thread: $0, agent: id) }
+    setSending(true)
+    notice.stringValue = ""
+    arrange()
+  }
+
+  func settleSide(_ id: String, text: String, _ outcome: SendOutcome) {
+    guard let current else { return }
+    outbox.say(outcome.note, in: .init(thread: current, agent: id))
+    if case .taken = outcome { taken(text, in: .init(thread: current, agent: id)) }
+    sideSettled()
+  }
+
+  /// The answer can come after another agent or thread was opened: the message knows where it belongs.
+  func settle(_ message: SubagentMessage, _ outcome: SendOutcome) {
+    outbox.settle(message, outcome)
+    if case .taken = outcome { taken(message.text, in: .init(thread: message.thread, agent: message.agent)) }
+    guard message.thread == current else { return }
+    sideSettled()
+  }
+
+  private func sideSettled() {
     setSending(false)
     arrange()
-    if window.isKeyWindow && hasRail { window.makeFirstResponder(sideInput) }
+    if window.isKeyWindow && hasRail && hasSideField { window.makeFirstResponder(sideInput) }
+  }
+
+  /// The runtime has TEXT. It leaves the field unless the person went on writing.
+  private func taken(_ text: String, in panel: AgentOutbox.Panel) {
+    if panel == sidePanel, sideInput.stringValue == text { sideInput.stringValue = "" }
+    if sideDrafts[place: panel.place]?[panel.agent] == text { sideDrafts[place: panel.place]?[panel.agent] = nil }
+  }
+
+  /// A new report shows what the runtime took, also of a message whose answer was lost.
+  private func settleMessages() {
+    guard let current else { return }
+    for node in nodes where !node.side {
+      let panel = AgentOutbox.Panel(thread: current, agent: node.id)
+      for text in outbox.observe(node.messages, turn: node.activeTurn, in: panel) { taken(text, in: panel) }
+    }
+  }
+
+  private var panelButtons: [Button] {
+    [stateToggle, recoverAgent, switchAgent, playbookButton, stopAgent, agentSettings, back, sideMic, sideSend]
+  }
+
+  /// Back to the conversation. The panel stays open beside it, and closes where it covers it.
+  private func leavePanel() {
+    if panelCovers { openSide(nil) } else { window.makeFirstResponder(input) }
+  }
+
+  /// The open agent's thread: a side agent's own conversation, or a subagent's task, messages and result.
+  private var sideEntries: [Message] {
+    guard let id = sideID else { return [] }
+    guard let node = openNode, !node.side, let panel = sidePanel else { return conversations[id] ?? [] }
+    let parent = nodes.first { $0.id == node.parent }?.name ?? node.parent.capitalized
+    return node.thread(from: parent, messages: outbox.messages(node.messages, in: panel))
   }
 
   /// Everything the side-agent rail rows show; unchanged frames keep the existing rows.
   private struct RosterModel: Equatable {
-    var width: CGFloat, selected: String?, models: [String: String], needsInput: Bool
+    var width: CGFloat, selected: String?, models: [String: String], needsInput: Bool, link: SessionLink
     var rows: [RosterRowKey], workers: [ManagerWorker], unread: Set<String>
   }
   /// The fields of a side agent the rail shows. Subagent progress leaves them unchanged and skips the rebuild.
-  private struct RosterRowKey: Equatable { var id: String, name: String, status: String }
+  private struct RosterRowKey: Equatable { var id: String, name: String, status: String, state: AgentState }
   private var builtRoster: RosterModel?
 
   private func buildRoster() {
-    let model = RosterModel(width: railWidth, selected: sideID, models: sideModels, needsInput: approval != nil,
+    let model = RosterModel(width: railWidth, selected: sideID, models: sideModels, needsInput: approval != nil, link: link,
                             rows: nodes.filter { $0.side || $0.id == "manager" }
-                              .map { RosterRowKey(id: $0.id, name: $0.name, status: $0.status) },
+                              .map { RosterRowKey(id: $0.id, name: $0.name, status: $0.status, state: $0.state) },
                             workers: workers, unread: unreadFindings)
     guard model != builtRoster else { return }
     builtRoster = model
@@ -5243,9 +5429,16 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       let model = id.flatMap { sideModels[$0] }
       let modelName = model.map(WorkspaceType.modelName)
       let status = selected && detail == "Ready" ? modelName : detail
-      if let detail = status, detail != "Ready", detail != "Waiting for a decision" || approval != nil {
+      let shown: AgentState? = detail == Self.newFindingLabel ? .finding : nodes.first { $0.id == id }.map(shownState)
+      if let shown, shown.urgency.asks || shown == .finding {
+        let badge = StateBadge(shown)
+        view.trailingInset = 108
+        badge.frame = NSRect(x: view.bounds.width - 108, y: 0, width: 104, height: view.bounds.height)
+        badge.stand(on: 21)
+        view.addSubview(badge)
+      } else if let detail = status, detail != "Ready", detail != "Waiting for a decision" || approval != nil {
         let state = label(detail == "Waiting for a decision" ? "Decision" : detail, secondary: true)
-        state.font = .systemFont(ofSize: 11.5)
+        state.font = .systemFont(ofSize: 11)
         state.alignment = .right
         state.lineBreakMode = .byTruncatingTail
         view.trailingInset = 102
@@ -5254,20 +5447,22 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
       y += 37
     }
-    row("Manager", "waveform", hasNewFinding("manager") ? Self.newFindingLabel
-        : nodes.first(where: { $0.id == "manager" })?.status, id: "manager") {
-      [weak self] in self?.openSide("manager")
-    }
-    for agent in nodes where agent.side && agent.id != "manager" {
-      row(agent.name, agent.id == "side" ? "lightbulb" : "chart.xyaxis.line",
-          hasNewFinding(agent.id) ? Self.newFindingLabel : agent.status, id: agent.id) { [weak self] in
-        if ["side", "visualizer"].contains(agent.id) { self?.openSide(agent.id) }
-        else { self?.inspect(agent.id) }
+    let known = rosterTree.sides
+    if !known.contains(where: { $0.id == "manager" }) {
+      row("Manager", "waveform", hasNewFinding("manager") ? Self.newFindingLabel : nil, id: "manager") { [weak self] in
+        self?.openSide("manager")
       }
     }
-    for worker in workers {
+    for agent in known {
+      let icon = ["manager": "waveform", "side": "lightbulb"][agent.id] ?? "chart.xyaxis.line"
+      let status = link == .live || agent.status == "Ready" ? agent.status : shownState(agent).word
+      row(agent.name, icon, hasNewFinding(agent.id) ? Self.newFindingLabel : status, id: agent.id) { [weak self] in
+        self?.openSide(agent.id)
+      }
+    }
+    for worker in workers.inOrder(of: \.urgency, newest: { _ in nil }) {
       let number = worker.number
-      row(worker.name, worker.running ? "circle.dotted" : "circle", worker.activity) {
+      row(worker.name, worker.running && link == .live ? "circle.dotted" : "circle", link == .live || worker.settled ? worker.activity : link.word) {
         [weak self] in self?.showChat(manager: true, worker: number)
       }
     }
@@ -5297,29 +5492,54 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return true
   }
 
+  /// The panel of the open agent. The words of a thread stay with that thread.
+  private var sidePanel: AgentOutbox.Panel? {
+    guard let current, let sideID else { return nil }
+    return AgentOutbox.Panel(thread: current, agent: sideID)
+  }
+
+  /// The field is there while the agent takes a message, and as long as it holds the person's words or caret.
+  private var hasSideField: Bool {
+    openNode?.canMessage != false || !sideInput.stringValue.isEmpty || sideInput.currentEditor() != nil
+  }
+
+  /// What stands beside the field: how the last message went, else why none can be sent.
+  private var sideNote: (words: String, tone: StateTone) {
+    guard let panel = sidePanel else { return ("", .muted) }
+    if sending && panel == sendingPanel { return ("Sending…", .muted) }
+    if let note = outbox.note(panel) { return (note, .warn) }
+    guard let refusal = openNode?.route?.refusal else { return ("", .muted) }
+    // The runtime takes no message for a turn that is still open: that agent has not ended.
+    let words = refusal == .notRunning && openNode?.activeTurn != nil ? "not during this turn" : refusal.words
+    return sideInput.stringValue.isEmpty ? ("Messages unavailable · " + words, .muted) : ("Not sent · " + words, .warn)
+  }
+
   private func updateComposer() {
+    onDraftsChange()
     let text = input.stringValue
     submit.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && text.utf8.count <= ComposerField.maxDraftBytes && !text.utf8.contains(0)
-    submit.isEnabled = submit.isEnabled && !recording && !sending && !offline
+      && text.utf8.count <= (toManager ? ComposerField.maxShortBytes : ComposerField.maxDraftBytes) && !text.utf8.contains(0)
+    submit.isEnabled = submit.isEnabled && !recording && !sending && !offline && !isUnconnected
     microphone.isEnabled = !sending
     input.isEditable = !sending && !recording
-    let connected = !offline && nodes.contains { $0.id == sideID && $0.canMessage }
+    let connected = !offline && openNode?.canMessage == true
     switchAgent.isEnabled = !offline && !sending && !recording
     playbookButton.isEnabled = connected && !sending && !recording
     agentSettings.isEnabled = connected && !sending && !recording
-    stopAgent.isEnabled = connected && !sending && !recording
-    sideInput.isEditable = input.isEditable && connected
-    sideSend.isEnabled = sideInput.isEditable && !sideInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    stopAgent.isEnabled = !offline && !sending && !recording
+    recoverAgent.isEnabled = !sending && !recording
+    for button in [resumeProvider, sendAgain] { button.isEnabled = !sending && !recording && !offline }
+    sideInput.isEditable = input.isEditable
+    sideSend.isEnabled = sideInput.isEditable && connected && !sideInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && sideInput.stringValue.utf8.count <= ComposerField.maxDraftBytes && !sideInput.stringValue.utf8.contains(0)
     sideMic.isEnabled = connected && !sending && (!recording || sideAudio)
     microphone.isEnabled = !sending && (!recording || !sideAudio)
     sideMic.symbol(recording && sideAudio ? "stop.circle" : "mic", help: "Dictate", size: 15)
     let steeringUnresolved = steeringAttempt?.status.waiting == true
       || (steeringAttempt?.status == .unknown && steeringAttempt?.turn == coreTurn)
-    steer.isEnabled = submit.isEnabled && canSteerCurrentTurn && !steeringUnresolved
+    steer.isEnabled = submit.isEnabled && text.utf8.count <= ComposerField.maxShortBytes && canSteerCurrentTurn && !steeringUnresolved
     submit.isEnabled = submit.isEnabled && steeringAttempt?.status != .requesting
-    interrupt.isEnabled = !sending && !offline
+    interrupt.isEnabled = !offline  // Whatever else waits for an answer, a person can stop Core.
     review.isEnabled = !sending && !offline
     let jobStopEnabled = !sending && !recording && !offline
     for button in localJobStopButtons.values { button.isEnabled = jobStopEnabled }
@@ -5328,34 +5548,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   @objc private func sendMessage() {
     updateComposer()
     guard submit.isEnabled else { return }
-    if displayedWorker != nil || inspecting != nil { showChat(manager: toManager); return }
+    if displayedWorker != nil { showChat(manager: toManager); return }
     onCompose(input.stringValue, toManager)
   }
 
-  // One list under the composer. A side agent's descendants belong to its branch only.
-  private struct Roster {
-    var sides = [Agent]()
-    var tasks = [Agent]()
-    var children = [String: [Agent]]()
-
-    init(_ agents: [Agent]) {
-      let ids = Set(agents.map(\.id))
-      var seen = Set<String>()
-      for node in agents where seen.insert(node.id).inserted {
-        if node.side { sides.append(node) }
-        else if node.parent != node.id && ids.contains(node.parent) {
-          children[node.parent, default: []].append(node)
-        } else { tasks.append(node) }
-      }
-    }
-  }
-
-  private var rosterTree = Roster([])
+  /// One list under the composer.
+  private var rosterTree = AgentRoster([])
   private var openDrawer: Drawer {
     if let drawer { return drawer }
     if !rosterTree.tasks.isEmpty || delegationStatus != nil { return .tasks }
     if rosterTree.sides.contains(where: { $0.running || $0.failed }) { return .sides }
-    if automationProjection?.rows.contains(where: \.activeAlert) == true { return .automations }
+    if automationProjection?.rows.contains(where: \.alert) == true { return .automations }
     return .closed
   }
 
@@ -5400,6 +5603,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   }
 
   private func handleAgentKey(_ event: NSEvent) -> Bool {
+    // The panel may cover the conversation, so this does not ask whether that is shown.
+    if event.keyCode == 53, window.attachedSheet == nil, panelButtons.contains(where: { $0 === window.firstResponder }) {
+      leavePanel()
+      return true
+    }
     guard window.isKeyWindow, !stage.isHidden, window.attachedSheet == nil,
           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
     if event.keyCode == 120 || event.keyCode == 99 || event.keyCode == 118 {
@@ -5469,102 +5677,102 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
   }
 
-  private func openAgent(_ node: Agent) {
-    if node.canMessage && sideID == node.id && hasRail { openSide(nil) }
-    else if node.canMessage { followAssignment(node.id) }
-    else if inspecting == node.id { showChat(manager: false) }
-    else { inspect(node.id) }
+  /// ROOTS and every member below them.
+  private func rosterMembers(_ roots: [Agent]) -> [Agent] {
+    roots.flatMap { [$0] + rosterMembers(rosterTree.children[$0.id] ?? []) }
   }
 
-  private func configureToggle(_ button: Button, group: Drawer, width: CGFloat) {
-    let right = group == .sides
-    let roots = right ? rosterTree.sides : rosterTree.tasks
-    let swarmCount = roots.filter(\.swarm).count
-    let count = roots.count - swarmCount
-    var parts = [String]()
-    if count > 0 || swarmCount == 0 {
-      let name = right ? "side agent" : "subagent"
-      parts.append("\(count) " + name + (count == 1 ? "" : "s"))
-    }
-    if swarmCount > 0 { parts.append("\(swarmCount) swarm" + (swarmCount == 1 ? "" : "s")) }
-    let running = roots.filter(\.running).count
-    let failed = roots.filter(\.failed).count
-    let findings = right ? roots.filter { hasNewFinding($0.id) }.count : 0
-    let detail = failed > 0 ? " · \(failed) failed"
-      : findings > 0 ? " · " + Self.newFindingLabel.lowercased()
-      : running > 0 ? " · \(running) running" : ""
+  /// A drawer's heading: its name, and the one thing about its rows that matters most.
+  private func face(_ button: Button, _ group: Drawer, name: String, note: String, tone: StateTone, key: String) {
     let open = openDrawer == group
-    let caption = parts.joined(separator: " · ")
-    let font = NSFont.systemFont(ofSize: 13, weight: open ? .medium : .regular)
-    let space = width - 26
-    let title = (caption as NSString).size(withAttributes: [.font: font]).width <= space
-      ? caption : "\(roots.count) tasks"
-    let label = NSMutableAttributedString(string: right ? title : " " + title, attributes: [
-      .font: font, .foregroundColor: open ? NSColor.labelColor : NSColor.secondaryLabelColor])
-    let capacity = group == .tasks ? delegationStatus?.label : nil
-    let capacitySuffix = capacity.map { " · " + $0 } ?? ""
-    let suffix = NSAttributedString(string: detail + (open ? "" : capacitySuffix), attributes: [
-      .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor])
-    if label.size().width + suffix.size().width <= space { label.append(suffix) }
-    if right { label.append(NSAttributedString(string: " ")) }
-    button.attributedTitle = label
-    button.image = NSImage(systemSymbolName: open ? "chevron.down" : (right ? "chevron.left" : "chevron.right"),
-                           accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
-    button.imagePosition = right ? .imageTrailing : .imageLeading
-    button.contentTintColor = open ? .labelColor : .secondaryLabelColor
-    button.isEnabled = !roots.isEmpty || capacity != nil
-    button.setAccessibilityLabel((open ? "Hide " : "Show ") + caption + detail + capacitySuffix)
+    let title = NSMutableAttributedString(string: " " + name, attributes: [
+      .font: NSFont.systemFont(ofSize: 13, weight: open ? .medium : .regular),
+      .foregroundColor: open ? WorkspaceType.body : WorkspaceType.sidebar])
+    title.append(NSAttributedString(string: note, attributes: [
+      .font: NSFont.systemFont(ofSize: 13), .foregroundColor: tone == .muted ? WorkspaceType.muted : tone.color]))
+    button.attributedTitle = title
+    button.image = NSImage(systemSymbolName: open ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+    button.imagePosition = .imageLeading
+    button.imageHugsTitle = true
+    button.alignment = .left
+    button.contentTintColor = WorkspaceType.muted
+    button.setAccessibilityLabel((open ? "Hide " : "Show ") + name + note)
     button.setAccessibilityValue(open ? "Expanded" : "Collapsed")
-    button.toolTip = caption + detail + capacitySuffix + (right ? " (F2)" : " (F3)")
+    button.toolTip = name + note + key
   }
 
-  private func configureAutomationToggle(width: CGFloat) {
+  private static func count(_ number: Int, _ name: String) -> String {
+    "\(number) \(name)" + (number == 1 ? "" : "s")
+  }
+
+  private func configureToggle(_ button: Button, group: Drawer) {
+    let sides = group == .sides
+    let roots = sides ? rosterTree.sides : rosterTree.tasks
+    let swarms = roots.filter(\.swarm).count
+    let single = roots.count - swarms
+    var parts = [String]()
+    if single > 0 { parts.append(Self.count(single, sides ? "side agent" : "subagent")) }
+    if swarms > 0 { parts.append(Self.count(swarms, "swarm")) }
+    let running = link == .live ? roots.filter(\.running).count : 0
+    let troubles = link == .live ? roots.compactMap(\.shownIncident).filter(\.kind.needsOwner) : []
+    let waiting = (link == .live ? rosterMembers(roots).filter(\.needsApproval).count : 0) + troubles.filter(\.needsYou).count
+    let refused = roots.filter(\.refused).count
+    let stopped = troubles.filter { !$0.needsYou }
+    let failed = roots.filter { $0.failed && !$0.refused && $0.shownIncident?.kind.needsOwner != true }.count
+    let findings = sides ? roots.filter { hasNewFinding($0.id) }.count : 0
+    let capacity = group == .tasks ? delegationStatus?.label : nil
+    var (note, tone) = ("", StateTone.muted)
+    if waiting > 0 {
+      (note, tone) = (" · \(waiting) need" + (waiting == 1 ? "s" : "") + " you", .accent)
+    } else if stopped.count + failed + refused > 0 {
+      let causes = Set(stopped.map(\.short))
+      note = (causes.count > 1 ? " · \(stopped.count) stopped" : causes.map { " · " + $0 }.joined())
+        + (failed > 0 ? " · \(failed) failed" : "") + (refused > 0 ? " · \(refused) refused" : "")
+      tone = failed + refused > 0 ? .err : .warn
+    } else if findings > 0 {
+      (note, tone) = (" · " + Self.newFindingLabel.lowercased(), .accent)
+    } else if running > 0 {
+      note = " · \(running) running"
+    }
+    if openDrawer != group, let capacity { note += " · " + capacity }
+    // Without any there can still be a reason why none can start.
+    face(button, group, name: parts.isEmpty ? "Subagents" : parts.joined(separator: " · "), note: note, tone: tone, key: sides ? " (F2)" : " (F3)")
+    button.isEnabled = !roots.isEmpty || capacity != nil
+  }
+
+  private func configureAutomationToggle() {
     let rows = automationProjection?.rows ?? []
-    let count = rows.count
-    let open = openDrawer == .automations
-    let caption = "\(count) " + (count == 1 ? "automation" : "automations")
-    let alerts = rows.filter(\.activeAlert).count
-    let detail = alerts > 0 ? " · \(alerts) alert" + (alerts == 1 ? "" : "s") : ""
-    let font = NSFont.systemFont(ofSize: 13, weight: open ? .medium : .regular)
-    let space = width - 26
-    let title = NSMutableAttributedString(string: " " + caption, attributes: [
-      .font: font, .foregroundColor: open ? NSColor.labelColor : NSColor.secondaryLabelColor])
-    let suffix = NSAttributedString(string: detail, attributes: [
-      .font: NSFont.systemFont(ofSize: 13), .foregroundColor: alerts > 0 ? NSColor.systemRed : NSColor.secondaryLabelColor])
-    if title.size().width + suffix.size().width <= space { title.append(suffix) }
-    automationToggle.attributedTitle = title
-    automationToggle.image = NSImage(
-      systemSymbolName: open ? "chevron.down" : "chevron.right",
-      accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
-    automationToggle.imagePosition = .imageLeading
-    automationToggle.contentTintColor = open ? .labelColor : .secondaryLabelColor
-    automationToggle.isEnabled = count > 0
-    automationToggle.setAccessibilityLabel((open ? "Hide " : "Show ") + caption + detail)
-    automationToggle.setAccessibilityValue(open ? "Expanded" : "Collapsed")
-    automationToggle.toolTip = caption + detail + " (F4)"
+    let failed = rows.filter { $0.state == .failed }.count
+    let stale = rows.filter { $0.state == .stale }.count
+    face(automationToggle, .automations, name: Self.count(rows.count, "automation"),
+         note: (failed > 0 ? " · \(failed) failed" : "") + (stale > 0 ? " · \(stale) stale" : ""),
+         tone: failed > 0 ? .err : stale > 0 ? .warn : .muted, key: " (F4)")
+    automationToggle.isEnabled = !rows.isEmpty
   }
 
-  private func configureExperimentsToggle(width: CGFloat) {
-    let active = openDrawer == .experiments
-    let count = experimentsDrawer.trials.count
-    let labelText = count > 0 ? "Experiments (\(count))" : "Experiments"
-    experimentsToggle.isBordered = false
-    experimentsToggle.font = .systemFont(ofSize: 12.5, weight: .medium)
-    experimentsToggle.alignment = .right
-    experimentsToggle.title = (active ? "⌄ " : "‹ ") + labelText
-    experimentsToggle.setAccessibilityLabel("Experiments")
-    experimentsToggle.toolTip = labelText
-    experimentsToggle.isEnabled = width > 0
+  /// Stands the headings side by side and starts another line when the window is too narrow for all of them.
+  /// Returns the lines used; `top` places them, and without it they are only counted.
+  @discardableResult
+  private func flow(_ headings: [Button], left: CGFloat, width: CGFloat, top: CGFloat? = nil) -> CGFloat {
+    var (x, line) = (CGFloat(0), CGFloat(0))
+    for button in headings {
+      let span = min(width, ceil(button.attributedTitle.size().width) + 20)
+      if x > 0, x + span > width { (x, line) = (0, line + 1) }
+      if let top { button.frame = NSRect(x: left + x, y: top + line * 28, width: span, height: 28) }
+      x += span + 12
+    }
+    return headings.isEmpty ? 0 : line + 1
   }
 
   private func layoutTasks(width: CGFloat, center: CGFloat, height: CGFloat, visible: Bool) -> CGFloat {
     let hasAutomations = !(automationProjection?.rows.isEmpty ?? true)
-    let hasExperiments = researchState.isEnabled(.rhodes)
-    let hasBottomRow = hasAutomations || hasExperiments
-    let hasAgents = !nodes.isEmpty || delegationStatus != nil
-    let hidden = !visible || (!hasAgents && !hasBottomRow)
+    let hasExperiments = researchHostMode == .standaloneLite && researchState.isEnabled(.rhodes)
+    let hasTasks = !rosterTree.tasks.isEmpty || delegationStatus != nil
+    let hasAgents = hasTasks || !rosterTree.sides.isEmpty
+    let hidden = !visible || !(hasAgents || hasAutomations || hasExperiments)
     sideToggle.isHidden = hidden || rosterTree.sides.isEmpty
-    trayToggle.isHidden = hidden || !hasAgents
+    trayToggle.isHidden = hidden || !hasTasks
     automationToggle.isHidden = hidden || !hasAutomations
     experimentsToggle.isHidden = hidden || !hasExperiments
     let active = openDrawer
@@ -5586,94 +5794,50 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     experimentsDrawer.isHidden = !showingExperiments
     guard !hidden else { return 0 }
     let left = center - width / 2
-    let split = sideToggle.isHidden ? width : floor(width * 0.55)
     if hasAgents {
-      configureToggle(trayToggle, group: .tasks, width: split - 8)
-      configureToggle(sideToggle, group: .sides, width: width - split - 8)
+      configureToggle(trayToggle, group: .tasks)
+      configureToggle(sideToggle, group: .sides)
     }
-    let bottomSplit = floor(width * 0.5)
-    if hasAutomations { configureAutomationToggle(width: hasExperiments ? bottomSplit - 8 : width - 16) }
-    if hasExperiments { configureExperimentsToggle(width: hasAutomations ? width - bottomSplit - 8 : width - 16) }
-    var reveal: String?
+    if hasAutomations { configureAutomationToggle() }
+    if hasExperiments {
+      let trials = experimentsDrawer.trials.count
+      face(experimentsToggle, .experiments, name: "Experiments", note: trials > 0 ? " · \(trials)" : "", tone: .muted, key: "")
+    }
     if showingAgentTray && (taskWidth != width || lastRailVisibility != hasRail) {
-      let atEnd = tasks.frame.height - tray.contentView.bounds.maxY <= 2
-      if !right && rowOrder.isEmpty { reveal = (roots.last(where: \.running) ?? roots.last)?.id }
-      else if !right && atEnd && selectedPath.isEmpty && window.firstResponder !== tasks {
-        let previous = Set(rowOrder)
-        reveal = roots.last(where: { !previous.contains($0.id) })?.id
-      }
       reconcileRows(roots, width: width, right: right)
     }
     let maxListHeight: CGFloat = height < 540 ? 84 : 194
     let capacityHeight: CGFloat = showingCapacity ? 22 : 0
     let trayH: CGFloat = showingAgentTray ? min(tasks.frame.height, maxListHeight - capacityHeight) : 0
-    let agentsHeight = trayH + capacityHeight
-    func placeCapacity(above y: CGFloat) {
+    let shownHeight: CGFloat
+    if showingAutomations { shownHeight = automationDrawer.preferredHeight(maxHeight: maxListHeight) }
+    else if showingExperiments { shownHeight = experimentsDrawer.preferredHeight(maxHeight: maxListHeight) }
+    else { shownHeight = trayH + capacityHeight }
+    let headings = [trayToggle, sideToggle, automationToggle, experimentsToggle].filter { !$0.isHidden }
+    let lines = flow(headings, left: left + 8, width: width - 16)
+    let top = height - shownHeight - 14 - lines * 28
+    flow(headings, left: left + 8, width: width - 16, top: top)
+    let content = NSRect(x: left, y: height - 12 - shownHeight, width: width, height: shownHeight)
+    if showingAutomations {
+      automationDrawer.frame = content
+      automationDrawer.layoutSubtreeIfNeeded()
+    } else if showingExperiments {
+      experimentsDrawer.frame = content
+      experimentsDrawer.layoutSubtreeIfNeeded()
+    } else {
       if showingCapacity {
-        delegationNotice.frame = NSRect(x: left + 12, y: y - capacityHeight, width: max(0, width - 24),
-                                        height: capacityHeight)
+        delegationNotice.frame = NSRect(x: left + 12, y: content.minY, width: max(0, width - 24), height: capacityHeight)
       }
-    }
-    let autoH: CGFloat = showingAutomations ? automationDrawer.preferredHeight(maxHeight: maxListHeight) : 0
-    let expH: CGFloat = showingExperiments ? experimentsDrawer.preferredHeight(maxHeight: maxListHeight) : 0
-    if !hasBottomRow {
-      trayToggle.frame = NSRect(x: left + 8, y: height - agentsHeight - 42, width: split - 8, height: 28)
-      sideToggle.frame = NSRect(x: left + split, y: height - agentsHeight - 42,
-                                width: max(0, width - split - 8), height: 28)
-      tray.frame = NSRect(x: left, y: height - trayH - 12, width: width, height: trayH)
-      placeCapacity(above: tray.frame.minY)
-      if let reveal, let index = rowOrder.firstIndex(of: reveal) { tasks.scrollToVisible(rowBounds[index]) }
+      tray.frame = NSRect(x: left, y: content.maxY - trayH, width: width, height: trayH)
       let now = Date()
       for (clock, start) in clockLabels { clock.stringValue = Self.duration(max(0, Int(now.timeIntervalSince(start)))) }
-      return agentsHeight + 34
     }
-    let headerRowH: CGFloat = 28
-    func placeBottomHeaders(y rowY: CGFloat) {
-      if hasAutomations && hasExperiments {
-        automationToggle.frame = NSRect(x: left + 8, y: rowY, width: bottomSplit - 8, height: headerRowH)
-        experimentsToggle.frame = NSRect(x: left + bottomSplit, y: rowY, width: max(0, width - bottomSplit - 8), height: headerRowH)
-      } else if hasAutomations {
-        automationToggle.frame = NSRect(x: left + 8, y: rowY, width: width - 16, height: headerRowH)
-      } else if hasExperiments {
-        experimentsToggle.frame = NSRect(x: left + bottomSplit, y: rowY, width: max(0, width - bottomSplit - 8), height: headerRowH)
-      }
-    }
-    if showingAutomations || showingExperiments {
-      let drawerH = showingAutomations ? autoH : expH
-      let topY = height - drawerH - 12 - headerRowH - (hasAgents ? headerRowH : 0)
-      if hasAgents {
-        trayToggle.frame = NSRect(x: left + 8, y: topY, width: split - 8, height: headerRowH)
-        sideToggle.frame = NSRect(x: left + split, y: topY, width: max(0, width - split - 8), height: headerRowH)
-      }
-      let bottomHeaderY = hasAgents ? topY + headerRowH : topY
-      placeBottomHeaders(y: bottomHeaderY)
-      if showingAutomations {
-        automationDrawer.frame = NSRect(x: left, y: bottomHeaderY + headerRowH, width: width, height: autoH)
-        automationDrawer.layoutSubtreeIfNeeded()
-      } else {
-        experimentsDrawer.frame = NSRect(x: left, y: bottomHeaderY + headerRowH, width: width, height: expH)
-        experimentsDrawer.layoutSubtreeIfNeeded()
-      }
-      return height - topY - 8
-    }
-    let bottomRowY = height - headerRowH - 10
-    placeBottomHeaders(y: bottomRowY)
-    let trayBottom = bottomRowY - 4
-    let topY = trayBottom - agentsHeight - (hasAgents ? headerRowH + 2 : 0)
-    if hasAgents {
-      trayToggle.frame = NSRect(x: left + 8, y: topY, width: split - 8, height: headerRowH)
-      sideToggle.frame = NSRect(x: left + split, y: topY, width: max(0, width - split - 8), height: headerRowH)
-    }
-    tray.frame = NSRect(x: left, y: trayBottom - trayH, width: width, height: trayH)
-    placeCapacity(above: tray.frame.minY)
-    if let reveal, let index = rowOrder.firstIndex(of: reveal) { tasks.scrollToVisible(rowBounds[index]) }
-    let now = Date()
-    for (clock, start) in clockLabels { clock.stringValue = Self.duration(max(0, Int(now.timeIntervalSince(start)))) }
-    return height - topY - 8
+    return height - top - 8
   }
 
   private static func duration(_ seconds: Int) -> String {
-    seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+    if seconds < 60 { return "\(seconds)s" }
+    return seconds < 3600 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds / 3600)h \(seconds / 60 % 60)m"
   }
 
   /// Lays out tray rows by agent id: unchanged rows only move, changed rows restyle in place,
@@ -5696,32 +5860,31 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         centers.append(y + 16)
         rowOrder.append(node.id)
         let children = rosterTree.children[node.id] ?? []
-        placeAgentRow(node, children: children.count, width: width, y: y, depth: depth, right: right)
+        placeAgentRow(node, children: children.count, width: width, y: y, depth: depth)
         y += 32
         let expanded = selectedPath.contains(node.id)
-        let shape = ["\(width)", "\(depth)", "\(right)"]
+        let shape = ["\(width)", "\(depth)"]
         if selectedPath.last == node.id && !node.swarm {
           let fields = settingsFields(node)
           let top = y
           y += placeExtra("settings." + node.id, spec: shape + fields.flatMap { [$0.0, $0.1] }, y: top) {
-            addAgentSettings(fields, width: width, y: top, depth: depth, right: right)
+            addAgentSettings(fields, width: width, y: top, depth: depth)
           }
         }
         if expanded && children.isEmpty {
-          let title = readoutTitle(node)
+          let open = besideCore(node)
           let summary = readoutSummary(node)
           let top = y
-          y += placeExtra("readout." + node.id, spec: shape + [title, summary, node.name, node.canMessage ? "1" : "0"], y: top) {
-            addReadout(node, title: title, summary: summary, width: width, y: top, depth: depth, right: right)
-            return 44
+          y += placeExtra("readout." + node.id, spec: shape + ["\(open)", summary, node.name], y: top) {
+            addReadout(node, opens: !open, summary: summary, width: width, y: top, depth: depth)
+            return open && summary.isEmpty ? 0 : 44
           }
         }
         rowBounds.append(NSRect(x: 0, y: start, width: 1, height: y - start))
         if expanded && !children.isEmpty { add(children, depth: depth + 1) }
       }
-      if let top = centers.first, let last = centers.last {
-        let inset = 15 + CGFloat(min(depth, 4)) * 24
-        tasks.branch(x: right ? width - inset : inset, top: top - 16, last: last, rows: centers, right: right)
+      if depth > 0, let top = centers.first, let last = centers.last {
+        tasks.branch(x: 15 + CGFloat(min(depth, 4) - 1) * 24, top: top - 16, last: last, rows: centers)
       }
     }
     add(roots, depth: 0)
@@ -5763,7 +5926,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   /// Whether a tray row is drawn as selected: highlighted by keyboard, inspected, expanded or open beside Core.
   private func traySelected(_ id: String) -> Bool {
-    highlighted == id || inspecting == id || selectedPath.contains(id) || sideID == id
+    highlighted == id || selectedPath.contains(id) || sideID == id
   }
 
   /// Restyles tray rows for a new keyboard highlight without rebuilding rows or laying out the window.
@@ -5778,7 +5941,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func rawAgentSummary(_ node: Agent) -> String {
     guard node.side else { return node.summary }
     if hasNewFinding(node.id), let finding = conversations[node.id]?.last(where: { $0.role == .agent }) {
-      return finding.text
+      return finding.brief ?? finding.text
     }
     let summary = node.summary
     if node.running && !summary.isEmpty { return summary }
@@ -5786,7 +5949,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     if node.running || (node.status == "Ready" && (summary.isEmpty || summary == "quiet check")) {
       let role: Message.Role = node.running ? .user : .agent
       if let entry = conversations[node.id]?.last(where: { $0.role == role }) {
-        return entry.text
+        return entry.brief ?? entry.text
       }
     }
     return summary == "quiet check" ? "" : summary
@@ -5806,16 +5969,19 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return fields
   }
 
-  private func addAgentSettings(_ fields: [(String, String)], width: CGFloat, y: CGFloat, depth: Int, right: Bool) -> CGFloat {
-    let indent = CGFloat(min(depth, 4)) * 24
-    let start = right ? 17 + min(indent, 34) : 45 + indent
-    let end = width - (right ? 42 + indent : 14)
+  /// Where the words of an agent row start, and where its columns end.
+  private static func rowEdges(depth: Int, width: CGFloat) -> (start: CGFloat, end: CGFloat) {
+    (8 + CGFloat(min(depth, 4)) * 24, width - 8)
+  }
+
+  private func addAgentSettings(_ fields: [(String, String)], width: CGFloat, y: CGFloat, depth: Int) -> CGFloat {
+    let (start, end) = Self.rowEdges(depth: depth, width: width)
     var x = start
     var top = y + 4
     for (name, value) in fields {
       let field = label("")
       let text = NSMutableAttributedString(string: name + "  ", attributes: [
-        .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor,
+        .font: NSFont.systemFont(ofSize: 12), .foregroundColor: WorkspaceType.muted,
       ])
       text.append(NSAttributedString(string: value, attributes: [
         .font: NSFont.systemFont(ofSize: 12, weight: .regular), .foregroundColor: WorkspaceType.sidebar,
@@ -5837,10 +6003,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return top + 20 - y
   }
 
-  private func readoutTitle(_ node: Agent) -> String {
-    let chatTitle = sideID == node.id && hasRail ? "Close session" : "Open session"
-    return node.canMessage ? chatTitle : inspecting == node.id ? "Back to Core" : "View task"
-  }
+  /// The session of this agent is open beside the conversation. It closes there, at its own head.
+  private func besideCore(_ node: Agent) -> Bool { sideID == node.id && hasRail }
 
   private func readoutSummary(_ node: Agent) -> String {
     let baseSummary = agentSummary(node)
@@ -5848,59 +6012,57 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return [provenanceText, baseSummary].filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
-  private func addReadout(_ node: Agent, title: String, summary: String, width: CGFloat, y: CGFloat, depth: Int,
-                          right: Bool) {
-    let inset = CGFloat(min(depth, 4)) * 24
-    let start = right ? 17 + min(inset, 34) : 45 + inset
-    let end = width - (right ? 42 + inset : 14)
-    let action = Button(title) { [weak self] in self?.openAgent(node) }
-    action.isBordered = false
-    action.font = .systemFont(ofSize: 12.5, weight: .medium)
+  private func addReadout(_ node: Agent, opens: Bool, summary: String, width: CGFloat, y: CGFloat, depth: Int) {
+    let (start, end) = Self.rowEdges(depth: depth, width: width)
+    let title = "Open session"
+    let action = Button(title) { [weak self] in self?.followAssignment(node.id) }
+    action.controlSize = .small
+    action.font = .systemFont(ofSize: 11, weight: .medium)
     let actionName = title + " · " + node.name
     action.setAccessibilityTitle(actionName)
     action.setAccessibilityLabel(actionName)
     action.setAccessibilityIdentifier("agent.readout." + node.id)
-    let actionWidth = max(90, ceil(action.intrinsicContentSize.width) + 10)
-    action.frame = NSRect(x: end - actionWidth, y: y + 3, width: actionWidth, height: 28)
+    let actionWidth = ceil(action.intrinsicContentSize.width) + 8
+    action.frame = NSRect(x: end - actionWidth, y: y + 4, width: actionWidth, height: 24)
     action.identifier = Self.trayExtra
-    tasks.addSubview(action)
+    if opens { tasks.addSubview(action) }
     guard !summary.isEmpty else { return }
     let detail = NSTextField(wrappingLabelWithString: summary)
     detail.maximumNumberOfLines = 2
     detail.font = .systemFont(ofSize: 13)
-    detail.textColor = .secondaryLabelColor
+    detail.textColor = WorkspaceType.sidebar
     detail.lineBreakMode = .byWordWrapping
     detail.cell?.truncatesLastVisibleLine = true
-    detail.frame = NSRect(x: start, y: y + 3, width: max(0, end - start - actionWidth - 8), height: 36)
+    detail.frame = NSRect(x: start, y: y + 3, width: max(0, end - start - (opens ? actionWidth + 8 : 0)), height: 36)
     detail.identifier = Self.trayExtra
     tasks.addSubview(detail)
   }
 
-  private func agentRowSpec(_ node: Agent, children: Int, width: CGFloat, depth: Int, right: Bool) -> TrayRowSpec {
-    let indent = CGFloat(min(depth, 4)) * 24
+  /// What the app may say about NODE now: while the session is away, a state that can still change is only the last report.
+  private func shownState(_ node: Agent) -> AgentState {
+    link == .live || node.settled ? node.state : .off(link.word)
+  }
+
+  private func agentRowSpec(_ node: Agent, children: Int, width: CGFloat, depth: Int) -> TrayRowSpec {
     let expanded = selectedPath.contains(node.id)
     let suffix = children == 0 ? "" : " (+\(children)) " + (expanded ? "⌄" : "›")
     let name = node.name + suffix
-    let newFinding = !offline && node.side && hasNewFinding(node.id)
-    let status = offline ? "Offline" : newFinding ? Self.newFindingLabel : node.stateLabel
-    let baseSummary = agentSummary(node)
-    let provenanceText = node.side ? node.provenanceLabels().joined(separator: " · ") : ""
-    let summary = [provenanceText, baseSummary].filter { !$0.isEmpty }.joined(separator: " · ")
-    let detail = [name, status, summary].filter { !$0.isEmpty }.joined(separator: " · ")
-    let inset = right ? min(indent, 34) : indent
-    let span = width - 46 - inset - (right ? indent : 0)
-    let mark = offline ? "◇" : node.running ? "◆" : node.failed ? "×" : node.finished ? "✓" : "◇"
-    let tone: TrayRowSpec.Tone = !offline && node.running ? .running : !offline && node.failed ? .failed
-      : newFinding ? .finding : .plain
-    let showsClock = !offline && span > 285 && (node.elapsed != nil || (node.running && node.started != nil))
-    return TrayRowSpec(name: name, status: status, detail: detail, caption: expanded && children == 0 ? "" : summary,
-                       mark: mark, tone: tone, x: (right ? 9 : 37) + inset, span: span,
-                       elapsed: node.elapsed, started: node.started, showsClock: showsClock)
+    let newFinding = link == .live && node.side && hasNewFinding(node.id)
+    // A closed swarm speaks for its members, so a member that waits is never out of sight.
+    let waits = !expanded && AgentRoster.waits(node, rosterTree.children)
+    let state = link != .live ? shownState(node) : waits ? .needsYou : newFinding ? .finding : node.state
+    let summary = agentSummary(node)
+    let detail = [name, state.word, summary].filter { !$0.isEmpty }.joined(separator: " · ")
+    let inset = CGFloat(min(depth, 4)) * 24
+    let span = width - inset
+    let showsClock = (link == .live || node.settled) && span > 285 && (node.elapsed != nil || (node.running && node.started != nil))
+    return TrayRowSpec(name: name, state: state, detail: detail, caption: expanded && children == 0 ? "" : summary,
+                       x: inset, span: span, elapsed: node.elapsed, started: node.started, showsClock: showsClock)
   }
 
   /// Places one tray row. An existing row for the agent is moved and restyled in place; a new row is created once.
-  private func placeAgentRow(_ node: Agent, children: Int, width: CGFloat, y: CGFloat, depth: Int, right: Bool) {
-    let spec = agentRowSpec(node, children: children, width: width, depth: depth, right: right)
+  private func placeAgentRow(_ node: Agent, children: Int, width: CGFloat, y: CGFloat, depth: Int) {
+    let spec = agentRowSpec(node, children: children, width: width, depth: depth)
     let frame = NSRect(x: spec.x, y: y, width: spec.span, height: 32)
     let selected = traySelected(node.id)
     if let entry = trayRows[node.id] {
@@ -5928,39 +6090,28 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   /// Adds the state mark, the clock and the summary to an agent row; returns the clock when it ticks.
   private func decorateAgentRow(_ row: WorkspaceRow, spec: TrayRowSpec) -> NSTextField? {
-    let state = label(spec.mark + "  " + spec.status, secondary: true)
+    let state = StateBadge(spec.state)
     state.identifier = WorkspaceRow.agentDecoration
-    state.font = .systemFont(ofSize: 12.5)
-    switch spec.tone {
-    case .running:
-      state.textColor = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemMint :
-          NSColor(srgbRed: 0.06, green: 0.47, blue: 0.39, alpha: 1)
-      }
-    case .failed: state.textColor = .systemRed
-    case .finding: state.textColor = .controlAccentColor
-    case .plain: break
-    }
-    let span = spec.span
-    let stateWidth = min(max(83, ceil(state.intrinsicContentSize.width) + 9), min(146, span * 0.46))
-    state.lineBreakMode = .byTruncatingTail
-    state.frame = NSRect(x: span - stateWidth - 5, y: 8, width: stateWidth, height: 18)
+    let column = min(StateBadge.column, spec.span * 0.4)
+    state.frame = NSRect(x: spec.span - column, y: 0, width: column, height: row.bounds.height)
+    state.standAtEnd(on: row.baseline)
     row.addSubview(state)
-    var end = state.frame.minX - 10
+    var end = state.frame.minX - 12
     var ticking: NSTextField?
     if spec.showsClock {
       let clock = label("", secondary: true)
       clock.identifier = WorkspaceRow.agentDecoration
-      clock.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+      clock.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
       clock.alignment = .right
-      clock.frame = NSRect(x: end - 65, y: 8, width: 65, height: 18)
+      clock.stringValue = "0"
+      clock.stand(on: row.baseline, x: end - 60, width: 60)
       if let ms = spec.elapsed { clock.stringValue = Self.duration(ms / 1000) }
       else if let start = spec.started {
         clockLabels.append((clock, start))
         ticking = clock
       }
       row.addSubview(clock)
-      end = clock.frame.minX - 8
+      end = clock.frame.minX - 12
     }
     row.setAgentCaption(summary: spec.caption, available: end)
     return ticking
@@ -5996,11 +6147,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
         card.layer?.borderWidth = 1
         card.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         card.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
-        let mark = job.stopping ? "⏸" : "◆"
-        let parts = [job.title, job.statusLabel, job.detail].filter { !$0.isEmpty }
+        let mark = link != .live ? "◇" : job.stopping ? "⏸" : "◆"
+        let parts = [job.title, link == .live ? job.statusLabel : link.word, job.detail].filter { !$0.isEmpty }
         let line = label(mark + "  " + parts.joined(separator: " · "))
-        line.font = .systemFont(ofSize: 12.5, weight: .medium)
-        line.textColor = job.stopping ? .secondaryLabelColor : WorkspaceType.sidebar
+        line.font = .systemFont(ofSize: 12, weight: .medium)
+        line.textColor = job.stopping || link != .live ? WorkspaceType.muted : WorkspaceType.sidebar
         line.lineBreakMode = .byTruncatingTail
         line.setAccessibilityLabel(parts.joined(separator: " · "))
         let stopReserved: CGFloat = job.canStop ? 72 : 12
@@ -6028,7 +6179,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       }
       if overflow > 0 {
         let more = label("+\(overflow) more", secondary: true)
-        more.font = .systemFont(ofSize: 11.5)
+        more.font = .systemFont(ofSize: 11)
         more.frame = NSRect(x: 10, y: rowY, width: max(0, width - 20), height: 16)
         localJobsBar.addSubview(more)
       }
@@ -6036,35 +6187,62 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     return totalHeight
   }
 
+  /// The room the approval card takes between the conversation and the composer.
+  private var approvalReserve: CGFloat = 0
+
   /// Composer neighbours whose visibility follows the draft text or live turn state; frames hang off `composer`.
   private func placeComposerActions() {
     let composerHome = !stage.isHidden
     restore.isHidden = !composerHome || !input.stringValue.isEmpty || approval != nil || coreTurn != nil
-      || inspecting != nil || displayedWorker != nil || entries.last?.role != .activity
-      || !["Failed", "Cancelled", "Canceled", "Input not delivered", "Usage limit reached", "Sign in required"].contains(entries.last?.text ?? "")
-    restore.frame = NSRect(x: composer.frame.minX, y: composer.frame.minY - 33, width: 155, height: 30)
+      || displayedWorker != nil || entries.last?.end == nil
     queueStatus.isHidden = !composerHome || toManager || queueStatus.stringValue.isEmpty || approval != nil
     queueStatus.frame = NSRect(x: composer.frame.minX + 5, y: composer.frame.minY - 25, width: 96, height: 20)
-    interrupt.isHidden = !composerHome || coreTurn == nil || toManager
+    interrupt.isHidden = !composerHome || toManager || coreTurn == nil
     steer.isHidden = interrupt.isHidden || !canSteerCurrentTurn || input.stringValue.isEmpty
     steeringStatus.isHidden = !composerHome || toManager || approval != nil || steeringStatus.stringValue.isEmpty
-    steeringStatus.frame = NSRect(x: composer.frame.minX + 103, y: composer.frame.minY - 25,
-      width: max(0, composer.frame.width - (steer.isHidden ? 150 : 275)), height: 20)
-    review.isHidden = !composerHome || approval == nil
+    resumeProvider.isHidden = !composerHome || pausedProvider == nil || approval != nil || displayedWorker != nil
+      || !restore.isHidden
+    sendAgain.isHidden = !composerHome || toManager || unanswered == nil || !input.stringValue.isEmpty || approval != nil
+      || coreTurn != nil || displayedWorker != nil || !resumeProvider.isHidden
+    let resumeX: CGFloat = queueStatus.isHidden ? 0 : 103
+    signIn.isHidden = !composerHome || toManager || approval != nil || coreTurn != nil || displayedWorker != nil
+      || !resumeProvider.isHidden || !sendAgain.isHidden
+      || !(authCoordinator.isSigningIn || entries.last?.text == Message.signInRequired && entries.last?.role == .activity)
+    let resumeRoom: CGFloat = !resumeProvider.isHidden ? 84 : !sendAgain.isHidden ? 104 : signIn.isHidden ? 0 : 124
+    resumeProvider.frame = NSRect(x: composer.frame.minX + resumeX, y: composer.frame.minY - 28, width: 76, height: 24)
+    sendAgain.frame = NSRect(origin: resumeProvider.frame.origin, size: NSSize(width: 96, height: 24))
+    signIn.frame = NSRect(origin: resumeProvider.frame.origin, size: NSSize(width: 116, height: 24))
+    if !offline && !isUnconnected {
+      // The answer to a press stands in the middle of the same line.
+      let side = resumeRoom == 0 ? 0 : resumeX + resumeRoom
+      notice.frame.origin.x = composer.frame.minX + side
+      notice.frame.size.width = max(0, composer.frame.width - 2 * side)
+    }
+    steeringStatus.frame = NSRect(x: composer.frame.minX + 103 + resumeRoom, y: composer.frame.minY - 25,
+      width: max(0, composer.frame.width - (steer.isHidden ? 150 : 275) - resumeRoom), height: 20)
     let replacingSend = !interrupt.isHidden && input.stringValue.isEmpty
     submit.isHidden = replacingSend
     interrupt.frame = replacingSend ? submit.frame.offsetBy(dx: composer.frame.minX, dy: composer.frame.minY)
-      : NSRect(x: composer.frame.maxX - 36, y: composer.frame.minY - 32, width: 32, height: 30)
+      : NSRect(x: composer.frame.maxX - 36, y: composer.frame.minY - approvalReserve - 32, width: 32, height: 30)
     steer.frame = interrupt.frame.offsetBy(dx: -116, dy: 0)
     steer.frame.size.width = 116
-    review.frame = NSRect(x: composer.frame.minX, y: composer.frame.minY - 32, width: 145, height: 30)
-    approvalSummary.isHidden = review.isHidden || approvalSummary.stringValue.isEmpty
-    approvalSummary.lineBreakMode = .byTruncatingMiddle
-    approvalSummary.frame = NSRect(x: composer.frame.minX + 153, y: composer.frame.minY - 26,
-      width: max(0, composer.frame.width - 200), height: 20)
   }
 
+  /// A layer keeps the color it was given, so colors are read under the window's own appearance: an
+  /// update from the runtime arrives outside any AppKit pass.
   private func arrange() {
+    window.effectiveAppearance.performAsCurrentDrawingAppearance { arrangeViews() }
+  }
+
+  /// The account and the usage ring at the foot of this view's own sidebar. In the one window its shell places them.
+  private func placeAccount(height: CGFloat) {
+    guard usage.superview === root else { return }
+    for view in [settingsRow, usage] { view.isHidden = !hasSidebar }
+    settingsRow.frame = NSRect(x: 10, y: height - 48, width: sidebarWidth - 135, height: 33)
+    usage.frame = NSRect(x: sidebarWidth - 119, y: height - 48, width: 34, height: 33)
+  }
+
+  private func arrangeViews() {
     guard root.bounds.width > 0, root.bounds.height > 0 else { return }
     defer { arrangedChat = chatArrangeKey }
     if menu.frame.width != sidebarWidth { buildMenu() }
@@ -6077,7 +6255,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     for view in [agents, railLine, agentTitle] { view.isHidden = !hasRail }
     railLine.frame = NSRect(x: width, y: 0, width: 1, height: height)
     agentTitle.frame = NSRect(x: width + 20, y: 15, width: 170, height: 20)
-    for v in [sidebarBack, brand, findButton, settingsRow, usage] { v.isHidden = !hasSidebar }
+    for v in [sidebarBack, brand, findButton] { v.isHidden = !hasSidebar }
+    placeAccount(height: height)
     let findLabel = searching ? "Close search" : "Search threads"
     findButton.symbol(searching ? "xmark" : "magnifyingglass", help: findLabel, size: 14)
     findButton.setAccessibilityLabel(findLabel)
@@ -6085,27 +6264,31 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     search.isHidden = !hasSidebar || !searching
     sidebarBack.frame = NSRect(x: 0, y: 0, width: sidebarWidth, height: height)
     search.frame = NSRect(x: 16, y: 94, width: sidebarWidth - 32, height: 26)
-    settingsRow.frame = NSRect(x: 10, y: height - 48, width: sidebarWidth - 135, height: 33)
-    usage.frame = NSRect(x: sidebarWidth - 119, y: height - 48, width: 34, height: 33)
     let menuTop: CGFloat = searching ? 128 : 90
     sidebar.frame = NSRect(x: 0, y: menuTop, width: sidebarWidth, height: max(0, height - menuTop - 56))
     splitLine.isHidden = !hasSidebar
     splitLine.frame = NSRect(x: x - 1, y: 0, width: 1, height: height)
     bar.frame = NSRect(x: x, y: 0, width: max(0, usableWidth), height: y)
+    let covered = panelCovers
+    for v in [bar, header, hide, railToggle, voice] as [NSView] { v.isHidden = covered }
+    toggle.isHidden = unifiedHosted || covered
     toggle.frame = NSRect(x: 88, y: 6, width: 32, height: 32)
-    let start = hasSidebar ? x + 16 : 128
+    let start = hasSidebar ? x + 16 : (unifiedHosted ? 16 : 128)
     header.frame = NSRect(x: start, y: 14, width: max(0, width - start - 190), height: 18)
-    let tools = hasSidebar ? [hide, railToggle, layout, stop] : [hide, railToggle, voice, layout, stop]
+    panelsButton.isHidden = hasSidebar || covered || chips.isEmpty
+    let panelsRoom: CGFloat = panelsButton.isHidden ? 0 : 35
+    let tools = (hasSidebar ? [hide, railToggle] : [hide, railToggle, voice])
+      + (panelsButton.isHidden ? [] : [panelsButton]) + [layout, stop]
     for (i, button) in tools.enumerated() {
       button.frame = NSRect(x: width - 44 - CGFloat(i) * 35, y: 6, width: 32, height: 32)
     }
     voice.title = hasSidebar ? Self.voiceLabel : ""
     voice.imagePosition = hasSidebar ? .imageLeading : .imageOnly
     if hasSidebar {
-      voice.frame = NSRect(x: sidebarWidth - 82, y: height - 48, width: 72, height: 33)
+      voice.frame = NSRect(x: sidebarWidth - 82, y: height - 49, width: 72, height: 33)
     }
-    let hasCode = code.running && showCode && (embedded == nil || (canSplit && showBoth))
-    let hasPanel = embedded != nil
+    let hasCode = !covered && code.running && showCode && (embedded == nil || (canSplit && showBoth))
+    let hasPanel = !covered && embedded != nil
     let paired = hasPanel && canSplit && showBoth && (current != nil || hasCode)
     let border = x + min(max(360, floor(usableWidth * split)), usableWidth - 340)
     layout.isHidden = !hasPanel || !canSplit || (current == nil && !code.running)
@@ -6113,17 +6296,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     layout.setAccessibilityLabel(layout.toolTip)
     stop.isHidden = !hasCode
     if layout.isHidden { stop.frame = layout.frame }
-    stage.isHidden = hasCode || (hasPanel && !paired)
+    stage.isHidden = covered || hasCode || (hasPanel && !paired)
     stage.frame = NSRect(x: x, y: y, width: max(0, paired ? border - x : usableWidth), height: max(0, height - y))
     let home = !stage.isHidden
-    terminal.isHidden = current == nil
+    terminal.isHidden = current == nil || covered
     terminal.frame = NSRect(x: width - 148, y: 6, width: 32, height: 32)
     let terminalMode = home && !hasPanel
     terminal.symbol(terminalMode ? "terminal" : "bubble.left", help: terminalMode ? "Terminal" : "Conversation", size: 14)
     if !home || hasPanel { terminal.frame.origin.x = width - (layout.isHidden ? 183 : 218) }
     terminal.setAccessibilityLabel(terminalMode ? "Terminal" : "Conversation")
-    if hasSidebar { terminal.frame.origin.x += 35 }
-    let shortcutEnd = terminal.isHidden ? width - (hasSidebar ? 79 : 114) : terminal.frame.minX
+    terminal.frame.origin.x += (hasSidebar ? 35 : 0) - panelsRoom
+    let shortcutEnd = terminal.isHidden ? width - (hasSidebar ? 79 : 114) - panelsRoom : terminal.frame.minX
     managerShortcut.isHidden = toManager || hasRail || !home || hasPanel || shortcutEnd - start < 195
     managerShortcut.frame = NSRect(x: shortcutEnd - 82, y: 7, width: 79, height: 31)
     header.frame.size.width = max(0, (managerShortcut.isHidden ? terminal.frame.minX : managerShortcut.frame.minX) - start - 8)
@@ -6144,12 +6327,18 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let localJobsH = layoutLocalJobs(width: cw, visible: home)
     let localJobsReserve: CGFloat = localJobsH > 0 ? localJobsH + 8 : 0
     let bottom = height - trayUsed
-    let chatHeight = max(1, bottom - y - 151 - extra - localJobsReserve)
+    approvalCard.isHidden = !home || approval == nil
+    // The request takes what it needs while some of the conversation still shows, and scrolls after that.
+    let approvalRoom = bottom - y - 151 - extra - localJobsReserve - 8 - 64
+    approvalReserve = approvalCard.isHidden ? 0 : approvalCard.height(width: cw, room: approvalRoom) + 8
+    let chatHeight = max(1, bottom - y - 151 - extra - localJobsReserve - approvalReserve)
     // A list changing height should not pull the latest reply below the fold.
     // Leave an older reading position or a newly arriving turn to layoutMessages.
     let anchorLatest = scroll.frame.height != chatHeight && scroll.frame.width == stage.bounds.width
       && displayedWidth == scroll.contentSize.width && atLatest
     scroll.frame = NSRect(x: 0, y: 0, width: stage.bounds.width, height: chatHeight)
+    conversationHead.frame = NSRect(x: 0, y: 0, width: stage.bounds.width, height: ConversationEdge.height)
+    conversationFoot.frame = conversationHead.frame.offsetBy(dx: 0, dy: max(0, chatHeight - ConversationEdge.height))
     if home && !empty {
       layoutMessages()
       if anchorLatest { scrollToLatest() }
@@ -6165,14 +6354,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     let welcome = empty && current == nil && !sending && localJobsH == 0 && height >= 525
     let composerY = welcome ? floor(height * 0.46) - extra / 2 : bottom - 117 - extra
     if welcome {
-      project.frame.origin.y = composerY - y - 70
-      line.frame.origin.y = composerY - y - 31
+      // The notice has its own line between these two and the field.
+      project.frame.origin.y = composerY - y - 83
+      line.frame.origin.y = composerY - y - 44
     }
     let moved = landing != welcome
     landing = welcome
     composer.frame = NSRect(x: x + cx - cw/2, y: composerY, width: cw, height: 101 + extra)
+    let above = composer.frame.minY - approvalReserve
+    approvalCard.frame = NSRect(x: composer.frame.minX, y: above, width: cw, height: max(0, approvalReserve - 8))
     if localJobsH > 0 {
-      localJobsBar.frame = NSRect(x: composer.frame.minX, y: composer.frame.minY - 36 - localJobsH,
+      localJobsBar.frame = NSRect(x: composer.frame.minX, y: above - 36 - localJobsH,
                                   width: cw, height: localJobsH)
     }
     if moved {
@@ -6180,13 +6372,16 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       if welcome { appear(project) }
     }
     resumeSession.isHidden = !home || !offline
-    let gap: CGFloat = offline ? 108 : 0
-    notice.alignment = offline ? .right : .center
-    let messageWidth = offline ? min(cw - gap, (cw + notice.intrinsicContentSize.width - gap) / 2) : cw
-    notice.frame = NSRect(x: composer.frame.minX, y: composer.frame.minY - 24, width: messageWidth, height: 20)
-    resumeSession.frame = NSRect(x: notice.frame.maxX + 6, y: notice.frame.minY, width: 100, height: 20)
+    reconnect.isHidden = !home || offline || !isUnconnected
+    let hasAction = offline || isUnconnected
+    let gap: CGFloat = hasAction ? 108 : 0
+    notice.alignment = hasAction ? .right : .center
+    let messageWidth = hasAction ? min(cw - gap, (cw + notice.intrinsicContentSize.width - gap) / 2) : cw
+    notice.frame = NSRect(x: composer.frame.minX, y: above - 24, width: messageWidth, height: 20)
+    resumeSession.frame = NSRect(x: notice.frame.maxX + 6, y: notice.frame.minY - 4, width: 100, height: 24)
+    reconnect.frame = NSRect(x: notice.frame.maxX + 6, y: notice.frame.minY - 4, width: 80, height: 24)
     composer.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-    composer.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.105).cgColor
+    composer.layer?.borderColor = WorkspaceType.edge.cgColor
     input.frame = NSRect(x: 16, y: 17, width: max(0, cw - 32), height: 37 + extra)
     pendingHint.isHidden = !input.isHidden
     pendingHint.stringValue = input.placeholderString ?? ""
@@ -6198,10 +6393,17 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     // No permission label until the runtime reports the mode: the shield alone, never a blank label.
     access.isHidden = access.stringValue.isEmpty || cw < 170 + policyWidth + modelWidth
     access.frame = NSRect(x: 62, y: 64 + extra, width: policyWidth, height: 18)
-    permissionButton.frame = NSRect(x: 39, y: 55 + extra, width: access.isHidden ? 23 : 24 + policyWidth, height: 34)
-    let left: CGFloat = access.isHidden ? 62 : 66 + policyWidth
-    let span = max(0, min(modelWidth, cw - 92 - left))
+    permissionButton.frame = NSRect(x: 38, y: 55 + extra, width: 25 + (access.isHidden ? 0 : policyWidth), height: 34)
+    let left: CGFloat = access.isHidden ? 66 : 74 + policyWidth
+    composerChip?.isHidden = current == nil || toManager
+    let chipFloor: CGFloat = composerChip?.isHidden == false ? 32 : 0
+    let span = max(0, min(modelWidth, cw - 92 - left - chipFloor))
     modelLabel.frame = NSRect(x: cw - 92 - span, y: 55 + extra, width: span, height: 34)
+    if let chip = composerChip {
+      let room = max(0, modelLabel.frame.minX - left - 8)
+      chip.iconOnly = room < chip.wordsWidth + 40
+      chip.frame = NSRect(x: left, y: 55 + extra, width: min(room, chip.iconOnly ? 28 : chip.wordsWidth), height: 34)
+    }
     microphone.frame = NSRect(x: cw - 86, y: 55 + extra, width: 36, height: 34)
     submit.frame = NSRect(x: cw - 48, y: 52 + extra, width: 40, height: 40)
     agents.frame = NSRect(x: width, y: y, width: railWidth, height: height - y)
@@ -6233,7 +6435,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       portalsPanel.layoutSubtreeIfNeeded()
     }
     if !chatting && playbookPanel.isShown { playbookPanel.close() }
-    for v in [history, sideRule, sideBox, back, stateScroll, stateToggle, switchAgent, playbookButton, stopAgent, agentSettings] as [NSView] {
+    for v in [history, sideRule, sideStatus, sideBox, back, stateScroll, stateToggle, stateReason, recoverAgent, switchAgent, playbookButton, stopAgent, agentSettings] as [NSView] {
       v.isHidden = !chatting
     }
     if chatting {
@@ -6246,10 +6448,18 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       arrangedDrafts.sideWidth = draftWidth
       arrangedDrafts.side = Self.draftHeight(sideInput, width: draftWidth)
       let growth = min(96, max(0, arrangedDrafts.side - 36), max(0, height - historyY - 240))
+      sideBox.isHidden = !hasSideField
+      let note = sideNote
+      sideStatus.isHidden = note.words.isEmpty
+      sideStatus.stringValue = note.words
+      sideStatus.textColor = note.tone.color
+      sideStatus.toolTip = note.words
+      let floor = sideBox.isHidden ? height - 16 : height - 123 - growth
+      sideStatus.frame = NSRect(x: width + 20, y: floor - 22, width: railWidth - 40, height: 17)
       history.frame = NSRect(x: width + 13, y: historyY, width: railWidth - 26,
-                             height: max(1, height - historyY - 135 - growth))
+                             height: max(1, floor - (note.words.isEmpty ? 12 : 34) - historyY))
       sideBox.frame = NSRect(x: width + 14, y: height - 123 - growth, width: railWidth - 28, height: 101 + growth)
-      sideBox.layer?.borderColor = NSColor.separatorColor.cgColor
+      sideBox.layer?.borderColor = WorkspaceType.edge.cgColor
       sideInput.frame = NSRect(x: 12, y: 17, width: draftWidth, height: 37 + growth)
       sideSend.frame = NSRect(x: sideBox.bounds.width - 39, y: 56 + growth, width: 32, height: 32)
       sideMic.frame = NSRect(x: sideBox.bounds.width - 73, y: 56 + growth, width: 32, height: 32)
@@ -6290,12 +6500,26 @@ extension Desktop: NSSearchFieldDelegate {
       if toManager { onManagerDraftChange() }
     }
     updateComposer()
+    if notification.object as? NSControl === sideInput { sideWordsChanged() }
     // A keystroke lays out the window only when a composer gains or loses a line.
     if draftHeightChanged(notification.object as? NSTextField) { arrange() } else { placeComposerActions() }
   }
 
+  /// Words that changed are not the ones that were refused.
+  private func sideWordsChanged() {
+    if let sidePanel { outbox.say(nil, in: sidePanel) }
+    if sideNote.words != sideStatus.stringValue { arrange() }
+  }
+
+  /// The field of an agent that takes no more messages goes once it is empty and left.
+  func controlTextDidEndEditing(_ notification: Notification) {
+    guard notification.object as? NSControl === sideInput, openNode?.route?.refusal != nil else { return }
+    DispatchQueue.main.async { [weak self] in self?.arrange() }
+  }
+
   func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
     guard control === input || control === sideInput, !textView.hasMarkedText() else { return false }
+    if command == #selector(NSResponder.cancelOperation(_:)), control === sideInput { leavePanel(); return true }
     guard command == #selector(NSResponder.insertNewline(_:)) ||
       command == #selector(NSResponder.insertLineBreak(_:)) else { return false }
     if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
@@ -6352,7 +6576,7 @@ private final class AgentPlaybook: NSViewController {
       picker.target = self
       picker.action = #selector(selectRevision)
       picker.isHidden = true
-      picker.font = WorkspaceType.reading(12.5)
+      picker.font = WorkspaceType.reading(12)
     }
     scroll.frame = NSRect(x: 14, y: 80, width: 390, height: 307)
     scroll.hasVerticalScroller = true

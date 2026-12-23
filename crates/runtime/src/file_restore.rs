@@ -8,6 +8,7 @@
 use crate::domain_refusal::DomainRefusalCode;
 use crate::effect_refusal::EffectRefusal;
 use anyhow::Result;
+use engine_core::lifecycle::EffectPhase;
 use rusqlite::Transaction;
 use sha2::{Digest, Sha256};
 
@@ -90,11 +91,11 @@ pub(crate) fn load(transaction: &Transaction, run: &str, name: &str) -> Result<V
                   (SELECT b.body FROM run_blobs r JOIN blobs b USING(sha256)
                     WHERE r.run=e.run AND r.sha256=f.before)
              FROM effects e JOIN file_actions f USING(run,id)
-            WHERE e.run=?1 AND e.name=?2 AND e.phase='succeeded'
+            WHERE e.run=?1 AND e.name=?2 AND e.phase=?3
               AND f.action IN ('"create"','"replace"')
             ORDER BY e.cursor ASC"#,
     )?;
-    let rows = statement.query_map(rusqlite::params![run, name], |row| {
+    let rows = statement.query_map(rusqlite::params![run, name, EffectPhase::Succeeded.as_str()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
     })?;
     let mut history = Vec::new();
@@ -113,11 +114,11 @@ pub(crate) fn is_restorable(db: &rusqlite::Connection, run: &str, effect: &str, 
     let found: bool = db.query_row(
         r#"SELECT EXISTS(
              SELECT 1 FROM effects e JOIN file_actions f USING(run,id)
-              WHERE e.run=?1 AND e.id<>?5 AND e.name=?2 AND e.phase='succeeded'
+              WHERE e.run=?1 AND e.id<>?5 AND e.name=?2 AND e.phase=?6
                 AND f.action IN ('"create"','"replace"')
                 AND (e.body=?3 OR (f.before=?4 AND EXISTS(
                       SELECT 1 FROM run_blobs r WHERE r.run=e.run AND r.sha256=f.before))))"#,
-        rusqlite::params![run, name, content, target, effect],
+        rusqlite::params![run, name, content, target, effect, EffectPhase::Succeeded.as_str()],
         |row| row.get(0),
     )?;
     Ok(found)

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 from unicodedata import category
 
 from rich.segment import Segment
 from rich.style import Style
 
 from .cells import cell_width
-from .labels import code_label, plain_refusal
+from .labels import UI_CODE_LABELS, code_label, plain_refusal
 from .limits import LIMITS
+from .owner_waits import RUNNING, WAITING
 from .row_provenance import LineSource, SourcedText, source_of
 from .tool_call_paths import GUIDE_SUBJECT
+from .tool_retries import NOT_NEEDED, RETRIED
 from .transcript_wrap import wrap_sourced
 from .view import fit_cells, sanitize_text
 
-__all__ = ["tool_rows", "width_cells"]
+__all__ = ["tool_name", "tool_rows", "tool_state_word", "trimmed_preview", "width_cells"]
 
 TOOL_PREVIEW_ROWS = LIMITS.tool_preview_rows
 
@@ -30,7 +34,7 @@ _EXTENSION_READ = re.compile(r"(?:^| · )read · ")
 _REDUNDANT_RECEIPTS = frozenset({"Workspace call completed", "Owner declined workspace change"})
 
 
-def _trim_redundant_preview(state: str, preview, omitted_lines: int):
+def trimmed_preview(state: str, preview, omitted_lines: int):
     """Drop boilerplate-only receipts; the header already says Completed or Denied."""
     if state not in {"completed", "declined"} or omitted_lines:
         return preview
@@ -58,6 +62,7 @@ AGENT_TOOL_LABELS: dict[str, str] = {
     "research_record_append": "Recorded finding", "research_record_withdraw": "Withdrew finding",
     "research_record_query": "Searched findings", "research_record_summary": "Summarized findings",
     "research_record_verify_citations": "Checked citations",
+    "compute_figures": "Computed figures",
     "memory_read": "Read memory", "hillclimb_read": "Read Hillclimb results",
     "hillclimb_evidence": "Read Hillclimb evidence", "glyph_summarize": "Summarized",
 }
@@ -69,7 +74,78 @@ _VIEW_ACTION_LABELS = {
     "observe": "Read views",
     "group_activity": "Grouped activity", "group_tools": "Grouped activity",
     "ungroup_activity": "Ungrouped activity",
+    # The first call opens the panel and a later one changes it; the action does not say which.
+    "swift_panel": "Showed panel",
 }
+
+
+# An automation call by what it does (the tool's own actions): (while it runs, done, asked for).
+_AUTOMATION_CALLS: dict[str, tuple[str, str, str]] = {
+    "deploy": ("Adding automation", "Added automation", "Add automation"),
+    "revise": ("Changing automation", "Changed automation", "Change automation"),
+    "pause": ("Pausing automation", "Paused automation", "Pause automation"),
+    "resume": ("Resuming automation", "Resumed automation", "Resume automation"),
+    "remove": ("Removing automation", "Removed automation", "Remove automation"),
+    "validate": ("Checking automation", "Checked automation", "Check automation"),
+    "list": ("Reading automations", "Read automations", "Read automations"),
+    "inspect": ("Reading automation", "Read automation", "Read automation"),
+}
+
+
+# The notebook's own tools, as the runtime names a call to its server. Such a call ends as completed when the
+# notebook refused it too, so a finished row names the call and never says that a page was read.
+_NOTEBOOK_SERVER = "synth-notebook · "
+_NOTEBOOK_CALLS: dict[str, tuple[str, str, str]] = {
+    "notebook_scope": ("Reading what is shared", "Notebook · read what is shared", "Read what is shared"),
+    "notebook_search": ("Searching notebook", "Notebook · search", "Search notebook"),
+    "notebook_read_revision": ("Reading page", "Notebook · read page", "Read page"),
+    "notebook_backlinks": ("Reading links to page", "Notebook · read links to page", "Read links to page"),
+    "notebook_scratch_read": ("Reading scratch page", "Notebook · read scratch page", "Read scratch page"),
+    "notebook_scratch_append": ("Writing scratch page", "Notebook · write scratch page", "Write scratch page"),
+    "notebook_propose_edit": ("Proposing edit", "Notebook · propose edit", "Propose edit"),
+    "notebook_evidence_inspect": ("Reading evidence", "Notebook · read evidence", "Read evidence"),
+    "notebook_view_read": ("Reading view", "Notebook · read view", "Read view"),
+    "notebook_view_preview": ("Trying view", "Notebook · try view", "Try view"),
+    "notebook_view_propose": ("Proposing view", "Notebook · propose view", "Propose view"),
+    "notebook_view_state": ("Reading view state", "Notebook · read view state", "Read view state"),
+    "notebook_view_point": ("Pointing at row", "Notebook · point at row", "Point at row"),
+    "notebook_view_request_action": ("Requesting action", "Notebook · request action", "Request action"),
+    "notebook_widget_read": ("Reading tool", "Notebook · read tool", "Read tool"),
+    "notebook_widget_propose": ("Proposing tool", "Notebook · propose tool", "Propose tool"),
+    "notebook_writeup_draft": ("Drafting write-up", "Notebook · draft write-up", "Draft write-up"),
+    "notebook_writeup_check": ("Checking write-up", "Notebook · check write-up", "Check write-up"),
+}
+# Before the first call the agent looks up what the notebook server offers: `search WORDS`, `describe TOOL`.
+_NOTEBOOK_LOOKUP = ("Looking up notebook tools", "Notebook · look up tools", "Look up notebook tools")
+_LOOKUPS = ("search ", "describe ")
+_EVERY_SERVER = "search "
+
+
+def _lookup(target: str) -> tuple[str, str, str] | None:
+    """The words of a look through tools: those of every server, or of the one that TARGET names."""
+    if target.startswith(_EVERY_SERVER):
+        words = target.removeprefix(_EVERY_SERVER)
+        return f"Looking up tools · {words}", f"Look up tools · {words}", f"Look up tools · {words}"
+    server, separator, asked = target.partition(" · ")
+    if separator and asked.startswith(_LOOKUPS):
+        return f"Looking up {server} tools", f"{server} · look up tools", f"Look up {server} tools"
+    return None
+
+
+def _phrase(target: str, subject: object, state: str, verb: str) -> tuple[str, str] | None:
+    """(verb, target) where the call's own label already is a verb: never `Running Run command`."""
+    if target == "command_run" and state in ("running", "completed"):
+        return "", "Running command" if state == "running" else code_label(target)
+    if target.startswith(_NOTEBOOK_SERVER):
+        name = target.removeprefix(_NOTEBOOK_SERVER)
+        call = _NOTEBOOK_LOOKUP if name.startswith(_LOOKUPS) else _NOTEBOOK_CALLS.get(name)
+    else:
+        automation = target == "temper_automation" and isinstance(subject, str)
+        call = _AUTOMATION_CALLS.get(subject) if automation else _lookup(target)
+    if call is None:
+        return None
+    running, done, asked = call
+    return {"running": ("", running), "completed": ("", done)}.get(state, (verb, asked))
 
 
 def _agent_label(name: str, subject: object, preview) -> str:
@@ -86,22 +162,55 @@ def _agent_label(name: str, subject: object, preview) -> str:
 _RAW_SUBJECT = re.compile(r"(?:fact|seq|event) \d+|(?:[a-z]+-)?[0-9a-f]{8,}…?|\d+")
 
 
+# One word for how far a call got, in its row and in its details.
+TOOL_STATE_WORDS: Mapping[str, str] = MappingProxyType({
+    RUNNING: "Running",
+    WAITING: "Waiting",
+    "completed": "Finished",
+    "incomplete": "Incomplete",
+    "failed": "Failed",
+    # One word for the owner's no across card, transcript and footer (qfv31): Denied.
+    "declined": "Denied",
+    # The runtime superseded the call's proposal: a newer one replaced it; nobody denied it.
+    # `Replaced` read as "the file was replaced" beside a reply saying nothing applied (qvb31).
+    "replaced": "Superseded",
+    "superseded": "Superseded",
+    # The owner revoked the extension's access before its approved read ran (qha43).
+    "revoked": "Revoked",
+    "cancelled": "Cancelled",
+    # A conflict the agent put right itself (tool_retries.py).
+    RETRIED: "Retried",
+    NOT_NEEDED: "Not needed",
+})
+
+
+def tool_state_word(state: str) -> str:
+    """The word for STATE. A newer runtime's own state still says that the call is over."""
+    return TOOL_STATE_WORDS.get(state, "Ended")
+
+
+def tool_name(target: str) -> str:
+    """`Arrange views` for the call `ui`; a command or a path stays as the agent wrote it."""
+    return code_label(target) if target in UI_CODE_LABELS or _TOOL_CODE.fullmatch(target) else target
+
+
+_WORKING_WORDS_CELLS = 48
+
+
+def running_words(tool) -> str:
+    """What a running call does, in the words of its own row without what it works on: `Reading page`."""
+    # An automation's action and a subagent's name are part of the words; a file is not.
+    named = tool.get("subject") if tool["target"] in ("temper_automation", "delegate_subagents") else None
+    bare = {**tool, "state": RUNNING, "exit_code": None, "duration_ms": None, "subject": named,
+            "preview": (), "omitted_lines": 0}
+    [(_, segments), *_] = tool_rows(bare, _WORKING_WORDS_CELLS, 0)
+    return "".join(part.text for part in segments).removeprefix("• ").rstrip()
+
+
 def tool_rows(tool, width, sequence, files=()):
     state = tool["state"]
-    verb = {
-        "running": "Running",
-        "incomplete": "Incomplete",
-        "completed": "Ran" if tool["exit_code"] is not None else "Completed",
-        "failed": "Failed",
-        # One word for the owner's no across card, transcript and footer (qfv31): Denied.
-        "declined": "Denied",
-        # The runtime superseded the call's proposal: a newer one replaced it; nobody denied it.
-        # `Replaced` read as "the file was replaced" beside a reply saying nothing applied (qvb31).
-        "replaced": "Superseded",
-        # The owner revoked the extension's access before its approved read ran (qha43).
-        "revoked": "Revoked",
-        "cancelled": "Cancelled",
-    }.get(state, "?")
+    # A finished call is its own state: `• Read file · audit.csv`.
+    verb = ("Ran" if tool["exit_code"] is not None else "") if state == "completed" else tool_state_word(state)
     details = []
     if tool["exit_code"] not in (None, 0):
         details.append(f"exit {tool['exit_code']}")
@@ -144,21 +253,27 @@ def tool_rows(tool, width, sequence, files=()):
     subject = tool.get("subject")
     if subject == GUIDE_SUBJECT and not delegated and not labeled and not _TOOL_CODE.fullmatch(target):
         # `• Read guide · research-core` (qya23 05B): the row target is the guide's own name.
-        verb, target = ("Reading guide ·" if state == "running" else
-                        "Read guide ·" if state == "completed" else f"{verb} Read guide ·"), target
+        verb = ("Reading guide ·" if state == "running" else
+                "Read guide ·" if state == "completed" else f"{verb} Read guide ·")
+    elif not delegated and (target.startswith(_NOTEBOOK_SERVER) or _lookup(target) is not None):
+        verb, target = _phrase(target, subject, state, verb) or (verb, target)
     elif not delegated and _TOOL_CODE.fullmatch(target):
-        target = code_label(target)
-        if isinstance(subject, str) and subject:
-            # `• Completed Read file · audit.csv` (qfu27 D6): four reads looked identical.
-            room = width - width_cells(f"• {verb} {target} · ") - sum(width_cells(f" · {d}") for d in details)
+        phrase = _phrase(target, subject, state, verb)
+        named_by_action = phrase is not None and target == "temper_automation"
+        verb, target = phrase or (verb, code_label(target))
+        if isinstance(subject, str) and subject and not named_by_action:
+            # `• Read file · audit.csv` (qfu27 D6): four reads looked identical.
+            room = width - width_cells(f"• {verb} · {target} · " if verb else f"• {target} · ") - sum(width_cells(f" · {d}") for d in details)
             details.insert(0, _middle_ellipsis(subject, max(LIMITS.tool_row_subject_cells_min, room)))
+    if state != "completed" and verb == tool_state_word(state):
+        verb += " ·"  # `Waiting · Add automation`: every state stands apart from what the call is.
     if labeled and not target and " " not in verb:
         target = "source"  # `• Summarized source`: a summary with no named source
     elif labeled and not target:
         verb, target = verb.rsplit(" ", 1)[0], verb.rsplit(" ", 1)[-1]  # `• Set up check`, no empty target
     elif labeled and state == "completed":
         verb += " ·"
-    prefix = f"• {verb} "
+    prefix = f"• {verb} " if verb else "• "
     suffix = " · " + " · ".join(details) if details else ""
     prefix = _fit_ellipsis(prefix, width)
     available = width - width_cells(prefix)
@@ -170,12 +285,12 @@ def tool_rows(tool, width, sequence, files=()):
             "error" if state == "failed" else "tool",
             (
                 Segment(prefix, Style(bold=True)),
-                Segment(target, Style(meta={"code": True})),
+                Segment(target, Style(meta={"code": True}) if verb else Style(bold=True)),
                 Segment(suffix),
             ),
         )
     ]
-    preview = _trim_redundant_preview(state, tool["preview"], tool["omitted_lines"])
+    preview = trimmed_preview(state, tool["preview"], tool["omitted_lines"])
     # A refusal reads in words, never its code (qha43: `Refused (plugin_grant_revoked)`).
     refused_verb = "Read" if _EXTENSION_READ.search(tool["target"]) else ""
     if tool["target"] == "temper_automation" and isinstance(subject, str) and subject:

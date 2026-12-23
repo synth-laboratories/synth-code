@@ -2,6 +2,8 @@
 
 use crate::journal_reply::CommandReply;
 use super::super::schema::PluginData;
+use super::super::retained_measurement::now_ms;
+use super::standing::{Record, Shown};
 use super::{Code, Mode, Registration, check_dialect, get};
 use crate::fault::{Refusal, RefusalCode};
 use anyhow::{Result, anyhow, ensure};
@@ -24,7 +26,7 @@ const REPLAY_WINDOW_MAX: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Health {
+pub(in crate::surface) enum Health {
     Connected,
     Stale,
     InDoubt,
@@ -65,6 +67,13 @@ pub(crate) struct HealthRequest {
     #[serde(skip)]
     pub(crate) connection_id: Option<u64>,
     state: Health,
+}
+
+/// The publisher a health report says it is. The runtime's own reports name neither.
+#[derive(Clone, Copy, Default)]
+struct Caller {
+    generation: Option<u64>,
+    connection: Option<u64>,
 }
 
 fn check_publisher(
@@ -116,10 +125,12 @@ pub(in crate::surface) fn frame(
         &request.dialect,
         request.dialect_version,
     )?;
+    feed.recall(db, run, &request.source)?;
     let outcome = accept_frame(run, &registration, &request, feed);
     if let Err(error) = &outcome
         && let Some(refusal) = error.downcast_ref::<Refusal>()
     {
+        let record = Record::read(db, run, &request.source)?;
         match (refusal.code, refusal.failed_check) {
             // Stale-generation frames, conflicting duplicate retries, and evicted replay
             // probes must never poison the healthy active publisher's shared health state.
@@ -131,12 +142,12 @@ pub(in crate::surface) fn frame(
             ) => {}
             // No live slot exists to record ERROR in; panels still hear why.
             (RefusalCode::Domain(Code::SourceLiveLimit), _) => {
-                feed.announce_unstored(run, &registration, refusal)?;
+                feed.announce_unstored(run, &registration, refusal, &record)?;
             }
             (RefusalCode::Domain(Code::SourceOffsetMismatch), _) => {
-                feed.degrade(run, &registration, Health::Stale, refusal)?;
+                feed.degrade(run, &registration, Health::Stale, refusal, record)?;
             }
-            _ => feed.degrade(run, &registration, Health::Error, refusal)?,
+            _ => feed.degrade(run, &registration, Health::Error, refusal, record)?,
         }
     }
     Ok(outcome?.into())
@@ -308,6 +319,7 @@ fn accept_frame(
                 .into());
         }
     };
+    let before = source.shown(now_ms()?);
     source.streams.insert(request.stream.clone(), next.clone());
     if let Some(record) = latest_record {
         push_bounded(
@@ -327,7 +339,10 @@ fn accept_frame(
             record,
         );
     }
-    let restored = source.heard(registration, Instant::now());
+    let restored = match source.heard(registration, Instant::now())? {
+        None if source.shown(now_ms()?).changed_from(&before) => Some(source.next_health()?),
+        restored => restored,
+    };
     let notice = Arc::new(PublishedSource::new(
         run,
         registration,
@@ -389,10 +404,10 @@ pub(in crate::surface) fn health(
         feed.set_health(
             run,
             &registration,
-            request.generation,
-            request.connection_id,
+            Caller { generation: request.generation, connection: request.connection_id },
             request.state,
             None,
+            Record::read(db, run, &request.source)?,
         )?
             .as_ref(),
     )
@@ -508,6 +523,8 @@ enum PublishedKind {
         health_revision: u64,
         state: Health,
         refusal: Option<Refusal>,
+        #[serde(flatten)]
+        shown: Shown,
     },
 }
 
@@ -546,6 +563,9 @@ pub(crate) struct LiveSource {
     /// it out of date before then; past it, the silence lapse applies as before.
     #[serde(skip)]
     valid_until_ms: Option<i64>,
+    /// The journal's last value, read when this entry was made and at each new fact.
+    #[serde(skip)]
+    record: Record,
 }
 
 impl Default for LiveSource {
@@ -561,6 +581,7 @@ impl Default for LiveSource {
             latest_receipts: BTreeMap::new(),
             append_receipts: BTreeMap::new(),
             valid_until_ms: None,
+            record: Record::Absent,
         }
     }
 }
@@ -599,17 +620,28 @@ impl LiveSource {
 
     /// Record producer activity. Returns the CONNECTED health notice to publish when this
     /// activity ends a daemon-declared lapse.
-    fn heard(&mut self, registration: &Registration, now: Instant) -> Option<PublishedKind> {
+    fn heard(&mut self, registration: &Registration, now: Instant) -> Result<Option<PublishedKind>> {
         let lapsed = self.record_heard(registration, now);
-        (lapsed && self.health == Health::Stale).then(|| {
-            self.health = Health::Connected;
-            self.refusal = None;
-            self.health_revision = self.health_revision.saturating_add(1);
-            PublishedKind::Health {
-                health_revision: self.health_revision,
-                state: Health::Connected,
-                refusal: None,
-            }
+        if !lapsed || self.health != Health::Stale {
+            return Ok(None);
+        }
+        self.health = Health::Connected;
+        self.refusal = None;
+        self.next_health().map(Some)
+    }
+
+    fn shown(&self, now_ms: i64) -> Shown {
+        self.record.shown(self.health, !self.streams.is_empty(), now_ms)
+    }
+
+    /// The next health notice: this source's health as it is now, and the state readers show.
+    fn next_health(&mut self) -> Result<PublishedKind> {
+        self.health_revision = self.health_revision.saturating_add(1);
+        Ok(PublishedKind::Health {
+            health_revision: self.health_revision,
+            state: self.health,
+            refusal: self.refusal.clone(),
+            shown: self.shown(now_ms()?),
         })
     }
 }
@@ -713,12 +745,59 @@ impl Feed {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self, run: &str, source: &SourceId) -> Result<LiveSource> {
         let state = self.lock()?;
         Ok(state
             .get(&(run.into(), source.clone()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// The live state, and the state readers show for it. `journaled` is the value of a source
+    /// that has said nothing since this runtime started.
+    pub(super) fn standing(
+        &self, run: &str, source: &SourceId, journaled: &Record, now_ms: i64,
+    ) -> Result<(LiveSource, Shown)> {
+        let state = self.lock()?;
+        let live = state.get(&(run.to_owned(), source.clone())).cloned().unwrap_or_else(|| {
+            LiveSource { record: journaled.clone(), ..LiveSource::default() }
+        });
+        let shown = live.shown(now_ms);
+        Ok((live, shown))
+    }
+
+    /// Read the journal's value for a source this runtime has not heard since it started.
+    fn recall(&self, db: &Connection, run: &str, source: &SourceId) -> Result<()> {
+        let key = (run.to_owned(), source.clone());
+        let mut sources = self.lock()?;
+        if sources.len() < LIVE_SOURCES_MAX && !sources.contains_key(&key) {
+            let record = Record::read(db, run, source)?;
+            sources.insert(key, LiveSource { record, ..LiveSource::default() });
+        }
+        Ok(())
+    }
+
+    /// A new state fact is committed. Readers hear it when it changes what they show.
+    pub(super) fn recorded(&self, run: &str, registration: &Registration, record: Record) -> Result<()> {
+        let mut sources = self.lock()?;
+        let key = (run.to_owned(), registration.source.clone());
+        if sources.len() >= LIVE_SOURCES_MAX && !sources.contains_key(&key) {
+            // The fact is committed. Without a live slot, the next snapshot shows it.
+            return Ok(());
+        }
+        let live = sources.entry(key).or_default();
+        let before = live.shown(now_ms()?);
+        live.record = record;
+        if !live.shown(now_ms()?).changed_from(&before) {
+            return Ok(());
+        }
+        let notice = live.next_health()?;
+        self.send(Notice::Source {
+            run: run.into(),
+            source: registration.source.clone(),
+            frame: Arc::new(PublishedSource::new(run, registration, live.generation, notice)),
+        })
     }
 
     pub(crate) fn delivery(&self, notice: Notice) -> Result<Option<NoticeDelivery>> {
@@ -769,22 +848,19 @@ impl Feed {
                 continue;
             }
             producer.liveness = Liveness::Lapsed;
+            let registration = producer.registration.clone();
             live.health = Health::Stale;
             live.refusal = None;
-            live.health_revision = live.health_revision.saturating_add(1);
+            let notice = live.next_health()?;
             lapsed += 1;
             self.send(Notice::Source {
                 run: run.clone(),
                 source: source.clone(),
                 frame: Arc::new(PublishedSource::new(
                     run,
-                    &producer.registration,
+                    &registration,
                     live.generation,
-                    PublishedKind::Health {
-                        health_revision: live.health_revision,
-                        state: Health::Stale,
-                        refusal: None,
-                    },
+                    notice,
                 )),
             })?;
         }
@@ -805,8 +881,9 @@ impl Feed {
         registration: &Registration,
         state: Health,
         refusal: &Refusal,
+        record: Record,
     ) -> Result<()> {
-        self.set_health(run, registration, None, None, state, Some(refusal.clone()))?;
+        self.set_health(run, registration, Caller::default(), state, Some(refusal.clone()), record)?;
         Ok(())
     }
 
@@ -824,7 +901,9 @@ impl Feed {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn claim_generation(&self, run: &str, registration: &Registration) -> Result<u64> {
         let mut sources = self.lock()?;
-        self.claim_generation_locked(&mut sources, run, registration, None)
+        let key = (run.to_owned(), registration.source.clone());
+        let record = sources.get(&key).map(|live| live.record.clone()).unwrap_or_default();
+        self.claim_generation_locked(&mut sources, run, registration, None, record)
     }
 
     fn claim_generation_locked(
@@ -833,6 +912,7 @@ impl Feed {
         run: &str,
         registration: &Registration,
         connection_id: Option<u64>,
+        record: Record,
     ) -> Result<u64> {
         let key = (run.to_owned(), registration.source.clone());
         let generation = match sources.get(&key) {
@@ -857,22 +937,9 @@ impl Feed {
                 INITIAL_GENERATION
             }
         };
-        let health_revision = 1;
-        sources.insert(
-            key,
-            LiveSource {
-                generation,
-                health_revision,
-                health: Health::Unavailable,
-                streams: BTreeMap::new(),
-                refusal: None,
-                producer: None,
-                owner_connection: connection_id,
-                latest_receipts: BTreeMap::new(),
-                append_receipts: BTreeMap::new(),
-                valid_until_ms: None,
-            },
-        );
+        let live = sources.entry(key).or_default();
+        *live = LiveSource { generation, owner_connection: connection_id, record, ..LiveSource::default() };
+        let notice = live.next_health()?;
         self.send(Notice::Source {
             run: run.into(),
             source: registration.source.clone(),
@@ -880,11 +947,7 @@ impl Feed {
                 run,
                 registration,
                 generation,
-                PublishedKind::Health {
-                    health_revision,
-                    state: Health::Unavailable,
-                    refusal: None,
-                },
+                notice,
             )),
         })?;
         Ok(generation)
@@ -915,18 +978,19 @@ impl Feed {
         registration: &Registration,
         claim_epoch: bool,
         connection_id: Option<u64>,
+        record: Record,
     ) -> Result<u64> {
         let mut sources = self.lock()?;
         let key = (run.to_owned(), registration.source.clone());
         let Some(existing) = sources.get_mut(&key) else {
-            return self.claim_generation_locked(&mut sources, run, registration, connection_id);
+            return self.claim_generation_locked(&mut sources, run, registration, connection_id, record);
         };
         let owner_changed = matches!(
             (existing.owner_connection, connection_id),
             (Some(owner), Some(caller)) if owner != caller
         );
         if claim_epoch || owner_changed {
-            return self.claim_generation_locked(&mut sources, run, registration, connection_id);
+            return self.claim_generation_locked(&mut sources, run, registration, connection_id, record);
         }
         if existing.owner_connection.is_none() && connection_id.is_some() {
             existing.owner_connection = connection_id;
@@ -949,6 +1013,7 @@ impl Feed {
         run: &str,
         registration: &Registration,
         refusal: &Refusal,
+        record: &Record,
     ) -> Result<()> {
         self.send(Notice::Source {
             run: run.into(),
@@ -961,6 +1026,7 @@ impl Feed {
                     health_revision: 0,
                     state: Health::Error,
                     refusal: Some(refusal.clone()),
+                    shown: record.shown(Health::Error, false, now_ms()?),
                 },
             )),
         })
@@ -970,17 +1036,17 @@ impl Feed {
         &self,
         run: &str,
         registration: &Registration,
-        expected_generation: Option<u64>,
-        connection_id: Option<u64>,
+        caller: Caller,
         state: Health,
         refusal: Option<Refusal>,
+        record: Record,
     ) -> Result<Arc<PublishedSource>> {
         let mut sources = self.lock()?;
         let live = match source_state(&mut sources, run, &registration.source) {
             Ok(live) => live,
             Err(error) => {
                 if let Some(refusal) = error.downcast_ref::<Refusal>() {
-                    self.announce_unstored(run, registration, refusal)?;
+                    self.announce_unstored(run, registration, refusal, &record)?;
                 }
                 return Err(error);
             }
@@ -989,23 +1055,20 @@ impl Feed {
             run,
             live.generation,
             live.owner_connection,
-            expected_generation,
-            connection_id,
+            caller.generation,
+            caller.connection,
         )?;
         // Any report from the active producer is a heartbeat; its own state stands (lane:glyphhealth).
         live.record_heard(registration, Instant::now());
         live.health = state;
-        live.refusal = refusal.clone();
-        live.health_revision = live.health_revision.saturating_add(1);
+        live.refusal = refusal;
+        live.record = record;
+        let notice = live.next_health()?;
         let frame = Arc::new(PublishedSource::new(
             run,
             registration,
             generation,
-            PublishedKind::Health {
-                health_revision: live.health_revision,
-                state,
-                refusal,
-            },
+            notice,
         ));
         self.send(Notice::Source {
             run: run.into(),
@@ -1027,6 +1090,7 @@ mod generation_tests {
         db.execute_batch(
             "CREATE TABLE runs(run TEXT PRIMARY KEY);
              CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+             CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT,PRIMARY KEY(run,seq));
              INSERT INTO runs VALUES('run');
              INSERT INTO events VALUES('run',1,'source.registered',0,'{}');",
         )?;

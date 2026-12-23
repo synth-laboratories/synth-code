@@ -22,7 +22,6 @@ __all__ = [
     "MAX_ACP_FRAME_BYTES",
     "SYNTH_ACP_AGENT_NAME",
     "SYNTH_ACP_AGENT_TITLE",
-    "SYNTH_ACP_AGENT_VERSION",
     "AcpErrorCode",
     "AcpMethod",
     "AcpProtocolError",
@@ -50,7 +49,6 @@ ACP_PROTOCOL_VERSION = 1
 MAX_ACP_FRAME_BYTES = 1_048_576
 SYNTH_ACP_AGENT_NAME = "synth-code"
 SYNTH_ACP_AGENT_TITLE = "Synth Code"
-SYNTH_ACP_AGENT_VERSION = "0.0.6"
 
 
 class AcpErrorCode(IntEnum):
@@ -120,7 +118,6 @@ class StopReason(StrEnum):
     END_TURN = "end_turn"
     CANCELLED = "cancelled"
     REFUSAL = "refusal"
-    FAILED = "failed"
     MAX_TOKENS = "max_tokens"
 
 
@@ -445,6 +442,10 @@ class AgentCapabilities:
             "loadSession": self.load_session,
             "resumeSession": self.resume_session,
             "listSessions": self.list_sessions,
+            "sessionCapabilities": {
+                **({"list": {}} if self.list_sessions else {}),
+                **({"resume": {}} if self.resume_session else {}),
+            },
             "subagents": self.subagents,
             "promptCapabilities": {
                 "image": self.prompt_image,

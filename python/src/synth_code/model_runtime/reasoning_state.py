@@ -1,14 +1,9 @@
-"""Persistent reasoning sessions (SUB-632) and interleaved reasoning store (SUB-633).
+"""Persistent reasoning sessions (SUB-632).
 
-``PersistentReasoningSession`` exposes persistent reasoning as a separate mode that
-omits fixed effort, activates only on verified ``gpt-6.3-astra`` Responses routes,
-tracks the 24-hour hosted deadline, pending tool calls, cancellation, remaining spend,
-and explicit renewal, and keeps provider persistence distinct from local process liveness.
-
-``InterleavedReasoningStore`` preserves ordered opaque/encrypted reasoning items
-alongside tool calls and outputs scoped to ``(run_id, conversation_id, model_identity)``,
-keeps opaque items strictly out of logs and UI projections, and supports current-turn
-replay, compaction boundary clearing, and scope-verified reconnect recovery.
+``PersistentReasoningSession`` describes persistent reasoning as a separate mode that omits
+fixed effort, with a 24-hour hosted deadline, pending tool calls, cancellation, remaining spend
+and explicit renewal. No route is verified for it, so the runtime refuses the mode
+(``src/models.rs``) and no client starts a session.
 """
 
 from __future__ import annotations
@@ -19,25 +14,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from .interleaved_reasoning import (
-    InterleavedItem,
-    InterleavedReasoningStore,
-    PersistentReasoningError,
-    ReasoningContextKind,
-    ReasoningItemKind,
-    ReasoningScope,
-    ReasoningScopeMismatchError,
-    _require_non_empty,
-    build_encrypted_reasoning_params,
-)
-
 __all__ = [
     "HOSTED_PERSISTENT_DEADLINE_SECONDS",
     "VERIFIED_PERSISTENT_MODELS",
     "CancellationReceipt",
     "ExplicitRenewalRequiredError",
-    "InterleavedItem",
-    "InterleavedReasoningStore",
     "LocalProcessLiveness",
     "PendingPersistentTool",
     "PersistentReasoningError",
@@ -46,16 +27,26 @@ __all__ = [
     "PersistentReasoningUnsupportedError",
     "PersistentSessionStatusView",
     "ProviderPersistenceState",
-    "ReasoningContextKind",
-    "ReasoningItemKind",
-    "ReasoningScope",
-    "ReasoningScopeMismatchError",
     "RenewalReceipt",
-    "build_encrypted_reasoning_params",
 ]
 
 HOSTED_PERSISTENT_DEADLINE_SECONDS: float = 24.0 * 3600.0
 VERIFIED_PERSISTENT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
+
+
+class PersistentReasoningError(RuntimeError):
+    """Typed base error for persistent reasoning failures."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def _require_non_empty(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PersistentReasoningError("invalid_identifier", f"{name} must be a non-empty string")
+    return value
 
 
 class ProviderPersistenceState(StrEnum):
@@ -320,7 +311,7 @@ class PersistentReasoningSession:
             "model": self._route.model_id,
             "reasoning": {"mode": "persistent"},
             "persistent_session_id": self._provider_session_id,
-            "context_kind": str(ReasoningContextKind.PERSISTENT_MODE),
+            "context_kind": "persistent_mode",
         }
 
     def evaluate_deadline(
@@ -336,9 +327,8 @@ class PersistentReasoningSession:
             return self._provider_state
         if current_time >= self._hosted_deadline_at:
             self._provider_state = ProviderPersistenceState.EXPIRED
-        elif (self._hosted_deadline_at - current_time) <= renewal_warning_seconds:
-            if not self._pending_tools:
-                self._provider_state = ProviderPersistenceState.RENEWAL_REQUIRED
+        elif (self._hosted_deadline_at - current_time) <= renewal_warning_seconds and not self._pending_tools:
+            self._provider_state = ProviderPersistenceState.RENEWAL_REQUIRED
         return self._provider_state
 
     def register_pending_tool(

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use crate::models::{self, ModelOverride, ModelTarget};
 use crate::profiles::Profile;
 use crate::turn_actor::JobPhase;
+use crate::wakes::WakeState;
 
 #[derive(Serialize)]
 pub(crate) struct StateView<'run, Views, Source, Pin> {
@@ -71,6 +72,8 @@ struct SidePolicy {
     workspace_write: bool,
     cadence_seconds: Option<u64>,
     skip_when_unchanged: bool,
+    /// `None`: the project's `synth-code.toml` cannot be read, which also stops new turns.
+    review_limit: Option<crate::review_limit::ReviewLimit>,
     monitor_count: u32,
     monitor_fires: u64,
     can_revise: bool,
@@ -90,6 +93,7 @@ fn active_policies(db: &Connection, run: &str) -> Result<Vec<SidePolicy>> {
         )?
         .query_map([run], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, u32>(1)?, row.get::<_, u64>(2)?))))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let config = crate::temper_config::load(db).ok();
     let mut policies = Vec::new();
     for entry in set.agents.into_iter().filter(|a| a.enabled && a.role == RoleClass::Side).take(64) {
         let monitors = entry.monitor_authority();
@@ -115,6 +119,9 @@ fn active_policies(db: &Connection, run: &str) -> Result<Vec<SidePolicy>> {
             workspace_write: entry.grants.workspace_write,
             cadence_seconds,
             skip_when_unchanged: entry.wake.skip_when_unchanged,
+            review_limit: config
+                .as_ref()
+                .map(|config| crate::review_limit::ReviewLimit::resolve(config, entry.wake.review_limit)),
             monitor_count,
             monitor_fires,
             can_revise,
@@ -161,10 +168,10 @@ pub(crate) fn automation(db: &Connection, run: &str) -> Result<Automation> {
     let mut wakes = db
         .prepare(
             "SELECT role,key,state,due_ms FROM wakes
-             WHERE run=? AND state IN ('live','armed') AND role<>'core'
+             WHERE run=? AND state IN (?,?) AND role<>'core'
              ORDER BY role,key LIMIT ?",
         )?
-        .query_map(params![run, WAKES_MAX + 1], |row| {
+        .query_map(params![run, WakeState::Live.as_str(), WakeState::Armed.as_str(), WAKES_MAX + 1], |row| {
             Ok(Wake {
                 role: row.get(0)?,
                 key: row.get(1)?,
@@ -183,11 +190,14 @@ pub(crate) struct SideActivity {
     role: String,
     turn: String,
     phase: JobPhase,
+    /// When this turn was reserved, so a reconnected client shows its true elapsed time.
+    started_at: Option<String>,
     inference_at: Option<String>,
     inference_summary: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     service_tier: Option<String>,
+    progress: crate::agent_progress::AgentProgress,
 }
 
 /// Recover quiet roles even when other agents have filled the transcript page.
@@ -210,9 +220,13 @@ pub(crate) fn agent_snapshot(
     let mut roles: Vec<&str> = state.policies.iter().map(|p| p.role.as_str()).collect();
     roles.extend(["side", "advisor"]);
     roles.extend(state.wakes.iter().map(|w| w.role.as_str()));
-    let activity = side_activity(db, run, cursor, &roles)?;
+    let mut activity = side_activity(db, run, cursor, &roles)?;
     let mut recent = Vec::new();
-    for row in &activity {
+    for row in &mut activity {
+        row.progress = crate::agent_progress::read(db, run, cursor, &row.role, &row.turn)?;
+        if row.phase == JobPhase::Running {
+            row.progress.stall = crate::worker_stall::shown_stall(db, run, &row.turn, cursor)?;
+        }
         if roles.contains(&row.role.as_str()) {
             recent.extend(recent_activity(db, run, cursor, &row.role, &row.turn)?);
         }
@@ -285,7 +299,7 @@ fn recent_activity(
     )?;
     let rows = statement.query_map(params![run, turn, cursor], |row| {
         let value = row.get_ref(3)?.as_str().ok().filter(|s| matches!(*s,
-            "input" | "system" | "final" | "quiet" | "abstain" | "queued" | "delivered" |
+            "input" | "system" | "final" | "quiet" | "acted" | "abstain" | "queued" | "delivered" |
             "suggest" | "completed" | "cancelled" | "failed" | "refused" | "timed_out" |
             "budget_exceeded"
         ));
@@ -319,9 +333,10 @@ fn side_activity(db: &Connection, run: &str, cursor: u64, sides: &[&str]) -> Res
                 substr(json_extract(e.payload,'$.receipt.messages[#-1].text'),1,256),
                 json_extract(reservation.payload,'$.model'),
                 json_extract(reservation.payload,'$.effort'),
-                json_extract(reservation.payload,'$.service_tier')
+                json_extract(reservation.payload,'$.service_tier'),started.at
          FROM jobs_at_cursor j
          LEFT JOIN events reservation ON reservation.run=?1 AND reservation.seq=j.seq
+         LEFT JOIN event_time started ON started.run=?1 AND started.seq=j.seq
          LEFT JOIN answers a ON a.role=j.role
          LEFT JOIN events e ON e.run=?1 AND e.seq=a.seq
          LEFT JOIN event_time clock ON clock.run=e.run AND clock.seq=e.seq
@@ -340,10 +355,11 @@ fn side_activity(db: &Connection, run: &str, cursor: u64, sides: &[&str]) -> Res
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
             ))
         })?
         .map(|row| {
-            let (role, turn, phase, inference_at, call, reply, model, effort, service_tier) = row?;
+            let (role, turn, phase, inference_at, call, reply, model, effort, service_tier, started_at) = row?;
             let reply = match reply {
                 Some(text) if crate::side_outcome::is_quiet_side_reply(db, run, &role, &text)? => {
                     Some(crate::side_outcome::QUIET_CHECK_SUMMARY.to_owned())
@@ -354,11 +370,13 @@ fn side_activity(db: &Connection, run: &str, cursor: u64, sides: &[&str]) -> Res
                 role,
                 turn,
                 phase: JobPhase::from_storage(&phase)?,
+                started_at,
                 inference_at,
                 inference_summary: call.or(reply),
                 model,
                 effort,
                 service_tier,
+                progress: crate::agent_progress::AgentProgress::default(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -622,7 +640,8 @@ mod tests {
                ('r',4,'{"receipt":{"messages":[{"text":"Earlier findings"}]},"function_calls":[]}'),
                ('r',7,'{"model":"gpt-6.2-sol","effort":"high"}'),
                ('r',12,'{"receipt":{"messages":[]},"function_calls":[{"name":"hillclimb_status"}]}');
-             INSERT INTO event_time VALUES ('r',4,'2026-01-01T12:00:00Z'),('r',12,'2026-01-01T12:01:00Z');"#,
+             INSERT INTO event_time VALUES ('r',4,'2026-01-01T12:00:00Z'),
+               ('r',7,'2026-01-01T12:00:30Z'),('r',12,'2026-01-01T12:01:00Z');"#,
         )?;
         let rows = side_activity(&db, "r", 9, &["manager"])?;
         assert_eq!(rows.len(), 1);
@@ -631,6 +650,7 @@ mod tests {
         assert!(rows[0].phase == JobPhase::Running);
         assert_eq!(rows[0].model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(rows[0].effort.as_deref(), Some("high"));
+        assert_eq!(rows[0].started_at.as_deref(), Some("2026-01-01T12:00:30Z"));
         assert_eq!(
             rows[0].inference_at.as_deref(),
             Some("2026-01-01T12:00:00Z")

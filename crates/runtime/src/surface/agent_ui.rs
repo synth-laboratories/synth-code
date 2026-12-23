@@ -11,13 +11,13 @@ use crate::domain_refusal::DomainRefusalCode;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     journal::append_explicit,
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
-    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused},
+    surface::{panel_receipt::{PanelChange, PanelReceipt}, retained_measurement::{self, RetainedMeasurement}, swift_panel::{self, PanelRequest, SwiftPanel}},
+    tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused, refused_with},
     turn_steps::StepKey,
 };
 
@@ -145,6 +145,19 @@ struct Arguments {
     request: Action,
 }
 
+/// Whether a request that could not be decoded was for a panel, whose refusal names the wrong field.
+fn asks_for_a_swift_panel(arguments: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Asked {
+        request: Named,
+    }
+    #[derive(Deserialize)]
+    struct Named {
+        action: String,
+    }
+    serde_json::from_str::<Asked>(arguments).is_ok_and(|asked| asked.request.action == "swift_panel")
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -162,7 +175,7 @@ enum Action {
         expected_revision: i64,
         id: String,
         #[serde(deserialize_with = "Deserialize::deserialize")]
-        panel: Option<SwiftPanel>,
+        panel: Option<PanelRequest>,
     },
     Panel { expected_revision: i64, id: String, view: Option<PanelView> },
     Layout { expected_revision: i64, tiling: Option<Tiling> },
@@ -188,7 +201,7 @@ enum TaskPhase {
     Failed,
 }
 
-fn label(s: &str) -> bool {
+pub(super) fn label(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 160
         && s.chars().all(|c| {
@@ -250,56 +263,6 @@ impl FocusTarget {
 enum FollowTarget {
     Tool { target: ToolTarget },
     Job { id: String },
-}
-
-// A panel describes data only. The owner client supplies all markup and styling.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct SwiftPanel {
-    title: String,
-    subtitle: String,
-    style: PanelStyle,
-    unit: String,
-    rows: Vec<PanelRow>,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum PanelStyle {
-    Bars,
-    Metrics,
-    Table,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PanelRow {
-    label: String,
-    value: PanelValue,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-enum PanelValue {
-    Number(f64),
-    Text(String),
-}
-
-impl SwiftPanel {
-    fn valid(&self) -> bool {
-        label(&self.title) && self.title.len() <= 96
-            && (self.subtitle.is_empty() || label(&self.subtitle))
-            && self.unit.len() <= 16 && (self.unit.is_empty() || label(&self.unit))
-            && (1..=24).contains(&self.rows.len())
-            && self.rows.iter().all(|row| {
-                label(&row.label) && row.label.len() <= 80 && match &row.value {
-                    PanelValue::Number(n) => n.is_finite() && n.abs() <= 1e15
-                        && (!matches!(self.style, PanelStyle::Bars)
-                            || (*n >= 0.0 && (self.unit != "%" || *n <= 100.0))),
-                    PanelValue::Text(s) => !matches!(self.style, PanelStyle::Bars) && label(s),
-                }
-            })
-    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -492,13 +455,10 @@ fn transition(
         }
         Action::SwiftPanel { id, panel, .. } if identity(id) && id.len() <= 48 => {
             if let Some(panel) = panel {
-                if !panel.valid() {
-                    return Ok(Some(Code::ToolArgumentsInvalid));
-                }
                 if !ui.swift_panels.contains_key(id) && ui.swift_panels.len() >= 4 {
                     return Ok(Some(Code::UiPanelLimit));
                 }
-                ui.swift_panels.insert(id.clone(), panel.clone());
+                ui.swift_panels.insert(id.clone(), panel.stored());
             } else {
                 ui.swift_panels.remove(id);
             }
@@ -624,25 +584,7 @@ struct ObservedOwnerMount {
     #[serde(skip_serializing_if = "Option::is_none")]
     stalled_at_seq: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    measurement: Option<ObservedMeasurement>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ObservedFreshness {
-    Fresh,
-    Stale,
-    Unknown,
-}
-
-#[derive(Serialize)]
-struct ObservedMeasurement {
-    journal_seq: i64,
-    source_cursor: i64,
-    source_time_ms: i64,
-    valid_until_ms: i64,
-    value: serde_json::Number,
-    freshness: ObservedFreshness,
+    measurement: Option<RetainedMeasurement>,
 }
 
 fn observed_owner_mounts(
@@ -659,17 +601,6 @@ fn observed_owner_mounts(
          WHERE s.run=?1 AND s.source=?2
            AND EXISTS(SELECT 1 FROM json_each(s.registration,'$.views') WHERE value=?4)",
     )?;
-    let mut head = db.prepare_cached(
-        "SELECT e.seq,json_extract(e.payload,'$.payload.measurement.source_cursor'),
-                json_extract(e.payload,'$.payload.measurement.source_time_ms'),
-                json_extract(e.payload,'$.payload.measurement.valid_until_ms'),
-                CAST(json_extract(e.payload,'$.payload.measurement.value') AS TEXT)
-         FROM surface_measurement_heads h JOIN events e ON e.run=h.run AND e.seq=h.seq
-         WHERE h.run=?1 AND h.source=?2 AND e.kind='source.fact'
-           AND json_extract(e.payload,'$.source')=h.source
-           AND json_extract(e.payload,'$.kind')='state'
-           AND json_type(e.payload,'$.payload.measurement.value') IN ('integer','real')",
-    )?;
     let mut observed = Vec::new();
     // These are configured mounts. This path has no viewport or focus evidence.
     for mount in layout.mounts.into_iter().filter(|mount| mount.mounted_by.is_none()) {
@@ -678,30 +609,13 @@ fn observed_owner_mounts(
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?)),
         ).optional()?;
         let Some((transport, stalled_at_seq)) = origin else { continue; };
-        let retained = head.query_row(
-            params![run, mount.source_id.as_str()],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
-                      row.get::<_, i64>(3)?, row.get::<_, String>(4)?)),
-        ).optional()?;
-        let measurement = if let Some((journal_seq, source_cursor, source_time_ms, valid_until_ms, value)) = retained {
-            let freshness = if stalled_at_seq.is_some() || !(source_time_ms..valid_until_ms).contains(&now_ms) {
-                ObservedFreshness::Stale
-            } else if transport.as_deref() == Some("push") {
-                match terminals.source_connected(run, &mount.source_id)? {
-                    Some(true) => ObservedFreshness::Fresh,
-                    Some(false) => ObservedFreshness::Stale,
-                    None => ObservedFreshness::Unknown,
-                }
-            } else {
-                ObservedFreshness::Unknown
-            };
-            Some(ObservedMeasurement {
-                journal_seq, source_cursor, source_time_ms, valid_until_ms,
-                value: serde_json::from_str(&value)?, freshness,
-            })
-        } else {
-            None
-        };
+        let measurement = retained_measurement::read(
+            db, run, mount.source_id.as_str(), now_ms, stalled_at_seq.is_some(),
+            || match transport.as_deref() {
+                Some("push") => terminals.source_connected(run, &mount.source_id),
+                _ => Ok(None),
+            },
+        )?;
         observed.push(ObservedOwnerMount {
             id: mount.id.as_str().to_owned(), source_id: mount.source_id, view_id: mount.view_id,
             stalled_at_seq, measurement,
@@ -735,9 +649,12 @@ pub(crate) fn dispatch(
         "SELECT EXISTS(SELECT 1 FROM agent_ui_full_turns WHERE run=? AND turn=?)",
         params![step.run, step.turn], |row| row.get(0),
     )?;
-    let Ok(Arguments { request: action }) = serde_json::from_str::<Arguments>(call.arguments)
-    else {
-        return Ok(refused(Code::ToolArgumentsInvalid));
+    let action = match serde_json::from_str::<Arguments>(call.arguments) {
+        Ok(arguments) => arguments.request,
+        Err(error) if asks_for_a_swift_panel(call.arguments) => {
+            return Ok(refused_with(Code::ToolArgumentsInvalid, swift_panel::refusal(&error)));
+        }
+        Err(_) => return Ok(refused(Code::ToolArgumentsInvalid)),
     };
     let swift = swift_enabled(tx, step.run, step.turn)?;
     let panel_only = policy == Policy::MacPanels || (!full && swift);
@@ -752,8 +669,7 @@ pub(crate) fn dispatch(
     }
     let Some(expected) = action.expected() else {
         let owner_mounts = if step.actor == "core" && (full || swift) {
-            let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-            observed_owner_mounts(terminals, tx, step.run, now_ms)?
+            observed_owner_mounts(terminals, tx, step.run, retained_measurement::now_ms()?)?
         } else {
             Vec::new()
         };
@@ -842,12 +758,8 @@ pub(crate) fn dispatch(
         },
     )?;
     if let Action::SwiftPanel { id, panel, .. } = &action {
-        let stage = if requires_confirmation { "pending" }
-            else if panel.is_none() { "removed" } else { "committed" };
-        return complete(&serde_json::json!({
-            "revision": revision, "pending": requires_confirmation, "id": id,
-            "surface_id": format!("swift-{id}"), "stage": stage, "visibility": "unverified",
-        }));
+        let change = panel.as_ref().map_or(PanelChange::Remove, |panel| PanelChange::Save { title: panel.title() });
+        return complete(&PanelReceipt::new(revision, id, change, requires_confirmation));
     }
     if matches!(action, Action::Panel { view: Some(_), .. }) {
         return complete(&serde_json::json!({

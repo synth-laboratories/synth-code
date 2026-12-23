@@ -1,13 +1,17 @@
 """Read displayable subscription facts on demand, without starting model turns."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
+from types import MappingProxyType
 
 from . import account
-from .account_http import EXPIRED_SESSION_CODES, INKLING, SERVICE_HTTP, AdapterCode, AdapterError, api
+from .account_http import INKLING, SERVICE_HTTP, AdapterCode, AdapterError, api
 from .edition import beta_env
+from .fault_words import why
 from .model_privacy import INKLING_RETENTION, privacy
+from .shoal import EXPIRED_SESSION_CODES
 
 SERVICE_TIERS = ("standard", "fast", "ultrafast")
 
@@ -171,6 +175,13 @@ class AllowanceRefusal(StrEnum):
     MALFORMED = "allowance_malformed"
 
 
+ALLOWANCE_WORDS: Mapping[AllowanceRefusal, str] = MappingProxyType({
+    AllowanceRefusal.FETCH_FAILED: "no answer from Synth",
+    AllowanceRefusal.ORG_MISMATCH: "it belongs to another organization",
+    AllowanceRefusal.MALFORMED: "answer not readable",
+})
+
+
 @dataclass(frozen=True, slots=True)
 class Allowance:
     remaining: Decimal
@@ -184,7 +195,7 @@ class Allowance:
 @dataclass(frozen=True, slots=True)
 class NoIncludedAllowance:
     def render(self) -> str:
-        return "None"
+        return "None included"
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +205,7 @@ class AllowanceUnavailable:
     cause: str
 
     def render(self) -> str:
-        return f"Unavailable ({self.code}: {self.cause})"
+        return f"Unavailable · {ALLOWANCE_WORDS[self.code]}"
 
 
 def allowance(base, token, organization) -> Allowance | NoIncludedAllowance | AllowanceUnavailable:
@@ -221,7 +232,7 @@ def allowance(base, token, organization) -> Allowance | NoIncludedAllowance | Al
         return AllowanceUnavailable(AllowanceRefusal.MALFORMED, "billing.balance.included_allowance", exc.code)
     except (KeyError, TypeError, ValueError) as exc:
         return AllowanceUnavailable(
-            AllowanceRefusal.MALFORMED, "billing.balance.included_allowance", f"{type(exc).__name__}: {exc}"
+            AllowanceRefusal.MALFORMED, "billing.balance.included_allowance", why(exc)
         )
     return Allowance(remaining, limit, reset)
 
@@ -244,7 +255,9 @@ def codex(*, probe_usage: bool = False) -> AccountStatus:
 def _format_synth_login_result(result: dict) -> str:
     account_state = result.get("account_state")
     if account_state != "verified":
-        return "Synth could not verify your account. Run /login synth again in a minute."
+        from .account_check import signed_in_unchecked_line
+
+        return signed_in_unchecked_line(AdapterCode.parse(str(account_state)), login="/login synth")
     grant = result.get("inference_grant")
     if grant in ("verified", "configured_unverified"):
         return "Synth account verified · Inkling active"
@@ -297,28 +310,21 @@ def synth_login(action="synth", *, _login_fn=None, _browser_available=None):
     runner = _login_fn or (
         (lambda dev: _run_synth_login(dev, renew=True)) if explicit_renew else _run_synth_login
     )
-    import curses
+    from .lent_terminal import lent_terminal
 
-    suspended = False
     try:
-        curses.def_prog_mode()
-        curses.endwin()
-        suspended = True
-    except curses.error:
-        suspended = False
-    try:
-        return runner(use_device)
+        with lent_terminal():
+            return runner(use_device)
     except ImportError:
         return "Install synth-code[synth] to sign in"
     except oauth.SignInTimedOut as error:
         return f"{error} Run /login synth to try again."
-    except (RuntimeError, AdapterError):
+    except (RuntimeError, AdapterError) as error:
+        if ended := oauth.stop_words(str(error).rpartition(": ")[2]):
+            return f"{ended} Run /login synth to try again."
         return "Synth sign-in could not finish. Check your connection and run /login synth again."
     except KeyboardInterrupt:
         return "Synth sign-in canceled"
-    finally:
-        if suspended:
-            curses.reset_prog_mode()
 
 
 def _mcp_login(server_id):
@@ -374,6 +380,33 @@ def assigned_roles(profile, provider):
     return "Unassigned"
 
 
+def synth_signed_in() -> bool:
+    """Whether this person has a Synth account here, from local files alone."""
+    from .auth_session.schema import AuthProvider, StatusRequest
+    from .auth_session.service import AuthSessionService
+
+    return AuthSessionService().status(StatusRequest(provider=AuthProvider.SYNTH)).authenticated
+
+
+def signed_in(provider: str) -> bool:
+    """Whether the account of PROVIDER, an `OPTIONS` key, is signed in here."""
+    if provider not in BINDINGS:
+        raise ValueError(f"unknown account {provider}")
+    return codex().state == "Connected" if provider == "codex" else synth_signed_in()
+
+
+def starting_profile(profile: Mapping) -> dict:
+    """PROFILE for a first run: a person with a ChatGPT account and no Synth account starts on ChatGPT."""
+    chatgpt = {role: BINDINGS["codex"] for role in ROLE_FIELDS["both"] if profile.get(role) == BINDINGS["synth"]}
+    return {**profile, **(chatgpt if chatgpt and signed_in("codex") and not signed_in("synth") else {})}
+
+
+def core_scope(profile: Mapping, provider: str) -> str:
+    """The roles that move when Core moves to PROVIDER: side agents come along if their own account is signed out."""
+    side = next((key for key, name in BINDINGS.items() if name == profile.get("side")), None)
+    return "core" if side in (None, provider) or signed_in(side) else "both"
+
+
 def assign(client, arguments, profile, revision):
     parts = arguments.split()
     if (
@@ -402,7 +435,7 @@ def picker_lines(futures, selected, profile=None, action="login"):
         if future.done():
             error = future.exception()
             facts = (
-                AccountUnavailable(AccountCheckFault.RAISED, f"{type(error).__name__}: {error}")
+                AccountUnavailable(AccountCheckFault.RAISED, why(error))
                 if error is not None
                 else future.result()
             )

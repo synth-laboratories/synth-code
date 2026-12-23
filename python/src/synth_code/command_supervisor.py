@@ -21,22 +21,25 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import BinaryIO
 from uuid import UUID, uuid5
 
+from .command_custody import COMMAND_LEASE, lease
 from .limits import LIMITS
+from .process_group import signal_group
 
 __all__ = ("main", "supervise")
 
 WORKLOAD = "command"
 # exit.json ending -> Glyph lifecycle; a clean exit (status 0) is `completed`. A cancel is `failed`
 # (ending/reason `command_cancelled`): the bridge reads `failed` as Failed, so Core's `failed`
-# monitor wakes; a `cancelled` lifecycle without finalize would never end the stream.
+# monitor wakes. The bridge ends the stream on this row, finalized or not.
 _LIFECYCLE = {"exited": "failed", "signaled": "failed", "timeout": "failed", "cancelled": "failed",
-              "output_too_large": "failed"}
+              "output_too_large": "failed", "not_started": "failed"}
 
 
 class _Cancelled(Exception):
@@ -52,10 +55,17 @@ def _on_cancel(_signum: int, _frame: object) -> None:
 
 
 def _kill_group(process: subprocess.Popen, grace_seconds: float) -> None:
-    """TERM the whole group, then always KILL it after the grace: a child may outlive its leader."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    """TERM the whole group, then always KILL it after the grace: a child may outlive its leader.
+
+    On Linux KILL comes at once. The leader there is Bubblewrap, which gives the command no grace, and a
+    sandbox that is still being made ignores TERM and then leaves the group: the command would run on.
+    """
+    if sys.platform == "linux":
+        signal_group(process.pid, signal.SIGKILL)
+        process.wait()
+        return
+    if not signal_group(process.pid, signal.SIGTERM):
+        process.wait()
         return
     try:
         process.wait(timeout=grace_seconds)
@@ -63,10 +73,7 @@ def _kill_group(process: subprocess.Popen, grace_seconds: float) -> None:
         pass
     else:
         time.sleep(0.1)
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    signal_group(process.pid, signal.SIGKILL)
     process.wait()
 
 
@@ -78,9 +85,17 @@ def _collect_output(
     deadline: float,
     read_chunk_bytes: int,
     output_bytes_max: int,
+    *,
+    ends_with_command: bool,
 ) -> int:
+    """Keep what the command writes until every writer closed it; return the command's status.
+
+    ENDS_WITH_COMMAND: what the command left running is killed as soon as the command itself is
+    over, also when it still holds the output open.
+    """
     assert process.stdout is not None and process.stderr is not None
     written = 0
+    over = False
     with selectors.DefaultSelector() as streams:
         streams.register(process.stdout, selectors.EVENT_READ, stdout)
         streams.register(process.stderr, selectors.EVENT_READ, stderr)
@@ -88,7 +103,11 @@ def _collect_output(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(process.args, 0)
-            for source, _ in streams.select(remaining):
+            ready = streams.select(min(remaining, LIMITS.command_end_poll_seconds) if ends_with_command else remaining)
+            if ends_with_command and not over and process.poll() is not None:
+                over = True
+                signal_group(process.pid, signal.SIGKILL)
+            for source, _ in ready:
                 chunk = os.read(source.fd, read_chunk_bytes)
                 if not chunk:
                     streams.unregister(source.fd)
@@ -100,7 +119,10 @@ def _collect_output(
                 written += len(retained)
                 if len(retained) != len(chunk):
                     raise _OutputTooLarge
-    return process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    status = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    if ends_with_command and not over:
+        signal_group(process.pid, signal.SIGKILL)
+    return status
 
 
 def _open_log(path: Path) -> BinaryIO:
@@ -261,9 +283,22 @@ def _file_manifest(job: dict, before: dict | None, cause: str | None) -> dict:
     return result
 
 
+def _private_environment(job: dict) -> dict[str, str]:
+    """The values that ``job.json`` names a file for. The file is used once."""
+    named = job.get("private_environment")
+    if named is None:
+        return {}
+    path = Path(named)
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as stream:
+        values = json.loads(stream.read())["environment"]
+    path.unlink()
+    return values
+
+
 def supervise(root: Path) -> dict:
     job = json.loads((root / "job.json").read_text(encoding="utf-8"))
     before, inventory_cause = _baseline(job.get("writes", []))
+    private = _private_environment(job)
     began = time.monotonic()
     grace_seconds = job["stop_grace_seconds"]
     signal.signal(signal.SIGTERM, _on_cancel)
@@ -271,14 +306,22 @@ def supervise(root: Path) -> dict:
         _open_log(root / "output.log") as log,
         _open_log(root / "stdout.log") as stdout,
         _open_log(root / "stderr.log") as stderr,
+        # Taken before the command starts, so a killed supervisor with no command lease started none.
+        lease(root / COMMAND_LEASE) as held,
     ):
-        child_env = {k: v for k, v in job["env"].items() if k != "OSC7577_TOKEN"}
-        process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=child_env, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        child_env = {k: v for k, v in job["env"].items() if k != "OSC7577_TOKEN"} | private
+        try:
+            process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=child_env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                       pass_fds=(held,))
+        except OSError as error:  # Nothing ran, so this is a failure and never an unknown outcome.
+            print(f"command_not_started stage=spawn cause={type(error).__name__}: {error}", file=sys.stderr)
+            return _record(root, job, began, "not_started", None, "command_not_started", before, inventory_cause)
         try:
             (root / "command.pid").write_text(str(process.pid), encoding="utf-8")
             status = _collect_output(process, log, stdout, stderr, began + job["timeout_seconds"],
-                                     job["read_chunk_bytes"], job["output_bytes_max"])
+                                     job["read_chunk_bytes"], job["output_bytes_max"],
+                                     ends_with_command=job["ends_with_command"])
             ending, code = ("exited", None) if status >= 0 else ("signaled", f"command_signal_{-status}")
         except subprocess.TimeoutExpired:
             _kill_group(process, grace_seconds)
@@ -298,8 +341,15 @@ def supervise(root: Path) -> dict:
                 process.stdout.close()
             if process.stderr is not None:
                 process.stderr.close()
+    return _record(root, job, began, ending, status, code, before, inventory_cause)
+
+
+def _record(root: Path, job: dict, began: float, ending: str, status: int | None, code: str | None,
+            before: dict | None, inventory_cause: str | None) -> dict:
+    """Publish how the command ended: the exit record first, then the run's last row."""
     exit_record = {"ending": ending, "status": status, "code": code,
-                   "duration_ms": int((time.monotonic() - began) * 1000)}
+                   "duration_ms": int((time.monotonic() - began) * 1000),
+                   "ended_ms": time.time_ns() // 1_000_000}
     exit_record["file_manifest"] = _file_manifest(job, before, inventory_cause)
     staged = root / "exit.json.tmp"
     staged.write_text(json.dumps(exit_record), encoding="utf-8")

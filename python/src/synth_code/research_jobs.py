@@ -86,6 +86,10 @@ class Request:
             raise ValueError("Research job request too large")
 
 
+class ResearchJobUnknown(ValueError):
+    """No job has the name that was asked for."""
+
+
 class Job:
     def __init__(self, state: Path, run: str, workspace: Path, operation: str):
         # Detached Rex jobs (SYN-6289) are a public v0.0.2 surface; only the research
@@ -172,7 +176,7 @@ class Job:
                         worker = None
                 else:
                     command = [
-                        sys.executable, "-m", "synth_code.research_job_worker", str(self.directory),
+                        sys.executable, "-P", "-m", "synth_code.research_job_worker", str(self.directory),
                     ]
                     with (self.directory / "worker.log").open("ab") as log:
                         worker = subprocess.Popen(
@@ -356,7 +360,7 @@ class Job:
         value = self.read("request")
         if value is None:
             if required:
-                raise ValueError(f"Research job operation is unknown: {self.scope[2]}")
+                raise ResearchJobUnknown(f"No research job is named {self.scope[2]}")
             return None
         value["runner"] = Runner(value["runner"])
         value["arguments"] = tuple(value["arguments"])

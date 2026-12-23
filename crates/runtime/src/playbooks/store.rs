@@ -131,7 +131,7 @@ pub(crate) fn workspace_drift_warning(db: &rusqlite::Connection, agent: &str) ->
     let Some(latched) = at(db, agent, 1)? else {
         return Ok(None);
     };
-    match crate::turn_context::docs::playbook_seed(db, agent)? {
+    match crate::turn_context::docs::playbook_seed(db, agent)?.lookup {
         crate::turn_context::docs::DocLookup::Found {
             path,
             origin: crate::turn_context::docs::DocOrigin::Workspace,
@@ -162,7 +162,12 @@ pub(crate) fn current_or_seed_with_warning(
         let workspace_warning = workspace_drift_warning(tx, agent)?;
         return Ok(Ok(PlaybookSnapshot { playbook, workspace_warning }));
     }
-    let body = match crate::turn_context::docs::playbook_seed(tx, agent)? {
+    let seed = crate::turn_context::docs::playbook_seed(tx, agent)?;
+    if let (Some(refusal), Some(path)) = (seed.refused, seed.lookup.path()) {
+        let reader = crate::project_file_notice::Reader { run: at.run, turn: at.turn, cause: at.cause };
+        crate::project_file_notice::record(tx, reader, path, refusal)?;
+    }
+    let body = match seed.lookup {
         crate::turn_context::docs::DocLookup::Found { body, .. } => body,
         crate::turn_context::docs::DocLookup::Missing { .. } => return Ok(Err(PlaybookRefusal::SeedMissing)),
     };

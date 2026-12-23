@@ -20,6 +20,7 @@ from typing import Any
 
 from .local_index_readonly import IndexExcerpt
 from .paired_comparison import ComparisonDecision, EvidenceCitation, canonical_sha256
+from .redact import redact
 
 __all__ = (
     "BUNDLE_SCHEMA",
@@ -244,7 +245,7 @@ class ReceiptRecorder:
 def redact_receipt_payload(value: Any) -> Any:
     """Recursively drop engine/path/auth/env fields and redact inline secret values."""
     if isinstance(value, str):
-        return _SECRET_VALUE_RE.sub("[REDACTED]", value)
+        return redact(_SECRET_VALUE_RE.sub("[REDACTED]", value))[0]
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for raw_key, item in value.items():

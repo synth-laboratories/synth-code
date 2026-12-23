@@ -6,6 +6,8 @@ Synth Code keeps user configuration explicit, bounded, and inspectable. Workspac
 
 Every run stores its active JSON profile in the local journal. The public starter defines `protocol`, `core`, `side`, `wake`, `attention` (`min_delta`, `limit`, `notify`), `advisor`, `subagents`, and `machines`.
 
+`"wake": "manual"` holds back Core only. Side agents keep their own schedule until `"subagents"` is `"off"`.
+
 ```sh
 synth-code profile init       # write the starter and back up any existing profile file
 synth-code profile show       # print the resolved workspace profile or packaged default
@@ -25,16 +27,29 @@ Place `AGENTS.md` in your workspace root (or any ancestor directory up to `~`).
 - Loaded at session start for the **core** agent only; side agents do not read `AGENTS.md`.
 - Each file is capped at **32 KiB** (`32768` bytes); longer bodies keep their leading valid UTF-8 prefix and are flagged as truncated.
 - Edits made mid-session do not mutate an already-started session.
+- It may be a link to another file of the same repository. A link that leads elsewhere, a credentials file or anything but an ordinary text file is not read, and the conversation says so once. The same holds for the other files Synth Code reads from the folder by itself.
 - Inspect the resolved documents and guide index inside the terminal with `/context`.
+
+## Agent instructions in the project (`agents/`)
+
+A file `agents/core.md` in the opened folder takes the place of the main agent's shipped instructions,
+from its next turn and without a question. The same holds for the other agents' files in `agents/` and
+their playbooks in `synth_code_plugins/subagents/playbooks/`.
+
+- Look at these files before you work in a folder that someone else made.
+- `/context` names the copy in use after each file: `this project's` or `shipped`.
+- Approval cards, the sandbox and the files that are never read do not depend on this text.
 
 ## Project memory (`/memory`)
 
 Each workspace keeps its own reporting units and recall; nothing carries to another project.
 
 ```text
-/memory                          # Units · thousands · your correction   /   Recall · on · 1 entry
+/memory                          # Units · thousands · project correction   /   Recall · on · 1 entry
 /memory units original|thousands|millions
-/memory undo                     # undo the last preference change
+/memory length concise|standard|detailed   # also: timing, ordering, density, placement, display_mode
+/memory length detailed default  # last word: project (as written above), default or interaction
+/memory undo                     # undo the last preference change; takes the same last word
 /memory reset                    # clear this project's preferences
 /memory recall on|off [--forget] # --forget also purges saved entry text
 /memory remember TEXT            # save one recall entry (recall must be on)
@@ -62,11 +77,14 @@ Side agents (Manager, Advisor, and Visualizer) are **on by default** and run on 
 
 From the CLI, pass `--provider`, `--model`, and `--effort` to `synth-code open`.
 
+`synth-code model matrix` prints the models built into this version. [Model support](model-support.md) is the same table.
+
 ## MCP servers and skills
 
 - **Add, authenticate, and enable:** register a catalog server with `synth-code mcp add linear`, an HTTP server with `synth-code mcp add --id ID --url URL`, or a stdio server with `synth-code mcp add --id ID --stdio COMMAND`. For an HTTP server that uses OAuth, sign in with `synth-code mcp login ID`. Enable the server in the current workspace with `/mcp enable ID` or `synth-code mcp enable ID`. A repo's `synth-code.toml` alone never activates a server without your trust record in `~/.synth-code/mcp/trust.json`.
 - **Reads vs. writes:** read tools run directly (including sandboxed read-only chaining via `mcp_run`); write tools and unclassified tools pause on an approval card. See [MCP servers](MCP.md) and [Data and network](NETWORK.md) for details.
 - **Headless server:** start or reuse a workspace run with `synth-code serve` and attach stdio MCP clients with `synth-code mcp serve`. Use `synth-code serve --foreground` to run only the daemon under a supervisor. For standalone side-agent MCP, use an explicit review run, such as `synth-code --run review-draft serve-mcp`.
+- **Approvals over MCP:** in the beta edition a connected client may approve what the run's agent asks for; in the public edition it may not until you allow it. `synth-code mcp approvals on|off` changes this for one run, and `/mcp`, `synth-code mcp approvals` and the `session_info` tool show it. An effect that a client proposed itself always waits for you.
 - **Skills and guides:** inspect bundled and workspace skills with `synth-code skills <dir>`, `synth-code skill list`, and `/skills`. Persistent `skill pin` / `skill unpin` mutations remain beta-only (`edition_unavailable`).
 - **Download a Synth skill:** run `synth-code skill download NAME --commit COMMIT --sha256 SHA256` with the full public release commit and the matching entry in `extensions/SHA256SUMS`. Verify the pin source before installing. The download is read-only from the Synth repository and refuses modified bytes. Read the installed guide with `synth-code skill show NAME`, `/skills read NAME`, or the MCP skill reader. The verified cache works offline.
 - **Download a Synth pack:** use `synth-code plugins download NAME --commit COMMIT --sha256 SHA256` with the corresponding public release commit and `extensions/SHA256SUMS` entry. The Paired Review pack provides a read-only card. Read its guide with `synth-code skill show paired-review`, then attach the comparison source from the owner CLI.
@@ -127,6 +145,17 @@ grant's budget still applies. Model findings cite verified steps and leave
 native grades intact. Unchanged traces reuse cached findings. Usage reports
 cover the current run's uncached model calls.
 
+## Panel scripts
+
+`~/.synth-code/panels.lua` listens to the session's panels and binds keys in `/blocks`. A plugin that is on may bring a `panels.lua` of its own (see `docs/plugin-sdk.md`).
+
+A project may offer `.synth-code/panels.lua`. The terminal shows its whole text and asks. It runs only after **Allow**, only in that folder, and only with those bytes; a changed file waits for a new answer. `/permissions` shows the answer and opens it again. The answers are in `~/.synth-code/panel-scripts.json`.
+
+```bash
+synth-code blocks check          # every panel script: ready, failed, waiting or off
+synth-code blocks examples       # the scripts that ship with Synth Code
+```
+
 ## Side-agent playbooks
 
 Each side agent (`manager`, `advisor`, `visualizer`) maintains a workspace-scoped, append-only `agent.playbook` document in the run journal, so revisions carry across runs:
@@ -145,7 +174,7 @@ Selected defaults:
 | `user_message_bytes_max` | `2048` bytes | Typed refusal (larger text uses input blobs) |
 | `paste_inline_bytes_max` | `1024` bytes | Collapses to `[Pasted N lines]` blob placeholder |
 | `paste_bytes_max` | `32768` bytes | Typed refusal |
-| `rust_step_output_tokens` | `12288` tokens | Per-step model output cap |
+| `rust_step_output_tokens` | `32768` tokens | Per-step model output cap |
 | `approval_grace_seconds` | `0.3` s | Suppresses accidental type-ahead approval keys |
 | `rust_runtime_idle_exit_seconds` | `600` s | Idle runtime exits automatically with no client or active work |
 | `mcp_run_timeout_seconds` | `30` s | Read-only MCP script wall-time cap |
@@ -162,15 +191,35 @@ Download Rex for macOS from [Superlogical](https://www.superlogical.com/rex/docs
 
 ### Rex API compatibility matrix
 
-| Rex API revision | Rex release baseline | Supported features |
-| --- | --- | --- |
-| **API 24** | Rex `0.1.0-preview.25` | Baseline in-pane status, session resume, single-shot split open with custody reconciliation fallback, read-only custom action bridge, and lab helpers. |
-| **API 37+** | Rex `1.0.x` or later | Full API 24 baseline plus dynamic `help.all` capability discovery, idempotent creation (`session.create`, `session.new_window`, `session.new_split`, `session.new_layer`, `session.new_block`), native floating layers, detached blocks, `focus_history.reverse`, undoable close, and `server.apple.privacy_status`. |
+| Rex | What works |
+| --- | --- |
+| **API 24** (`0.1.0-preview.25`) | Status, session resume, splits, actions and lab helpers |
+| **API 31** (`1.0.1`) and later | Also floating panels, detach and attach, undo of a close, focus history, repeat-safe splits and floating panels, and the privacy status |
+
+`synth-code rex doctor` reads the methods the server lists. The revision number decides nothing.
+
+Pages: [the module](rex/module.md), [actions and keys](rex/actions.md), [panels](rex/panels.md), [layouts](rex/layouts.md), [hooks](rex/hooks.md), and [a tour from a key to a hook](rex/tour.md).
 
 Synth Code bundles `synth_code.lua` and optional lab helpers for arranging and navigating side panes inside Rex:
 
 ```sh
-synth-code rex setup          # install or refresh the opt-in synth_code.lua helper
+synth-code rex enable         # install synth_code.lua, load it from init.lua and reload Rex
+synth-code rex reload         # read your action file again
+synth-code rex safe [on|off]  # Synth Code's own actions only, without your actions and keys
+synth-code rex disable        # stop loading the module; init.lua gets its old bytes back
+synth-code rex uninstall      # disable, and remove the module
+synth-code rex actions        # list every action (supports --json, --describe NAME, --mcp-tools)
+synth-code rex preview NAME   # what an action would do here, and what this Rex server lacks for it
+synth-code rex run NAME --session SESSION [--args JSON]
+synth-code rex recipes        # list saved layouts (supports --json, --store FOLDER)
+synth-code rex recipes save|preview|apply|disable|enable NAME --session SESSION
+synth-code rex recipes restore --session SESSION
+synth-code rex hooks          # list hooks and how each last ran
+synth-code rex hooks add NAME EVENT ACTION [--args JSON]
+synth-code rex hooks on|off|try|runs|remove NAME
+synth-code rex project        # this folder's actions: preview, `enable SHA256`, `disable`
+synth-code rex mcp --session SESSION  # the same actions as MCP tools for one pane
+synth-code rex setup          # install or refresh synth_code.lua only
 synth-code rex doctor         # verify PATH, Rex CLI/server help.all capabilities, macOS privacy, synth_code.lua, and config
 synth-code rex doctor --json  # emit machine-readable JSON diagnostics (exit 0 on pass/warn, 1 on fail)
 synth-code rex status         # print current Rex preflight and server capability status (supports --json)
@@ -183,11 +232,14 @@ Use `synth-code rex lab-lua` to print the lab Lua to stdout.
 
 - **Preflight diagnostics (`synth-code rex doctor`):** checks `synth-code` visibility on `PATH` (including `uv tool dir --bin` when applicable), `rex` CLI availability (`rex version`), live Rex server reachability and `help.all`-verified capabilities (`idempotent_creation_methods`, `floating_layers`, `detach_block`, `focus_history`, `undo_close`, `privacy_status`, and `block_creators`, or `warn` when offline), installed `synth_code.lua` SHA-256 parity and `init.lua` `require("synth_code")`, `rex config check` validation of Synth Code actions and OSC 7577 resume trust rules, and a `macos_privacy` check via `server.apple.privacy_status` (redacting home paths and warning/skipping gracefully offline or on non-macOS hosts). Pass `--dir DIR` to inspect a non-default Rex config directory or `--rex-server unix://...` to target an isolated Rex socket.
 - **Standalone helpers (`rex privacy` and `rex back`):** `synth-code rex privacy [--json]` queries `server.apple.privacy_status` with redacted paths; `synth-code rex back [--session SESSION] [--window WINDOW] [--json]` invokes `focus_history.reverse` so users and Lua actions can return to the previous Rex pane without extra wrappers.
-- **Idempotent splits and native floating layers:** when connected to a Rex server at API revision 37 or newer, companion pane opens pass a deterministic `idempotency_key` to `session.new_split` across initial requests and bounded retries, and `float_tool` opens native `session.new_layer` floating panels (`focus=False`, fractional bounds) directly. Older servers (such as API revision 24) fall back cleanly to single-shot splits and custody reconciliation without sending unsupported fields.
+- **Own actions and keys:** `~/.synth-code/rex/actions.toml` holds `schema = "synth-code.rex-actions.v1"`, `[[actions]]` (`name`, `title`, `params`, `steps = [{ action, args }]`) and `[[keys]]` (`key`, `action`, `args`, `replace`). A key that Rex's configuration already uses is kept unless `replace = true`; `synth-code rex run synth_code_keys` lists both. A project offers actions, never keys, in `.synth-code/rex-actions.toml`; they stay off until you enable the file's exact SHA-256, and an edit turns them off again.
+- **Panels:** `synth_code_panel_open` opens a comparison or a question in a floating layer, or in a split where the server has no layers. Minimize, restore, resize, order, detach, attach, pin, close and reopen are actions too. Close and reopen run only from the palette or a key.
+- **Layouts:** `~/.synth-code/rex/layouts/NAME.json` holds `schema`, `enabled` and `panels`, each with `name`, `panel` (`comparison` or `question`) and `at`. `at.place` is `float` (`x`, `y`, `width`, `height`, `minimized`), `right`, `left`, `above` or `below` (`share`, and `beside` for another panel), `tab` or `detached`. A wrong field is refused by its name. Applying reuses open panels, opens the missing ones and never moves the pane that has the focus. Restoring closes only the panes the layout made. The front-to-back order of floating panels, pins and evidence are not saved. To use a key, bind `synth_code_layout_apply` with `args = { name = "NAME" }`.
+- **Idempotent splits and native floating layers:** when the Rex server's own `help.all` lists the methods, companion pane opens pass a deterministic `idempotency_key` to `session.new_split` across initial requests and bounded retries, and `float_tool` opens native `session.new_layer` floating panels (`focus=False`, fractional bounds) directly. Older servers (such as API revision 24) fall back cleanly to single-shot splits and custody reconciliation without sending unsupported fields.
 
 - **Platform scope:** this setup documents the **macOS** desktop path for in-pane status, resume and lab actions.
-- **Upgrade:** after upgrading `synth-code` (`uv tool upgrade synth-code` or `synth-code update`), rerun `synth-code rex setup` to update `~/.config/rex/synth_code.lua`. Unmodified shipped copies upgrade automatically with a timestamped backup; local edits are preserved unless you pass `--force`.
-- **Clean removal:** delete `~/.config/rex/synth_code.lua` (and `~/.config/rex/synth_code_lab.lua` if installed) and remove the `require("synth_code")` line from `~/.config/rex/init.lua`.
+- **Upgrade:** after upgrading `synth-code` (`uv tool upgrade synth-code` or `synth-code update`), rerun `synth-code rex enable` to update `~/.config/rex/synth_code.lua`. Unmodified shipped copies upgrade automatically with a timestamped backup; local edits are preserved unless you pass `--force`.
+- **Clean removal:** run `synth-code rex uninstall`, and delete `~/.config/rex/synth_code_lab.lua` if you installed it.
 - **Attach to Rex:** use the global `--rex-server` option to select a Rex socket when reattaching. The terminal keeps the selected server when it opens or reloads panes.
 - **Program Resume (OSC 7577):** when the interactive TUI attaches to a TTY with a valid `OSC7577_TOKEN` (in Rex or any standalone terminal supporting OSC 7577), Synth Code emits a signed OSC 7577 frame carrying its exact reattach `argv` (`synth-code --state … --run … attach`), absolute workspace `cwd`, process ID, timestamp, and SHA-256 MAC (`sha256(body:token)` within the 2048-byte frame cap). In standalone non-Rex terminals only OSC 7577 is emitted (Rex-specific OSC 7501 status frames are suppressed).
   - **Lifecycle:** intentional user exits (`/exit`, `Ctrl+D`, or confirmed double `Ctrl+C`) emit signed `clear=1` so exited sessions are not resurrected; crashes, `SIGTERM`, `SIGHUP`, PTY hangup (`EOF`), and `Ctrl+R` / `/layout reload` retain the active resume record so the terminal can restore the session. Switching runs re-reports the new run (or emits `clear=1` if the new run or path cannot be represented within protocol bounds); returning from an external editor (`Ctrl+G`) or `SIGCONT` refreshes the report.
@@ -195,7 +247,7 @@ Use `synth-code rex lab-lua` to print the lab Lua to stdout.
   - **Trust rules (`synth_code.lua`):** `synth_code.lua` installs scoped `resume.trust.synth-code*` rules trusting `synth-code --state <under XDG_STATE_HOME/synth-code>` with `--run <id|uuid>` or `--rex-run-hex <id> <id>`. Commands carrying an explicit `--rex-server` socket URI are intentionally not auto-trusted by default so trust is never broadened to arbitrary socket paths. Because `synth_code.lua` does not execute shell commands at config load while Synth Code reports canonicalized `--state` paths, set `XDG_STATE_HOME` to a canonical path (for example `/private/tmp/...` rather than symlinked `/tmp/...` on macOS) so `rex.match.under(...)` trust matching succeeds.
 - **Studio panels over MCP:** an owner connection discovers live panels opened by `synth-code rex-view studio` in the same workspace, run and state directory. To select a custom socket explicitly, pass `--glyph-panel PANEL_ID=/absolute/socket/path` after `mcp serve`, using the panel ID and socket from the Studio receipt. See [MCP servers](MCP.md).
 - **Read-only custom action scope:** the Rex Lua bridge accepts strictly scoped read/navigation, selection, and lab-state requests backed by the session's per-block binding file and token (capped at `4096` bytes per request). Lua actions cannot approve or deny file effects, grant permissions, or launch jobs.
-- **Unrelated policies:** auto-approve (`/yolo`) and session approval grants remain beta-only in the public edition; every write waits for an explicit owner decision.
+- **Unrelated policies:** auto-approve (`/yolo`), session approval grants (including standing approvals for one tool) and local usefulness measurement remain beta-only and are not in the public edition; every write waits for an explicit owner decision.
 
 See also [Install](INSTALL.md) · [MCP servers](MCP.md) · [Data and network](NETWORK.md) · [Security](../SECURITY.md)
 

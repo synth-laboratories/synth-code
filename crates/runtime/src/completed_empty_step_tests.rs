@@ -24,6 +24,8 @@ struct CompletedEmptyAdapter {
 #[derive(Clone, Copy)]
 enum Reply {
     Empty,
+    /// The output limit ended the step inside its reasoning or a tool call.
+    Cut,
     Tool(&'static str),
     Read,
     Text,
@@ -46,7 +48,7 @@ impl StepTransport for CompletedEmptyAdapter {
             request.get().to_owned(),
         ));
         let mut receipt: StepReceipt = match response {
-            Reply::Empty => serde_json::from_str(&wire(requested.step, "", ""))?,
+            Reply::Empty | Reply::Cut => serde_json::from_str(&wire(requested.step, "", ""))?,
             Reply::Tool(call) => serde_json::from_str(&wire(requested.step, call, ""))?,
             Reply::Read => {
                 let call = json!({
@@ -62,6 +64,16 @@ impl StepTransport for CompletedEmptyAdapter {
             receipt.usage = Some(serde_json::from_value(json!({
                 "input_tokens": 20, "output_tokens": 1, "total_tokens": 21,
                 "output_tokens_details": {"reasoning_tokens": 1}
+            }))?);
+            receipt.pricing = Some(serde_json::from_value(
+                json!({"charge": "0.25", "currency": "USD"}),
+            )?);
+        }
+        if matches!(response, Reply::Cut) {
+            receipt.disposition = Some(StepDisposition::OutputLimit);
+            receipt.usage = Some(serde_json::from_value(json!({
+                "input_tokens": 20, "output_tokens": 32_768, "total_tokens": 32_788,
+                "output_tokens_details": {"reasoning_tokens": 12_000}
             }))?);
             receipt.pricing = Some(serde_json::from_value(
                 json!({"charge": "0.25", "currency": "USD"}),
@@ -249,7 +261,7 @@ async fn completed_empty_staging_sequence_resumes_after_steps_30_and_32() -> Res
     ensure!(receipt.steps.len() == 34 && receipt.messages[0].text == "done");
     for step in [30, 32] {
         let step = &receipt.steps[step];
-        ensure!(step.confirmed_empty());
+        ensure!(step.confirmed_unanswered());
         ensure!(serde_json::to_value(&step.pricing)?["charge"] == "0.25");
     }
     ensure!(facts(&journal, "effect.proposed")? == 1);
@@ -287,9 +299,9 @@ async fn completed_empty_exhaustion_after_intervening_refusal_keeps_receipts_wit
     }
     locked(&journal.db, |db| {
         let observed: u32 = db.query_row(
-            "SELECT count(*) FROM turn_steps WHERE state='closed' AND json_extract(receipt,'$.disposition')='completed_empty'
+            "SELECT count(*) FROM turn_steps WHERE state=?1 AND json_extract(receipt,'$.disposition')='completed_empty'
              AND json_extract(receipt,'$.usage.total_tokens')=21 AND json_extract(receipt,'$.pricing.charge')='0.25'",
-            [],
+            [crate::turn_steps::StepState::Closed.as_str()],
             |row| row.get(0),
         )?;
         ensure!(observed == 2);
@@ -445,5 +457,51 @@ async fn completed_empty_restart_rejects_spoofed_model_before_dispatch() -> Resu
     };
     ensure!(error.to_string() == "completed_empty_replay_receipt_invalid");
     ensure!(adapter.requests.len() == 1);
+    Ok(())
+}
+
+/// Only the owner asks again: no request follows, and the cut step keeps its receipt.
+#[tokio::test]
+async fn an_answer_cut_at_the_output_limit_ends_the_turn_and_keeps_its_charge() -> Result<()> {
+    let journal = journal("output-limit-ends")?;
+    let _workspace = bind_read_workspace(&journal)?;
+    register_core(&journal)?;
+    let user =
+        RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let spec = turn(&journal, &user);
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = CompletedEmptyAdapter {
+        script: vec![Reply::Read, Reply::Cut, Reply::Text],
+        requests: Vec::new(),
+    };
+    let Err(error) = drive(&journal.db, &registry, &spec, &mut adapter).await else {
+        anyhow::bail!("expected the turn to end");
+    };
+    let fault = error.downcast::<EngineFault>()?;
+    ensure!(fault.detail.code == FaultCode::OutputLimitReached, "{fault:?}");
+    ensure!(fault.label == "The answer was too long");
+    ensure!(fault.detail.shoal_response_id.as_deref() == Some("resp_1"));
+    ensure!(adapter.requests.len() == 2);
+    ensure!(facts(&journal, "step.output_limit")? == 1);
+    let charge: String = journal.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.query_row(
+        "SELECT json_extract(receipt,'$.pricing.charge') FROM turn_steps WHERE step=1", [], |row| row.get(0),
+    )?;
+    ensure!(charge == "0.25");
+    Ok(())
+}
+
+#[test]
+fn an_output_limit_receipt_has_to_prove_that_nothing_was_answered() -> Result<()> {
+    let mut receipt: StepReceipt = serde_json::from_str(&wire(0, "", ""))?;
+    receipt.disposition = Some(StepDisposition::OutputLimit);
+    ensure!(admit_step(receipt.clone(), &expect(0)).is_ok());
+    let mut unmeasured = receipt.clone();
+    unmeasured.usage = None;
+    ensure!(admit_step(unmeasured, &expect(0)).is_err());
+    for wire in [wire(0, r#"{"call_id":"c","name":"x","arguments":"{}"}"#, ""), wire(0, "", "half")] {
+        let mut answered: StepReceipt = serde_json::from_str(&wire)?;
+        answered.disposition = Some(StepDisposition::OutputLimit);
+        ensure!(admit_step(answered, &expect(0)).is_err());
+    }
     Ok(())
 }

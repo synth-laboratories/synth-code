@@ -124,6 +124,31 @@ pub(crate) struct SideOutcomeFact {
     pub(crate) recap: Option<crate::turn_facts::StoredText>,
 }
 
+/// Use the adapter's current credential observation for each call. A later step
+/// can retry after sign-in without a daemon restart or a stale negative cache.
+pub(crate) fn credential_refusal(turn: &crate::step_loop::StepTurn<'_>, error: anyhow::Error) -> anyhow::Error {
+    use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+    use crate::step_transport::StepTransportError;
+
+    if turn.role != crate::step_loop::StepRole::Side {
+        return error;
+    }
+    let Some(StepTransportError::Fault {
+        fault, partial: None, output_observed: false,
+    }) = error.downcast_ref::<StepTransportError>() else {
+        return error;
+    };
+    if fault.code != FaultCode::SignedOut || !matches!(fault.stage, Stage::Admission) {
+        return error;
+    }
+    let mut detail = fault.clone();
+    detail.cause = format!(
+        "side_route_credential_missing: role '{}' on route '{}': {}",
+        turn.actor, turn.provider.id(), fault.cause,
+    );
+    EngineFault::from_provider("daemon", detail, FaultIds::turn(turn.run, turn.turn)).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

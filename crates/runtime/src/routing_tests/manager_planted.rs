@@ -375,7 +375,7 @@ pub(super) async fn stepped_calls(h: &Harness, turn: &'static str, reservation: 
                 .collect();
             let receipt = serde_json::value::RawValue::from_string(r#"{"turn":"resp_1"}"#.to_owned())?;
             crate::turn_steps::record_answered(&tx, &key, &receipt, &[], &calls)?;
-            crate::turn_steps::record_workspace_tools_started(&tx, &key, "core", reservation, &calls)?;
+            crate::turn_steps::record_workspace_tools_started(&tx, &key, "inkling-2-mini", "core", reservation, &calls)?;
             for call in &calls {
                 crate::turn_steps::record_call_settled(&tx, &key, &call.call_id, r#"{"status":"refused"}"#)?;
             }
@@ -463,7 +463,7 @@ fn planted_refused_workspace_evaluate_loop_one_steer() -> Result<()> {
                     };
                     let receipt = serde_json::value::RawValue::from_string(format!(r#"{{"turn":"resp_{step}"}}"#))?;
                     record_answered(&tx, &key, &receipt, &[], std::slice::from_ref(&call))?;
-                    record_workspace_tools_started(&tx, &key, "core", reservation, std::slice::from_ref(&call))?;
+                    record_workspace_tools_started(&tx, &key, "inkling-2-mini", "core", reservation, std::slice::from_ref(&call))?;
                     record_awaiting_approval(&tx, &key, &call_id, &effect_id)?;
                     crate::journal::append_explicit(
                         &tx,

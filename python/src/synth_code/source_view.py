@@ -20,9 +20,10 @@ from .cells import cell_width
 from .evidence_refs import EvidenceRef, EvidenceRefError, EvidenceState, check, refs_in
 from .limits import LIMITS
 from .live_turns import submit
-from .paused_measurement import PANEL_POLL_MS, PausedMeasurements, owner_workspace
+from .paused_measurement import PANEL_POLL_MS, PausedMeasurements, SnapshotReader, inline
 from .plugin_host import SurfaceHost
 from .source_measurement import SourceMeasurement
+from .source_standing import Shown, Standing
 from .source_view_ansi import (
     AnsiRenderResult,
     RenderMode,
@@ -40,6 +41,7 @@ from .view import (
     run_curses,
     sanitize_text,
 )
+from .view_inspector import Inspector, inspector
 from .views import Cursor, CursorBinding, Health, pair_cursor
 from .views.model import CellSpan, Style, StyledLine, line_spans
 
@@ -572,7 +574,7 @@ def _first_fitting(candidates: tuple[str, ...], columns: int) -> str:
 def header_badge(
     view_id: str, view_state: SourceViewState, columns: int, health: Health = Health.CONNECTED,
     *, selected_episode: str | None = None, inspect_hint: bool = True,
-    settled_phase: str | None = None, progress_mismatch: bool = False,
+    settled_phase: str | None = None, progress_mismatch: bool = False, shown: Shown | None = None,
 ) -> tuple[str, str]:
     """Return a visibly distinct header line and style for mode and source health together.
 
@@ -580,7 +582,10 @@ def header_badge(
     (MISMATCH) remains visible alongside INSPECTING and COMPARE at standard and compact widths.
     """
     degraded = _DEGRADED_HEALTH_BADGES.get(health)
-    if settled_phase == "settled" and health is Health.STALE:
+    finished = shown is not None and shown.standing is Standing.FINISHED
+    if health is Health.STALE and shown is not None and (recorded := shown.recorded()) is not None:
+        degraded = (f"STALE · {recorded}", "STALE", "warning")
+    if (settled_phase == "settled" or finished) and health in (Health.STALE, Health.UNAVAILABLE):
         degraded = None
     if progress_mismatch:
         if degraded is None:
@@ -639,6 +644,9 @@ def header_badge(
         style = "warning"
     elif degraded is not None:
         badge, _short, style = degraded
+    elif finished:
+        badge = "FINISHED"
+        style = "muted"
     else:
         badge = "LIVE · following"
         style = "brand"
@@ -755,6 +763,12 @@ def _has_evidence_view(host: SurfaceHost, source: str) -> bool:
     return any(view.id == _EVIDENCE_VIEW_ID for view in entry.pack.manifest.views)
 
 
+def _opener(host: SurfaceHost, source: str, view_id: str) -> Inspector | None:
+    """The view that shows a chosen row of ``view_id``, as its package declares it."""
+    entry = host.sources.get(source)
+    return None if entry is None else inspector(entry.pack.manifest, view_id)
+
+
 def _consumes(host: SurfaceHost, source: str, view_id: str, channel: str) -> bool:
     """Whether ``view_id`` consumes ``channel``: only a consumer is handed a compare pair."""
     entry = host.sources.get(source)
@@ -806,6 +820,10 @@ def render_frame(
             render_view_id = _EVIDENCE_VIEW_ID
             binding = CursorBinding(_TRIAL_CHANNEL)
             cursor_map[_TRIAL_CHANNEL] = state.inspecting
+        elif (opener := _opener(host, source, view_id)) is not None:
+            render_view_id = opener.view
+            binding = CursorBinding(opener.channel)
+            cursor_map[opener.channel] = state.inspecting
         else:
             channel = binding.channel if binding is not None else _TRIAL_CHANNEL
             binding = CursorBinding(channel)
@@ -872,13 +890,15 @@ def render_frame(
     declared = host.declared.get(source)
     entry = host.sources.get(source) or declared
     health = entry.health if entry is not None else Health.CONNECTED
-    if entry is declared and declared is not None and view_id in declared.views:
-        if "measurement" in declared.facts.get("state", {}):
-            health = declared.snapshot().health
+    if (
+        entry is declared and declared is not None and view_id in declared.views
+        and "measurement" in declared.facts.get("state", {})
+    ):
+        health = declared.snapshot().health
     selected = state.selected_key if comparison and state.selected_key in selectable_keys else None
     if comparison and len(visible) < body_rows:
         if state.inspecting is None and selected is not None:
-            action = f"Enter Inspect {_short_inspect_id(selected)} · ↑↓ Select"
+            action = f"Enter inspect {_short_inspect_id(selected)} · ↑↓ select"
         elif max_scroll == 0 and state.inspecting in selectable_keys:
             index = selectable_keys.index(state.inspecting)
             actions = []
@@ -896,6 +916,7 @@ def render_frame(
         view_id, state, columns, health, selected_episode=selected, inspect_hint=inspect_hint,
         settled_phase=_settled_eval_phase(entry),
         progress_mismatch=progress_mismatch,
+        shown=None if entry is None else entry.shown,
     )
     return RenderedSourceFrame(
         header_text=header_text,
@@ -1122,8 +1143,8 @@ def _render(
         )
         if pause_eligible:
             if paused_measurements is None:
-                paused_measurements = PausedMeasurements(owner_workspace(client), client.run)
-            paused = paused_measurements.get(measurement_mounts[0], source, view_id, declared.registration_sha256)
+                paused_measurements = PausedMeasurements(client, SnapshotReader(client), inline)
+            paused = paused_measurements.get(measurement_mounts[0], source, view_id)
         signature = (
             height, width, host.generation, scoped, error, view_state.key_tuple(),
             resource_revision, measurement_validity if paused is None else None, paused,

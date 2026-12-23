@@ -1,0 +1,14 @@
+\section{A paired comparison}\label{sec:trial}
+The retained Craftax evaluation~\cite{craftax} contains 29 matched
+worlds at a common seed. There are 23 gains, one loss and five
+ties when scores within one floating-point step count as equal.
+Two of those ties differ by about $7 \times 10^{-18}$ in the raw data.
+The mean paired improvement from the raw scores is $0.05455$. The reported
+95\% interval is $[0.03900,0.07009]$.
+These observations alone do not establish robustness to new seeds.
+\IfFileExists{figure.pdf}{
+\begin{figure}[h]
+\centering\includegraphics[width=0.64\linewidth]{figure.pdf}
+\caption{Selected world differences from the pinned assessment.}
+\end{figure}
+}{}

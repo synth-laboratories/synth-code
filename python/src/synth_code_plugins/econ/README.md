@@ -86,7 +86,7 @@ for the project and participant. Choose a participant with `--actor`.
 | All three work tabs | [ and ] select a document. V shows its digest and contents. E edits, I imports a regular file, U lists revisions. Page Up and Page Down scroll. |
 | Editor | Arrows, Home, End, Backspace and Delete edit the draft. Ctrl-J inserts a newline. Ctrl-U clears to the caret. Enter saves the replacement. Esc cancels. |
 | Research | P lists public references. C records a verdict and checkpoint note. R shows the history. A requests a proposal for the selected document. Y accepts and N discards. |
-| Proof & Review | G selects a gate. R shows receipts, exact inputs and evidence. Y or N records an independent human verdict with reasons. C compiles in the pinned environment. F requests isolated replay. T imports the original timed receipt. |
+| Proof & Review | G selects a gate. R shows receipts, exact inputs and evidence. Y or N records an independent human verdict with reasons. C compiles and F replays with the Lean chosen in the notebook. T imports the original timed receipt. |
 | Learn & Publish | Enter advances a lesson. D opens discussion. R shows the private transcript. B returns to discussion or requests a fresh transfer problem. A separate reviewer uses Y or N with the learner ID and a reason. |
 | Revisions | O raises an objection against the selected document. X lists objections and accepts the original reader’s resolution once the file changes. |
 | Local preparation | P shows readiness, M the manifest, H records a human decision bound to its SHA-256, and S builds a new local review directory. No network submission is available. |
@@ -117,6 +117,31 @@ for transfer, without coaching history. Return a JSON object with a nonempty
 `reject`. Research tasks are novelty, argument, model, target, solution,
 explanation, manuscript and submission. The owner previews every proposed
 file change. Concurrent revisions invalidate pending work.
+
+### Research traces
+
+A trace is a private folder: `manifest.json` lists each run and model call, and
+`objects/` holds the exact bytes under their SHA-256. While `synth-econ studio` is
+open, each model step of the run goes into `traces/run-<run>` in the project, and each
+collaborator call into `traces/desk-<session>`. A call is saved when it ends, so an
+interrupted run keeps every call before the interruption.
+
+| Command | Effect |
+| --- | --- |
+| `synth-econ trace record-run PROJECT --state STATE --run RUN` | Records a run from its committed journal. Running it again adds only new calls. |
+| `synth-econ trace record-pass` | Records one finished `codex-pass-*` folder. A controller calls it after each pass. |
+| `synth-econ trace finish-run` | Closes the run. Until then the manifest says that the run is open. |
+| `synth-econ trace import-harbor` | Imports a recorded trial. A refused trial leaves nothing behind. |
+| `synth-econ trace validate` | Checks digests, references, call order, lineage and gaps. |
+| `synth-econ trace export-atif`, `import-atif` | Writes or reads `agent/trajectory.json`. An export with a credential is refused. |
+
+A log line that is not an event becomes a gap with its number, size and digest. Unknown
+token counts and costs stay unknown. The trace holds no hidden reasoning. The Synth Code
+journal keeps digests of prompts and tool results, not their text, and the trace says so.
+
+Later work names its kind with `--kind`. A `retry` inherits no output. A `resume` pins a
+checkpoint. A `follow-up` pins a draft and its `--directions`. `downstream` work pins
+each input.
 
 ### Economic figures
 
@@ -171,15 +196,66 @@ Compilation, replay of the accepted statement, economic correspondence,
 mathematical review, didactic review, reader confirmation, timed benchmark
 credit and publication each have separate records.
 
-Local replay requires a trusted, locally available Linux image identified by
-repository digest, with Lean, mathlib and Comparator pinned and available
-offline in a writable `/project` build environment. Configure an
-`environment` JSON artifact with exactly `schema` (value
-`synth.econ.lean-environment.v1`), `image` (digest-pinned repository),
-`lean`, and `comparator`. The operator must select a Unix socket and Docker
-CLI on the local machine. The runner uses the image without pulls or network
-and verifies positive, wrong-target and placeholder controls before replay
-against the approved challenge. The challenge must declare `resolution`.
+Replay runs the proof through Lean on this Mac, offline and in a sandbox. It
+uses the Lean and the built Lean project chosen in the notebook's Tools
+settings, or the ones named with `--lean` and `--lean-project`. The package
+declares its Lean release in the `environment` JSON artifact (schema
+`synth.econ.lean-environment.v1` with `image`, `lean` and `comparator`). A
+different release, or for a published package a different mathlib revision,
+ends the replay without a verdict.
+
+| Verdict | Meaning | Exit |
+| --- | --- | --- |
+| `accepted` | The kernel accepted the proof, it uses only the three standard axioms, and it proves the approved challenge. The two statements are compared as kernel terms, including the definitions below them. | 0 |
+| `compiled_only` | The proof checks, but the package has no separate challenge to compare with. Whether it proves the approved statement is unknown. | 3 |
+| `rejected` | Lean refused the proof, or it is unfinished, uses another axiom, trusts compiled code or proves another statement. | 2 |
+| `not_replayed` | Lean did not judge the proof, or was ended before it could. The `code` says why. Nothing is recorded as a review. | 3 |
+
+The exit code follows the `outcome` field: `proved` is 0, `refused` is 2 and
+`unknown` is 3. A replay that stops on an error also exits 3.
+
+### Public packages
+
+`synth-econ reproduce open` copies a public package into a new folder, after it
+has checked the pin, the exact file list and every digest. It needs no account
+and no network, and it reads the source without changing it. Without
+`--expected-manifest-sha256` the pin is computed from the same copy, so it says
+nothing about where the copy came from.
+
+`reproduce investigate` starts a private project from an opened package, with
+its question, model and challenge. It leaves the published proof out unless you
+ask for it with `--with-proof`. No review is inherited.
+
+`reproduce run` starts a fresh trial of a package that declares a recipe. It
+first shows the program, the place, the model, the longest time, the highest
+cost, what the program reads and writes, and the published number. Nothing
+starts until you run the printed command, which approves exactly that trial.
+The program is yours: it gets the trial's folder as its argument, and prints
+one JSON line last, such as `{"name": "welfare", "value": 50, "cost_usd": 1.2}`.
+It can write only in its own folder, and it cannot read the opened package or
+your sign-ins. The highest cost is shown and compared afterwards. The program
+itself has to keep to it.
+
+A second start of the same `--trial` number shows the first one. `--stop` ends a
+running trial. The exit code is 0 for reproduced, 2 for not reproduced and 3 for
+not comparable.
+
+`claims PROJECT` and `reproduce claims` list what is claimed, by whom and how it
+was checked. The label is worked out from recorded evidence for the current
+files, and cannot be set:
+
+| Label | Evidence |
+| --- | --- |
+| `lean_proved` | Lean checked a proof of the approved statement |
+| `lean_compiled` | Lean checked a proof, and its statement was compared with nothing |
+| `reader_accepted`, `reader_rejected` | An independent reader's review |
+| `author_record` | Only the package says so |
+| `unchecked` | No check of the current files |
+| `lean_refused` | Lean refused the proof, or it proves something else |
+
+Four controls run first: a valid proof, a placeholder, a different theorem and
+a missing lemma. If any of them comes out wrong there is no verdict. The
+challenge must declare `resolution`.
 
 The queue witness JSON contract stores rational strings for every edge
 capacity, delay, mass, clock, and rate. It validates exact positions at phase

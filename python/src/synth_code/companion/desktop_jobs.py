@@ -7,13 +7,16 @@ import re
 import time
 from pathlib import Path
 
+from ..job_surface import JOB_PACKS, project_job
 from ..job_tray import TERMINAL, job_title
+from ..pack_controls import control_run
 from ..research_job_launch_custody import record_stop_refused
 from ..research_jobs import IDENTIFIER, STOP_ALREADY_FINISHED, Job, Runner
 
-__all__ = ["desktop_local_jobs", "stop_desktop_local_job"]
+__all__ = ["desktop_local_jobs", "desktop_pack_runs", "stop_desktop_local_job"]
 
 _HEX_JOB_ID = re.compile(r"[0-9a-f]{64}")
+_PACK_RUN_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _SCAN_LIMIT = 128
 _VISIBLE_LIMIT = 16
 
@@ -78,6 +81,22 @@ def desktop_local_jobs(client, workspace: str | Path) -> list[dict[str, object]]
     return rows[:_VISIBLE_LIMIT]
 
 
+def desktop_pack_runs(client, events) -> list[dict[str, object]]:
+    """Running pack launches that accept Stop, read from each run's latest board fact."""
+    latest = {}
+    for event in events:
+        data = event["payload"]
+        if event["kind"] == "source.fact" and data.get("kind") == "state" and data.get("plugin") in JOB_PACKS:
+            row = project_job(data["plugin"], data["payload"], {})
+            latest[row.identity] = row
+    return [
+        {"id": row.identity, "operation": row.control_pack, "title": row.title,
+         "state": row.state, "can_stop": True}
+        for row in latest.values()
+        if row.control_pack is not None and row.can_stop(client)
+    ][-_VISIBLE_LIMIT:]
+
+
 def stop_desktop_local_job(
     client,
     workspace: str | Path,
@@ -85,6 +104,14 @@ def stop_desktop_local_job(
     operation: object,
 ) -> dict[str, object]:
     """Stop one active owned local background job; refuse read-only, mismatched, or settled targets."""
+    if (
+        isinstance(job_id, str)
+        and _PACK_RUN_ID.fullmatch(job_id)
+        and operation in JOB_PACKS
+    ):
+        if client.viewer is not None:
+            raise ValueError("job_stop_read_only")
+        return {"status": "", "state": control_run(client, operation, "cancel", job_id), "job": job_id}
     if (
         not isinstance(job_id, str)
         or _HEX_JOB_ID.fullmatch(job_id) is None

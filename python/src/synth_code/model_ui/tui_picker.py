@@ -7,11 +7,10 @@ disabled reasons. Renders cleanly at 42, 56, and 84 columns without instructiona
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
 
+from ..effort_state import EffortState
 from ..model_catalog import (
     ModelListResponse,
     ServiceTier,
@@ -350,12 +349,12 @@ class TuiModelPicker:
     def revise_pending_effort(self, new_effort: ReasoningEffort | str) -> TuiActionResult:
         """Revise a pending deferred effort change for the active role."""
         try:
-            binding = self._picker.revise_pending_effort(self._active_role, new_effort)
+            receipt = self._picker.revise_pending_effort(self._active_role, new_effort)
         except PickerError as exc:
             self._last_notice = exc.detail
             return TuiActionResult(accepted=False, error_code=exc.code, message=exc.detail)
         self._last_notice = None
-        return TuiActionResult(accepted=True, message=binding.effort_display)
+        return TuiActionResult(accepted=True, message=receipt.effort_display)
 
     def confirm(self) -> TuiActionResult:
         """Commit the highlighted preview against the live catalog; never silently reroutes."""
@@ -465,13 +464,12 @@ class TuiModelPicker:
         role: str,
         response: ModelListResponse,
         *,
-        effort_snapshot: Mapping[str, Any] | None = None,
+        effort: EffortState | None = None,
     ) -> PickerProjection:
-        """Reconnect with a pending draft: restore effort state, preserve draft and focus."""
-        if effort_snapshot is not None:
-            self._picker.restore_role_effort(role, effort_snapshot, response=response)
-        else:
-            self._picker.apply_catalog(role, response)
+        """Reconnect with a pending draft: show the runtime's effort, preserve draft and focus."""
+        self._picker.apply_catalog(role, response)
+        if effort is not None:
+            self._picker.observe_effort(role, effort)
         proj = self._picker.projection(role)
         if role == self._active_role and self._is_open:
             self._preview_revision = proj.catalog_revision
@@ -484,12 +482,9 @@ class TuiModelPicker:
         proj = self._picker.projection(self._active_role)
         lines: list[str] = []
 
-        origin_tag = proj.catalog_origin.value if proj.catalog_origin else "none"
-        header = (
-            f"{proj.target_label} · Models ({origin_tag})"
-            if w >= 56
-            else f"{proj.target_label} · Models"
-        )
+        header = f"{proj.target_label} · Models"
+        if w >= 56 and proj.source is not None:
+            header += f" · {proj.source}"
         lines.append(truncate_cell(header, w))
 
         if proj.binding.pending_effort is not None:
@@ -552,7 +547,8 @@ class TuiModelPicker:
                 )
                 lines.append(truncate_cell(f"Speed: {tier_items}", w))
             if not focused.selectable and focused.disabled_reason:
-                lines.append(truncate_cell(f"Unavailable: {focused.disabled_reason}", w))
+                fix = f" · {focused.remedy.command(focused.provider_id)}" if focused.remedy else ""
+                lines.append(truncate_cell(f"{focused.disabled_reason}{fix}", w))
             elif w >= 56 and focused.cost_basis:
                 lines.append(truncate_cell(f"Cost: {focused.cost_basis}", w))
 

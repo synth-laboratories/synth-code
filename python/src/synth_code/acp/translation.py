@@ -18,13 +18,17 @@ __all__ = [
     "derive_operation_id",
     "emit_live_frame",
     "extract_prompt_text",
-    "outcome_kind_to_stop_reason",
+    "ignored_mcp_servers",
+    "outcome_stop_reason",
     "phase_to_stop_reason",
     "project_turn_event",
     "transcript_entry_to_update",
+    "turn_failure",
 ]
 
 _HEX_CHARS = frozenset("0123456789abcdef")
+# The runtime's tool kinds in ACP's words; any other is "other".
+_TOOL_KINDS = {"patch": "edit", "command": "execute", "search": "search", "read": "read"}
 
 
 def extract_prompt_text(raw_prompt: object) -> str:
@@ -77,6 +81,18 @@ def extract_prompt_text(raw_prompt: object) -> str:
     return combined
 
 
+def ignored_mcp_servers(params: Mapping[str, Any]) -> list[str]:
+    """The MCP servers the host asked for. Synth Code runs only those in its own configuration."""
+    servers = params.get("mcpServers", [])
+    if not isinstance(servers, list) or not all(
+        isinstance(server, Mapping) and isinstance(server.get("name"), str) for server in servers
+    ):
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", "mcpServers must be a list of named servers"
+        )
+    return [server["name"] for server in servers]
+
+
 def derive_operation_id(session_id: str, params: Mapping[str, Any]) -> tuple[str, bool]:
     """Derive a stable 32-hex ``InputTracker`` operation ID from caller keys or mint a fresh ID."""
     meta = params.get("_meta") if isinstance(params.get("_meta"), Mapping) else {}
@@ -97,7 +113,7 @@ def derive_operation_id(session_id: str, params: Mapping[str, Any]) -> tuple[str
                 "invalid_turn_id",
                 "turnId / poolside/turnId must be a non-empty string",
             )
-        digest = hashlib.sha256(f"acp:{session_id}:{turn_key.strip()}".encode("utf-8")).hexdigest()[:32]
+        digest = hashlib.sha256(f"acp:{session_id}:{turn_key.strip()}".encode()).hexdigest()[:32]
         return digest, True
     return uuid4().hex, False
 
@@ -109,10 +125,21 @@ def phase_to_stop_reason(phase: InputPhase) -> StopReason:
         return StopReason.CANCELLED
     if phase is InputPhase.REFUSED:
         return StopReason.REFUSAL
-    return StopReason.FAILED
+    raise turn_failure(None, turn_id=None)
 
 
-def outcome_kind_to_stop_reason(kind: str) -> StopReason:
+def turn_failure(fault: object, *, turn_id: str | None) -> AcpProtocolError:
+    """The runtime's own fault for a turn that failed. ACP v1 has no stop reason for one."""
+    detail = fault if isinstance(fault, Mapping) else {}
+    return AcpProtocolError(
+        AcpErrorCode.INTERNAL_ERROR,
+        str(detail.get("code") or "turn_failed"),
+        str(detail.get("label") or "Turn failed"),
+        data={"turnId": turn_id, "service": "engine", **detail},
+    )
+
+
+def outcome_stop_reason(kind: str, fault: object, *, turn_id: str | None) -> StopReason:
     lowered = kind.strip().lower()
     if lowered in {"completed", "answered", "quiet", "end_turn"}:
         return StopReason.END_TURN
@@ -122,7 +149,7 @@ def outcome_kind_to_stop_reason(kind: str) -> StopReason:
         return StopReason.REFUSAL
     if lowered == "max_tokens":
         return StopReason.MAX_TOKENS
-    return StopReason.FAILED
+    raise turn_failure(fault, turn_id=turn_id)
 
 
 def transcript_entry_to_update(session_id: str, entry: TranscriptEntry) -> dict[str, Any] | None:
@@ -254,20 +281,23 @@ def project_turn_event(
                     "sessionUpdate": "tool_call",
                     "toolCallId": tool_id,
                     "title": str(payload.get("target") or payload.get("tool") or tool_id),
-                    "kind": str(payload.get("tool_kind") or "other"),
+                    "kind": _TOOL_KINDS.get(str(payload.get("kind")), "other"),
                     "status": "in_progress",
                 },
             },
         )
     elif kind == "tool.finished":
         tool_id = str(payload.get("tool_id") or f"tool-{seq}")
+        outcome = payload.get("outcome")
         body: dict[str, Any] = {
             "sessionUpdate": "tool_call_update",
             "toolCallId": tool_id,
-            "status": "failed" if payload.get("ok") is False else "completed",
+            "status": "completed" if outcome == "completed" else "failed",
+            "_meta": {"outcome": outcome},
         }
-        if isinstance(payload.get("summary"), str):
-            body["content"] = [{"type": "content", "content": {"type": "text", "text": payload["summary"]}}]
+        if preview := payload.get("preview"):
+            text, _ = redact_detail("\n".join(preview))
+            body["content"] = [{"type": "content", "content": {"type": "text", "text": text}}]
         emit_notification(AcpMethod.SESSION_UPDATE.value, {"sessionId": session_id, "update": body})
     elif kind in {"node.opened", "node.status", "node.closed"}:
         node_id = str(payload.get("node") or "")
@@ -291,22 +321,20 @@ def project_turn_event(
             )
             for upd in updates:
                 emit_notification(AcpMethod.SESSION_UPDATE.value, upd)
-    elif kind == "message.completed" and payload.get("phase") == "final":
-        text = payload.get("text")
-        if isinstance(text, str) and text and payload.get("emit_final_chunk") is True:
-            emit_notification(
-                AcpMethod.SESSION_UPDATE.value,
-                {
-                    "sessionId": session_id,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": text},
-                    },
-                },
-            )
+    elif kind == "input.withdrawn":
+        return turn_id, StopReason.CANCELLED
+    elif kind in {"input.not_delivered", "input.quarantined"}:
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_REQUEST,
+            kind.replace(".", "_"),
+            f"The runtime did not start this prompt: {payload.get('reason') or kind}",
+            data={key: payload[key] for key in ("reason", "fault", "refusal") if payload.get(key) is not None},
+        )
     elif kind == "turn.finished":
         if turn_id is None or event_turn in (None, turn_id):
             outcome_obj = payload.get("outcome") if isinstance(payload.get("outcome"), Mapping) else {}
-            return turn_id, outcome_kind_to_stop_reason(str(outcome_obj.get("kind") or "completed"))
+            return turn_id, outcome_stop_reason(
+                str(outcome_obj.get("kind") or "completed"), payload.get("fault"), turn_id=turn_id
+            )
 
     return turn_id, None

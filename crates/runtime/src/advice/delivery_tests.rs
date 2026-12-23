@@ -11,6 +11,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "delivery_tests/failed_review.rs"]
+mod failed_review;
+#[path = "delivery_tests/late_review.rs"]
+mod late_review;
+
 const RUN: &str = "advice-wake";
 const WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
 

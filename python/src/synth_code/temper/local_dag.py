@@ -13,12 +13,20 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 
 from ..research_jobs import Job, Runner, WorkflowNode, encode, lock
+from .actions import ActionKind, ActionSpec
 from .dag import DagRunner, NodeExecutionResult
-from .dag_spec import DagEdge, DagNodeSpec, DagResourceLimits, DagSpec, PortSpec, ValueType
+from .dag_spec import (
+    DagEdge,
+    DagNodeSpec,
+    DagResourceLimits,
+    DagSpec,
+    PortSpec,
+    ValueType,
+)
 from .errors import thaw_json_value
-from .machine_types import ActionKind, ActionSpec
 
 __all__ = ["Authorization", "LocalDag", "LocalGraph", "RetryAuthorization", "parse_graph"]
 
@@ -130,6 +138,25 @@ def _decode(content: bytes):
         return result
 
     return json.loads(content, object_pairs_hook=require_unique)
+
+
+def _replace_json(path: Path, payload) -> None:
+    """Replace PATH with canonical JSON, readable by its owner only; a reader never sees half of it."""
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    pending: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".temper-", delete=False) as handle:
+            pending = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
+            os.fsync(handle.fileno())
+        os.replace(pending, path)
+        pending = None
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def _input_path(value) -> bool:
@@ -314,9 +341,7 @@ class LocalDag:
 
     def _persist(self, durable, runner):
         durable["scheduler"] = runner.snapshot()
-        from ..companion.temper_store_codec import atomic_write_json
-
-        atomic_write_json(self.directory / "scheduler.json", durable)
+        _replace_json(self.directory / "scheduler.json", durable)
         directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)

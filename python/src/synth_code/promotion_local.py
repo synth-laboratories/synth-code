@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import bubblewrap
 from .limits import LIMITS
 from .promotion_review import (
     PROMOTION_EVENT_KIND,
@@ -158,8 +159,12 @@ def _scenario(engine: Path, request: dict) -> dict:
         raise LocalPromotionRefused(
             "local_promotion_evaluator_requires_linux_bubblewrap"
         )
+    try:
+        bwrap = bubblewrap.require()
+    except bubblewrap.SandboxRefused as error:
+        raise LocalPromotionRefused(str(error)) from error
     command = [
-        "/usr/bin/bwrap",
+        bwrap,
         "--unshare-all",
         "--die-with-parent",
         "--cap-drop",

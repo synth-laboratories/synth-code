@@ -9,6 +9,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from .actions import ActionSpec
 from .errors import (
     TEMPER_LIMITS,
     TemperDagError,
@@ -18,7 +19,6 @@ from .errors import (
     validate_positive_int,
     validate_semantic_id,
 )
-from .machine import ActionSpec
 
 __all__ = [
     "DagEdge",
@@ -82,9 +82,7 @@ def matches_value_type(value: Any, expected: ValueType) -> bool:
         return type(value) in (int, float) and not isinstance(value, bool)
     if expected is ValueType.BOOL:
         return type(value) is bool
-    if expected is ValueType.JSON:
-        return True
-    return False
+    return expected is ValueType.JSON
 
 
 @dataclass(frozen=True, slots=True)

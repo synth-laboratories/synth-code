@@ -158,6 +158,10 @@ pub struct WakePolicy {
     /// Signal-woken turns never skip. Absent means `false`.
     #[serde(default)]
     pub skip_when_unchanged: bool,
+    /// Reviews of this agent that may wait at once. Absent means the runtime's or the
+    /// project's limit (`review_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_limit: Option<u64>,
 }
 
 /// Context assembly recipe. Item keys are opaque here: context assembly owns their meaning.
@@ -336,6 +340,8 @@ pub enum AgentRefusal {
     UnknownSignal { agent: String, signal: String },
     DuplicateAgent { agent: String },
     CadenceOutOfRange { agent: String, seconds: u64, min: u64, max: u64 },
+    /// A `wake.review_limit` of zero or over the runtime's maximum.
+    ReviewLimitOutOfRange { agent: String, review_limit: u64, min: u64, max: u64 },
     /// A `budget.threshold_percent` outside 1..=100.
     ThresholdPercentOutOfRange { agent: String, threshold_percent: u8, min: u8, max: u8 },
     MissingPrompt { agent: String },
@@ -360,6 +366,7 @@ impl AgentRefusal {
             Self::UnknownSignal { .. } => "unknown_signal",
             Self::DuplicateAgent { .. } => "duplicate_agent",
             Self::CadenceOutOfRange { .. } => "cadence_out_of_range",
+            Self::ReviewLimitOutOfRange { .. } => "review_limit_out_of_range",
             Self::ThresholdPercentOutOfRange { .. } => "threshold_percent_out_of_range",
             Self::MissingPrompt { .. } => "missing_prompt",
             Self::MissingName => "missing_name",
@@ -422,7 +429,7 @@ pub fn validate(entries: &[AgentEntry], catalog: &ToolCatalog<'_>) -> Result<(),
 
 /// The catalog-independent checks; `profiles::configure` runs these on stored profiles.
 pub fn validate_shape(entries: &[AgentEntry]) -> Result<(), AgentRefusal> {
-    use engine_core::limits::{AGENT_CADENCE_SECONDS_MAX, AGENT_CADENCE_SECONDS_MIN};
+    use engine_core::limits::{AGENT_CADENCE_SECONDS_MAX, AGENT_CADENCE_SECONDS_MIN, REVIEW_LIMIT_MAX};
     let mut seen = HashSet::new();
     for entry in entries {
         for signal in &entry.wake.signals {
@@ -452,6 +459,16 @@ pub fn validate_shape(entries: &[AgentEntry]) -> Result<(), AgentRefusal> {
                 threshold_percent: budget.threshold_percent,
                 min: THRESHOLD_PERCENT_MIN,
                 max: THRESHOLD_PERCENT_MAX,
+            });
+        }
+        if let Some(review_limit) = entry.wake.review_limit
+            && !(1..=REVIEW_LIMIT_MAX).contains(&review_limit)
+        {
+            return Err(AgentRefusal::ReviewLimitOutOfRange {
+                agent: entry.name.clone(),
+                review_limit,
+                min: 1,
+                max: REVIEW_LIMIT_MAX,
             });
         }
         let Cadence::Every { seconds } = entry.wake.cadence else {

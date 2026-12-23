@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from .. import oauth
 from ..limits import LIMITS
+from ..sign_in_page import send_sign_in_page
 from .schema import AuthProvider, AuthSurface, DeviceChallengeEvent, InteractionMode
 
 __all__ = [
@@ -126,10 +127,7 @@ def run_pkce_flow(
                 self.end_headers()
                 return
             result.update(received)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Sign-in complete. You can close this window.")
+            send_sign_in_page(self, received)
 
         def log_message(self, format: str, *args: object) -> None:
             return

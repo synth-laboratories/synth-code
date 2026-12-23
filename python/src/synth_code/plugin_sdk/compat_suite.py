@@ -1,7 +1,12 @@
-"""Authorized isolated behavioral test suite for SUB-605 plugin compatibility checks."""
+"""Authorized behavioral test suite for SUB-605 plugin compatibility checks.
+
+It runs the plugin's code as this user, without a sandbox: hooks and tools in this process,
+its tests in a child process.
+"""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -9,9 +14,12 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..program_env import named_env
+from .approvals import ApprovalBook
 from .bundle import build_bundle
 from .bundle_models import BundleFormat, PackageError, PackageErrorCode, TrustDecision
 from .contracts import (
@@ -29,9 +37,25 @@ if TYPE_CHECKING:
     from .compat import CompatibilityCheckResult, HostCompatibilityProfile
 
 __all__ = (
+    "INPUTS_DIR",
+    "author_inputs",
     "run_behavioral_checks",
-    "run_isolated_plugin_pytest",
+    "run_plugin_pytest",
 )
+
+
+INPUTS_DIR = "tests/inputs"
+
+
+def author_inputs(plugin_dir: Path) -> dict[str, JsonObject]:
+    """`tests/inputs/<tool id>.json`: the input its author says each tool should be tried with."""
+    inputs: dict[str, JsonObject] = {}
+    for path in sorted((plugin_dir / INPUTS_DIR).glob("*.json")):
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError(f"{INPUTS_DIR}/{path.name} must hold one JSON object")  # noqa: TRY004 - the content of a file is wrong, not an argument's type
+        inputs[path.stem] = value
+    return inputs
 
 
 def _synthesize_sample_value(schema: Mapping[str, Any]) -> Any:
@@ -75,16 +99,31 @@ def run_behavioral_checks(
 
     # 1. Activation & typed RPC round-trip
     try:
+        given = author_inputs(plugin_dir) if sample_inputs is None else sample_inputs
         receipt = host.load(plugin_dir, approved_grants=manifest.grants.capabilities)
         for tool in manifest.tools:
-            if tool.approval is ApprovalTier.READ:
-                sample = (
-                    dict(sample_inputs[tool.id])
-                    if sample_inputs and tool.id in sample_inputs
-                    else _synthesize_sample_value(manifest.schemas[tool.input_schema_ref])
-                )
-                host.invoke_tool(
-                    manifest.id, tool.id, sample, approved_tiers=frozenset({ApprovalTier.READ})
+            if tool.approval is not ApprovalTier.READ:
+                continue
+            written = given.get(tool.id)
+            sample = (
+                _synthesize_sample_value(manifest.schemas[tool.input_schema_ref]) if written is None else dict(written)
+            )
+            try:
+                host.invoke_tool(manifest.id, tool.id, sample, approved_tiers=frozenset({ApprovalTier.READ}))
+            except Exception as exc:
+                broke_contract = isinstance(exc, SdkValidationError) and exc.code is not SdkErrorCode.INPUT_INVALID
+                if written is not None or broke_contract:
+                    raise
+                # A value made up from the schema proves nothing about a tool that needs a real one.
+                checks.append(
+                    CompatibilityCheckResult(
+                        check_id="behavior.tool_input_missing",
+                        category="behavior",
+                        passed=False,
+                        severity="error",
+                        diagnostic=f"{tool.id} was not tried: no written input, and a made-up one gave {exc}",
+                        remediation=f"Write an input for it in {INPUTS_DIR}/{tool.id}.json.",
+                    )
                 )
         checks.append(
             CompatibilityCheckResult(
@@ -96,7 +135,7 @@ def run_behavioral_checks(
                 remediation="none",
             )
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - plugin code; the check fails with the cause
         checks.append(
             CompatibilityCheckResult(
                 check_id="behavior.activation",
@@ -132,7 +171,7 @@ def run_behavioral_checks(
                 remediation="Register cleanup callbacks and avoid mutating global hook tables outside PluginContext.",
             )
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - plugin code; the check fails with the cause
         checks.append(
             CompatibilityCheckResult(
                 check_id="behavior.cleanup",
@@ -205,7 +244,7 @@ def run_behavioral_checks(
                 if replay_ok
                 else f"replay failed deduplication: first={first}, second={second}"
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - plugin code; the check fails with the cause
             replay_ok = False
             replay_detail = f"replay check failed: {exc}"
         finally:
@@ -251,8 +290,10 @@ def run_behavioral_checks(
         )
 
         store = tmp_path / "store"
+        approvals = ApprovalBook(tmp_path / "approvals")
         pm = PackageManager(
             store,
+            approvals=approvals,
             host_version=profile.host_version,
             host_api_version=profile.sdk_api_version,
             available_dependencies=profile.available_dependencies,
@@ -276,6 +317,7 @@ def run_behavioral_checks(
             crash_triggered = True
         pm_restarted = PackageManager(
             store,
+            approvals=approvals,
             host_version=profile.host_version,
             host_api_version=profile.sdk_api_version,
             available_dependencies=profile.available_dependencies,
@@ -326,7 +368,7 @@ def run_behavioral_checks(
                 if upgrade_ok
                 else "upgrade/rollback verification failed"
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - plugin code; the check fails with the cause
             upgrade_ok = False
             upgrade_detail = f"upgrade/rollback failed: {exc}"
         checks.append(
@@ -341,18 +383,32 @@ def run_behavioral_checks(
         )
 
 
-def run_isolated_plugin_pytest(
+def run_plugin_pytest(
     plugin_dir: Path, checks: list[CompatibilityCheckResult]
 ) -> None:
     from .compat import CompatibilityCheckResult
 
     tests_dir = plugin_dir / "tests"
-    if not tests_dir.is_dir() or not list(tests_dir.glob("test_*.py")):
+    test_files = list(tests_dir.glob("test_*.py")) if tests_dir.is_dir() else []
+    if not test_files:
+        return
+    if find_spec("pytest") is None:
+        checks.append(
+            CompatibilityCheckResult(
+                check_id="behavior.plugin_tests_not_run",
+                category="behavior",
+                passed=False,
+                severity="error",
+                diagnostic=f"{len(test_files)} test file(s) did not run: {sys.executable} has no pytest",
+                remediation="Install pytest for this Python and test again.",
+            )
+        )
         return
     sdk_python_root = str(Path(__file__).resolve().parents[2])
-    env = dict(os.environ)
+    # The plugin's tests see the names a stdio MCP server sees, not the keys this shell holds.
+    env = named_env()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    existing_pp = env.get("PYTHONPATH", "")
+    existing_pp = os.environ.get("PYTHONPATH", "")
     abs_entries = [sdk_python_root]
     for item in existing_pp.split(os.pathsep):
         if item:

@@ -14,10 +14,12 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from synth_code.cells import wrap_cells
+from synth_code.labels import code_words, said_words
 from synth_code.resource_dispute import (
     AdvisorReviewRef,
     ApprovalCapDecision,
     ApprovalDisposition,
+    DisputeErrorCode,
     DisputeResolution,
     DisputeState,
     DisputeTargetKind,
@@ -221,7 +223,7 @@ def _fmt_dur(seconds: int | None) -> str:
 
 def _fmt_bps(score_bps: int | None, reason: str | None) -> str:
     if score_bps is None:
-        return f"Unavailable ({reason})" if reason else "Unavailable"
+        return f"Unavailable · {said_words(reason)}" if reason else "Unavailable"
     whole, frac = divmod(score_bps, 100)
     return f"{whole}.{frac:02d}%"
 
@@ -293,11 +295,11 @@ def render_dispute_inspector(
     def emit(text: str, style: Style = Style.NORMAL, key: str | None = None) -> None:
         out.extend(_wrap(StyledLine(text, style, key), columns, monochrome=monochrome))
 
-    emit(f"Dispute {dispute.dispute_id} {badge} · {dispute.target_kind.value} · {amount}", key_style, dispute.dispute_id)
+    emit(f"Dispute {dispute.dispute_id} {badge} · {code_words(dispute.target_kind.value)} · {amount}", key_style, dispute.dispute_id)
     emit(f"Authority {auth_badge} · Orig {dispute.original_decision_id} · Rev {dispute.affected_revision_sha256[:12]}", auth_style)
     if not expanded:
         return out
-    emit(f"Reason: {dispute.reason}")
+    emit(f"Reason: {said_words(dispute.reason)}")
     emit(f"Evidence: {', '.join(dispute.evidence_refs)}", Style.MUTED)
     for rep in dispute.provider_replies:
         adj = format_usd_micros(rep.stated_adjustment_usd_micros, "not_stated")
@@ -310,18 +312,18 @@ def render_dispute_inspector(
             Style.ADDED, st.settlement_id,
         )
     else:
-        emit("Settled amount: Unavailable (awaiting_provider_ledger)", Style.MUTED)
+        emit("Settled amount: Unavailable · awaiting provider ledger", Style.MUTED)
     for rev in dispute.advisor_reviews:
         score = _fmt_bps(rev.score_basis_points, rev.unavailable_reason)
         emit(f"Advisor {rev.review_id} [ADVISORY] · {score} · {','.join(rev.context_sources)} · no compute authority", Style.MUTED, rev.review_id)
     for ext in dispute.external_refs:
-        emit(f"Ref {ext.ref_id} ({ext.kind.value}) · context only", Style.MUTED, ext.ref_id)
+        emit(f"Ref {ext.ref_id} ({code_words(ext.kind.value)}) · context only", Style.MUTED, ext.ref_id)
     if dispute.resolution_chain:
         emit("Resolution chain", Style.HEADING)
         for res in dispute.resolution_chain:
             sup = f" -> {res.superseding_decision_id}" if res.superseding_decision_id else ""
             adj = f" · adj {format_usd_micros(res.adjusted_usd_micros)}" if res.adjusted_usd_micros is not None else ""
-            emit(f"{res.resolution_id} [{res.target_state.value}] · {res.original_decision_id}{sup}{adj} · {res.owner_id}", Style.NORMAL, res.resolution_id)
+            emit(f"{res.resolution_id} [{code_words(res.target_state.value)}] · {res.original_decision_id}{sup}{adj} · {res.owner_id}", Style.NORMAL, res.resolution_id)
     return out
 
 
@@ -330,7 +332,7 @@ def _approval_lines(
 ) -> Iterator[StyledLine]:
     cap = format_usd_micros(dec.max_exposure_usd_micros, dec.unavailable_exposure_reason)
     st = Style.SELECTED if selected_key == dec.decision_id else Style.HEADING
-    yield from _wrap(StyledLine(f"Approval {dec.decision_id} [{dec.disposition.value.upper()}] · cap {cap}", st, dec.decision_id), columns, monochrome=monochrome)
+    yield from _wrap(StyledLine(f"Approval {dec.decision_id} [{code_words(dec.disposition.value).upper()}] · cap {cap}", st, dec.decision_id), columns, monochrome=monochrome)
     yield from _wrap(StyledLine(f"Target {dec.target} · acct {dec.account} · route {dec.route}"), columns, monochrome=monochrome)
     eff = ", ".join(dec.material_side_effects) if dec.material_side_effects else "none"
     yield from _wrap(StyledLine(f"Shape {dec.resource_shape} · effects {eff} · exp {dec.expires_at_utc}"), columns, monochrome=monochrome)
@@ -373,7 +375,7 @@ def render_resource_view(
             emit(f"Stop: {snapshot.stop_cause}", Style.ERROR)
         if tier in ("80", "96") or expanded:
             emit(f"Run {snapshot.run_id}", Style.MUTED)
-            emit(f"Provider: {snapshot.provider_capability} · workload {snapshot.workload.value}")
+            emit(f"Provider: {snapshot.provider_capability} · workload {code_words(snapshot.workload.value)}")
             emit(f"Spend confirmed {facts.confirmed_text} / cap {facts.cap_text} · pending {facts.outstanding_text}")
             if snapshot.queued_seconds is not None or snapshot.capacity_holder is not None:
                 emit(f"Queue {_fmt_dur(snapshot.queued_seconds)} · holder {snapshot.capacity_holder or 'Unavailable'}", Style.MUTED)

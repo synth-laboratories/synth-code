@@ -38,7 +38,7 @@ def parse_instant(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(value)
     except ValueError:
         return None
     return moment if moment.tzinfo is not None else None
@@ -159,7 +159,13 @@ def account_summary_lines(status: Mapping[str, Any], *, tz: tzinfo | None = None
     reload = _auto_reload(status)
     if reload is not None:
         lines.append("Auto-reload: " + ("on" if reload else "off"))
-    if (
+    if "account_check" in status:
+        from .account_check import AccountCheck
+
+        check = AccountCheck(status["account_check"])
+        again = "synth-code account" if check.passes else "synth-code account --json"
+        lines.append(f"{check.cause}. Plan and usage are not known. Run `{again}` to check again.")
+    elif (
         status.get("partial") is True
         or status.get("usage_state") not in (None, "ok")
         or status.get("account_details_errors")

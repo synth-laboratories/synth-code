@@ -1,4 +1,4 @@
-"""Terminal 3-group mutually exclusive drawer and Temper automation views (SUB-643)."""
+"""The terminal's drawer groups, and its automations list and detail (SUB-643)."""
 
 from __future__ import annotations
 
@@ -7,146 +7,70 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
-from .cells import cell_width, fit_cells, sanitize_text, wrap_cells
-from .labels import CODE_LABELS, code_label
-from .temper.errors import TemperControlRefusalError
-from .temper.projection import assert_control_allowed
-from .temper.projection_models import (
-    AutomationDetailView,
-    AutomationDrawerProjection,
-    AutomationDrawerRow,
-    ControlAction,
-    ControlAvailability,
-    StatusBadgeKind,
-)
+from rich.segment import Segment
+from rich.style import Style
+
+from .automation_model import AutomationAction, AutomationState, StepState
+from .automation_view import AutomationsView, ControlView, DetailView, HistoryView, StepView
+from .automation_words import ControlRefusal, control_done_text
+from .cells import cell_width, fit_cells, sanitize_text
+from .transcript_wrap import wrap_line
 
 __all__ = [
+    "CONTROL_KEYS",
     "AutomationControlOutcome",
-    "ControlRefusal",
-    "control_refusal",
-    "automation_panel_names",
     "AutomationsPane",
     "DrawerGroup",
+    "OfferedControl",
+    "SendControl",
     "ThreeGroupDrawerState",
+    "automation_panel_names",
     "render_automation_detail",
     "render_automation_list",
     "render_three_group_drawer",
 ]
 
-_BADGE_STYLES: dict[StatusBadgeKind, str] = {
-    StatusBadgeKind.LIVE: "task-running",
-    StatusBadgeKind.WATCHING: "detail",
-    StatusBadgeKind.DUE: "status",
-    StatusBadgeKind.PAUSED: "muted",
-    StatusBadgeKind.FAILED: "task-failed",
-    StatusBadgeKind.LIMIT_REACHED: "task-failed",
+# The accent is for what runs now; what waits, is over or was cancelled is quiet, as in the agent lists.
+_STATE_STYLES: Final[Mapping[AutomationState, str]] = {
+    AutomationState.RUNNING: "task-running",
+    AutomationState.WAITING: "muted",
+    AutomationState.STALE: "task-failed",
+    AutomationState.PAUSED: "muted",
+    AutomationState.DONE: "muted",
+    AutomationState.FAILED: "task-failed",
+    AutomationState.CANCELLED: "muted",
+}
+_STEP_STYLES: Final[Mapping[StepState, str]] = {
+    StepState.WAITING: "muted",
+    StepState.RUNNING: "task-running",
+    StepState.DONE: "muted",
+    StepState.FAILED: "task-failed",
+    StepState.BLOCKED: "task-failed",
+    StepState.UNKNOWN: "task-failed",
+    StepState.CANCELLED: "muted",
 }
 
-# Code → label lives in `labels`; these names stay importable from here.
-_CODE_LABELS = CODE_LABELS
-
-_PRIMARY_CONTROLS: tuple[tuple[ControlAction, str, str], ...] = (
-    (ControlAction.PAUSE, "p", "Pause"),
-    (ControlAction.RESUME, "p", "Resume"),
-    (ControlAction.RUN_NOW, "r", "Run"),
-    (ControlAction.CANCEL, "x", "Cancel"),
-    (ControlAction.REMOVE, "d", "Remove"),
-)
-# The status line after a control says what was done, not the key's verb: `Open reviews ·
-# Pause` read like a hint to pause an automation that was already paused (qft39).
-_CONTROL_DONE: dict[ControlAction, str] = {
-    ControlAction.PAUSE: "Paused",
-    ControlAction.RESUME: "Resumed",
-    ControlAction.RUN_NOW: "Run started",
-    ControlAction.CANCEL: "Cancelled",
-    ControlAction.REMOVE: "Removed",
+_KEYS: Final[Mapping[AutomationAction, str]] = {
+    AutomationAction.PAUSE: "p",
+    AutomationAction.RESUME: "p",
+    AutomationAction.RUN_NOW: "r",
+    AutomationAction.CANCEL: "x",
+    AutomationAction.REMOVE: "d",
 }
-
-# A refused control reads as `<Action> refused · <reason>`; the wire code stays in details (qha39:
-# `monitor_control_identity_changed` sat in the footer to the end of the film).
-_CONTROL_VERB: dict[ControlAction, str] = {
-    ControlAction.PAUSE: "Pause",
-    ControlAction.RESUME: "Resume",
-    ControlAction.RUN_NOW: "Run",
-    ControlAction.CANCEL: "Cancel",
-    ControlAction.REMOVE: "Remove",
-}
-_REFUSAL_REASON = {
-    "monitor_control_identity_changed": "check changed",
-    "monitor_control_revision_changed": "check changed",
-    "monitor_control_identity": "check changed",
-    "monitor_control_in_flight": "change pending",
-    "temper_monitor_control_pending": "change pending",
-    "monitor_control_conflict": "change pending",
-    "monitor_control_operation_replay": "change pending",
-    "monitor_control_missing": "check missing",
-    "monitor_control_binding": "check missing",
-    "monitor_control_panel": "panel changed",
-    "monitor_control_panel_pin": "panel changed",
-    # Client pre-checks and the store (qjd39: each read `not applied`).
-    "temper_native_owner_run_mismatch": "another session owns it",
-    "temper_stream_changed": "check changed",
-    "temper_monitor_control_changed": "check changed",
-    "temper_monitor_link_invalid": "check link invalid",
-    "temper_monitor_link_control_invalid": "not available for this check",
-    "automation_not_found": "check not found",
-    "invalid_automation_id": "check not found",
-    "invalid_automation_action": "not available for this check",
-    "already_active": "already active",
-    "already_paused": "already paused",
-    "already_running": "already running",
-    "already_terminal": "already finished",
-    "stream_passive_subscription": "passive stream",
-    "control_refused": "not allowed",
-    "invalid_monitor_control": "check changed",
-    "store_unavailable": "store unavailable",
+# What each key asks for; the first the runtime allows now is the one it means.
+CONTROL_KEYS: Final[Mapping[int | str, tuple[AutomationAction, ...]]] = {
+    "p": (AutomationAction.PAUSE, AutomationAction.RESUME),
+    "r": (AutomationAction.RUN_NOW,),
+    "x": (AutomationAction.CANCEL,),
+    "d": (AutomationAction.REMOVE,),
+    curses.KEY_DC: (AutomationAction.REMOVE,),
 }
 
 
-def control_refusal_text(action: ControlAction | str, code: str) -> str:
-    """`Resume refused · check changed`: a plain row for a refused control, never the raw code."""
-    try:
-        verb = _CONTROL_VERB.get(ControlAction(action), code_label(str(action)))
-    except ValueError:
-        verb = code_label(str(action))
-    return f"{verb} refused · {_REFUSAL_REASON.get(code, 'not applied')}"
-
-
-def control_error_code(error: Exception) -> str:
-    """The typed code of a refused control; a store that could not be read or written is
-    `store_unavailable`, never an empty code."""
-    code = getattr(error, "code", None)
-    refusal = getattr(error, "refusal", None)
-    if code is None and isinstance(refusal, Mapping):
-        code = refusal.get("code")
-    if not code and isinstance(error, OSError):
-        return "store_unavailable"
-    return str(code or "")
-
-
-def control_error_text(action: ControlAction | str, error: Exception) -> str:
-    """The footer row for a control the store or runtime refused: its typed code, read as words."""
-    return control_refusal_text(action, control_error_code(error))
-
-
-@dataclass(frozen=True, slots=True)
-class ControlRefusal:
-    """A refused owner control: the typed `code` for logs and tests, `text` for the footer row."""
-
-    code: str
-    text: str
-
-
-def control_refusal(action: ControlAction | str, error: Exception) -> ControlRefusal:
-    """The refusal for a control the store or runtime refused; the row reads in words, the code stays typed."""
-    code = control_error_code(error)
-    return ControlRefusal(code=code, text=control_refusal_text(action, code))
-
-
-_MAX_HISTORY_ROWS = 6
-_MAX_OUTPUT_ROWS = 4
+COLLAPSED: Final = "▸"
+COLLAPSED_RIGHT: Final = "◂"
 
 
 class DrawerGroup(StrEnum):
@@ -196,16 +120,19 @@ class ThreeGroupDrawerState:
 
 @dataclass(frozen=True, slots=True)
 class AutomationControlOutcome:
-    """Typed result of handling one keyboard event in the automations pane."""
+    """What one key did in the automations pane; `notice` is the footer row it leaves."""
 
     handled: bool
     automation_id: str | None = None
-    action: ControlAction | None = None
+    action: AutomationAction | None = None
     allowed: bool = True
-    refusal_code: str | None = None
-    refusal_reason: str | None = None
     close_drawer: bool = False
     notice: str = ""
+
+
+SendControl = Callable[[str, AutomationAction], ControlRefusal | None]
+# A row is one text in one style, or parts that bring their own.
+StyledRow = tuple[str, str | tuple[Segment, ...]]
 
 
 def _fit_ellipsis(text: str, width: int) -> str:
@@ -234,54 +161,87 @@ def _format_aligned_row(prefix: str, label: str, badge: str, width: int) -> str:
     return f"{prefix}{fitted_label}{' ' * gap}{clean_badge}"
 
 
-def _format_header_pair(left: str, right: str, width: int) -> str:
+def _fit_header_pair(left: str, right: str, width: int) -> tuple[str, str, str]:
+    """LEFT, the gap and RIGHT, together at most WIDTH cells."""
     if width <= 0:
-        return ""
+        return "", "", ""
     clean_left = sanitize_text(left)
     clean_right = sanitize_text(right)
     if not clean_right:
-        return _fit_ellipsis(clean_left, width)
+        return _fit_ellipsis(clean_left, width), "", ""
     if not clean_left:
         right_fitted = _fit_ellipsis(clean_right, width)
-        pad = max(0, width - cell_width(right_fitted))
-        return (" " * pad) + right_fitted
+        return "", " " * max(0, width - cell_width(right_fitted)), right_fitted
     left_w = cell_width(clean_left)
     right_w = cell_width(clean_right)
     if left_w + right_w + 1 <= width:
-        return clean_left + (" " * (width - left_w - right_w)) + clean_right
+        return clean_left, " " * (width - left_w - right_w), clean_right
     if width <= 2:
-        return _fit_ellipsis(clean_left, width)
+        return _fit_ellipsis(clean_left, width), "", ""
     half = max(1, (width - 1) // 2)
     right_budget = min(right_w, width - 1 - min(left_w, half))
     left_budget = max(1, width - 1 - right_budget)
     l_fit = _fit_ellipsis(clean_left, left_budget)
     r_fit = _fit_ellipsis(clean_right, max(1, width - 1 - cell_width(l_fit)))
-    gap = max(1, width - cell_width(l_fit) - cell_width(r_fit))
-    return l_fit + (" " * gap) + r_fit
+    return l_fit, " " * max(1, width - cell_width(l_fit) - cell_width(r_fit)), r_fit
 
 
-def _badge_style(row: AutomationDrawerRow, *, selected: bool, focused: bool) -> str:
-    if selected and focused:
-        return "selection"
-    return _BADGE_STYLES[row.status_kind]
+def _format_header_pair(left: str, right: str, width: int) -> str:
+    return "".join(_fit_header_pair(left, right, width))
 
 
-_TARGET_ARROW = " → "
+@dataclass(frozen=True, slots=True)
+class _GroupName:
+    """What stands for one group in the drawer. No text: the group is left out."""
+
+    text: str
+    strong: bool
+
+    @classmethod
+    def of(
+        cls, noun: str, count: int | None, *, opened: bool, members: bool = False, refused: int = 0, right: bool = False,
+    ) -> _GroupName:
+        """`▸ 2 subagents`, and `  No subagents` for an open group that has none. A COUNT of None is not read yet.
+
+        MEMBERS: the group lists rows that its count leaves out; REFUSED: how many of them were assignments refused.
+        """
+        if not count and not members and not opened:
+            return cls("", False)
+        if count == 0 and not members:
+            return cls(f"  No {noun}s", False)
+        name = f"{count} {noun}{'' if count == 1 else 's'}" if count else f"{noun.capitalize()}s"
+        if opened and refused:
+            name += f" · {refused} refused"
+        # A closed group is `▸`/`◂`, never `›`: `›` marks the selected row and the input line (qhb23:
+        # three `›` on one screen at 42 columns).
+        mark = "⌄" if opened else COLLAPSED_RIGHT if right else COLLAPSED
+        return cls(f"{name} {mark}" if right else f"{mark} {name}", opened)
+
+
+def _group_header(left: _GroupName, right: _GroupName, width: int) -> list[StyledRow]:
+    """Two group names in one row, or none. The open group is bold; a closed one is quiet."""
+    if not left.text and not right.text:
+        return []
+    fitted_left, gap, fitted_right = _fit_header_pair(left.text, right.text, width)
+    return [("muted", (
+        _group_name(fitted_left, left.strong), Segment(gap), _group_name(fitted_right, right.strong)))]
+
+
+def _group_name(text: str, is_open: bool) -> Segment:
+    return Segment(text, Style(bold=True, meta={"task_state": "detail"}) if is_open else None)
+
+
+def state_row(prefix: str, name: str, word: str, width: int, style: str, *, strong: bool = False) -> StyledRow:
+    """`Checks      Cancelled`: only the state's word takes the state's colour."""
+    text = _format_aligned_row(prefix, name, word, width)
+    clean = sanitize_text(word)
+    named = text.removesuffix(clean) if text.endswith(clean) else text
+    return "detail", (
+        Segment(named, Style(bold=True) if strong else None),
+        Segment(text[len(named):], Style(meta={"task_state": style})))
+
+
 _HASHED_ID = re.compile(r"(?P<stem>.+?-)(?P<digest>[0-9a-f]{8})[0-9a-f]{8,}")
-
-
-def _named_target(summary: str, panel_names: Mapping[str, str]) -> str:
-    """Name the panel a row targets; an unnamed hashed panel ID keeps only its short form."""
-    head, arrow, target = summary.rpartition(_TARGET_ARROW)
-    if not arrow:
-        return summary
-    return head + arrow + _panel_name(target, panel_names)
-
-
-def _once(summary: str) -> str:
-    """`Intake → Intake` names one thing twice: show it once (qft39)."""
-    head, arrow, target = summary.rpartition(_TARGET_ARROW)
-    return target if arrow and head.strip().casefold() == target.strip().casefold() else summary
 
 
 def automation_panel_names(panels: Sequence[Any], labels: Mapping[str, str]) -> dict[str, str]:
@@ -302,50 +262,31 @@ def automation_panel_names(panels: Sequence[Any], labels: Mapping[str, str]) -> 
 
 
 def render_automation_list(
-    projection: AutomationDrawerProjection | None,
-    width: int,
-    *,
-    selected_id: str | None = None,
-    focused: bool = True,
-    panel_names: Mapping[str, str] | None = None,
-    last_refusal: tuple[str, str] | None = None,
-) -> list[tuple[str, str]]:
-    """Render compact automation drawer rows with tree connectors and right-aligned badges.
+    view: AutomationsView | None, width: int, *, selected_id: str | None = None, focused: bool = True,
+    refusal: str = "",
+) -> list[StyledRow]:
+    """Render compact drawer rows, `name → target` with the state on the right.
 
-    A control refused from the list (p/r/x/d without opening the detail) leaves one
-    `Refused (…): reason` row under the list until the selection moves.
+    A control refused from the list leaves its words under it until the selection moves.
     """
     if width <= 0:
         return []
-    if projection is None or not projection.rows:
-        return [("muted", _fit_ellipsis("  No automations", width))]
-    rows: list[tuple[str, str]] = []
-    total = len(projection.rows)
-    for index, item in enumerate(projection.rows):
-        branch = "└ " if index == total - 1 else "├ "
+    if view is None:
+        return []  # Not read yet: whether there are any is not known.
+    rows: list[StyledRow] = []
+    for index, item in enumerate(view.rows):
+        branch = "└ " if index == len(view.rows) - 1 else "├ "
         selected = item.id == selected_id
         prefix = f"› {branch}" if selected else f"  {branch}"
-        title = (
-            _once(_named_target(item.target_summary, panel_names or {}))
-            if item.target_summary
-            else item.label
-        )
-        line = _format_aligned_row(prefix, title, item.status_badge, width)
-        rows.append((_badge_style(item, selected=selected, focused=focused), line))
-    if last_refusal is not None:
-        rows.extend(_refusal_rows(last_refusal, width))
-    return rows
-
-
-def _refusal_rows(last_refusal: tuple[str, str], width: int) -> list[tuple[str, str]]:
-    code, reason = last_refusal
-    rows: list[tuple[str, str]] = []
-    _append_wrapped(rows, "error", f"Refused ({code_label(code)}): {reason}", width, indent="  ")
+        rows.append(state_row(
+            prefix, item.title, item.badge, width, _STATE_STYLES[item.state], strong=selected and focused))
+    if refusal:
+        _append_wrapped(rows, "error", refusal, width, indent="  ")
     return rows
 
 
 def _append_wrapped(
-    rows: list[tuple[str, str]],
+    rows: list[StyledRow],
     style: str,
     text: str,
     width: int,
@@ -357,196 +298,88 @@ def _append_wrapped(
         return
     indent_w = cell_width(indent)
     body_width = max(1, width - indent_w)
-    wrapped = wrap_cells(clean, body_width) or [""]
+    wrapped = wrap_line(clean, body_width) or [""]
     for piece in wrapped:
         rows.append((style, fit_cells(indent + piece, width)))
 
 
-def _control_summary_rows(
-    controls: Sequence[ControlAvailability],
-    width: int,
-    *,
-    is_paused: bool,
-    last_refusal: tuple[str, str] | None = None,
-) -> list[tuple[str, str]]:
-    by_action = {item.action: item for item in controls}
-    enabled_tokens: list[str] = []
-    disabled_tokens: list[str] = []
-    for action, key_hint, label in _PRIMARY_CONTROLS:
-        if action is ControlAction.PAUSE and is_paused:
-            continue
-        if action is ControlAction.RESUME and not is_paused:
-            continue
-        avail = by_action.get(action)
-        if avail is None:
-            continue
-        if avail.allowed:
-            enabled_tokens.append(f"[{key_hint}] {label}")
-        else:
-            disabled_tokens.append(f"{label} ({code_label(avail.refusal_code or '')})")
-    rows: list[tuple[str, str]] = [("muted", _fit_ellipsis("Controls", width))]
-    if enabled_tokens:
-        _append_wrapped(rows, "status", " · ".join(enabled_tokens), width, indent="  ")
-    if disabled_tokens:
-        _append_wrapped(rows, "muted", "Unavailable: " + ", ".join(disabled_tokens), width, indent="  ")
-    if last_refusal is not None:
-        rows.extend(_refusal_rows(last_refusal, width))
-    return rows
+def _append_section(rows: list[StyledRow], name: str, width: int, *, style: str = "muted") -> None:
+    """A heading, set apart from what stands above it."""
+    rows.append(("muted", ""))
+    _append_wrapped(rows, style, name, width)
 
 
-_STREAM_CHANGE = re.compile(r"(?P<prior>[a-z_]+) → (?P<new>[a-z_]+) \(cursor -?\d+\)")
+def _append_controls(rows: list[StyledRow], detail: DetailView, width: int) -> None:
+    allowed = [f"{_KEYS[control.action]} {control.label.lower()}" for control in detail.controls if control.allowed]
+    if allowed:
+        _append_section(rows, "Controls", width)
+        _append_wrapped(rows, "status", " · ".join(allowed), width, indent="  ")
 
 
-def _panel_name(panel_id: str, names: Mapping[str, str]) -> str:
-    """A panel's display name; an unmounted panel's id read as words, never the id (qha39)."""
-    named = names.get(panel_id)
-    if named:
-        return named
-    words = _PANEL_ID_NOISE.sub("", panel_id).replace("-", " ").replace("_", " ").strip()
-    return words[:1].upper() + words[1:] if words else panel_id
+def _append_step(rows: list[StyledRow], step: StepView, width: int) -> None:
+    rows.append(state_row("  ", step.name, step.badge, width, _STEP_STYLES[step.state]))
+    for line in (step.detail, step.command):
+        if line:
+            _append_wrapped(rows, "muted", line, width, indent="    ")
 
 
-_PANEL_ID_NOISE = re.compile(r"^live-|-[0-9a-f]{16,}$")
+_HISTORY_TEXT_CELLS_MIN: Final = 12
 
 
-def _trigger_words(kind: str, summary: str, label: str, names: Mapping[str, str]) -> str:
-    """A stream trigger reads `New items → <panel>`, never `journal_events:queue-… → panel-id`."""
-    if kind != "stream":
-        return _named_target(summary, names)
-    _, arrow, target = summary.rpartition(_TARGET_ARROW)
-    return f"New items → {_panel_name(target, names)}" if arrow else f"New items · {label}"
+def _history_text(entry: HistoryView, room: int) -> str:
+    """One row's words within ROOM: what it came from goes first, how it ended never."""
+    ending = f" · {entry.ending}" if entry.ending else ""
+    whole = sanitize_text(entry.text + ending)
+    return whole if cell_width(whole) <= room else _fit_ellipsis(entry.what, room - cell_width(ending)) + ending
 
 
-def _history_words(entry: Any) -> str:
-    """`#1 Active → Paused`: a stream lifecycle change says what changed, not `Cleaned up`."""
-    if entry.kind == "stream_cleanup" and (change := _STREAM_CHANGE.fullmatch(entry.summary)):
-        return f"#{entry.seq} {code_label(change['prior'])} → {code_label(change['new'])}"
-    return f"#{entry.seq} {entry.summary} · {code_label(entry.disposition)}"
+def _append_history(rows: list[StyledRow], entry: HistoryView, width: int) -> None:
+    """One line: what happened on the left, when on the right."""
+    room = width - cell_width(entry.when) - 4
+    if room < _HISTORY_TEXT_CELLS_MIN:
+        text = " · ".join(filter(None, (entry.text, entry.ending, entry.when)))
+        _append_wrapped(rows, "detail", text, width, indent="  ")
+        return
+    rows.append(state_row("  ", _history_text(entry, room), entry.when, width, "muted"))
 
 
-def render_automation_detail(
-    detail: AutomationDetailView,
-    width: int,
-    *,
-    last_refusal: tuple[str, str] | None = None,
-    panel_names: Mapping[str, str] | None = None,
-) -> list[tuple[str, str]]:
-    """Render one canonical AutomationDetailView cleanly within `width` cells.
+def render_automation_detail(detail: DetailView, width: int, *, refusal: str = "") -> list[StyledRow]:
+    """Render one automation within `width` cells: its state, what it watches and does, and what it did.
 
-    No revision, spec digest, trigger key or journal cursor (qft39): the name, its state,
-    who owns it, what it watches and where it delivers, in words. The owner row is the
-    journaled `owner_role` by its display name (`Owner · Core`, `Owner · You`; qjb39 09B).
+    No revision, digest, trigger key or journal cursor (qft39).
     """
     if width <= 0:
         return []
-    rows: list[tuple[str, str]] = []
     row = detail.row
-    rows.append(
-        (
-            "brand",
-            _format_aligned_row("", row.label, row.status_badge, width),
-        )
-    )
-    names = panel_names or {}
-    if detail.stream_health is None:
-        _append_wrapped(rows, "muted", code_label(row.kind.value), width)
-
-    if detail.state_machine is not None:
-        sm = detail.state_machine
-        budget = (
-            f"{sm.transition_count}/{sm.transition_limit}"
-            if sm.transition_limit is not None
-            else str(sm.transition_count)
-        )
-        limit_tag = " · Limit reached" if sm.limit_reached else ""
-        sm_style = "task-failed" if sm.limit_reached else "detail"
-        _append_wrapped(rows, sm_style, f"State · {sm.current_state} · {budget}{limit_tag}", width)
-        state_labels = [
-            f"● {s.name}" if s.name == sm.current_state else f"{s.name}*" if s.terminal else s.name
-            for s in sm.states
-        ]
-        _append_wrapped(rows, "muted", "States · " + " · ".join(state_labels), width, indent="  ")
-        for edge in sm.transitions:
-            _append_wrapped(
-                rows,
-                "muted",
-                f"{edge.from_state} → {edge.to_state} ({edge.on_event})",
-                width,
-                indent="  ",
-            )
-
-    if detail.stream_health is not None:
-        # The stream's own cursor is a journal position, not the source cursor its panel shows.
-        paused = row.status_kind is StatusBadgeKind.PAUSED
-        stream_style = "task-running" if detail.stream_health.value == "live" else "task-failed"
-        health = "Paused" if paused else code_label(detail.stream_health.value)
-        _append_wrapped(rows, "detail" if paused else stream_style, f"Stream · {health}", width)
-
-    if detail.owner_role:
-        owner = "You" if detail.owner_role == "owner" else code_label(detail.owner_role)
-        _append_wrapped(rows, "muted", f"Owner · {owner}", width)
-
-    if detail.dag_status is not None:
-        dag_style = (
-            "task-failed"
-            if detail.dag_status.value in {"failed", "partially_failed"}
-            else "task-running"
-            if detail.dag_status.value == "running"
-            else "detail"
-        )
-        _append_wrapped(rows, dag_style, f"DAG · {detail.dag_status.value}", width)
-        for node_id, status in sorted(detail.dag_node_statuses.items()):
-            _append_wrapped(rows, "muted", f"{node_id} · {status.value}", width, indent="  ")
-
-    if detail.next_wake_label or detail.triggers:
-        wake_head = (
-            f"Triggers · Next {detail.next_wake_label}"
-            if detail.next_wake_label
-            else "Triggers"
-        )
-        rows.append(("muted", _fit_ellipsis(wake_head, width)))
-        for trig in detail.triggers:
-            suffix = "" if trig.enabled else " (paused)"
-            summary = _trigger_words(trig.kind, trig.summary, row.label, names)
-            _append_wrapped(rows, "detail", f"{summary}{suffix}", width, indent="  ")
-
+    rows: list[StyledRow] = [
+        state_row("", row.label, row.state_word, width, _STATE_STYLES[row.state], strong=True)]
+    _append_wrapped(rows, "muted", row.kind, width)
+    for fact in detail.facts:
+        style = _STATE_STYLES[row.state] if fact.label == "Reason" else "detail"
+        _append_wrapped(rows, style, f"{fact.label} · {fact.value}", width)
+    # Before the long parts: what the owner can do stays on screen in a short terminal.
+    _append_controls(rows, detail, width)
+    if refusal:
+        _append_wrapped(rows, "error", refusal, width, indent="  ")
+    if detail.steps:
+        _append_section(rows, "Steps", width)
+        for step in detail.steps:
+            _append_step(rows, step, width)
+    if (machine := detail.machine) is not None:
+        limit = " · Limit reached" if machine.limit_reached else ""
+        style = "task-failed" if machine.limit_reached else "muted"
+        _append_section(rows, f"States · {machine.used} moves{limit}", width, style=style)
+        for state in machine.states:
+            mark = "●" if state.current else "○"
+            _append_wrapped(rows, "detail" if state.current else "muted",
+                            f"{mark} {state.name}{' · End' if state.terminal else ''}", width, indent="  ")
+        for transition in machine.transitions:
+            _append_wrapped(rows, "muted", transition, width, indent="  ")
     if detail.history:
-        rows.append(("muted", _fit_ellipsis("Recent history", width)))
-        for entry in detail.history[:_MAX_HISTORY_ROWS]:
-            _append_wrapped(rows, "detail", _history_words(entry), width, indent="  ")
-
-    if detail.linked_panels or detail.recent_outputs:
-        rows.append(("muted", _fit_ellipsis("Outputs", width)))
-        if detail.linked_panels:
-            _append_wrapped(
-                rows,
-                "detail",
-                "Panels · " + ", ".join(_panel_name(panel, names) for panel in detail.linked_panels),
-                width,
-                indent="  ",
-            )
-        for output in detail.recent_outputs[:_MAX_OUTPUT_ROWS]:
-            _append_wrapped(
-                rows,
-                "muted",
-                f"{output.label} · {output.summary}",
-                width,
-                indent="  ",
-            )
-
-    rows.extend(
-        _control_summary_rows(
-            detail.controls,
-            width,
-            is_paused=row.status_kind is StatusBadgeKind.PAUSED,
-            last_refusal=last_refusal,
-        )
-    )
+        _append_section(rows, "History", width)
+        for entry in detail.history:
+            _append_history(rows, entry, width)
     return rows
-
-
-COLLAPSED = "▸"
-COLLAPSED_RIGHT = "◂"
 
 
 def render_three_group_drawer(
@@ -554,120 +387,83 @@ def render_three_group_drawer(
     width: int,
     *,
     subagent_count: int,
+    subagents_refused: int = 0,
     side_agent_count: int,
     automations: AutomationsPane,
-    subagent_rows: Sequence[tuple[str, Any]] = (),
-    side_agent_rows: Sequence[tuple[str, Any]] = (),
+    subagent_rows: Sequence[StyledRow] = (),
+    side_agent_rows: Sequence[StyledRow] = (),
     focused: bool = True,
     experiments_label: str = "",
     experiments_expanded: bool = False,
-    experiments_rows: Sequence[tuple[str, Any]] = (),
-) -> list[tuple[str, str] | tuple[str, Any]]:
-    """Render the mutually exclusive 3-group drawer cleanly at 42, 56, and 84+ columns."""
+    experiments_rows: Sequence[StyledRow] = (),
+) -> list[StyledRow]:
+    """Render the mutually exclusive 3-group drawer cleanly at 42, 56, and 84+ columns.
+
+    A closed group is named only when it has members; an open one without them says `No …` in the place of its name.
+    """
     if width <= 0:
         return []
-    # A closed group is `▸`/`◂`, never `›`: `›` marks the selected row and the input line (qhb23:
-    # three `›` on one screen at 42 columns).
-    sub_chevron = "⌄" if state.is_expanded(DrawerGroup.SUBAGENTS) else COLLAPSED
-    side_chevron = "⌄" if state.is_expanded(DrawerGroup.SIDE_AGENTS) else COLLAPSED_RIGHT
-    auto_chevron = "⌄" if state.is_expanded(DrawerGroup.AUTOMATIONS) else COLLAPSED
-    sub_label = f"{sub_chevron} {subagent_count} {'subagent' if subagent_count == 1 else 'subagents'}"
-    side_label = (
-        f"{side_agent_count} {'side agent' if side_agent_count == 1 else 'side agents'} {side_chevron}"
-    )
-    auto_count = len(automations.row_ids())
-    auto_label = f"{auto_chevron} {auto_count} {'automation' if auto_count == 1 else 'automations'}"
-    bottom_header = _format_header_pair(auto_label, experiments_label, width)
+    subagents_open, side_open, automations_open = map(state.is_expanded, (
+        DrawerGroup.SUBAGENTS, DrawerGroup.SIDE_AGENTS, DrawerGroup.AUTOMATIONS))
+    subagents = _GroupName.of(
+        "subagent", subagent_count, opened=subagents_open, members=bool(subagent_rows), refused=subagents_refused)
+    side = _GroupName.of("side agent", side_agent_count, opened=side_open, members=bool(side_agent_rows), right=True)
+    automation = _GroupName.of(
+        "automation", None if automations.view is None else len(automations.row_ids()), opened=automations_open)
+    experiments = _GroupName(experiments_label, experiments_expanded and state.expanded is None)
 
-    top_style = (
-        "brand"
-        if state.expanded in {DrawerGroup.SUBAGENTS, DrawerGroup.SIDE_AGENTS}
-        else "muted"
-    )
-    rows: list[tuple[str, Any]] = [
-        (top_style, _format_header_pair(sub_label, side_label, width))
-    ]
+    if side_open and not side.strong:
+        # The name of this group stands on the right; what it says when it is empty is a row like the others.
+        side_agent_rows, side = [("muted", _fit_ellipsis(side.text, width))], _GroupName("", False)
 
-    if state.is_expanded(DrawerGroup.SUBAGENTS):
-        rows.extend(subagent_rows)
-        rows.append(("muted", bottom_header))
-        return rows
+    top = _group_header(subagents, side, width)
+    bottom = _group_header(automation, experiments, width)
+    if subagents_open:
+        return [*top, *subagent_rows, *bottom]
+    if side_open:
+        return [*top, *side_agent_rows, *bottom]
+    if automations_open:
+        return [*top, *bottom, *(automations.rows(width, focused=focused) if automations.row_ids() else ())]
+    return [*top, *bottom, *(experiments_rows if experiments_expanded and experiments_label else ())]
 
-    if state.is_expanded(DrawerGroup.SIDE_AGENTS):
-        rows.extend(side_agent_rows)
-        rows.append(("muted", bottom_header))
-        return rows
 
-    if state.is_expanded(DrawerGroup.AUTOMATIONS):
-        rows.append(("brand", bottom_header))
-        if automations.detail_open and (detail := automations.selected_detail()) is not None:
-            rows.extend(
-                render_automation_detail(
-                    detail, width, last_refusal=automations.last_refusal,
-                    panel_names=automations.panel_names,
-                )
-            )
-        else:
-            rows.extend(
-                render_automation_list(
-                    automations.projection,
-                    width,
-                    selected_id=automations.selected_id,
-                    focused=focused,
-                    panel_names=automations.panel_names,
-                    last_refusal=automations.last_refusal,
-                )
-            )
-        return rows
+@dataclass(frozen=True, slots=True)
+class OfferedControl:
+    """One change the runtime allows now for one automation."""
 
-    if experiments_expanded and experiments_label:
-        rows.append(("brand", bottom_header))
-        rows.extend(experiments_rows)
-        return rows
+    automation_id: str
+    label: str
+    control: ControlView
 
-    rows.append(("muted", bottom_header))
-    return rows
+    @property
+    def question(self) -> str:
+        return f"{self.control.label} {self.label}?"
 
 
 class AutomationsPane:
-    """Stateful controller for TUI automation drawer selection, detail inspection, and controls."""
+    """The automations drawer's selection, open detail and controls."""
 
-    def __init__(self, projection: AutomationDrawerProjection | None = None) -> None:
-        self.projection: AutomationDrawerProjection | None = None
+    def __init__(self, view: AutomationsView | None = None) -> None:
+        self.view: AutomationsView | None = None
         self.selected_id: str | None = None
         self.detail_open: bool = False
-        self.offset: int = 0
-        self.last_refusal: tuple[str, str] | None = None
-        self.last_notice: str = ""
-        # Panel ID -> panel name, from the session's live panel tray.
-        self.panel_names: dict[str, str] = {}
-        if projection is not None:
-            self.set_projection(projection)
+        self.refusal: str = ""
+        if view is not None:
+            self.set_view(view)
 
-    def set_projection(self, projection: AutomationDrawerProjection | None) -> None:
-        self.projection = projection
+    def set_view(self, view: AutomationsView | None) -> None:
+        self.view = view
         ids = self.row_ids()
-        if not ids:
-            self.selected_id = None
-            self.detail_open = False
-            self.offset = 0
-            self.last_refusal = None
-            return
         if self.selected_id not in ids:
-            self.selected_id = ids[0]
+            self.selected_id = ids[0] if ids else None
             self.detail_open = False
-            self.offset = 0
-            self.last_refusal = None
+            self.refusal = ""
 
     def row_ids(self) -> tuple[str, ...]:
-        if self.projection is None:
-            return ()
-        return tuple(row.id for row in self.projection.rows)
+        return () if self.view is None else tuple(row.id for row in self.view.rows)
 
-    def selected_detail(self) -> AutomationDetailView | None:
-        if self.projection is None or self.selected_id is None:
-            return None
-        return self.projection.detail(self.selected_id)
+    def selected_detail(self) -> DetailView | None:
+        return None if self.view is None or self.selected_id is None else self.view.detail(self.selected_id)
 
     def summary(self) -> str:
         count = len(self.row_ids())
@@ -692,154 +488,79 @@ class AutomationsPane:
 
     def move(self, step: int) -> None:
         if self.detail_open:
-            self.offset = max(0, self.offset + step)
-            return
+            return  # the pane scrolls the detail
         ids = self.row_ids()
         if not ids:
             self.selected_id = None
             return
         index = ids.index(self.selected_id) if self.selected_id in ids else 0
-        next_index = max(0, min(len(ids) - 1, index + step))
-        if ids[next_index] != self.selected_id:
-            self.selected_id = ids[next_index]
-            self.last_refusal = None
+        chosen = ids[max(0, min(len(ids) - 1, index + step))]
+        if chosen != self.selected_id:
+            self.selected_id = chosen
+            self.refusal = ""
 
     def enter(self) -> bool:
         if self.selected_detail() is None:
             return False
         self.detail_open = True
-        self.offset = 0
-        self.last_refusal = None
+        self.refusal = ""
         return True
 
     def back(self) -> bool:
-        if self.detail_open:
-            self.detail_open = False
-            self.offset = 0
-            self.last_refusal = None
-            return True
-        return False
+        if not self.detail_open:
+            return False
+        self.detail_open = False
+        self.refusal = ""
+        return True
 
-    def dispatch_control(
-        self,
-        action: ControlAction,
-        *,
-        on_control: Callable[[str, ControlAction], Any] | None = None,
-    ) -> AutomationControlOutcome:
+    def offered(self, key: int | str) -> OfferedControl | AutomationControlOutcome:
+        """The change KEY asks for now; otherwise why there is none."""
         detail = self.selected_detail()
         if detail is None:
-            self.last_refusal = ("no_automation_selected", "No automation selected.")
-            self.last_notice = "No automation selected"
-            return AutomationControlOutcome(
-                handled=True,
-                action=action,
-                allowed=False,
-                refusal_code="no_automation_selected",
-                refusal_reason="No automation selected.",
-            )
-        try:
-            assert_control_allowed(detail, action)
-        except TemperControlRefusalError as exc:
-            self.last_refusal = (exc.refusal_code, exc.reason)
-            self.last_notice = f"{action.value} refused · {exc.reason}"
-            return AutomationControlOutcome(
-                handled=True,
-                automation_id=detail.row.id,
-                action=action,
-                allowed=False,
-                refusal_code=exc.refusal_code,
-                refusal_reason=exc.reason,
-            )
-        self.last_refusal = None
-        self.last_notice = f"{detail.row.label} · {_CONTROL_DONE.get(action, code_label(action.value))}"
-        if on_control is not None:
-            on_control(detail.row.id, action)
+            return AutomationControlOutcome(handled=True, allowed=False, notice="No automation selected")
+        offered = [control for action in CONTROL_KEYS[key] if (control := detail.control(action)) is not None]
+        control = next((control for control in offered if control.allowed), None)
+        if control is not None:
+            return OfferedControl(detail.row.id, detail.row.label, control)
+        blocked = offered[0] if offered else None
+        self.refusal = (
+            "" if blocked is None else f"{blocked.label} unavailable · {(blocked.refusal or '').lower()}")
         return AutomationControlOutcome(
-            handled=True,
-            automation_id=detail.row.id,
-            action=action,
-            allowed=True,
-            notice=self.last_notice,
-        )
+            handled=True, automation_id=detail.row.id, allowed=False, notice=self.refusal,
+            action=None if blocked is None else blocked.action)
 
-    def handle_key(
-        self,
-        key: int | str,
-        *,
-        on_control: Callable[[str, ControlAction], Any] | None = None,
-    ) -> AutomationControlOutcome:
-        if key == curses.KEY_UP:
-            self.move(-1)
-            return AutomationControlOutcome(handled=True, automation_id=self.selected_id)
-        if key == curses.KEY_DOWN:
-            self.move(1)
-            return AutomationControlOutcome(handled=True, automation_id=self.selected_id)
-        if key in (10, 13, "\n", "\r"):
-            self.enter()
-            return AutomationControlOutcome(handled=True, automation_id=self.selected_id)
-        if key in (27, "esc"):
-            if self.back():
-                return AutomationControlOutcome(handled=True, automation_id=self.selected_id)
-            return AutomationControlOutcome(
-                handled=True, automation_id=self.selected_id, close_drawer=True
-            )
-        if key == "p":
-            detail = self.selected_detail()
-            action = (
-                ControlAction.RESUME
-                if detail is not None and detail.row.status_kind is StatusBadgeKind.PAUSED
-                else ControlAction.PAUSE
-            )
-            return self.dispatch_control(action, on_control=on_control)
-        if key == "r":
-            return self.dispatch_control(ControlAction.RUN_NOW, on_control=on_control)
-        if key == "R":
-            detail = self.selected_detail()
-            if detail is None:
-                self.last_refusal = ("no_automation_selected", "No automation selected.")
-                self.last_notice = "No automation selected"
-                return AutomationControlOutcome(
-                    handled=True,
-                    allowed=False,
-                    refusal_code="no_automation_selected",
-                    refusal_reason="No automation selected.",
-                )
-            if detail.row.status_kind is not StatusBadgeKind.FAILED:
-                self.last_refusal = ("not_failed", "Automation is not in a failed state.")
-                self.last_notice = "retry refused · Automation is not in a failed state."
-                return AutomationControlOutcome(
-                    handled=True,
-                    automation_id=detail.row.id,
-                    allowed=False,
-                    refusal_code="not_failed",
-                    refusal_reason="Automation is not in a failed state.",
-                )
-            self.last_refusal = None
-            self.last_notice = f"{detail.row.label} · Retry started"
-            if on_control is not None:
-                on_control(detail.row.id, "retry")
-            return AutomationControlOutcome(
-                handled=True,
-                automation_id=detail.row.id,
-                allowed=True,
-                notice=self.last_notice,
-            )
-        if key == "x":
-            return self.dispatch_control(ControlAction.CANCEL, on_control=on_control)
-        if key in ("d", curses.KEY_DC):
-            return self.dispatch_control(ControlAction.REMOVE, on_control=on_control)
-        return AutomationControlOutcome(handled=False)
+    def _control(self, key: int | str, send: SendControl) -> AutomationControlOutcome:
+        chosen = self.offered(key)
+        if isinstance(chosen, AutomationControlOutcome):
+            return chosen
+        control = chosen.control
+        refusal = send(chosen.automation_id, control.action)
+        # The send may have redrawn the list without this row, which clears the pane's own state.
+        self.refusal = "" if refusal is None else refusal.text
+        return AutomationControlOutcome(
+            handled=True, automation_id=chosen.automation_id, action=control.action, allowed=refusal is None,
+            notice=control_done_text(control.action, chosen.label) if refusal is None else refusal.text)
 
-    def rows(self, width: int, *, focused: bool = True) -> list[tuple[str, str]]:
+    def handle_key(self, key: int | str, *, on_control: SendControl) -> AutomationControlOutcome:
+        match key:
+            case curses.KEY_UP:
+                self.move(-1)
+            case curses.KEY_DOWN:
+                self.move(1)
+            case 10 | 13 | "\n" | "\r":
+                self.enter()
+            case 27 | "esc":
+                if not self.back():
+                    return AutomationControlOutcome(
+                        handled=True, automation_id=self.selected_id, close_drawer=True)
+            case _ if key in CONTROL_KEYS:
+                return self._control(key, on_control)
+            case _:
+                return AutomationControlOutcome(handled=False)
+        return AutomationControlOutcome(handled=True, automation_id=self.selected_id)
+
+    def rows(self, width: int, *, focused: bool = True) -> list[StyledRow]:
         if self.detail_open and (detail := self.selected_detail()) is not None:
-            return render_automation_detail(
-                detail, width, last_refusal=self.last_refusal, panel_names=self.panel_names
-            )
+            return render_automation_detail(detail, width, refusal=self.refusal)
         return render_automation_list(
-            self.projection,
-            width,
-            selected_id=self.selected_id,
-            focused=focused,
-            panel_names=self.panel_names,
-            last_refusal=self.last_refusal,
-        )
+            self.view, width, selected_id=self.selected_id, focused=focused, refusal=self.refusal)

@@ -104,6 +104,11 @@ def pin(home: Home, server: ServerDef, catalog: dict[str, Any]) -> None:
         os.replace(tmp, target)
 
 
+def forget_latest(home: Home, server: ServerDef) -> None:
+    """Make the next `catalog` op fetch. A turn that pinned a digest still finds its own file."""
+    (home.state / "catalogs" / server.id / "latest.json").unlink(missing_ok=True)
+
+
 def pinned(home: Home, server: ServerDef, digest: str | None) -> dict[str, Any] | None:
     directory = home.state / "catalogs" / server.id
     if digest is None:

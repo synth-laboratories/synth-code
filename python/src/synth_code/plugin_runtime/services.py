@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field, replace
 
 from ._service_contracts import (
@@ -117,6 +118,33 @@ class ServiceRegistry:
     def state(self, plugin_id: str) -> ServiceLifecycleState:
         return self._require_entry(plugin_id).state
 
+    def find_state(self, plugin_id: str) -> ServiceLifecycleState | None:
+        """The state of a registered plugin, or ``None`` when it is not in the graph."""
+        entry = self._entries.get(plugin_id)
+        return None if entry is None else entry.state
+
+    @property
+    def registered(self) -> Mapping[str, ServicePluginSpec]:
+        return {plugin_id: entry.spec for plugin_id, entry in self._entries.items()}
+
+    @property
+    def bindings(self) -> tuple[ServiceBinding, ...]:
+        return self._bindings
+
+    @property
+    def in_flight(self) -> tuple[EffectReceipt, ...]:
+        return tuple(r for r in self._effects.values() if r.outcome is EffectOutcome.IN_FLIGHT)
+
+    def forget(self, plugin_id: str) -> None:
+        """Drop a stopped plugin from the graph. Its receipts and faults stay readable."""
+        entry = self._require_entry(plugin_id)
+        if entry.state in (ServiceLifecycleState.ACTIVE, ServiceLifecycleState.STARTING):
+            raise ServiceLifecycleError(f"cannot forget running plugin {plugin_id!r}")
+        del self._entries[plugin_id]
+        self._bindings = tuple(
+            b for b in self._bindings if plugin_id not in (b.consumer_id, b.provider_id)
+        )
+
     def start_count(self, plugin_id: str) -> int:
         return self._require_entry(plugin_id).start_count
 
@@ -166,11 +194,7 @@ class ServiceRegistry:
         candidate_specs: Mapping[str, ServicePluginSpec] | None = None,
         exclude_plugins: Sequence[str] = (),
     ) -> ResolutionPlan:
-        specs = (
-            dict(candidate_specs)
-            if candidate_specs is not None
-            else {pid: entry.spec for pid, entry in self._entries.items()}
-        )
+        specs = dict(self.registered if candidate_specs is None else candidate_specs)
         for excluded in exclude_plugins:
             specs.pop(excluded, None)
         return resolve_service_graph(specs)
@@ -247,11 +271,10 @@ class ServiceRegistry:
             for binding in self._bindings:
                 if binding.consumer_id == dep_id and binding.provider_id in (
                     required_dependents | {provider_id}
-                ):
-                    if dep_entry.hooks.on_dependency_removed is not None:
-                        dep_entry.hooks.on_dependency_removed(
-                            dep_id, binding.provider_id, binding.interface_name
-                        )
+                ) and dep_entry.hooks.on_dependency_removed is not None:
+                    dep_entry.hooks.on_dependency_removed(
+                        dep_id, binding.provider_id, binding.interface_name
+                    )
             disposed_records.extend(self._dispose_entry_resources(dep_entry, provider_filter=None))
             if dep_entry.hooks.on_stop is not None:
                 dep_entry.hooks.on_stop(dep_id)
@@ -411,7 +434,7 @@ class ServiceRegistry:
             return receipt
         try:
             resolved = reconciler(receipt)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - plugin code; the effect stays unresolved with the cause
             return self._set_effect_outcome(
                 receipt_id,
                 EffectOutcome.UNRESOLVED,
@@ -481,17 +504,8 @@ class ServiceRegistry:
         receipt = self.unload_provider(plugin_id)
         entry.state = ServiceLifecycleState.CRASHED
         all_in_doubt = tuple(dict.fromkeys((*in_doubt, *receipt.in_doubt_effects)))
-        self._faults.append(
-            FaultRecord(
-                kind=FaultKind.PROCESS_CRASH,
-                plugin_id=plugin_id,
-                revision=entry.spec.revision,
-                detail=detail,
-                in_doubt=bool(all_in_doubt),
-                receipt_id=all_in_doubt[0] if all_in_doubt else None,
-                retained_revision=self._retained_revision(plugin_id),
-            )
-        )
+        first = all_in_doubt[0] if all_in_doubt else None
+        self._record_fault(entry, FaultKind.PROCESS_CRASH, detail, first, in_doubt=bool(all_in_doubt))
         return replace(receipt, in_doubt_effects=all_in_doubt)
 
     def upgrade_plugin(
@@ -512,9 +526,7 @@ class ServiceRegistry:
                 receipt_id=unresolved[0].receipt_id,
             )
 
-        candidate_specs = {pid: e.spec for pid, e in self._entries.items()}
-        candidate_specs[plugin_id] = new_spec
-        plan = resolve_service_graph(candidate_specs)
+        plan = resolve_service_graph({**self.registered, plugin_id: new_spec})
         if not plan.ok:
             raise ServiceResolutionError(plan.issues)
 
@@ -618,47 +630,40 @@ class ServiceRegistry:
             try:
                 instance = future.result(timeout=entry.spec.startup_timeout_s)
             except (FutureTimeoutError, TimeoutError) as exc:
+                detail = f"startup exceeded {entry.spec.startup_timeout_s}s timeout"
                 entry.state = ServiceLifecycleState.TIMED_OUT
-                self._set_effect_outcome(
-                    receipt.receipt_id,
-                    EffectOutcome.IN_DOUBT,
-                    detail=f"startup exceeded {entry.spec.startup_timeout_s}s timeout",
-                )
-                fault = FaultRecord(
-                    kind=FaultKind.STARTUP_TIMEOUT,
-                    plugin_id=plugin_id,
-                    revision=entry.spec.revision,
-                    detail=f"startup exceeded {entry.spec.startup_timeout_s}s timeout",
-                    in_doubt=True,
-                    receipt_id=receipt.receipt_id,
-                    retained_revision=self._retained_revision(plugin_id),
-                )
-                self._faults.append(fault)
-                raise ServiceFaultError(fault) from exc
+                self._set_effect_outcome(receipt.receipt_id, EffectOutcome.IN_DOUBT, detail=detail)
+                raise self._record_fault(
+                    entry, FaultKind.STARTUP_TIMEOUT, detail, receipt.receipt_id, in_doubt=True
+                ) from exc
             except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
                 entry.state = ServiceLifecycleState.FAILED
                 self._dispose_entry_resources(entry, provider_filter=None)
-                self._set_effect_outcome(
-                    receipt.receipt_id,
-                    EffectOutcome.FAILED,
-                    detail=f"{type(exc).__name__}: {exc}",
-                )
-                fault = FaultRecord(
-                    kind=FaultKind.STARTUP_FAILED,
-                    plugin_id=plugin_id,
-                    revision=entry.spec.revision,
-                    detail=f"{type(exc).__name__}: {exc}",
-                    in_doubt=False,
-                    receipt_id=receipt.receipt_id,
-                    retained_revision=self._retained_revision(plugin_id),
-                )
-                self._faults.append(fault)
-                raise ServiceFaultError(fault) from exc
+                self._set_effect_outcome(receipt.receipt_id, EffectOutcome.FAILED, detail=detail)
+                raise self._record_fault(
+                    entry, FaultKind.STARTUP_FAILED, detail, receipt.receipt_id, in_doubt=False
+                ) from exc
 
         self._set_effect_outcome(receipt.receipt_id, EffectOutcome.CONFIRMED, detail="started")
         entry.instance = instance
         entry.state = ServiceLifecycleState.ACTIVE
         entry.start_count += 1
+
+    def _record_fault(
+        self, entry: _PluginEntry, kind: FaultKind, detail: str, receipt_id: str | None, *, in_doubt: bool
+    ) -> ServiceFaultError:
+        fault = FaultRecord(
+            kind=kind,
+            plugin_id=entry.spec.plugin_id,
+            revision=entry.spec.revision,
+            detail=detail,
+            in_doubt=in_doubt,
+            receipt_id=receipt_id,
+            retained_revision=self._retained_revision(entry.spec.plugin_id),
+        )
+        self._faults.append(fault)
+        return ServiceFaultError(fault)
 
     def _build_context(
         self,
@@ -734,7 +739,7 @@ class ServiceRegistry:
             error_text: str | None = None
             try:
                 resource.dispose()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin code; the record keeps the cause
                 error_text = f"{type(exc).__name__}: {exc}"
             records.append(
                 DisposalRecord(

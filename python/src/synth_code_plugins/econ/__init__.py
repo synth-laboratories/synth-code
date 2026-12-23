@@ -24,7 +24,6 @@ from .specs import (
 __all__ = [
     "PACK",
     "PACK_ROOT",
-    "PANELS_LUA_PATH",
     "REQUIRES_CREDENTIALS",
     "SKILL_FILES",
     "VIEW_IDS",
@@ -35,7 +34,6 @@ __all__ = [
     "follow",
     "layout_view",
     "load_pack_metadata",
-    "load_panels_lua",
     "load_view_specs",
     "present",
     "read_skill",
@@ -44,7 +42,6 @@ __all__ = [
 
 REQUIRES_CREDENTIALS: Final[bool] = False
 PACK_ROOT: Final[Path] = Path(__file__).resolve().parent
-PANELS_LUA_PATH: Final[Path] = PACK_ROOT / "panels.lua"
 
 SKILL_FILES: Final[tuple[str, ...]] = (
     "intake_novelty.md",
@@ -67,11 +64,6 @@ _WORKBENCH_TO_STUDIO: Final[Mapping[str, str]] = {
 }
 
 _CACHED_PACK = None
-
-
-def load_panels_lua() -> str:
-    """Read the bundled ``panels.lua`` surface orchestration script as UTF-8 text."""
-    return files(__name__).joinpath("panels.lua").read_text(encoding="utf-8")
 
 
 def read_skill(filename: str) -> str:

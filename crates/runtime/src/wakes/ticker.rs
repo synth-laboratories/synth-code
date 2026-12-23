@@ -1,15 +1,11 @@
 //! The ticker's journal pass (SIDE_AGENTS_SPEC.md §2): fire due wakes, then claim.
 //! `run_supervisor` drives it; time enters only through [`Observe`].
-use std::time::Duration;
-
 use anyhow::Result;
-use tokio::time::Instant;
 
 use std::collections::BTreeMap;
 
 use rusqlite::OptionalExtension;
 
-use crate::monitors::evaluate::{comparison_key, evidence_digest};
 use crate::monitors::model::{
     MeasurementState, Observation, ObservationRefused, ProbeObservationError,
     ProducerDisposition, Source, SourceEvidenceRef, SourceStatus,
@@ -17,10 +13,9 @@ use crate::monitors::model::{
 use crate::monitors::probe_runner::{
     PROBE_PASS_BUDGET, ProbeAuth, ProbeRunnerConfig, run_probe,
 };
-use crate::monitors::store::{
-    NewOccurrence, ProbeApprovalPin, StoredMonitor, bound_workspace,
-};
+use crate::monitors::store::{ProbeApprovalPin, StoredMonitor, bound_workspace};
 use crate::monitors::tick::{Observe as MonitorObserve, ObservedReading};
+use super::deadline::Deadline;
 use crate::{Journal, advice::jobs::Claim};
 use crate::turn_actor::JobPhase; // lane:roles
 use engine_core::limits::MONITOR_NAME_CHARS_MAX;
@@ -29,6 +24,8 @@ use serde_json::Value;
 #[path = "ticker_occurrences.rs"]
 mod occurrences;
 use occurrences::{live_sources, monitor_runs, reconcile_occurrences};
+#[path = "ticker_monitors.rs"]
+mod session_monitors;
 
 /// The driver's clock. The ticker is the only reader; tests inject time.
 pub(crate) trait Observe: Send + Sync {
@@ -56,11 +53,9 @@ pub(crate) struct TickerPass {
 }
 
 impl TickerPass {
-    /// When to pass again for the earliest pending deadline, relative to `now`.
-    pub(crate) fn wake_after(&self, now: Instant) -> Option<Instant> {
-        let due = self.wakes.next_due_ms?;
-        let wait = u64::try_from(due.saturating_sub(self.observed_ms)).unwrap_or(0);
-        Some(now + Duration::from_millis(wait))
+    /// When to pass again: the earliest pending due time.
+    pub(crate) fn deadline(&self) -> Option<Deadline> {
+        self.wakes.next_due_ms.map(|due| Deadline::at(due, self.observed_ms))
     }
 }
 
@@ -85,114 +80,22 @@ pub(crate) fn journal_pass(tx: &rusqlite::Transaction<'_>, observed_ms: i64) -> 
     let next_campaign_due = crate::campaign_read::notify_terminal(tx, observed_ms)?; // lane:hcread: a launched campaign's end wakes Core
     let mut pass = super::tick(tx, observed_ms)?;
     if let Some(due) = next_campaign_due {
-        pass.next_due_ms = Some(pass.next_due_ms.map_or(due, |next| next.min(due)));
+        pass.look_again(due);
     }
-    let observed_at = u64::try_from(observed_ms).unwrap_or(0);
-    let pass_deadline = std::time::Instant::now() + PROBE_PASS_BUDGET;
+    let probe_deadline = std::time::Instant::now() + PROBE_PASS_BUDGET;
     for run in monitor_runs(tx)? {
-        reconcile_occurrences(tx, &run, observed_ms, observed_at, &mut pass)?;
-        let mut observer = BudgetedSources {
-            inner: JournalSources { tx, run: &run, observed_at },
-            probe_deadline: pass_deadline,
-        };
-        let outcome = crate::monitors::tick::tick(tx, &run, observed_at, &mut observer)?;
-        let first_probe_failures: BTreeMap<_, _> = outcome.first_probe_failures.iter()
-            .map(|notice| (notice.monitor_id.as_str(), notice))
-            .collect();
-        for (monitor_id, refusal) in &outcome.refused {
-            let first = first_probe_failures.get(monitor_id.as_str()).copied();
-            let fact_seq = match (refusal, first) {
-                (ObservationRefused::ProbeFailed { error }, _) if !error.is_pass_deferred() => {
-                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, error, observed_at)?
-                }
-                (_, Some(notice)) => {
-                    crate::monitors::facts::record_probe_refused(tx, &run, monitor_id, &notice.failure, observed_at)?
-                }
-                _ => continue,
-            };
-            if let Some(notice) = first {
-                pass.fired.push(super::fire_probe_failure(tx, &run, notice, fact_seq, observed_ms)?);
-            }
-        }
-        for quarantined in &outcome.quarantined {
-            let fact_seq = crate::monitors::facts::record_probe_quarantined(tx, &run, quarantined, observed_at)?;
-            pass.fired.push(super::fire_probe_failure(tx, &run, quarantined, fact_seq, observed_ms)?);
-        }
-        for truncated in &outcome.truncated {
-            crate::monitors::facts::record_backlog_truncated(tx, &run, truncated, observed_at)?; // lane:glyphdur2
-        }
-        let waking = crate::agent_tools::panel::after_monitor_tick(tx, &run, outcome.fired)?; // lane:visualizer
-        for fired in waking {
-            let occurrence_id = crate::monitors::store::next_occurrence_id(
-                tx,
-                &run,
-                &fired.monitor.owner_role,
-                &fired.monitor.id,
-                fired.spec_revision,
-            )?;
-            let monitor_fact_seq = crate::monitors::facts::record_fired(tx, &run, &fired, &occurrence_id)?; // lane:probes
-            if let Source::Hillclimb { run: source_run } = &fired.monitor.spec.source
-                && matches!(fired.snapshot.producer_disposition, Some(ProducerDisposition::Failed))
-            {
-                let superseded = crate::input_queue::supersede_queued_in_doubt_monitor_wakes(
-                    tx,
-                    &run,
-                    &fired.monitor.owner_role,
-                    source_run,
-                )?;
-                crate::monitors::store::mark_occurrences_superseded_by_inputs(tx, &run, &superseded)?;
-            }
-            let monitor = fired.monitor.clone();
-            let snapshot = fired.snapshot.clone();
-            let spec_revision = fired.spec_revision;
-            let comp_key = if fired.comparison_key.is_empty() {
-                comparison_key(&monitor.spec.condition, &snapshot)
-            } else {
-                fired.comparison_key.clone()
-            };
-            let ev_digest = evidence_digest(&snapshot);
-            let source_id = source_identity(&monitor.spec.source).to_owned();
-            let (owner, id) = (monitor.owner_role.clone(), monitor.id.clone());
-            let mut payload: super::MonitorPayload = fired.into();
-            payload.occurrence_id = Some(occurrence_id.clone());
-            payload.monitor_fact_seq = Some(monitor_fact_seq);
-            payload.evidence_revision = Some(1);
-            let (wake, input_id) = super::fire_monitor_with_input(
-                tx,
-                &run,
-                &owner,
-                &id,
-                payload,
-                observed_ms,
-            )?;
-            if let Some(input_id) = input_id {
-                crate::monitors::store::record_occurrence(
-                    tx,
-                    &run,
-                    &NewOccurrence {
-                        occurrence_id: &occurrence_id,
-                        monitor: &monitor,
-                        spec_revision,
-                        source_id: &source_id,
-                        monitor_fact_seq,
-                        wake_seq: wake.seq,
-                        input_id: &input_id,
-                        evidence_digest: &ev_digest,
-                        comparison_key: &comp_key,
-                        snapshot: &snapshot,
-                        observed_at_ms: observed_at,
-                    },
-                )?;
-            }
-            pass.fired.push(wake);
-        }
+        session_monitors::pass(tx, &run, observed_ms, probe_deadline, &mut pass)?;
     }
+    crate::automations::tick::pass(tx, observed_ms, &mut pass)?;
     // lane:vis8: a live monitor or a followed Glyph source needs passes while the daemon is
     // otherwise idle (no admission, no wake deadline), or a stalled source is never badged.
     if live_sources(tx)? {
         let poll = i64::try_from(engine_core::limits::SIDE_LIVE_POLL_SECONDS * MS_PER_SECOND)?;
-        let due = observed_ms.saturating_add(poll);
-        pass.next_due_ms = Some(pass.next_due_ms.map_or(due, |next| next.min(due)));
+        pass.look_again(observed_ms.saturating_add(poll));
+    }
+    // A row that stands aside is tried again even when nothing else asks for a pass.
+    if crate::set_aside::retry_wanted(tx, observed_ms)? {
+        pass.look_again(observed_ms.saturating_add(engine_core::limits::SET_ASIDE_RETRY_MS));
     }
     Ok(pass)
 }
@@ -369,7 +272,7 @@ impl JournalSources<'_> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let count = u64::try_from(count).unwrap_or(0);
-        let observation = self.observation(last.unwrap_or(0).to_string(), vec![("events", count)], SourceStatus::Running);
+        let observation = self.observation(last.unwrap_or(0).to_string(), vec![(crate::monitors::model::JOURNAL_COUNT, count)], SourceStatus::Running);
         Ok(ObservedReading {
             observation,
             evidence_ref: None,

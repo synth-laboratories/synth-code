@@ -1,0 +1,9 @@
+Synth Code
+Copyright 2026 Synth Laboratories
+
+Synth Code application source is distributed under the Apache License, Version 2.0.
+Vendored Temper code retains its original licenses and attribution under vendor/temper.
+The panel script process contains Lua 5.5.1, Copyright (C) 1994-2026 Lua.org, PUC-Rio,
+under the MIT licence in crates/lua-host/lua/LICENSE.
+See THIRD_PARTY_NOTICES.txt in the synth_code package, and inside the macOS application,
+for the licences of the third-party code they carry.

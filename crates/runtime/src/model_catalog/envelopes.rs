@@ -1,16 +1,13 @@
 //! Protocol envelopes, pagination cursors, and bundled 10-model inventory (SUB-611 / SUB-628).
 
 use super::{
-    AuthoritySource, AvailabilityReason, CatalogContractError, CatalogContractErrorCode,
-    CatalogFreshness, CatalogOrigin, CatalogScope, CatalogUpdateReason, CommercialMetadata,
-    DispatchAuthorization, EffortSupport, FeatureSupport, FundingSource,
-    MODEL_CATALOG_DEFAULT_PAGE_LIMIT, MODEL_CATALOG_MAX_PAGE_LIMIT, MODEL_CATALOG_SCHEMA_VERSION,
-    Modality, ModalitySupport, ModelCatalogEntry, ModelIdentity, ModelLifecycle, ModelLimits,
-    PickerVisibility, ReasoningEffort, SelectionApplyTiming, ServiceTier, ServiceTierSupport,
-    SupportState, default_true, validate_nonempty, validate_schema_version,
+    CatalogContractError, CatalogContractErrorCode, CatalogFreshness, CatalogOrigin, CatalogScope,
+    CatalogUpdateReason, MODEL_CATALOG_DEFAULT_PAGE_LIMIT, MODEL_CATALOG_MAX_PAGE_LIMIT,
+    MODEL_CATALOG_SCHEMA_VERSION, ModelCatalogEntry, ModelIdentity, ReasoningEffort,
+    SelectionApplyTiming, ServiceTier, default_true, validate_nonempty, validate_schema_version,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 const CURSOR_BYTES_MAX: usize = 2048;
 
@@ -37,6 +34,9 @@ pub struct ModelListRequest {
     pub cursor: Option<String>,
     #[serde(default = "default_page_limit")]
     pub limit: u32,
+    /// Ask the provider for the account's list first. Needs `scope.provider`.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 impl ModelListRequest {
@@ -54,6 +54,26 @@ impl ModelListRequest {
     }
 }
 
+/// Why a provider's list is not a fresh one. Two causes never share a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListFault {
+    SignedOut,
+    /// Signed in, on an account the provider gives no models.
+    NotEligible,
+    AllowanceExhausted,
+    /// Signed in, and the short access token has run out. The next turn renews it.
+    RenewalDue,
+    /// The route runs on an explicit key or grant, whose list nobody has checked.
+    UnverifiedRoute,
+    /// The account changed while its list was on the way.
+    AccountChanged,
+    Unreachable,
+    InvalidList,
+    /// The kept list cannot be read.
+    Damaged,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelListResponse {
@@ -62,6 +82,9 @@ pub struct ModelListResponse {
     pub revision: String,
     pub freshness: CatalogFreshness,
     pub origin: CatalogOrigin,
+    /// Why the list is not a fresh one. Absent when it is, or when nobody asked.
+    pub fault: Option<ListFault>,
+    /// When the provider gave the list. Absent for the built-in one.
     pub observed_at: Option<String>,
     pub expires_at: Option<String>,
     pub models: Vec<ModelCatalogEntry>,
@@ -98,6 +121,7 @@ pub struct ModelInspectResponse {
     pub revision: String,
     pub freshness: CatalogFreshness,
     pub origin: CatalogOrigin,
+    pub fault: Option<ListFault>,
     pub observed_at: Option<String>,
     pub expires_at: Option<String>,
     pub model: ModelCatalogEntry,
@@ -289,109 +313,46 @@ pub fn paginate_entries(
     Ok((page, next_cursor, total))
 }
 
-/// Bundled non-authorizing inventory of all 10 Core-recognized models (SUB-628).
-pub fn bundled_documented_entries() -> Vec<ModelCatalogEntry> {
-    use Modality as M;
-    use ReasoningEffort as E;
-    let openai_picker = Some(vec![E::Low, E::Medium, E::High, E::Xhigh]);
-    let mk = |provider: &str,
-              model: &str,
-              display: &str,
-              default: bool,
-              lifecycle: ModelLifecycle,
-              context: u64,
-              max_in: Option<u64>,
-              max_out: u64,
-              compact_at: Option<u64>,
-              long_ctx: Option<u64>,
-              send_limit: bool,
-              inputs: Vec<Modality>,
-              efforts: Option<Vec<ReasoningEffort>>,
-              default_effort: Option<ReasoningEffort>,
-              rejected: Vec<ReasoningEffort>| ModelCatalogEntry {
-        identity: ModelIdentity {
-            provider_id: provider.to_owned(),
-            model_id: model.to_owned(),
-            snapshot_id: None,
-            alias_of: None,
-        },
-        display_name: display.to_owned(),
-        description: None,
-        visibility: PickerVisibility {
-            hidden: lifecycle == ModelLifecycle::ShutDown,
-            default,
-            lifecycle,
-            retirement: None,
-        },
-        authorization: DispatchAuthorization {
-            authorized: false,
-            availability: match lifecycle {
-                ModelLifecycle::ShutDown => AvailabilityReason::ShutDown,
-                ModelLifecycle::Deprecated => AvailabilityReason::Deprecated,
-                ModelLifecycle::Active => AvailabilityReason::Unavailable,
-            },
-            authority_source: AuthoritySource::ProviderAdvisory,
-            reason_detail: Some("bundled documentation does not grant route eligibility".to_owned()),
-            grant_scope: None,
-        },
-        efforts: EffortSupport { supported: efforts, default: default_effort, rejected },
-        service_tiers: ServiceTierSupport {
-            supported: Some(vec![ServiceTier::Standard]),
-            default: Some(ServiceTier::Standard),
-        },
-        modalities: ModalitySupport { inputs: Some(inputs), outputs: Some(vec![M::Text]) },
-        features: FeatureSupport {
-            streaming: if provider == "chatgpt-subscription" { SupportState::Supported } else { SupportState::Unknown },
-            tool_calling: if provider == "chatgpt-subscription" { SupportState::Supported } else { SupportState::Unknown },
-            structured_output: if provider == "chatgpt-subscription" { SupportState::Supported } else { SupportState::Unknown },
-            parallel_tool_calls: SupportState::Unsupported,
-        },
-        limits: ModelLimits {
-            context_tokens: Some(context),
-            max_input_tokens: max_in,
-            max_output_tokens: Some(max_out),
-            step_output_tokens: Some(12_288),
-            auto_compaction_threshold_tokens: compact_at,
-            long_context_threshold_tokens: long_ctx,
-            wire_enforces_output_limit: if send_limit { SupportState::Supported } else { SupportState::Unsupported },
-        },
-        commercial: CommercialMetadata {
-            funding_source: if provider == "chatgpt-subscription" {
-                FundingSource::ChatgptSubscription
-            } else {
-                FundingSource::Unknown
-            },
-            price_units: None,
-            privacy_policy_ref: None,
-        },
+static RECORDS: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
+    let Ok(records) =
+        serde_json::from_str::<Vec<ModelCatalogEntry>>(include_str!("../../schema/model_records.json"))
+    else {
+        panic!("invalid embedded model records");
     };
-    vec![
-        mk("inkling-2-mini", "inkling-2-mini", "Inkling 2 Mini", true, ModelLifecycle::Active, 262_144, None, 32_768, Some(196_608), None, true, vec![M::Text], Some(vec![E::None, E::Low, E::Medium, E::High, E::Xhigh]), None, vec![]),
-        mk("inkling-2-mini", "ember-1.1", "Ember 1.1", false, ModelLifecycle::Active, 1_048_576, None, 524_288, None, None, true, vec![M::Text, M::Image, M::Video, M::Audio, M::Pdf], Some(vec![E::Minimal, E::Low, E::Medium, E::High, E::Xhigh, E::Max]), Some(E::Max), vec![E::None]),
-        mk("chatgpt-subscription", "gpt-6.3-astra", "GPT-6.3 Astra", false, ModelLifecycle::Active, 1_050_000, Some(922_000), 128_000, None, None, false, vec![M::Text, M::Image, M::Audio], Some(vec![E::Low, E::Medium, E::High, E::Xhigh, E::Max]), None, vec![E::None]),
-        mk("chatgpt-subscription", "gpt-6.2-sol", "GPT-6.2 Sol", true, ModelLifecycle::Active, 1_050_000, Some(922_000), 128_000, None, None, false, vec![M::Text, M::Image], None, None, vec![E::None]),
-        mk("chatgpt-subscription", "gpt-6.1-terra", "GPT-6.1 Terra", false, ModelLifecycle::Active, 1_050_000, None, 128_000, None, None, false, vec![M::Text, M::Image], Some(vec![E::None, E::Low, E::Medium, E::High, E::Xhigh, E::Max]), Some(E::Medium), vec![]),
-        mk("chatgpt-subscription", "gpt-6-luna", "GPT-6 Luna", false, ModelLifecycle::Active, 1_050_000, None, 128_000, None, None, false, vec![M::Text, M::Image], Some(vec![E::None, E::Low, E::Medium, E::High, E::Xhigh, E::Max]), Some(E::Medium), vec![]),
-        mk("chatgpt-subscription", "gpt-5.4", "GPT-5.4", false, ModelLifecycle::Active, 1_050_000, None, 128_000, None, Some(272_000), false, vec![M::Text, M::Image], Some(vec![E::None, E::Low, E::Medium, E::High, E::Xhigh]), Some(E::None), vec![]),
-        mk("chatgpt-subscription", "gpt-5.3-codex", "GPT-5.3 Codex", false, ModelLifecycle::Deprecated, 400_000, None, 128_000, None, None, false, vec![M::Text, M::Image], openai_picker.clone(), None, vec![]),
-        mk("chatgpt-subscription", "gpt-5.2-codex", "GPT-5.2 Codex", false, ModelLifecycle::ShutDown, 400_000, None, 128_000, None, None, false, vec![M::Text, M::Image], openai_picker, None, vec![]),
-        mk("chatgpt-subscription", "gpt-5-mini", "GPT-5 Mini", false, ModelLifecycle::ShutDown, 400_000, None, 128_000, None, None, false, vec![M::Text, M::Image], None, None, vec![]),
-    ]
+    assert!(records.iter().all(|entry| entry.validate().is_ok() && !entry.authorization.authorized));
+    records
+});
+
+/// Bundled non-authorizing inventory of all 10 Core-recognized models (SUB-628). The published
+/// table and `synth-code model matrix` read the same file.
+pub fn bundled_documented_entries() -> Vec<ModelCatalogEntry> {
+    RECORDS.clone()
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+const B64_STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64, the alphabet of a `data:` URL.
+pub(crate) fn b64_encode(input: &[u8]) -> String {
+    encode_with(B64_STANDARD, input)
+}
+
 fn b64url_encode(input: &[u8]) -> String {
+    encode_with(B64_TABLE, input)
+}
+
+fn encode_with(table: &[u8; 64], input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
         let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
         let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(B64_TABLE[((n >> 18) & 0x3f) as usize]));
-        out.push(char::from(B64_TABLE[((n >> 12) & 0x3f) as usize]));
-        out.push(if chunk.len() > 1 { char::from(B64_TABLE[((n >> 6) & 0x3f) as usize]) } else { '=' });
-        out.push(if chunk.len() > 2 { char::from(B64_TABLE[(n & 0x3f) as usize]) } else { '=' });
+        out.push(char::from(table[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(table[((n >> 12) & 0x3f) as usize]));
+        out.push(if chunk.len() > 1 { char::from(table[((n >> 6) & 0x3f) as usize]) } else { '=' });
+        out.push(if chunk.len() > 2 { char::from(table[(n & 0x3f) as usize]) } else { '=' });
     }
     out
 }

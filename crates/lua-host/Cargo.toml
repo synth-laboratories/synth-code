@@ -1,0 +1,15 @@
+[package]
+name = "lua-host"
+version = "0.0.7"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

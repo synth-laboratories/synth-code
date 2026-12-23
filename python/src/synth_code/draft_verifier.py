@@ -374,7 +374,7 @@ def read_request(path: Path) -> object:
         return json.loads(data)
     except (OSError, ValueError) as error:
         raise VerificationRefused(
-            "verifier_request_invalid", "Could not read a bounded JSON review request"
+            "verifier_request_invalid", f"Review request not readable: {path} · a JSON file is needed"
         ) from error
 
 

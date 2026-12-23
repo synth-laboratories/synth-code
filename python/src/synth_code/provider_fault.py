@@ -1,5 +1,6 @@
 """Typed faults at the provider boundary."""
 
+import re
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from urllib.error import URLError
@@ -8,11 +9,13 @@ from .account_http import AdapterError, FreeUsageRefusal
 from .lease_renewal import LeaseRenewalFailed
 from .limits import LIMITS
 from .omission import clip_chars
+from .provider_problem import ANSWER_LOST, GATEWAY_FULL, NOT_DISPATCHED, OVERLOADS, GrantCode, TransientCode
 from .shoal import AttemptCustodyLost, ShoalError
 
 
 class Code(StrEnum):
     ACCESS_DENIED = "access_denied"
+    ANSWER_LOST = "answer_lost"
     API_KEY_SPEND_LIMIT_EXCEEDED = "api_key_spend_limit_exceeded"
     BAD_REQUEST = "bad_request"
     CANCEL_REQUESTED = "cancel_requested"
@@ -61,6 +64,17 @@ class Code(StrEnum):
     ACTIVE_TURN_NOT_STEERABLE = "active_turn_not_steerable"
 
 
+# A turn that ends on one of these was refused, not failed (`FaultCode::is_refusal`, src/fault.rs).
+REFUSALS = frozenset({
+    Code.QUOTA, Code.SESSION_BUDGET_EXCEEDED, Code.USAGE_LIMIT_EXCEEDED, Code.API_KEY_SPEND_LIMIT_EXCEEDED,
+    Code.PROJECT_SPEND_LIMIT_EXCEEDED, Code.ORGANIZATION_SPEND_LIMIT_EXCEEDED, Code.SIGNED_OUT,
+    Code.SIDE_ROUTE_BUDGET_EXHAUSTED, Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE,
+    Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED, Code.ACCESS_DENIED, Code.MODEL_PROVIDER_MISMATCH, Code.UNAUTHORIZED,
+    Code.CONTEXT_WINDOW_EXCEEDED, Code.CYBER_POLICY, Code.BIO_POLICY, Code.MISALIGNMENT_POLICY_VIOLATION,
+    Code.INFERENCE_HOOK_DENIED,
+})
+
+
 _ENTITLEMENT = {
     **dict.fromkeys(
         (
@@ -94,6 +108,11 @@ _ENTITLEMENT = {
             "inference_grant_scope_mismatch",
             "inference_grant_organization_mismatch",
             "inference_grant_origin_mismatch",
+            GrantCode.UNREADABLE,
+            GrantCode.INVALID,
+            GrantCode.ORIGIN_MISMATCH,
+            GrantCode.EXPIRED,
+            GrantCode.REVOKED,
         ),
         Code.ACCESS_DENIED,
     ),
@@ -112,26 +131,40 @@ _ENTITLEMENT = {
             "budget_exceeded",
             "insufficient_credits",
             "insufficient_funds",
+            GrantCode.EXHAUSTED,
         ),
         Code.QUOTA,
     ),
     **dict.fromkeys(
         (
             "service_unreachable",
+            "inference_transport_error",
+            *NOT_DISPATCHED,
             # Synth Responses gateway capacity refusals: the shared pool, not the customer's quota.
             "quota_reading_stale",
             "pool_credits_exhausted",
         ),
         Code.PROVIDER_UNAVAILABLE,
     ),
-    "rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    **dict.fromkeys(ANSWER_LOST, Code.ANSWER_LOST),
+    "model_not_found": Code.MODEL_NOT_FOUND,
+    "upstream_model_unavailable": Code.MODEL_NOT_FOUND,
+    "worker_rejected_request": Code.BAD_REQUEST,
+    "invalid_response": Code.PROVIDER_PROTOCOL,
+    TransientCode.RATE_LIMIT: Code.RATE_LIMIT_EXCEEDED,
+    TransientCode.TOO_MANY_REQUESTS: Code.RATE_LIMIT_EXCEEDED,
     "queue_deadline_exceeded": Code.QUEUE_DEADLINE_EXCEEDED,
     # Shoal's codes for a model supplier's 429. The throttle was already re-sent (shoal.py
     # `UPSTREAM_THROTTLES`) when it reaches here; Shoal replays a same-key re-send, so it is
     # not retryable. A usage limit is not a throttle and is never retried.
-    "upstream_rate_limit_exceeded": Code.RATE_LIMIT_EXCEEDED,
+    TransientCode.UPSTREAM_RATE_LIMIT: Code.RATE_LIMIT_EXCEEDED,
     "upstream_usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
     "usage_limit_reached": Code.USAGE_LIMIT_EXCEEDED,
+    "usage_not_included": Code.USAGE_LIMIT_EXCEEDED,
+    "insufficient_quota": Code.QUOTA,
+    **dict.fromkeys((*OVERLOADS, *GATEWAY_FULL), Code.SERVER_OVERLOADED),
+    TransientCode.SERVER_ERROR: Code.INTERNAL_SERVER_ERROR,
+    "context_length_exceeded": Code.CONTEXT_WINDOW_EXCEEDED,
     Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE: Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE,
     Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED: Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED,
     "session_turn_in_flight": Code.RATE_LIMIT_EXCEEDED,
@@ -169,6 +202,7 @@ _HTTP = {
     502: Code.HTTP_CONNECTION_FAILED,
     503: Code.PROVIDER_UNAVAILABLE,
     504: Code.DEADLINE,
+    529: Code.SERVER_OVERLOADED,
 }
 
 
@@ -180,6 +214,8 @@ class Fault:
     retryable: bool = False
     stage: str = "provider"
     shoal_response_id: str | None = None
+    said: str | None = None
+    """The service's own sentence about a failure that has no code of ours."""
 
     def wire(self):
         payload = {
@@ -191,6 +227,8 @@ class Fault:
         }
         if self.shoal_response_id is not None:
             payload["shoal_response_id"] = self.shoal_response_id
+        if self.said is not None:
+            payload["said"] = self.said
         return payload
 
 
@@ -236,6 +274,19 @@ _RENEWAL_CODE = {
 }
 
 
+# One sentence of words and whole numbers. A name of a machine, an address, a quotation or an
+# identifier is not plain: it stays in the cause.
+_SENTENCE = re.compile(r"[A-Z][A-Za-z'’-]*(?:,? (?:[A-Za-z][A-Za-z'’-]*|\d+))+")
+
+
+def plain_answer(said: str | None) -> str | None:
+    """The first sentence the service wrote for people, else None."""
+    if said is None or len(said) > LIMITS.provider_fault_cause_chars:
+        return None
+    first = said.strip().partition(". ")[0].removesuffix(".")
+    return first if _SENTENCE.fullmatch(first) else None
+
+
 def _http_fault(base: str, status: int | None, cause: str) -> Fault:
     """Classify by the refusal's base code; fall back to the HTTP status."""
     classification = _ENTITLEMENT.get(base)
@@ -256,6 +307,11 @@ def _http_fault(base: str, status: int | None, cause: str) -> Fault:
         status,
         retryable=base in _RETRYABLE,
     )
+
+
+def retry_code(code: str) -> Code:
+    """What a request that is about to be sent again was told: a full service, or else a limit on the rate."""
+    return Code.SERVER_OVERLOADED if _ENTITLEMENT.get(code) is Code.SERVER_OVERLOADED else Code.RATE_LIMIT_EXCEEDED
 
 
 def side_route_fault(fault: Fault) -> Fault:
@@ -287,7 +343,15 @@ def exception_fault(error: Exception) -> Fault:
             # Refused at Gateway call admission: nothing dispatched; the runtime re-sends it.
             return Fault(Code.PROVIDER_UNAVAILABLE, f"{error.code} at {error.stage}", error.status,
                          retryable=True, stage="admission")
-        fault = _http_fault(error.code, error.status, error.code)
+        # A code we do not know explains nothing by itself; keep the provider's sentence with it.
+        known = error.code in _ENTITLEMENT or FreeUsageRefusal.parse(error.code) is not None
+        # A side grant's refusal names its grant: a new sign-in does not repair it.
+        # An answer that was cut says what cut it.
+        plain = known and error.code not in {*GrantCode, "incomplete_response"}
+        cause = error.code if plain or error.detail is None else f"{error.code}: {error.detail}"
+        fault = _http_fault(error.code, error.status, cause)
+        if fault.code is Code.PROVIDER_ERROR:
+            fault = replace(fault, said=plain_answer(error.detail))
         if error.response_started:
             return replace(fault, retryable=False, shoal_response_id=error.shoal_response_id)
         return fault
@@ -308,7 +372,8 @@ def exception_fault(error: Exception) -> Fault:
         return Fault(Code.PROVIDER_DISCONNECTED, type(error).__name__)
     if isinstance(error, (KeyError, TypeError, ValueError)):
         return Fault(Code.PROVIDER_PROTOCOL, type(error).__name__)
-    return Fault(Code.PROVIDER_ERROR, type(error).__name__)
+    # Our own adapter broke: the service may never have seen the request.
+    return Fault(Code.PROVIDER_ERROR, type(error).__name__, stage="adapter")
 
 
 def swarms_fault(error):

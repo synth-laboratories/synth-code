@@ -1,6 +1,6 @@
 # Synth Code
 
-**Build** `0.0.6`
+**Build** `0.0.7`
 
 Synth Code is a terminal coding agent for researchers. The Rust/Temper runtime
 owns turns, tool calls, approvals, monitors, and the durable journal. Inkling
@@ -19,6 +19,7 @@ Synth Code ships wheels for two platforms (requiring Python 3.11 or later and
 - Apple Silicon (`arm64`) on macOS 15 or later.
 - Linux `x86_64` with glibc 2.39 or later (Ubuntu 24.04 or later; older
   distributions such as Ubuntu 22.04, Debian 12, and RHEL 9 are not supported).
+  Commands also need Bubblewrap; see [Commands on Linux](docs/INSTALL.md#commands-on-linux).
 
 Install with `uv` (installs the `synth-code` CLI and `synth-code-daemon`
 background runtime launcher):
@@ -34,6 +35,17 @@ Or use the hosted bootstrap installer:
 ```sh
 curl -fsSL https://www.usesynth.ai/synth-code/install.sh | sh
 ```
+
+To check the script first, compare our site's copy with the one on GitHub. It runs only if they match:
+
+```sh
+curl -fsSLO https://www.usesynth.ai/synth-code/install.sh
+curl -fsSL https://raw.githubusercontent.com/synth-laboratories/synth-code/main/install.sh | cmp - install.sh &&
+  sh install.sh
+```
+
+The script accepts only the installer files whose SHA-256 it lists, and they
+check who published the release. Installing and updating need no sign-in.
 
 ### Ensure `synth-code` is on `PATH` (for Rex and external hosts)
 
@@ -57,11 +69,17 @@ account, and platform details.
 
 ## macOS Desktop companion
 
-The macOS Desktop app and floating Pill share work with the terminal over a live session stream. Type a request in the Pill or use local dictation and edit the transcript. Manager can ask Advisor for a second opinion and pass a selected result to Visualizer. Open **Sessions** to follow their work, and use **Automations** for Temper state machines and live streams. Hiding the window keeps sessions running.
+The macOS Desktop app and floating Pill share work with the terminal over a live session stream. Type a request in the Pill or use local dictation and edit the transcript. Manager can ask Advisor for a second opinion and pass a selected result to Visualizer. Open **Sessions** to follow their work, and use **Automations** to see and control checks, live panels, schedules, events, state machines and DAGs. Automations run with the app and terminal closed while the Mac is awake. After you restart or sign out of the computer, open Synth Code in that project once; until then its automations do not run. Each schedule sets whether a missed time runs once or is skipped. Hiding the window keeps sessions running.
 
-The companion and speech model are separate from the CLI wheel. The terminal
+There is no app to download: `synth-code desktop install` builds it on your Mac. The speech model is separate. The terminal
 works on its own. Dictation runs locally with the speech model installed.
 Sending a message to Manager uses Inkling 2 Mini through Synth.
+
+## Research notebook
+
+The macOS app includes a research notebook. A notebook is a folder on your Mac that holds linked pages, Python experiment cells, Lean files and LaTeX papers. You can pack selected results into one handoff file, and another person can open it and check each file against its digest.
+
+Notes, cells, proofs and papers work without an account. An agent turn uses your ChatGPT or Synth sign-in, or a model server running on the same Mac, and you approve the exact text first. Lean and TeX are not included. See the [notebook guide](docs/notebook.md).
 
 ## Use with Rex
 
@@ -70,24 +88,24 @@ on macOS for in-pane status, session resume, companion panes, and read-only lab
 helpers. Make sure both `rex` and `$(uv tool dir --bin)` are on your `PATH`:
 
 ```sh
-synth-code rex setup          # install or refresh ~/.config/rex/synth_code.lua
+synth-code rex enable         # install synth_code.lua, load it from init.lua and reload Rex
 synth-code rex doctor         # verify PATH, Rex CLI/server API, Lua helper, and config
 ```
 
 ### Rex API compatibility
 
-| Rex API revision | Rex release baseline | Capabilities |
-| --- | --- | --- |
-| **API 24** | Rex `0.1.0-preview.25` | Baseline integration: in-pane status, session resume, single-shot split open with custody reconciliation fallback, read-only bridge, and lab helpers. |
-| **API 37+** | Rex `1.0.x` or later | Full baseline plus idempotent `session.new_split` (preventing duplicate panes across retries) and native floating layer support. |
+| Rex | What works |
+| --- | --- |
+| **API 24** (`0.1.0-preview.25`) | Status, session resume, splits, actions and lab helpers |
+| **API 31** (`1.0.1`) and later | Also floating panels, detach and attach, undo of a close, focus history, repeat-safe splits and floating panels, and the privacy status |
+
+`synth-code rex doctor` reads the methods the server lists. The revision number decides nothing.
 
 - **Upgrade:** run `uv tool upgrade synth-code` (or `synth-code update` for
-  hosted-installer installs), then run `synth-code rex setup` to refresh the
+  hosted-installer installs), then run `synth-code rex enable` to refresh the
   shipped `synth_code.lua` helper (unmodified copies upgrade automatically with
   a backup; local edits are preserved unless `--force` is passed).
-- **Clean removal:** delete `~/.config/rex/synth_code.lua` (and
-  `~/.config/rex/synth_code_lab.lua` if lab helpers were installed), remove
-  `require("synth_code")` from `~/.config/rex/init.lua`, and optionally run
+- **Clean removal:** run `synth-code rex uninstall`, and optionally
   `uv tool uninstall synth-code`.
 
 See [Rex Lua setup](docs/CUSTOMIZE.md#rex-lua-setup) for full options, socket
@@ -132,7 +150,7 @@ Shoal may retain usage metadata. Synth Code saves run history locally.
 - **Idle runtime management:** workspace runtimes exit automatically after idle
   inactivity and can be listed or stopped with `synth-code runtimes`.
 
-Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`),
+Hosted Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`),
 and MCP approval grants are outside the public edition.
 
 [Install](docs/INSTALL.md) · [Customize](docs/CUSTOMIZE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)

@@ -8,6 +8,7 @@ async fn source_status_frames_project_live_state() -> Result<()> {
     db.execute_batch(
         "CREATE TABLE runs(run TEXT PRIMARY KEY);
          CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+         CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT,PRIMARY KEY(run,seq));
          CREATE TABLE turns(run TEXT,id TEXT,role TEXT);
          CREATE TABLE jobs(run TEXT,id TEXT,phase TEXT);
          INSERT INTO runs VALUES('run');
@@ -28,8 +29,10 @@ async fn source_status_frames_project_live_state() -> Result<()> {
     )?;
     db.execute(
         "INSERT INTO events VALUES('run',2,'source.fact',1,?1)",
-        [json!({"payload":{"count":1,"label":"durable"}}).to_string()],
+        [json!({"source":"job","plugin":"fixture","id":"one","dialect":"status","dialect_version":1,
+            "kind":"state","payload":{"count":1,"label":"durable"}}).to_string()],
     )?;
+    db.execute("INSERT INTO event_time VALUES('run',2,'2026-12-21T09:30:00.000Z')", [])?;
     db.execute(
         "INSERT INTO surface_fact_heads VALUES('run','job','state',2)",
         [],
@@ -70,7 +73,8 @@ async fn source_status_frames_project_live_state() -> Result<()> {
         connected,
         json!({"kind":"source.health","run":"run","source":"job","plugin":"fixture",
             "dialect":"status","dialect_version":1,"generation":1,"health_revision":1,
-            "state":"connected","refusal":null}),
+            "state":"connected","refusal":null,
+            "standing":"live","recorded_at":"2026-12-21T09:30:00.000Z"}),
     );
     assert_eq!(
         projected_source(feed.delivery(subscriber.receive().await?)?)?,
@@ -137,6 +141,7 @@ fn live_fixture(plugin: &str, names: &[String]) -> Result<(Connection, Vec<Regis
     db.execute_batch(
         "CREATE TABLE runs(run TEXT PRIMARY KEY);
          CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+         CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT,PRIMARY KEY(run,seq));
          INSERT INTO runs VALUES('run');
          INSERT INTO events VALUES('run',1,'source.registered',0,'{}');",
     )?;
@@ -481,6 +486,7 @@ fn sources_list_in_launch_order_with_their_first_seq() -> Result<()> {
     db.execute_batch(
         "CREATE TABLE runs(run TEXT PRIMARY KEY);
          CREATE TABLE events(run TEXT,seq INTEGER,kind TEXT,cause INTEGER,payload TEXT,PRIMARY KEY(run,seq));
+         CREATE TABLE event_time(run TEXT,seq INTEGER,at TEXT,PRIMARY KEY(run,seq));
          INSERT INTO runs VALUES('run');
          INSERT INTO events VALUES('run',1,'run.started',0,'{}');",
     )?;

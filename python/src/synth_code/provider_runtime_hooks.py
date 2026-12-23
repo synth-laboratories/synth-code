@@ -1,67 +1,44 @@
-"""Live provider step hooks wiring model_runtime (SUB-629..633) and provider_discovery (SUB-614)."""
+"""Provider step hooks: capability resolution, code mode and the project context block.
+
+The adapter is a new process for every step, so nothing kept here reaches the next step. Effort
+changes belong to the runtime (`src/effort_policy.rs`). Reasoning items and async tool results
+would have to travel in the step receipt and the journal, and neither carries them today.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .budgeted_recall import BudgetedRecallStore, RecallSelection
-from .interaction_preferences import EffectivePreference, PreferenceStore
+from .interaction_preferences import (
+    EffectivePreference,
+    PreferenceStore,
+    preferences_path,
+)
 from .limits import LIMITS
 from .memory_labels import preference_label, source_label, value_label
-from .redact import redact as redact_text
-
 from .model_capabilities import (
     AdapterSupport,
     CodeModeSupport,
     ExecutionMode,
-    InterleavedReasoningSupport,
     ObservedWireSupport,
     ResolvedModelCapabilities,
     RoleModelPermissions,
     TransportKind,
     resolve_model_capabilities,
 )
-from .model_catalog import CatalogOrigin, ModelCatalogEntry, SupportState
-from .model_runtime.async_tools import (
-    AsyncToolCoordinator,
-    AsyncToolRouteCapabilities,
-    AsyncToolSpec,
-    AsyncToolStateStore,
-    ProviderExecutionMode,
-)
+from .model_catalog import CatalogOrigin, ModelCatalogEntry
 from .model_runtime.catalog_cache import CatalogOrigin as CacheOrigin
 from .model_runtime.catalog_cache import CatalogSnapshot
-from .model_runtime.code_mode import (
-    ApprovalDecision,
-    CodeModeBudgets,
-    GrantDecision,
-    PortableCodeModeExecutor,
-    ToolRiskClass,
-)
-from .model_runtime.interleaved_reasoning import (
-    InterleavedReasoningStore,
-    ReasoningContextKind,
-    ReasoningScope,
-    build_encrypted_reasoning_params,
-)
-from .model_runtime.reasoning_policy import (
-    EffortChangeDecision,
-    EffortChangeDisposition,
-    ReasoningBinding,
-    ReasoningEffort,
-    ReasoningEffortController,
-    RouteReasoningCapabilities,
-    UpdateSupport,
-    parse_effort,
-)
+from .preference_migration import open_store
 from .provider_discovery.adapter_types import catalog_entry_from_snapshot_entry
+from .redact import redact as redact_text
 
 __all__ = [
     "ProjectContextConfig",
@@ -77,13 +54,6 @@ _PROJECT_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 _PROJECT_CONTEXT_BLOCK_RE = re.compile(r"(?:\n\n)?\[Project Context:[^\n]*\][\s\S]*?\[/Project Context\]")
 _DEFAULT_RECALL_SOURCES: tuple[str, ...] = ("owner", "local")
-_COMPANION_FORMAT_MAP: Mapping[str, str] = {"text": "text", "chart": "chart", "paired": "chart"}
-_COMPANION_ORDER_MAP: Mapping[str, str] = {
-    "summary_first": "source", "comparison_first": "regressions_first", "evidence_first": "regressions_first",
-}
-_COMPANION_LENGTH_MAP: Mapping[str, str] = {"concise": "brief", "standard": "brief", "detailed": "full"}
-_COMPANION_PLACEMENT_MAP: Mapping[str, str] = {"floating": "floating", "tiled": "tui", "inline": "text"}
-
 
 def _synth_code_home() -> Path:
     explicit = os.environ.get("SYNTH_CODE_HOME")
@@ -146,29 +116,15 @@ class ResolvedProjectContext:
 
     project_id: str
     preferences: Mapping[str, EffectivePreference]
-    companion_preferences: Mapping[str, str]
     recall_opt_in: bool
     recall_selection: RecallSelection | None
     rendered_block: str
-
-
-def _companion_view(resolved: Mapping[str, EffectivePreference]) -> dict[str, str]:
-    return {
-        "density": resolved["density"].value,
-        "format": _COMPANION_FORMAT_MAP.get(resolved["display_mode"].value, resolved["display_mode"].value),
-        "length": _COMPANION_LENGTH_MAP.get(resolved["length"].value, resolved["length"].value),
-        "order": _COMPANION_ORDER_MAP.get(resolved["ordering"].value, resolved["ordering"].value),
-        "placement": _COMPANION_PLACEMENT_MAP.get(resolved["placement"].value, resolved["placement"].value),
-        "reporting_units": resolved["reporting_units"].value,
-        "timing": resolved["timing"].value,
-    }
 
 
 def _render_project_context_block(
     *,
     project_id: str,
     preferences: Mapping[str, EffectivePreference],
-    companion_preferences: Mapping[str, str],
     recall_opt_in: bool,
     recall_selection: RecallSelection | None,
     max_bytes: int,
@@ -223,10 +179,9 @@ def resolve_project_context(config: ProjectContextConfig, *, request: Mapping[st
     pref_store = (
         config.preference_store
         if config.preference_store is not None
-        else PreferenceStore(config.preference_store_path or (home / "interaction-preferences.json"))
+        else open_store(config.preference_store_path or preferences_path())
     )
     resolved_prefs = pref_store.resolve_all(pid)
-    companion_prefs = _companion_view(resolved_prefs)
     recall_store = (
         config.recall_store
         if config.recall_store is not None
@@ -244,12 +199,12 @@ def resolve_project_context(config: ProjectContextConfig, *, request: Mapping[st
             policy_hash=config.recall_policy_hash, recall_opt_in=recall_opt_in,
         )
     block = _render_project_context_block(
-        project_id=pid, preferences=resolved_prefs, companion_preferences=companion_prefs,
+        project_id=pid, preferences=resolved_prefs,
         recall_opt_in=recall_opt_in, recall_selection=recall_selection,
         max_bytes=config.recall_max_bytes, max_tokens=config.recall_max_tokens,
     )
     return ResolvedProjectContext(
-        project_id=pid, preferences=resolved_prefs, companion_preferences=companion_prefs,
+        project_id=pid, preferences=resolved_prefs,
         recall_opt_in=recall_opt_in, recall_selection=recall_selection, rendered_block=block,
     )
 
@@ -311,23 +266,13 @@ def _transport_for_provider(provider_id: str) -> TransportKind:
     return TransportKind.SHOAL_STEP_V3 if provider_id == "inkling-2-mini" else TransportKind.OPENAI_RESPONSES
 
 
-def _supported_reasoning_efforts(resolved: ResolvedModelCapabilities | None) -> frozenset[ReasoningEffort]:
-    if resolved is not None and resolved.allowed_efforts:
-        return frozenset(parse_effort(e.value) for e in resolved.allowed_efforts)
-    return frozenset({ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH})
-
-
 @dataclass(frozen=True, slots=True)
 class StepPreparationResult:
     """Prepared step request alongside active runtime decisions for observability and tests."""
 
     request: dict[str, Any]
     resolved_capabilities: ResolvedModelCapabilities | None = None
-    effort_decision: EffortChangeDecision | None = None
-    replayed_reasoning_items: tuple[dict[str, Any], ...] = ()
-    encrypted_reasoning_params: Mapping[str, Any] = field(default_factory=dict)
     code_mode_enabled: bool = False
-    async_tools_enabled: bool = False
     project_context: ResolvedProjectContext | None = None
 
 
@@ -337,8 +282,6 @@ class ProviderStepRuntimeHooks:
     def __init__(
         self,
         *,
-        reasoning_controller: ReasoningEffortController | None = None,
-        interleaved_store: InterleavedReasoningStore | None = None,
         catalog_snapshot: CatalogSnapshot | None = None,
         adapter_support: AdapterSupport | None = None,
         role_permissions: RoleModelPermissions | None = None,
@@ -347,8 +290,6 @@ class ProviderStepRuntimeHooks:
         execution_mode: ExecutionMode = ExecutionMode.STANDARD,
         project_context: ProjectContextConfig | None = None,
     ) -> None:
-        self._reasoning_controller = reasoning_controller
-        self._interleaved_store = interleaved_store
         self._catalog_snapshot = catalog_snapshot
         self._adapter_support = adapter_support
         self._role_permissions = role_permissions
@@ -358,8 +299,6 @@ class ProviderStepRuntimeHooks:
         self._project_context = project_context
         self._resolved_capabilities: ResolvedModelCapabilities | None = None
         self._last_preparation: StepPreparationResult | None = None
-        self._active_turn_id: str = "turn"
-        self._pending_request_id: str | None = None
 
     @classmethod
     def from_request(cls, request: Mapping[str, Any]) -> ProviderStepRuntimeHooks:
@@ -382,14 +321,6 @@ class ProviderStepRuntimeHooks:
             execution_mode=mode,
             project_context=project_ctx,
         )
-
-    @property
-    def reasoning_controller(self) -> ReasoningEffortController | None:
-        return self._reasoning_controller
-
-    @property
-    def interleaved_store(self) -> InterleavedReasoningStore | None:
-        return self._interleaved_store
 
     @property
     def resolved_capabilities(self) -> ResolvedModelCapabilities | None:
@@ -435,129 +366,17 @@ class ProviderStepRuntimeHooks:
         self._resolved_capabilities = resolved
         return resolved
 
-    def _ensure_reasoning_controller(
-        self,
-        request: Mapping[str, Any],
-        resolved: ResolvedModelCapabilities | None,
-    ) -> ReasoningEffortController | None:
-        if self._reasoning_controller is not None:
-            return self._reasoning_controller
-        requested_effort = request.get("effort")
-        if not isinstance(requested_effort, str) or not requested_effort.strip():
-            return None
-        provider_id = str(request.get("provider") or "inkling-2-mini")
-        model_id = str(request.get("model") or provider_id)
-        role = str(request.get("role") or "core")
-        supported = _supported_reasoning_efforts(resolved)
-        parsed = parse_effort(requested_effort)
-        if parsed not in supported:
-            supported = frozenset((*supported, parsed))
-        cache_safe = (
-            resolved is not None
-            and resolved.affordances.cache_preserving_effort_change is SupportState.SUPPORTED
-        )
-        caps = RouteReasoningCapabilities(
-            binding=ReasoningBinding(
-                account_id=self._account_id or "local", role=role, model_id=model_id,
-                mode=self._execution_mode.value, transport="responses",
-            ),
-            supported_efforts=supported, default_effort=parsed,
-            update_support=UpdateSupport.VERIFIED_CACHE_SAFE if cache_safe else UpdateSupport.UNKNOWN,
-            single_agent_responses=cache_safe,
-        )
-        self._reasoning_controller = ReasoningEffortController(
-            caps,
-            initial_effort=parsed,
-            has_history=bool(request.get("history") or request.get("step", 0)),
-        )
-        return self._reasoning_controller
-
-    def _ensure_interleaved_store(
-        self, request: Mapping[str, Any]
-    ) -> tuple[InterleavedReasoningStore, ReasoningScope]:
-        if self._interleaved_store is not None:
-            return self._interleaved_store, self._interleaved_store.scope
-        provider_id = str(request.get("provider") or "inkling-2-mini")
-        model_id = str(request.get("model") or provider_id)
-        scope = ReasoningScope(
-            run_id=str(request.get("run") or request.get("identity") or "run"),
-            conversation_id=str(request.get("turn") or request.get("identity") or "conversation"),
-            model_identity=f"{provider_id}:{model_id}",
-        )
-        self._interleaved_store = InterleavedReasoningStore(scope)
-        return self._interleaved_store, scope
-
     def prepare_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Apply capability resolution, cache-safe effort control, and interleaved replay."""
+        """Resolve capabilities and add the project context."""
         prepared = dict(request)
-        self._active_turn_id = str(request.get("turn") or request.get("identity") or "turn")
         resolved = self._resolve_capabilities(prepared)
         if resolved is not None and resolved.identity is not None and "model" not in prepared:
             prepared["model"] = resolved.identity.model_id
-
-        effort_decision: EffortChangeDecision | None = None
-        controller = self._ensure_reasoning_controller(prepared, resolved)
-        requested_effort = prepared.get("effort")
-        if controller is not None and isinstance(requested_effort, str) and requested_effort.strip():
-            target = parse_effort(requested_effort)
-            if target != controller.effective_effort or controller.pending_intent is not None:
-                effort_decision = controller.request_effort_change(target)
-            if (
-                effort_decision is not None
-                and effort_decision.disposition is EffortChangeDisposition.DEFERRED_UNTIL_COMPACTION
-            ):
-                prepared["effort"] = controller.effective_effort.value
-            elif (
-                effort_decision is not None
-                and effort_decision.disposition is EffortChangeDisposition.STAGED_CONFIGURATION_UPDATE
-                and effort_decision.staged_update is not None
-            ):
-                req_id = f"step-{prepared.get('step', 0)}-{self._active_turn_id}"
-                plan = controller.build_next_request_plan(
-                    {"role": "user", "content": str(prepared.get("context", ""))},
-                    request_id=req_id,
-                )
-                self._pending_request_id = req_id
-                prepared["effort"] = plan.top_level_effort.value
-                prepared["configuration_updates"] = [
-                    dict(item) for item in plan.items if item.get("type") == "configuration_update"
-                ]
-            else:
-                prepared["effort"] = controller.effective_effort.value
-
-        replayed: tuple[dict[str, Any], ...] = ()
-        if self._interleaved_store is not None and len(self._interleaved_store) > 0:
-            replayed = self._interleaved_store.replay_items(
-                self._interleaved_store.scope,
-                turn_id=self._active_turn_id,
-                include_cross_turn=True,
-            )
-            if replayed:
-                existing = list(prepared.get("interleaved_reasoning_items", ()))
-                prepared["interleaved_reasoning_items"] = [*existing, *replayed]
-
-        encrypted_params: dict[str, Any] = {}
-        if resolved is not None:
-            supports_encrypted = (
-                resolved.affordances.interleaved_reasoning
-                is InterleavedReasoningSupport.RESPONSES_REPLAY
-                and resolved.affordances.interleaved_reasoning_verified
-            )
-            encrypted_params = build_encrypted_reasoning_params(
-                stateless_responses=True,
-                route_supports_encrypted=supports_encrypted,
-            )
-            if encrypted_params.get("include"):
-                prepared["encrypted_reasoning_params"] = dict(encrypted_params)
 
         code_mode_enabled = (
             resolved is not None
             and resolved.affordances.code_mode in {CodeModeSupport.PORTABLE, CodeModeSupport.NATIVE}
         )
-        async_tools_enabled = (
-            resolved is not None and resolved.affordances.async_tools is SupportState.SUPPORTED
-        )
-
         effective_project_cfg = (
             self._project_context
             if self._project_context is not None
@@ -580,129 +399,7 @@ class ProviderStepRuntimeHooks:
         self._last_preparation = StepPreparationResult(
             request=prepared,
             resolved_capabilities=resolved,
-            effort_decision=effort_decision,
-            replayed_reasoning_items=replayed,
-            encrypted_reasoning_params=encrypted_params,
             code_mode_enabled=code_mode_enabled,
-            async_tools_enabled=async_tools_enabled,
             project_context=resolved_project_ctx,
         )
         return prepared
-
-    def observe_event(self, event: Mapping[str, Any]) -> None:
-        """Capture streamed opaque/encrypted reasoning items without logging their contents."""
-        if event.get("type") != "response.output_item.done":
-            return
-        item = event.get("item")
-        if not isinstance(item, Mapping) or item.get("type") != "reasoning":
-            return
-        encrypted, item_id = item.get("encrypted_content"), item.get("id")
-        if not (isinstance(encrypted, str) and encrypted.strip() and isinstance(item_id, str) and item_id.strip()):
-            return
-        store, scope = self._ensure_interleaved_store({})
-        summary = item.get("summary")
-        texts = (
-            [str(b.get("text")) for b in summary if isinstance(b, Mapping) and isinstance(b.get("text"), str)]
-            if isinstance(summary, list)
-            else []
-        )
-        store.append_opaque_reasoning(
-            scope,
-            item_id=item_id,
-            turn_id=self._active_turn_id,
-            encrypted_content=encrypted,
-            context_kind=ReasoningContextKind.CURRENT_TURN_REPLAY,
-            summary_text="\n".join(texts) if texts else None,
-        )
-
-    def finalize_response(self, result: Mapping[str, Any], function_calls: Sequence[Any]) -> None:
-        """Persist response reasoning items and function calls for next-step interleaved replay."""
-        if self._pending_request_id is not None and self._reasoning_controller is not None:
-            self._reasoning_controller.record_response_accepted(self._pending_request_id)
-            self._pending_request_id = None
-        reasoning_items = result.get("reasoning_items")
-        if isinstance(reasoning_items, Sequence) and not isinstance(reasoning_items, (str, bytes)):
-            for entry in reasoning_items:
-                if isinstance(entry, Mapping):
-                    self.observe_event({"type": "response.output_item.done", "item": entry})
-        if function_calls and self._interleaved_store is not None:
-            store = self._interleaved_store
-            for call in function_calls:
-                call_id, name = getattr(call, "call_id", None), getattr(call, "name", None)
-                item_id = getattr(call, "item", None) or call_id
-                raw_args = getattr(call, "arguments", "{}")
-                if not isinstance(call_id, str) or not isinstance(name, str):
-                    continue
-                try:
-                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except (TypeError, ValueError):
-                    parsed = {"raw": str(raw_args)}
-                store.append_tool_call(
-                    store.scope,
-                    item_id=str(item_id),
-                    turn_id=self._active_turn_id,
-                    call_id=call_id,
-                    tool_name=name,
-                    arguments=parsed if isinstance(parsed, Mapping) else {"value": parsed},
-                )
-
-    def record_step_failed(self) -> None:
-        """Abort any in-flight configuration_update plan when a step faults."""
-        if self._pending_request_id is not None and self._reasoning_controller is not None:
-            self._reasoning_controller.record_response_failed(self._pending_request_id)
-            self._pending_request_id = None
-
-    def record_tool_output(self, *, item_id: str, call_id: str, output: Any) -> None:
-        """Record a settled tool output in exact sequence order after its function call."""
-        if self._interleaved_store is None:
-            return
-        self._interleaved_store.append_tool_output(
-            self._interleaved_store.scope,
-            item_id=item_id,
-            turn_id=self._active_turn_id,
-            call_id=call_id,
-            output=output,
-        )
-
-    def build_code_mode_executor(
-        self,
-        *,
-        budgets: CodeModeBudgets | None = None,
-        grant_checker: Callable[[str, str, Mapping[str, Any]], GrantDecision] | None = None,
-        approval_hook: Callable[[str, str, Mapping[str, Any], ToolRiskClass], ApprovalDecision] | None = None,
-    ) -> PortableCodeModeExecutor | None:
-        """Construct a bounded `PortableCodeModeExecutor` when enabled by resolved capabilities."""
-        resolved = self._resolved_capabilities
-        if resolved is None or resolved.affordances.code_mode not in {
-            CodeModeSupport.PORTABLE,
-            CodeModeSupport.NATIVE,
-        }:
-            return None
-        return PortableCodeModeExecutor(
-            budgets=budgets,
-            grant_checker=grant_checker,
-            approval_hook=approval_hook,
-        )
-
-    def build_async_tool_coordinator(
-        self,
-        *,
-        store: AsyncToolStateStore | None = None,
-        tools: Sequence[AsyncToolSpec] = (),
-        provider_mode: ProviderExecutionMode = ProviderExecutionMode.SINGLE_AGENT,
-    ) -> AsyncToolCoordinator | None:
-        """Construct an `AsyncToolCoordinator` when enabled by resolved model capabilities."""
-        resolved = self._resolved_capabilities
-        if resolved is None or resolved.affordances.async_tools is not SupportState.SUPPORTED:
-            return None
-        model_id = resolved.identity.model_id if resolved.identity is not None else "unknown"
-        route_caps = AsyncToolRouteCapabilities(
-            model_id=model_id,
-            transport=resolved.binding.transport.value,
-            async_tools_verified=True,
-            provider_mode=provider_mode,
-        )
-        coordinator = AsyncToolCoordinator(route_caps, store=store)
-        for spec in tools:
-            coordinator.register_tool(spec)
-        return coordinator

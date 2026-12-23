@@ -91,6 +91,12 @@ def _state(plugin: str, data: Mapping) -> dict:
         )
         if plugin == "containers":
             state["glyph_run_id"] = state["job"]
+        # A running swarm's own board names the pack and the controls its process accepts.
+        swarm = data.get("ar_swarm")
+        if isinstance(swarm, Mapping) and (controls := swarm.get("controls")) is not None:
+            state.update(control_pack=controls["pack"], control_verbs=tuple(controls["verbs"]))
+        if isinstance(swarm, Mapping) and swarm.get("lifecycle") == "stale":
+            state["status"] = "stale"  # the process is gone; the record still says running
     return state
 
 

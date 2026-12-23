@@ -5,18 +5,23 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import os
 import secrets
 import sys
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import MappingProxyType
+from typing import Final
 from urllib.parse import urlencode
 
 import httpx
 from pydantic import ValidationError
 
 from .limits import LIMITS
+from .sign_in_page import send_sign_in_page
 
 SYNTH_CODE_CLIENT_ID = "synth-code-cli"
 
@@ -61,6 +66,30 @@ class SignInTimedOut(RuntimeError):
         self.timeout = timeout
 
 
+class SignInStop(StrEnum):
+    """Why a sign-in that was shown to a person ended without a credential. ``SynthError.code`` holds it."""
+
+    DENIED = "login_denied"
+    CODE_EXPIRED = "login_code_expired"
+
+
+_STOP_WORDS: Final[Mapping[str, str]] = MappingProxyType({
+    SignInStop.DENIED: "The sign-in was denied.",
+    SignInStop.CODE_EXPIRED: "The sign-in code expired before it was used.",
+})
+
+
+def stop_words(code: str) -> str | None:
+    """What a person reads for CODE, or None when the sign-in failed for another reason."""
+    return _STOP_WORDS.get(code)
+
+
+def _stopped(kind: type[Exception], code: SignInStop, message: str) -> Exception:
+    error = kind(message)
+    error.code = code.value
+    return error
+
+
 def _minutes(seconds: float) -> str:
     whole = max(1, math.ceil(seconds / 60))
     return f"{whole} minute" + ("" if whole == 1 else "s")
@@ -94,7 +123,13 @@ def show_device_code(grant) -> None:
 
 
 def browser_available() -> bool:
-    """Whether this machine has a browser ``login_pkce`` could open."""
+    """Whether this machine has a browser ``login_pkce`` could open.
+
+    A Linux without a display offers only text browsers (lynx, w3m). One would take over the
+    terminal, and the sign-in page does not work in it. BROWSER is set by remote editors.
+    """
+    if sys.platform == "linux" and not any(os.environ.get(name) for name in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER")):
+        return False
     try:
         webbrowser.get()
     except webbrowser.Error:
@@ -139,10 +174,7 @@ def login_pkce(
                 self.end_headers()
                 return
             result.update(received)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Sign-in complete. You can close this window.")
+            send_sign_in_page(self, received)
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -257,7 +289,7 @@ def login_device(
         for _ in range(max_polls):
             sleep(interval)
             if clock() >= deadline:
-                raise SynthError("Device sign-in code expired; run synth-code login --device again")
+                raise _stopped(SynthError, SignInStop.CODE_EXPIRED, "Device sign-in code expired; run synth-code login --device again")
             try:
                 response = client.post(
                     token_url,
@@ -279,9 +311,9 @@ def login_device(
                 interval += 5
                 continue
             if err_code == "access_denied":
-                raise SynthError("Device sign-in denied")
+                raise _stopped(SynthError, SignInStop.DENIED, "Device sign-in denied")
             if err_code == "expired_token":
-                raise SynthError("Device sign-in code expired; run synth-code login --device again")
+                raise _stopped(SynthError, SignInStop.CODE_EXPIRED, "Device sign-in code expired; run synth-code login --device again")
             raise SynthError("Device sign-in failed: " + err_code)
         else:
             raise SynthError("Device sign-in exceeded maximum poll attempts")

@@ -1,12 +1,15 @@
 //! `[temper.limits]` and `[temper.roles.<role>]` of `synth-code.toml` (SYN-6435).
 //!
-//! The shipped `synth-code.toml` is the default policy; a workspace copy next to the journal
-//! overrides it key by key. Every limit's ceiling is its generated value in
-//! `engine_core::limits` (from `limits.toml`): a value in `[floor, ceiling]` applies, any other
-//! value is the typed config error `temper_config_out_of_bounds`, and an unknown key or a
-//! malformed file is `temper_config_invalid`. Nothing here names an agent: `core` and
-//! `subagent` are role classes; every other `[temper.roles.<name>]` is a side agent's
-//! profile-data defaults, which the single-agent public edition ignores.
+//! The shipped `synth-code.toml` is the default policy; the person's copy next to the journal,
+//! in the private state folder, overrides it key by key. The file of the same name in the opened
+//! repository is not read here: it can only enable MCP servers (`mcp_host/registry.py`).
+//!
+//! Every limit's ceiling is its generated value in `engine_core::limits` (from `limits.toml`): a
+//! value in `[floor, ceiling]` applies, any other value is the typed config error
+//! `temper_config_out_of_bounds`, and an unknown key or a malformed file is
+//! `temper_config_invalid`. Nothing here names an agent: `core` and `subagent` are role classes;
+//! every other `[temper.roles.<name>]` is a side agent's profile-data defaults, which the
+//! single-agent public edition ignores.
 //!
 //! A retired key (`KeyStatus::Retired`) still parses, so a workspace file written before it was
 //! retired keeps loading, and its value limits nothing. On 2026-12-11, when the owner removed
@@ -191,12 +194,18 @@ pub(crate) struct DelegationLimits {
 /// The resolved `[temper.*]` limits and role settings for one journal.
 pub(crate) struct TemperConfig {
     limits: Limits,
+    shipped_waiting_wakes: u64,
     roles: Roles,
 }
 
 impl TemperConfig {
     pub(crate) fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// `waiting_wakes_per_node` before any project file.
+    pub(crate) fn shipped_waiting_wakes(&self) -> u64 {
+        self.shipped_waiting_wakes
     }
 
     pub(crate) fn delegation(&self, class: RoleClass) -> Result<DelegationLimits> {
@@ -239,8 +248,8 @@ impl TemperConfig {
     }
 }
 
-/// The `synth-code.toml` text that governs the journal `tx` writes: the workspace copy next
-/// to it, or the shipped default.
+/// The `synth-code.toml` text that governs the journal `tx` writes: the person's copy next to
+/// it, or the shipped default. `RuntimeRoots` keeps that folder out of the repository's reach.
 pub(crate) fn policy_text(tx: &Connection) -> Result<String> {
     let path = tx.path().and_then(|p| Path::new(p).parent()).map(|dir| dir.join(POLICY_FILE));
     if let Some(path) = path {
@@ -301,7 +310,11 @@ pub(crate) fn resolve(workspace: &str) -> Result<TemperConfig> {
     };
     policy.roles.core = merged(policy.roles.core, shipped.roles.core);
     policy.roles.subagent = merged(policy.roles.subagent, shipped.roles.subagent);
-    let config = TemperConfig { limits, roles: policy.roles };
+    let config = TemperConfig {
+        limits,
+        shipped_waiting_wakes: s.waiting_wakes_per_node.unwrap_or(limits::WAITING_WAKES_MAX),
+        roles: policy.roles,
+    };
     // Validate the delegation keys up front, so a bad workspace file fails at load.
     config.delegation(RoleClass::Core)?;
     config.delegation(RoleClass::Subagent)?;

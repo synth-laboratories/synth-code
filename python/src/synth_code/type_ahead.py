@@ -17,9 +17,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .composer_delivery import MAX_PENDING, AuthoredInput, ComposerDelivery
+from .fault_words import failed_line
+from .history_wire import received_text
 from .limits import LIMITS
 from .paste_blob import readable_draft
-from .renderer_events import RenderEvent
+from .renderer_events import EventKind, RenderEvent
 from .turn_phase import steering_target
 
 WITHDRAW_USAGE = "/withdraw [N]"
@@ -33,11 +35,16 @@ class TypeAheadRoute(StrEnum):
     QUEUE = "queue"
 
 
+_ROUTE_WORDS = {TypeAheadRoute.STEER: "Steer", TypeAheadRoute.QUEUE: "Next"}
+
+
 @dataclass(frozen=True, slots=True)
 class TypeAheadEntry:
     identity: str
     text: str
     route: TypeAheadRoute
+    # Whether something is before it. The one that starts now is the message that the talk shows.
+    waits: bool = True
 
 
 class NoTypeAhead(LookupError):
@@ -94,6 +101,20 @@ class TypeAhead:
         for key in handed[: max(0, len(handed) - MAX_PENDING)]:
             del self._authored[key]
 
+    def _restore(self, daemon_queued: Collection[str], timeline: Sequence[RenderEvent]) -> None:
+        """The owner's messages to Core that wait since before this terminal opened, in the order sent."""
+        missing = {key for key in daemon_queued if key not in self._authored}
+        if not missing:
+            return
+        earlier = OrderedDict[str, AuthoredInput]()
+        for event in timeline:
+            if event.kind is not EventKind.INPUT_RECEIVED:
+                continue
+            sent = event["payload"]
+            if sent["id"] in missing and sent.get("from") == "owner" and sent.get("target") == "core":
+                earlier[sent["id"]] = AuthoredInput(received_text(event), sent["id"], None)
+        self._authored = earlier | self._authored
+
     def entries(
         self,
         deliveries: ComposerDelivery,
@@ -101,13 +122,23 @@ class TypeAhead:
         current_turn: str | None,
         timeline: Sequence[RenderEvent],
         daemon_steer_targets: Mapping[str, str | None] | None = None,
+        *,
+        paused: bool = False,
     ) -> tuple[TypeAheadEntry, ...]:
-        """Typed-ahead prompts in authored order: daemon-queued first, then the outbox."""
+        """Typed-ahead prompts in authored order: daemon-queued first, then the outbox.
+
+        With Core's provider `paused` nothing starts: every message waits for the resume.
+        """
         self.observe(deliveries, daemon_queued)
+        if paused:
+            self._restore(daemon_queued, timeline)
         target = steering_target(current_turn, timeline)
         local = [entry.identity for entry in deliveries.waiting]
         local_set = set(local)
         queued = [key for key in self._authored if key in daemon_queued and key not in local_set]
+        # With no turn before it, the oldest one starts now: the runtime holds it, or it is on its way there.
+        first = next(iter((*queued, *local)), None)
+        starts = first if current_turn is None and not paused and (queued or deliveries.in_flight(first)) else None
         listed = []
         for key in (*queued, *local):
             if key in self._withdrawing:
@@ -121,7 +152,7 @@ class TypeAhead:
                 bound_turn = entry.expected_turn
             steers = bound_turn is not None and bound_turn == target
             listed.append(
-                TypeAheadEntry(key, entry.text, TypeAheadRoute.STEER if steers else TypeAheadRoute.QUEUE)
+                TypeAheadEntry(key, entry.text, TypeAheadRoute.STEER if steers else TypeAheadRoute.QUEUE, key != starts)
             )
         return tuple(listed)
 
@@ -157,7 +188,7 @@ class TypeAhead:
             if error is None:
                 self._authored.pop(identity, None)
             else:
-                failure = f"Withdraw refused · {error}"
+                failure = failed_line("Withdraw refused", error)
         return failure
 
 
@@ -171,14 +202,16 @@ def parse_position(rest: str) -> int | None:
 
 
 def type_ahead_rows(listed: Sequence[TypeAheadEntry]) -> tuple[tuple[str, str], ...]:
-    """`(style, label)` rows: a count header, then up to `ROWS_MAX` numbered prompts."""
-    if not listed:
-        return ()
-    header = f"{len(listed)} typed ahead · {WITHDRAW_USAGE} to withdraw"
-    shown = listed[-ROWS_MAX:]
-    first = len(listed) - len(shown) + 1
-    rows = [("muted", header)]
-    for number, entry in enumerate(shown, first):
+    """`(style, label)` rows: the prompts that wait, `Next · deploy`, the newest `ROWS_MAX` of them.
+
+    More than one carries the number that `/withdraw` takes.
+    """
+    waiting = [(number, entry) for number, entry in enumerate(listed, 1) if entry.waits]
+    shown = waiting[-ROWS_MAX:]
+    earlier = len(waiting) - len(shown)
+    rows = [("muted", f"{earlier} more")] if earlier else []
+    for number, entry in shown:
         line = " ".join(readable_draft(entry.text).split())
-        rows.append(("muted", f"{number} {entry.route.value} · {line}"))
+        place = f"{_ROUTE_WORDS[entry.route]} {number}" if len(waiting) > 1 else _ROUTE_WORDS[entry.route]
+        rows.append(("muted", f"{place} · {line}"))
     return tuple(rows)

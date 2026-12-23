@@ -36,7 +36,7 @@ pub(crate) struct OwnerView {
     plugins: Vec<PluginEntry>,
     nodes: Vec<Node>,
     pending_effects: Vec<PendingEffect>,
-    /// Session approval grants in force for this run (SYN-6659), oldest first.
+    /// Standing approvals (SUB-583) and beta grants (SYN-6659) in force for this run, oldest first.
     approval_grants: Vec<crate::approval_grants::ActiveGrant>,
 }
 
@@ -314,10 +314,10 @@ fn context_docs(db: &Connection, run: &str) -> Result<Vec<ContextDoc>> {
              JOIN latest l ON l.role=d.role AND l.turn=d.turn
              LEFT JOIN blobs b ON b.sha256=d.sha256
              LEFT JOIN turn_context_playbooks p
-               ON p.run=d.run AND p.turn=d.turn AND d.kind='playbook' AND d.state='used'
+               ON p.run=d.run AND p.turn=d.turn AND d.kind='playbook' AND d.state=?3
              WHERE d.run=?1 ORDER BY d.role<>'core',d.role,d.ord LIMIT ?2",
         )?
-        .query_map(params![run, ITEMS_MAX + 1], |row| {
+        .query_map(params![run, ITEMS_MAX + 1, crate::turn_context::docs::DocState::Used.as_str()], |row| {
             Ok(ContextDoc {
                 role: row.get(0)?,
                 kind: row.get(1)?,
@@ -497,7 +497,7 @@ pub(crate) fn read(
         plugins: plugin_states(db, run)?,
         nodes,
         pending_effects,
-        approval_grants: crate::approval_grants::active(run),
+        approval_grants: crate::approval_grants::active(run)?,
     }))
 }
 
@@ -510,6 +510,8 @@ pub(crate) struct PendingEffect {
     tool: String,
     path: String,
     action: crate::files::Action,
+    /// Whether a standing approval may decide this card, or why only the owner may (SUB-583).
+    standing: crate::approval_grants::standing::Standing,
     bytes: u64,
     phase: String,
     proposed_seq: u64,
@@ -575,6 +577,7 @@ fn pending(db: &Connection, run: &str) -> Result<Vec<PendingEffect>> {
                 call_id,
             )| {
                 Ok(PendingEffect {
+                    standing: crate::approval_grants::standing::of(db, run, &effect_id)?,
                     effect_id,
                     digest,
                     tool,
@@ -602,6 +605,7 @@ pub(crate) const APPROVALS_PAGE_MAX: u64 = engine_core::limits::APPROVALS_PAGE_M
 enum Decision {
     Approved,
     Denied,
+    Deferred,
 }
 
 /// One owner (or cancellation) decision on a file effect.
@@ -615,6 +619,8 @@ pub(crate) struct DecisionEntry {
     digest: Option<String>,
     path: Option<String>,
     cancelled_by: Option<String>,
+    /// The revoked plugin that ended the turn, when a revoke did.
+    plugin: Option<String>,
     effect_state: Option<EffectDecisionState>,
 }
 
@@ -669,12 +675,13 @@ pub(crate) fn approvals_list(
                       e.phase,e.cursor,
                       substr(COALESCE(json_extract(latest.payload,'$.refusal.code'),
                                       json_extract(latest.payload,'$.detail'),
-                                      json_extract(latest.payload,'$.fault')),1,256)
+                                      json_extract(latest.payload,'$.fault')),1,256),
+                      json_extract(ev.payload,'$.plugin')
                FROM events ev
                LEFT JOIN event_time t ON t.run=ev.run AND t.seq=ev.seq
                LEFT JOIN effects e ON e.run=ev.run AND e.id=json_extract(ev.payload,'$.effect')
                LEFT JOIN events latest ON latest.run=e.run AND latest.seq=e.cursor
-               WHERE ev.run=?1 AND ev.kind IN ('effect.approved','effect.denied')";
+               WHERE ev.run=?1 AND ev.kind IN ('effect.approved','effect.denied','effect.deferred')";
     let ordered = match after {
         Some(_) => format!("{sql} AND ev.seq>?2 ORDER BY ev.seq LIMIT ?3"),
         None => format!(
@@ -686,28 +693,22 @@ pub(crate) fn approvals_list(
         .query_map(params![run, after, limit], |row| {
             let kind: String = row.get(2)?;
             let phase: Option<String> = row.get(8)?;
-            let effect_state = if let Some(phase) = phase {
-                Some(EffectDecisionState {
-                    phase,
-                    seq: row.get(9)?,
-                    reason: row.get(10)?,
-                })
-            } else {
-                None
-            };
+            let state = |phase| Ok::<_, rusqlite::Error>(EffectDecisionState { phase, seq: row.get(9)?, reason: row.get(10)? });
+            let effect_state = phase.map(state).transpose()?;
             Ok(DecisionEntry {
                 seq: row.get(0)?,
                 effect_id: row.get(1)?,
-                decision: if kind == "effect.approved" {
-                    Decision::Approved
-                } else {
-                    Decision::Denied
+                decision: match kind.as_str() {
+                    "effect.approved" => Decision::Approved,
+                    "effect.deferred" => Decision::Deferred,
+                    _ => Decision::Denied,
                 },
                 actor: row.get(3)?,
                 at: row.get(4)?,
                 digest: row.get(5)?,
                 path: row.get(6)?,
                 cancelled_by: row.get(7)?,
+                plugin: row.get(11)?,
                 effect_state,
             })
         })?
@@ -783,13 +784,24 @@ impl InputResult {
     }
 }
 
-/// Read the exact compact completion receipt persisted by the turn settlement.
+/// Read the exact compact completion receipt persisted by the turn settlement. For a message that waits
+/// out a provider pause it is the receipt of the turn that met the pause: who waits here learns why.
 pub(crate) fn input_result(db: &Connection, run: &str, id: &str) -> Result<InputResult> {
     let input = crate::input_queue::get(db, run, id)?;
     let Input::Admitted { turn } = &input.outcome else {
+        let met_pause: Option<String> = if input.outcome == Input::Queued {
+            db.query_row(
+                "SELECT result FROM turns WHERE run=? AND role=? AND cause=? ORDER BY rowid DESC LIMIT 1",
+                params![run, input.target.0, input.message_seq],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         return Ok(InputResult {
             input,
-            result: None,
+            result: met_pause.map(serde_json::value::RawValue::from_string).transpose()?,
             attempt_state: None,
         });
     };

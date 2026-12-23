@@ -169,6 +169,11 @@ pub(crate) fn record_script_launch(
     )
 }
 
+/// Whether `stream` belongs to a launched script.
+pub(crate) fn is_script_launch(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<bool> {
+    Ok(registered_dialect(tx, run, stream)?.as_deref() == Some(SCRIPT_LAUNCH_DIALECT))
+}
+
 /// Mirror a bridge-ingested `glyph.event` onto the session-facing surface when `stream` is a
 /// registered `script_launch` source, leaving unrelated `glyph_sources` unchanged.
 #[allow(clippy::too_many_arguments, clippy::disallowed_types)]
@@ -182,7 +187,7 @@ pub(crate) fn record_script_launch_event(
     values: &serde_json::Value,
     observed_at: i64,
 ) -> Result<()> {
-    if registered_dialect(tx, run, stream)?.as_deref() != Some(SCRIPT_LAUNCH_DIALECT) {
+    if !is_script_launch(tx, run, stream)? {
         return Ok(());
     }
     let registration = Registration::script_launch(stream)?;
@@ -315,8 +320,10 @@ fn catalog(kind: &str) -> Result<(&'static str, &'static str, BTreeMap<String, S
                         ("higher_is_better", Boolean),
                         ("seeds", Array),
                         ("candidate", Text),
-                        ("job", Text),
-                    ]),
+                    ])
+                    // Null when no single job can be named; `unattributed` then says why.
+                    .optional("job", Schema::nullable(Text))
+                    .optional("unattributed", Schema::scalar(Text)),
                 ),
             ]),
         ),

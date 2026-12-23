@@ -8,6 +8,8 @@ use engine_core::limits::{MONITOR_OBSERVATION_FIELDS_MAX, MONITORS_LIVE_PER_AGEN
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
+#[path = "backlog_tests.rs"]
+mod backlog_tests;
 #[path = "outcome_tests.rs"]
 mod outcome_tests;
 
@@ -336,6 +338,29 @@ fn validation_refuses_interval_on_push_sources() {
 }
 
 #[test]
+fn a_condition_its_source_can_never_meet_is_refused_when_the_monitor_is_made() {
+    let outcome = Condition::Outcome { disposition: OutcomeKind::Failed };
+    for source in [
+        Source::Glyph { stream: "command-1".into() },
+        Source::Panel { id: "p".into() },
+        Source::Journal { kind: "turn.finished".into() },
+        Source::File { glob: "out/log.jsonl".into() },
+    ] {
+        assert_eq!(spec(source, outcome.clone()).validate(), Err(SpecInvalid::OutcomeNotReported));
+    }
+    assert_eq!(spec(Source::Hillclimb { run: "r".into() }, outcome.clone()).validate(), Ok(()));
+    assert_eq!(spec(Source::Job { id: "j".into() }, outcome).validate(), Ok(()));
+    assert_eq!(spec(Source::Glyph { stream: "command-1".into() }, Condition::Failed {}).validate(), Ok(()));
+
+    let count = |kind: &str| Condition::Count { kind: kind.into(), at_least: 1 };
+    let journal = || Source::Journal { kind: "turn.finished".into() };
+    assert_eq!(spec(journal(), count("turn.finished")).validate(), Err(SpecInvalid::JournalCountUnknown { counted: "events" }));
+    assert_eq!(spec(journal(), count("events")).validate(), Ok(()));
+    // Other sources name their own counts, so any kind may appear later.
+    assert_eq!(spec(Source::Glyph { stream: "builds".into() }, count("attempt.finished")).validate(), Ok(()));
+}
+
+#[test]
 fn observation_bound_is_enforced() {
     let mut o = obs("d", 0.0);
     for i in 0..MONITOR_OBSERVATION_FIELDS_MAX {
@@ -360,8 +385,7 @@ fn unknown_fields_are_refused_by_the_schema() {
 
 fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(super::SCHEMA).unwrap();
-    db.execute_batch(crate::agent_tools::panel::SCHEMA).unwrap();
+    db.execute_batch(&[super::SCHEMA, crate::agent_tools::panel::SCHEMA, crate::set_aside::SCHEMA].concat()).unwrap();
     db
 }
 
@@ -467,7 +491,7 @@ fn monitors_survive_restart_and_clear_at_run_end_unless_pinned() {
     let _ = std::fs::remove_file(&path);
     {
         let mut db = Connection::open(&path).unwrap();
-        db.execute_batch(super::SCHEMA).unwrap();
+        db.execute_batch(&[super::SCHEMA, crate::set_aside::SCHEMA].concat()).unwrap();
         let tx = db.transaction().unwrap();
         store::create(&tx, "r", &owned("scoped", "advisor", Source::Job { id: "j".into() })).unwrap().unwrap();
         let mut pinned = owned("pinned", "advisor", Source::Job { id: "j".into() });
@@ -607,65 +631,6 @@ fn tool_schema_variants_parse_as_create_args() {
     }
     // 7 sources + 11 conditions + 2 cadences + 3 expiries.
     assert_eq!(checked, 23);
-}
-
-/// A source whose observation folds rows: `pending` rows (values 1, 2, ...) arrive before
-/// the current observation, which carries the next value. It honours `max` as the bridge does.
-struct Folding {
-    pending: usize,
-    seq: u64,
-}
-impl Observe for Folding {
-    fn observe(&mut self, _: &Source) -> anyhow::Result<Result<Observation, ObservationRefused>> {
-        self.seq += 1 + self.pending as u64;
-        Ok(Ok(obs(&self.seq.to_string(), self.seq as f64)))
-    }
-    fn backlog(&mut self, _: &Source, field: &str, after: &str, max: usize) -> anyhow::Result<super::tick::Backlog> {
-        assert_eq!(field, "score");
-        let after: u64 = after.parse()?;
-        let rows: Vec<_> = (after + 1..self.seq)
-            .map(|seq| super::tick::BacklogRow { digest: seq.to_string(), value: seq as f64 })
-            .collect();
-        let skipped = rows.len().saturating_sub(max) as u64;
-        Ok(super::tick::Backlog { rows: rows.into_iter().take(max).collect(), skipped })
-    }
-}
-
-/// Guard: `rust_monitor_backlog_rows_max` in `tick::replayed`. A backlog of rising values
-/// replays each row in order (one `new_best` fire per row, then the current observation);
-/// past the bound the oldest rows replay and the rest are a typed truncation.
-#[test]
-fn a_backlog_replays_each_row_in_order_up_to_the_bound() {
-    use engine_core::limits::MONITOR_BACKLOG_ROWS_MAX;
-    let mut db = db();
-    let tx = db.transaction().unwrap();
-    let best = Monitor {
-        id: "best".into(),
-        owner_role: "advisor".into(),
-        spec: spec(Source::Job { id: "j".into() }, Condition::NewBest { field: "score".into(), better: Better::Higher }),
-    };
-    store::create(&tx, "r", &best).unwrap().unwrap();
-    let mut source = Folding { pending: 0, seq: 0 };
-    assert!(tick(&tx, "r", 1, &mut source).unwrap().fired.is_empty(), "the baseline fired");
-    // Two rows folded away: both replay, in order, then the current observation.
-    source.pending = 2;
-    let outcome = tick(&tx, "r", 2, &mut source).unwrap();
-    let digests: Vec<&str> = outcome.fired.iter().map(|f| f.snapshot.digest.as_str()).collect();
-    assert_eq!(digests, ["2", "3", "4"]);
-    assert!(outcome.truncated.is_empty());
-    // Past the bound: the oldest MAX rows replay, the rest are skipped with a typed fact.
-    source.pending = MONITOR_BACKLOG_ROWS_MAX + 3;
-    let outcome = tick(&tx, "r", 3, &mut source).unwrap();
-    assert_eq!(outcome.fired.len(), MONITOR_BACKLOG_ROWS_MAX + 1, "replayed other than the bound");
-    assert_eq!(
-        outcome.truncated,
-        [super::tick::BacklogTruncated {
-            monitor_id: "best".into(),
-            field: "score".into(),
-            replayed: MONITOR_BACKLOG_ROWS_MAX as u64,
-            skipped: 3,
-        }]
-    );
 }
 
 #[test]

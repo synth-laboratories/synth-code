@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from . import ui_trace
 from .job_tray import JobRow
+from .labels import code_words
 from .limits import LIMITS
 from .omission import fit_rows, fit_tail, more_marker
 from .terminal_automations import AutomationsPane, render_automation_list
@@ -125,7 +126,7 @@ class AgentUi:
         detail = (
             f"mount {action['view']['view']}"
             if action["action"] == "panel"
-            else f"layout {action['tiling'] or 'undo'}"
+            else f"layout {code_words(action['tiling'] or 'undo')}"
         )
         prompt = f"Agent {detail}? [y/n] #{self.revision}"
         return prompt if fit_cells(prompt, width) == prompt else None
@@ -261,16 +262,11 @@ class AgentUi:
 
     @staticmethod
     def automation_rows(automations: AutomationsPane, width: int, limit: int) -> list:
-        """Project compact Temper automation drawer rows bounded to `limit`."""
-        if limit <= 0 or automations.projection is None or not automations.projection.rows:
+        """Project compact automation drawer rows bounded to `limit`."""
+        if limit <= 0 or automations.view is None or not automations.view.rows:
             return []
         rows = render_automation_list(
-            automations.projection,
-            width,
-            selected_id=automations.selected_id,
-            focused=False,
-            panel_names=automations.panel_names,
-        )
+            automations.view, width, selected_id=automations.selected_id, focused=False)
         return _fit_agent_rows(rows, limit)
 
 

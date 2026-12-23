@@ -7,10 +7,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from http.client import HTTPException
 from urllib import error, request
 
 from .limits import LIMITS
-from .shoal import CREDENTIAL_EXPIRED, EXPIRED_SESSION_CODES, SESSION_EXPIRED, opener
+from .shoal import CREDENTIAL_EXPIRED, SESSION_EXPIRED, opener
 
 INKLING = "inkling-2-mini"
 
@@ -258,5 +259,6 @@ def api(url, token, *, payload=None, key=None, method=None, typed_core_errors=Fa
             reason_category=reason_category,
             request_id=body_req_id or header_req_id,
         ) from exc
-    except (TimeoutError, error.URLError) as exc:
+    # A connection dropped before or inside the reply arrives raw, not as a URLError.
+    except (TimeoutError, error.URLError, ConnectionError, HTTPException) as exc:
         raise AdapterError("service_unreachable", uncertain=mutating) from exc

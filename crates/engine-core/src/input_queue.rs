@@ -74,6 +74,8 @@ pub enum Delivery<'a> {
     /// The owner stopped the bound turn: an unclaimed steer is withdrawn,
     /// never re-queued into a fresh turn after "Turn stopped".
     TurnCancelled { turn: &'a EntityId },
+    /// The provider paused before `turn` could answer this input: it waits for a new turn.
+    ProviderPaused { turn: &'a EntityId },
     Withdraw,
     RunFinished,
     TargetUnavailable,
@@ -308,6 +310,11 @@ impl DeliveryState {
                 }
                 _ => return Ok(self),
             },
+            Delivery::ProviderPaused { turn }
+                if matches!(&self.outcome, Input::Admitted { turn: bound } if bound == turn) =>
+            {
+                InputChange::Requeue
+            }
             Delivery::Withdraw if self.outcome == Input::Withdrawn => return Ok(self),
             Delivery::Withdraw if !matches!(self.steering, Some(Steering::Claimed { .. })) => {
                 InputChange::Withdraw
@@ -349,6 +356,7 @@ impl Delivery<'_> {
             Self::SteerAcknowledged { .. } => "acknowledge_steer",
             Self::TurnFinished { .. } => "finish_turn",
             Self::TurnCancelled { .. } => "cancel_turn",
+            Self::ProviderPaused { .. } => "wait_out_pause",
             Self::Withdraw => "withdraw",
             Self::RunFinished => "finish_run",
             Self::TargetUnavailable => "target_unavailable",

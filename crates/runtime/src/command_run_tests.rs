@@ -154,7 +154,8 @@ fn tool_is_offered_to_core_on_both_editions() -> Result<()> {
     ensure!(tools.iter().filter(|tool| tool.name == crate::command_result::TOOL).count() == 1, "command_result is not in Core's definitions");
     assert!(DESCRIPTION.contains("command_result"), "command_run points Core at its read side");
     let command = tools.iter().find(|tool| tool.name == TOOL).context("missing Core command_run")?;
-    for guidance in ["read_file", "offset and limit", "json_index", "one bounded command", "writes=[]", "network=off"] {
+    for guidance in ["read_file", "offset and limit", "json_index", "one bounded command", "writes=[]", "network=off",
+        "needs an output folder", r#""-outdir=build""#, r#"writes=["build"]"#] {
         assert!(command.description.contains(guidance), "missing inspection guidance: {guidance}");
     }
     let parameters: serde_json::Value = serde_json::from_str(command.parameters.get())?;
@@ -162,6 +163,8 @@ fn tool_is_offered_to_core_on_both_editions() -> Result<()> {
         .as_str()
         .context("missing command_run writes guidance")?;
     for guidance in [
+        "not a pattern",
+        "pass it to the program as its output folder",
         "created as directories",
         "fresh child path",
         "Leave the child out of writes",
@@ -204,8 +207,9 @@ fn a_card_is_read_only_only_with_no_writes_and_no_network() -> Result<()> {
 }
 
 /// Owner, 2026-12-11: the read-only rule approves a read-only card itself, as actor
-/// `read_only_command` under owner authority, so the launcher's owner-approval check holds. A
-/// card that writes or uses the network stays proposed for the owner. No edition gate.
+/// `read_only_command` and as the engine's own fact: the owner decided nothing (q6149c19 04B).
+/// The launcher accepts it only for a read-only card (`command_launch.verify_dispatch`). A card
+/// that writes or uses the network stays proposed for the owner. No edition gate.
 #[test]
 fn the_read_only_rule_approves_only_read_only_cards() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("sc-command-read-only-{}", std::process::id()));
@@ -274,7 +278,7 @@ fn the_read_only_rule_approves_only_read_only_cards() -> Result<()> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     ensure!(actor == crate::effect_delivery::READ_ONLY_COMMAND_ACTOR, "actor {actor}");
-    ensure!(authority == "owner", "authority {authority}");
+    ensure!(authority == "engine", "authority {authority}");
     drop(tx);
     drop(db);
     drop(std::fs::remove_dir_all(&dir));

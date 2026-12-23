@@ -1,23 +1,57 @@
 """Concise terminal projections. Never retain owner input in the command history."""
 from __future__ import annotations
 
+import os
+import subprocess
 import time
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import Final
 
 from ..client import bound_workspace
-from ..commands import Overlay
-from . import SOURCE_CONTEXT, cards, catalog, evidence, memory, owner, panels, questions
+from ..commands import FillDraft, Overlay, StatusRow
+from ..labels import capital, code_label, refusal_words
+from . import (
+    SOURCE_CONTEXT,
+    cards,
+    catalog,
+    codex_turn_view,
+    evidence,
+    excerpt,
+    index_setup,
+    memory,
+    owner,
+    panels,
+    questions,
+)
 from .state import Session
 from .storage import Local, canonical, decode, key
+
+# An account or route that no one connected yet; the runtime calls it unbound.
+_ACCESS = {"unbound": "Not connected"}
+
+
+class _WayOn(StrEnum):
+    """What brings back a view that cannot be shown."""
+
+    AGAIN = "Trying again"  # an open view is read again every second
+    SEARCH = "/angel search"
+    SESSION = "/angel"
+
+
+# The keys of a result beside Enter, the same as in its Rex pane.
+_BY_KEY: Final[Mapping[str, excerpt.Act]] = {keys: act for act, (keys, _) in excerpt.KEYS.items() if len(keys) == 1}
 
 
 def _catalog(items):
     lines = []
     for row in items:
-        lines.append(f"{row['id']} · {row['status']} · {row['scope']} · {row['cost']}")
-        lines.append(f"  {row['packaging']} · {row['destination']} · {', '.join(row['roles']) or 'no access'}")
+        lines.append(f"{row['id']} · {capital(refusal_words(row['status']))}")
+        lines.append(f"  Used by {', '.join(row['roles'])}" if row["roles"] else "  No agent uses it")
         if row.get("permissions"):
-            lines.append("  " + " · ".join(cards.safe(p) for p in row["permissions"]))
+            lines.append("  May use " + ", ".join(cards.safe(p).replace("_", " ") for p in row["permissions"]))
     return "\n".join(lines)
 
 
@@ -29,25 +63,24 @@ def _keys(data):
     plugin = data["hillclimb"]
     speech = data.get("transcription") or {}
     availability = speech.get("availability", "check_on_mac")
-    if availability == "check_on_mac":
-        speech_line = "Speech · on device only · availability checked on Mac"
-    else:
-        speech_line = f"Speech · on device only · {availability} · {speech.get('next', 'text_available')}"
+    # `next` codes are for clients that draw a button; a person reads the state itself.
+    speech_line = "Speech · On this device only"
+    if availability != "check_on_mac":
+        speech_line += f" · {code_label(availability)}"
+    account = [code_label(data["identity"]), data["plan"], data["organization"]]
     lines = [
-        f"Account · {data['identity']} · {data['plan'] or 'unknown plan'} · {data['usage']}",
-        f"Organization · {data['organization'] or 'unknown'}",
-        f"{route_label} · {route['selected'] or 'none'} · {route['access']} · {route['next']}",
-        f"Usage · {cards.cost(route['budget'])}",
-        f"Codex · {data['codex']['status']} · separate usage · {data['codex']['next']}",
+        "Account · " + " · ".join(filter(None, account)),
+        " · ".join(filter(None, (route_label, route["selected"], _ACCESS.get(route["access"]) or code_label(route["access"])))),
+        f"Cost · {cards.cost(route['budget'])}",
+        f"Codex · {_ACCESS.get(data['codex']['status']) or code_label(data['codex']['status'])}",
         speech_line,
-        f"Hillclimb · {plugin['activation']} · {plugin['parent']} · separate approval · {plugin['next']}",
-        "Feedback · no automatic reporting",
+        f"Hillclimb · {capital(refusal_words(plugin['activation']))}",
     ]
     if shortcut := data.get("shortcut"):
-        lines.insert(6, f"Shortcut · {shortcut['status']} · {shortcut['next']}")
+        lines.insert(5, f"Shortcut · {code_label(shortcut['status'])}")
     if allowance := data.get("included"):
         lines.insert(2, f"Included · ${allowance['remaining_usd']} left · {allowance['reset_at']} · "
-                        + ("current" if allowance["fresh"] else "unverified"))
+                        + ("Current" if allowance["fresh"] else "Stale"))
     return "\n".join(cards.safe(line) for line in lines)
 
 
@@ -67,7 +100,7 @@ def _results(session, width, height):
         content["peer"] = evidence.open_ref(session.local, other)
     content["findings"] = memory.links(session.local, selected)
     lines.extend(cards.record_lines(content)[1:])
-    return "\n".join(cards._line(line, width - 1)[0] for line in lines[:height])
+    return "\n".join(cards.fitted(line, width - 1)[0] for line in lines[:height])
 
 
 def _navigate(session, action, raw):
@@ -102,25 +135,27 @@ def _navigate(session, action, raw):
 
 def _summary(view):
     bound = view["binding"]
-    heading = f"{view['run']} · {bound['status']}"
+    heading = f"{view['run']} · {code_label(bound['status'])}"
     if view['phase'] != bound['status']:
-        heading += f" · {view['phase']}"
+        heading += f" · {code_label(view['phase'])}"
     lines = [heading,
-             cards.cost(bound.get("budget")), "Recovery · " + view["recovery"]["reason"]]
+             cards.cost(bound.get("budget")), "Recovery · " + code_label(view["recovery"]["reason"])]
     recovery = view["recovery"]
     if recovery.get("action"):
-        lines.append(f"#{recovery['receipt']} · {recovery['action']}")
+        lines.append(f"#{recovery['receipt']} · {code_label(recovery['action'])}")
+    if turns := view.get("codex_turns"):
+        lines.extend(codex_turn_view.lines(turns))
     for job in view["activity"]:
-        lines.append(f"{job['role']} · {job['turn']} · {job['phase']}")
+        lines.append(f"{code_label(job['role'])} · {job['turn']} · {code_label(job['phase'])}")
     for p in view["views"]:
-        visibility = "visible" if p["visible"] else "requested"
-        lines.append(f"{p['block']} · {p['target']} · {p['status']} · {visibility}")
+        visibility = "Visible" if p["visible"] else "Requested"
+        lines.append(f"{p['block']} · {p['target']} · {code_label(p['status'])} · {visibility}")
     for field, label in (("blocked_tasks", "Blocked"), ("continuing_tasks", "Can continue")):
         if tasks := view.get(field):
             lines.append(label + " · " + ", ".join(tasks))
     for q in view["questions"]:
         if q["status"] in {"waiting", "deferred"}:
-            lines.extend([f"{q['id'][:12]} · {q['caller']} · {q['status']} · {q['prompt']}", q["consequence"],
+            lines.extend([f"{q['id'][:12]} · {q['caller']} · {code_label(q['status'])} · {q['prompt']}", q["consequence"],
                           " · ".join(f"{i} {v}" for i, v in enumerate(q["choices"], 1))])
     return "\n".join(cards.safe(line) for line in lines)
 
@@ -144,11 +179,12 @@ class Monitor:
         self.observed = None
         self.viewport = None
 
-    def render(self, width, height):
+    def render(self, width, height, *, keys=True):
+        """The view for its size. `keys`: the card's own keys work now, so a last line names them."""
         width, height = min(width, 200), min(height, 80)
-        if (width, height) == self.viewport and time.monotonic() < self.deadline:
+        if (width, height, keys) == self.viewport and time.monotonic() < self.deadline:
             return self.text
-        self.viewport = width, height
+        self.viewport = width, height, keys
         self.deadline = time.monotonic() + 1
         self.last = None
         try:
@@ -160,10 +196,23 @@ class Monitor:
                 self.text = "Display too small"
             else:
                 self.last = panels.inspect(self.session, self.block, width=width, height=height)
-                self.text = "\n".join(self.last["requested"]["labels"])
-        except (ValueError, KeyError, OSError, EOFError, RuntimeError):
-            self.text = "Session view unavailable"
+                if self._acts and height >= 7:  # room for the line of the keys
+                    self.last = panels.inspect(self.session, self.block, width=width, height=height - 2)
+                shown = list(self.last["requested"]["labels"])
+                if self._acts and keys:
+                    shown += ["", cards.fitted(excerpt.keys_line(self._acts), width - 1)[0]]
+                self.text = "\n".join(shown)
+        except (ValueError, KeyError, OSError, EOFError, RuntimeError) as error:
+            self.text = self._unavailable(error)
         return self.text
+
+    def _unavailable(self, error: Exception) -> str:
+        from .bridge import refusal
+        if isinstance(error, OSError | EOFError) or not (self.results or self.block):
+            way_on = _WayOn.AGAIN
+        else:
+            way_on = _WayOn.SEARCH if self.results else _WayOn.SESSION
+        return "\n".join(("Session view unavailable", capital(refusal_words(refusal(error))), way_on.value))
 
     def flush(self, rows):
         if not self.last or self.last["target"] != "tui":
@@ -183,6 +232,71 @@ class Monitor:
         except (OSError, EOFError, ValueError, RuntimeError):
             self.observed = None
 
+    @property
+    def _acts(self) -> tuple[excerpt.Act, ...]:
+        return tuple(excerpt.Act(offer["act"]) for offer in self.last.get("offers", ())) if self.last else ()
+
+    @property
+    def action(self):
+        """The name of the card's action on Enter, or empty when it has none."""
+        if not self.last:
+            return ""
+        if excerpt.Act.ADD in self._acts:
+            return excerpt.KEYS[excerpt.Act.ADD][1]
+        return self.last.get("retest", "")
+
+    @property
+    def hint(self) -> str:
+        """The key of a card that has one. A result names its keys in its own last line."""
+        return f"Enter {self.action}" if self.action and not self._acts else ""
+
+    def press(self, key: int | str, suspend: Callable[[], AbstractContextManager[None]]) -> StatusRow | None:
+        """One key of the card, for exactly the result on screen. None: the card has no such key now."""
+        act = _BY_KEY.get(chr(key) if isinstance(key, int) and 0 <= key < 0x110000 else key)
+        if act is None or act not in self._acts:
+            return None
+        size = self.last["requested"]
+        try:
+            if act is excerpt.Act.OPEN_FILE:
+                path, line = excerpt.file_of(self.session.local, excerpt.Excerpt.of(self.last["excerpt"]))
+                command, sealed = excerpt.pager(path, line)
+                with suspend():
+                    subprocess.run(command, check=False, cwd=path.parent, env={**os.environ, **sealed})
+            else:
+                panels.command(self.session, panels.Command(
+                    action=act, block=self.block, epoch=self.last["epoch"], frame=self.last["frame"],
+                    width=size["width"], height=size["height"]))
+        except (ValueError, KeyError, OSError, EOFError, RuntimeError) as error:
+            from .bridge import refusal
+            return StatusRow(capital(refusal_words(refusal(error))))
+        self.deadline = 0
+        return StatusRow("")
+
+    def act(self):
+        """The draft for exactly the evidence on screen; evidence that has changed since is refused."""
+        if not self.action:
+            return None
+        if excerpt.Act.ADD in self._acts:
+            return self._add()
+        try:
+            retest = panels.retest(self.session, self.last["ref"])
+        except (ValueError, KeyError, OSError, EOFError, RuntimeError) as error:
+            from .bridge import refusal
+            return StatusRow(f"Retest · {refusal_words(refusal(error))}")
+        return FillDraft(retest.text, retest.label, "")
+
+    def _add(self):
+        """The words on screen, if they still stand in the file."""
+        size = self.last["requested"]
+        try:
+            text = panels.command(self.session, panels.Command(
+                action=excerpt.Act.ADD, block=self.block, epoch=self.last["epoch"], frame=self.last["frame"],
+                width=size["width"], height=size["height"]))["text"]
+        except (ValueError, KeyError, OSError, EOFError, RuntimeError) as error:
+            from .bridge import refusal
+            return StatusRow(f"Not added · {refusal_words(refusal(error))}")
+        return FillDraft(text, "Added to message", "")
+
     def hide(self):
         if self.observed:
             try:
@@ -199,8 +313,9 @@ def alert(client):
         return f"Decision waiting · {result['alert']['ids'][0][:12]}"
     if SOURCE_CONTEXT and not result["waiting"] and local.get("intent").get("notes"):
         from .priorities import claim
-        return claim(Session(local)).get("prompt")
-    return None
+        if prompt := claim(Session(local)).get("prompt"):
+            return prompt
+    return codex_turn_view.stale_line(Session(local))
 
 
 def dispatch(command, client):
@@ -210,6 +325,10 @@ def dispatch(command, client):
     if command.name in ("plugins", "experimental"):
         if not action:
             return Overlay(_catalog(owner.execute(local, command.name, {})["integrations"]))
+        pack, _, rest = raw.strip().partition(" ")
+        if command.name == "experimental" and pack == "local-index":
+            lines = index_setup.terminal(local, action, rest.strip()).splitlines()
+            return Overlay("\n".join(cards.safe(line) for line in lines))
         if action not in {"enable", "disable", "undo"} or raw != (
             "gepa-ai" if command.name == "plugins" else "hillclimb"
         ):
@@ -234,8 +353,11 @@ def dispatch(command, client):
         result = questions.answer(session, questions.Answer(
             question=q["id"], operation=key([q["id"], number]), epoch=q["epoch"], choice=q["choices"][int(number)-1],
         ))
+    elif action == "codex-turns":
+        shown = codex_turn_view.command(local, codex_turn_view.typed(raw))
+        return Overlay("\n".join(cards.safe(line) for line in codex_turn_view.lines(shown)))
     elif action in {"outbox", "citation", "intent", "priority", "priority-edit", "priority-prompt", "guidance-withdraw",
-                    "panels", "manager", "preferences", "preference", "show", "decide",
+                    "panels", "manager", "preferences", "preference", "show", "decide", "study", "outcome",
                     "answer", "defer", "recall", "plugin-context", "usage", "index-preview", "index-enable", "index-disable"}:
         result = owner.execute(local, action, decode(raw or "{}"))
         if action == "panels" and "requested" in result:

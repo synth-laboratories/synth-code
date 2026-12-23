@@ -21,6 +21,7 @@ use crate::journal::append_explicit;
 use crate::journal_reply::CommandReply;
 use crate::provider_receipt::canonical;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::turn_actor::JobPhase;
 
 /// Schema identifier shared verbatim with `synth_code.view_intent.VIEW_INTENT_SCHEMA`.
 pub(crate) const VIEW_INTENT_SCHEMA: &str = "synth.glyph-view-intent.v1";
@@ -567,8 +568,8 @@ pub(crate) fn resolve(
             let active = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM turns t JOIN jobs j USING(run,id)
                  WHERE t.run=? AND t.id=? AND t.role='core' AND t.result IS NULL
-                     AND j.phase IN ('running','awaiting_approval'))",
-                params![run, turn],
+                     AND j.phase IN (?,?))",
+                params![run, turn, JobPhase::Running.as_str(), JobPhase::AwaitingApproval.as_str()],
                 |row| row.get::<_, bool>(0),
             )?;
             check(active, "view_intent_attachment_turn_closed")?;

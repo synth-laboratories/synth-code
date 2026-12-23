@@ -15,7 +15,9 @@ import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 
+from ..versioning import HOST_RELEASE
 from .bundle_models import (
     BUNDLE_LOCK_FILENAME,
     BUNDLE_SCHEMA_VERSION,
@@ -54,12 +56,14 @@ __all__ = (
 _MAX_ARCHIVE_FILES = 512
 _MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 DEFAULT_HOST_DEPS: dict[str, str] = {
-    "jobs": "0.0.6",
-    "glyph": "0.0.6",
-    "evaluation": "0.0.6",
-    "core": "0.0.6",
+    "jobs": HOST_RELEASE,
+    "glyph": HOST_RELEASE,
+    "evaluation": HOST_RELEASE,
+    "core": HOST_RELEASE,
 }
+_LOCK_REPEATS: Final = ("plugin_id", "version", "kind", "executable", "compatibility", "requested_grants")
 _DEFAULT_HOST_DEPS = DEFAULT_HOST_DEPS
+
 
 def _validate_safe_relpath(raw: str, subject: str) -> str:
     if not raw or "\x00" in raw or "\\" in raw:
@@ -230,6 +234,42 @@ def _read_zip_files(archive: Path) -> dict[str, bytes]:
             PackageErrorCode.BUNDLE_INVALID, str(archive), f"invalid zip archive: {exc}"
         ) from exc
     return files
+
+
+def _agreed(lock: BundleMetadata | None, read: BundleMetadata) -> BundleMetadata:
+    """The lock file, when it says what READ, the package's own files, says.
+
+    A person approves what these fields show, and the package runs by its own files. The lock may
+    add who published the package and which versions it was built with; both are only a claim.
+    """
+    if lock is None:
+        return read
+    differs = [name for name in _LOCK_REPEATS if getattr(lock, name) != getattr(read, name)]
+    if differs:
+        raise PackageError(
+            PackageErrorCode.BUNDLE_INVALID,
+            read.plugin_id,
+            f"{BUNDLE_LOCK_FILENAME} differs from the package's own files in {', '.join(differs)}",
+        )
+    return lock
+
+
+_APPLE_DOUBLE = b"\x00\x05\x16\x07"
+
+
+def _packed_files(files: dict[str, bytes]) -> dict[str, bytes]:
+    """An archive of a plugin's folder holds the same package as an archive of what is in the folder.
+
+    The Mac's `tar` and Finder put a `._name` file of attributes beside each file: no part of the package.
+    """
+    files = {name: data for name, data in files.items()
+             if not (name.rpartition("/")[2].startswith("._") and data.startswith(_APPLE_DOUBLE))}
+    if "plugin.toml" in files:
+        return files
+    tops = {name.partition("/")[0] for name in files}
+    if len(tops) != 1 or f"{(top := tops.pop())}/plugin.toml" not in files:
+        return files
+    return {name.removeprefix(f"{top}/"): data for name, data in files.items()}
 
 
 def _verify_data_only_pack_json(path: Path) -> VerifiedBundle:
@@ -435,7 +475,7 @@ def verify_bundle(
     revoked_digests: frozenset[str] = frozenset(),
     revoked_releases: frozenset[tuple[str, str]] = frozenset(),
     host_api_version: int = PUBLIC_SDK_API_VERSION,
-    host_version: str = "0.0.6",
+    host_version: str = HOST_RELEASE,
     available_dependencies: Mapping[str, str] | None = None,
 ) -> VerifiedBundle:
     """Verify bundle path safety, SHA-256 digest, revocations, capabilities, and deps BEFORE execution."""
@@ -470,10 +510,10 @@ def verify_bundle(
         files = _read_directory_files(source)
     elif source.suffix == ".zip":
         fmt = BundleFormat.ZIP
-        files = _read_zip_files(source)
+        files = _packed_files(_read_zip_files(source))
     elif source.name.endswith((".tar.gz", ".tgz", ".tar")):
         fmt = BundleFormat.TAR_GZ
-        files = _read_tar_files(source)
+        files = _packed_files(_read_tar_files(source))
     else:
         raise PackageError(
             PackageErrorCode.BUNDLE_INVALID,
@@ -550,7 +590,7 @@ def verify_bundle(
                     "release has been revoked",
                 )
             return VerifiedBundle(
-                metadata=lock_meta or verified_pack.metadata,
+                metadata=_agreed(lock_meta, verified_pack.metadata),
                 manifest=None,
                 source_format=BundleFormat.DATA_ONLY_PACK,
                 source_path=source,
@@ -617,16 +657,7 @@ def verify_bundle(
             LockedDependency(dep.package_id, dep.version_range, avail, dep.optional)
         )
 
-    if lock_meta is not None and (
-        lock_meta.plugin_id != manifest.id or lock_meta.version != manifest.version
-    ):
-        raise PackageError(
-            PackageErrorCode.BUNDLE_INVALID,
-            manifest.id,
-            "bundle.lock.json identity does not match plugin.toml",
-        )
-
-    final_meta = lock_meta or BundleMetadata(
+    manifest_meta = BundleMetadata(
         schema=BUNDLE_SCHEMA_VERSION,
         plugin_id=manifest.id,
         version=manifest.version,
@@ -650,7 +681,7 @@ def verify_bundle(
         requested_grants=manifest.grants,
     )
     return VerifiedBundle(
-        metadata=final_meta,
+        metadata=_agreed(lock_meta, manifest_meta),
         manifest=manifest,
         source_format=fmt,
         source_path=source,

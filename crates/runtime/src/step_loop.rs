@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::{
+    effort_policy::TurnEffort,
+    model_catalog::ReasoningEffort,
     roles::DispatchProvider,
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
     step_receipt::{AdmittedStep, ExpectedStep, StepReceipt, StepsTurnReceipt, admit_step},
@@ -60,7 +62,7 @@ impl StepRole {
         }
     }
 
-    const fn uses_tools(self) -> bool {
+    pub(crate) const fn uses_tools(self) -> bool {
         !matches!(self, Self::Side)
     }
 
@@ -77,7 +79,7 @@ pub(crate) struct StepTurn<'a> {
     pub(crate) role: StepRole,
     pub(crate) provider: DispatchProvider,
     pub(crate) model: &'a str,
-    pub(crate) effort: Option<&'a str>,
+    pub(crate) effort: Option<TurnEffort>,
     pub(crate) instructions: &'a str,
     pub(crate) user_input: &'a RawValue,
     /// The fact sequence that caused this turn. Every `step.requested` of the turn
@@ -98,7 +100,10 @@ struct StepRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<&'a str>,
+    effort: Option<ReasoningEffort>,
+    /// The effort in use, when it is not the request-level one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort_update: Option<ReasoningEffort>,
     role: StepRole,
     identity: &'a str,
     step: u32,
@@ -113,31 +118,6 @@ struct StepRequest<'a> {
     awaiting_wake: Option<bool>,
     parallel_tool_calls: bool,
     max_output_tokens: u32,
-}
-
-/// Use the adapter's current credential observation for each call. A later step
-/// can retry after sign-in without a daemon restart or a stale negative cache.
-fn side_credential_refusal(turn: &StepTurn<'_>, error: anyhow::Error) -> anyhow::Error {
-    use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
-    use crate::step_transport::StepTransportError;
-
-    if turn.role != StepRole::Side {
-        return error;
-    }
-    let Some(StepTransportError::Fault {
-        fault, partial: None, output_observed: false,
-    }) = error.downcast_ref::<StepTransportError>() else {
-        return error;
-    };
-    if fault.code != FaultCode::SignedOut || !matches!(fault.stage, Stage::Admission) {
-        return error;
-    }
-    let mut detail = fault.clone();
-    detail.cause = format!(
-        "side_route_credential_missing: role '{}' on route '{}': {}",
-        turn.actor, turn.provider.id(), fault.cause,
-    );
-    EngineFault::from_provider("daemon", detail, FaultIds::turn(turn.run, turn.turn)).into()
 }
 
 /// Sends one step request to a fresh adapter process and returns its terminal
@@ -223,7 +203,7 @@ pub(crate) struct OwnedStepTurn {
     role: StepRole,
     provider: DispatchProvider,
     model: String,
-    effort: Option<String>,
+    effort: Option<TurnEffort>,
     instructions: String,
     user_input: Box<RawValue>,
     cause: i64,
@@ -239,7 +219,7 @@ impl OwnedStepTurn {
             role: turn.role,
             provider: turn.provider,
             model: turn.model.to_owned(),
-            effort: turn.effort.map(str::to_owned),
+            effort: turn.effort,
             instructions: turn.instructions.to_owned(),
             user_input: turn.user_input.to_owned(),
             cause: turn.cause,
@@ -255,7 +235,7 @@ impl OwnedStepTurn {
             role: self.role,
             provider: self.provider,
             model: &self.model,
-            effort: self.effort.as_deref(),
+            effort: self.effort,
             instructions: &self.instructions,
             user_input: &self.user_input,
             cause: self.cause,
@@ -358,6 +338,13 @@ fn is_review_retry(tx: &Transaction<'_>, key: &StepKey<'_>, kind: &str) -> Resul
     )?)
 }
 
+/// What the journal says the turn does next.
+enum Head {
+    Act(NextAction),
+    /// The owner revoked this package while the turn waited for its read.
+    Revoked(String),
+}
+
 /// Drive the turn until it finishes, parks on approval, or is cancelled; resumable
 /// at any point. `cancelled` is checked before each step send and each call dispatch.
 /// The check is a sync closure evaluated between journal phases, never across an
@@ -373,12 +360,12 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
     loop {
         let shared = phase.clone();
         let allow_repair = !cancelled();
-        let action = journal
+        let head = journal
             .transact(move |db| {
                 let turn = shared.turn.view();
                 let tx = db.transaction()?;
-                if crate::plugin_revocation::turn_revoked(&tx, turn.run, turn.turn)? {
-                    return Ok(None);
+                if let Some(package) = crate::plugin_revocation::turn_revoked(&tx, turn.run, turn.turn)? {
+                    return Ok(Head::Revoked(package));
                 }
                 let action = next_action(&tx, turn.run, turn.turn)?;
                 let action = if allow_repair && matches!(action, NextAction::Finished)
@@ -389,12 +376,15 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                     action
                 };
                 tx.commit()?;
-                Ok(Some(action))
+                Ok(Head::Act(action))
             })
             .await?;
-        let Some(action) = action else {
-            let shared = phase.clone();
-            return journal.transact(move |db| cancel_turn(db, &shared.turn.view())).await;
+        let action = match head {
+            Head::Act(action) => action,
+            Head::Revoked(package) => {
+                let shared = phase.clone();
+                return journal.transact(move |db| cancel_turn(db, &shared.turn.view(), Some(&package))).await;
+            }
         };
         match action {
             NextAction::BuildNextStep { .. }
@@ -405,7 +395,7 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                 if cancelled() =>
             {
                 let shared = phase.clone();
-                return journal.transact(move |db| cancel_turn(db, &shared.turn.view())).await;
+                return journal.transact(move |db| cancel_turn(db, &shared.turn.view(), None)).await;
             }
             NextAction::BuildNextStep { step } | NextAction::SendStep { step, .. } => {
                 run_step(journal, &phase, step, transport).await?;
@@ -430,8 +420,7 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                     journal.calls_committed();
                     continue;
                 }
-                // SYN-6659: cards a session grant covers apply now; the rest wait for the owner.
-                #[cfg(not(feature = "public-edition"))]
+                // SUB-583: cards a standing approval covers apply now; the rest wait for the owner.
                 if crate::approval_grants::apply_in_turn(journal, turn.run, &effect_ids, cancelled).await? {
                     journal.calls_committed();
                     continue;
@@ -448,14 +437,14 @@ pub(crate) async fn drive_cancellable<J: StepJournal, T: StepTransport>(
                 let receipt = journal.transact(move |db| assemble(db, &shared.turn.view())).await?;
                 return Ok(StepLoopOutcome::Finished(receipt));
             }
-            NextAction::EmptyOutputExhausted { response_id, reason } => {
-                use crate::fault::{EngineFault, FaultCode, FaultIds, Stage};
+            NextAction::UnansweredExhausted { unanswered, reason } => {
+                use crate::fault::{EngineFault, FaultIds, Stage};
                 let mut fault = EngineFault::new(
-                    "temper", Stage::Provider, FaultCode::EmptyStepOutputRecoveryExhausted,
+                    "temper", Stage::Provider, unanswered.fault_code(),
                     reason.cause(),
                     FaultIds::turn(turn.run, turn.turn),
                 );
-                fault.detail.shoal_response_id = Some(response_id);
+                fault.detail.shoal_response_id = Some(unanswered.response_id);
                 return Err(fault.into());
             }
         }
@@ -518,8 +507,8 @@ fn turn_workspace_write(db: &Connection, turn: &StepTurn<'_>) -> Result<bool> {
 }
 
 /// Deny every approval the turn still awaits, as a run cancel would. Committed
-/// effects and step history are left as they are.
-fn cancel_turn(db: &mut Connection, turn: &StepTurn<'_>) -> Result<StepLoopOutcome> {
+/// effects and step history are left as they are. `revoked` is the plugin whose revoke ends it.
+fn cancel_turn(db: &mut Connection, turn: &StepTurn<'_>, revoked: Option<&str>) -> Result<StepLoopOutcome> {
     let tx = db.transaction()?;
     let pending: Vec<String> = {
         let mut statement = tx.prepare(
@@ -532,13 +521,14 @@ fn cancel_turn(db: &mut Connection, turn: &StepTurn<'_>) -> Result<StepLoopOutco
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for effect_id in &pending {
-        crate::effect_delivery::deny_for_run_cancel(
-            &tx,
-            turn.run,
-            effect_id,
-            turn.cause,
-            STEP_CANCEL_OPERATION,
-        )?;
+        match revoked {
+            Some(package) => crate::effect_delivery::deny_for_plugin_revoke(
+                &tx, turn.run, effect_id, turn.cause, STEP_CANCEL_OPERATION, package,
+            )?,
+            None => crate::effect_delivery::deny_for_run_cancel(
+                &tx, turn.run, effect_id, turn.cause, STEP_CANCEL_OPERATION,
+            )?,
+        }
     }
     tx.commit()?;
     Ok(StepLoopOutcome::Cancelled { denied_effect_ids: pending })
@@ -599,7 +589,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         let identity = key.identity(&tx)?;
         let mut continuing_empty = false;
         if let Some(previous) = step.checked_sub(1)
-            && crate::completed_empty_step::response_id(&tx, &key, previous)?.is_some()
+            && crate::completed_empty_step::unanswered(&tx, &key, previous)?.is_some()
         {
             use crate::completed_empty_step::Continuation;
             let preceding = StepKey { step: previous, ..key };
@@ -658,6 +648,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
         let plan = crate::step_context::plan(
             &tx, &key, turn.cause, window, checkpoints, ember_request.as_ref(),
         )?;
+        let effort = crate::effort_policy::step_effort(&tx, &key, &turn, &plan)?;
         let mut input = rebuild_input(&tx, &key, turn.user_input.to_owned(), &plan)?;
         // A checkpoint step keeps the turn's tools but turns them off: it answers with text only.
         let tool_choice = if tools.is_empty() || plan.checkpoint_request { "none" } else { "auto" };
@@ -692,7 +683,8 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             kind: "step",
             provider: turn.provider,
             model: wire_model,
-            effort: turn.effort,
+            effort: effort.map(|effort| effort.request_level),
+            effort_update: effort.and_then(TurnEffort::update),
             role: turn.role,
             identity: &identity,
             step,
@@ -746,7 +738,7 @@ async fn run_step<J: StepJournal, T: StepTransport>(
                     crate::side_angel::failed(db, &key, outcome)
                 }).await?;
             }
-            return Err(side_credential_refusal(&turn, error));
+            return Err(crate::side_outcome::credential_refusal(&turn, error));
         }
     };
     let messages: Vec<String> =
@@ -772,13 +764,13 @@ async fn run_step<J: StepJournal, T: StepTransport>(
             crate::model_io::capture(&tx, &key, turn.cause, crate::model_io::Body::Response, admitted.canonical.get().as_bytes())?; // lane:traces
             if !answered.replayed {
                 crate::side_angel::settle(&tx, &key, &admitted.receipt)?;
-                if admitted.receipt.disposition == Some(crate::step_receipt::StepDisposition::CompletedEmpty) {
-                    crate::completed_empty_step::record(&tx, &key, answered.cause)?;
+                if let Some(disposition) = admitted.receipt.disposition {
+                    crate::completed_empty_step::record(&tx, &key, answered.cause, disposition)?;
                     close_step(&tx, &key)?;
                 } else if messages.is_empty() && calls.is_empty() && !awaiting.is_empty() {
                     crate::awaiting_wake::record(&tx, &key, answered.cause, &awaiting)?;
                 }
-                record_workspace_tools_started(&tx, &key, turn.actor, turn.cause, &calls)?;
+                record_workspace_tools_started(&tx, &key, turn.provider.id(), turn.actor, turn.cause, &calls)?;
             }
             tx.commit()?;
             Ok(())

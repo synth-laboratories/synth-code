@@ -16,22 +16,35 @@ import sys
 import sysconfig
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 from typing import Any
 
-from .limits import LIMITS
+from .desktop_notebook import APP_SCRIPTS as NOTEBOOK_SCRIPTS
+from .desktop_notebook import STUDIO_PANELS as NOTEBOOK_STUDIO_PANELS
+from .desktop_notebook import (
+    NotebookPlan,
+    NotebookSources,
+)
+from .desktop_notebook import plan as plan_notebook
+from .desktop_notebook import render_studio_html as render_notebook_studio_html
+from .desktop_notebook import stage as stage_notebook
 from .edition import BUILD_EDITION, Edition
+from .limits import LIMITS
 
 __all__ = [
     "BUNDLE_ID",
     "NAME",
+    "NOTEBOOK_SCRIPTS",
+    "NOTEBOOK_STUDIO_PANELS",
     "REQUIRED_ASSETS",
     "RESOURCES",
     "SIGN",
     "SOURCE",
     "SWIFT_SOURCES",
     "parsers",
+    "render_notebook_studio_html",
     "run",
 ]
 
@@ -49,6 +62,38 @@ SWIFT_SOURCES: tuple[str, ...] = (
     "App.swift",
     "AuthSession.swift",
     "AutomationDrawer.swift",
+    "BlockAnswerFetch.swift",
+    "BlockContract.swift",
+    "BlockPanel.swift",
+    "BlockPanelModel.swift",
+    "EvidenceDocument.swift",
+    "EvidencePanel.swift",
+    "LocalJob.swift",
+    "SessionStream.swift",
+    "PluginModels.swift",
+    "PanelChips.swift",
+    "AgentIncident.swift",
+    "AgentMessages.swift",
+    "AgentRoster.swift",
+    "RoleAccess.swift",
+    "StatusMenu.swift",
+    "ApprovalCard.swift",
+    "ApprovalReview.swift",
+    "ConversationTable.swift",
+    "PillManager.swift",
+    "CodexTurns.swift",
+    "SearchResult.swift",
+    "FormulaPictures.swift",
+    "FormulaReader.swift",
+    "PluginConfirmation.swift",
+    "UsageReader.swift",
+    "UsageCard.swift",
+    "UsageDocument.swift",
+    "KeptDrafts.swift",
+    "SpokenDraft.swift",
+    "PanelHeader.swift",
+    "BlockStanding.swift",
+    "StateMark.swift",
     "BridgePushCoordinator.swift",
     "BridgeStream.swift",
     "CliBootstrap.swift",
@@ -66,6 +111,7 @@ SWIFT_SOURCES: tuple[str, ...] = (
     "PortalsView.swift",
     "Presence.swift",
     "ResearchLiteViews.swift",
+    "ResearchRecords.swift",
     "Runtime.swift",
     "Settings.swift",
     "Setup.swift",
@@ -74,6 +120,12 @@ SWIFT_SOURCES: tuple[str, ...] = (
 )
 RESOURCES: tuple[str, ...] = ("SynthCode.icns", "Models.json", "ModelRunner.py")
 REQUIRED_ASSETS: tuple[str, ...] = ("Info.plist", "SideAngel.entitlements", *RESOURCES)
+
+
+@dataclass(frozen=True, slots=True)
+class _NotebookAssets:
+    swift_files: tuple[Path, ...]
+    plan: NotebookPlan
 
 
 def parsers(parser: Any) -> None:
@@ -157,9 +209,9 @@ def _client_executable() -> Path:
 
 
 def _toolchain() -> tuple[str, str]:
-    compiler_probe = subprocess.run([XCRUN, "--find", "swiftc"], capture_output=True, text=True)
+    compiler_probe = subprocess.run([XCRUN, "--find", "swiftc"], capture_output=True, text=True, check=False)
     sdk_probe = subprocess.run(
-        [XCRUN, "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True
+        [XCRUN, "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True, check=False
     )
     compiler = compiler_probe.stdout.strip()
     sdk = sdk_probe.stdout.strip()
@@ -204,12 +256,60 @@ def _publish(staged: Path, app: Path, replacing: bool) -> None:
         raise OSError(ctypes.get_errno(), "Could not install desktop", str(app))
 
 
+def _require_regular_file(path: Path, label: str) -> Path:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or invalid {label}: {path}")
+    return path
+
+
+def _detect_notebook_assets(source_dir: Path) -> _NotebookAssets | None:
+    swift_files = tuple(sorted(source_dir.glob("Notebook*.swift")))
+    studio_dir = source_dir / "NotebookStudio"
+    if not swift_files and not studio_dir.exists():
+        return None
+    if not swift_files or studio_dir.is_symlink() or not studio_dir.is_dir():
+        raise ValueError("Incomplete notebook desktop sources: both Notebook*.swift and NotebookStudio/ are required.")
+    for swift_path in swift_files:
+        _require_regular_file(swift_path, "Notebook Swift source")
+    if source_dir == SOURCE:
+        sources = NotebookSources.distribution(Path(__file__).resolve().parent)
+    else:
+        sources = NotebookSources.checkout(Path(__file__).resolve().parents[2])
+    return _NotebookAssets(swift_files=swift_files, plan=plan_notebook(sources))
+
+
+def _notebook_local_config(app: Path) -> dict[str, str]:
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")).expanduser().resolve()
+    notebook_home = data_home / "synth-code" / "notebook"
+    state_dir = notebook_home / "state"
+    library_dir = notebook_home / "library"
+    resolved_app = app.resolve(strict=False)
+    for directory in (state_dir, library_dir):
+        if directory.is_relative_to(resolved_app):
+            raise ValueError("Notebook state and library paths must stay outside the application bundle.")
+    return {
+        "SYNTH_NOTEBOOK_PYTHON": str(Path(sys.executable).resolve()),
+        "SYNTH_NOTEBOOK_STATE": str(state_dir),
+        "SYNTH_NOTEBOOK_LIBRARY": str(library_dir),
+        "SYNTH_NOTEBOOK_HOST_HOME": str(Path.home().resolve()),
+    }
+
+
 def _metadata(client: Path, source_dir: Path) -> dict[str, Any]:
     sources = {name: _digest(source_dir / name) for name in sorted((*SWIFT_SOURCES, *REQUIRED_ASSETS))}
+    notebook = _detect_notebook_assets(source_dir)
+    if notebook is not None:
+        for path in notebook.swift_files:
+            sources[path.name] = _digest(path)
+        for path in notebook.plan.studio_files:
+            sources[f"NotebookStudio/{path.name}"] = _digest(path)
+        for item in notebook.plan.files:
+            sources[f"Notebook/{item.target}"] = _digest(item.source)
+        sources["Notebook/katex.min.js"] = _digest(notebook.plan.katex)
     manifest_digest = hashlib.sha256(
         json.dumps(sources, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    return {
+    metadata: dict[str, Any] = {
         "CFBundleExecutable": NAME,
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleShortVersionString": _distribution_version(),
@@ -221,6 +321,10 @@ def _metadata(client: Path, source_dir: Path) -> dict[str, Any]:
         "SynthCodeSourceSHA256": manifest_digest,
         "SynthCodeSourceManifest": sources,
     }
+    if notebook is not None:
+        metadata["LSUIElement"] = False
+        metadata["SynthCodeNotebookIncluded"] = True
+    return metadata
 
 
 def _build(
@@ -231,6 +335,7 @@ def _build(
     compiler: str,
     sdk: str,
 ) -> None:
+    notebook = _detect_notebook_assets(source_dir)
     app.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=app.parent, prefix=".synth-build-") as scratch:
         scratch_dir = Path(scratch)
@@ -250,9 +355,15 @@ def _build(
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         for resource in RESOURCES:
             shutil.copyfile(source_dir / resource, resources / resource)
+        if notebook is not None:
+            stage_notebook(notebook.plan, resources, _notebook_local_config(app))
 
         print(f"Building {NAME} {info['CFBundleShortVersionString']} locally…", flush=True)
         swift_files = [str(source_dir / name) for name in SWIFT_SOURCES]
+        extra_flags: list[str] = []
+        if notebook is not None:
+            swift_files.extend(str(path) for path in notebook.swift_files)
+            extra_flags.extend(("-D", "SYNTH_NOTEBOOK"))
         build_env = {**os.environ, "CLANG_MODULE_CACHE_PATH": str(module_cache), "TMPDIR": str(build_tmp)}
         subprocess.run(
             [
@@ -270,6 +381,7 @@ def _build(
                 "-parse-as-library",
                 "-target",
                 "arm64-apple-macosx15.0",
+                *extra_flags,
                 *swift_files,
                 "-o",
                 str(macos_dir / NAME),

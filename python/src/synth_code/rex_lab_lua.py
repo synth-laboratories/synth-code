@@ -16,7 +16,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,6 +25,7 @@ from uuid import uuid4
 
 from .limits import LIMITS
 from .omission import clip_chars
+from .rex_environment import Reach, rex_environment
 from .rex_lab import (
     LAB_BRIDGE_ACTIONS,
     REX_LAB_CONTRACT_SCHEMA,
@@ -259,6 +259,7 @@ def build_pane_marker_argv(
         raise RexLabRefused("invalid_label", "layout", "label must be printable")
     return [
         python_bin,
+        "-P",
         "-m",
         "synth_code.rex_lab_lua",
         "--role",
@@ -489,7 +490,7 @@ def generate_rex_lab_lua(
     custom_section = ("\n" + "\n".join(custom_blocks)) if custom_blocks else ""
 
     return (
-        "-- Opt-in Synth Code research-lab bindings for Rex (API revision 24).\n"
+        "-- Opt-in Synth Code research-lab bindings for Rex.\n"
         f"-- Contract schema: {REX_LAB_CONTRACT_SCHEMA}\n"
         f"local LAB_SCHEMA = {schema_lit}\n"
         f"local DEFAULT_RUN_KIND = {kind_lit}\n"
@@ -555,7 +556,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_open",\n'
-        '  title = "Synth Code: Open Run Layout",\n'
+        '  title = "Synth Code: Open run layout",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -566,7 +567,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_follow",\n'
-        '  title = "Synth Code: Follow Active Cursor",\n'
+        '  title = "Synth Code: Follow active trial",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -576,7 +577,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_compare",\n'
-        '  title = "Synth Code: Compare Active vs Pin",\n'
+        '  title = "Synth Code: Compare with pinned",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -587,7 +588,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_pin",\n'
-        '  title = "Synth Code: Pin Active View",\n'
+        '  title = "Synth Code: Pin active trial",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -597,7 +598,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_attention",\n'
-        '  title = "Synth Code: Jump to Waiting Pane",\n'
+        '  title = "Synth Code: Go to waiting pane",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -612,7 +613,7 @@ def generate_rex_lab_lua(
         "\n"
         "rex.action {\n"
         '  name = "synth_code_lab_save_layout",\n'
-        '  title = "Synth Code: Save Run Layout",\n'
+        '  title = "Synth Code: Save run layout",\n'
         '  category = "Synth Code Lab",\n'
         "  run = function(ctx)\n"
         "    require_human(ctx)\n"
@@ -747,11 +748,7 @@ class IsolatedRexHost:
             )
         self.endpoint = endpoint
         self.rex_bin = rex_bin
-        self._env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {"REX_SERVER", "REX_BLOCK", "OSC7577_TOKEN"}
-        }
+        self._env = rex_environment(reach=Reach.NAMED)
         self._capabilities: Any = None
 
     def server_capabilities(self, *, refresh: bool = False):
@@ -804,6 +801,13 @@ class IsolatedRexHost:
             self.json("api", "describe", "block.close", "--json", stage="audit"),
             self.json("api", "call", "block_creator.list", "{}", stage="audit"),
         )
+
+    def methods(self) -> frozenset[str]:
+        """The names this server lists in its own ``help.all``."""
+        listed = self.json("api", "call", "help.all", "{}", stage="audit").get("methods")
+        if not isinstance(listed, list) or not all(isinstance(row, dict) and type(row.get("name")) is str for row in listed):
+            raise RexLabRefused("rex_method_list_invalid", "audit", "Rex did not list its methods")
+        return frozenset(row["name"] for row in listed)
 
     def open_pane(
         self,

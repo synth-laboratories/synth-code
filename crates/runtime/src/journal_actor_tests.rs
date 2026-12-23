@@ -302,6 +302,38 @@ async fn commit_hint_and_reply_follow_fsync_while_wal_readers_make_progress() ->
     Ok(())
 }
 
+/// 07B: the approval is refused, yet its `effect.approval.refused` fact is committed: open
+/// clients hear of it at once, not with the next unrelated commit.
+#[tokio::test]
+async fn a_refused_approval_publishes_the_fact_it_committed() -> Result<()> {
+    let directory = TestDirectory::create()?;
+    let hints = CommitHints::default();
+    let mut wake = hints.subscribe();
+    let (journal, writer_task) = Journal::start(journal::open(&directory.0)?, &directory.0, hints)?;
+    ask(&journal, Command::Start).await?;
+    let mut digests = Vec::new();
+    for (effect, content) in [("narrow", "Taxes are excluded."), ("broader", "Totals revised.")] {
+        let command = serde_json::from_value(serde_json::json!({
+            "op": "propose", "cause": 1, "action": "create", "before": null,
+            "effect": effect, "name": "refused-approval-hint.txt", "content": content,
+        }))?;
+        let proposed = ask(&journal, command).await?;
+        digests.push(proposed["digest"].as_str().context("missing digest")?.to_owned());
+    }
+    wake.borrow_and_update();
+    let approve = serde_json::from_value(serde_json::json!({
+        "op": "approve", "effect": "narrow", "digest": digests[0],
+    }))?;
+    assert!(ask(&journal, approve).await.is_err(), "a replaced proposal was approved");
+    assert!(wake.has_changed()?, "the refusal waits for the next commit");
+    let page = ask(&journal, events()).await?;
+    let last = page["events"].as_array().and_then(|events| events.last()).context("missing events")?;
+    assert_eq!(last["kind"], "effect.approval.refused");
+    drop(journal);
+    writer_task.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn writer_task_stays_in_custody_until_queued_work_commits() -> Result<()> {
     let directory = TestDirectory::create()?;

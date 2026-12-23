@@ -31,6 +31,8 @@ fn queued_core_input_is_delivered_as_the_current_owner_request() -> Result<()> {
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", TEST])
+            // Other tests move this process into folders that they remove afterwards.
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .status()?;
         anyhow::ensure!(status.success(), "owner request routing test failed");
@@ -219,8 +221,8 @@ fn reserve_provider_turn(
         &tx,
         crate::reservation::Details {
             workspace_write: false,
-            model: None,
-            effort: None,
+            model: crate::model_routes::provider(provider).map(|routes| routes.default_model()),
+            effort: crate::effort_policy::ReservedEffort::NOT_OFFERED,
             service_tier: None,
             profile: &profile,
             context_ref: &context_ref,
@@ -415,6 +417,17 @@ mod step_restart;
 mod step_route;
 #[path = "routing_tests/step_steer.rs"]
 mod step_steer;
+#[path = "routing_tests/provider_pause.rs"]
+mod provider_pause;
+#[path = "routing_tests/notice_pause.rs"]
+mod notice_pause;
+#[path = "routing_tests/shared_conversation.rs"]
+mod shared_conversation;
+#[path = "routing_tests/subagent_endings.rs"]
+mod subagent_endings;
+#[cfg(not(feature = "public-edition"))]
+#[path = "routing_tests/subagent_steer.rs"]
+mod subagent_steer;
 #[path = "routing_tests/wakes.rs"]
 mod wakes; // lane:wakes
 #[path = "routing_tests/monitors.rs"]
@@ -424,6 +437,10 @@ mod sidewake; // lane:sidewake
 #[cfg(not(feature = "public-edition"))]
 #[path = "routing_tests/temper_limits.rs"]
 mod temper_limits; // lane:limits
+#[path = "routing_tests/review_limit.rs"]
+mod review_limit; // SUB-684
+#[path = "routing_tests/plugin_revoked_turn.rs"]
+mod plugin_revoked_turn; // SUB-591
 #[path = "routing_tests/glyph.rs"]
 mod glyph; // lane:glyph
 #[path = "routing_tests/memory_read.rs"]

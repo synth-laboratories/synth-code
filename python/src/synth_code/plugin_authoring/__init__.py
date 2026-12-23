@@ -21,6 +21,7 @@ from .models import (
     AuthoringErrorCode,
     AuthoringPhase,
     AuthoringReviewPacket,
+    AuthoringTemplate,
     BriefIntent,
     ClientOrigin,
     ClientPluginView,
@@ -36,18 +37,19 @@ from .models import (
     UndoReceipt,
 )
 from .sandbox_test import (
-    DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH,
-    DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH,
+    MISMATCH_RUNS,
+    PUBLIC_PAIR,
     build_missing_evidence_payload,
     build_synthetic_positive_control_payload,
+    recorded_fixture,
     run_isolated_sandbox_tests,
 )
 
 __all__ = (
     "AUTHORING_SCHEMA_VERSION",
     "CRAFTAX_ACCEPTANCE_PROMPT",
-    "DEFAULT_CRAFTAX_MISMATCH_RUNS_PATH",
-    "DEFAULT_CRAFTAX_PUBLIC_PAIR_PATH",
+    "MISMATCH_RUNS",
+    "PUBLIC_PAIR",
     "ActivationReceipt",
     "ActivePluginState",
     "ApprovalReceipt",
@@ -55,6 +57,7 @@ __all__ = (
     "AuthoringErrorCode",
     "AuthoringPhase",
     "AuthoringReviewPacket",
+    "AuthoringTemplate",
     "BriefIntent",
     "ClientOrigin",
     "ClientPluginView",
@@ -76,6 +79,7 @@ __all__ = (
     "generate_plugin_proposal",
     "parse_conversational_brief",
     "preview_workspace_plugins",
+    "recorded_fixture",
     "run_isolated_sandbox_tests",
     "stage_revision_files",
 )

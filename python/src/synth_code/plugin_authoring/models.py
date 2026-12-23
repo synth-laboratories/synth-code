@@ -50,11 +50,14 @@ class AuthoringErrorCode(StrEnum):
     """Explicit failure taxonomy for conversational plugin authoring and lifecycle."""
 
     INVALID_BRIEF = "invalid_brief"
+    TEMPLATE_UNAVAILABLE = "template_unavailable"
+    PLUGIN_NOT_FOUND = "plugin_not_found"
     STAGING_FAILED = "staging_failed"
     VALIDATION_FAILED = "validation_failed"
     PRIVATE_SDK_FORBIDDEN = "private_sdk_forbidden"
     EXECUTION_NOT_AUTHORIZED = "execution_not_authorized"
     TEST_HARNESS_FAILED = "test_harness_failed"
+    TEST_NOT_RUN = "test_not_run"
     PROPOSAL_NOT_FOUND = "proposal_not_found"
     INVALID_STATE_TRANSITION = "invalid_state_transition"
     DIGEST_MISMATCH = "digest_mismatch"
@@ -92,6 +95,12 @@ class AuthoringError(ValueError):
             "expected": self.expected,
             "actual": self.actual,
         }
+
+
+class AuthoringTemplate(StrEnum):
+    """The plugins authoring can write; `templates.py` says what each needs and writes."""
+
+    CRAFTAX_PAIRED_MONITOR = "craftax_paired_monitor"
 
 
 class AuthoringPhase(StrEnum):
@@ -144,13 +153,21 @@ def _require_hex64(value: object, field_name: str, plugin_id: str = "<unknown>")
     return cleaned
 
 
+def require_plugin_id(plugin_id: str) -> str:
+    if type(plugin_id) is not str or _PLUGIN_ID_RE.fullmatch(plugin_id) is None:
+        raise AuthoringError(
+            AuthoringErrorCode.INVALID_BRIEF, str(plugin_id), "plugin_id must match ^[a-z][a-z0-9_.-]{0,63}$"
+        )
+    return plugin_id
+
+
 @dataclass(frozen=True, slots=True)
 class BriefIntent:
     """Structured intent parsed from a natural-language plugin request."""
 
     prompt: str
     plugin_id: str
-    domain: str
+    template: AuthoringTemplate
     max_seeds: int
     max_steps: int
     confidence_level: float
@@ -163,14 +180,8 @@ class BriefIntent:
     max_compute_usd: float = 0.0
 
     def __post_init__(self) -> None:
-        if type(self.plugin_id) is not str or _PLUGIN_ID_RE.fullmatch(self.plugin_id) is None:
-            raise AuthoringError(
-                AuthoringErrorCode.INVALID_BRIEF,
-                str(self.plugin_id),
-                "plugin_id must match ^[a-z][a-z0-9_.-]{0,63}$",
-            )
+        require_plugin_id(self.plugin_id)
         object.__setattr__(self, "prompt", _require_nonempty(self.prompt, "prompt", self.plugin_id))
-        object.__setattr__(self, "domain", _require_nonempty(self.domain, "domain", self.plugin_id))
         if type(self.max_seeds) is not int or not (1 <= self.max_seeds <= 100_000):
             raise AuthoringError(
                 AuthoringErrorCode.INVALID_BRIEF,
@@ -218,7 +229,7 @@ class BriefIntent:
         return {
             "prompt": self.prompt,
             "plugin_id": self.plugin_id,
-            "domain": self.domain,
+            "template": self.template.value,
             "max_seeds": self.max_seeds,
             "max_steps": self.max_steps,
             "confidence_level": self.confidence_level,

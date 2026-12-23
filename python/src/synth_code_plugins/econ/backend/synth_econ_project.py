@@ -7,18 +7,30 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
 from fcntl import LOCK_EX, flock
 from pathlib import Path
 
-__all__ = ["STAGES", "EconError", "Project", "Role", "digest", "encode", "private_write"]
+__all__ = [
+    "RETIRED_VERIFIERS",
+    "STAGES",
+    "EconError",
+    "Project",
+    "Role",
+    "digest",
+    "encode",
+    "private_write",
+]
 
 SCHEMA = "synth.econ.project.v1"
 MAX_ARTIFACT = 16 * 1024 * 1024
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 SHA = re.compile(r"[a-f0-9]{64}", re.ASCII)
+# Compared proof text without running Lean. Its receipts establish nothing.
+RETIRED_VERIFIERS = frozenset({"sandboxed-comparator"})
 STAGES = ("Setting", "Problem description", "Cruxes", "Solution sketch", "Solution details")
 
 # File roles are independent of filenames supplied by the operator.
@@ -131,12 +143,26 @@ class Project:
         self.blobs = self.root / "blobs"
 
     @classmethod
-    def create(cls, root: Path, key: str, question: str, author: str) -> Project:
+    def create(
+        cls,
+        root: Path,
+        key: str,
+        question: str,
+        author: str,
+        *,
+        origin: Mapping[str, str] | None = None,
+    ) -> Project:
+        """``origin`` names the public package an investigation started from."""
         _identity(key, "project ID")
         _identity(author, "author ID")
         _text(question, "Question", 512)
         project = cls(root)
-        project.root.mkdir(mode=0o700)
+        try:
+            project.root.mkdir(mode=0o700)
+        except FileExistsError as error:
+            raise EconError(f"{project.root} is there already. Name a new folder") from error
+        except FileNotFoundError as error:
+            raise EconError(f"The folder {project.root.parent} is missing. Create it first") from error
         project.blobs.mkdir(mode=0o700)
         private_write(
             project.statefile,
@@ -154,12 +180,15 @@ class Project:
                     "objections": [],
                     "lessons": [],
                     "timed_credit": None,
+                    **({"origin": dict(origin)} if origin is not None else {}),
                 }
             ),
         )
         return project
 
     def read(self) -> dict:
+        if not self.statefile.exists():
+            raise EconError(f"No Econ project in {self.root}. Start one with synth-econ bring")
         state = json.loads(_bounded_file(self.statefile))
         if state.get("schema") != SCHEMA:
             raise EconError("Unsupported private project schema")
@@ -172,7 +201,7 @@ class Project:
             flock(lock, LOCK_EX)
             state = self.read()
             if expected is not None and state["revision"] != expected:
-                raise EconError("Project changed. Refresh and review the current revision")
+                raise EconError(f"The project changed: it is at revision {state['revision']}, not {expected}. Read it again: synth-econ resume")
             yield state
             state["revision"] += 1
             updated = encode(state)
@@ -263,6 +292,8 @@ class Project:
         if gate == "publication" and any("resolution" not in item for item in state["objections"]):
             return None
         latest = next((item for item in reversed(state["receipts"]) if item["gate"] == gate), None)
+        if latest is not None and latest["actor"] in RETIRED_VERIFIERS:
+            return None
         if latest is None or latest["basis"] != cls._basis(
             state, gate, isolated=latest.get("isolated", False)
         ):

@@ -189,3 +189,22 @@ fn core_job_failure_with_manager_armed_leaves_core_to_the_manager() -> Result<()
     assert!(queued_core(&db)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_manager_request_whose_turn_met_a_pause_is_read_again_after_the_resume() -> Result<()> {
+    if reran_with_provider("a_manager_request_whose_turn_met_a_pause_is_read_again_after_the_resume")? {
+        return Ok(());
+    }
+    let mut db = managed()?;
+    finish_core_turn(&mut db)?;
+    let message = manager_queue(&mut db, "The regional DAG job failed with exit 3; repair or ask the owner.")?;
+    let (first, _) = claim(&mut db)?.context("Core's turn for the Manager request")?;
+    assert!(consumed(&db, message)?.is_some());
+    super::provider_pause::fail(&mut db, &first, crate::fault::FaultCode::Quota)?;
+    assert_eq!(consumed(&db, message)?, None, "nobody has answered the request");
+    super::provider_pause::resume(&mut db)?;
+    let (second, role) = claim(&mut db)?.context("the request was lost")?;
+    assert_eq!(role, "core");
+    assert!(second != first && consumed(&db, message)?.is_some(), "{second}");
+    Ok(())
+}

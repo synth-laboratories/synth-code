@@ -10,9 +10,11 @@ from http.client import IncompleteRead
 from time import monotonic
 
 from .limits import LIMITS
+from .provider_problem import ProviderProblem
 
 __all__ = [
     "PROGRESS_DELTAS",
+    "IncompleteResponse",
     "ResponseCursor",
     "ShoalError",
     "StreamInterrupted",
@@ -40,8 +42,11 @@ class ShoalError(RuntimeError):
         status: int | None = None,
         stage: str | None = None,
         retry_after: float | None = None,
+        detail: str | None = None,
     ):
         self.code = code
+        # The provider's own sentence, for refusals whose code is not one we know.
+        self.detail = detail
         self.status = status
         # The refusing service's stage when its body names one (Gateway `call_admission`).
         self.stage = stage
@@ -54,6 +59,19 @@ class ShoalError(RuntimeError):
             if status is not None
             else f"Shoal failed: {code}"
         )
+
+
+class IncompleteResponse(ShoalError):
+    """The service ended its answer early and settled it: RESPONSE has its usage and its charge."""
+
+    REASONS = frozenset({"max_output_tokens", "content_filter"})
+
+    def __init__(self, response: object):
+        self.response = response if isinstance(response, dict) else {}
+        details = self.response.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, dict) else None
+        self.reason: str | None = reason if reason in self.REASONS else None
+        super().__init__("incomplete_response", detail=self.reason)
 
 
 class ResponseProgressTimeout(TimeoutError):
@@ -117,6 +135,23 @@ class ResponseCursor:
         self.sequence = sequence
 
 
+# Shorter text is a test's placeholder, and replacing it would damage ordinary words.
+_CREDENTIAL_CHARS_MIN = 8
+
+
+def without_credential(data: bytes, credential: str | None) -> bytes:
+    """An error's DATA without the credential of its request; None is a request that carried none.
+
+    An error can quote the request it refuses, and its words go into the journal. This runs on
+    the bytes received, because a later cut of a long sentence could leave part of the credential.
+    """
+    if credential is None or len(credential) < _CREDENTIAL_CHARS_MIN:
+        return data
+    for form in {credential, json.dumps(credential)[1:-1]}:
+        data = data.replace(form.encode(), b"[credential]")
+    return data
+
+
 def _readline(response, line_bytes: int) -> bytes:
     try:
         return response.readline(line_bytes)
@@ -135,6 +170,7 @@ def response_body(
     response_id=None,
     expected_model=None,
     cursor=None,
+    credential: str | None = None,
 ):
     if response.headers.get_content_type() != "text/event-stream":
         if cursor is not None and cursor.resuming:
@@ -142,7 +178,7 @@ def response_body(
         body = response.read(line_bytes + 1)
         if len(body) > line_bytes:
             raise ValueError("Response exceeded byte limit")
-        return json.loads(body)
+        return json.loads(without_credential(body, credential))
     size = cursor.bytes_read if cursor is not None else 0
     event_size = 0
     pieces = []
@@ -187,7 +223,7 @@ def response_body(
         elif kind == "response.completed":
             return event["response"]
         elif kind == "response.incomplete":
-            raise ShoalError("incomplete_response")
+            raise IncompleteResponse(envelope)
         elif (
             kind == "response.failed"
             and isinstance(envelope, dict)
@@ -195,10 +231,15 @@ def response_body(
         ):
             raise ShoalError("shoal_response_cancelled")
         elif kind in ("error", "response.failed"):
-            code = event.get("code") or (
-                event.get("response", {}).get("error") or {}
-            ).get("code")
-            raise ShoalError(code if isinstance(code, str) else "untyped_stream_error")
+            event = json.loads(without_credential(b"\n".join(pieces), credential))
+            problem = (
+                ProviderProblem.from_error_event(event)
+                if kind == "error"
+                else ProviderProblem.from_failed_response(event.get("response"))
+            )
+            raise ShoalError(
+                problem.code or "untyped_stream_error", status=problem.status, detail=problem.message
+            )
         return None
 
     while line := _readline(response, line_bytes + 1):

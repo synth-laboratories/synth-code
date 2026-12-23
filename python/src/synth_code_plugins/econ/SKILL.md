@@ -2,6 +2,7 @@
 name: econ
 description: Optional first-party Econ pack for mathematical economics research, exact-target Lean proof verification, local MathML review, Rune 5-stage tutoring, and publication gating.
 audience: operator
+offer: synth-econ; a question or a proof in mathematical economics
 ---
 
 The Econ pack (`synth_code_plugins/econ/`) is an optional, explicitly activated
@@ -59,9 +60,3 @@ Compilation, approved-target replay, model correspondence, reader understanding,
 original timed scoring, and human release approval have distinct evidence. Use
 the current revision in each write. Preserve the exact inputs of previous
 decisions.
-
-## Surface Orchestration (`panels.lua`)
-`panels.lua` defines portable cross-host scenes (`econ.research`,
-`econ.proof_review`, `econ.learn_publish`), SEP-3415 `mcp:econ/lean.compiled`
-handling (strictly setting `compiled_only`), and `econ.target_changed`
-downstream invalidation without ever promoting privileged trust states.

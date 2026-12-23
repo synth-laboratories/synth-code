@@ -78,7 +78,12 @@ fn prompt(tx: &Transaction<'_>, run: &str, b: &Binding, event: &Milestone) -> Re
     text.push_str(&serde_json::to_string(&context)?);
     ensure!(
         text.len() <= engine_core::input_queue::INLINE_BYTES_MAX,
-        "advisor_brief_too_large"
+        Code::AdvisorBriefTooLarge.limit(
+            None,
+            "brief_bytes",
+            engine_core::input_queue::INLINE_BYTES_MAX as u64,
+            text.len() as u64
+        )
     );
     Ok(text)
 }
@@ -104,11 +109,11 @@ pub(super) fn ingest_with_prior(
     let b = &a.binding;
     ensure!(
         event.thread == b.thread && event.origin == b.host,
-        "advisor_foreign_event"
+        Code::AdvisorForeignEvent.required(Some(run), "thread_and_host_match")
     );
     ensure!(
         b.checkpoints.contains(&event.kind),
-        "advisor_checkpoint_disabled"
+        Code::AdvisorCheckpointDisabled.required(Some(run), "checkpoint_agreed")
     );
     ensure!(
         field(&event.event_id)
@@ -121,7 +126,7 @@ pub(super) fn ingest_with_prior(
             && event.position >= 0
             && event.turn.as_deref().is_none_or(field)
             && (event.kind == Kind::Kickoff || event.turn.is_some()),
-        "advisor_incomplete_event"
+        Code::AdvisorIncompleteEvent.required(Some(run), "event_fields_valid")
     );
     evidence::manifest(&b.roots, &event.files, event.file_count, &event.tree_sha256)?;
     let raw = serde_json::to_string(event)?;
@@ -133,13 +138,16 @@ pub(super) fn ingest_with_prior(
         )
         .optional()?;
     if let Some((old, seq, turn, outcome)) = prior {
-        ensure!(old == raw, "advisor_event_conflict");
+        ensure!(old == raw, Code::AdvisorEventConflict.required(Some(run), "repeated_event_equal"));
         return Ok(
             json!({"seq":seq,"turn":turn,"outcome":outcome,"replayed":true,"state":"duplicate",
                 "event_id":event.event_id,"position":event.position,"stale":event.position!=a.position || outcome=="suspended"}),
         );
     }
-    ensure!(event.position > a.position, "advisor_stale_event");
+    ensure!(
+        event.position > a.position,
+        Code::AdvisorStaleEvent.signed(Some(run), "position_after_last", a.position, event.position)
+    );
     if let Some(history) = history {
         history.validate()?;
     }

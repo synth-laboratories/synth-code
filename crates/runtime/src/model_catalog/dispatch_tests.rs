@@ -2,9 +2,10 @@ use super::*;
 use crate::model_catalog::{
     CatalogScope, CommercialMetadata, DispatchAuthorization, EffortSupport, FeatureSupport,
     InterleavedReasoningSupport, ModalitySupport, ModelIdentity, ModelLimits, PickerVisibility,
-    ServiceTierSupport,
+    RouteRuntimeAffordances, ServiceTierSupport,
 };
 use crate::profiles;
+use anyhow::Context as _;
 
 struct TestDb {
     dir: std::path::PathBuf,
@@ -271,7 +272,7 @@ fn core_withdrawal_refuses_settings_for_the_exact_model() -> Result<()> {
     let mut t = setup_db("core-withdrawal-settings")?;
     let provider = Provider::ChatGptSubscription;
     let provider_id = provider.id();
-    let withdrawn = models::CHATGPT_SUBSCRIPTION_DEFAULT_MODEL;
+    let withdrawn = crate::model_routes::provider("chatgpt-subscription").context("routes")?.default_model();
     let alternative = "gpt-6.3-astra";
     let select_withdrawn = select_req(provider_id, withdrawn, None, Some(ServiceTier::Standard));
     let select_alternative = select_req(provider_id, alternative, None, Some(ServiceTier::Standard));
@@ -358,6 +359,7 @@ fn same_key_entitlement_replacement_invalidates_the_catalog_revision() -> Result
         include_unavailable: true,
         cursor: None,
         limit: 20,
+        refresh: false,
     };
     let inspect_request = ModelInspectRequest {
         schema_version: MODEL_CATALOG_SCHEMA_VERSION.to_owned(),
@@ -366,6 +368,8 @@ fn same_key_entitlement_replacement_invalidates_the_catalog_revision() -> Result
         model_id: model.to_owned(),
     };
     register_dynamic_entries(&mut t.db, &t.run, &[entry(true)])?;
+    // Only a list the provider just confirmed says a model may be used.
+    crate::model_lists::confirm(&t.run, provider, true);
     let before = catalog_list(&t.db, &t.run, &list_request)?;
     let before_inspect = catalog_inspect(&t.db, &t.run, &inspect_request)?;
     assert_eq!(before.revision, before_inspect.revision);
@@ -401,65 +405,42 @@ fn same_key_entitlement_replacement_invalidates_the_catalog_revision() -> Result
 }
 
 #[test]
-fn selection_apply_timing_and_persistent_mode_validation() -> Result<()> {
-    let mut t = setup_db("timing-persistent")?;
+fn persistent_mode_is_refused_with_the_reason_for_each_route() -> Result<()> {
+    for (model, code) in [
+        ("gpt-6.3-astra", "persistent_reasoning_unverified_route"),
+        ("gpt-6.2-sol", "persistent_reasoning_unsupported"),
+    ] {
+        let refused = admit_execution_mode("run", "chatgpt-subscription", model, ExecutionMode::Persistent);
+        let error = refused.err().context("refusal")?.to_string();
+        assert!(error.contains(code), "{model}: {error}");
+    }
+    admit_execution_mode("run", "chatgpt-subscription", "gpt-6.3-astra", ExecutionMode::Standard)
+}
 
-    // Active thread + cache-preserving route (gpt-6.3-astra) => Immediate.
-    let astra = catalog_select_with_options(
-        &mut t.db,
-        &t.run,
-        &select_req("chatgpt-subscription", "gpt-6.3-astra", Some(ReasoningEffort::High), None),
-        CatalogSelectOptions {
-            execution_mode: ExecutionMode::Standard,
-            active_thread_override: Some(true),
-        },
-    )?;
-    assert_eq!(astra.applied, SelectionApplyTiming::Immediate);
-
-    // Active thread + unknown cache-preserving support (gpt-5.4) => AfterCompaction.
-    let deferred = catalog_select_with_options(
-        &mut t.db,
-        &t.run,
-        &select_req("chatgpt-subscription", "gpt-5.4", Some(ReasoningEffort::Low), None),
-        CatalogSelectOptions {
-            execution_mode: ExecutionMode::Standard,
-            active_thread_override: Some(true),
-        },
-    )?;
-    assert_eq!(deferred.applied, SelectionApplyTiming::AfterCompaction);
-
-    // Persistent mode succeeds on gpt-6.3-astra with effort=None.
-    let persistent_ok = catalog_select_with_options(
-        &mut t.db,
-        &t.run,
-        &select_req("chatgpt-subscription", "gpt-6.3-astra", None, None),
-        CatalogSelectOptions {
-            execution_mode: ExecutionMode::Persistent,
-            active_thread_override: Some(false),
-        },
-    )?;
-    assert_eq!(persistent_ok.model_id, "gpt-6.3-astra");
-
-    // Persistent mode rejects fixed effort on gpt-6.3-astra and rejects ineligible models.
-    assert!(catalog_select_with_options(
-        &mut t.db,
-        &t.run,
-        &select_req("chatgpt-subscription", "gpt-6.3-astra", Some(ReasoningEffort::High), None),
-        CatalogSelectOptions {
-            execution_mode: ExecutionMode::Persistent,
-            active_thread_override: Some(false),
-        },
-    )
-    .is_err());
-    assert!(catalog_select_with_options(
-        &mut t.db,
-        &t.run,
-        &select_req("chatgpt-subscription", "gpt-6.2-sol", None, None),
-        CatalogSelectOptions {
-            execution_mode: ExecutionMode::Persistent,
-            active_thread_override: Some(false),
-        },
-    )
-    .is_err());
+#[test]
+fn image_input_names_each_way_a_picture_does_not_reach_the_model() -> Result<()> {
+    let mut t = setup_db("image-input")?;
+    let of = |t: &TestDb, provider: &str, model: &str| image_input(&t.db, &t.run, provider, model);
+    assert_eq!(of(&t, "chatgpt-subscription", "gpt-6.2-sol")?, ImageInput::Accepted);
+    // The model reads images; Shoal does not carry them.
+    assert_eq!(of(&t, "inkling-2-mini", "ember-1.1")?, ImageInput::ProviderTextOnly);
+    assert_eq!(of(&t, "chatgpt-subscription", "gpt-unlisted")?, ImageInput::ModelUnlisted);
+    assert!(of(&t, "unknown-provider", "gpt-6.2-sol").is_err());
+    for (inputs, expected) in [
+        (Some(vec![Modality::Text]), ImageInput::ModelTextOnly),
+        (None, ImageInput::ModelInputsUnreported),
+    ] {
+        let mut record = dynamic_record(
+            "chatgpt-subscription",
+            "gpt-6.2-sol",
+            true,
+            vec![ServiceTier::Standard],
+            vec![ReasoningEffort::Medium],
+            RouteRuntimeAffordances::default(),
+        );
+        record.entry.modalities.inputs = inputs;
+        register_dynamic_entries(&mut t.db, &t.run, &[record])?;
+        assert_eq!(of(&t, "chatgpt-subscription", "gpt-6.2-sol")?, expected);
+    }
     Ok(())
 }

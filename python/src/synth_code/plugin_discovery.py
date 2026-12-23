@@ -31,19 +31,38 @@ from synth_code_plugins._sdk.release_gate import gate_manifest
 
 from . import downloaded_extensions, downloaded_packs
 from .plugin_config import (
-    ConfigDiagnostic, ConfigLayer, ResolvedConfig, load_plugin_config_file, resolve_layered_config,
+    ConfigDiagnostic,
+    ConfigLayer,
+    ResolvedConfig,
+    load_plugin_config_file,
+    resolve_layered_config,
 )
 from .plugin_registry_types import (
-    ActivationPreference, CapabilityDescriptor, CapabilityKind, DependencyKind, EditionScope,
-    EffectiveScope, EligibilityState, ModelDiscoveryCapability, PackageIdentity, PackagingKind,
-    PluginActivityEvent, PluginDependency, PluginError, PluginOrigin, PluginRecord,
-    PluginRegistryError, ReadinessState, RegistryContext, RuntimeActivityState,
+    ActivationPreference,
+    CapabilityDescriptor,
+    CapabilityKind,
+    DependencyKind,
+    EditionScope,
+    EffectiveScope,
+    EligibilityState,
+    ModelDiscoveryCapability,
+    PackageIdentity,
+    PackagingKind,
+    PluginActivityEvent,
+    PluginDependency,
+    PluginError,
+    PluginOrigin,
+    PluginRecord,
+    PluginRegistryError,
+    ReadinessState,
+    RegistryContext,
+    RuntimeActivityState,
 )
 from .side_agents_preference import default_preference_state_dir
 
 __all__ = [
     "LayerConfigBundle", "apply_config_gate", "capabilities_from_manifest", "companion_records",
-    "discover_downloaded_packs", "discover_local_plugins", "discover_mcp_servers",
+    "discover_downloaded_packs", "discover_mcp_servers",
     "extract_activity", "hash_directory_metadata", "load_checkout_manifest", "load_layer_configs",
     "plugins_root", "provider_capabilities_for", "resolve_pack_config",
 ]
@@ -66,7 +85,8 @@ def plugins_root() -> Path:
 
 
 def read_regular_text(path: Path, *, max_bytes: int = _LOCAL_MANIFEST_MAX_BYTES) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # Without O_NONBLOCK, opening a named pipe waits for a writer.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except OSError as error:
@@ -370,10 +390,11 @@ def extract_activity(
                     committed_setting = effect
                     if pending_effect == effect:
                         pending_effect = None
-        elif kind in ("effect.denied", "effect.superseded", "effect.refused") or (
+        elif kind in ("effect.denied", "effect.deferred", "effect.superseded", "effect.refused") or (
             kind == "effect.reconciled" and payload.get("result") == "refused"
         ):
-            phase = "refused" if "refused" in kind else "replaced" if kind == "effect.superseded" else "denied"
+            settled = {"effect.superseded": "replaced", "effect.deferred": "later", "effect.denied": "denied"}
+            phase = settled.get(kind, "refused")
             if effect:
                 terminal_effects.add(effect)
                 if pending_effect == effect:
@@ -428,129 +449,6 @@ def committed_setting_for(
         return None, {}, pending_id
     previous = plugin_commands._setting(context.client, pack_id, committed[-1])
     return previous, json.loads(previous["content"]), pending_id
-
-
-def discover_local_plugins(
-    context: RegistryContext,
-    root: Path,
-    origin: PluginOrigin,
-    rows: Sequence[Mapping[str, Any]],
-    layer_maps: LayerConfigBundle,
-) -> list[PluginRecord]:
-    """Discover local project/user plugins strictly from metadata files (NEVER imports `.py`)."""
-    if not root.is_dir() or root.is_symlink():
-        return []
-    user_map, project_map, session_map, global_diags, config_files = layer_maps
-    default_scope = EffectiveScope.PROJECT if origin is PluginOrigin.PROJECT else EffectiveScope.USER
-    records: list[PluginRecord] = []
-
-    for child in sorted(root.iterdir()):
-        if child.is_symlink() or not child.is_dir():
-            continue
-        manifest_path = child / "plugin.toml"
-        if not manifest_path.exists() and not manifest_path.is_symlink():
-            continue
-
-        manifest: Manifest | None = None
-        revision: str | None = None
-        last_error: PluginError | None = None
-        refusal_reason: str | None = None
-        pack_id = child.name
-        try:
-            manifest = load_manifest(read_regular_text(manifest_path))
-            pack_id = manifest.id
-            revision = hash_directory_metadata(child)
-        except (ContractError, PluginRegistryError) as error:
-            code = error.refusal.code.value if isinstance(error, ContractError) else error.code
-            last_error = PluginError(code, "discover", "manifest_invalid", str(error))
-            refusal_reason = code
-
-        caps, deps = capabilities_from_manifest(pack_id, manifest, plugin_dir=child) if manifest else ((), ())
-        views_dir = child / "views"
-        if views_dir.is_dir() and not views_dir.is_symlink():
-            extra = [
-                CapabilityDescriptor(
-                    id=f"{pack_id}:view:{vt.stem}",
-                    kind=CapabilityKind.VIEW,
-                    package_id=pack_id,
-                    version=manifest.version if manifest else "0.0.0",
-                )
-                for vt in sorted(views_dir.glob("*.toml"))
-                if not vt.is_symlink() and vt.is_file()
-            ]
-            caps = (*caps, *extra)
-
-        declared_activation = manifest.activation if manifest else Activation.EXPLICIT
-        previous, setting, pending_id = committed_setting_for(context, pack_id, rows)
-        enabled = False
-        ready = False
-        eligibility = EligibilityState.ELIGIBLE if manifest is not None else EligibilityState.UNVERIFIED
-        readiness = ReadinessState.DISABLED if manifest is not None else ReadinessState.REFUSED
-        activation_pref = ActivationPreference.DISABLED
-
-        if manifest is not None and setting.get("enabled") is True:
-            if setting == {"pack": pack_id, "enabled": True, "digest": revision}:
-                enabled, ready = True, True
-                activation_pref = ActivationPreference.ENABLED
-                readiness = ReadinessState.READY
-            else:
-                activation_pref = ActivationPreference.APPROVAL_REQUIRED
-                readiness = ReadinessState.AWAITING_APPROVAL
-                refusal_reason = "approval_required"
-        elif pending_id and manifest is not None:
-            activation_pref = ActivationPreference.APPROVAL_REQUIRED
-            readiness = ReadinessState.AWAITING_APPROVAL
-
-        effective_session = dict(session_map.get(pack_id, {}))
-        if previous is not None and "enabled" not in effective_session and isinstance(setting.get("enabled"), bool):
-            effective_session["enabled"] = setting["enabled"]
-
-        effective_config = resolve_pack_config(
-            pack_id,
-            built_in_enabled=False,
-            default_scope=default_scope,
-            manifest=manifest,
-            declared_activation=declared_activation,
-            user_cfg=user_map.get(pack_id),
-            project_cfg=project_map.get(pack_id),
-            session_cfg=effective_session or None,
-            extra_diags=[d for d in global_diags if d.key in (None, pack_id)],
-            config_files=config_files,
-        )
-        enabled, ready, readiness, refusal_reason, last_error = apply_config_gate(
-            effective_config=effective_config,
-            enabled=enabled,
-            ready=ready,
-            readiness=readiness,
-            refusal_reason=refusal_reason,
-            last_error=last_error,
-            declared_activation=declared_activation,
-        )
-
-        _, active_sources, activity_err, committed_eff, _ = extract_activity(rows, pack_id, limit=16)
-        if last_error is None and activity_err is not None:
-            last_error = activity_err
-        runtime_activity = (
-            RuntimeActivityState.ACTIVE
-            if enabled and active_sources
-            else (RuntimeActivityState.IDLE if enabled else RuntimeActivityState.INACTIVE)
-        )
-
-        records.append(
-            PluginRecord(
-                identity=PackageIdentity(pack_id, manifest.version if manifest else "0.0.0", revision, origin, PackagingKind.LOCAL_PLUGIN, EditionScope.PUBLIC, False),
-                effective_scope=EffectiveScope(effective_config.values.get("scope", default_scope.value)),
-                capabilities=caps, provider_capabilities=(), dependencies=deps,
-                declared_activation=declared_activation, activation_preference=activation_pref,
-                eligibility=eligibility, readiness=readiness, runtime_activity=runtime_activity,
-                enabled=enabled, ready=ready, present=manifest is not None, can_disable=True,
-                permissions=tuple(sorted(p.value for p in manifest.permissions)) if manifest else (),
-                roles=("owner",), refusal_reason=refusal_reason, last_error=last_error,
-                effective_config=effective_config,
-                owner_metadata=MappingProxyType({"manifest_path": str(manifest_path), "committed_effect_id": committed_eff, "pending_effect_id": pending_id}),
-            )
-        )
-    return records
 
 
 def discover_downloaded_packs(context: RegistryContext, layer_maps: LayerConfigBundle) -> list[PluginRecord]:

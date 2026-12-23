@@ -49,12 +49,19 @@ NIGHTLY = re.compile(STABLE.pattern + r"\.dev([0-9]{8})[0-9]{2}")
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
 NATIVE_PREFIX = "synth_code/native/"
+# The installer refuses a wheel that does not list its dependencies with their checksums.
+DEPENDENCY_LOCK = "synth_code/requirements.lock"
 # Wheel platform tag -> the native platform `package.py` binds into native/manifest.json.
 # A release ships exactly this set, all built from one export of one source commit.
 RELEASE_PLATFORMS = {
     "macosx_15_0_arm64": "macosx_15_0_arm64",
     "manylinux_2_39_x86_64": "manylinux_2_39_x86_64",
 }
+# The macOS wheel alone carries the Lua host of the app's notebook and the record of its bytes.
+# `scripts/package.py` compiles it there; the export holds its source, `crates/lua-host`.
+APP_PLATFORM = "macosx_15_0_arm64"
+APP_LUA_HOST = "synth_code/desktop_src/synth-lua"
+APP_LUA_RECORD = "synth_code/desktop_src/synth-lua.json"
 # The public repository's project file (the export layout; `scripts/package.py` derives the
 # same path from EXPORT_PROJECT_ROOT, and tests pin the two equal). Kept here, not imported:
 # the source stage must not depend on `package.py` (which imports synth_code) being importable.
@@ -116,7 +123,9 @@ class PublishRefusal(StrEnum):
     RUNTIME_NOT_EXECUTABLE = "publish_runtime_not_executable"
     WHEEL_IDENTITY_MISMATCH = "publish_wheel_identity_mismatch"
     WHEEL_TAG_MISMATCH = "publish_wheel_tag_mismatch"
+    DEPENDENCY_LOCK_INCOMPLETE = "publish_dependency_lock_incomplete"
     WHEELS_PYTHON_DIFFER = "publish_wheels_python_differ"
+    APP_LUA_HOST_UNBOUND = "publish_app_lua_host_unbound"
     EXPORT_HELPER_UNAVAILABLE = "publish_export_helper_unavailable"
     WHEEL_NOT_FROM_EXPORT = "publish_wheel_not_from_export"
     REGISTRY_MISMATCH = "publish_registry_mismatch"
@@ -383,6 +392,23 @@ def python_files(entries: dict[str, tuple[bytes, int]], platform: str, *, versio
     return files
 
 
+def without_app_lua_host(files: dict[str, bytes], platform: str) -> dict[str, bytes]:
+    """The files that every platform shares. The macOS wheel's Lua host must match the record beside it."""
+    if platform != APP_PLATFORM:
+        return files
+    host, record = files.get(APP_LUA_HOST), files.get(APP_LUA_RECORD)
+    bound = host is not None and record is not None
+    if bound:
+        try:
+            bound = json.loads(record)["sha256"] == sha(host)
+        except (ValueError, KeyError, TypeError):
+            bound = False
+    refuse_unless(
+        bound, PublishRefusal.APP_LUA_HOST_UNBOUND, f"wheel:{platform}", f"{APP_LUA_RECORD} does not name {APP_LUA_HOST}",
+    )
+    return {name: data for name, data in files.items() if name not in (APP_LUA_HOST, APP_LUA_RECORD)}
+
+
 def verify_wheel(assets: Path, entry: WheelEntry, *, version: str) -> dict[str, tuple[bytes, int]]:
     stage = f"wheel:{entry.platform}"
     wheel = assets / entry.filename
@@ -459,6 +485,15 @@ def verify_wheel(assets: Path, entry: WheelEntry, *, version: str) -> dict[str, 
         stage,
         f"{metadata['Name']} {metadata['Version']}",
     )
+    locked = set(re.findall(r"^([a-z0-9-]+)==[^\s;]+(?: ;.*)? \\$", member(DEPENDENCY_LOCK).decode(), re.MULTILINE))
+    needed = {
+        re.split(r"[^A-Za-z0-9._-]", item, maxsplit=1)[0].lower().replace("_", "-").replace(".", "-")
+        for item in metadata.get_all("Requires-Dist", []) if "extra ==" not in item
+    }
+    refuse_unless(
+        needed <= locked, PublishRefusal.DEPENDENCY_LOCK_INCOMPLETE, stage,
+        f"{DEPENDENCY_LOCK} lacks {', '.join(sorted(needed - locked))}",
+    )
     fields = BytesParser().parsebytes(member(f"{metadata_path}/WHEEL"))
     refuse_unless(
         fields.get_all("Tag") == [f"py3-none-{entry.platform}"] and fields["Root-Is-Purelib"] == "false",
@@ -506,7 +541,9 @@ def verify_assets(
         f"present {present}",
     )
     contents = {
-        w.platform: python_files(verify_wheel(assets, w, version=version), w.platform, version=version)
+        w.platform: without_app_lua_host(
+            python_files(verify_wheel(assets, w, version=version), w.platform, version=version), w.platform
+        )
         for w in wheels
     }
     source_contents = {

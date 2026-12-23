@@ -28,9 +28,12 @@ from enum import Enum, StrEnum, auto
 from pathlib import Path
 from uuid import uuid4
 
+from .block_keys import SCRIPT_STROKES
 from .cells import fit_cells, graphemes, render_char, sanitize_text, wrap_cells
-from .history_wire import input_text
+from .fault_words import failed_line
+from .history_wire import input_text, shown_input, written_parts
 from .image_preview import draft_image_span
+from .labels import code_label
 from .limits import LIMITS
 from .notify import notify_mode
 from .paste_blob import (
@@ -142,6 +145,7 @@ class InputEventKind(StrEnum):
     ESC = "esc"  # a bare Escape press; never a detach
     DETACH = "detach"  # Ctrl+D only
     INTERRUPT = "interrupt"  # Ctrl+C
+    CHORD = "chord"  # stroke: the character pressed with Alt, only while `script_keys` is on
     PASTE_MODE = "paste_mode"  # stroke 1 starts a bracketed paste, 0 ends it
     PASTE_TEXT = "paste_text"  # stroke: one pasted character
     PASTE_CANCEL = "paste_cancel"  # an unterminated paste went idle
@@ -257,6 +261,7 @@ class InputDecoder:
     esc_deadline: float = 0.0
     paste_cr: bool = False
     paste_deadline: float = 0.0
+    script_keys: bool = False  # a focused block receives Alt chords; elsewhere Alt+H is Escape, then H
 
     def timeout_ms(self, now: float) -> int | None:
         if self.in_paste or self.draining:
@@ -375,7 +380,7 @@ class InputDecoder:
                 return [(InputEventKind.ESC, 0)] * bare_esc + self.feed(stroke, now)
             if self.esc_buf == "\x1b":
                 return self._after_esc(stroke, now)
-            if self.esc_buf.startswith("\x1b["):
+            if self.esc_buf.startswith(("\x1b[", "\x1b]")):
                 return self._csi(stroke, now)
             if self.esc_buf == "\x1bO":
                 seq = self.esc_buf + stroke
@@ -396,7 +401,7 @@ class InputDecoder:
 
     def _after_esc(self, stroke: str, now: float) -> list[InputEvent]:
         """The stroke after a lone ESC: a sequence introducer, an Alt chord, or a new key."""
-        if stroke in ("[", "O"):
+        if stroke in ("[", "O", "]"):
             self.esc_buf = "\x1b" + stroke
             self.esc_deadline = now + 1.0
             return []
@@ -405,13 +410,17 @@ class InputDecoder:
             self.esc_deadline = now + 0.14
             return [(InputEventKind.ESC, 0)]
         self.esc_buf = ""
-        alt = _ALT_CHORDS.get(stroke)
-        if alt is not None:
-            return [(InputEventKind.EDIT, alt)]
+        if stroke in _ALT_CHORDS:
+            return [(InputEventKind.EDIT, _ALT_CHORDS[stroke])]
+        if self.script_keys and stroke in SCRIPT_STROKES:
+            return [(InputEventKind.CHORD, stroke)]
         return [(InputEventKind.ESC, 0), *self.feed(stroke, now)]
 
     def _csi(self, stroke: str, now: float) -> list[InputEvent]:
         code = ord(stroke)
+        if self.esc_buf.startswith("\x1b]"):  # a late answer from the terminal, never keys
+            self.esc_buf = "" if stroke in "\x07\\" or len(self.esc_buf) > 64 else self.esc_buf + stroke
+            return []
         if stroke == "\x1b":
             self.esc_buf = "\x1b"
             self.esc_deadline = now + 0.14
@@ -433,12 +442,9 @@ class InputDecoder:
                 return [(direction, int(wheel[2]) - 1)]
             if (modified := _modified_key(seq)) is not None:
                 return [modified]
-            mapped = _SPLIT_KEYS.get(seq)
-            if isinstance(mapped, str):
-                return [(InputEventKind.EDIT, mapped)]
-            if isinstance(mapped, int):
-                return [(InputEventKind.KEY, mapped)]
-            return []
+            if (mapped := _SPLIT_KEYS.get(seq)) is None:
+                return []
+            return [(InputEventKind.EDIT if isinstance(mapped, str) else InputEventKind.KEY, mapped)]
         if (0x20 <= code <= 0x3F or seq == "\x1b[[") and len(seq) <= 32:
             self.esc_buf = seq
             self.esc_deadline = now + 1.0
@@ -448,16 +454,11 @@ class InputDecoder:
 
 
 _ALT_CHORDS: dict[str, str] = {
-    "b": "word_left",
-    "B": "word_left",
-    "f": "word_right",
-    "F": "word_right",
-    "d": "kill_word_right",
-    "D": "kill_word_right",
-    "\x7f": "kill_word_left",
-    "\x08": "kill_word_left",
-    "\r": "newline",
-    "\n": "newline",
+    **dict.fromkeys("bB", "word_left"),
+    **dict.fromkeys("fF", "word_right"),
+    **dict.fromkeys("dD", "kill_word_right"),
+    **dict.fromkeys("\x7f\x08", "kill_word_left"),
+    **dict.fromkeys("\r\n", "newline"),
 }
 # CSI-u (``CSI code;mod u``) and xterm modifyOtherKeys (``CSI 27;mod;code ~``).
 _CSI_U = re.compile(r"\x1b\[([0-9]+)(?:;([0-9]+))?u")
@@ -838,6 +839,18 @@ def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ)
     screen = curses.initscr()
     custom_colors: list[int] = []
     modes = EnabledModes(tty_fd)
+
+    def leave() -> None:
+        """Leave the full screen and give the line settings back. A signal runs this too."""
+        restore_curses((
+            lambda: screen.keypad(False), curses.echo, curses.nl, curses.nocbreak, curses.endwin,
+        ))
+        if saved_in is not None:
+            termios.tcsetattr(in_fd, termios.TCSANOW, saved_in)
+        if saved_out is not None:
+            termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
+
+    modes.teardown.append(leave)
     try:
         curses.noecho()
         curses.cbreak()
@@ -870,13 +883,6 @@ def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ)
         with signal_restore(modes):
             return fn(screen, *args)
     finally:
-        restore_curses((
-            lambda: screen.keypad(False), curses.echo, curses.nl, curses.nocbreak, curses.endwin,
-        ))
-        if saved_in is not None:
-            termios.tcsetattr(in_fd, termios.TCSANOW, saved_in)
-        if saved_out is not None:
-            termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
         modes.restore()
 
 
@@ -895,9 +901,10 @@ class InputHistory:
         kind, payload = event["kind"], event["payload"]
         parts = None
         if kind == "input.received":
-            text = input_text(payload["parts"])
-            if any(part["type"] == "blob" for part in payload["parts"]):
-                parts = tuple(payload["parts"])
+            written = written_parts(payload)
+            text = input_text(written)
+            if any(part["type"] == "blob" for part in written):
+                parts = tuple(written)
         elif kind in {"user.message", "user.steer"} and "input_id" not in payload:
             text = payload["summary"]
         else:
@@ -1097,7 +1104,7 @@ def workspace_view(state: Path, run: str, name: str | None):
                 backup = path.with_suffix(f".corrupt-{uuid4().hex}.json")
                 path.replace(backup)
                 previous = {
-                    "view_warning": f"Invalid saved view moved to {backup.name} · {error}"
+                    "view_warning": failed_line(f"Saved view not readable · kept as {backup.name}", error)
                 }
 
         def save(fields):
@@ -1158,7 +1165,7 @@ def label(event):
         b = pair["candidate"] if pair["candidate"] is not None else "not scored"
         return f"{pair['seed']}  {pair['metric']}  {a} → {b}  {pair['disposition']}"
     if event["kind"] == "turn.finished":
-        return f"{public_role(payload['role'])}  {payload['outcome']['kind']}"
+        return f"{public_role(payload['role'])}  {code_label(payload['outcome']['kind'])}"
     return str(payload.get("summary", payload.get("target", payload.get("effect", ""))))
 
 
@@ -1180,8 +1187,8 @@ def _prompt_text(event) -> tuple[str, str] | None:
     payload = event["payload"]
     if field == "parts":
         change = event.get("history_change") or {}
-        parts = (change.get("upsert") or payload).get("parts")
-        return (input_text(parts), field) if isinstance(parts, list) else None
+        block = {**payload, **(change.get("upsert") or {})}
+        return (shown_input(block), field) if isinstance(block.get("parts"), list) else None
     text = payload.get(field)
     return (text, field) if isinstance(text, str) else None
 

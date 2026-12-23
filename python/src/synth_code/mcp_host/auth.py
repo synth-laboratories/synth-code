@@ -40,6 +40,7 @@ from mcp.shared.auth import (
 )
 
 from ..limits import LIMITS
+from ..sign_in_page import send_sign_in_page
 from .refusal import Code, McpRefusal, Stage, register_secret
 from .registry import Home, ServerDef
 
@@ -255,10 +256,11 @@ class FileTokenStorage:
 
 @dataclass(slots=True)
 class Loopback:
-    """The loopback redirect receiver, after `oauth.py`'s handler: one GET, then done."""
+    """The loopback redirect receiver. Only a request that carries this sign-in's `state` ends the wait."""
 
     server: HTTPServer
     result: dict[str, str]
+    expected: dict[str, str]  # {"state": value} once the sign-in started
 
     @property
     def redirect_uri(self) -> str:
@@ -267,6 +269,7 @@ class Loopback:
     @classmethod
     def bind(cls, port: int | None) -> Loopback:
         result: dict[str, str] = {}
+        expected: dict[str, str] = {}
 
         class Callback(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -276,16 +279,27 @@ class Loopback:
                     self.end_headers()
                     return
                 query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-                result.update(query or {"error": "empty_callback"})
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                self.wfile.write(b"Sign-in complete. You can close this window.")
+                state = expected.get("state")
+                if state is None or not secrets.compare_digest(query.get("state", "").encode(), state.encode()):
+                    self.send_error(400, "Not this sign-in")
+                    return
+                result.update(query)
+                send_sign_in_page(self, query)
 
             def log_message(self, format: str, *args: object) -> None:
                 return
 
-        return cls(HTTPServer(("127.0.0.1", port or 0), Callback), result)
+        return cls(HTTPServer(("127.0.0.1", port or 0), Callback), result, expected)
+
+    def begin(self, authorization_url: str) -> bool:
+        """Expect the answer to AUTHORIZATION_URL. False when it names no state to recognise it by."""
+        self.result.clear()
+        self.expected.clear()
+        states = parse_qs(urlparse(authorization_url).query).get("state", [])
+        if len(states) != 1:
+            return False
+        self.expected["state"] = states[0]
+        return True
 
     def wait(self, timeout: float) -> dict[str, str]:
         deadline = time.monotonic() + timeout
@@ -398,7 +412,8 @@ class SynthOAuthProvider(OAuthClientProvider):
             code = Code.SCOPE_INSUFFICIENT if step_up else Code.AUTH_REQUIRED
             cause = "sign-in needed ({}); run `synth-code mcp login`".format(error or "no valid token")
             raise self._fail(code, Stage.AUTH, cause)
-        self.loopback.result.clear()
+        if not self.loopback.begin(authorization_url):
+            raise self._fail(Code.AUTH_FAILED, Stage.AUTH, "the sign-in URL names no state")
         # Always name the URL (stderr: stdout carries the JSON reply), so whoever drives the
         # browser can finish the sign-in when no browser opens here. No token is in it.
         print("Open this URL to sign in:", authorization_url, file=sys.stderr, flush=True)

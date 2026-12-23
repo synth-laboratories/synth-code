@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import sqlite3
+import subprocess
 from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import Future
@@ -9,19 +13,14 @@ from contextlib import closing
 from enum import StrEnum
 from hashlib import sha256
 from itertools import islice
-import json
-import logging
-import os
-import sqlite3
-import subprocess
 
 from .limits import LIMITS
+from .rex_environment import Reach, rex_environment
 from .rex_lua import RexLuaRefused, _scope
-from .rex_protocol import OSC7577_TOKEN_ENV
 
 __all__ = [
     "RexPanelCount", "RexPanelStatus", "RexProbeFault", "live_panels", "probe_fault",
-    "remember_panel", "rex_environment",
+    "remember_panel",
 ]
 
 _REFRESH_SECONDS = LIMITS.rex_panel_count_refresh_seconds
@@ -43,17 +42,6 @@ class RexProbeFault(StrEnum):
     TIMEOUT = "rex_timeout"
     INVALID = "rex_inventory_invalid"
     STATE = "rex_panel_state_unreadable"
-
-
-# Pane-scoped Rex variables that must not steer a read-only inventory call.
-# REX_SERVER is kept: under a launcher with its own HOME it is the only way to
-# find the server the user's pane belongs to.
-_SCRUBBED_VARIABLES = frozenset({"REX_BLOCK", OSC7577_TOKEN_ENV})
-
-
-def rex_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """Environment for read-only Rex calls: inherited, minus pane-scoped selectors."""
-    return {key: value for key, value in environ.items() if key not in _SCRUBBED_VARIABLES}
 
 
 def probe_fault(error: BaseException) -> RexProbeFault:
@@ -118,7 +106,8 @@ def _owned(client) -> dict[str, set[str]]:
 
 def live_panels(client, environ: Mapping[str, str] | None = None) -> list[dict[str, str]]:
     """Intersect durable companion ownership with verified local Rex blocks."""
-    environment = rex_environment(os.environ if environ is None else environ)
+    # Under a launcher with its own HOME, REX_SERVER is the only way to find this pane's server.
+    environment = rex_environment(environ, reach=Reach.SERVER)
 
     def rex(*arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

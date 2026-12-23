@@ -243,7 +243,8 @@ fn side_binding_precedence_reaches_all_side_roles_and_rebuilds() -> Result<()> {
     assert_eq!(find_target("manager").context("manager target")?["effort"], "high");
     assert_eq!(find_target("visualizer").context("visualizer target")?["model"], "gpt-6-luna");
     assert_eq!(find_target("advisor").context("advisor target")?["model"], "gpt-5.4");
-    assert_eq!(find_target("advisor").context("advisor target")?["effort"], Value::Null);
+    // Its own binding never inherits `side`'s effort: it uses the route default.
+    assert_eq!(find_target("advisor").context("advisor target")?["effort"], "medium");
 
     // Reservation and rebuild_step_turn both inherit the `side` binding for `manager`.
     let tx = db.transaction()?;
@@ -258,7 +259,7 @@ fn side_binding_precedence_reaches_all_side_roles_and_rebuilds() -> Result<()> {
     assert_eq!(encoded["effort"], "high");
     let rebuilt = rebuild_step_turn(&db, RUN, "mgr-check")?;
     assert_eq!(rebuilt.view().model, "gpt-6-luna");
-    assert_eq!(rebuilt.view().effort, Some("high"));
+    assert_eq!(rebuilt.view().effort.map(|effort| effort.in_use.as_str()), Some("high"));
 
     // Clearing advisor's explicit override falls back to `side`.
     models::set(&mut db, RUN, "advisor", Provider::ChatGptSubscription, None, None)?;
@@ -486,6 +487,7 @@ async fn inkling_side_step_recovers_after_planted_single_flight_throttle() -> Re
             upstream_status: Some(503),
             cause: cause.to_owned(),
             shoal_response_id: None,
+            said: None,
         };
         assert!(single_flight_hold(&fault), "{cause}");
     }
@@ -497,6 +499,7 @@ async fn inkling_side_step_recovers_after_planted_single_flight_throttle() -> Re
             upstream_status: Some(503),
             cause: cause.to_owned(),
             shoal_response_id: None,
+            said: None,
         };
         assert!(!single_flight_hold(&fault), "{cause}/{retryable}");
     }

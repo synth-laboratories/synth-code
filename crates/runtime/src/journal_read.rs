@@ -24,7 +24,9 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::OwnerView { .. }
                 | Command::MonitorControlStatus { .. }
                 | Command::MonitorControlIdentity { .. }
+                | Command::AutomationList
                 | Command::ApprovalsList { .. }
+                | Command::PanelsStanding
                 | Command::BuildWakeAuthority { .. }
                 | Command::ActiveNodes
                 | Command::HillclimbResults { .. }
@@ -108,11 +110,18 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
         Command::MonitorControlIdentity { monitor_id } => {
             return crate::monitor_control::identity(db, run, &monitor_id);
         }
+        Command::AutomationList => {
+            use crate::wakes::ticker::{Observe, SystemObserver};
+            return crate::automations::projection::list(db, run, SystemObserver.observed_ms());
+        }
         Command::BuildWakeAuthority { turn, revision } => {
             return crate::history_authority::build_wake(db, run, &turn, &revision);
         }
         Command::OwnerView { checkpoint_id } => {
             return crate::history_views::read(db, run, checkpoint_id.as_deref());
+        }
+        Command::PanelsStanding => {
+            return Ok(CommandReply::from(crate::surface::panel_standing::read(db, run)?));
         }
         Command::ApprovalsList { after, limit } => {
             return Ok(CommandReply::from(crate::history_views::approvals_list(

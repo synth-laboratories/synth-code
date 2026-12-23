@@ -13,6 +13,8 @@ enum AuthProviderKind: String, CaseIterable, Codable, Hashable, Sendable {
   case chatgpt = "chatgpt"
 
   var displayName: String { self == .synth ? "Synth" : "ChatGPT" }
+  /// The runtime's name for the provider this account pays for.
+  var wire: String { self == .synth ? "inkling-2-mini" : "chatgpt-subscription" }
 
   static func parse(_ raw: String?) -> AuthProviderKind? {
     guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -22,6 +24,26 @@ enum AuthProviderKind: String, CaseIterable, Codable, Hashable, Sendable {
     case "synth", "inkling-2-mini", "synth_account": return .synth
     case "chatgpt", "codex", "chatgpt-subscription": return .chatgpt
     default: return nil
+    }
+  }
+}
+
+/// The one check on a sign-in address before the app opens it, by itself or by a click: https, on a site that belongs to
+/// the provider being signed in to.
+enum SignInLink {
+  static func url(_ raw: String, for provider: AuthProviderKind) -> URL? {
+    guard let url = URL(string: raw), url.scheme?.lowercased() == "https",
+          url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+          let host = url.host?.lowercased(),
+          sites(provider).contains(where: { host == $0 || host.hasSuffix("." + $0) })
+    else { return nil }
+    return url
+  }
+
+  private static func sites(_ provider: AuthProviderKind) -> [String] {
+    switch provider {
+    case .synth: return ["usesynth.ai"]
+    case .chatgpt: return ["openai.com", "chatgpt.com"]
     }
   }
 }
@@ -75,6 +97,7 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
   case revoked = "revoked"
   case networkFailure = "network_failure"
   case unavailableModel = "unavailable_model"
+  case signInNotRemoved = "sign_in_not_removed"
 
   var recoveryTitle: String {
     switch self {
@@ -84,7 +107,7 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
     case .missingScope: return "Grant access"
     case .accountOnlyConsent: return "Enable inference"
     case .revoked: return "Sign in again"
-    case .networkFailure: return "Retry"
+    case .networkFailure, .signInNotRemoved: return "Retry"
     case .unavailableModel: return "Choose model"
     }
   }
@@ -99,6 +122,7 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
     case .revoked: return "Session revoked"
     case .networkFailure: return "Connection failed"
     case .unavailableModel: return "Model unavailable"
+    case .signInNotRemoved: return "Sign-in not removed"
     }
   }
 
@@ -115,7 +139,7 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
     case "enable_inference", "account_only_consent": return "Enable inference"
     case "reauthenticate", "sign_in", "sign_in_again", "revoked": return "Sign in again"
     case "choose_model", "unavailable_model": return "Choose model"
-    case "retry", "network_failure": return "Retry"
+    case "retry", "retry_sign_out", "network_failure": return "Retry"
     default: return nil
     }
   }
@@ -336,6 +360,9 @@ final class AuthSessionCoordinator {
   private(set) var activeProvider: AuthProviderKind?
   private(set) var activeChallenge: DeviceChallengeState?
   private(set) var inFlightOperation: String?
+  /// The current sign-in, also before the helper names it: a cancelled or replaced one says nothing more.
+  private var beginning = 0
+  var isSigningIn: Bool { inFlightOperation == "begin" || activeAttemptId != nil }
   private(set) var activeCoreProvider: AuthProviderKind = .synth
   private(set) var cancelledAttemptIds: Set<String> = []
   private var invalidatedGenerations: [AuthProviderKind: Set<String>] = [.synth: [], .chatgpt: []]
@@ -352,27 +379,11 @@ final class AuthSessionCoordinator {
     snapshots[provider] ?? .signedOut(provider)
   }
   func currentFence(for provider: AuthProviderKind) -> UInt64 { localFences[provider] ?? 1 }
-  func usageFence(for provider: AuthProviderKind) -> (generation: String, fence: UInt64) {
-    (snapshot(for: provider).accountGeneration, currentFence(for: provider))
-  }
-
   func setActiveCoreProvider(_ provider: AuthProviderKind) {
     guard activeCoreProvider != provider else { return }
     let previous = activeCoreProvider
     activeCoreProvider = provider
     bumpFence(for: previous)
-  }
-
-  func acceptsUsageResponse(
-    provider: AuthProviderKind, accountGeneration: String?, fence: UInt64
-  ) -> Bool {
-    guard currentFence(for: provider) == fence else { return false }
-    if let incoming = accountGeneration?.trimmingCharacters(in: .whitespacesAndNewlines), !incoming.isEmpty {
-      if invalidatedGenerations[provider]?.contains(incoming) == true { return false }
-      let currentGen = snapshot(for: provider).accountGeneration
-      if !currentGen.isEmpty && currentGen != incoming { return false }
-    }
-    return true
   }
 
   static func makeRequestPayload(
@@ -418,20 +429,29 @@ final class AuthSessionCoordinator {
       setChallenge(nil)
     }
     let fence = currentFence(for: provider)
+    beginning &+= 1
+    let mine = beginning
     inFlightOperation = "begin"
     activeProvider = provider
     let payload = Self.makeRequestPayload(
       operation: .begin, provider: provider, surface: .desktop, interactionMode: mode)
     do {
       let response = try await transport(AuthSessionContract.actionName, payload)
+      guard beginning == mine else { return }
       if inFlightOperation == "begin" && activeProvider == provider { inFlightOperation = nil }
       if let fallback = processPipeEvent(response, expectedFences: [provider: fence], defaultProvider: provider) {
         await performDeviceFallback(provider: fallback.provider, failedAttemptId: fallback.attemptId)
+      } else if response["event_type"] as? String == "final", response["authenticated"] as? Bool == false,
+                response["cancelled"] as? Bool != true {
+        onStatusMessage?(response["detail"] as? String ?? "\(provider.displayName) sign-in failed")
       }
     } catch {
+      guard beginning == mine else { return }
       if inFlightOperation == "begin" && activeProvider == provider {
         inFlightOperation = nil
         activeProvider = nil
+        activeAttemptId = nil
+        setChallenge(nil)
       }
       onStatusMessage?("\(provider.displayName) sign-in failed")
     }
@@ -439,12 +459,14 @@ final class AuthSessionCoordinator {
 
   func cancel(attemptId: String? = nil) async {
     let targetId = attemptId ?? activeAttemptId ?? activeChallenge?.attemptId
+    let unnamed = targetId == nil && inFlightOperation == "begin"
+    beginning &+= 1
     if let targetId, !targetId.isEmpty { cancelledAttemptIds.insert(targetId) }
     activeAttemptId = nil
     activeProvider = nil
     inFlightOperation = nil
     setChallenge(nil)
-    guard let transport, let targetId, !targetId.isEmpty else { return }
+    guard let transport, unnamed || targetId?.isEmpty == false else { return }
     let payload = Self.makeRequestPayload(operation: .cancel, surface: .desktop, attemptId: targetId)
     _ = try? await transport(AuthSessionContract.actionName, payload)
   }
@@ -597,10 +619,15 @@ final class AuthSessionCoordinator {
     }
 
     if let rawURL = (payload["browser_url"] as? String) ?? (event == .browserURL ? payload["url"] as? String : nil),
-       let url = URL(string: rawURL), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+       !rawURL.isEmpty
     {
       let attempt = eventAttemptId ?? activeAttemptId ?? UUID().uuidString
       let provider = resolvedProvider ?? activeProvider ?? .synth
+      guard let url = SignInLink.url(rawURL, for: provider) else {
+        onStatusMessage?("\(provider.displayName) sign-in address refused")
+        Task { @MainActor [weak self] in await self?.cancel(attemptId: attempt) }
+        return nil
+      }
       activeAttemptId = attempt; activeProvider = provider
       if !openBrowser(url) {
         if let embedded = DeviceChallengeState(payload: payload, defaultProvider: provider, defaultAttemptId: attempt) {
@@ -722,21 +749,16 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     panel.isReleasedWhenClosed = false
     panel.hidesOnDeactivate = false
     panel.isFloatingPanel = false
+    panel.autorecalculatesKeyViewLoop = true
     panel.delegate = self
 
-    titleField.font = .systemFont(ofSize: 15, weight: .semibold)
+    titleField.font = .systemFont(ofSize: 14, weight: .semibold)
     titleField.setAccessibilityLabel("Sign-in provider")
-    codeField.font = .monospacedSystemFont(ofSize: 24, weight: .bold)
+    codeField.font = .monospacedSystemFont(ofSize: 27, weight: .semibold)
     codeField.alignment = .center
-    codeField.isSelectable = true
-    codeField.isEditable = false
-    codeField.drawsBackground = true
-    codeField.backgroundColor = .textBackgroundColor
-    codeField.wantsLayer = true
-    codeField.layer?.cornerRadius = 8
+    codeField.isSelectable = true; codeField.isEditable = false
     codeField.setAccessibilityLabel("Device code")
-    uriField.font = .systemFont(ofSize: 12)
-    uriField.lineBreakMode = .byTruncatingMiddle
+    uriField.font = .systemFont(ofSize: 12); uriField.lineBreakMode = .byTruncatingMiddle
     uriField.isSelectable = true
     uriField.setAccessibilityLabel("Verification link")
     expiryField.font = .systemFont(ofSize: 12)
@@ -744,20 +766,26 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     cancelButton.keyEquivalent = "\u{1b}"
     openLinkButton.keyEquivalent = "\r"
 
-    let actions = stack([cancelButton, NSView(), copyButton, openLinkButton], spacing: 8)
-    let column = stack([titleField, codeField, uriField, expiryField, actions], vertical: true, spacing: 12)
+    let ground = NSBox()
+    ground.boxType = .custom; ground.borderWidth = 0; ground.cornerRadius = 9
+    ground.fillColor = NSColor.labelColor.withAlphaComponent(0.05); codeField.translatesAutoresizingMaskIntoConstraints = false
+    ground.addSubview(codeField)
+    expiryField.setContentCompressionResistancePriority(.required, for: .horizontal)
+    let facts = stack([uriField, NSView(), expiryField], spacing: 12)
+    let actions = stack([NSView(), cancelButton, copyButton, openLinkButton], spacing: 8)
+    let column = stack([titleField, ground, facts, actions], vertical: true, spacing: 12)
+    column.setCustomSpacing(16, after: facts)
     column.translatesAutoresizingMaskIntoConstraints = false
     if let content = panel.contentView {
       content.addSubview(column)
       NSLayoutConstraint.activate([
         column.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
         column.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-        column.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
-        column.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
-        codeField.widthAnchor.constraint(equalTo: column.widthAnchor),
-        codeField.heightAnchor.constraint(equalToConstant: 44),
-        uriField.widthAnchor.constraint(equalTo: column.widthAnchor),
-        expiryField.widthAnchor.constraint(equalTo: column.widthAnchor),
+        column.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+        column.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+        ground.widthAnchor.constraint(equalTo: column.widthAnchor), ground.heightAnchor.constraint(equalToConstant: 64),
+        codeField.centerYAnchor.constraint(equalTo: ground.centerYAnchor), codeField.widthAnchor.constraint(equalTo: ground.widthAnchor),
+        facts.widthAnchor.constraint(equalTo: column.widthAnchor),
         actions.widthAnchor.constraint(equalTo: column.widthAnchor),
       ])
     }
@@ -768,6 +796,7 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     titleField.stringValue = "\(challenge.provider.displayName) sign-in"
     codeField.stringValue = challenge.userCode
     uriField.stringValue = challenge.verificationURI
+    openLinkButton.isEnabled = SignInLink.url(challenge.verificationURI, for: challenge.provider) != nil
     refreshExpiryLabel()
     startExpiryTimer()
     isPresented = true
@@ -802,7 +831,9 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
 
   @discardableResult
   func performOpenLink() -> Bool {
-    guard let raw = currentChallenge?.verificationURI, let url = URL(string: raw) else { return false }
+    guard let challenge = currentChallenge,
+          let url = SignInLink.url(challenge.verificationURI, for: challenge.provider)
+    else { return false }
     return onOpenLink(url)
   }
 

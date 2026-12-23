@@ -325,6 +325,11 @@ class AuthCoalescer:
                 provider = None
             return True, provider
 
+    def waiting(self) -> list[str]:
+        """The attempts that have not ended."""
+        with self._guard:
+            return [attempt.attempt_id for attempt in self._begins.values()]
+
     def is_cancelled(self, attempt_id: str) -> bool:
         with self._guard:
             if attempt_id in self._cancelled_ids:

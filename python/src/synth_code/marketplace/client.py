@@ -77,12 +77,13 @@ _FORBIDDEN_READ_ONLY_CAPS: frozenset[Capability] = frozenset(
 
 
 def _matches_filter(listing: CatalogListing, filt: CatalogFilter) -> bool:
-    if not filt.include_unapproved and listing.source_kind is PackageSourceKind.COMMUNITY:
-        if filt.status is None and listing.status not in (
-            SubmissionStatus.APPROVED,
-            SubmissionStatus.DEPRECATED,
-        ):
-            return False
+    if (
+        not filt.include_unapproved
+        and listing.source_kind is PackageSourceKind.COMMUNITY
+        and filt.status is None
+        and listing.status not in (SubmissionStatus.APPROVED, SubmissionStatus.DEPRECATED)
+    ):
+        return False
     if filt.source_kind is not None and listing.source_kind is not filt.source_kind:
         return False
     if filt.artifact_kind is not None and listing.artifact_kind is not filt.artifact_kind:
@@ -122,7 +123,7 @@ class MarketplaceClient:
         project_root: Path,
         *,
         catalog: LocalMarketplaceCatalog | None = None,
-        store_root: Path | None = None,
+        store_root: Path,
         cache_dir: Path | None = None,
         enabled: bool = True,
         offline: bool = False,
@@ -134,17 +135,12 @@ class MarketplaceClient:
         platform: PlatformTarget = PlatformTarget.DARWIN_ARM64,
     ) -> None:
         self.project_root = project_root.resolve()
-        self.store_root = (
-            store_root.resolve()
-            if store_root is not None
-            else (self.project_root / ".synth" / "marketplace_store").resolve()
-        )
+        self.store_root = store_root.resolve()
         self.cache_dir = (
             cache_dir.resolve()
             if cache_dir is not None
             else (self.store_root / "cache").resolve()
         )
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._cache_path = self.cache_dir / "catalog_cache.json"
         self._catalog = catalog
         self._enabled = enabled
@@ -355,7 +351,7 @@ class MarketplaceClient:
             raise MarketplaceError(
                 MarketplaceErrorCode.LISTING_NOT_FOUND,
                 f"{package_id}@{version or 'latest'}",
-                "listing not found in visible marketplace sources",
+                f"no plugin in the marketplace is named {package_id}",
             )
         return max(matches, key=lambda item: parse_semver(item.version, plugin_id=item.package_id))
 
@@ -520,22 +516,18 @@ class MarketplaceClient:
         self, package_id: str, *, trust: TrustDecision | None = None
     ) -> InstalledPackageRecord:
         """Roll back to the previous verified version, refusing withdrawn targets."""
-        state_file = self.store_root / "state.json"
-        if state_file.is_file():
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            history = state.get("history", {}).get(package_id, [])
-            if history:
-                target = InstalledPackageRecord.from_dict(history[-1])
-                rev_digests, rev_releases = self._effective_revocation_sets()
-                if (
-                    target.content_digest in rev_digests
-                    or (target.plugin_id, target.version) in rev_releases
-                ):
-                    raise MarketplaceError(
-                        MarketplaceErrorCode.ARTIFACT_WITHDRAWN,
-                        f"{target.plugin_id}@{target.version}",
-                        "cannot roll back to a withdrawn release",
-                    )
+        target = self.package_manager.previous_installed(package_id)
+        if target is not None:
+            rev_digests, rev_releases = self._effective_revocation_sets()
+            if (
+                target.content_digest in rev_digests
+                or (target.plugin_id, target.version) in rev_releases
+            ):
+                raise MarketplaceError(
+                    MarketplaceErrorCode.ARTIFACT_WITHDRAWN,
+                    f"{target.plugin_id}@{target.version}",
+                    "cannot roll back to a withdrawn release",
+                )
         return self.package_manager.rollback(package_id, trust=trust)
 
     def remove(

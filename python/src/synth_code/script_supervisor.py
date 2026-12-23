@@ -4,8 +4,8 @@
 environment when it named packages (a ``running`` snapshot with ``phase: preparing_env``; the
 install runs on the host, with network, whatever the script's own ``network`` flag says). It then
 runs the confined command the launcher wrote to ``job.json`` with a literal environment
-(``LC_ALL``, the Glyph and output directories and run id, and only the approved credentials this
-worker received), kills its process group at the approved timeout or when the output directory
+(``LC_ALL``, the Glyph and output directories and run id), passes on by pipe only the approved
+credentials this worker received by pipe, kills its process group at the approved timeout or when the output directory
 outgrows its cap, and then closes the run if the script did not:
 
 - a run-subject ``finalize``, or a run-subject ``*:progress`` whose lifecycle is terminal, means
@@ -30,15 +30,19 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Final
 from uuid import UUID, uuid5
 
 from synth_glyph import Writer
 
+from . import credential_pipe
 from .glyph_progress import GLYPH_DIR_ENV, OUTPUT_DIR_ENV, RUN_ENV
 from .limits import LIMITS
+from .process_group import signal_group
 from .rex_protocol import OSC7577_TOKEN_ENV, scrub_osc7577_env
 from .script_sandbox import Builder, EnvInstallFailed, PackageEnv, ensure_env
 
@@ -46,6 +50,7 @@ __all__ = ("Ending", "Outcome", "close_run", "main", "terminal_state")
 
 WORKLOAD = "script"
 _TERMINAL = frozenset({"completed", "failed", "in_doubt", "cancelled"})
+_BWRAP_SIGNAL: Final = 128
 
 
 class Ending(StrEnum):
@@ -189,22 +194,32 @@ def _prepare(root: Path, job: dict, glyph: Path, run: UUID, secrets: list[str]) 
     return None
 
 
-def _run_script(root: Path, job: dict, env: dict[str, str]) -> tuple[Ending, int | None]:
+def ended(status: int, platform: str = sys.platform) -> tuple[Ending, int]:
+    """How the script's program ended. On Linux Bubblewrap waits for it and reports signal N as 128 + N."""
+    if status < 0:
+        return Ending.SIGNALED, -status
+    if platform == "linux" and _BWRAP_SIGNAL < status < _BWRAP_SIGNAL + signal.NSIG:
+        return Ending.SIGNALED, status - _BWRAP_SIGNAL
+    return Ending.EXITED, status
+
+
+def _run_script(root: Path, job: dict, env: dict[str, str], credentials: dict[str, str]) -> tuple[Ending, int | None]:
     output = Path(job["output"])
     poll = LIMITS.script_launch_output_poll_ms / 1000
     deadline = time.monotonic() + job["timeout_seconds"]
     with (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
         process = subprocess.Popen(
-            job["argv"], cwd=job["snapshot"], env=scrub_osc7577_env(env), stdin=subprocess.DEVNULL,
+            job["argv"], cwd=job["snapshot"], env=scrub_osc7577_env(env), stdin=subprocess.PIPE,
             stdout=out, stderr=err, start_new_session=True,
         )
+        # A script that ended before reading is reported by its own exit status below.
+        with suppress(BrokenPipeError):
+            credential_pipe.send(process, credentials)
         ending, status = Ending.TIMEOUT, None
         try:
             while True:
                 try:
-                    status = process.wait(timeout=max(0.0, min(poll, deadline - time.monotonic())))
-                    ending = Ending.EXITED if status >= 0 else Ending.SIGNALED
-                    status = status if status >= 0 else -status
+                    ending, status = ended(process.wait(timeout=max(0.0, min(poll, deadline - time.monotonic()))))
                     break
                 except subprocess.TimeoutExpired:
                     if _output_bytes(output) > LIMITS.script_launch_output_dir_bytes_max:
@@ -215,25 +230,22 @@ def _run_script(root: Path, job: dict, env: dict[str, str]) -> tuple[Ending, int
         except _Stopped:
             ending, status = Ending.WORKER_STOPPED, None
         if process.poll() is None or ending is not Ending.EXITED:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            signal_group(process.pid, signal.SIGKILL)
             process.wait()
     if ending is Ending.EXITED and _output_bytes(output) > LIMITS.script_launch_output_dir_bytes_max:
         ending, status = Ending.OUTPUT_TOO_LARGE, None
     return ending, status
 
 
-def supervise(root: Path) -> Outcome:
+def supervise(root: Path, received: dict[str, str]) -> Outcome:
     job = json.loads((root / "job.json").read_bytes())
     run = UUID(job["run_id"])
     glyph = Path(job["glyph"])
     names = [credential["name"] for credential in job["credentials"]]
     credentials = {
-        name: os.environ[name]
+        name: received[name]
         for name in names
-        if name in os.environ and name != OSC7577_TOKEN_ENV
+        if name in received and name != OSC7577_TOKEN_ENV
     }
     secrets = [value for value in credentials.values() if value]
     signal.signal(signal.SIGTERM, _stop)
@@ -243,9 +255,8 @@ def supervise(root: Path) -> Outcome:
     except _Stopped:
         outcome = Outcome(Ending.WORKER_STOPPED, None, "stopped while preparing the package environment")
     if outcome is None:
-        env = {"LC_ALL": "C", GLYPH_DIR_ENV: str(glyph), RUN_ENV: str(run), OUTPUT_DIR_ENV: job["output"],
-               **credentials}
-        ending, status = _run_script(root, job, env)
+        env = {"LC_ALL": "C", GLYPH_DIR_ENV: str(glyph), RUN_ENV: str(run), OUTPUT_DIR_ENV: job["output"]}
+        ending, status = _run_script(root, job, env, credentials)
         failed = not (ending is Ending.EXITED and status == 0)
         detail = _detail(root / "stderr.log", secrets) if failed and ending is not Ending.OUTPUT_TOO_LARGE else None
         outcome = Outcome(ending, status, detail)
@@ -257,7 +268,7 @@ def supervise(root: Path) -> Outcome:
 
 def main() -> int:
     (root,) = sys.argv[1:]
-    supervise(Path(root))
+    supervise(Path(root), credential_pipe.receive())
     return 0
 
 

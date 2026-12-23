@@ -68,11 +68,11 @@ pub(crate) fn validate_target<'a>(
                 bytes,
             ));
         }
-        if part.starts_with('.')
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-. ".contains(&b))
-        {
+        let relative = matches!(part, "." | "..");
+        if part.starts_with('.') && !relative {
+            return Err(ValidationRefusal::required(DomainRefusalCode::HiddenTargetRefused, run, "target_not_hidden"));
+        }
+        if relative || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-. ".contains(&b)) {
             return Err(ValidationRefusal::required(
                 code,
                 run,
@@ -500,6 +500,8 @@ pub enum Action {
     AgentProfile,
     /// An approval-gated probe monitor (SIDE_AGENTS_SPEC §2.1); delivery stores it approved.
     MonitorProbe,
+    /// An approval-gated change to an automation (SUB-635..640); delivery applies it.
+    Automation,
     /// An approval-gated memory adoption (Tanha, MEMORY_V01_API.md): delivery records the
     /// approval in the journal only; the pack writes the memory repo through the memory API.
     MemoryAdopt,
@@ -521,8 +523,18 @@ impl Action {
         )
     }
 
+    /// Only an agent's turn asks for these: its tool checks the content before a card exists. A
+    /// client that wants one uses the command made for it.
+    pub(crate) fn needs_a_turn(&self) -> bool {
+        match self {
+            Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::McpCall | Self::PluginRead | Self::ReadExternal => true,
+            Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::EnablePack | Self::ScriptLaunch => true,
+            Self::Create | Self::Replace | Self::CountBytes | Self::WorkspaceCompare | Self::MemoryAdopt | Self::CommandRun => false,
+        }
+    }
+
     /// Delivered inside the settling journal transaction, never on the filesystem.
     pub(crate) fn is_journal(&self) -> bool {
-        matches!(self, Self::AgentProfile | Self::MonitorProbe | Self::MemoryAdopt)
+        matches!(self, Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::MemoryAdopt)
     }
 }

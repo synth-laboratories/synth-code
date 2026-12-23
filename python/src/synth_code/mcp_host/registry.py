@@ -27,11 +27,13 @@ from pathlib import Path
 from typing import Any, Final
 
 from ..limits import LIMITS
+from ..project_file import ProjectFileRefused, read_text
 from .refusal import Code, McpRefusal, Stage
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SERVER_FILE_MODE: Final = 0o600
 DIR_MODE: Final = 0o700
+RUN_CHARS_MAX: Final = 256
 
 
 class ToolClass(StrEnum):
@@ -88,6 +90,17 @@ SUPPORTED_AUTH_MODES: Final = frozenset({"oauth", "none"})
 
 
 @dataclass(frozen=True, slots=True)
+class OpenFiles:
+    """The files directly in FOLDER that a sandboxed server may create, change and replace.
+
+    NAMES are whole names. One `*` stands for any part of a name.
+    """
+
+    folder: Path
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ServerDef:
     id: str
     url: str = ""
@@ -100,10 +113,16 @@ class ServerDef:
     env_map: tuple[str, ...] = ()
     account: str | None = None
     sandbox: bool = True
+    writes: tuple[str, ...] = ()  # folders a sandboxed server may change, besides its own temporary one
+    files: OpenFiles | None = None  # only `bundled.for_caller` names these, for one call
     auth: str = "oauth"
+    bundled: bool = False  # ships in this package (bundled.py)
+    call_timeout_seconds: int | None = None  # a bundled server that needs longer than the usual limit
 
     @property
     def identity(self) -> str:
+        if self.bundled:  # the interpreter path moves at every upgrade; the owner's trust should not
+            return f"bundled:{self.id}"
         if self.transport == "stdio":
             return "stdio:" + json.dumps(list(self.argv), separators=(",", ":"), ensure_ascii=True)
         return self.url
@@ -128,6 +147,7 @@ class Workspace:
     grants: dict[str, Grant] | None = None
     role: str | None = None
     directory: Path | None = None  # the workspace the grants came from; trust is keyed by its realpath
+    run: str | None = None  # the run Core named. None: no run asked (CLI use)
 
     def check_server(self, server_id: str) -> None:
         if self.grants is None:
@@ -193,12 +213,17 @@ def _policy(raw: dict[str, Any]) -> Policy:
     )
 
 
+def _catalog_names() -> str:
+    names = (entry.name for entry in resources.files(__package__).joinpath("catalog").iterdir())
+    return ", ".join(sorted(name.removesuffix(".toml") for name in names if name.endswith(".toml")))
+
+
 def curated(catalog_id: str) -> CatalogEntry:
     if not _ID.match(catalog_id):
         raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"invalid catalog id {catalog_id!r}")
     source = resources.files(__package__).joinpath("catalog", f"{catalog_id}.toml")
     if not source.is_file():
-        raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"no curated catalog entry {catalog_id!r}")
+        raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"no catalog server is named {catalog_id!r} · {_catalog_names()}")
     raw = tomllib.loads(source.read_text(encoding="utf-8"))
     return CatalogEntry(
         raw["id"], raw["title"], raw["url"], raw["scopes"], _policy(raw.get("policy", {})),
@@ -225,9 +250,12 @@ def _check_id(server_id: str) -> None:
 
 
 def load(home: Home, server_id: str) -> ServerDef:
-    from .stdio_sandbox import validate_argv, validate_env_map
+    from . import bundled
+    from .stdio_sandbox import validate_argv, validate_env_map, validate_writes
 
     _check_id(server_id)
+    if bundled.is_bundled(server_id):
+        return bundled.definition(home, server_id)
     path = home.servers / f"{server_id}.toml"
     if not path.is_file():
         raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"no server {server_id!r}; run `synth-code mcp add`")
@@ -253,6 +281,10 @@ def load(home: Home, server_id: str) -> ServerDef:
         if not isinstance(raw_env, list):
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"stdio server {server_id!r} field 'env_map' must be a list")
         env_map = validate_env_map(tuple(raw_env))
+        raw_writes = raw.get("writes", [])
+        if not isinstance(raw_writes, list):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"stdio server {server_id!r} field 'writes' must be a list")
+        writes = validate_writes(tuple(raw_writes))
         url = ""
     else:
         url = raw.get("url", "")
@@ -260,6 +292,7 @@ def load(home: Home, server_id: str) -> ServerDef:
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} requires 'url'")
         argv = ()
         env_map = ()
+        writes = ()
     return ServerDef(
         id=server_id,
         url=url,
@@ -272,6 +305,7 @@ def load(home: Home, server_id: str) -> ServerDef:
         env_map=env_map,
         account=account,
         sandbox=sandbox,
+        writes=writes,
         auth=auth,
     )
 
@@ -294,9 +328,12 @@ def _toml_value(value: object) -> str:
 
 
 def save(home: Home, server: ServerDef) -> Path:
-    from .stdio_sandbox import validate_argv, validate_env_map
+    from . import bundled
+    from .stdio_sandbox import validate_argv, validate_env_map, validate_writes
 
     _check_id(server.id)
+    if bundled.is_bundled(server.id):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server id {server.id!r} ships with Synth Code; choose another")
     if server.transport not in SUPPORTED_TRANSPORTS:
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"unsupported transport {server.transport!r}")
     if server.auth not in SUPPORTED_AUTH_MODES:
@@ -304,12 +341,14 @@ def save(home: Home, server: ServerDef) -> Path:
     if server.transport == "stdio":
         argv = validate_argv(server.argv)
         env_map = validate_env_map(server.env_map)
+        writes = validate_writes(server.writes)
         fields: dict[str, object] = {
             "transport": server.transport,
             "argv": argv,
             "env_map": env_map if env_map else None,
             "catalog": server.catalog,
             "sandbox": server.sandbox if not server.sandbox else None,
+            "writes": writes if writes else None,
         }
     else:
         if not server.url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
@@ -344,13 +383,18 @@ def remove(home: Home, server_id: str) -> bool:
     return True
 
 
-def workspace(directory: Path | None, role: str | None) -> Workspace:
+def workspace(directory: Path | None, role: str | None, run: str | None = None) -> Workspace:
+    if run is not None and not (0 < len(run) <= RUN_CHARS_MAX and run.isprintable()):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--run must be a run ID")
     if directory is None:
-        return Workspace(None, role)
+        return Workspace(None, role, run=run)
     if role is None:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--workspace needs --role: grants are per role")
-    config = directory / "synth-code.toml"
-    raw = tomllib.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+    try:
+        text = read_text(directory, "synth-code.toml", limit=LIMITS.context_config_bytes)
+    except ProjectFileRefused as error:
+        raise McpRefusal(Code.WORKSPACE_CONFIG_REFUSED, Stage.REGISTRY, str(error)) from error
+    raw = {} if text is None else tomllib.loads(text)
     servers = raw.get("mcp", {}).get("servers", {})
     if len(servers) > LIMITS.mcp_servers_enabled_max:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, "workspace enables more than mcp_servers_enabled_max servers")
@@ -362,4 +406,4 @@ def workspace(directory: Path | None, role: str | None) -> Workspace:
             allow=None if "allow" not in tools else frozenset(tools["allow"]),
             deny=frozenset(tools.get("deny", ())),
         )
-    return Workspace(grants, role, directory)
+    return Workspace(grants, role, directory, run)

@@ -18,7 +18,6 @@ from typing import NoReturn
 
 from . import account
 from .account_http import (
-    EXPIRED_SESSION_CODES,
     INKLING,
     SERVICE_HTTP,
     AdapterCode,
@@ -29,6 +28,7 @@ from .account_http import (
 )
 from .edition import beta_env
 from .limits import LIMITS
+from .shoal import EXPIRED_SESSION_CODES
 from .side_model_bindings import atomic_write_json
 from .synth_authority import AuthorityRefusal, AuthorityRefused, credential_file_lock
 
@@ -254,7 +254,7 @@ def has_valid_eligible_free_lease(*, now: float | None = None) -> bool:
         if not auth.authenticated or auth.source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
             return False
         record, meta = own_record()
-    except Exception:
+    except Exception:  # noqa: BLE001 - no readable sign-in, no lease; the sign-in that follows names the cause
         return False
     if record is None:
         return False
@@ -598,7 +598,7 @@ def active(*, include_model_catalog: bool = False):
     )
 
 
-def _catalog_rows(response: object) -> list[Mapping[str, object]]:
+def catalog_rows(response: object) -> list[Mapping[str, object]]:
     rows = response.get("data") if isinstance(response, Mapping) else None
     if not isinstance(rows, list) or any(
         not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or not row["id"]
@@ -608,7 +608,7 @@ def _catalog_rows(response: object) -> list[Mapping[str, object]]:
     return rows
 
 
-def _eligible_model_ids(rows: list[Mapping[str, object]]) -> tuple[str, ...]:
+def eligible_model_ids(rows: list[Mapping[str, object]]) -> tuple[str, ...]:
     eligible = []
     for row in rows:
         model = row["id"]
@@ -644,7 +644,7 @@ def verified_active(
     if not 0 < budget["remaining_micros"] <= cap:
         refuse("shoal_allowance_exhausted")
     models, _ = api(SHOAL + "/v1/models", record.access_token)
-    rows = _catalog_rows(models)
+    rows = catalog_rows(models)
     if not any(row["id"] == INKLING for row in rows):
         refuse("inkling_unavailable")
     observed = {
@@ -654,5 +654,5 @@ def verified_active(
         "model": INKLING,
     }
     if include_model_catalog:
-        observed["eligible_model_ids"] = _eligible_model_ids(rows)
+        observed["eligible_model_ids"] = eligible_model_ids(rows)
     return record.access_token, observed

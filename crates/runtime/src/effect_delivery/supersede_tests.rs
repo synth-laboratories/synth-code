@@ -31,7 +31,7 @@ impl Fixture {
 
     fn apply(&mut self, command: Value) -> Result<Value> {
         let request = serde_json::from_value(json!({"version": 1, "run": RUN, "command": command}))?;
-        crate::journal::apply_writer(&mut self.db, request, &crate::surface::Feed::default())?.into_wire()
+        crate::journal::apply(&mut self.db, request)
     }
 
     fn payloads(&self, kind: &str, effect: &str) -> Result<Vec<Value>> {
@@ -82,6 +82,7 @@ fn a_replacing_proposal_settles_the_pending_one_at_once_and_later_decisions_writ
     assert_eq!(superseded[0]["change"], "supersede", "a replaced proposal reads as a denial");
     assert_eq!(count(&fixture, "effect.superseded")?, 1, "an unrelated or newer proposal was superseded");
     assert_eq!(count(&fixture, "effect.denied")?, 0);
+    assert_eq!(phase(&fixture, "narrow")?, "superseded", "the owner denied nothing");
     assert_eq!(phase(&fixture, "broader")?, "proposed");
     assert_eq!(phase(&fixture, "other")?, "proposed");
 
@@ -90,6 +91,8 @@ fn a_replacing_proposal_settles_the_pending_one_at_once_and_later_decisions_writ
     assert_eq!(closed["replaced_by"], "broader");
     assert_eq!(count(&fixture, "effect.superseded")?, 1);
     assert_eq!(count(&fixture, "effect.denied")?, 0);
+
+    assert_eq!(phase(&fixture, "narrow")?, "superseded");
 
     // An approval for the replaced card is refused as before, and journaled once.
     let stale = json!({"op": "approve", "effect": "narrow", "digest": digest(FILE, "Taxes are excluded.")?});
@@ -114,5 +117,26 @@ fn a_replacing_proposal_settles_the_pending_one_at_once_and_later_decisions_writ
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0]["actor"], "local_owner");
     assert_eq!(count(&fixture, "effect.superseded")?, 1);
+    Ok(())
+}
+
+/// A journal 0.0.6 wrote: the fact says superseded, the stored phase says denied.
+#[test]
+fn an_upgrade_restores_the_phase_of_a_proposal_006_closed_as_denied() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.apply(propose("denied", OTHER, "kept"))?;
+    fixture.apply(json!({"op": "deny", "effect": "denied", "digest": digest(OTHER, "kept")?}))?;
+    fixture.apply(propose("narrow", FILE, "Taxes are excluded."))?;
+    fixture.apply(propose("broader", FILE, "Taxes are excluded. Totals revised."))?;
+    fixture.db.execute("UPDATE effects SET phase='denied' WHERE run=?1 AND id='narrow'", [RUN])?;
+
+    for _ in 0..2 {
+        fixture.db = crate::journal::open(&fixture.directory)?;
+        assert_eq!(phase(&fixture, "narrow")?, "superseded");
+        assert_eq!(phase(&fixture, "denied")?, "denied", "the owner's own denial changed");
+        assert_eq!(phase(&fixture, "broader")?, "proposed");
+    }
+    let preview = fixture.apply(json!({"op": "preview", "effect": "narrow"}))?;
+    assert_eq!(preview["phase"], "superseded");
     Ok(())
 }

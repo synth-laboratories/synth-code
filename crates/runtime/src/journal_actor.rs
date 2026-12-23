@@ -258,10 +258,15 @@ fn write_loop(
             if success {
                 superseded.into_iter().for_each(crate::step_wake::WakeTurn::wake);
             }
-            if !success || db.total_changes() == before {
+            if db.total_changes() == before {
                 return;
             }
+            // 07B: a refused approval commits its own fact (`effect.approval.refused`), and its row
+            // waited for the next unrelated commit. A hint after a rollback only re-reads the page.
             hints.publish();
+            if !success {
+                return;
+            }
             match crate::surface::committed_revisions(db) {
                 Ok(revisions) => {
                     for (run, revision) in revisions {

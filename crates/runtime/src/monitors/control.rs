@@ -174,7 +174,7 @@ fn fence_deliveries(tx: &Transaction, run: &str, expected: &MonitorControlIdenti
     let mut statement = tx.prepare(
         "SELECT q.id FROM input_queue q JOIN events wake
            ON wake.run=q.run AND wake.seq=q.message_seq AND wake.kind='wake.fired'
-         WHERE q.run=?1 AND q.target=?2 AND wake.seq>?4 AND q.status='queued' AND (
+         WHERE q.run=?1 AND q.target=?2 AND wake.seq>?4 AND q.status=?5 AND (
            (json_extract(wake.payload,'$.key')='monitor:'||?3
              AND json_extract(wake.payload,'$.trigger.monitor.monitor.id')=?3
              AND json_extract(wake.payload,'$.trigger.monitor.monitor.owner_role')=?2)
@@ -184,7 +184,10 @@ fn fence_deliveries(tx: &Transaction, run: &str, expected: &MonitorControlIdenti
              AND json_extract(wake.payload,'$.trigger.signal.kind')='monitor.probe.quarantined'))",
     )?;
     let queued = statement.query_map(
-        params![run, expected.owner_role, expected.monitor_id, state.born_after_seq],
+        params![
+            run, expected.owner_role, expected.monitor_id, state.born_after_seq,
+            engine_core::lifecycle::Input::Queued.phase(),
+        ],
         |row| row.get::<_, String>(0),
     )?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut superseded = Vec::new();

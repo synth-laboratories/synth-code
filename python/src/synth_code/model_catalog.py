@@ -14,18 +14,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from .model_catalog_schema import (
+    _ABSENT,
+    _CURSOR_BYTES_MAX,
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
     MODEL_CATALOG_SCHEMA_MAJOR,
     MODEL_CATALOG_SCHEMA_VERSION,
-    _ABSENT,
-    _CURSOR_BYTES_MAX,
     AuthoritySource,
     AvailabilityReason,
     CatalogFreshness,
     CatalogOrigin,
     CatalogUpdateReason,
     FundingSource,
+    ListFault,
     Modality,
     ModelCatalogError,
     ModelCatalogErrorCode,
@@ -80,6 +81,7 @@ __all__ = [
     "EffortSupport",
     "FeatureSupport",
     "FundingSource",
+    "ListFault",
     "Modality",
     "ModalitySupport",
     "ModelCatalogEntry",
@@ -201,6 +203,7 @@ class ModelListRequest:
     cursor: str | None = None
     limit: int = DEFAULT_PAGE_LIMIT
     schema_version: str = MODEL_CATALOG_SCHEMA_VERSION
+    refresh: bool = False  # Ask the provider for the account's list first.
 
     OP = "model/list"
     _KEYS = frozenset({
@@ -211,6 +214,7 @@ class ModelListRequest:
         "include_unavailable",
         "cursor",
         "limit",
+        "refresh",
     })
 
     def __post_init__(self) -> None:
@@ -228,6 +232,7 @@ class ModelListRequest:
             "include_unavailable": self.include_unavailable,
             "cursor": self.cursor,
             "limit": self.limit,
+            "refresh": self.refresh,
         }
         if include_op:
             out["op"] = self.OP
@@ -249,6 +254,7 @@ class ModelListRequest:
             ),
             cursor=opt_str(d, "cursor", f"{path}.cursor", limit=_CURSOR_BYTES_MAX),
             limit=limit if limit is not None else DEFAULT_PAGE_LIMIT,
+            refresh=req_bool(d, "refresh", f"{path}.refresh", default=False),
         )
 
 
@@ -261,6 +267,7 @@ class ModelListResponse:
     models: tuple[ModelCatalogEntry, ...]
     total_count: int
     next_cursor: str | None = None
+    fault: ListFault | None = None  # Why the list is not fresh.
     observed_at: str | None = None
     expires_at: str | None = None
     schema_version: str = MODEL_CATALOG_SCHEMA_VERSION
@@ -271,6 +278,7 @@ class ModelListResponse:
         "revision",
         "freshness",
         "origin",
+        "fault",
         "observed_at",
         "expires_at",
         "models",
@@ -305,6 +313,7 @@ class ModelListResponse:
             "origin": self.origin.value,
             "observed_at": self.observed_at,
             "expires_at": self.expires_at,
+            "fault": self.fault.value if self.fault is not None else None,
             "models": [m.to_payload() for m in self.models],
             "next_cursor": self.next_cursor,
             "total_count": self.total_count,
@@ -332,6 +341,7 @@ class ModelListResponse:
             origin=req_enum(d, "origin", f"{path}.origin", CatalogOrigin),
             observed_at=check_timestamp(opt_str(d, "observed_at", f"{path}.observed_at"), f"{path}.observed_at"),
             expires_at=check_timestamp(opt_str(d, "expires_at", f"{path}.expires_at"), f"{path}.expires_at"),
+            fault=opt_enum(d, "fault", f"{path}.fault", ListFault),
             models=tuple(ModelCatalogEntry.from_payload(m, f"{path}.models.{i}") for i, m in enumerate(raw_models)),
             next_cursor=opt_str(d, "next_cursor", f"{path}.next_cursor", limit=_CURSOR_BYTES_MAX),
             total_count=total,
@@ -385,6 +395,7 @@ class ModelInspectResponse:
     freshness: CatalogFreshness
     origin: CatalogOrigin
     model: ModelCatalogEntry
+    fault: ListFault | None = None
     observed_at: str | None = None
     expires_at: str | None = None
     schema_version: str = MODEL_CATALOG_SCHEMA_VERSION
@@ -395,6 +406,7 @@ class ModelInspectResponse:
         "revision",
         "freshness",
         "origin",
+        "fault",
         "observed_at",
         "expires_at",
         "model",
@@ -421,6 +433,7 @@ class ModelInspectResponse:
             "origin": self.origin.value,
             "observed_at": self.observed_at,
             "expires_at": self.expires_at,
+            "fault": self.fault.value if self.fault is not None else None,
             "model": self.model.to_payload(),
         }
 
@@ -435,6 +448,7 @@ class ModelInspectResponse:
             origin=req_enum(d, "origin", f"{path}.origin", CatalogOrigin),
             observed_at=check_timestamp(opt_str(d, "observed_at", f"{path}.observed_at"), f"{path}.observed_at"),
             expires_at=check_timestamp(opt_str(d, "expires_at", f"{path}.expires_at"), f"{path}.expires_at"),
+            fault=opt_enum(d, "fault", f"{path}.fault", ListFault),
             model=ModelCatalogEntry.from_payload(d.get("model"), f"{path}.model"),
         )
 

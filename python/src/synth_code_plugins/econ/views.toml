@@ -4,7 +4,6 @@
 id = "econ"
 activation = "explicit"
 credentials_required = false
-panels_lua = "panels.lua"
 views = ["research", "proof_review", "learn_publish"]
 skills = [
   "skills/intake_novelty.md",

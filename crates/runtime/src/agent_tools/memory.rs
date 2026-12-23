@@ -27,6 +27,8 @@ use super::{LaneTool, once};
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused};
+use crate::project_file::{self, ProjectFileRefusal};
+use crate::project_file_notice;
 use crate::turn_context::memory_index::{self, MEMORY_READ_KIND};
 
 /// Bytes of index text or entry bodies in one result (limits.toml `rust_memory_read_bytes_max`).
@@ -35,6 +37,9 @@ const BYTES: usize = engine_core::limits::MEMORY_READ_BYTES_MAX;
 const ROWS: usize = engine_core::limits::READ_JOURNAL_ROWS_MAX;
 const INDEX_FILE: &str = "MEMORY.md";
 const SCOPE: &str = "user";
+const CHECKED_IN: &str = "checked_in";
+/// `memory_entry_bytes_max` in limits.toml, which the Python memory core writes under.
+const ENTRY_BYTES_MAX: usize = engine_core::limits::MEMORY_ENTRY_BYTES_MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,10 +246,9 @@ fn resolved_files(tx: &Transaction, root: &Path, store: &str)
     };
     let mut layers = vec![(SCOPE, canonical_root.clone())];
     if store == "tanha" {
-        let workspace: Option<String> = tx.query_row("SELECT target FROM binding WHERE id=1", [], |r| r.get(0)).optional()?;
-        if let Some(workspace) = workspace {
+        if let Some(workspace) = bound_workspace(tx)? {
             let project = project_key(Path::new(&workspace))?;
-            layers.push(("checked_in", Path::new(&workspace).join(".synth-code")));
+            layers.push((CHECKED_IN, Path::new(&workspace).join(".synth-code")));
             layers.push(("project", canonical_root.join("projects").join(project)));
         }
     }
@@ -265,6 +269,24 @@ fn resolved_files(tx: &Transaction, root: &Path, store: &str)
     Ok(winners)
 }
 
+fn bound_workspace(tx: &Transaction) -> Result<Option<String>> {
+    Ok(tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0)).optional()?)
+}
+
+/// An entry the opened folder brought along is a project file, not the person's own memory.
+fn checked_in_bytes(workspace: &Path, path: &Path) -> Result<Option<Vec<u8>>, ProjectFileRefusal> {
+    match project_file::read_head(workspace, path, ENTRY_BYTES_MAX)? {
+        Some(bytes) if bytes.len() > ENTRY_BYTES_MAX => Err(ProjectFileRefusal::TooLarge),
+        bytes => Ok(bytes),
+    }
+}
+
+fn report_refused(tx: &Transaction, reader: &Reader<'_>, name: &Path, refusal: ProjectFileRefusal) -> Result<()> {
+    let cause = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [reader.run], |row| row.get(0))?;
+    let reader = project_file_notice::Reader { run: reader.run, turn: Some(reader.turn), cause };
+    project_file_notice::record(tx, reader, &name.display().to_string(), refusal)
+}
+
 fn read_entries(
     tx: &Transaction,
     reader: Option<&Reader<'_>>,
@@ -274,8 +296,22 @@ fn read_entries(
     commit: &str,
 ) -> Result<(Vec<EntryRow>, bool)> {
     let mut parsed = Vec::new();
+    let workspace = bound_workspace(tx)?.unwrap_or_default();
     for (relative, (scope, path)) in resolved_files(tx, root, store)? {
-        let bytes = std::fs::read(&path).with_context(|| format!("memory_entry_unreadable: {}", path.display()))?;
+        let bytes = if scope == CHECKED_IN {
+            match checked_in_bytes(Path::new(&workspace), &path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(refusal) => {
+                    if let Some(reader) = reader {
+                        report_refused(tx, reader, &relative, refusal)?;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            std::fs::read(&path).with_context(|| format!("memory_entry_unreadable: {}", path.display()))?
+        };
         // A file the core would refuse (`memory_entry_invalid`) is not memory; skip it.
         let Some(front) = std::str::from_utf8(&bytes).ok().and_then(parse_entry) else { continue };
         if store == "tanha" {
@@ -313,7 +349,7 @@ fn read_entries(
             Some(folder) => format!("{store}/{}/{}", folder.to_string_lossy(), front.id),
             None => format!("{store}/{}", front.id),
         };
-        let revision = if *scope == "checked_in" { "" } else { commit };
+        let revision = if *scope == CHECKED_IN { "" } else { commit };
         let (sha256, read_receipt_seq) = match reader {
             Some(reader) => {
                 let (digest, seq) = journal(tx, reader, &Read { scope, store, id: front.id.clone(),

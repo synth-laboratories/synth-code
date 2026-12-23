@@ -4,75 +4,57 @@ import Foundation
 
 // MARK: - Canonical Models & Ordering
 
+enum ResearchHostMode: Equatable, Sendable { case standaloneLite, unifiedNotebook }
+
 enum ResearchEntryKind: String, CaseIterable, Sendable {
   case forge, rhodes, index, hillclimb
   static let canonicalOrder: [ResearchEntryKind] = [.forge, .rhodes, .index, .hillclimb]
   static let litePlugins: [ResearchEntryKind] = [.forge, .rhodes, .index]
   var isLite: Bool { self != .hillclimb }
   var sidebarTitle: String { switch self { case .forge: "Forge"; case .rhodes: "Rhodes"; case .index: "Index"; case .hillclimb: "Hillclimb" } }
-  var pickerTitle: String { switch self { case .forge: "Forge Lite"; case .rhodes: "Rhodes Lite"; case .index: "Index Lite"; case .hillclimb: "Hillclimb" } }
+  var pickerTitle: String { sidebarTitle }
   var symbolName: String { switch self { case .forge: "doc.text"; case .rhodes: "flask"; case .index: "magnifyingglass"; case .hillclimb: "chart.line.uptrend.xyaxis" } }
+  var unifiedNotebookTarget: String? { switch self { case .forge: "evidence"; case .rhodes: "experiment"; case .index: "palette"; case .hillclimb: nil } }
 }
 
 enum ResearchSurfaceKind: Equatable, Sendable {
   case plugins, forge, rhodes, index
   var headerTitle: String { switch self { case .plugins: "Plugins"; case .forge: "Forge"; case .rhodes: "Rhodes"; case .index: "Index" } }
+  var unifiedNotebookTarget: String? { switch self { case .forge: "evidence"; case .rhodes: "experiment"; case .index: "palette"; case .plugins: nil } }
 }
 
 struct ResearchSidebarState: Equatable, Sendable {
   var installed: Set<ResearchEntryKind> = []
   var enabled: Set<ResearchEntryKind> = []
   var collapsed: Bool = false
+  /// Why the newer version of a plugin that is on waits, in the terminal's words. Only the session knows it.
+  var updates: [ResearchEntryKind: String] = [:]
   var orderedVisibleEntries: [ResearchEntryKind] { ResearchEntryKind.canonicalOrder.filter { enabled.contains($0) } }
-  var installedLiteEntries: [ResearchEntryKind] { ResearchEntryKind.litePlugins.filter { installed.contains($0) } }
+  func visibleEntries(hostMode: ResearchHostMode) -> [ResearchEntryKind] { hostMode == .unifiedNotebook ? orderedVisibleEntries.filter { !$0.isLite } : orderedVisibleEntries }
   func isEnabled(_ kind: ResearchEntryKind) -> Bool { enabled.contains(kind) }
-
-  static func fromRPC(_ dict: Object, hillclimbEnabled: Bool, collapsed: Bool) -> ResearchSidebarState {
+  func stateTitle(_ kind: ResearchEntryKind) -> String {
+    guard isEnabled(kind) else { return installed.contains(kind) ? "Off" : "Not installed" }
+    return updates[kind].map { "On · " + $0 } ?? "On"
+  }
+  static func fromRPC(_ dict: Object, collapsed: Bool) -> ResearchSidebarState {
     let inst = Set((dict["installed"] as? [String] ?? []).compactMap(ResearchEntryKind.init(rawValue:)))
-    var en = Set((dict["enabled"] as? [String] ?? []).compactMap(ResearchEntryKind.init(rawValue:)))
-    if hillclimbEnabled { en.insert(.hillclimb) } else { en.remove(.hillclimb) }
-    return ResearchSidebarState(installed: inst, enabled: en, collapsed: collapsed)
+    let en = Set((dict["enabled"] as? [String] ?? []).compactMap(ResearchEntryKind.init(rawValue:)))
+    var updates = [ResearchEntryKind: String]()
+    for row in dict["picker"] as? [Object] ?? [] {
+      if let id = row["id"] as? String, let kind = ResearchEntryKind(rawValue: id) { updates[kind] = row["update"] as? String }
+    }
+    return ResearchSidebarState(installed: inst, enabled: en, collapsed: collapsed, updates: updates)
   }
 }
 
-struct ResearchForgeSummary: Equatable, Sendable { let id, kind, title, digest: String; let revision: Int }
-struct ResearchForgeRevision: Equatable, Sendable { let id, title, digest: String; let revision: Int; var rowLabel: String { "v\(revision) · \(title)" } }
-struct ResearchForgeDetail: Equatable, Sendable {
-  let id, kind, title, body, digest: String; let revision: Int; let links: [String]; let evidencePath, evidenceState: String?
-}
-struct ResearchForgeGraphNode: Equatable, Sendable { let id: String; let links: [String] }
-struct ResearchRhodesSummary: Equatable, Sendable {
-  let id, state, model: String; let total, finished: Int; let score: Double?
-  var stateTitle: String { state.capitalized }
-  var scoreLabel: String { score.map { "Exact match \(Int(($0 * 100).rounded()))%" } ?? "Exact match —" }
-}
-struct ResearchRhodesDetail: Equatable, Sendable {
-  let summary: ResearchRhodesSummary; let traceLines: [String]
-  let orchestraDecision: String?; let orchestraSequence: Int?; var replayStatus: String?; var compareStatus: String?
-}
-struct ResearchIndexHit: Equatable, Sendable { let ref, sha, excerpt: String }
-struct ResearchIndexDocument: Equatable, Sendable { let ref, sha: String; let body, summary, statusBadge: String? }
+// MARK: - Local CLI Runner (`SYNTH_RESEARCH_HOME/bin/synth-research` + standard user fallbacks)
 
-struct ResearchIndexSession: Equatable, Sendable {
-  var query = ""; var sourceFilter: String?; var hits: [ResearchIndexHit] = []
-  var searched = false; var selectedRef: String?; var opened: ResearchIndexDocument?
-
-  mutating func recordSearch(query: String, hits: [ResearchIndexHit]) {
-    self.query = query; self.hits = hits; searched = true; opened = nil
-    if let sel = selectedRef, !hits.contains(where: { $0.ref == sel }) { selectedRef = hits.first?.ref }
-    else if selectedRef == nil { selectedRef = hits.first?.ref }
-  }
-  mutating func openResult(_ hit: ResearchIndexHit, document: ResearchIndexDocument) { selectedRef = hit.ref; opened = document }
-  mutating func returnToResults() { opened = nil }
-}
-
-// MARK: - Local CLI Runner (`SYNTH_RESEARCH_HOME/bin/synth` + standard user fallbacks)
-
-enum ResearchCLIError: Error, Sendable {
+enum ResearchCLIError: LocalizedError, Sendable {
   case notInstalled, timedOut, failed(code: String), malformed
   var code: String {
     switch self { case .notInstalled: "not_installed"; case .timedOut: "cli_timeout"; case .failed(let c): c; case .malformed: "malformed_response" }
   }
+  var errorDescription: String? { code == "not_installed" ? "Not installed" : displayBadge }
   var displayBadge: String {
     switch code {
     case "not_installed": "Unavailable"
@@ -110,7 +92,7 @@ struct ResearchLiteRunner: Sendable {
 
   private static func pluginsAt(_ prefix: URL) -> Set<ResearchEntryKind> {
     let fm = FileManager.default
-    guard fm.isExecutableFile(atPath: prefix.appendingPathComponent("bin/synth").path) else { return [] }
+    guard fm.isExecutableFile(atPath: prefix.appendingPathComponent("bin/synth-research").path) else { return [] }
     return Set(ResearchEntryKind.litePlugins.filter { kind in
       fm.fileExists(atPath: prefix.appendingPathComponent("plugins/\(kind.rawValue)-lite/plugin.json").path)
         && fm.fileExists(atPath: prefix.appendingPathComponent("packages/\(kind.rawValue)-lite/\(kind.rawValue)_lite.py").path)
@@ -133,7 +115,7 @@ struct ResearchLiteRunner: Sendable {
     }
     if let pathEnv = environment["PATH"], !pathEnv.isEmpty {
       for dir in pathEnv.split(separator: ":") where dir.hasPrefix("/") {
-        let bin = URL(fileURLWithPath: String(dir)).appendingPathComponent("synth")
+        let bin = URL(fileURLWithPath: String(dir)).appendingPathComponent("synth-research")
         if fm.isExecutableFile(atPath: bin.path) {
           candidates.append(bin.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()); break
         }
@@ -148,7 +130,7 @@ struct ResearchLiteRunner: Sendable {
 
   var cliURL: URL? {
     guard let prefix = prefixURL else { return nil }
-    let bin = prefix.appendingPathComponent("bin/synth")
+    let bin = prefix.appendingPathComponent("bin/synth-research")
     return FileManager.default.isExecutableFile(atPath: bin.path) ? bin : nil
   }
 
@@ -217,8 +199,9 @@ struct ResearchLiteRunner: Sendable {
     return try await Task.detached(priority: .userInitiated) { try runner.callSync(workspace: workspace, plugin: plugin, operation: operation, payloadJSON: payloadJSON) }.value
   }
 
-  func fetchStatusSync(workspace: String, hillclimbEnabled: Bool = false) -> ResearchSidebarState {
-    let installed = installedPlugins(); var enabled: Set<ResearchEntryKind> = hillclimbEnabled ? [.hillclimb] : []
+  /// Without a session. Only a session says that Hillclimb is on.
+  func fetchStatusSync(workspace: String) -> ResearchSidebarState {
+    let installed = installedPlugins(); var enabled: Set<ResearchEntryKind> = []
     let db = URL(fileURLWithPath: workspace).appendingPathComponent(".synth/research/local.sqlite").path
     if !installed.isEmpty, FileManager.default.fileExists(atPath: db),
        let map = (try? callSync(workspace: workspace, plugin: "research", operation: "list")) as? [String: Any] {
@@ -227,21 +210,18 @@ struct ResearchLiteRunner: Sendable {
     return ResearchSidebarState(installed: installed, enabled: enabled, collapsed: false)
   }
 
-  func fetchStatus(workspace: String, hillclimbEnabled: Bool = false) async -> ResearchSidebarState {
+  func fetchStatus(workspace: String) async -> ResearchSidebarState {
     let runner = self
-    return await Task.detached(priority: .userInitiated) { runner.fetchStatusSync(workspace: workspace, hillclimbEnabled: hillclimbEnabled) }.value
+    return await Task.detached(priority: .userInitiated) { runner.fetchStatusSync(workspace: workspace) }.value
   }
-
-  func toggle(workspace: String, plugin: ResearchEntryKind, enable: Bool, hillclimbEnabled: Bool = false) async throws -> ResearchSidebarState {
+  func toggle(workspace: String, plugin: ResearchEntryKind, enable: Bool) async throws -> ResearchSidebarState {
     _ = try await call(workspace: workspace, plugin: "research", operation: enable ? "enable" : "disable", payloadJSON: "{\"plugin\":\"\(plugin.rawValue)\"}")
-    return await fetchStatus(workspace: workspace, hillclimbEnabled: hillclimbEnabled)
+    return await fetchStatus(workspace: workspace)
   }
 }
 
 // MARK: - View Helpers
-
 @MainActor private final class ResearchFlippedView: NSView { override var isFlipped: Bool { true } }
-
 @MainActor
 private func setupVerticalScroll(_ scroll: NSScrollView, in host: NSView, stack: NSStackView, h: CGFloat, top: CGFloat, bottom: CGFloat) {
   stack.orientation = .vertical; stack.alignment = .leading
@@ -258,38 +238,40 @@ private func setupVerticalScroll(_ scroll: NSScrollView, in host: NSView, stack:
     doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
   ])
 }
-
 @MainActor
 private func makeActionRow(title: String, subtitle: String? = nil, badge: String? = nil, selected: Bool = false, action: @escaping () -> Void) -> NSView {
   let btn = Button(title, action)
-  btn.isBordered = false; btn.alignment = .left; btn.font = WorkspaceType.reading(13)
+  btn.isBordered = false; btn.alignment = .left
   btn.setAccessibilityLabel(title); btn.wantsLayer = true; btn.layer?.cornerRadius = 6
-  btn.layer?.backgroundColor = (selected ? NSColor.controlAccentColor.withAlphaComponent(0.18) : NSColor.labelColor.withAlphaComponent(0.05)).cgColor
-  if let subtitle, !subtitle.isEmpty { btn.title = "\(title)  ·  \(subtitle)" }
-  if let badge, !badge.isEmpty { btn.title = "\(btn.title)  [\(badge)]" }
+  btn.layer?.backgroundColor = (selected ? StateTone.accent.color.withAlphaComponent(0.18) : NSColor.labelColor.withAlphaComponent(0.05)).cgColor
+  let aside = [subtitle, badge].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  ")
+  btn.setAccessibilityValue(aside)
+  let inset = NSMutableParagraphStyle(); inset.firstLineHeadIndent = 8; inset.lineBreakMode = .byTruncatingTail
+  let line = NSMutableAttributedString(string: title, attributes: [.font: WorkspaceType.reading(13), .foregroundColor: NSColor.labelColor])
+  if !aside.isEmpty { line.append(NSAttributedString(string: "  ·  \(aside)", attributes: [.font: WorkspaceType.reading(13), .foregroundColor: WorkspaceType.muted])) }
+  line.addAttribute(.paragraphStyle, value: inset, range: NSRange(location: 0, length: line.length))
+  btn.attributedTitle = line
+  btn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
   btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
   return btn
 }
-
 @MainActor
 private func smallButton(_ title: String, selected: Bool = false, enabled: Bool = true, action: @escaping () -> Void) -> Button {
-  let b = Button(title, action); b.controlSize = .small; b.isEnabled = enabled; b.setAccessibilityLabel(title)
-  if selected { b.contentTintColor = .controlAccentColor }; return b
+  let b = Button(title, action); b.font = .systemFont(ofSize: 12, weight: selected ? .semibold : .regular)
+  b.isEnabled = enabled; b.setAccessibilityLabel(title)
+  if selected { b.bezelColor = StateTone.accent.color.withAlphaComponent(0.25); b.setAccessibilityValue("Selected") }
+  return b
 }
-
 private func encodeJSON(_ obj: [String: Any]) -> String {
   guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
         let text = String(data: data, encoding: .utf8) else { return "{}" }
   return text
 }
-
 private func parseJSONObject(_ text: String) -> Object? {
   guard let data = text.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? Object else { return nil }
   return obj
 }
-
 // MARK: - Experiments Disclosure Drawer (Opposite Automations, Below Side Agents)
-
 @MainActor
 final class ExperimentsDrawerView: NSView {
   var onSelectTrial: ((String) -> Void)?
@@ -310,7 +292,7 @@ final class ExperimentsDrawerView: NSView {
     for sub in stackView.arrangedSubviews { stackView.removeArrangedSubview(sub); sub.removeFromSuperview() }
     if trials.isEmpty { stackView.addArrangedSubview(label("No experiments", secondary: true)); return }
     for trial in trials {
-      let row = makeActionRow(title: trial.id, subtitle: "\(trial.finished)/\(trial.total)", badge: trial.stateTitle) { [weak self] in self?.onSelectTrial?(trial.id) }
+      let row = makeActionRow(title: trial.id, subtitle: trial.rowTitle, badge: trial.progress) { [weak self] in self?.onSelectTrial?(trial.id) }
       stackView.addArrangedSubview(row); row.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
     }
   }
@@ -328,19 +310,19 @@ final class ResearchLitePanelView: NSView {
   var onTogglePlugin: ((ResearchEntryKind, Bool) -> Void)?
   var onOpenAllPlugins: (() -> Void)?
   var onTrialsUpdated: (([ResearchRhodesSummary]) -> Void)?
-
+  var hostMode: ResearchHostMode = .standaloneLite
+  var onDelegateToNotebook: ((String) -> Void)?
   private(set) var surface: ResearchSurfaceKind = .plugins; private(set) var workspacePath = ""
   private(set) var sidebarState = ResearchSidebarState(); private(set) var indexSession = ResearchIndexSession()
   private var runner = ResearchLiteRunner()
-
   private var forgeRecords: [ResearchForgeSummary] = []; private var forgeDetail: ResearchForgeDetail?
   private var forgeHistory: [ResearchForgeRevision] = []; private var forgeGraphNodes: [ResearchForgeGraphNode] = []
   private var showingForgeHistory = false; private var showingForgeGraph = false; private var forgeEditMode: ForgeEditMode?
-  private var rhodesTrials: [ResearchRhodesSummary] = []; private var rhodesDetail: ResearchRhodesDetail?; nonisolated(unsafe) private var rhodesPollTask: Task<Void, Never>?
+  private var rhodesTrials: [ResearchRhodesSummary] = []; private var rhodesDetail: ResearchRhodesDetail?; private var openTrial: String?; nonisolated(unsafe) private var rhodesPollTask: Task<Void, Never>?
   private var indexSources: [String] = []; private var selectedIndexSource: String?; private var indexRefreshLabel: String?; private var statusMessage: String?
 
   private let scroll = NSScrollView(); private let contentStack = NSStackView()
-  private let searchField = NSTextField(); private let rhodesOpField = NSTextField()
+  private let searchField = NSTextField(); private let rhodesOpField = NSTextField(); private lazy var rhodesDetails = DetailsDisclosure(holding: rhodesOpField)
   private let forgeKindPopup = NSPopUpButton(); private let forgeTitleField = NSTextField(); private let forgeBodyField = NSTextField()
   private let rhodesBaselinePopup = NSPopUpButton(); private let indexSourceField = NSTextField()
 
@@ -352,7 +334,7 @@ final class ResearchLitePanelView: NSView {
     searchField.target = self; searchField.action = #selector(submitIndexSearch)
     rhodesOpField.placeholderString = "Operation and JSON"; rhodesOpField.setAccessibilityLabel("Operation and JSON")
     rhodesOpField.target = self; rhodesOpField.action = #selector(submitRhodesOperation)
-    forgeKindPopup.controlSize = .small; forgeKindPopup.addItems(withTitles: Self.forgeKinds); forgeKindPopup.setAccessibilityLabel("Kind")
+    forgeKindPopup.controlSize = .small; forgeKindPopup.addItems(withTitles: Self.forgeKinds.map(humanLabel)); forgeKindPopup.setAccessibilityLabel("Kind")
     forgeTitleField.placeholderString = "Title"; forgeTitleField.setAccessibilityLabel("Title")
     forgeBodyField.placeholderString = "Body"; forgeBodyField.setAccessibilityLabel("Body")
     rhodesBaselinePopup.controlSize = .small; rhodesBaselinePopup.setAccessibilityLabel("Baseline")
@@ -366,7 +348,7 @@ final class ResearchLitePanelView: NSView {
     let changed = workspacePath != path; workspacePath = path; sidebarState = state
     if changed {
       forgeRecords = []; forgeDetail = nil; forgeHistory = []; forgeGraphNodes = []; showingForgeHistory = false; showingForgeGraph = false; forgeEditMode = nil
-      rhodesTrials = []; rhodesDetail = nil; indexSession = ResearchIndexSession(); indexSources = []; selectedIndexSource = nil; indexRefreshLabel = nil
+      rhodesTrials = []; closeTrial(); indexSession = ResearchIndexSession(); indexSources = []; selectedIndexSource = nil; indexRefreshLabel = nil
       searchField.stringValue = ""; rhodesOpField.stringValue = ""; indexSourceField.stringValue = ""; forgeTitleField.stringValue = ""; forgeBodyField.stringValue = ""; statusMessage = nil
     }
     render()
@@ -374,24 +356,27 @@ final class ResearchLitePanelView: NSView {
   func updateSidebarState(_ state: ResearchSidebarState) { sidebarState = state; if surface == .plugins { render() } }
   func show(surface: ResearchSurfaceKind) {
     rhodesPollTask?.cancel(); self.surface = surface; statusMessage = nil
+    if hostMode == .unifiedNotebook, let target = surface.unifiedNotebookTarget { onDelegateToNotebook?(target); return }
     switch surface {
     case .plugins: render()
     case .forge: forgeDetail = nil; showingForgeHistory = false; showingForgeGraph = false; forgeEditMode = nil; render(); loadForgeList()
-    case .rhodes: rhodesDetail = nil; render(); loadRhodesList()
-    case .index: searchField.stringValue = indexSession.query; render(); loadIndexSources()
+    case .rhodes: closeTrial(); render(); loadRhodesList()
+    case .index:
+      searchField.stringValue = indexSession.query; render(); loadIndexSources()
+      if sidebarState.isEnabled(.forge) { loadForgeList(onError: { _ in }) }
     }
   }
-  func openRhodesTrial(_ trialID: String) { rhodesPollTask?.cancel(); surface = .rhodes; statusMessage = nil; render(); loadRhodesDetail(trialID: trialID) }
-
-  // MARK: - Async Companion RPC with Standalone Fallback
-
+  func openRhodesTrial(_ trialID: String) {
+    rhodesPollTask?.cancel()
+    if hostMode == .unifiedNotebook { onDelegateToNotebook?("experiment"); return }
+    surface = .rhodes; statusMessage = nil; render(); loadRhodesDetail(trialID: trialID)
+  }
   private func callRPC(_ action: String, _ args: Object) async throws -> Object? {
     guard let rpc = onRPC else { return nil }
     do { return try await rpc(action, args) }
     catch let refusal as Refusal where refusal.code == "thread_unavailable" || refusal.code == "detached" { return nil }
     catch let refusal as Refusal { throw ResearchCLIError.failed(code: refusal.code) }
   }
-
   private func invokeResearch(workspace: String, plugin: String, operation: String, payload: Object = [:]) async throws -> Any {
     if let res = try await callRPC("research-call", ["workspace": workspace, "plugin": plugin, "operation": operation, "payload": payload]) {
       return res["result"] ?? res
@@ -424,8 +409,9 @@ final class ResearchLitePanelView: NSView {
 
   // MARK: - Forge Operations
 
-  private func loadForgeList() {
-    runOp("forge", "list") { [weak self] raw in
+  private var forgeTitles: [String: String] { Dictionary(forgeRecords.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }) }
+  private func loadForgeList(onError: ((String) -> Void)? = nil) {
+    runOp("forge", "list", onError: onError) { [weak self] raw in
       guard let self else { return }
       self.forgeRecords = (raw as? [[String: Any]] ?? []).compactMap { row in
         guard let id = row["id"] as? String, let title = row["title"] as? String else { return nil }
@@ -448,8 +434,17 @@ final class ResearchLitePanelView: NSView {
       self.forgeDetail = ResearchForgeDetail(
         id: dict["id"] as? String ?? id, kind: dict["kind"] as? String ?? "note", title: dict["title"] as? String ?? id,
         body: dict["body"] as? String ?? "", digest: dict["digest"] as? String ?? "", revision: dict["revision"] as? Int ?? (revision ?? 1),
-        links: Self.parseForgeLinks(dict["links"]), evidencePath: art?["path"] as? String, evidenceState: art == nil ? nil : "Verified")
+        links: ResearchForgeLink.list(dict["links"], .made, titles: self.forgeTitles), evidencePath: art?["path"] as? String, evidenceState: art == nil ? nil : "Verified")
       self.showingForgeHistory = false; self.showingForgeGraph = false; self.forgeEditMode = nil; self.statusMessage = nil
+      self.loadForgeLineage(id: id)
+    }
+  }
+  /// The records that link to the open one. It holds the links it made itself.
+  private func loadForgeLineage(id: String) {
+    runOp("forge", "lineage", payload: ["id": id]) { [weak self] raw in
+      guard let self, self.forgeDetail?.id == id, let answer = raw as? [String: Any] else { return }
+      self.forgeDetail?.links.removeAll { $0.direction == .received }
+      self.forgeDetail?.links += ResearchForgeLink.list(answer["linked_from"], .received)
     }
   }
   private func loadForgeHistory(id: String) {
@@ -467,7 +462,7 @@ final class ResearchLitePanelView: NSView {
       guard let self else { return }
       self.forgeGraphNodes = (raw as? [[String: Any]] ?? []).compactMap { row in
         guard let id = row["id"] as? String else { return nil }
-        return ResearchForgeGraphNode(id: id, links: Self.parseForgeLinks(row["links"]))
+        return ResearchForgeGraphNode(id: id, links: ResearchForgeLink.list(row["links"], .made, titles: self.forgeTitles))
       }
       self.showingForgeGraph = true; self.showingForgeHistory = false; self.forgeEditMode = nil; self.statusMessage = nil
     }
@@ -478,7 +473,7 @@ final class ResearchLitePanelView: NSView {
     guard !title.isEmpty else { statusMessage = "Invalid input"; render(); return }
     let op: String; let payload: Object
     switch mode {
-    case .create: op = "create"; payload = ["kind": forgeKindPopup.titleOfSelectedItem ?? "finding", "title": title, "body": forgeBodyField.stringValue]
+    case .create: op = "create"; payload = ["kind": Self.forgeKinds[max(0, forgeKindPopup.indexOfSelectedItem)], "title": title, "body": forgeBodyField.stringValue]
     case .revise(let id, let rev): op = "revise"; payload = ["id": id, "revision": rev, "title": title, "body": forgeBodyField.stringValue]
     }
     runOp("forge", op, payload: payload) { [weak self] raw in
@@ -487,13 +482,6 @@ final class ResearchLitePanelView: NSView {
       if let id = (raw as? [String: Any])?["id"] as? String { self.loadForgeDetail(id: id) }
     }
   }
-  private static func parseForgeLinks(_ value: Any?) -> [String] {
-    (value as? [[String: Any]] ?? []).compactMap { l -> String? in
-      guard let rel = l["relation"] as? String, let t = l["id"] as? String else { return nil }
-      return "\(rel) · \(t)@v\(l["revision"] as? Int ?? 1)"
-    }
-  }
-
   // MARK: - Rhodes Operations
   func loadRhodesList() {
     let ws = workspacePath; guard !ws.isEmpty else { return }
@@ -508,31 +496,34 @@ final class ResearchLitePanelView: NSView {
       self.render()
     }
   }
-  private func loadRhodesDetail(trialID: String, pollIfRunning: Bool = true) {
-    runOp("rhodes", "export", payload: ["id": trialID]) { [weak self] raw in
-      guard let self, let dict = raw as? [String: Any],
+  /// OPENTRIAL holds the trial that is asked for, so an answer that comes after Back opens nothing.
+  private func loadRhodesDetail(trialID: String) {
+    openTrial = trialID
+    runOp("rhodes", "export", payload: ["id": trialID], onError: { [weak self] badge in
+      guard let self, self.openTrial == trialID else { return }
+      self.statusMessage = badge; self.followRhodes(trialID)
+    }) { [weak self] raw in
+      guard let self, self.openTrial == trialID, let dict = raw as? [String: Any],
             let trialDict = dict["trial"] as? [String: Any], let summary = Self.parseRhodesSummary(trialDict) else { return }
-      let traces = (dict["trace"] as? [[String: Any]] ?? []).map { s -> String in
-        "Rollout \((s["step"] as? Int ?? 0) + 1) · \((s["matched"] as? Int ?? 0) != 0 ? "Passed" : "Missed") · \(s["elapsed_ms"] as? Int ?? 0) ms"
-      }
+      let traces = (dict["trace"] as? [[String: Any]] ?? []).map(rolloutLine)
       let orch = dict["orchestra"] as? [String: Any]
       let prev = self.rhodesDetail?.summary.id == trialID ? self.rhodesDetail : nil
       self.rhodesDetail = ResearchRhodesDetail(
-        summary: summary, traceLines: traces, orchestraDecision: orch?["decision"] as? String,
+        summary: summary, cause: TrialCause(stored: trialDict["reason"] as? String), traceLines: traces, orchestraDecision: orch?["decision"] as? String,
         orchestraSequence: orch?["sequence"] as? Int, replayStatus: prev?.replayStatus, compareStatus: prev?.compareStatus)
       self.statusMessage = nil
-      if pollIfRunning && summary.state == "running" { self.scheduleRhodesPoll(trialID: trialID) }
+      self.followRhodes(trialID)
     }
   }
-  private func scheduleRhodesPoll(trialID: String) {
+  private func closeTrial() { rhodesPollTask?.cancel(); openTrial = nil; rhodesDetail = nil }
+  /// Reads a running trial again one second after each answer, for as long as it runs and stays open.
+  private func followRhodes(_ trialID: String) {
     rhodesPollTask?.cancel()
+    guard rhodesDetail?.summary.id == trialID, rhodesDetail?.summary.isRunning == true else { return }
     rhodesPollTask = Task { @MainActor [weak self] in
-      for _ in 0..<400 {
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        guard let self, !Task.isCancelled, self.surface == .rhodes,
-              self.rhodesDetail?.summary.id == trialID, self.rhodesDetail?.summary.state == "running" else { return }
-        self.loadRhodesDetail(trialID: trialID, pollIfRunning: false)
-      }
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      guard let self, !Task.isCancelled, self.surface == .rhodes, self.rhodesDetail?.summary.id == trialID else { return }
+      self.loadRhodesDetail(trialID: trialID)
     }
   }
   @objc private func submitRhodesOperation() {
@@ -559,7 +550,7 @@ final class ResearchLitePanelView: NSView {
     runOp("rhodes", "replay", payload: ["id": trialID], onError: { [weak self] b in self?.rhodesDetail?.replayStatus = b }) { [weak self] raw in
       let dict = raw as? [String: Any]; let ok = (dict?["parity"] as? Bool) == true
       let dec = (dict?["decision"] as? String)?.capitalized ?? ""
-      let suffix = (dict?["sequence"] as? Int).map { " · \(dec) · #\($0)" } ?? ""
+      let suffix = dec.isEmpty ? "" : " · \(dec)"
       self?.rhodesDetail?.replayStatus = (ok ? "Replay verified" : "Replay mismatch") + suffix
     }
   }
@@ -575,13 +566,15 @@ final class ResearchLitePanelView: NSView {
       }
       guard let baseline, !baseline.isEmpty else { self.rhodesDetail?.compareStatus = "Not comparable"; self.render(); return }
       self.runOp("rhodes", "compare", payload: ["id": trialID, "baseline": baseline], onError: { [weak self] b in self?.rhodesDetail?.compareStatus = b }) { [weak self] raw in
-        let deltaPct = Int((((raw as? [String: Any])?["delta"] as? Double ?? 0.0) * 100.0).rounded())
-        self?.rhodesDetail?.compareStatus = "Compare · \(baseline) · \(deltaPct >= 0 ? "+" : "")\(deltaPct)%"
+        let answer = raw as? [String: Any]
+        guard let delta = answer?["delta"] as? Double else { self?.rhodesDetail?.compareStatus = "Not comparable"; return }
+        let points = Int((delta * 100).rounded())
+        self?.rhodesDetail?.compareStatus = "Against \(AnswersFrom(stored: answer?["baseline_from"]).after(baseline)) · \(points < 0 ? "−" : "+")\(abs(points)) points"
       }
     }
   }
-  private func reconcileTrial(trialID: String) { runOp("rhodes", "reconcile", payload: ["id": trialID]) { [weak self] _ in self?.statusMessage = nil; self?.loadRhodesDetail(trialID: trialID, pollIfRunning: false) } }
-  private func cancelTrial(trialID: String) { runOp("rhodes", "cancel", payload: ["id": trialID]) { [weak self] _ in self?.loadRhodesDetail(trialID: trialID, pollIfRunning: false) } }
+  private func reconcileTrial(trialID: String) { runOp("rhodes", "reconcile", payload: ["id": trialID]) { [weak self] _ in self?.statusMessage = nil; self?.loadRhodesDetail(trialID: trialID) } }
+  private func cancelTrial(trialID: String) { runOp("rhodes", "cancel", payload: ["id": trialID]) { [weak self] _ in self?.loadRhodesDetail(trialID: trialID) } }
 
   // MARK: - Index Operations
   private func applyIndexSources(_ raw: Any, preferred: String? = nil) {
@@ -609,7 +602,7 @@ final class ResearchLitePanelView: NSView {
   private func refreshIndexSources() {
     runOp("index", "refresh") { [weak self] raw in
       let docs = (raw as? [String: Any])?["documents"] as? Int ?? 0
-      self?.indexRefreshLabel = "\(docs) documents"; self?.statusMessage = nil; self?.loadIndexSources()
+      self?.indexRefreshLabel = docs == 1 ? "1 document" : "\(docs) documents"; self?.statusMessage = nil; self?.loadIndexSources()
     }
   }
   @objc private func submitIndexSearch() {
@@ -644,25 +637,21 @@ final class ResearchLitePanelView: NSView {
   private static func parseRhodesSummary(_ row: [String: Any]) -> ResearchRhodesSummary? {
     guard let id = row["id"] as? String else { return nil }
     return ResearchRhodesSummary(id: id, state: row["state"] as? String ?? "unknown", model: row["model"] as? String ?? "",
-      total: row["total"] as? Int ?? 0, finished: row["finished"] as? Int ?? 0, score: row["score"] as? Double)
+      total: row["total"] as? Int ?? 0, finished: row["finished"] as? Int ?? 0, score: row["score"] as? Double, answersFrom: AnswersFrom(stored: row["answers_from"]))
   }
 
   // MARK: - Rendering
   private func addFull(_ view: NSView) { contentStack.addArrangedSubview(view); view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true }
   private func render() {
     for sub in contentStack.arrangedSubviews { contentStack.removeArrangedSubview(sub); sub.removeFromSuperview() }
-    if let statusMessage { let b = label(statusMessage, secondary: true); b.textColor = .systemOrange; addFull(b) }
+    if let statusMessage { let b = label(statusMessage, secondary: true); b.textColor = StateTone.warn.color; addFull(b) }
     switch surface { case .plugins: renderPlugins(); case .forge: renderForge(); case .rhodes: renderRhodes(); case .index: renderIndex() }
   }
   private func renderPlugins() {
     addFull(label("Research", secondary: true))
-    let items = sidebarState.installedLiteEntries
-    if items.isEmpty { addFull(label("Unavailable", secondary: true)) }
-    else {
-      for kind in items {
-        let on = sidebarState.isEnabled(kind)
-        addFull(makeActionRow(title: kind.pickerTitle, badge: on ? "Enabled" : "Disabled", selected: on) { [weak self] in self?.onTogglePlugin?(kind, !on) })
-      }
+    for kind in ResearchEntryKind.litePlugins {
+      let on = sidebarState.isEnabled(kind)
+      addFull(makeActionRow(title: kind.pickerTitle, badge: sidebarState.stateTitle(kind), selected: on) { [weak self] in self?.onTogglePlugin?(kind, !on) })
     }
     if onOpenAllPlugins != nil { contentStack.addArrangedSubview(smallButton("All plugins…") { [weak self] in self?.onOpenAllPlugins?() }) }
   }
@@ -679,8 +668,8 @@ final class ResearchLitePanelView: NSView {
       addFull(label("Graph", secondary: true))
       if forgeGraphNodes.isEmpty { addFull(label("No links", secondary: true)); return }
       for node in forgeGraphNodes {
-        addFull(makeActionRow(title: node.id, subtitle: node.links.count == 1 ? "1 link" : "\(node.links.count) links") { [weak self] in self?.loadForgeDetail(id: node.id) })
-        for lnk in node.links { addFull(label(lnk, secondary: true)) }
+        addFull(makeActionRow(title: forgeTitles[node.id] ?? "Record not listed", subtitle: node.links.isEmpty ? "No links" : node.links.count == 1 ? "1 link" : "\(node.links.count) links") { [weak self] in self?.loadForgeDetail(id: node.id) })
+        for link in node.links { addFull(label("\(link.words) · \(link.title) · v\(link.revision)", secondary: true)) }
       }
       return
     }
@@ -688,7 +677,7 @@ final class ResearchLitePanelView: NSView {
       contentStack.addArrangedSubview(smallButton("Back") { [weak self] in self?.showingForgeHistory = false; self?.render() })
       addFull(label("History · \(detail.title)", secondary: true))
       for rev in forgeHistory {
-        addFull(makeActionRow(title: rev.rowLabel, subtitle: String(rev.digest.prefix(10))) { [weak self] in
+        addFull(makeActionRow(title: rev.rowLabel) { [weak self] in
           self?.showingForgeHistory = false; self?.forgeDetail = nil; self?.render(); self?.loadForgeDetail(id: rev.id, revision: rev.revision)
         })
       }
@@ -702,10 +691,15 @@ final class ResearchLitePanelView: NSView {
         self.forgeTitleField.stringValue = detail.title; self.forgeBodyField.stringValue = detail.body; self.render()
       }
       contentStack.addArrangedSubview(stack([back, revise, smallButton("History") { [weak self] in self?.loadForgeHistory(id: detail.id) }, smallButton("Graph") { [weak self] in self?.loadForgeGraph() }], spacing: 6))
-      addFull(label(detail.title)); addFull(label("\(detail.kind) · v\(detail.revision) · \(detail.digest.prefix(12))", secondary: true))
-      if !detail.body.isEmpty { let b = NSTextField(wrappingLabelWithString: detail.body); b.font = WorkspaceType.reading(12.5); addFull(b) }
-      if let ev = detail.evidenceState { addFull(label("Evidence · \(ev)\(detail.evidencePath.map { " · \($0)" } ?? "")", secondary: true)) }
-      if !detail.links.isEmpty { addFull(label("Lineage", secondary: true)); for l in detail.links { addFull(label(l, secondary: true)) } }
+      addFull(label(detail.title)); addFull(label("\(humanLabel(detail.kind)) · v\(detail.revision)", secondary: true))
+      if !detail.body.isEmpty { let b = NSTextField(wrappingLabelWithString: detail.body); b.font = WorkspaceType.reading(12); addFull(b) }
+      if let ev = detail.evidenceState { addFull(label("Evidence · \(humanLabel(ev))\(detail.evidencePath.map { " · \($0)" } ?? "")", secondary: true)) }
+      if !detail.links.isEmpty { 
+        addFull(label("Lineage", secondary: true))
+        for link in detail.links {
+          addFull(makeActionRow(title: link.title, subtitle: link.words, badge: "v\(link.revision)") { [weak self] in self?.loadForgeDetail(id: link.id, revision: link.revision) })
+        }
+      }
       return
     }
     let newBtn = smallButton("New") { [weak self] in
@@ -715,53 +709,54 @@ final class ResearchLitePanelView: NSView {
     contentStack.addArrangedSubview(stack([newBtn, smallButton("Graph") { [weak self] in self?.loadForgeGraph() }], spacing: 8))
     if forgeRecords.isEmpty { addFull(label("No records", secondary: true)); return }
     for rec in forgeRecords {
-      addFull(makeActionRow(title: rec.title, subtitle: "\(rec.kind) · v\(rec.revision)") { [weak self] in self?.loadForgeDetail(id: rec.id) })
+      addFull(makeActionRow(title: rec.title, subtitle: "\(humanLabel(rec.kind)) · v\(rec.revision)") { [weak self] in self?.loadForgeDetail(id: rec.id) })
     }
   }
   private func renderRhodes() {
-    addFull(rhodesOpField)
-    if let detail = rhodesDetail {
-      contentStack.addArrangedSubview(smallButton("Back") { [weak self] in self?.rhodesPollTask?.cancel(); self?.rhodesDetail = nil; self?.loadRhodesList() })
-      addFull(label("\(detail.summary.id)  ·  \(detail.summary.stateTitle)"))
-      addFull(label("\(detail.summary.scoreLabel)  ·  \(detail.summary.finished)/\(detail.summary.total) rollouts", secondary: true))
-      addFull(label("Model  ·  \(detail.summary.model)", secondary: true))
-      if let dec = detail.orchestraDecision { addFull(label("Controller  ·  \(dec.capitalized)\(detail.orchestraSequence.map { "  ·  #\($0)" } ?? "")", secondary: true)) }
-      if let replay = detail.replayStatus { addFull(label(replay, secondary: true)) }
-      if let cmp = detail.compareStatus { addFull(label(cmp, secondary: true)) }
-      let baselines = rhodesTrials.map(\.id).filter { $0 != detail.summary.id }
-      if !baselines.isEmpty {
-        let prevSel = rhodesBaselinePopup.titleOfSelectedItem
-        rhodesBaselinePopup.removeAllItems(); rhodesBaselinePopup.addItems(withTitles: baselines)
-        if let prevSel, baselines.contains(prevSel) { rhodesBaselinePopup.selectItem(withTitle: prevSel) }
-        addFull(rhodesBaselinePopup)
-      }
-      contentStack.addArrangedSubview(stack([
-        smallButton("Verify replay") { [weak self] in self?.verifyReplay(trialID: detail.summary.id) },
-        smallButton("Compare") { [weak self] in self?.compareTrial(trialID: detail.summary.id, baselineID: self?.rhodesBaselinePopup.titleOfSelectedItem) },
-        smallButton("Reconcile") { [weak self] in self?.reconcileTrial(trialID: detail.summary.id) },
-      ], spacing: 6))
-      contentStack.addArrangedSubview(stack([
-        smallButton("Cancel", enabled: detail.summary.state == "running") { [weak self] in self?.cancelTrial(trialID: detail.summary.id) },
-        smallButton("Export") { [weak self] in self?.loadRhodesDetail(trialID: detail.summary.id, pollIfRunning: false) },
-      ], spacing: 6))
-      for line in detail.traceLines { addFull(label(line, secondary: true)) }
-      return
-    }
-    if rhodesTrials.isEmpty { addFull(label("No experiments", secondary: true)); return }
+    if let detail = rhodesDetail { renderTrial(detail); return }
+    if rhodesTrials.isEmpty { addFull(label("No experiments", secondary: true)) }
     for t in rhodesTrials {
-      addFull(makeActionRow(title: t.id, subtitle: "\(t.finished)/\(t.total)", badge: t.stateTitle) { [weak self] in self?.loadRhodesDetail(trialID: t.id) })
+      addFull(makeActionRow(title: t.id, subtitle: t.rowTitle, badge: t.progress) { [weak self] in self?.loadRhodesDetail(trialID: t.id) })
     }
+    addFull(rhodesDetails)  // Only a new trial and its check have no button: a person rarely writes a specification.
+  }
+  private func renderTrial(_ detail: ResearchRhodesDetail) {
+    let trial = detail.summary
+    contentStack.addArrangedSubview(smallButton("Back") { [weak self] in self?.closeTrial(); self?.render(); self?.loadRhodesList() })
+    addFull(label("\(trial.id)  ·  \(trial.stateTitle)"))
+    if let cause = detail.cause { addFull(label("Cause · \(cause.words)", secondary: true)) }
+    addFull(label(["\(trial.progress) rollouts", trial.scoreLabel].compactMap { $0 }.joined(separator: " · "), secondary: true))
+    addFull(label("Model · \(trial.answersFrom.after(trial.model))", secondary: true))
+    if let decision = detail.orchestraDecision { addFull(label("Controller · \(decision.capitalized)", secondary: true)) }
+    var actions: [NSView] = []
+    if trial.isRunning {
+      actions.append(smallButton("Cancel") { [weak self] in self?.cancelTrial(trialID: trial.id) })
+      actions.append(smallButton("Check runner") { [weak self] in self?.reconcileTrial(trialID: trial.id) })
+    }
+    if detail.orchestraDecision != nil { actions.append(smallButton("Verify replay") { [weak self] in self?.verifyReplay(trialID: trial.id) }) }
+    let baselines = trial.isCompleted ? rhodesTrials.filter { $0.isCompleted && $0.id != trial.id }.map(\.id) : []
+    if !baselines.isEmpty {
+      let chosen = rhodesBaselinePopup.titleOfSelectedItem
+      rhodesBaselinePopup.removeAllItems(); rhodesBaselinePopup.addItems(withTitles: baselines)
+      if let chosen, baselines.contains(chosen) { rhodesBaselinePopup.selectItem(withTitle: chosen) }
+      actions.append(smallButton("Compare") { [weak self] in self?.compareTrial(trialID: trial.id, baselineID: self?.rhodesBaselinePopup.titleOfSelectedItem) })
+      actions.append(rhodesBaselinePopup)
+    }
+    if !actions.isEmpty { contentStack.addArrangedSubview(stack(actions, spacing: 8)) }
+    for line in [detail.replayStatus, detail.compareStatus].compactMap({ $0 }) { addFull(label(line, secondary: true)) }
+    for line in detail.traceLines { addFull(label(line, secondary: true)) }
   }
   private func renderIndex() {
     if let doc = indexSession.opened {
       contentStack.addArrangedSubview(smallButton("Back") { [weak self] in
         self?.indexSession.returnToResults(); self?.searchField.stringValue = self?.indexSession.query ?? ""; self?.render()
       })
-      addFull(label("\(doc.ref)  ·  \(doc.sha.prefix(12))"))
+      let name = ResearchSourceName(ref: doc.ref, titles: forgeTitles)
+      addFull(label(name.title)); addFull(label(name.origin, secondary: true))
       if let badge = doc.statusBadge { addFull(label(badge, secondary: true)) }
       else {
         let body = NSTextField(wrappingLabelWithString: String((doc.summary ?? doc.body ?? "").prefix(4096)))
-        body.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular); addFull(body)
+        body.font = .monospacedSystemFont(ofSize: 11, weight: .regular); addFull(body)
       }
       return
     }
@@ -773,27 +768,28 @@ final class ResearchLitePanelView: NSView {
       }
     }
     contentStack.addArrangedSubview(stack(filterBtns, spacing: 6))
-    searchField.stringValue = indexSession.query; addFull(searchField); addFull(indexSourceField)
+    searchField.stringValue = indexSession.query; addFull(searchField)
+    if indexSession.searched && indexSession.hits.isEmpty { addFull(label("No match", secondary: true)) }
+    for hit in indexSession.hits {
+      let name = ResearchSourceName(ref: hit.ref, titles: forgeTitles)
+      addFull(makeActionRow(title: name.title, subtitle: name.origin, selected: hit.ref == indexSession.selectedRef) { [weak self] in self?.openIndexHit(hit) })
+      if !hit.excerpt.isEmpty {
+        let found = NSTextField(wrappingLabelWithString: ""); found.attributedStringValue = excerptText(hit.excerpt, query: indexSession.query); addFull(found)
+      }
+    }
+    addFull(label("Sources", secondary: true))
+    for src in indexSources {
+      addFull(makeActionRow(title: src, selected: src == selectedIndexSource) { [weak self] in
+        self?.selectedIndexSource = src; self?.indexSourceField.stringValue = src; self?.render()
+      })
+    }
+    if indexSources.isEmpty { addFull(label("No sources", secondary: true)) }
+    addFull(indexSourceField)
     contentStack.addArrangedSubview(stack([
       smallButton("Add") { [weak self] in self?.addIndexSource() },
       smallButton("Remove") { [weak self] in self?.removeIndexSource() },
       smallButton("Refresh") { [weak self] in self?.refreshIndexSources() },
     ], spacing: 6))
     if let refreshed = indexRefreshLabel { addFull(label(refreshed, secondary: true)) }
-    if !indexSources.isEmpty {
-      addFull(label("Sources", secondary: true))
-      for src in indexSources {
-        addFull(makeActionRow(title: src, selected: src == selectedIndexSource) { [weak self] in
-          self?.selectedIndexSource = src; self?.indexSourceField.stringValue = src; self?.render()
-        })
-      }
-    }
-    if indexSession.searched && indexSession.hits.isEmpty { addFull(label("No match", secondary: true)); return }
-    for hit in indexSession.hits {
-      addFull(makeActionRow(title: hit.ref, subtitle: String(hit.sha.prefix(10)), selected: hit.ref == indexSession.selectedRef) { [weak self] in self?.openIndexHit(hit) })
-      if !hit.excerpt.isEmpty {
-        let ex = NSTextField(wrappingLabelWithString: hit.excerpt); ex.font = .systemFont(ofSize: 11.5); ex.textColor = .secondaryLabelColor; addFull(ex)
-      }
-    }
   }
 }

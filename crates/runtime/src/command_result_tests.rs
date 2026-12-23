@@ -12,22 +12,22 @@ fn scratch(name: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn exit(ending: &str, status: Option<i64>, code: Option<&str>) -> Exit {
-    Exit { ending: ending.to_owned(), status, code: code.map(str::to_owned), duration_ms: 42, file_manifest: None }
+fn exit(ending: Ending, status: Option<i64>, code: Option<&str>) -> Exit {
+    Exit { ending, status, code: code.map(str::to_owned), duration_ms: 42, file_manifest: None, ended_ms: None }
 }
 
 #[test]
 fn exit_three_reads_failed_with_its_exit_code() {
-    let failed = ending(Some(&exit("exited", Some(3), None)));
+    let failed = ending(Some(&exit(Ending::Exited, Some(3), None)));
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["exit_status"], 3);
     assert_eq!(failed["duration_ms"], 42);
-    assert_eq!(ending(Some(&exit("exited", Some(0), None)))["state"], "done");
-    assert_eq!(ending(Some(&exit("timeout", Some(-9), Some("command_timeout"))))["state"], "timeout");
-    let cancelled = ending(Some(&exit("cancelled", Some(-15), Some("command_cancelled"))));
+    assert_eq!(ending(Some(&exit(Ending::Exited, Some(0), None)))["state"], "done");
+    assert_eq!(ending(Some(&exit(Ending::Timeout, Some(-9), Some("command_timeout"))))["state"], "timeout");
+    let cancelled = ending(Some(&exit(Ending::Cancelled, Some(-15), Some("command_cancelled"))));
     assert_eq!(cancelled["state"], "cancelled");
     assert_eq!(cancelled["ending"], "command_cancelled");
-    assert_eq!(ending(Some(&exit("signaled", Some(-11), Some("command_signal_11"))))["signal"], 11);
+    assert_eq!(ending(Some(&exit(Ending::Signaled, Some(-11), Some("command_signal_11"))))["signal"], 11);
     assert_eq!(ending(None)["state"], "running");
 }
 
@@ -103,8 +103,15 @@ fn fake_tokens_in_output_are_redacted() {
 }
 
 #[test]
+fn a_printed_sign_in_file_is_redacted_and_ordinary_json_is_not() {
+    let file = "{\n  \"access_token\": \"abc 123\\\"def\",\n  'password': 'hunter two',\n  \"max_tokens\": 4096\n}\nPASSWORD=\"p@ss word\"";
+    let shown = "{\n  \"access_token\": \"[redacted]\",\n  'password': '[redacted]',\n  \"max_tokens\": 4096\n}\nPASSWORD=\"[redacted]\"";
+    assert_eq!(redact(file), shown);
+}
+
+#[test]
 fn terminal_manifest_is_retained_even_for_failed_commands() {
-    let mut failed = exit("exited", Some(3), None);
+    let mut failed = exit(Ending::Exited, Some(3), None);
     failed.file_manifest = Some(json!({
         "status": "complete", "reason": null,
         "files": [{"path": "/out/summary.json", "bytes": 1048577, "sha256": "a".repeat(64)}],
@@ -122,6 +129,51 @@ fn terminal_manifest_is_retained_even_for_failed_commands() {
     assert_eq!(files(None)["reason"], "job_running");
 }
 
+
+/// The film of 22 December: `latexmk` in the project, four declared files, 3 KB of its own noise.
+const LATEXMK: &str = "Use of uninitialized value in concatenation (.) or string at latexmk line 1425.\npdflatex: pdflatex33219.fls: Operation not permitted\nLatexmk: No log file was found, neither the expected one, 'odd.log', nor one in '.'.\n";
+
+fn hinted(exit: &Exit, stderr: Option<&str>, stdout: Option<&str>, workspace: Option<&Path>) -> Value {
+    let job = Job {
+        schema: JOB_SCHEMA.to_owned(), operation: "a".repeat(64), cwd: Some(PathBuf::from("/project")),
+        writes: vec![PathBuf::from("/project/odd.pdf"), PathBuf::from("/project/build")], started_ms: None,
+    };
+    json!(recovery::hint(&job, Some(exit), &Output { stderr, stdout }, workspace))
+}
+
+#[test]
+fn a_reported_system_refusal_names_the_line_and_what_was_writable() -> Result<()> {
+    let failed = exit(Ending::Exited, Some(12), None);
+    let project = Some(Path::new("/project"));
+    let hint = hinted(&failed, Some(LATEXMK), Some("Latexmk: applying rule 'pdflatex'...\n"), project);
+    ensure!(hint["code"] == "system_refusal_reported", "{hint}");
+    ensure!(hint["reported"] == "pdflatex: pdflatex33219.fls: Operation not permitted", "{hint}");
+    ensure!(hint["writable"] == json!(["odd.pdf", "build"]), "{hint}");
+    let message = hint["message"].as_str().context("message")?;
+    ensure!(message.contains("literal name, not a pattern") && message.contains("more than one cause"), "{message}");
+    ensure!(!message.contains("sandbox"), "the text does not say who refused: {message}");
+    ensure!(message.ends_with("pass it one folder as its output folder and list that folder."), "what to do next: {message}");
+
+    let read_only = "touch: x: Read-only file system\n";
+    ensure!(hinted(&failed, None, Some(read_only), project)["reported"] == read_only.trim(), "a merged stream counts");
+    ensure!(hinted(&failed, Some(LATEXMK), None, None)["writable"] == json!(["/project/odd.pdf", "/project/build"]));
+    let collision = format!("{LATEXMK}FileExistsError: [Errno 17] File exists: 'build'\n");
+    ensure!(hinted(&failed, Some(&collision), None, project)["code"] == "writable_root_already_exists");
+    Ok(())
+}
+
+#[test]
+fn a_system_refusal_is_reported_only_for_a_status_above_zero() {
+    for ended in [
+        exit(Ending::Exited, Some(0), None),
+        exit(Ending::Timeout, Some(-9), Some("command_timeout")),
+        exit(Ending::Signaled, Some(-11), Some("command_signal_11")),
+        exit(Ending::Exited, None, None),
+    ] {
+        assert!(hinted(&ended, Some(LATEXMK), None, None).is_null(), "{:?}", ended.ending);
+    }
+    assert!(hinted(&exit(Ending::Exited, Some(1), None), Some("undefined control sequence\n"), None, None).is_null());
+}
 
 #[test]
 fn registered_external_job_does_not_become_a_command_result() -> Result<()> {

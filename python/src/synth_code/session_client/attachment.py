@@ -269,6 +269,14 @@ class LocalRunDiscovery:
                 )
         return tuple(discovered)
 
+    @classmethod
+    def saved_run_ids(cls, state_dir: Path) -> tuple[str, ...]:
+        """The runs recorded in one state folder; empty when nothing was ever run there."""
+        journal = state_dir / "journal.sqlite"
+        if not journal.is_file() or journal.is_symlink():
+            return ()
+        return tuple(run_id for run_id, _, _ in cls._read_saved_runs(journal))
+
     def _probe_passive(self, state_dir: Path) -> Any:
         if self._probe_runtime is None:
             return None

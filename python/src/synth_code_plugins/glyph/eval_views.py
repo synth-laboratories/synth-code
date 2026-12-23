@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from synth_code.cells import cell_width, wrap_cells
+from synth_code.labels import code_words, said_words
 from synth_code.view import fit_cells
 from synth_code.views import Pill, Style, StyledLine
 from synth_code.views.model import CellLine
@@ -229,10 +230,10 @@ def _lane_state_text(lane: Mapping[str, Any], *, compact: bool = False) -> str:
     glyph = _lane_glyph(lane)
     if status == "completed" and lane["reward_state"] == "unavailable":
         reason = lane.get("unavailable_reason") or "unmeasured"
-        return f"{glyph} {reason}"
+        return f"{glyph} {said_words(reason)}"
     if status in {"error", "lost", "in_doubt", "cancelled"}:
         reason = lane.get("stop_reason") or lane.get("unavailable_reason") or status
-        return f"{glyph} {reason}"
+        return f"{glyph} {said_words(reason)}"
     if status == "waiting":
         wait = lane.get("waiting_on") or "waiting"
         return f"{glyph} {wait}"
@@ -321,7 +322,7 @@ def _header_lines(data: Mapping[str, Any], eval_data: Mapping[str, Any], columns
     )
 
     lines: list[StyledLine] = []
-    badge = f" {phase}"
+    badge = f" {code_words(phase)}"
     title_budget = max(8, columns - cell_width(badge) - 2)
     title_fitted = fit_cells(title_base, title_budget)
     gap = max(1, columns - cell_width(title_fitted) - cell_width(badge))

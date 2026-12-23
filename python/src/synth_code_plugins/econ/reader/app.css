@@ -234,6 +234,9 @@ form button:hover { background: #353835; }
 .catalog-row p { color: #404340; margin-top: 7px; max-width: 72ch; }
 .catalog-row small, .catalog-meta { color: var(--muted); font-size: 14px; }
 .catalog-row small { display: block; margin-top: 10px; }
+.fetch { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin-top: 12px; font-size: 13px; }
+.fetch dt { color: var(--muted); }
+.fetch dd { margin: 0; overflow-wrap: anywhere; user-select: all; }
 .catalog-meta { justify-content: space-between; padding: 18px 0; border-top: 1px solid var(--line); }
 @media (min-width: 900px) {
   .spread > aside { position: sticky; top: 26px; max-height: calc(100vh - 52px); overflow-y: auto; }

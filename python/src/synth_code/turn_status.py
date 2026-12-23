@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .cells import cell_width
 from .live_turns import LiveRetry, LiveTurns, RetryState, format_retry_label
 from .renderer_events import RenderEvent
 from .turn_phase import TurnPhase, turn_phase
@@ -20,6 +21,7 @@ _SECONDS_PER_MINUTE = 60
 _MS_PER_SECOND = 1000
 _FRAME_MS = 125
 _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+STOP_HINT = "Ctrl+C stop"
 
 
 class TurnStatusKind(StrEnum):
@@ -52,14 +54,18 @@ class JournalConnection(StrEnum):
         return self in (JournalConnection.DISCONNECTED, JournalConnection.RESYNCING)
 
 
+_WORKING = frozenset({TurnStatusKind.THINKING, TurnStatusKind.RUNNING_TOOL, TurnStatusKind.WRITING,
+                      TurnStatusKind.APPLYING_DECISION})
+NEEDS_YOU = "Needs you"
 _LABELS = {
     TurnStatusKind.IDLE: "Idle",
     TurnStatusKind.THINKING: "Thinking",
     TurnStatusKind.RUNNING_TOOL: "Running tool",
     TurnStatusKind.ACCESS_REVOKED: "Access revoked",
     TurnStatusKind.WRITING: "Writing",
-    TurnStatusKind.AWAITING_APPROVAL: "Awaiting approval",
-    TurnStatusKind.APPLYING_DECISION: "Applying decision",
+    TurnStatusKind.AWAITING_APPROVAL: NEEDS_YOU,
+    # The talk says what was decided; the line says only that the turn goes on.
+    TurnStatusKind.APPLYING_DECISION: "Working",
     TurnStatusKind.STOPPING: "Stopping…",
     TurnStatusKind.RETRYING: "Retrying",
     TurnStatusKind.LOADING_SESSION: "Loading session…",
@@ -88,6 +94,12 @@ class TurnStatus:
     retry_after_seconds: float | None = None
     # Approval cards open and undecided; the label counts them when more than one (qsb31).
     approvals: int = 0
+    # The side agent that is working; empty for Core, whose work the row shows unnamed.
+    actor: str = ""
+    # Whether Ctrl+C stops this turn: not the one of a side agent that works beside an idle Core.
+    stoppable: bool = True
+    # What the open call does, in the words of its row (`Reading page`).
+    work: str = ""
 
     def __post_init__(self) -> None:
         if type(self.gaps) is not int or self.gaps < 0:
@@ -109,7 +121,7 @@ class TurnStatus:
             return ""
         # A recovered drop reads as a state in words (qfu27 D11: `reconnects 1` beside a `Reattached` header).
         if self.has_active_gap:
-            return f"gaps {self.gaps}"
+            return "" if self.kind in (TurnStatusKind.RECONNECTING, TurnStatusKind.LOADING_SESSION) else "Reconnecting"
         # A bare `Reconnected · 1` said nothing about what 1 counts (qia27): name it or drop it.
         return "Reconnected" if self.gaps == 1 else f"Reconnected {self.gaps} times"
 
@@ -120,10 +132,8 @@ class TurnStatus:
         return max(0, int(now - self.started_at))
 
     def work_frame(self, now: float) -> str:
-        """One terminal cell while Core is actively working."""
-        if self.kind not in (
-            TurnStatusKind.THINKING, TurnStatusKind.RUNNING_TOOL, TurnStatusKind.WRITING,
-        ):
+        """One terminal cell while Core, or the side agent the owner asked, is actively working."""
+        if self.kind not in _WORKING:
             return ""
         return _FRAMES[int(now * _MS_PER_SECOND) // _FRAME_MS % len(_FRAMES)]
 
@@ -143,11 +153,20 @@ class TurnStatus:
             waits.append(max(1, math.ceil((fraction if fraction > 0 else 1.0) * _MS_PER_SECOND)))
         return min(waits) if waits else None
 
+    def working_label(self, now: float, room: int) -> str:
+        """The line above the composer: what the turn does, for how long, and the key that stops it."""
+        label = self.label(now)
+        stoppable = f"{label} · {STOP_HINT}"
+        return stoppable if label and self.stoppable and cell_width(stoppable) <= room else label
+
+    @property
+    def _word(self) -> str:
+        return self.work if self.kind is TurnStatusKind.RUNNING_TOOL and self.work else _LABELS[self.kind]
+
     def label(self, now: float) -> str:
         """The footer's status cell; empty when idle so the footer keeps its width.
 
-        Active disconnect/resync gaps render as ``gaps N`` while replay is incomplete;
-        recovered interruption episodes remain visible distinctly as ``reconnects N``.
+        An interruption reads as `Reconnecting` until the replay is complete, then as `Reconnected`.
         """
         tag = self._gap_tag()
         if self.kind is TurnStatusKind.IDLE:
@@ -166,13 +185,18 @@ class TurnStatus:
             return f"{base} · {tag}" if tag else base
         elapsed = self.elapsed_seconds(now)
         if isinstance(elapsed, StartTime):
-            base = _LABELS[self.kind]
+            base = self._word
         else:
             minutes, seconds = divmod(elapsed, _SECONDS_PER_MINUTE)
-            duration = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
-            base = f"{_LABELS[self.kind]} · {duration}"
+            hours, rest = divmod(minutes, 60)
+            # A card may wait overnight: `11h 05m`, not `665m 12s`.
+            duration = (f"{hours}h {rest:02d}m" if hours else
+                        f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s")
+            base = f"{self._word} · {duration}"
         if self.kind is TurnStatusKind.AWAITING_APPROVAL and self.approvals > 1:
             base = base.replace(_LABELS[self.kind], f"{_LABELS[self.kind]} ({self.approvals})", 1)
+        if self.actor and self.kind in _WORKING:
+            base = f"{self.actor} · {base}"
         return f"{base} · {tag}" if tag else base
 
 
@@ -192,6 +216,9 @@ def turn_status(
     applying_decision: bool = False,
     pending_approvals: int = 0,
     approval_since: float | None = None,
+    actor: str = "",
+    stoppable: bool = True,
+    work: str = "",
 ) -> TurnStatus:
     """Classify `turn`; precedence is reconnecting > stopping > applying decision > approval > retrying > tool >
     writing > thinking. Reconnecting shows with or without a turn: the link is down."""
@@ -228,17 +255,19 @@ def turn_status(
     if turn_phase(turn, timeline) is TurnPhase.STOPPING:
         kind = TurnStatusKind.STOPPING
     elif applying_decision:
-        return TurnStatus(TurnStatusKind.APPLYING_DECISION)
-    elif awaiting_approval or pending_approvals:
+        kind = TurnStatusKind.APPLYING_DECISION
+    elif awaiting_approval or pending_approvals or live.asks_owner(turn):
         kind = TurnStatusKind.AWAITING_APPROVAL
         if approval_since is not None:
             started_at = approval_since  # time since the undecided card arrived (qve35, qve43)
+        elif live.asks_owner(turn):
+            started_at = StartTime.UNKNOWN  # the call's own clock is no waiting time
     elif turn in live.retrying:
         kind = TurnStatusKind.RETRYING
         retry_detail = live.retry_details.get(turn)
     elif state["tools"]:
         kind = TurnStatusKind.RUNNING_TOOL
-    elif state.get("answered"):
+    elif state.get("answered") and not live.transcript.has_message(turn):
         # The final answer is painted: no working line in the moment before `turn.finished`.
         return IDLE if delivery_gaps == 0 else TurnStatus(TurnStatusKind.IDLE, gaps=delivery_gaps, gap_active=False)
     elif state.get("revoked_tools"):
@@ -257,4 +286,7 @@ def turn_status(
         retry_at=retry_detail.retry_at if retry_detail is not None else None,
         retry_after_seconds=retry_detail.retry_after_seconds if retry_detail is not None else None,
         approvals=pending_approvals if kind is TurnStatusKind.AWAITING_APPROVAL else 0,
+        actor=actor,
+        stoppable=stoppable,
+        work=work,
     )

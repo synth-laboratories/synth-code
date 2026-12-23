@@ -2,7 +2,7 @@
 name = "synth-code-containers-backend"
 version = "0.0.2"
 requires-python = ">=3.12,<3.13"
-dependencies = ["synth-containers==0.5.0", "packaging>=24"]
+dependencies = ["synth-containers==0.5.1", "packaging>=24"]
 
 [tool.uv]
 package = false
@@ -20,4 +20,4 @@ required-environments = [
 module = "synth_containers_backend"
 
 [tool.uv.sources]
-synth-containers = {path = "wheelhouse/synth_containers-0.5.0-py3-none-any.whl"}
+synth-containers = {path = "wheelhouse/synth_containers-0.5.1-py3-none-any.whl"}

@@ -39,6 +39,7 @@ from .side_model_bindings import (
     read_regular_file,
     read_side_role_usage_from_journal,
     reject_json_constant,
+    require_built_in_model,
     resolve_side_model_binding,
     set_side_model_binding,
     summarize_usage_cost,
@@ -393,6 +394,7 @@ def run_cli(
     elif action == "model":
         provider_arg = args.get("provider", DEFAULT_SIDE_PROVIDER)
         provider = {"synth": "inkling-2-mini", "codex": "chatgpt-subscription"}.get(provider_arg, provider_arg)
+        require_built_in_model(provider, args["model"])
         set_side_model_binding(effective_state, args["scope"], provider, args["model"], args.get("effort"))
         preference = load_side_agents_preference(effective_state)
     else:

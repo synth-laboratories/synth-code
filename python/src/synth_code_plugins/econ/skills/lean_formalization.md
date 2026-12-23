@@ -29,5 +29,5 @@ target SHA-256 digest.
 - **`compiled_only` NEVER implies `semantically_verified` or `human_approved`.**
 - A Lean proof can type-check while formalizing the wrong economic model,
   carrying a vacuous hypothesis, or mis-specifying boundary dynamics.
-- Both `Proof & Review` and `panels.lua` MUST display an explicit
+- `Proof & Review` MUST display an explicit
   `COMPILED ONLY` banner until independent semantic audit completes.

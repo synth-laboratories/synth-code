@@ -4,21 +4,24 @@ from __future__ import annotations
 import sqlite3
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field
 
 from ..limits import LIMITS
-from . import SOURCE_CONTEXT, cards, evidence, preferences, questions
+from . import SOURCE_CONTEXT, cards, evidence, excerpt, preferences, questions
 from .pairing import Sha
+from .retest import Retest
 from .state import Session
 from .storage import Closed, decode, key
 
 Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
 Target = Literal["tui", "floating", "rex", "text"]
-Panel = Literal["comparison", "question"]
+Panel = Literal["comparison", "question", "excerpt", "script"]
+# The program of these panels takes keys in a Rex pane.
+INTERACTIVE = frozenset({"excerpt", "script"})
 ACTIONS = ("inspect", "mirror", "open_evidence", "dismiss", "wait")
 PRESENCE_SECONDS = 18
 
@@ -47,13 +50,15 @@ def _location(target, position):
 
 class Command(Closed):
     action: Literal["discover", "open", "split", "mirror", "position", "pin", "follow", "inspect",
-                    "select", "open_evidence", "dismiss", "reorder", "wait", "focus", "blur"]
+                    "select", "open_evidence", "retest", "dismiss", "reorder", "wait", "focus", "blur",
+                    "next", "previous", "search_again", "open_file", "add_to_message"]
     block: Name | None = None
     target: Target | None = None
     panel: Panel | None = None
     source: Name | None = None
     selection: Sha | None = None
     question: Sha | None = None
+    document: Annotated[str, Field(min_length=1, max_length=128)] | None = None
     case: Sha | None = None
     order: Literal["source", "regressions_first"] | None = None
     position: Position | Direction | None = None
@@ -83,7 +88,48 @@ def _selection(data, head, p, now):
         if not row:
             return {}, None
         return {"ref": row["ref"], "epoch": row["epoch"]}, row
+    if p["panel"] == "excerpt" and "pin" not in p:
+        return data.get("search_by_role", {}).get("owner", {}), None
     return p.get("pin") or data.get("selected", {}), None
+
+
+def _excerpt(session, p, search, result, role):
+    """The result of the owner's last search. Its query is the owner's, so nobody else reads this panel."""
+    if role != "owner" or "query" not in search:
+        return result | {"status": "unavailable"}
+    found = excerpt.read(session.local, search)
+    acts = found.actions(pinned="pin" in p)
+    # Only the program of a Rex pane reads these keys. The terminal shows its one key below the panel, and the Mac has buttons.
+    keys = acts if p["target"] == "rex" else ()
+    allowed = [act.value for act in acts]
+    held = ["mirror", "wait", "follow" if "pin" in p else "pin", "focus", "blur",
+            *(["position"] if p["target"] in {"floating", "rex"} else [])]
+    if p.get("movement", {}).get("status") == "in_doubt":
+        held = ["mirror", "wait", "focus", "blur"]
+    current = found.standing is excerpt.Standing.CURRENT
+    return result | {"status": found.status, "ref": search["ref"], "excerpt": found.wire(), "keys": [act.value for act in keys],
+                     "offers": [{"act": act.value, "title": excerpt.KEYS[act][1].capitalize()} for act in acts],
+                     "actions": ["inspect", *(["open_evidence"] if current else []), *held, *allowed, *result["actions"]]}
+
+
+def published(session: Session):
+    """The blocks of this session as they were last published. Reading them runs no script and claims no panel."""
+    from ..block_document import documents
+    from ..surface_runtime import session_panel_directory
+
+    return documents(session_panel_directory(session.client, session.client.companion("status")))
+
+
+def _script(session, p, result, role):
+    """A block that the person's script drives. It stands on its own, whatever evidence is selected."""
+    found = next((item for item in published(session) if item.id == p["document"]), None) if role == "owner" else None
+    if found is None:
+        return result | {"status": "unavailable"}
+    now = datetime.fromtimestamp(session.clock(), UTC)
+    return result | {"status": found.state.standing.value, "document": found.id,
+                     "script": [[line.kind.value, line.text] for line in found.lines(now)],
+                     "actions": ["inspect", "mirror", "wait", "focus", "blur",
+                                 *(["position"] if p["target"] in {"floating", "rex"} else []), *result["actions"]]}
 
 
 def _base(session, data, head, p, role, now):
@@ -94,8 +140,12 @@ def _base(session, data, head, p, role, now):
     result = {"logical": p["logical"], "panel": p["panel"], "pinned": "pin" in p, "status": "stale",
               "by": p["by"], "pin_by": pin_by,
               "actions": ["dismiss"] if mutable and (not moving or role == "owner") else []}
+    if p["panel"] == "script":
+        return _script(session, p, result, role)
     if selected.get("epoch") != head.epoch or p["epoch"] != head.epoch:
         return result
+    if p["panel"] == "excerpt":
+        return _excerpt(session, p, selected, result, role)
     ref = selected.get("ref")
     try:
         content = evidence.open_ref(session.local, ref, role)
@@ -126,6 +176,9 @@ def _base(session, data, head, p, role, now):
             actions.append("decide")
         if "pin" not in p and (role == "owner" or not data.get("focus")):
             actions.extend(["reorder", "select"])
+        if role == "owner" and (retest := Retest.of(content["comparison"])) is not None:
+            actions.append("retest")
+            result["retest"] = retest.label
         if SOURCE_CONTEXT and role == "owner" and session.local.get("intent").get("notes"):
             from .priorities import compare
             check = compare(session, content["comparison"])
@@ -133,7 +186,9 @@ def _base(session, data, head, p, role, now):
                 result["guidance"] = check
         return result | content | {"status": content["comparison"]["state"], "actions": actions,
                                    "case": p["pin"].get("case") if "pin" in p else data.get("case"),
-                                   "decision": decision.get("decision") if decision else None}
+                                   "decision": decision.get("decision") if decision else None,
+                                   # Absent from a decision that 0.0.6 saved.
+                                   "decided_at": decision.get("decided_at") if decision else None}
     if role == "owner":
         from .memory import links
         result["findings"] = links(session.local, ref)
@@ -307,10 +362,10 @@ def _project(session, data, head, p, role, width, height, now):
     base["budget"] = status.get("budget")
     provenance = side_agent_provenance(status)
     prefs = preferences.current(session, head, data,
-                                interaction={"order": data["order"]} if data.get("order_epoch") == head.epoch else None,
+                                order=data["order"] if data.get("order_epoch") == head.epoch else None,
                                 pin=p.get("pin", {}).get("style"))
-    rendered = cards.render(base, prefs["effective"], width, height)
-    identity = {k: base[k] for k in ("logical", "panel", "status", "ref", "peer", "case", "decision", "question")
+    rendered = cards.render(base, preferences.panel_style(prefs["effective"]), width, height)
+    identity = {k: base[k] for k in ("logical", "panel", "status", "ref", "peer", "case", "decision", "question", "document")
                 if k in base}
     # Owner-only delivery metadata must not change what a host can observe.
     if "question" in identity:
@@ -341,7 +396,7 @@ def _project(session, data, head, p, role, width, height, now):
         summary["question"] = base["question"]
     if "record" in base:
         summary["record"] = base["record"]
-    return summary | {k: v for k, v in base.items() if k not in ("comparison", "record", "question")}
+    return summary | {k: v for k, v in base.items() if k not in ("comparison", "record", "question", "keys", "script")}
 
 
 def inspect(session: Session, block, *, role="owner", width=None, height=None):
@@ -411,7 +466,7 @@ def discover(session, role="owner"):
     return result
 
 
-def _open(session, data, head, op, role, now):
+def _open(session, data, head, op, role, now, pin=None):
     blocks = data.setdefault("blocks", {})
     if op.selection:
         selected = data.get("selected", {})
@@ -423,25 +478,29 @@ def _open(session, data, head, op, role, now):
         if op.action not in {"split", "mirror"} or op.source == op.block:
             raise ValueError("invalid_source")
         source = _block(data, op.source)
-        panel, uid = source["panel"], source.get("question")
+        panel, uid, document = source["panel"], source.get("question"), source.get("document")
         if op.question not in (None, uid) or op.panel not in (None, panel):
             raise ValueError("mirror_conflict")
     elif op.action == "open":
-        panel, uid, source = op.panel, op.question, {}
+        panel, uid, document, source = op.panel, op.question, op.document, {} if pin is None else {"pin": pin}
     else:
         raise ValueError("source_required")
-    if panel is None or (panel == "question") != bool(uid):
+    if panel is None or (panel == "question") != bool(uid) or (panel == "script") != bool(document):
         raise ValueError("invalid_panel")
-    target = op.target or preferences.current(session, head, data)["effective"]["placement"]
+    target = op.target or preferences.panel_style(preferences.current(session, head, data)["effective"])["placement"]
     proposed = {"name": op.block, "panel": panel, "target": target, "by": role, "question": uid,
-                "epoch": head.epoch, "logical": key([head.scope, panel, uid])}
+                "epoch": head.epoch, "logical": key([head.scope, panel, document or uid])}
+    if document:
+        proposed["document"] = document
     if "pin" in source:
         proposed["pin"] = source["pin"] | {"by": role}
     if op.position:
         proposed["position"] = _location(target, op.position)
     if op.block in blocks:
         existing = blocks[op.block]
-        if (any(existing.get(k) != proposed.get(k) for k in ("panel", "target", "question", "epoch"))
+        if panel == "script" and existing["panel"] == panel:
+            existing["epoch"] = head.epoch  # a block belongs to the session, not to one selection of evidence
+        if (any(existing.get(k) != proposed.get(k) for k in ("panel", "target", "question", "document", "epoch"))
                 or role != "owner" and existing["by"] != role
                 or op.position and proposed["position"] != existing.get("position")):
             raise ValueError("block_conflict")
@@ -449,9 +508,56 @@ def _open(session, data, head, op, role, now):
     elif len(blocks) >= 12:
         raise ValueError("too_many_blocks")
     card = _base(session, data, head, proposed, role, now)
-    if card["status"] in {"stale", "unavailable", "superseded", "expired"}:
+    # A result whose file changed still has its place and one way on, so its panel opens and says so.
+    if card["status"] in {"stale", "unavailable", "superseded", "expired"} and not card.keys() & {"excerpt", "script"}:
         raise ValueError("panel_unavailable")
     blocks[op.block] = proposed
+
+
+def pin_on(session: Session, block: str, ref: dict, case: str | None):
+    """Keep a comparison panel on evidence that need not be selected now. Opens the panel when it is missing."""
+    def update(data, head, now):
+        content = evidence.open_ref(session.local, ref)
+        if case is not None and not any(row["id"] == case for row in content["comparison"]["rows"]):
+            raise ValueError("case_missing")
+        settings = preferences.current(session, head, data,
+            order=data["order"] if data.get("order_epoch") == head.epoch else None)
+        pin = {"ref": ref, "case": case, "epoch": head.epoch,
+               "style": preferences.panel_style(settings["effective"]), "by": "owner"}
+        if row := data.get("blocks", {}).get(block):
+            if row["panel"] != "comparison" or row["epoch"] != head.epoch:
+                raise ValueError("block_conflict")
+            row["pin"] = pin
+        else:
+            _open(session, data, head, Command(action="open", block=block, panel="comparison", target="rex",
+                                               epoch=head.epoch), "owner", now, pin)
+
+    session.apply(update, expected=session.snapshot()[0].epoch)
+
+
+def retest(session: Session, ref: dict) -> Retest:
+    """What the comparison that `ref` pins still lacks. The person sends it, or not."""
+    found = Retest.of(evidence.open_ref(session.local, ref)["comparison"])
+    if found is None:
+        raise ValueError("action_unavailable")
+    return found
+
+
+def _move(session: Session, op: Command, role: str):
+    """Show another result of the owner's search, and only from the result that the caller has on screen."""
+    head, data = session.snapshot()
+    size = {"width": op.width, "height": op.height} | {
+        side: value for side, value in _presence(session, head, _block(data, op.block)).items() if side in ("width", "height")}
+    card = inspect(session, op.block, role=role, **size)
+    if op.frame != card["frame"]:
+        raise ValueError("frame_changed")
+    if op.action not in card["actions"]:
+        raise ValueError("action_unavailable")
+    search = session.snapshot()[1]["search_by_role"]["owner"]
+    if search["ref"] != card["ref"]:
+        raise ValueError("result_changed")
+    excerpt.move(session, search, excerpt.Act(op.action), op.epoch)
+    return inspect(session, op.block, role=role, **size)
 
 
 def command(session: Session, op: Command, role="owner"):
@@ -470,6 +576,8 @@ def command(session: Session, op: Command, role="owner"):
             time.sleep(.08)
     if not op.epoch:
         raise ValueError("epoch_required")
+    if op.action in excerpt.MOVES:
+        return _move(session, op, role)
 
     def update(data, head, now):
         if op.action in ("open", "split", "mirror"):
@@ -495,13 +603,22 @@ def command(session: Session, op: Command, role="owner"):
             if peer := card.get("peer"):
                 content["peer"] = evidence.open_ref(session.local, peer["ref"], role)
             return content | {"case": card.get("case"), "epoch": head.epoch}
+        if op.action == excerpt.Act.OPEN_FILE:
+            path, line = excerpt.file_of(session.local, excerpt.Excerpt.of(card["excerpt"]))
+            return {"path": card["excerpt"]["path"], **excerpt.page(path, line)}
+        if op.action == excerpt.Act.ADD:
+            return {"text": excerpt.Excerpt.of(card["excerpt"]).draft()}
+        if op.action == "retest":
+            return retest(session, card["ref"]).wire()
         if op.action == "pin":
             settings = preferences.current(session, head, data,
-                interaction={"order": data["order"]} if data.get("order_epoch") == head.epoch else None)
+                order=data["order"] if data.get("order_epoch") == head.epoch else None)
             p["pin"] = {"ref": card["ref"], "case": card.get("case"), "epoch": head.epoch,
-                        "style": settings["effective"], "by": role}
+                        "style": preferences.panel_style(settings["effective"]), "by": role}
             if "peer" in card:
                 p["pin"]["peer"] = card["peer"]["ref"]
+            if "excerpt" in card:
+                p["pin"] |= {field: data["search_by_role"]["owner"][field] for field in ("query", "limit")}
         elif op.action == "follow":
             p.pop("pin", None)
         elif op.action == "position" and op.position:

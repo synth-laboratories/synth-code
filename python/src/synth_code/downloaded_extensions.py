@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .extension_downloads import DownloadRefused, fetch, validate_name, verify
 from .limits import LIMITS
+from .synth_home import synth_home
 
 __all__ = ("download", "names", "read")
 
@@ -21,7 +22,7 @@ _ENTRIES_MAX = LIMITS.extension_cache_entries_max
 
 
 def _root(kind: str, *, create: bool = False) -> Path:
-    root = Path.home() / ".synth-code" / f"downloaded-{kind}s"
+    root = synth_home() / f"downloaded-{kind}s"
     if root.is_symlink() or root.parent.is_symlink():
         raise DownloadRefused(
             f"{kind}_cache_invalid",
@@ -129,7 +130,7 @@ def read(kind: str, name: str) -> str:
     if receipt is None:
         raise DownloadRefused(
             f"{kind}_not_installed",
-            f"{kind.title()} {name} is not installed. Retry its download with the Synth release pins.",
+            f"{kind.title()} {name} is not installed",
         )
     return receipt["content"]
 

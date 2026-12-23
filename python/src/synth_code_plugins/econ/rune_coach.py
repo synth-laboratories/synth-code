@@ -148,6 +148,8 @@ STAGES = (
     "Solution sketch",
     "Solution details",
 )
+# Distinct one-word names for a row too narrow for the full ones.
+STAGE_SHORT_NAMES = dict(zip(STAGES, ("Setting", "Problem", "Cruxes", "Sketch", "Details"), strict=True))
 
 
 def saved_opening(payload, directory):

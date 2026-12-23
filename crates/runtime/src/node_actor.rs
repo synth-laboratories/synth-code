@@ -4,7 +4,6 @@
 
 use anyhow::{Result, ensure};
 use engine_core::lifecycle::Job as JobLifecycle;
-use engine_core::lifecycle::Wake as WakeLifecycle;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::json;
@@ -36,6 +35,8 @@ pub(crate) struct QueuedMessage {
     forward_message_seq: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     handoff: Option<DeliveredHandoff>,
+    #[serde(flatten)]
+    standing: crate::review_standing::Standing,
     message: String,
 }
 
@@ -130,6 +131,7 @@ impl NodeActor<'_> {
                     linked_review,
                     QueuedMessage {
                         event,
+                        standing: crate::review_standing::Standing::default(),
                         message: row.get(1)?,
                         from: row.get(2)?,
                         forward_message_seq: row.get(3)?,
@@ -146,12 +148,13 @@ impl NodeActor<'_> {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut current = Vec::with_capacity(rows.len());
-        for (linked_review, message) in rows {
+        for (linked_review, mut message) in rows {
             if let Some(review_seq) = linked_review
                 && !crate::review_handoff::is_paired_review_current(tx, self.run, review_seq)?
             {
                 continue;
             }
+            message.standing = crate::review_standing::of(tx, self.run, message.event)?;
             current.push(message);
         }
         Ok(current)
@@ -231,6 +234,34 @@ impl NodeActor<'_> {
         Ok(())
     }
 
+    /// The provider paused before `turn` could answer: what the turn took from this mailbox is unread
+    /// again, except a recommendation that the turn has already resolved.
+    pub(crate) fn give_back(&self, tx: &Transaction, turn: &str) -> Result<()> {
+        tx.execute(
+            "UPDATE inbox SET consumed=NULL
+             WHERE run=?1 AND recipient=?2
+               AND consumed IN (SELECT seq FROM jobs WHERE run=?1 AND id=?3
+                                UNION ALL SELECT requested_seq FROM turn_steps WHERE run=?1 AND turn=?3)
+               AND NOT EXISTS(SELECT 1 FROM events d WHERE d.run=inbox.run AND d.kind=?4
+                                AND json_extract(d.payload,'$.message_seq')=inbox.seq)",
+            params![self.run, self.id, turn, crate::handoff_disposition::RESOLVED],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a turn took mail from this mailbox after `notice` and then did not complete, so that
+    /// nobody has answered it.
+    pub(crate) fn lost_since(&self, tx: &Transaction, notice: i64) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox i JOIN jobs j ON j.run=i.run
+               WHERE i.run=?1 AND i.recipient=?2 AND i.consumed>?3 AND j.phase<>?4
+                 AND (j.seq=i.consumed OR EXISTS(SELECT 1 FROM turn_steps s
+                        WHERE s.run=j.run AND s.turn=j.id AND s.requested_seq=i.consumed)))",
+            params![self.run, self.id, notice, crate::turn_actor::JobPhase::Complete.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
     fn queue(&self, tx: &Transaction, event: i64, text: &str) -> Result<()> {
         let count: u64 = tx.query_row(
             "SELECT count(*) FROM inbox WHERE run=? AND recipient=? AND consumed IS NULL",
@@ -255,18 +286,11 @@ impl NodeActor<'_> {
     }
 
     fn wake(&self, tx: &Transaction, event: i64, from: &str, text: &str) -> Result<()> {
-        let count: u64 = tx.query_row(
-            "SELECT count(*) FROM module_jobs WHERE run=? AND role=? AND state IN (?,?,?)",
-            params![
-                self.run,
-                self.id,
-                JobLifecycle::Ready.phase(),
-                JobLifecycle::Paused.phase(),
-                WakeLifecycle::Blocked.phase()
-            ],
-            |row| row.get(0),
-        )?;
-        let max = crate::temper_config::load(tx)?.limits().waiting_wakes_per_node;
+        let max = match crate::review_limit::of(tx, self.run, self.id)? {
+            Some(limit) => limit.value,
+            None => crate::temper_config::load(tx)?.limits().waiting_wakes_per_node,
+        };
+        let count = crate::review_limit::waiting(tx, self.run, self.id)?;
         ensure!(
             count < max,
             Code::AgentMailboxFull.limit(

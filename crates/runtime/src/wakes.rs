@@ -13,9 +13,11 @@ mod idle_cadence;
 pub(crate) mod condition;
 pub(crate) mod core_job_failure;
 pub(crate) mod core_manager;
+pub(crate) mod deadline;
 pub(crate) mod delivery;
 pub(crate) mod job_source; // 06B D2
 pub(crate) mod monitor_payload;
+mod pending;
 pub(crate) mod policy;
 pub(crate) mod rearm;
 pub(crate) mod schedule;
@@ -30,6 +32,8 @@ use serde_json::{Value, json};
 
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::set_aside::{self, RowKind};
+use pending::Row;
 pub(crate) use condition::{Condition, SignalSource};
 
 /// Migration step `wakes_v1`: appended to the journal schema, idempotent.
@@ -148,6 +152,23 @@ pub(crate) struct Pass {
     pub(crate) fired: Vec<FiredWake>,
     /// Earliest pending deadline; `None` means no time-based wake is pending.
     pub(crate) next_due_ms: Option<i64>,
+    /// Approved automation commands the driver must launch now that this pass has committed.
+    pub(crate) launches: Vec<crate::automations::jobs::Launch>,
+}
+
+impl Pass {
+    pub(crate) fn look_again(&mut self, due_ms: i64) {
+        self.next_due_ms = Some(self.next_due_ms.map_or(due_ms, |next| next.min(due_ms)));
+    }
+
+    /// Take over what one row's own pass found.
+    pub(crate) fn absorb(&mut self, row: Self) {
+        self.fired.extend(row.fired);
+        self.launches.extend(row.launches);
+        if let Some(due_ms) = row.next_due_ms {
+            self.look_again(due_ms);
+        }
+    }
 }
 
 /// Register (or replace) the wake at `(run, role, key)`. Signal wakes only match
@@ -236,73 +257,45 @@ pub(crate) fn clear_run(tx: &Transaction<'_>, run: &str) -> Result<usize> {
 /// turn has settled are first re-armed by their agent's policy ([`rearm`]).
 pub(crate) fn tick(tx: &Transaction<'_>, observed_ms: i64) -> Result<Pass> {
     let mut fired = Vec::new();
+    let mut held = false;
     delivery::mark_completed(tx, observed_ms)?;
     policy::start_runs(tx, observed_ms)?;
     rearm::settled(tx, observed_ms)?;
-    for row in pending(tx)? {
-        if let Some(trigger) = evaluate(tx, &row, observed_ms)? {
-            if idle_cadence::skip(tx, &row, &trigger, observed_ms)? {
-                continue;
-            }
-            fired.push(fire(tx, row, trigger, observed_ms)?);
+    for key in pending::keys(tx)? {
+        match set_aside::guard(tx, key.row(RowKind::Wake), observed_ms, || attend(tx, &key, observed_ms))? {
+            Some(Attended::Fired(wake)) => fired.push(wake),
+            Some(Attended::Quiet) => {}
+            Some(Attended::Held) | None => held = true,
         }
     }
     let next_due_ms = tx.query_row(
-        "SELECT min(due_ms) FROM wakes WHERE state IN (?,?) AND due_ms IS NOT NULL",
-        params![WakeState::Live.as_str(), WakeState::Armed.as_str()],
+        "SELECT min(due_ms) FROM wakes WHERE state IN (?1,?2) AND due_ms IS NOT NULL AND (NOT ?3 OR due_ms>?4)",
+        // A held wake is overdue. It fires on the pass that starts one of the waiting reviews. One
+        // that was set aside is overdue too, and `ticker::journal_pass` asks for its next try.
+        params![WakeState::Live.as_str(), WakeState::Armed.as_str(), held, observed_ms],
         |row| row.get(0),
     )?;
-    Ok(Pass { fired, next_due_ms })
+    Ok(Pass { fired, next_due_ms, ..Pass::default() })
 }
 
-struct Row {
-    run: String,
-    role: String,
-    key: String,
-    condition: Condition,
-    state: WakeState,
-    after_seq: i64,
-    due_ms: Option<i64>,
+/// What a pass did with one wake.
+enum Attended {
+    Quiet,
+    /// Its agent has as many reviews waiting as its limit allows.
+    Held,
+    Fired(FiredWake),
 }
 
-fn pending(tx: &Transaction<'_>) -> Result<Vec<Row>> {
-    let mut statement = tx.prepare(
-        "SELECT run,role,key,condition,state,after_seq,due_ms FROM wakes
-         WHERE state IN (?,?) ORDER BY run,role,key",
-    )?;
-    let raw = statement
-        .query_map(
-            params![WakeState::Live.as_str(), WakeState::Armed.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    raw.into_iter()
-        .map(|(run, role, key, condition, state, after_seq, due_ms)| {
-            Ok(Row {
-                run,
-                role,
-                key,
-                condition: Condition::decode(&condition)?,
-                state: if state == WakeState::Armed.as_str() {
-                    WakeState::Armed
-                } else {
-                    WakeState::Live
-                },
-                after_seq,
-                due_ms,
-            })
-        })
-        .collect()
+fn attend(tx: &Transaction<'_>, key: &pending::Key, observed_ms: i64) -> Result<Attended> {
+    let Some(row) = pending::load(tx, key)? else { return Ok(Attended::Quiet) };
+    let Some(trigger) = evaluate(tx, &row, observed_ms)? else { return Ok(Attended::Quiet) };
+    if idle_cadence::skip(tx, &row, &trigger, observed_ms)? {
+        return Ok(Attended::Quiet);
+    }
+    if crate::review_limit::holds(tx, &row.run, &row.role, &row.key, &row.condition)? {
+        return Ok(Attended::Held);
+    }
+    fire(tx, row, trigger, observed_ms).map(Attended::Fired)
 }
 
 fn evaluate(tx: &Transaction<'_>, row: &Row, observed_ms: i64) -> Result<Option<Trigger>> {
@@ -660,6 +653,24 @@ pub(crate) fn fire_probe_failure(
         observed_ms,
         SupersedeTarget::WakeKey,
         Some(json!({ "monitor_id": monitor_id, "message": notice.wake_message() })),
+    )?;
+    Ok(fired)
+}
+
+/// Wake `role` for the automation change recorded at `seq`. Each change is its own event, so none
+/// supersedes another still queued.
+pub(crate) fn fire_automation(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    key: &str,
+    seq: i64,
+    observed_ms: i64,
+    detail: Value,
+) -> Result<FiredWake> {
+    let trigger = Trigger::Signal { kind: crate::automations::store::TRANSITIONED.to_owned(), seq };
+    let (fired, _) = emit_inner(
+        tx, run.to_owned(), role.to_owned(), key.to_owned(), trigger, observed_ms, SupersedeTarget::WakeKey, Some(detail),
     )?;
     Ok(fired)
 }

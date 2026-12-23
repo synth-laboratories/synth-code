@@ -1,9 +1,38 @@
 """Attach by default. New runs require an explicit owner-confirmed bind or Manager plan."""
 from __future__ import annotations
 
+import json
+import logging
 import sys
+from contextlib import nullcontext
+from functools import partial
 
-from . import CONTEXT_OPERATIONS, SOURCE_CONTEXT
+from ..agent_labels import NODE_LABELS, agent_name
+from ..agent_progress import without_handoff_markers
+from ..labels import capital, refusal_words
+from ..paste_blob import long_message_parts, upload_blob
+from ..runtime_refusal import RuntimeUnreachable
+from ..session_command import session_command
+from ..terminal_output import print_text
+from ..turn_phase import stop_taken
+from ..unanswered import UnansweredJournal
+from . import CONTEXT_OPERATIONS, MEASUREMENT, MEASUREMENT_OPERATIONS, SOURCE_CONTEXT
+from .desktop_agents import (
+    NOTICE_KINDS,
+    SHIPPED_RECIPIENTS,
+    add_briefs,
+    agent_progress,
+    message_fields,
+    message_subagent,
+    notice_items,
+    progress_fields,
+    running_facts,
+    send_steer,
+    thread_recipients,
+    totals_partial,
+)
+from .desktop_recovery import RECOVERY_ACTIONS, recover
+from .desktop_waiting import OwnerQueue, mark_paused, resumable, waiting_rows
 
 _SOURCE = CONTEXT_OPERATIONS if SOURCE_CONTEXT else ()
 
@@ -12,7 +41,7 @@ _MANAGER = ("manager-preview", "manager-start", "manager-send", "manager-thread"
 
 _PLUGINS_UI = (
     "plugins-list", "plugins-inspect", "plugins-preview", "plugins-commit",
-    "plugins-permissions", "plugins-activity",
+    "plugins-permissions", "plugins-activity", "plugins-request-access",
 )
 
 _AUTH_SESSION = ("auth-session",)
@@ -23,6 +52,7 @@ _PORTALS_UI = (
     "portals-list", "portals-frame", "portals-select", "portals-interact", "portals-history",
 )
 
+_NOTEBOOK = ("notebook-connection", "notebook-connect", "notebook-disconnect", "notebook-writeup-review")
 _TEMPER_DAG = (
     "temper-dag-preview", "temper-dag-authorize", "temper-dag-list", "temper-dag-status",
     "temper-dag-advance", "temper-dag-pause", "temper-dag-resume", "temper-dag-cancel",
@@ -64,14 +94,15 @@ OPERATIONS = (
     *_AUTH_SESSION,
     *_RESEARCH_LITE,
     *_PORTALS_UI,
-    "temper-stream-deploy", "temper-stream-bind", "temper-stream-poll", "temper-stream-receipt",
-    "install-preview", "install", "uninstall", "bind-preview", "bind", "serve", "app", "disable", "enable", "disconnect",
+    "temper-stream-deploy", "temper-stream-receipt",
+    "install-preview", "install", "uninstall", "bind-preview", "bind", "codex-turns", "serve", "app", "disable", "enable", "disconnect",
     "status", "snapshot", "stop", "outbox", "citation", "keys", "keys-refresh", "usage", "reconcile", "plugins", "experimental", "plugin",
-    "index-preview", "index-enable", "index-disable", "search", "results", "compare", "open", "show", "withdraw",
+    "index-preview", "index-enable", "index-disable", "search", "results", "compare", "compare-harbor", "open", "show", "withdraw",
     "decide", "panels", "display", "present", "detach", "ask", "answer", "defer", "manager", "answers", "ack",
-    "submit", "submitted", "preferences", "preference", "measure", "study", "history", "remember", "recall",
+    "submit", "submitted", "preferences", "preference", "history", "remember", "recall",
     "note", "edit-note", "history-preview", "history-permit", "history-withdraw", "plugin-context",
     *_SOURCE,
+    *(MEASUREMENT_OPERATIONS if MEASUREMENT else ()),
 )
 
 
@@ -126,7 +157,9 @@ def _reopen_saved_thread(local, *, project=False):
 
 
 def run(client, workspace, *, angel_action, angel_input, angel_block, offline=False, reopen_saved_thread=False):
+    from ..cli import CliInputError
     from . import bridge, display, owner, pairing
+    from .index_setup import IndexSetupRefused
     from .state import Session
     from .storage import Local, canonical, decode
 
@@ -165,7 +198,7 @@ def run(client, workspace, *, angel_action, angel_input, angel_block, offline=Fa
         raw = sys.stdin.buffer.read(65537) if angel_input == "-" else angel_input.encode()
         if len(raw) > 65536 or angel_block:
             raise ValueError("invalid_command")
-        from .temper_bridge import NATIVE_STREAM_RPC_ACTIONS, dispatch_native_stream_rpc
+        from .automation_rpc import STREAM_RPC_ACTIONS, dispatch_stream_rpc
 
         arguments = decode(raw)
         if angel_action in _TEMPER_DAG:
@@ -174,30 +207,57 @@ def run(client, workspace, *, angel_action, angel_input, angel_block, offline=Fa
             result = dispatch_dag_owner_rpc(local, angel_action, arguments)
         elif angel_action in _MONITOR_READS:
             result = _monitor_read(client, angel_action, arguments)
-        elif angel_action in NATIVE_STREAM_RPC_ACTIONS:
-            result = dispatch_native_stream_rpc(local, angel_action, arguments)
+        elif angel_action in STREAM_RPC_ACTIONS:
+            result = dispatch_stream_rpc(local, angel_action, arguments)
+        elif angel_action in _RESEARCH_LITE:
+            from ..research_lite import dispatch_owner_command
+
+            result = dispatch_owner_command(local, angel_action, arguments)
         else:
             result = owner.execute(local, angel_action, arguments)
-        print(canonical(result).decode())
+        print_text(canonical(result).decode())
+        if angel_action == "index-preview":
+            turn_on = session_command(client, workspace, "side-angel", "index-enable")
+            print_text(f"Turn it on: {turn_on}", file=sys.stderr)
+    except RuntimeUnreachable:
+        raise  # It names what is not running and the command that starts it.
+    except IndexSetupRefused as refused:
+        raise CliInputError(refused.code, index_refusal(client, workspace, refused)) from refused
     except (KeyError, TypeError, ValueError, OSError, EOFError, RuntimeError) as error:
-        from ..cli import CliInputError
         code = bridge.refusal(error)
-        raise CliInputError(code, "Side Angel · " + code.replace("_", " ")) from error
+        detail = capital(refusal_words(code))
+        if code in _INDEX_OFF:
+            detail += f"\nTurn it on: {session_command(client, workspace, 'side-angel', 'index-preview')}"
+        raise CliInputError(code, detail) from error
+
+
+_INDEX_OFF = frozenset({"index_disabled", "index_revoked"})
+
+
+def index_refusal(client, workspace, refused):
+    """Why the Local Index stays off, with a whole command for each file a person can choose."""
+    lines = [f"Local Index · {refusal_words(refused.code)}"]
+    lines += [
+        session_command(client, workspace, "side-angel", "index-preview", "--input", json.dumps({"path": path}))
+        for path in refused.paths
+    ]
+    return "\n".join(lines)
 
 _DESKTOP = frozenset({
-    "desktop-draft", "desktop-thread", "desktop-send", "desktop-manager", "desktop-advisor", "desktop-visualizer",
+    "desktop-draft", "desktop-thread", "desktop-send", "desktop-manager", "desktop-agent-send",
     "desktop-playbook", "desktop-agent-stop", "desktop-job-stop", "desktop-cancel", "desktop-steer", "desktop-decision", "desktop-options", "desktop-setting",
-    "desktop-memory",
+    "desktop-memory", *RECOVERY_ACTIONS,
 })
 _APP_ACTIONS = frozenset({
     *_TEMPER_DAG,
     *_DESKTOP, "desktop-resume", "desktop-automation", "automation-action",
-    "temper-stream-deploy", "temper-stream-bind", "temper-stream-poll", "temper-stream-receipt",
+    "temper-stream-deploy", "temper-stream-receipt",
     *_MANAGER,
     *_PLUGINS_UI,
     *_AUTH_SESSION,
     *_RESEARCH_LITE,
     *_PORTALS_UI,
+    *_NOTEBOOK,
     "snapshot", "answer", "defer", "panels", "present", "detach", "manager", "stop", "submit", "submitted",
     "preferences", "preference", "keys", "usage", "open", "decide", "show", "search", "results", "recall",
     *_SOURCE, *(("window-review",) if SOURCE_CONTEXT else ()),
@@ -222,8 +282,6 @@ def _floating_panels(client, frame):
 
 def _desktop_swarms(events):
     """Read local dispatch facts only. Never start, poll or fetch a hosted job."""
-    import json
-
     rows = {}
     by_turn = {}
     for event in events:
@@ -236,7 +294,7 @@ def _desktop_swarms(events):
                          "group": "swarm", "status": "Dispatching"}
         elif kind == "turn.finished" and turn in by_turn:
             state = data["outcome"]["kind"]
-            rows[by_turn[turn]]["status"] = "Dispatched" if state == "completed" else state.capitalize()
+            rows[by_turn[turn]]["status"] = "Dispatched" if state == "completed" else _member_word(state)
         elif (kind == "source.fact" and data.get("source") == "native-swarms"
               and data.get("dialect") == "swarms" and data.get("kind") == "swarms.result.recorded"):
             body = data.get("payload", {}).get("summary")
@@ -255,8 +313,21 @@ def _desktop_swarms(events):
                 continue
             uid = "swarm-" + str(event.get("cause") or event["seq"])
             rows[uid] = {"id": uid, "name": f"Swarm #{event['seq']}", "group": "swarm",
-                         "status": state.replace("_", " ").capitalize()}
+                         "status": _member_word(state)}
     return list(rows.values())[-16:]
+
+
+# A side agent that runs nothing. Whether it wakes by itself is one word on both clients.
+_IDLE = frozenset({"Ready", "Waiting for a decision"})
+
+
+def _member_word(state: str) -> str:
+    """The word the terminal's lists have for a state the runtime or the swarm service names."""
+    from synth_code_plugins.subagents.agent_rows import standing_of
+
+    label = NODE_LABELS.get(state, state.replace("_", " ").capitalize())
+    standing = standing_of(label)
+    return standing.value if standing is not None else label
 
 
 def _desktop_agent_settings(rows, targets, events, activity=None):
@@ -291,7 +362,7 @@ def _desktop_agent_settings(rows, targets, events, activity=None):
         }
 
 
-def _desktop_agents(client, owner, events, targets=None, delegation=None):
+def _desktop_agents(client, owner, events, targets=None, delegation=None, progress=None):
     """Use the terminal's edition gate, profile roster and node lifecycle."""
     from ..agent_panels import agent_panels
     from ..agent_state import AgentState
@@ -299,6 +370,7 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None):
 
     if not side_agents_available(client.edition, SubagentsPack.of(owner["profile"])):
         return []
+    from synth_code_plugins.subagents.member_waits import APPROVAL_NEEDED
     panels = agent_panels({}, client.edition)
     panels.restore_snapshot(owner["profile"], [])
     lifecycle = AgentState()
@@ -317,13 +389,15 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None):
                 automatic.add(turn)
         if kind in {"node.opened", "node.status", "node.closed", "turn.reserved", "turn.finished",
                     "tool.started", "tool.finished", "turn.cancel_requested", "side_digest.skipped_unchanged",
-                    "delegation.refused"}:
+                    "delegation.refused", "agent.stalled", "agent.resumed", "tool.approval_pending",
+                    "effect.approved", "effect.denied", "effect.deferred", "effect.superseded", "effect.invalidated"}:
             panels.observe(event)
+        elif kind == "step.answered":
+            panels.progress.observe(event)  # names the file a call works on
     # The owner snapshot is authoritative even if a turn began before the history window.
     panels.restore_snapshot(owner["profile"], owner["side_activity"], nodes=tuple(owner["nodes"]))
     if delegation is not None:
-        delegation_status = getattr(panels, "delegation_status", None)
-        if callable(delegation_status) and (status := delegation_status()) is not None:
+        if (status := panels.delegation_status()) is not None:
             label, recovery = status
             delegation["delegation_status"] = {"label": label, "recovery": recovery}
     activity_by_role = {}
@@ -341,12 +415,18 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None):
         activity = agent.activity
         if not activity and agent.group == "side" and agent.turn in automatic:
             activity = "Checking in"
+        # The row says `Running` beside it.
+        activity = activity.removeprefix("Running · ")
+        fields = {} if progress is None else {"progress": progress_fields(agent, uid, progress)}
+        if fields and agent.failure:
+            fields["progress"].setdefault("check", agent.failure)
         rows.append({"id": uid, "name": agent.name[:100], "group": agent.group,
                      "parent": nodes.get(uid, {}).get("parent") or parents.get(uid, "core"),
                      "started": started, "elapsed_ms": agent.elapsed_ms,
-                     "activity": activity[:160] if agent.state == "Running" else "",
-                     "status": agent.state, "goal": agent.goal[:400],
-                     "result": (agent.result or agent.last_inference_summary)[:1200]})
+                     "activity": (activity if agent.state == "Running" else agent.doing())[:160],
+                     "status": agent.standing, "goal": agent.goal[:400],
+                     "result": (agent.failure or agent.result or agent.last_inference_summary)[:1200],
+                     **fields})
     # An opening event may be older than the conversation window.
     for uid, node in nodes.items():
         if uid in panels.agents or node["class"] not in {"subagent", "side"}:
@@ -355,30 +435,34 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None):
             continue
         rows.append({"id": uid, "name": uid, "parent": node["parent"],
                      "group": "subagents" if node["class"] == "subagent" else "side",
-                     "status": node["state"].capitalize(), "goal": "", "result": ""})
+                     "status": _member_word(node["state"]),
+                     "goal": "", "result": ""})
     if any(event["kind"] == "run.finished" for event in events):
         rows = [row for row in rows if row["group"] != "side"]
     lifecycle.restore(owner.get("automation"))
     _desktop_agent_settings(rows, targets or {}, events, activity_by_role)
     sides, tasks = [], []
     for row in rows:
-        if row["group"] != "side":
-            tasks.append(row)
-            continue
-        current = activity_by_role.get(row["id"], {})
-        detail = lifecycle.detail(row["id"])
-        detail["inference_at"] = current.get("inference_at")
-        if current.get("phase") in {"running", "awaiting_approval"}:
-            detail["turn"] = current["turn"]
-        row["lifecycle"] = detail
-        sides.append(row)
+        side = row["group"] == "side"
+        if side and row["status"] in _IDLE:
+            row["status"] = "Watching" if lifecycle.watches(row["id"]) else "Ready"
+        row["lifecycle"] = {**(lifecycle.detail(row["id"]) if side else {}),
+                            **running_facts(activity_by_role.get(row["id"], {}))}
+        if progress is not None and not side:
+            ended = nodes.get(row["id"], {}).get("state", "open") != "open"
+            row |= message_fields(progress, row["id"], row["lifecycle"].get("turn"), ended=ended)
+        (sides if side else tasks).append(row)
     # Heavy fan-out must not displace the side agents.
     remaining = 64 - len(sides)
+    # The newest members are kept, and a member that waits for the owner is never the one left out.
+    tasks.sort(key=lambda row: row["status"] == APPROVAL_NEEDED)
     return sides[:64] if remaining <= 0 else sides + tasks[-remaining:]
 
 
-def _desktop_turn_status(outcome, fault):
-    # Provider diagnostics may include private request data. Use stable codes only.
+def _desktop_turn_status(outcome, fault, plugin=None):
+    if outcome == "cancelled" and plugin:
+        return f"Cancelled · {plugin} access revoked"
+    # Provider diagnostics (`cause`) may include private request data. The label is the runtime's own sentence.
     if outcome == "failed" and isinstance(fault, dict):
         if fault.get("code") == "signed_out":
             return "Sign in required"
@@ -389,6 +473,11 @@ def _desktop_turn_status(outcome, fault):
         policy_label = classify_policy_fault(fault)
         if policy_label is not None:
             return policy_label
+        if isinstance(fault.get("label"), str):
+            from ..turn_failure import turn_failure_label
+
+            # The state word stands first: the app offers the last message again beside it.
+            return f"Failed · {turn_failure_label({'fault': fault})}"
     return str(outcome or "Finished").replace("_", " ").capitalize()
 
 
@@ -418,8 +507,6 @@ def _desktop_live(local, cursor, active):
 
 def _plugin_context(card) -> tuple[str, ...]:
     """Package and source path a plugin read asks for, from the card's request body."""
-    import json
-
     if card.source_action != "plugin_read":
         return ()
     try:
@@ -488,13 +575,13 @@ def _approval_refused_row(data, labels) -> str | None:
     """`Approval refused · statement.txt · request changed` for a stale or replaced approve."""
     from ..approvals import effect_target_label
 
-    reason = _APPROVAL_REFUSED_WORDS.get(str(data.get("reason")))
+    words = _APPROVAL_REFUSED_WORDS.get(str(data.get("reason")))
     proposal = data.get("proposal")
     target = labels.target(proposal) if isinstance(proposal, str) else ""
     name = effect_target_label(target) or target
-    if reason is None or not name:
+    if words is None or not name:
         return None
-    return f"Approval refused · {name} · {reason}"
+    return f"Approval refused · {name} · {words}"
 
 
 def _revoked_read_row(data, context) -> str:
@@ -507,14 +594,15 @@ def _revoked_read_row(data, context) -> str:
 
 
 def _desktop_approval(client, owner, decision=None, coordinator=None, closed=None, superseded=None,
-                      revoked=None):
-    """The focused approval card, or settle DECISION on it.
+                      revoked=None, installs=None):
+    """The focused approval card, or settle DECISION on it. INSTALLS takes the pack that it switches on.
 
     SUPERSEDED and REVOKED hold the effects the runtime settled (`effect.superseded`,
     `effect.invalidated`); those cards close themselves and a decision on one is refused as changed.
     """
-    from ..approvals import ApprovalQueue, ApprovalScope
+    from ..approvals import ApprovalQueue, ApprovalScope, installing_with
     from ..edition import BUILD_EDITION, Edition
+    from ..standing_approvals import button_label
     from ..structured_approvals import (
         ApprovalAudience,
         ApprovalChoice,
@@ -546,14 +634,21 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
         if card is None:
             return None
         from .desktop_effects import effect_label
+        from .review_request import review_facts
 
         preview = build_effect_preview(card, run_id=run_id, edition=edition, audience=audience)
         exists = None if card.source_action else card.before is not None
         label = effect_label(card.source_action, card.path, exists=exists, context=_plugin_context(card))
-        wire = preview.to_desktop_dict() | label.to_wire()
+        wire = preview.to_desktop_dict() | label.to_wire() | review_facts(card, len(queue.cards) - 1)
+        if ApprovalChoice.GRANT_TOOL.value in preview.allowed_choices:
+            wire["standing_label"] = button_label(card.source_tool)
         if card.fault is None and (read := card.read_label) is not None:
             # `invoice-reconcile · read · invoices.csv`; the request JSON stays in the review details.
             wire |= {"action_label": "", "target_label": read}
+        if (automation := card.automation) is not None:
+            wire |= {"action_label": automation.title, "target_label": automation.label}
+        if card.asked_by:
+            wire["action_label"] = " · ".join(filter(None, (card.asked_by, wire["action_label"])))
         return wire
 
     required_keys = {"epoch", "effect", "digest", "choice"}
@@ -609,7 +704,8 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
         reviewed_pages=tuple(sorted(set(raw_reviewed))),
     )
     active_coordinator = coordinator if coordinator is not None else ApprovalCoordinator()
-    event = active_coordinator.settle(client, preview, approval_decision)
+    with nullcontext() if installs is None else installing_with(installs.approve):
+        event = active_coordinator.settle(client, preview, approval_decision)
     return {"status": event.status, "recorded": event.recorded, "settlement": event.to_dict()}
 
 
@@ -634,24 +730,6 @@ def _desktop_requeued(events):
                 if original in received:
                     hidden.add(received[original])
     return hidden
-
-
-def _desktop_queue(events):
-    from ..live_turns import LiveTurns
-
-    turns = LiveTurns()
-    authored = set()
-    for event in events:
-        data = event["payload"]
-        if (
-            event["kind"] == "input.received" and data.get("from") == "owner"
-            and data.get("target") == "core" and data.get("delivery") != "turn_only"
-        ):
-            authored.add(data["id"])
-        if event["kind"] in {"input.queued", "input.admitted", "input.steered", "input.withdrawn",
-                             "input.not_delivered", "input.quarantined"}:
-            turns.observe(event)
-    return len(authored & turns.queued_inputs)
 
 
 def _desktop_role(role):
@@ -701,11 +779,11 @@ def _stop_agent(client, owner, role, turn):
     active = next((row for row in _desktop_agents(client, owner, []) if row["id"] == role), None)
     if active is None or active.get("lifecycle", {}).get("turn") != turn:
         raise ValueError("desktop_turn_changed")
-    if client.send("cancel", id=turn).get("outcome") != "stopping":
+    if not stop_taken(client.send("cancel", id=turn)):
         raise ValueError("desktop_turn_changed")
 
 
-def _desktop_active(events):
+def _desktop_active(events, recipients=SHIPPED_RECIPIENTS):
     active = {}
     for event in events:
         turn = event.get("turn")
@@ -713,11 +791,17 @@ def _desktop_active(events):
             continue
         if event["kind"] == "turn.reserved":
             role = _desktop_role(event["payload"].get("role"))
-            if role in {"core", "manager", "side", "visualizer"}:
+            if role in recipients:
                 active[turn] = role
         elif event["kind"] == "turn.finished":
             active.pop(turn, None)
     return active
+
+
+def _desktop_active_since(events, active):
+    """When each open turn began, by its own record. A turn without a time is left out."""
+    return {event["turn"]: event["at"] for event in events
+            if event["kind"] == "turn.reserved" and event.get("turn") in active and event.get("at")}
 
 
 def _desktop_bound_history(snapshot, run, cursor):
@@ -785,19 +869,10 @@ def _desktop_control(client, owner, turn, text=None, operation=None, *, reservat
     ):
         raise ValueError("desktop_turn_changed")
     if text is None:
-        if client.send("cancel", id=turn).get("outcome") != "stopping":
+        if not stop_taken(client.send("cancel", id=turn)):
             raise ValueError("desktop_turn_changed")
     else:
-        from ..history_wire import owner_steer_rpc_status
-        from ..live_turns import paste_tokens
-
-        if paste_tokens(text):
-            raise ValueError("steering_requires_plain_text")
-        result = client.send("steer", id=turn, operation=operation, message=text)
-        status = owner_steer_rpc_status(result.get("outcome"))
-        if status is None:
-            raise ValueError("steering_refused")
-        return {"operation": operation, "turn": turn, "status": status.value}
+        return send_steer(client, turn, text, operation)
 
 
 def _desktop_assignment(text):
@@ -843,20 +918,9 @@ def _desktop_model_settings(targets):
             "speed": tier_label(target.get("service_tier"), {"tier": "standard"}),
             "effort": target.get("effort") or "default",
         }
-        effective = target.get("effort") or _catalog_default_effort(target.get("provider"), target["model"])
-        if effective:
-            result[role]["effective_effort"] = effective
+        if target.get("effort"):
+            result[role]["effective_effort"] = target["effort"]
     return result
-
-
-def _catalog_default_effort(provider, model):
-    """The effort the runtime applies when none is chosen, from the local static catalog; None if unknown."""
-    from ..subscriptions import available_models
-
-    if provider != "chatgpt-subscription":
-        return None
-    default = available_models(provider).get(model, {}).get("default")
-    return default if isinstance(default, str) and default else None
 
 
 def _picker_result(function, *args):
@@ -877,12 +941,14 @@ def _verified_target(target):
         return False
     if provider == subscriptions.INKLING:
         return target.get("effort") is None
+    # `supported_model_ids` is the runtime's list, which names models newer than this version. The
+    # runtime checked their effort when it was chosen.
     details = subscriptions.available_models(provider).get(model)
-    return bool(details and (not target.get("effort") or target["effort"] in details["efforts"]))
+    return details is None or not target.get("effort") or target["effort"] in details["efforts"]
 
 
 def _agent_options(local, owner, targets, action, args):
-    from .. import subscriptions
+    from .. import model_refresh, subscriptions
     from .storage import canonical, digest
 
     apply = action == "desktop-setting"
@@ -900,7 +966,8 @@ def _agent_options(local, owner, targets, action, args):
             if provider == "chatgpt-subscription" and subscriptions.codex().state != "Connected":
                 reasons.append("ChatGPT sign-in required")
                 continue
-            models = subscriptions.selectable_models(provider, local.workspace, ids)
+            kept = model_refresh.kept_models(client, provider)
+            models = {name: row for name, row in kept.items() if name in ids and row["selectable"]}
             if models:
                 catalogs[provider] = models
             else:
@@ -993,7 +1060,7 @@ def _desktop_picker(local, owner, target, action, args):
             raise ValueError("provider_unavailable")
         if value == "codex" and subscriptions.codex().state != "Connected":
             raise ValueError("chatgpt_sign_in_required")
-        status = subscriptions.assign(client, f"set {value} core", owner["profile"], owner["profile_revision"])
+        status = subscriptions.assign(client, f"set {value} {subscriptions.core_scope(owner['profile'], value)}", owner["profile"], owner["profile_revision"])
         return {"status": status}
     if field == "speed":
         picker = model_picker.ServiceTierPicker(client, _picker_result, "", local.workspace)
@@ -1016,11 +1083,13 @@ def _desktop_picker(local, owner, target, action, args):
             raise ValueError("desktop_setting_unconfirmed")
         return {"status": receipt["outcome"]}
     if not apply:
+        connected = bool(provider and subscriptions.codex().state == "Connected")
         return picker_bridge.build_picker_snapshot(
             local, owner, target, revision, picker.details, picker.models,
             provider_key=provider,
-            chatgpt_connected=bool(provider and subscriptions.codex().state == "Connected"),
+            chatgpt_connected=connected,
             role=args.get("role", "core"),
+            others=picker_bridge.other_providers(client, target, chatgpt_connected=connected, synth_connected=subscriptions.synth_signed_in()),
         )
     return picker_bridge.apply_picker_mutation(local, owner, target, picker, args)
 
@@ -1114,9 +1183,17 @@ def _desktop_roster_events(local, epoch, owner, events):
     return prefix + events
 
 
-def _desktop_opening(local, epoch, events):
+def _last_replies(agents, items):
+    """An idle side agent whose turn left no result shows what it last answered in its own thread."""
+    said = {row["recipient"]: row["text"] for row in items if row["role"] == "agent"}
+    for agent in agents:
+        if agent["group"] == "side" and agent["status"] == "Watching" and agent["result"] in {"", "quiet check"}:
+            agent["result"] = said.get(agent["id"], "")[:1200]
+
+
+def _desktop_opening(local, epoch, events, recipients=SHIPPED_RECIPIENTS):
     """Keep the thread identity independent of the sliding chat and tool history."""
-    from ..history_wire import input_text
+    from ..history_wire import shown_input
 
     if not events:
         return None
@@ -1138,10 +1215,10 @@ def _desktop_opening(local, epoch, events):
                 return None
             data = event["payload"]
             if (event["kind"] == "input.received" and data.get("from") == "owner"
-                    and data.get("target") in {"core", "manager", "side", "visualizer"}):
+                    and data.get("target") in recipients):
                 projected = (event.get("history_change") or {}).get("upsert") or data
                 opening = {"seq": event["seq"], "recipient": data["target"],
-                           "text": input_text(projected["parts"])[:256]}
+                           "text": shown_input({**data, **projected})[:256]}
                 local.desktop_opening = (key, opening)
                 return opening
         after = page[-1]["seq"]
@@ -1158,26 +1235,29 @@ def _name_reply_models(items, turn_models, current):
             item["model"] = model
 
 
-def _desktop_handoffs(event):
+def _desktop_handoffs(event, recipients=SHIPPED_RECIPIENTS):
     """Keep inter-agent messages in the affected side sessions, outside Core chat."""
+    from ..advice_words import advice_text, stale_mark
     from ..side_panel import handoff_lines
 
     for endpoint, text in handoff_lines(event["payload"]):
         recipient = _desktop_role(endpoint)
-        if recipient in {"side", "manager", "visualizer"}:
+        if recipient in recipients - {"core"}:
             yield {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
                    "role": "handoff", "text": text}
     # A side agent's request to Core is the visible cause of the Core turn it may start.
     data = event["payload"] if isinstance(event["payload"], dict) else {}
     sender, summary = _desktop_role(data.get("from")), data.get("summary")
-    if (data.get("to") in {"core", "agent"} and sender in {"side", "manager", "visualizer"}
+    if (data.get("to") in {"core", "agent"} and sender in recipients - {"core"}
             and isinstance(summary, str) and summary.strip()):
+        said = advice_text(data)
         yield {"seq": event["seq"], "turn": event.get("turn"), "recipient": "core",
-               "role": sender, "to": "core", "text": summary[:8000] + ("…" if len(summary) > 8000 else "")}
+               "role": sender, "to": "core", "label": f"{agent_name(sender)} → Core{stale_mark(data)}",
+               "text": said[:8000] + ("…" if len(said) > 8000 else "")}
 
 
-def _desktop_message(client, event, recipient):
-    from ..history_wire import input_text, message_text
+def _desktop_message(client, event, recipient, recipients=SHIPPED_RECIPIENTS):
+    from ..history_wire import message_text, shown_input
 
     data = event["payload"]
     projected = (event.get("history_change") or {}).get("upsert") or data
@@ -1189,20 +1269,23 @@ def _desktop_message(client, event, recipient):
     else:
         return None
     recipient = _desktop_role(recipient)
-    if recipient not in {"core", "manager", "side", "visualizer"}:
+    if recipient not in recipients:
         return None
-    text = input_text(projected["parts"]) if role == "user" else message_text(client, projected)
+    text = (shown_input({**data, **projected}) if role == "user"
+            else without_handoff_markers(message_text(client, projected)))
     return {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
             "role": role, "text": text[:8000] + ("…" if len(text) > 8000 else "")}
 
 
-def _desktop_earlier_messages(local, epoch, cursor, before):
+def _desktop_earlier_messages(local, epoch, cursor, before, recipients=SHIPPED_RECIPIENTS):
     """Backfill only visible chat from bounded TUI history. Never replay old controls."""
+    local.desktop_earlier_inputs = ()
     if before <= 1:
         return []
     key = (local.client.run, epoch, cursor, before)
     cached = getattr(local, "desktop_messages", None)
     if cached and cached[0] == key:
+        local.desktop_earlier_inputs = cached[2]
         return cached[1]
     from ..client import previous_display_page
 
@@ -1220,16 +1303,29 @@ def _desktop_earlier_messages(local, epoch, cursor, before):
     messages = []
     for event in rows:
         if event["kind"] == "agent.message":
-            messages.extend(_desktop_handoffs(event))
+            messages.extend(_desktop_handoffs(event, recipients))
+            continue
+        if event["kind"] in NOTICE_KINDS:
+            messages.extend(notice_items(event))
             continue
         if event["kind"] not in {"input.received", "message.completed"} or event["seq"] in hidden:
             continue
         recipient = event["payload"].get("role") or event["actor"]
-        message = _desktop_message(local.client, event, recipient)
+        message = _desktop_message(local.client, event, recipient, recipients)
         if message:
             messages.append(message)
-    local.desktop_messages = (key, messages)
+    local.desktop_earlier_inputs = tuple(event for event in rows if event["kind"].startswith("input."))
+    local.desktop_messages = (key, messages, local.desktop_earlier_inputs)
     return messages
+
+
+def _unanswered(local) -> UnansweredJournal:
+    """Core's unanswered question, read once per connection and then only as the journal grows."""
+    client = local.client
+    held = getattr(local, "unanswered", None)
+    if held is None or held[0] is not client:
+        held = local.unanswered = (client, UnansweredJournal(client))
+    return held[1]
 
 
 def _desktop_manager_target(client, owner, targets, epoch):
@@ -1272,25 +1368,31 @@ def _desktop_manager_target(client, owner, targets, epoch):
 
 
 MANAGER_INPUT_BYTES_MAX = 4096
+# What one bridge request holds, with room for its escapes; the app's ``ComposerField.maxDraftBytes``.
+DESKTOP_MESSAGE_BYTES_MAX = 40_960
 
 
 def _submit_native_manager(client, owner, targets, manager_target, args, *, direct=False):
     """Submit through the resolved native Manager owner surface."""
     from .. import subscriptions
+    from ..manager_drafts import mark_sending
     from ..session import validate_message
+    from .screen_panel import ScreenPanels, submit
 
     revision = args.get("target_revision")
+    optional = {"target_revision"} if direct else {"target_revision", "panels"}
     if (direct or "target_revision" in args) and (not isinstance(revision, str) or not revision):
         raise ValueError("invalid_desktop_message")
     text, operation = args["text"], args["operation"]
     if (
-        args.keys() - {"target_revision"} != {"text", "epoch", "operation"}
+        args.keys() - optional != {"text", "epoch", "operation"}
         or not isinstance(text, str) or not isinstance(operation, str) or len(operation) != 32
         or any(c not in "0123456789abcdef" for c in operation)
         or "\0" in text or len(text.encode()) > MANAGER_INPUT_BYTES_MAX
     ):
         raise ValueError("invalid_desktop_message")
     validate_message(text)
+    panels = ScreenPanels.decode(args["panels"]) if "panels" in args else None
     if revision is not None and revision != manager_target["revision"]:
         raise ValueError("manager_target_changed")
     if not manager_target["available"]:
@@ -1308,9 +1410,8 @@ def _submit_native_manager(client, owner, targets, manager_target, args, *, dire
         row["id"] == target and row["group"] == "side" for row in _desktop_agents(client, owner, [])
     ):
         raise ValueError("side_agent_unavailable")
-    receipt = client.send(
-        "submit_input", id=operation, target=target, parts=[{"type": "text", "text": routed_text}],
-    )
+    mark_sending(client.state, client.run, text=text, operation=operation)
+    receipt = submit(client, operation=operation, target=target, text=routed_text, panels=panels)
     if receipt["id"] != operation or receipt["target"] != target:
         raise ValueError("delivery_unconfirmed")
     return {
@@ -1383,10 +1484,15 @@ def _desktop_thread(local, action, args):
             or not owner.get("profile")):
         raise ValueError("desktop_session_changed")
     if action == "desktop-draft":
-        from ..manager_drafts import exchange
+        from ..manager_drafts import add_spoken, exchange, take_accepted
 
+        if set(args) == {"epoch", "capture", "text"}:
+            take_accepted(client)
+            return add_spoken(client.state, client.run, capture=args["capture"], text=args["text"])
         if set(args) not in ({"epoch"}, {"epoch", "revision", "text"}):
             raise ValueError("invalid_arguments")
+        if "text" not in args:
+            take_accepted(client)
         return exchange(client.state, client.run, revision=args.get("revision", ""), text=args.get("text"))
     if action == "desktop-playbook":
         return _desktop_playbook(client, owner, args)
@@ -1394,10 +1500,10 @@ def _desktop_thread(local, action, args):
         from .desktop_memory import desktop_memory
 
         return desktop_memory(client, args)
-    model_view = (
-        client.send("snapshot", at=owner["cursor"])
-        if action in {"desktop-thread", "desktop-steer"} else client.send("snapshot")
-    )
+    if action == "desktop-options" and args.get("field") == "model":
+        from ..model_refresh import refresh as refresh_models
+        refresh_models(client, owner["profile"]["core"])
+    model_view = client.send("snapshot", **({"at": owner["cursor"]} if action in {"desktop-thread", "desktop-steer"} else {}))
     bound_history = _desktop_bound_history(model_view, client.run, owner["cursor"])
     reservations = (
         bound_history["active_turns"]
@@ -1418,13 +1524,15 @@ def _desktop_thread(local, action, args):
             local.approval_coordinator = ApprovalCoordinator()
         return _desktop_approval(client, owner, args, coordinator=local.approval_coordinator,
                                  closed=_closed_approvals(local), superseded=_superseded_approvals(local),
-                                 revoked=_revoked_approvals(local))
+                                 revoked=_revoked_approvals(local), installs=getattr(local, "pack_installs", None))
     if action == "desktop-manager":
         return _submit_native_manager(client, owner, targets, manager_target, args)
-    if action in {"desktop-send", "desktop-advisor", "desktop-visualizer", "desktop-steer"}:
-        target = {"desktop-advisor": "side", "desktop-visualizer": "visualizer"}.get(action, "core")
+    if action in {"desktop-send", "desktop-agent-send", "desktop-steer"}:
+        target = args["role"] if action == "desktop-agent-send" else "core"
+        if action == "desktop-agent-send":
+            args = {k: v for k, v in args.items() if k != "role"}
         turn = args.get("turn")
-        if action == "desktop-steer":
+        if action == "desktop-steer" or (action == "desktop-agent-send" and "turn" in args):
             if not isinstance(turn, str) or not turn:
                 raise ValueError("invalid_turn")
             args = {k: v for k, v in args.items() if k != "turn"}
@@ -1432,26 +1540,29 @@ def _desktop_thread(local, action, args):
         if (set(args) != {"text", "epoch", "operation"} or not isinstance(text, str)
                 or not isinstance(operation, str) or len(operation) != 32
                 or any(c not in "0123456789abcdef" for c in operation)
-                or "\0" in text or len(text.encode()) > 4096):
+                or "\0" in text or len(text.encode()) > DESKTOP_MESSAGE_BYTES_MAX):
             raise ValueError("invalid_desktop_message")
-        validate_message(text)
-        if target in {"side", "visualizer"} and not any(
+        if turn is not None:  # A step boundary takes one short text.
+            validate_message(text)
+        if action == "desktop-agent-send" and turn is not None:
+            return message_subagent(client, owner, target, turn, text, operation)
+        if action == "desktop-agent-send" and not any(
             row["id"] == target and row["group"] == "side" for row in _desktop_agents(client, owner, [])
         ):
             raise ValueError("side_agent_unavailable")
         if action == "desktop-steer":
             return _desktop_control(client, owner, turn, text, operation, reservations=reservations)
+        parts = long_message_parts(text, partial(upload_blob, client))
         if target == "core":
             from ..live_turns import submit_core_turn
             try:
-                receipt = submit_core_turn(client, text, operation)
+                receipt = submit_core_turn(client, text, operation, parts=parts)
             except Rejected as error:
                 if (refusal := runtime_core_refusal(error.refusal)) is not None:
                     raise ValueError(refusal[0]) from error
                 raise
         else:
-            receipt = client.send("submit_input", id=operation, target=target,
-                                  parts=[{"type": "text", "text": text}])
+            receipt = client.send("submit_input", id=operation, target=target, parts=parts)
         if receipt["id"] != operation or receipt["target"] != target:
             raise ValueError("delivery_unconfirmed")
         return {"seq": receipt["seq"], "operation": operation, "recipient": target}
@@ -1459,6 +1570,9 @@ def _desktop_thread(local, action, args):
     if action == "desktop-agent-stop" and set(args) == {"epoch", "role", "turn"}:
         _stop_agent(client, owner, args["role"], args["turn"])
         return {"status": ""}
+    if action in RECOVERY_ACTIONS:
+        side = {row["id"] for row in _desktop_agents(client, owner, []) if row["group"] == "side"}
+        return recover(client, owner, side, _unanswered(local), action, args)
     if action == "desktop-job-stop" and set(args) == {"epoch", "job", "operation"}:
         from .desktop_jobs import stop_desktop_local_job
 
@@ -1470,14 +1584,15 @@ def _desktop_thread(local, action, args):
         raise ValueError("invalid_desktop_action")
     cursor = owner["cursor"]
     after = max(0, cursor - 180)
-    items = list(_desktop_earlier_messages(local, head.epoch, cursor, after + 1))
+    recipients = thread_recipients(owner)
+    items = list(_desktop_earlier_messages(local, head.epoch, cursor, after + 1, recipients))
     from ..approvals import DeniedFilePreviews, decision
     from ..job_tray import TERMINAL, job_notice
     from ..owner_activity import OwnerActivityProjection
     from ..plugin_read_status import PluginReadStatus
-
     from .desktop_effects import EffectLabels, decision_row
 
+    installs = getattr(local, "pack_installs", None)
     plugin_reads = PluginReadStatus()
     effect_labels = EffectLabels()
     denied_file_previews = DeniedFilePreviews()
@@ -1505,10 +1620,13 @@ def _desktop_thread(local, action, args):
                     turn_models[event.get("turn") or data.get("id")] = data["model"]
             recipient = _desktop_role(data.get("role") or turns.get(event.get("turn")) or event["actor"])
             if kind == "agent.message":
-                items.extend(_desktop_handoffs(event))
+                items.extend(_desktop_handoffs(event, recipients))
+                continue
+            if kind in NOTICE_KINDS:
+                items.extend(notice_items(event))
                 continue
             if kind in {"input.received", "message.completed"}:
-                message = _desktop_message(client, event, recipient)
+                message = _desktop_message(client, event, recipient, recipients)
                 if message:
                     items.append(message)
                 continue
@@ -1533,14 +1651,16 @@ def _desktop_thread(local, action, args):
                 role = "activity"
                 item_detail = plugin_read.detail
                 text = " · ".join(filter(None, ("Extension read", plugin_read.subject, plugin_read.reason)))
-                if recipient not in {"core", "manager", "side", "visualizer"}:
+                if recipient not in recipients:
                     recipient = "core"
             elif verdict and not verdict.auto_approved and kind not in {"approval.requested", "approval.closed"}:
-                if recipient not in {"core", "manager", "side", "visualizer"}:
+                if recipient not in recipients:
                     recipient = "core"
                 role = "activity"
                 text, item_detail = decision_row(kind, data, verdict, effect_labels,
                                                  plugin_reads.context(verdict.effect))
+                if installs is not None and kind == "effect.approved" and (state := installs.words(verdict.effect)):
+                    text = f"{text} · {state}"
                 if denied_preview is not None:
                     text = f"{text.split(' · ', 1)[0]} · {denied_preview.summary(verdict, verdict.path)}"
                     item_detail = denied_preview.inspection(verdict, event)
@@ -1566,18 +1686,20 @@ def _desktop_thread(local, action, args):
                 text = _revoked_read_row(data, plugin_reads.context(data["effect"]))
             elif kind in {"turn.finished", "approval.requested", "input.not_delivered", "input.withdrawn",
                           "input.quarantined", "file.changed", "turn.reserved"}:
-                outcome = data.get("outcome", {})
-                outcome = outcome.get("kind") if isinstance(outcome, dict) else outcome
+                ended = data.get("outcome", {})
+                outcome = ended.get("kind") if isinstance(ended, dict) else ended
+                revoked = ended.get("plugin") if isinstance(ended, dict) else None  # SUB-591: only with `plugin_revoked`
                 if kind == "turn.finished" and outcome in {"completed", "success"}:
                     continue
                 role = "activity"
                 text = {"approval.requested": "Approval requested",
                         "turn.reserved": "Working", "file.changed": "Edited a file",
-                        "turn.finished": _desktop_turn_status(outcome, data.get("fault"))
-                        }.get(kind, kind.replace(".", " ").replace("_", " ").capitalize())
+                        "input.not_delivered": "Message not delivered", "input.withdrawn": "Message withdrawn",
+                        "input.quarantined": "Message delivery not confirmed",
+                        "turn.finished": _desktop_turn_status(outcome, data.get("fault"), revoked)}[kind]
             else:
                 continue
-            if recipient not in {"core", "manager", "side", "visualizer"}:
+            if recipient not in recipients:
                 continue
             item = {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
                     "role": role, "text": text[:8000] + ("…" if len(text) > 8000 else "")}
@@ -1588,16 +1710,24 @@ def _desktop_thread(local, action, args):
             if kind == "tool.started":
                 tool_items[(event.get("turn"), data.get("tool_id"))] = item
             items.append(item)
-    opening = _desktop_opening(local, head.epoch, events)
+    opening = _desktop_opening(local, head.epoch, events, recipients)
     roster_events = _desktop_roster_events(local, head.epoch, owner, events)
     if after != cursor or session.snapshot()[0].epoch != head.epoch:
         raise ValueError("desktop_history_changed")
-    active = _desktop_active(reservations if reservations is not None else events)
+    active = _desktop_active(reservations if reservations is not None else events, recipients)
     owner_steering, steering = _desktop_steering(
         events, active, reservations, model_view.get("steering") if bound_history is not None else None,
     )
     hidden = _desktop_requeued(events)
     items = [row for row in items if row["seq"] not in hidden]
+    queue = OwnerQueue((*getattr(local, "desktop_earlier_inputs", ()), *events))
+    mark_paused(items, {event["turn"]: event["seq"] for event in events
+                        if event["kind"] == "turn.finished" and event.get("turn")}, queue.put_back)
+    queued = {_desktop_role(role): count for role, count in queue.counts().items()}
+    # A message that no pause holds starts at once, or after the turn that runs.
+    waiting = ({role: count for role, count in queued.items() if role in recipients}
+               if owner.get("provider_pauses") else {})
+    held = {role for target in queue.holding() if (role := _desktop_role(target)) in recipients}
     items = [row for row in items if not (row["role"] == "activity" and row["text"] == "Working"
                                          and row["turn"] not in active)]
     live = _desktop_live(local, cursor, active)
@@ -1605,32 +1735,44 @@ def _desktop_thread(local, action, args):
     items = [row for row in items if not (row["role"] == "activity" and row["text"] == "Working"
                                          and row["recipient"] in streaming)]
     items.extend(live)
+    items.extend(waiting_rows(waiting, set(active.values())))
     _name_reply_models(items, turn_models, targets.get("core", {}).get("model", ""))
+    add_briefs((row for row in items if row["role"] == "agent"), "text")
     bounded, size = [], 0
     for item in reversed(items):
         size += len(item["text"].encode()) + len(item.get("detail", "").encode())
         if size > 120000:
             break
         bounded.append(item)
-    from .desktop_jobs import desktop_local_jobs
+    from ..account_usage import last_turn_price
+    from .automation_rpc import automation_thread_payload
+    from .desktop_jobs import desktop_local_jobs, desktop_pack_runs
     from .picker_bridge import desktop_thread_picker_payload
-    from .temper_bridge import temper_thread_payload
 
     report = (owner.get("context_usage") or {}).get("last_report") or {}
     delegation = {}
-    agents = _desktop_agents(client, owner, roster_events, targets, delegation) + _desktop_swarms(events)
-    local_jobs = desktop_local_jobs(client, local.workspace)
+    progress = agent_progress(local, head.epoch, owner, events, reservations or ())
+    agents = _desktop_agents(client, owner, roster_events, targets, delegation, progress) + _desktop_swarms(events)
+    _last_replies(agents, items)
+    add_briefs(agents, "result")
+    local_jobs = desktop_local_jobs(client, local.workspace) + desktop_pack_runs(client, events)
+    unanswered = _unanswered(local).current(cursor, events)
     return {"cursor": cursor, "opening": opening, "model_settings": _desktop_model_settings(targets),
             "core_provider": targets.get("core", {}).get("provider") or owner["profile"].get("core"),
             "manager_last_usage": _manager_last_usage(events),
+            "last_price": last_turn_price(events, "core"),
+            "manager_last_price": last_turn_price(events, "manager"),
             "last_usage": {key: report[key] for key in ("input_tokens", "output_tokens") if key in report},
             "side_models": {role: target.get("model", "") for role, target in targets.items()},
-            "agents": agents, "local_jobs": local_jobs, **delegation,
-            **temper_thread_payload(local),
+            "agents": agents, "agents_reading": totals_partial(local), "local_jobs": local_jobs, **delegation,
+            **automation_thread_payload(local),
             **desktop_thread_picker_payload(local, owner, targets, head.epoch),
             "items": bounded[::-1], "model": targets.get("core", {}).get("model", ""),
-            "active": active, "owner_steering": owner_steering, "steering": steering,
-            "queued": _desktop_queue(events), "approval": _desktop_approval(
+            "active": active, "active_since": _desktop_active_since(reservations if reservations is not None else events, active),
+            "owner_steering": owner_steering, "steering": steering,
+            "queued": queued.get("core", 0), "waiting": waiting,
+            "unanswered": None if unanswered is None else unanswered.question,
+            "resume": resumable(held, targets, owner.get("provider_pauses") or ()), "approval": _desktop_approval(
                 client, owner, None, None, _closed_approvals(local), _superseded_approvals(local, events),
                 _revoked_approvals(local, events)),
             "manager_enabled": enabled, "manager_target": manager_target,
@@ -1639,13 +1781,13 @@ def _desktop_thread(local, action, args):
 
 def _dispatch_app_action(local, action, arguments):
     from ..plugins_ui.rpc import PLUGINS_RPC_ACTIONS, dispatch_plugins_rpc
-    from .portals_bridge import PORTALS_RPC_ACTIONS, dispatch_portals_rpc
-    from .temper_bridge import (
+    from .automation_rpc import (
         AUTOMATION_RPC_ACTIONS,
-        NATIVE_STREAM_RPC_ACTIONS,
+        STREAM_RPC_ACTIONS,
         dispatch_automation_rpc,
-        dispatch_native_stream_rpc,
+        dispatch_stream_rpc,
     )
+    from .portals_bridge import PORTALS_RPC_ACTIONS, dispatch_portals_rpc
 
     if action == "auth-session":
         from ..auth_session.pipe import dispatch_companion_auth_session
@@ -1658,11 +1800,15 @@ def _dispatch_app_action(local, action, arguments):
 
         return dispatch_dag_owner_rpc(local, action, arguments)
     if action in AUTOMATION_RPC_ACTIONS:
-        return dispatch_automation_rpc(local, action, arguments)
-    if action in NATIVE_STREAM_RPC_ACTIONS:
-        return dispatch_native_stream_rpc(local, action, arguments)
+        return dispatch_automation_rpc(local, arguments)
+    if action in STREAM_RPC_ACTIONS:
+        return dispatch_stream_rpc(local, action, arguments)
     if action in PORTALS_RPC_ACTIONS:
         return dispatch_portals_rpc(local, action, arguments)
+    if action in _NOTEBOOK:
+        from .notebook_bridge import dispatch_notebook_rpc
+
+        return dispatch_notebook_rpc(local, action, arguments)
     if action in _RESEARCH_LITE:
         from ..research_lite import dispatch_companion_rpc
 
@@ -1708,7 +1854,29 @@ def _handle_legacy_line(local, raw, writer):
 
 
 def app(local, reader, writer):
-    """Inherited owner pipe. Negotiates `push.v1` at startup or keeps legacy request/response."""
+    """Inherited owner pipe, with the installs that its approvals ask for."""
+    from .pack_installs import ChildInstaller
+
+    serve_app(local, reader, writer, ChildInstaller())
+
+
+def serve_app(local, reader, writer, installer):
+    """The pipe, with INSTALLER for the packs. No request waits for an install, and none outlives the pipe."""
+    from .pack_installs import PackInstalls
+
+    def read_again() -> None:
+        if (server := getattr(local, "bridge_server", None)) is not None:
+            server.trigger_resync("pack_install")
+
+    local.pack_installs = PackInstalls(local.client, installer, read_again)
+    try:
+        _serve_app(local, reader, writer)
+    finally:
+        local.pack_installs.close()
+
+
+def _serve_app(local, reader, writer):
+    """Negotiates `push.v1` at startup or keeps legacy request/response."""
     from ..structured_approvals import ApprovalCoordinator
     from .bridge_stream import (
         BRIDGE_PROTOCOL_LEGACY,
@@ -1744,20 +1912,27 @@ def app(local, reader, writer):
         protocol, handshake = BRIDGE_PROTOCOL_LEGACY, None
     else:
         if protocol == BRIDGE_PROTOCOL_PUSH_V1 and handshake is not None:
+            from ..automation_session import READ_ERRORS
             from ..plugins_ui.rpc import controller_for_local
+            from .automation_rpc import controller_for_local as automations_for_local
             from .bridge_pump import DaemonPushPump, daemon_target_from_local
-            from .temper_bridge import controller_for_local as temper_controller_for_local
 
-            temper_controller = temper_controller_for_local(local)
+            automations = None if local.client.viewer is not None else automations_for_local(local)
+            plugins_controller = controller_for_local(local)
             server: PushBridgeServer | None = None
             pump: DaemonPushPump | None = None
 
             def _on_subscribe(after: int) -> None:
                 if server is None:
                     return
-                snapshot = temper_controller.snapshot_event()
-                if snapshot["automations"]:
-                    server.publish_automations_changed(snapshot, after=after, through=after)
+                if automations is not None:
+                    try:
+                        server.publish_automations_changed(
+                            automations.snapshot_event().to_dict(), after=after, through=after)
+                    except READ_ERRORS as error:
+                        # The pump reads again on its own; the attach itself must not fail.
+                        logging.getLogger(__name__).warning(
+                            "automations not read at attach: error=%s: %s", type(error).__name__, error)
                 if pump is not None:
                     pump.subscribe(after)
 
@@ -1773,19 +1948,19 @@ def app(local, reader, writer):
             pump = DaemonPushPump(
                 server,
                 target=daemon_target_from_local(local),
-                temper_controller=temper_controller,
+                automations=automations, plugins=plugins_controller,
             )
             local.bridge_server = server
             local.bridge_pump = pump
-            plugins_controller = controller_for_local(local)
             plugins_controller.register_client(
                 server.attachment,
                 callback=lambda event: server.publish_plugins_changed(event.to_dict()),
             )
-            temper_controller.register_client(
-                server.attachment,
-                callback=lambda event: server.publish_automations_changed(event.to_dict()),
-            )
+            if automations is not None:
+                automations.register_client(
+                    server.attachment,
+                    callback=lambda event: server.publish_automations_changed(event.to_dict()),
+                )
             local.approval_coordinator.subscribe(
                 server.attachment,
                 lambda event: server.publish_approval_settled(
@@ -1793,12 +1968,14 @@ def app(local, reader, writer):
                     through=event.settled_at_seq,
                 ),
             )
+            local.pack_installs.resume()
             try:
                 server.serve(initial_handshake=handshake)
             finally:
                 pump.close()
                 plugins_controller.unregister_client(server.attachment)
-                temper_controller.unregister_client(server.attachment)
+                if automations is not None:
+                    automations.unregister_client(server.attachment)
                 local.approval_coordinator.unsubscribe(server.attachment)
                 if getattr(local, "bridge_server", None) is server:
                     local.bridge_server = None

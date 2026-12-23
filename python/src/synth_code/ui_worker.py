@@ -14,9 +14,10 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, StrEnum
-from typing import Generic, TypeVar
+from typing import Final, Generic, TypeVar
 
 from .client import Rejected
+from .fault_words import CONNECTION_LOST, NOT_READABLE, why
 from .limits import LIMITS
 from .transport import CommandCapacity
 
@@ -53,6 +54,15 @@ class Fault(StrEnum):
     PROTOCOL = "protocol"
 
 
+_FAULT_WORDS: Final = {
+    Fault.TIMEOUT: "no answer in time",
+    Fault.REFUSED: "refused",
+    Fault.UNREACHABLE: CONNECTION_LOST,
+    Fault.SUBPROCESS: "the program failed",
+    Fault.PROTOCOL: NOT_READABLE,
+}
+
+
 class CallKind(Enum):
     """What the submitted callable talks to; it decides what an `OSError` means."""
 
@@ -80,7 +90,7 @@ class Failed:
     cause: BaseException
 
     def __str__(self) -> str:
-        return f"{self.fault.value} · {self.cause or type(self.cause).__name__}"
+        return why(self.cause) or _FAULT_WORDS[self.fault]
 
 
 class WorkerBusy(ValueError):

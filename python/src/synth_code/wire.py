@@ -15,6 +15,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from .agent_stall import LastSign, StallReason
 from .limits import LIMITS
 from .model_catalog_schema import CatalogFreshness, CatalogOrigin, CatalogUpdateReason
 from .transcript_frames import MessagePhase
@@ -121,7 +122,15 @@ class WireRefusal:
     kind: str | None
 
     @property
+    def words(self) -> str:
+        """The line a person reads: what was left out."""
+        if self.sequence is not None:
+            return f"Event #{self.sequence} not readable"
+        return "Live reply not readable" if self.type is FrameType.LIVE else "Part of the history not readable"
+
+    @property
     def label(self) -> str:
+        """The record `/event` keeps: which field broke which rule."""
         where = f"#{self.sequence}" if self.sequence is not None else "frame"
         return f"Unreadable {self.type or 'frame'} {where} · {self.fault} at {self.path}"
 
@@ -287,14 +296,14 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
                 if not isinstance(calls[0], Mapping):
                     raise WireError(WireFault.WRONG_TYPE, "payload.function_calls.0")
                 ident(calls[0], "name", "payload.function_calls.0.name")
-            if (receipt := opt_obj(payload, "receipt", "payload.receipt")) is not None:
-                if (messages := receipt.get("messages")) is not None:
-                    if not isinstance(messages, list):
-                        raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages")
-                    if messages:
-                        if not isinstance(messages[-1], Mapping):
-                            raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages.last")
-                        text(messages[-1], "text", "payload.receipt.messages.last.text")
+            receipt = opt_obj(payload, "receipt", "payload.receipt")
+            if receipt is not None and (messages := receipt.get("messages")) is not None:
+                if not isinstance(messages, list):
+                    raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages")
+                if messages:
+                    if not isinstance(messages[-1], Mapping):
+                        raise WireError(WireFault.WRONG_TYPE, "payload.receipt.messages.last")
+                    text(messages[-1], "text", "payload.receipt.messages.last.text")
         case "turn.finished":
             outcome = obj(payload, "outcome", "payload.outcome")
             text(outcome, "kind", "payload.outcome.kind", limit=IDENTIFIER_MAX)
@@ -523,10 +532,42 @@ def _history(body: Mapping[str, Any]) -> None:
             ident(row, "role", f"{path}.role")
             ident(row, "turn", f"{path}.turn")
             choice(row, "phase", f"{path}.phase", SideTurnPhase)
+            timestamp(row, "started_at", f"{path}.started_at")
             timestamp(row, "inference_at", f"{path}.inference_at")
             opt_text(row, "inference_summary", f"{path}.inference_summary", limit=LIMITS.wire_side_activity_summary_chars_max)
             opt_text(row, "model", f"{path}.model", limit=LIMITS.wire_side_activity_model_chars_max)
             opt_text(row, "effort", f"{path}.effort", limit=LIMITS.wire_side_activity_effort_chars_max)
+            if (progress := opt_obj(row, "progress", f"{path}.progress")) is not None:
+                _agent_progress(progress, f"{path}.progress")
+
+
+def _agent_progress(progress: Mapping[str, Any], path: str) -> None:
+    """`src/agent_progress.rs`: null token counts are unreported, never zero."""
+    timestamp(progress, "finished_at", f"{path}.finished_at")
+    for side in ("input_tokens", "output_tokens"):
+        opt_integer(progress, side, f"{path}.{side}", low=0)
+    if (handoff := opt_obj(progress, "handoff", f"{path}.handoff")) is not None:
+        integer(handoff, "seq", f"{path}.handoff.seq", low=1)
+        boolean(handoff, "delivered", f"{path}.handoff.delivered")
+    if (outcome := opt_obj(progress, "outcome", f"{path}.outcome")) is not None:
+        text(outcome, "kind", f"{path}.outcome.kind", limit=IDENTIFIER_MAX)
+        opt_text(outcome, "reason", f"{path}.outcome.reason", limit=IDENTIFIER_MAX)
+    if (stall := opt_obj(progress, "stall", f"{path}.stall")) is not None:
+        _open_stall(stall, f"{path}.stall")
+
+
+def _open_stall(stall: Mapping[str, Any], path: str) -> None:
+    """`src/worker_stall.rs` `OpenStall`: the fields `Stall.decode` reads."""
+    integer(stall, "stalled_seq", f"{path}.stalled_seq", low=1)
+    timestamp(stall, "at", f"{path}.at")
+    integer(stall, "silent_ms", f"{path}.silent_ms", low=0)
+    sign = obj(stall, "last_sign", f"{path}.last_sign")
+    if choice(sign, "kind", f"{path}.last_sign.kind", LastSign) == LastSign.FACT:
+        ident(sign, "fact", f"{path}.last_sign.fact")
+        integer(sign, "seq", f"{path}.last_sign.seq", low=1)
+    reason = obj(stall, "reason", f"{path}.reason")
+    if choice(reason, "kind", f"{path}.reason.kind", StallReason) == StallReason.PROVIDER_RETRY:
+        ident(reason, "label", f"{path}.reason.label")
 
 
 _BODY: dict[FrameType, Callable[[Mapping[str, Any]], None]] = {

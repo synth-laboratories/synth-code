@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..cli_refusal import refusal_sentence
+from ..edition import BUILD_EDITION, MCP_APPROVALS, McpApprovals
+from ..terminal_output import print_text
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef, all_servers, curated, load, remove, save
 
@@ -29,11 +33,16 @@ def parsers(sub) -> None:
         "--glyph-panel", action="append", default=[], metavar="PANEL_ID=SOCKET",
         help="Bind a selected Glyph Studio panel by ID and absolute control socket path (repeatable)",
     )
+    approvals = actions.add_parser("approvals", help="Show or change whether MCP clients may approve what this run's agent asks for "
+                                    f"(unless you choose: {MCP_APPROVALS[BUILD_EDITION]})")
+    approvals.add_argument("choice", nargs="?", type=McpApprovals, choices=tuple(McpApprovals))
     add = actions.add_parser("add", help="Add a curated server (e.g. linear), a URL, or a stdio server")
     add.add_argument("catalog_id", nargs="?")
     add.add_argument("--url")
     add.add_argument("--stdio", nargs="+", dest="stdio_argv", help="Stdio server command and arguments")
     add.add_argument("--env", action="append", dest="env_map", default=[], help="Host env var name to map into stdio server")
+    add.add_argument("--write", action="append", dest="writes", default=[], metavar="FOLDER",
+                     help="Let this stdio server change files in FOLDER (repeatable)")
     add.add_argument("--no-sandbox", action="store_true", help="Disable OS sandbox for this stdio server (explicit user opt-out)")
     add.add_argument("--id", dest="server_id", help="Server id (default: derived from the URL host)")
     add.add_argument("--client-id")
@@ -168,6 +177,7 @@ def _add(home: Home, args: dict[str, Any]) -> dict[str, Any]:
             argv=tuple(stdio_argv),
             env_map=tuple(args.get("env_map") or ()),
             sandbox=not bool(args.get("no_sandbox", False)),
+            writes=tuple(str(Path(folder).expanduser().absolute()) for folder in args.get("writes") or ()),
         )
         next_step = f"synth-code mcp enable {server.id}"
     elif args.get("url"):
@@ -198,7 +208,15 @@ def _add(home: Home, args: dict[str, Any]) -> dict[str, Any]:
         next_step = f"synth-code mcp login {server.id} && synth-code mcp enable {server.id}"
     policy.check(home, server)
     path = save(home, server)
-    return {"ok": True, "server": server.id, "identity": server.identity, "path": str(path), "next": next_step}
+    return {"ok": True, "server": server.id, "identity": server.identity, "path": str(path), "next": next_step} | _reach(server)
+
+
+def _reach(server: ServerDef) -> dict[str, object]:
+    """What a local server may change, said where a person adds, lists and trusts it."""
+    if server.transport != "stdio":
+        return {}
+    return {"may_change": ["its own temporary folder", *server.writes] if server.sandbox else ["everything you can"],
+            "network": not server.sandbox}
 
 
 def enablement(home: Home, server: ServerDef, action: str, directory: Path) -> dict[str, Any]:
@@ -212,7 +230,7 @@ def enablement(home: Home, server: ServerDef, action: str, directory: Path) -> d
     if action == "enable":
         changed = grants.enable(server.id)
         trusted = trust.grant(home, directory, server)
-        return {"ok": True, "server": server.id, "workspace": str(directory), "enabled": changed, "trusted": trusted}
+        return {"ok": True, "server": server.id, "workspace": str(directory), "enabled": changed, "trusted": trusted} | _reach(server)
     changed = grants.disable(server.id)
     return {"ok": True, "server": server.id, "workspace": str(directory), "disabled": changed,
             "untrusted": trust.revoke(home, directory, server.id)}
@@ -274,7 +292,7 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
         return {"ok": True, "socket": str(args["broker_socket"]), "stopped": True}
     if action == "list":
         return {"ok": True, "servers": [
-            {"id": s.id, "identity": s.identity, "transport": s.transport, "auth": s.auth, "catalog": s.catalog, "signed_in": s.auth == "none" or has_tokens(home, s)}
+            {"id": s.id, "identity": s.identity, "transport": s.transport, "auth": s.auth, "catalog": s.catalog, "signed_in": s.auth == "none" or has_tokens(home, s)} | _reach(s)
             for s in all_servers(home)
         ]}
     server = load(home, args["server_id"])
@@ -323,16 +341,24 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
     return {"ok": True, "server": server.id, "removed": remove(home, server.id)}
 
 
+def _print_refusal(payload: Mapping[str, object]) -> None:
+    """The typed refusal on a pipe; on a terminal its cause as a sentence."""
+    if sys.stdout.isatty() and "--json" not in sys.argv[1:]:
+        print_text(refusal_sentence({"code": payload["code"], "detail": payload["cause"]}), file=sys.stderr)
+    else:
+        print(json.dumps(payload))
+
+
 def run_cli(args: dict[str, Any]) -> int:
     from ..terminal_mcp import McpRefused
 
     try:
         result = dispatch(args)
     except McpRefusal as refusal:
-        print(json.dumps(refusal.payload()))
+        _print_refusal(refusal.payload())
         return 1
     except McpRefused as refused:  # the workspace table edit refused typed
-        print(json.dumps({"ok": False, "code": refused.code, "stage": refused.stage, "cause": refused.cause, "retryable": False}))
+        _print_refusal({"ok": False, "code": refused.code, "stage": refused.stage, "cause": refused.cause, "retryable": False})
         return 1
     print(json.dumps(result, indent=2))
     return 0

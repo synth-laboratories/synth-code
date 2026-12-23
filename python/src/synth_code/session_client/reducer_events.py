@@ -250,7 +250,7 @@ def dispatch_durable_event(
     elif kind in {"effect.proposed", "approval.requested", "tool.approval_pending"}:
         _approval_opened(reducer, seq, kind, turn_id, payload)
     elif kind in {
-        "effect.approved", "effect.denied", "effect.superseded", "effect.succeeded", "effect.refused",
+        "effect.approved", "effect.denied", "effect.deferred", "effect.superseded", "effect.succeeded", "effect.refused",
         "approval.resolved", "approval.closed", "approval.refused",
     }:
         _approval_closed(reducer, payload)

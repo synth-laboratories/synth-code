@@ -11,7 +11,6 @@ from typing import Any
 
 from .. import account, codex_sub, enrollment, oauth, shoal, side_enrollment
 from ..account_http import (
-    EXPIRED_SESSION_CODES,
     INKLING,
     SERVICE_HTTP,
     AdapterError,
@@ -20,6 +19,7 @@ from ..account_http import (
     sanitize_request_id,
 )
 from ..edition import beta_env
+from ..shoal import EXPIRED_SESSION_CODES
 from .classify import SIDE_ROLES, classify_error, evaluate_model_eligibility, recovery_state_for_reason
 from .locking import AccountGenerationStore
 from .oauth_flow import OAuthResult, commit_oauth_token, run_device_flow, run_pkce_flow
@@ -52,8 +52,8 @@ __all__ = [
     "doctor_live_synth",
     "failed_event",
     "safe_identity_label",
-    "synth_local_snapshot",
     "synth_lease_model_ids",
+    "synth_local_snapshot",
 ]
 
 CHATGPT_ORIGIN = codex_sub.CHATGPT_CODEX_ORIGIN

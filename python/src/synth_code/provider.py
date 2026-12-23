@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import sys
+from collections.abc import Callable
+from enum import StrEnum
+from functools import partial
+from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from .limits import LIMITS
 from .edition import Edition, EditionUnavailable, Feature, require_feature
 from .image_input import turn_image
+from .limits import LIMITS
 from .provider_fault import (
     Code,
     Fault,
     ProviderFault,
     exception_fault,
+    retry_code,
     swarms_fault,
 )
 from .provider_frames import (
@@ -34,6 +38,7 @@ from .provider_frames import (
 
 if TYPE_CHECKING:
     from .provider_runtime_hooks import ProviderStepRuntimeHooks
+    from .step_services.adapter import ServedStep
 
 __all__ = [
     "ProviderFault",
@@ -60,6 +65,34 @@ def emit(value):
 PUBLIC_AGENT_TOOLS = frozenset({"ui_manage"})
 
 
+class RequestStage(StrEnum):
+    """What a request to the model is doing, as a person reads it under an agent's name (F3, the Mac rows)."""
+
+    QUEUED = "Waiting for the model"
+    DISPATCHED = "The model is working"
+    RESUMING = "Reconnecting to the model"
+
+
+class _StillWorking:
+    """Tells the runtime that the model works while a step has nothing to show yet.
+
+    Reasoning and the arguments of a call are not shown, and the runtime ends an adapter that stays silent for
+    `adapter_timeout_seconds`. A step may think, or write one large call, for longer than that.
+    """
+
+    EVERY_SECONDS = LIMITS.provider_stream_progress_timeout_seconds / 3
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._told = clock()
+
+    def unseen_delta(self) -> None:
+        now = self._clock()
+        if now - self._told >= self.EVERY_SECONDS:
+            self._told = now
+            emit(frame("turn.progress", label=RequestStage.DISPATCHED.value))
+
+
 def _public(request) -> bool:
     """Rust stamps its compiled edition on each turn request; absent means beta."""
     return request.get("edition") == Edition.PUBLIC
@@ -81,7 +114,7 @@ def _core_status_context(request):
 
 def _retrying(stream, event) -> None:
     """Frame an admission-backoff or supplier-throttle retry (`shoal.RETRYING_EVENT`) for the
-    runtime: a typed, retryable rate limit carrying attempt count and any backoff timing."""
+    runtime: a typed, retryable rate limit or overload carrying attempt count and any backoff timing."""
     state = event.get("state")
     stage = "admission" if state == "admission_backoff" else "provider"
     raw_cause = event.get("cause")
@@ -89,7 +122,7 @@ def _retrying(stream, event) -> None:
     fields: dict[str, object] = {
         "attempt": event["attempt"],
         "fault": Fault(
-            Code.RATE_LIMIT_EXCEEDED,
+            retry_code(event["code"]),
             cause,
             event.get("upstream_status"),
             retryable=True,
@@ -155,7 +188,7 @@ def _observe_prepared_context(
         marker_present = marker.casefold() in wire.casefold()
     key = None
     if isinstance(identity, str) and type(step) is int:
-        key = hashlib.sha256(f"{identity}\x1f{step}".encode("utf-8")).hexdigest()
+        key = hashlib.sha256(f"{identity}\x1f{step}".encode()).hexdigest()
     elif isinstance(identity, str) and model_input_field == "context":
         key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
@@ -213,7 +246,6 @@ def infer_shoal_turn(request, infer_turn, *, runtime_hooks=None):
 
     def on_event(event):
         nonlocal turn
-        hooks.observe_event(event)
         if event.get("type") == RETRYING_EVENT:
             # The throttled attempt produced no output; the re-send opens a new response.
             turn = None
@@ -261,15 +293,23 @@ def infer_shoal_turn(request, infer_turn, *, runtime_hooks=None):
         raise fault from error
 
 
-def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
+def infer_shoal_step(request, infer_step, *, runtime_hooks=None, clock: Callable[[], float] = monotonic):
     """Stateless per-step handler for the version-3 `step` frame (TEMPER_TOOL_LOOP.md section 2).
 
     Streams message deltas, then returns the single terminal `step.receipt` frame.
     Function calls are reported, never executed; Rust owns dispatch and the journal.
     """
-    from .provider_runtime_hooks import ProviderStepRuntimeHooks
-    from .shoal import RETRYING_EVENT, StepInvalid
+    from .step_services.adapter import served_step
 
+    with served_step(request, Path.cwd(), lambda label: emit(frame("turn.progress", label=label))) as served:
+        return _infer_served_step(served, infer_step, runtime_hooks=runtime_hooks, working=_StillWorking(clock))
+
+
+def _infer_served_step(served: ServedStep, infer_step, *, runtime_hooks, working: _StillWorking):
+    from .provider_runtime_hooks import ProviderStepRuntimeHooks
+    from .shoal import RETRYING_EVENT, StepDisposition, StepInvalid
+
+    request = served.request
     hooks = (
         runtime_hooks
         if runtime_hooks is not None
@@ -297,7 +337,6 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
 
     def on_event(event):
         nonlocal turn
-        hooks.observe_event(event)
         if event.get("type") == RETRYING_EVENT:
             # The throttled attempt produced no output or call; the re-send opens a new response.
             turn = None
@@ -308,12 +347,8 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
                 turn = event["response"]["id"]
             case "synth_code.shoal_accepted":
                 emit(frame("shoal.accepted", response_id=event["response_id"]))
-            case "synth_code.shoal_queued":
-                emit(frame("turn.progress", label="Queued at Shoal"))
-            case "synth_code.shoal_dispatched":
-                emit(frame("turn.progress", label="Shoal dispatched request"))
-            case "synth_code.shoal_resuming":
-                emit(frame("turn.progress", label="Reconnecting to Shoal"))
+            case ("synth_code.shoal_queued" | "synth_code.shoal_dispatched" | "synth_code.shoal_resuming") as reached:
+                emit(frame("turn.progress", label=RequestStage[reached.rpartition("_")[2].upper()].value))
             case "response.output_text.delta" if event.get("delta") != "":
                 # Inkling opens each call step with an empty text delta; reserving a message
                 # for it would surface a blank assistant message. Text starts at its first byte.
@@ -334,7 +369,10 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
                         )
                 if event["type"] == "response.output_item.done":
                     call["done"] = event["item"].get("arguments")
+            case "response.reasoning_text.delta" | "response.reasoning_summary_text.delta":
+                working.unseen_delta()
             case "response.function_call_arguments.delta":
+                working.unseen_delta()
                 if not isinstance(event.get("delta"), str):
                     raise protocol(
                         "malformed_function_call: arguments delta is not a string"
@@ -351,7 +389,7 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
 
     try:
         try:
-            result = infer_step(prepared_request, on_event=on_event)
+            result = served.infer(prepared_request, infer_step, on_event=on_event)
         except StepInvalid as invalid:
             raise protocol(f"{invalid.code}: {invalid.cause}") from invalid
         if turn is not None and turn != result["turn"]:
@@ -359,6 +397,8 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
         turn = result["turn"]
         calls = result.pop("function_calls")
         final = {call.item: call for call in calls}
+        if result.get("disposition") == StepDisposition.OUTPUT_LIMIT:
+            streamed_calls.clear()  # The call that the limit cut is not in the receipt.
         if streamed_calls.keys() - final.keys():
             raise protocol(
                 "function_call_stream_mismatch: streamed call missing from response"
@@ -384,7 +424,6 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
         messages = stream.results()
         if any(not message["stream_final"] for message in messages):
             raise ProviderFault(Code.INCOMPLETE)
-        hooks.finalize_response(result, calls)
         from .context_selection import project_context_receipt
 
         preparation = hooks.last_preparation
@@ -397,7 +436,6 @@ def infer_shoal_step(request, infer_step, *, runtime_hooks=None):
             **({} if selection is None else {"project_context": selection}),
         )
     except Exception as error:
-        hooks.record_step_failed()
         fault = ProviderFault(exception_fault(error))
         messages = stream.results()
         if messages and turn is not None:
@@ -501,7 +539,7 @@ def main():
         receipt = asyncio.run(adapter())
         if receipt is not None:
             emit(receipt)
-    except Exception as exc:  # noqa: BLE001 -- subprocess boundary reports every adapter fault on the wire.
+    except Exception as exc:  # noqa: BLE001 - the process boundary; every failure becomes a typed fault
         _emit_fault(exc)
 
 

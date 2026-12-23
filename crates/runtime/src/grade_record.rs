@@ -27,6 +27,7 @@ const STAGE: &str = "grade_record";
 pub(crate) const TEXT_MAX: usize = 200;
 /// Bound on the seed set's size.
 pub(crate) const SEEDS_MAX: usize = 1024;
+const SEED_SET_CHARS: usize = 12;
 
 /// The arguments, and (once validated) the fact payload.
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -52,11 +53,16 @@ fn text(field: &'static str, value: &str) -> Result<(), Invalid> {
     if ok { Ok(()) } else { Err(Invalid { code: "grade_record_text_invalid", field }) }
 }
 
-/// Typed validation of one measurement.
+/// Typed validation of one measurement Core reports.
 pub(crate) fn validate(measurement: &Measurement) -> Result<(), Invalid> {
+    text("job", &measurement.job)?;
+    validate_measured(measurement)
+}
+
+/// What was measured, apart from the job that measured it.
+pub(crate) fn validate_measured(measurement: &Measurement) -> Result<(), Invalid> {
     text("metric", &measurement.metric)?;
     text("candidate", &measurement.candidate)?;
-    text("job", &measurement.job)?;
     if !measurement.value.is_finite() {
         return Err(Invalid { code: "grade_record_value_not_finite", field: "value" });
     }
@@ -103,83 +109,12 @@ pub(crate) fn record(tx: &Transaction<'_>, step: &StepContext<'_>, arguments: &s
                       "experiment_progress":progress}))
 }
 
-/// A job reference is only a lookup hint. The evaluator publishes the
-/// content-addressed measurement in private runtime state, outside the project.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Evaluated {
-    run: String,
-    measurement: Measurement,
-}
-
-fn evaluated(tx: &Transaction<'_>, run: &str, key: &str) -> Result<Option<Measurement>> {
-    use sha2::{Digest, Sha256};
-
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(None);
-    }
-    let path = crate::research_actions::state_directory(tx)?.join("command-grades").join(key);
-    let Ok(bytes) = crate::script_result::read_head(&path, 65_537) else { return Ok(None) };
-    if bytes.len() > 65_536 || format!("{:x}", Sha256::digest(&bytes)) != key {
-        return Ok(None);
-    }
-    let Ok(data) = serde_json::from_slice::<Evaluated>(&bytes) else { return Ok(None) };
-    Ok((data.run == run && data.measurement.job.is_empty()).then_some(data.measurement))
-}
-
-// A reference to the starter anchors the comparison without displacing a candidate.
-const BATCH_CANDIDATES: usize = 16;
-
-/// A batch may parse and filter stdout. Read its bounded reference channel
-/// independently. The command can write references, while the evaluator owns the store.
-/// The caller has authenticated the job and confirmed a normal process exit.
-pub(crate) fn attach(
-    tx: &Transaction<'_>, run: &str, cause: i64, root: &std::path::Path,
-    job: &str, include_stdout: bool, result: &mut serde_json::Value,
-) -> Result<()> {
-    let references = crate::script_result::read_head(&root.join("tmp/grade-refs"), 4096)
-        .unwrap_or_default();
-    let channel = String::from_utf8_lossy(&references);
-    let text = if include_stdout {
-        result["stdout"]["text"].as_str().unwrap_or_default()
-    } else {
-        ""
-    };
-    let mut keys = Vec::new();
-    for line in channel.lines().chain(text.lines()) {
-        if let Some(key) = line.strip_prefix("synth-grade-v1 ") {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-            if keys.len() == BATCH_CANDIDATES + 1 {
-                break;
-            }
-        }
-    }
-    let mut grades = Vec::new();
-    let mut baseline = false;
-    let mut candidates = 0;
-    for key in keys {
-        let Some(grade) = evaluated(tx, run, key)? else { continue };
-        let starter = grade.candidate == "baseline";
-        if (starter && baseline) || (!starter && candidates == BATCH_CANDIDATES) {
-            continue;
-        }
-        if let Some(receipt) = record_reference(tx, run, cause, job, grade)? {
-            grades.push(receipt);
-            baseline |= starter;
-            candidates += usize::from(!starter);
-        }
-    }
-    if let Some(seq) = grades.iter().filter_map(|g| g["seq"].as_i64()).max() {
-        result["experiment_progress"] = experiment_progress(tx, run, seq)?;
-        result["grades"] = json!(grades);
-    }
-    Ok(())
-}
-
 /// Report the best matched result through this receipt. A reread must not rewrite history.
 pub(crate) fn experiment_progress(tx: &Transaction<'_>, run: &str, seq: i64) -> Result<serde_json::Value> {
+    let seeds: String = tx.query_row(
+        "SELECT json_extract(payload,'$.seeds') FROM native_domain_events WHERE run=?1 AND kind=?2 AND seq=?3",
+        rusqlite::params![run, native::MEASUREMENT_GRADE, seq], |row| row.get(0),
+    )?;
     let (metric, higher, best_seq, best, value, edits, stale, ties): (String, bool, i64, String, f64, i64, i64, i64) =
         tx.query_row(
             "WITH target AS (
@@ -215,39 +150,16 @@ pub(crate) fn experiment_progress(tx: &Transaction<'_>, run: &str, seq: i64) -> 
         _ => "pause tuning; test a different mechanism against the saved best",
     };
     Ok(json!({
-        "metric":metric, "higher_is_better":higher, "through_seq":seq,
+        "metric":metric, "higher_is_better":higher, "seed_set":seed_set(&seeds), "through_seq":seq,
         "best":{"seq":best_seq,"candidate":best,"value":value},
         "distinct_edits":edits, "edits_without_gain":stale, "ties_since_best":ties, "next":next
     }))
 }
 
-fn record_reference(
-    tx: &Transaction<'_>, run: &str, cause: i64, job: &str, mut grade: Measurement,
-) -> Result<Option<serde_json::Value>> {
-    grade.job = job.to_owned();
-    if validate(&grade).is_err() {
-        return Ok(None);
-    }
-    // A repeated read of the same evaluation must not wake Advisor twice.
-    let previous: Option<i64> = tx.query_row(
-        "SELECT max(seq) FROM native_domain_events WHERE run=?1 AND kind=?2
-         AND json_extract(payload,'$.candidate')=?3 AND json_extract(payload,'$.metric')=?4
-         AND json_extract(payload,'$.seeds')=?5 AND json_extract(payload,'$.value')=?6
-         AND json_extract(payload,'$.higher_is_better')=?7",
-        rusqlite::params![run, native::MEASUREMENT_GRADE, grade.candidate, grade.metric,
-                          serde_json::to_string(&grade.seeds)?, grade.value, grade.higher_is_better],
-        |row| row.get(0),
-    )?;
-    let seq = match previous {
-        Some(seq) => seq,
-        None => {
-            let seq = native::append(tx, run, native::MEASUREMENT_GRADE, cause, &grade, ActorRef::Engine, None)?;
-            crate::advice::measurements::schedule(tx, run, seq, &grade)?;
-            seq
-        }
-    };
-    Ok(Some(json!({"recorded":true,"seq":seq,"metric":grade.metric,
-                             "value":grade.value,"candidate":grade.candidate})))
+/// Names a seed set without listing it, so two series on one metric read apart.
+fn seed_set(seeds: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(seeds)).chars().take(SEED_SET_CHARS).collect()
 }
 
 #[cfg(test)]

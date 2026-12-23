@@ -59,6 +59,14 @@ impl JobPhase {
         }
     }
 
+    /// The turn is over: no step of it is still owed.
+    pub(crate) const fn is_settled(self) -> bool {
+        match self {
+            Self::Complete | Self::Cancelled | Self::Refused | Self::Unknown => true,
+            Self::Running | Self::AwaitingApproval | Self::Stopping => false,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
@@ -229,11 +237,11 @@ impl<'a> Turn<'a> {
             return AdapterOutcome::failure(fault);
         }
         match error.downcast_ref::<crate::step_transport::StepTransportError>() {
-            Some(transport) => AdapterOutcome::failure(transport.engine_fault(
+            Some(transport) => transport.turn_failure(
                 self.service,
                 Stage::Adapter,
                 FaultIds::turn(self.run, self.id),
-            )),
+            ),
             None => self.failed(error),
         }
     }

@@ -1,20 +1,21 @@
-"""Rex API 37 safe client attachment, creator-qualified calls, focus return & dynamic probes."""
+"""Safe Rex client attachment, creator-qualified calls, focus return & dynamic probes."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from .limits import LIMITS
 from .redact import redact
+from .rex_environment import Reach, rex_environment
 from .rex_protocol import validate_unix_endpoint
 
 __all__ = [
@@ -32,17 +33,16 @@ __all__ = [
     "RexMatchExpr",
     "RexResumeTrustRule",
     "RexSchemaCapabilities",
+    "UndoCloseField",
     "call_rex_api",
     "call_terminal_method",
     "close_block_undoable",
     "default_synth_code_trust_rules",
-    "disown_blocks",
     "get_apple_privacy_status",
     "inspect_server_capabilities_via_help_all",
     "make_rex_idempotency_key",
     "parse_help_all_capabilities",
     "render_rex_match_trust_rules",
-    "request_block_ownership",
     "reverse_focus_history",
     "rex_match_id",
     "rex_match_name",
@@ -154,6 +154,17 @@ class RexCreatorConflictError(RexClientError):
         self.actual_creator = actual_creator
 
 
+class UndoCloseField(StrEnum):
+    """The ``block.close`` argument this server takes to keep a closed block for undo."""
+
+    FLAG = "undoable"  # Rex 1.0: held for about a minute
+    SECONDS = "undoable_for_secs"  # Rex 1.1 previews: the caller names the time
+
+    def held(self, seconds: int = DEFAULT_UNDOABLE_CLOSE_SECS) -> bool | int:
+        """The value that asks this server to hold a closed block."""
+        return True if self is UndoCloseField.FLAG else seconds
+
+
 @dataclass(frozen=True, slots=True)
 class RexSchemaCapabilities:
     """Dynamically discovered Rex server capabilities from ``help.all`` or ``server.version``."""
@@ -165,12 +176,16 @@ class RexSchemaCapabilities:
     supports_detach_block: bool
     supports_focus_history: bool
     supports_privacy_status: bool
-    supports_undo_close: bool
+    undo_close_field: UndoCloseField | None
     block_creators: dict[str, tuple[str, ...]]
     block_flavors: dict[str, tuple[str, ...]] = field(default_factory=dict)
     source: str = "help.all"
     rex_version: str | None = None
     platform: str | None = None
+
+    @property
+    def supports_undo_close(self) -> bool:
+        return self.undo_close_field is not None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -290,11 +305,7 @@ def call_rex_api(
     if params is not None and len(params) > 0:
         argv.append(json.dumps(dict(params), separators=(",", ":")))
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"REX_SERVER", "REX_BLOCK"}
-    }
+    env = rex_environment(reach=Reach.of(validated_server))
     try:
         completed = subprocess.run(
             argv,
@@ -445,9 +456,11 @@ def parse_help_all_capabilities(
                         flavors.append(flavor)
             block_flavors[creator] = tuple(sorted(dict.fromkeys(flavors)))
 
-    block_close_props = method_props.get("block.close")
-    supports_undo_close = "client.undo_close" in method_names and (
-        block_close_props is None or "undoable_for_secs" in block_close_props
+    close_props = method_props.get("block.close", set())
+    undo_close_field = (
+        next((name for name in UndoCloseField if name.value in close_props), None)
+        if "client.undo_close" in method_names
+        else None
     )
 
     rex_version = (
@@ -469,7 +482,7 @@ def parse_help_all_capabilities(
         supports_detach_block="session.detach_block" in method_names,
         supports_focus_history="focus_history.reverse" in method_names,
         supports_privacy_status="server.apple.privacy_status" in method_names,
-        supports_undo_close=supports_undo_close,
+        undo_close_field=undo_close_field,
         block_creators=block_creators,
         block_flavors=block_flavors,
         source="help.all",
@@ -514,7 +527,7 @@ def inspect_server_capabilities_via_help_all(
                 supports_detach_block=False,
                 supports_focus_history=False,
                 supports_privacy_status=False,
-                supports_undo_close=False,
+                undo_close_field=None,
                 block_creators={},
                 block_flavors={},
                 source="server.version",
@@ -569,76 +582,6 @@ def make_rex_idempotency_key(method: str, operation_id: str, *parts: str) -> str
     trimmed_slug = slug[:slug_budget].rstrip("._-") or "op"
     key = f"{prefix}{trimmed_slug}{suffix}"
     return validate_rex_idempotency_key(key)
-
-
-def request_block_ownership(
-    session_id: str,
-    block_ids: Sequence[str] | None = None,
-    *,
-    take: bool = False,
-    server: str | None = None,
-    client: str | None = None,
-    caller: RexApiCaller | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    """Claim blocks non-intrusively via ``session.own_block(mode="request")`` unless ``take=True``."""
-    validated_session = _validate_prefixed_id(session_id, "session:", "session_id")
-    if type(take) is not bool:
-        raise ValueError("take must be a boolean")
-
-    payload: dict[str, Any] = {
-        "session_id": validated_session,
-        "mode": "take" if take else "request",
-    }
-    if block_ids is not None:
-        if isinstance(block_ids, (str, bytes)):
-            raise ValueError("block_ids must be a sequence of block:<id> strings")
-        validated_blocks = [
-            _validate_prefixed_id(bid, "block:", "block_ids[]") for bid in block_ids
-        ]
-        payload["block_ids"] = validated_blocks
-
-    reply = _invoke(
-        "session.own_block",
-        payload,
-        server=server,
-        client=client,
-        caller=caller,
-        timeout=timeout,
-    )
-    blocks = reply.get("blocks")
-    return {"blocks": list(blocks) if isinstance(blocks, list) else []}
-
-
-def disown_blocks(
-    session_id: str,
-    block_ids: Sequence[str] | None = None,
-    *,
-    server: str | None = None,
-    client: str | None = None,
-    caller: RexApiCaller | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    """Release this client's ownership claim on blocks via ``session.disown_block``."""
-    validated_session = _validate_prefixed_id(session_id, "session:", "session_id")
-    payload: dict[str, Any] = {"session_id": validated_session}
-    if block_ids is not None:
-        if isinstance(block_ids, (str, bytes)):
-            raise ValueError("block_ids must be a sequence of block:<id> strings")
-        payload["block_ids"] = [
-            _validate_prefixed_id(bid, "block:", "block_ids[]") for bid in block_ids
-        ]
-
-    reply = _invoke(
-        "session.disown_block",
-        payload,
-        server=server,
-        client=client,
-        caller=caller,
-        timeout=timeout,
-    )
-    blocks = reply.get("blocks")
-    return {"blocks": list(blocks) if isinstance(blocks, list) else []}
 
 
 def reverse_focus_history(
@@ -839,6 +782,7 @@ def close_block_undoable(
     block_id: str | None = None,
     *,
     window_id: str | None = None,
+    undo: UndoCloseField | None,
     undoable_for_secs: int = DEFAULT_UNDOABLE_CLOSE_SECS,
     keep_last: bool = False,
     server: str | None = None,
@@ -846,7 +790,11 @@ def close_block_undoable(
     caller: RexApiCaller | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Close a block via ``block.close`` with bounded ``undoable_for_secs`` (0..600)."""
+    """Close a block so that it can be reopened, with the argument this server's schema names."""
+    if undo is None:
+        raise RexClientError(
+            "undo_close_unavailable", "block.close", "This Rex server cannot reopen a closed block."
+        )
     validated_session = _validate_prefixed_id(session_id, "session:", "session_id")
     if (block_id is None) == (window_id is None):
         raise ValueError("Exactly one of block_id or window_id must be provided")
@@ -861,7 +809,7 @@ def close_block_undoable(
 
     payload: dict[str, Any] = {
         "session_id": validated_session,
-        "undoable_for_secs": undoable_for_secs,
+        undo.value: undo.held(undoable_for_secs),
     }
     if block_id is not None:
         payload["block_id"] = _validate_prefixed_id(block_id, "block:", "block_id")

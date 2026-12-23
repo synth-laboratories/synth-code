@@ -31,7 +31,7 @@ def access_withdrawn(
     if action is PluginMutationAction.CONFIGURE:
         settings = args.get("settings")
         return isinstance(settings, Mapping) and settings.get("enabled") is False
-    if action is PluginMutationAction.INSTALL_LOCAL and status == "upgraded":
+    if status in ("upgraded", "undone"):
         # A widening upgrade turns the package off; a downgrade may drop workspace read.
         installed = None if package_manager is None else package_manager.get_installed(plugin_id)
         return not enabled or installed is None or Capability.WORKSPACE_READ not in installed.approved_grants

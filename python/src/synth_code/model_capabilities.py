@@ -315,8 +315,10 @@ def _resolve_efforts(
     effort_sets: list[tuple[ReasoningEffort, ...]] = []
     if observed is not None and observed.efforts_verified is not None:
         effort_sets.append(observed.efforts_verified)
-    elif catalog_entry is not None and catalog_entry.efforts.supported is not None:
-        effort_sets.append(catalog_entry.efforts.supported)
+    elif catalog_entry is not None:
+        # The list speaks for the model: when it names no efforts, the documentation adds none.
+        if catalog_entry.efforts.supported is not None:
+            effort_sets.append(catalog_entry.efforts.supported)
     elif doc is not None and doc.documented_efforts is not None:
         effort_sets.append(doc.documented_efforts)
     if adapter.supported_efforts is not None:
@@ -340,6 +342,16 @@ def _resolve_efforts(
         else None
     )
     return allowed, default_effort, rejected
+
+
+def _reported(entry: SupportState | None, adapter: SupportState, *, known: bool) -> SupportState:
+    """What the list says, or the adapter's own state for a model this version knows.
+
+    A model newer than this version stays unknown until its list says more.
+    """
+    if entry is not None and entry is not SupportState.UNKNOWN:
+        return entry
+    return adapter if known else SupportState.UNKNOWN
 
 
 def resolve_model_capabilities(
@@ -522,12 +534,12 @@ def resolve_model_capabilities(
     streaming = (
         SupportState.UNSUPPORTED
         if adapter.streaming is SupportState.UNSUPPORTED
-        else (catalog_entry.features.streaming if catalog_entry and catalog_entry.features.streaming is not SupportState.UNKNOWN else adapter.streaming)
+        else _reported(catalog_entry and catalog_entry.features.streaming, adapter.streaming, known=doc is not None)
     )
     tool_calling = (
         SupportState.UNSUPPORTED
         if (not perms.allow_tools or adapter.tool_calling is SupportState.UNSUPPORTED)
-        else (catalog_entry.features.tool_calling if catalog_entry and catalog_entry.features.tool_calling is not SupportState.UNKNOWN else adapter.tool_calling)
+        else _reported(catalog_entry and catalog_entry.features.tool_calling, adapter.tool_calling, known=doc is not None)
     )
 
     return ResolvedModelCapabilities(

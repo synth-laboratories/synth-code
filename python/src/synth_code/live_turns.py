@@ -9,15 +9,18 @@ from enum import StrEnum
 from threading import Thread
 from time import time
 
+from .agent_messages import steering_line
+from .fault_words import failed_line, why
 from .history_wire import OwnerSteerStatus, owner_steer_rpc_status
 from .image_input import image_draft
 from .limits import LIMITS
+from .owner_waits import OwnerWaits
 from .paste_blob import message_parts, paste_tokens, readable_draft
 from .renderer_events import EventKind, RenderEvent
 from .session import validate_message
 from .subscriptions import preview_tier
 from .transcript_frames import LiveTranscript
-from .turn_phase import owner_steering
+from .turn_phase import owner_steering, stop_taken
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
 from .view import fit_cells
 
@@ -47,15 +50,18 @@ def wake_after(future, wake):
     return future
 
 
-def submit_core_turn(client, text, identity, expected_turn_id=None):
+def submit_core_turn(client, text, identity, expected_turn_id=None, parts=None):
+    """PARTS: the text as a client that sends long messages split it (``long_message_parts``)."""
     if image_draft(text):
         raise ValueError("Image attachments are not supported by the Core model")
-    validate_message(text)
+    if parts is None:
+        validate_message(text)
+        parts = message_parts(text)
     return client.send(
         "submit_input",
         id=identity,
         target="core",
-        parts=message_parts(text),
+        parts=parts,
         expected_turn_id=expected_turn_id,
     )
 
@@ -102,6 +108,7 @@ class LiveActivityKind(StrEnum):
 
 WRITING_REPLY = "Writing a reply…"
 STOPPING = "Stopping…"
+NOT_STOPPED = "Not stopped"
 
 
 class RetryState(StrEnum):
@@ -112,7 +119,7 @@ class RetryState(StrEnum):
 
 
 _RETRY_LABELS = {
-    RetryState.ADMISSION_BACKOFF: "Admission backoff",
+    RetryState.ADMISSION_BACKOFF: "Waiting for the provider",
     RetryState.UPSTREAM_THROTTLE: "Rate-limited",
 }
 
@@ -222,6 +229,12 @@ class LiveRetry:
         )
 
 
+def _retrying(attempt_limit: tuple[int | None, int | None]) -> str:
+    """`Retrying 2/5`, with only the numbers the runtime gave."""
+    attempt, limit = attempt_limit
+    return "Retrying" if not attempt else f"Retrying {attempt}/{limit}" if limit else f"Retrying {attempt}"
+
+
 def format_retry_label(
     retry: LiveRetry | None,
     attempt_limit: tuple[int | None, int | None],
@@ -234,18 +247,17 @@ def format_retry_label(
         head = (
             _RETRY_LABELS[retry.state]
             if retry.state is not None
-            else (default_head or f"Retrying {attempt_limit[0] or '?'}/{attempt_limit[1] or '?'}")
+            else default_head or _retrying(attempt_limit)
         )
         parts = [head]
-        if retry.cause:
-            parts.append(retry.cause)
+        if retry.cause and (words := why(retry.cause)):
+            parts.append(words)
         if (remaining := retry.remaining_seconds(now)) is not None:
             parts.append(f"retry {_format_retry_duration(remaining)}")
         return " · ".join(parts)
     if default_head is not None:
         return default_head
-    attempt, limit = attempt_limit
-    return f"Retrying {attempt or '?'}/{limit or '?'}…"
+    return f"{_retrying(attempt_limit)}…"
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,8 +296,9 @@ class LiveTurns:
         self.transcript = LiveTranscript()
         # Cancels in flight off the UI thread: turn -> (job, action shown before "Stopping…").
         self._cancels: dict[str, tuple[UiJob, str | None]] = {}
-        # Proposal effect → (turn, tool id) of the call waiting on it (`tool.approval_pending`).
-        self._effect_tools: dict[str, tuple[str, str]] = {}
+        # What the status line says about a turn that is being stopped: turn -> its words.
+        self._stopping: dict[str, str] = {}
+        self._waits = OwnerWaits()
 
     def observe_live(self, frame, after=0):
         self.transcript.observe(frame, after)
@@ -363,6 +376,7 @@ class LiveTurns:
                 "steerable": owner_steering(data) is not None
                 or (data.get("capabilities") or {}).get("steerable") is not False,
                 "name": str(data.get("display_name") or data["role"]),
+                "answers_owner": (event.get("cause_ref") or {}).get("kind") == "input",
                 "action": "Working…",
                 "tools": {},
                 "started_at": (
@@ -396,6 +410,8 @@ class LiveTurns:
                     # The answer is on screen; only `turn.finished` is left (qya7: `Thinking · 16s`).
                     turn["answered"] = True
             elif kind == EventKind.TOOL_STARTED:
+                # A tool call after a complete message: that message was not the answer after all.
+                turn["answered"] = False
                 started = event.get("at")
                 turn["tools"][data["tool_id"]] = (
                     fit_cells(data["target"], 64),
@@ -410,19 +426,16 @@ class LiveTurns:
     def _observe_effect_link(self, kind, turn, data) -> None:
         """A revoked read is no longer running: its tool leaves `tools`, so no
         `Running tool` timer counts for it (qha43 frames 118-124)."""
-        if kind == "tool.approval_pending":
-            call, effect = data.get("call_id"), data.get("effect_id")
-            if isinstance(turn, str) and isinstance(call, str) and isinstance(effect, str):
-                self._effect_tools[effect] = (turn, call)
-        elif kind == "effect.invalidated" and data.get("reason") == "grant_revoked":
-            linked = self._effect_tools.pop(data.get("effect"), None) if isinstance(data.get("effect"), str) else None
-            if linked is not None and (active := self.active.get(linked[0])) is not None:
-                if active["tools"].pop(linked[1], None) is not None:
-                    # The call still waits for the runtime to settle it; nothing runs or thinks.
-                    active.setdefault("revoked_tools", set()).add(linked[1])
-        elif kind == "turn.finished" and isinstance(turn, str):
-            for effect in [key for key, (owner, _) in self._effect_tools.items() if owner == turn]:
-                del self._effect_tools[effect]
+        linked = self._waits.observe(kind, turn, data)
+        if kind == "effect.invalidated" and data.get("reason") == "grant_revoked":
+            active = self.active.get(linked[0]) if linked is not None else None
+            if active is not None and active["tools"].pop(linked[1], None) is not None:
+                # The call still waits for the runtime to settle it; nothing runs or thinks.
+                active.setdefault("revoked_tools", set()).add(linked[1])
+
+    def asks_owner(self, turn: str) -> bool:
+        """Every call TURN has open waits for the owner's decision."""
+        return self._waits.all_ask(turn, self.active[turn]["tools"])
 
     def _mark_stopping(self, identity):
         if identity in self.active:
@@ -435,6 +448,11 @@ class LiveTurns:
             return preferred
         core = [key for key, value in self.active.items() if value["role"] == "core"]
         return core[0] if len(core) == 1 else None
+
+    def answering_owner(self) -> str | None:
+        """The newest side-agent turn that answers an input, not a wake or a check."""
+        side = [key for key, value in self.active.items() if value["role"] != "core" and value["answers_owner"]]
+        return side[-1] if side else None
 
     def status_line(self, identity, *, waiting_for_approval="", now=None):
         turn = self.active[identity]
@@ -449,13 +467,12 @@ class LiveTurns:
             action = format_retry_label(self.retry_details.get(identity), retry, clock)
         elif turn["tools"]:
             latest, started_at = next(reversed(turn["tools"].values()))
-            action = f"Running {latest}"
+            action = f"Running · {latest}"
         if started_at is not None and not waiting_for_approval:
             action = f"{_spinner_frame(clock - started_at)} {action}"
         output_bytes = self._output_bytes(identity)
-        tokens = f"~{(output_bytes + 3) // 4:,}" if output_bytes else "?"
-        if turn["action"] != STOPPING and not waiting_for_approval:
-            action += f" · {tokens} output tokens"
+        if output_bytes and turn["action"] != STOPPING and not waiting_for_approval:
+            action += f" · ~{(output_bytes + 3) // 4:,} output tokens"
         if started_at is not None:
             elapsed = max(0, int(clock - started_at))
             minutes, seconds = divmod(elapsed, 60)
@@ -500,8 +517,10 @@ class LiveTurns:
         tier = preview_tier(turn["service_tier"], {})
         return " ".join(filter(None, (turn["model"], turn["effort"], tier)))
 
-    def request_cancel(self, worker: UiWorker, client, rest: str, current) -> str:
+    def request_cancel(self, worker: UiWorker, client, rest: str, current, *, says: str = "") -> str:
         """Show "Stopping…" now and send the cancel off the UI thread (SYN-6442).
+
+        SAYS stands on the status line until the turn has ended.
 
         A missing target refuses synchronously; a repeat while the cancel is in flight
         never sends twice. `drain_cancels` applies the daemon's answer on the loop.
@@ -509,31 +528,35 @@ class LiveTurns:
         target = rest or current
         if not target:
             raise ValueError("Choose a turn to cancel" if self.active else "No active turn")
+        if says:
+            self._stopping[target] = says
         if target in self._cancels:
-            return ""
+            return says
         prior = self.active[target]["action"] if target in self.active else None
         self._cancels[target] = (worker.submit(CallKind.DAEMON, client.send, "cancel", id=target), prior)
         self._mark_stopping(target)
-        return ""
+        return says
 
-    def drain_cancels(self) -> str | None:
-        """Apply finished cancels; return a status line for one that did not stop its turn."""
+    def drain_cancels(self, shown: str = "") -> str | None:
+        """Apply finished cancels. The new status line: why a turn did not stop, or "" once the turn SHOWN names ended."""
         status = None
         for target, (job, prior) in tuple(self._cancels.items()):
             outcome = job.outcome()
             if outcome is PENDING:
                 continue
             del self._cancels[target]
-            if isinstance(outcome, Done) and outcome.value["outcome"] == "stopping":
+            if isinstance(outcome, Done) and stop_taken(outcome.value):
                 # The live turn owns this acknowledgement; its terminal journal event
                 # removes the line even if both arrive in one redraw.
                 continue
             turn = self.active.get(target)
             if turn is not None and prior is not None and turn["action"] == STOPPING:
                 turn["action"] = prior
-            # The daemon's own words, as when the cancel ran inline.
-            detail = outcome.value["outcome"] if isinstance(outcome, Done) else str(outcome.cause)
-            status = f"Cancel turn {target} · {detail}"
+            self._stopping.pop(target, None)
+            status = failed_line(NOT_STOPPED, outcome.value["outcome"] if isinstance(outcome, Done) else outcome.cause)
+        for target in [turn for turn in self._stopping if turn not in self.active and turn not in self._cancels]:
+            if self._stopping.pop(target) == shown and status is None:
+                status = ""
         return status
 
     def control(self, client, command, rest, operation, current):
@@ -546,6 +569,16 @@ class LiveTurns:
         """`turn -> the name the panel shows for it` (`core`, `advisor`, `sales-check`), for live turns
         that take steering."""
         return {turn: data.get("name") or turn for turn, data in self.active.items() if data.get("steerable")}
+
+    def is_open(self, agent: str) -> bool:
+        """Whether a turn of AGENT is open, by its id or by its agent's name."""
+        return any(agent in (turn, data["role"]) for turn, data in self.active.items())
+
+    def message_turn(self, agent: str) -> str | None:
+        """The running turn of a subagent that reads a message at its next step."""
+        return next((turn for turn, data in self.active.items()
+                     if data["role"] == agent != "core" and data["owner_steering"] is not None
+                     and data["action"] != STOPPING), None)
 
     def _steer_target(self, token: str) -> str:
         """The live turn TOKEN names: its full id, a unique prefix of 4+ characters, or its name."""
@@ -597,9 +630,9 @@ class LiveTurns:
         outcome = result.get("outcome")
         status = owner_steer_rpc_status(outcome)
         if not draft.next_step:
-            return "Steering queued" if outcome == "pending" else result.get("outcome", "Steering requested")
+            return "Steering queued" if status is not None else "Steering not confirmed"
         if status is None:
             raise ValueError("The steering request could not be queued")
         if status is OwnerSteerStatus.CLAIMED:
-            return "Steering · awaiting provider receipt"
+            return steering_line(status)
         return "Steering · waiting for the next step"

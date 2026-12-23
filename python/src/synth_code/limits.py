@@ -48,7 +48,7 @@ class Limits:
     # count, product, at limit: typed_refusal. shoal.py
     shoal_serial_tool_calls_max: int = 1
     # tokens, resource, at limit: typed_refusal. shoal.py
-    step_output_tokens: int = 12288
+    step_output_tokens: int = 32768
     # seconds, resource, at limit: typed_refusal. shoal.py
     provider_socket_idle_timeout_seconds: int = 90
     # seconds, resource, at limit: typed_refusal. shoal.py
@@ -71,6 +71,10 @@ class Limits:
     lease_renewal_cooldown_seconds: int = 60
     # lines, display, at limit: expand_row. approvals.py
     approval_preview_lines: int = 12
+    # seconds, product, at limit: typed_refusal. standing_approvals.py
+    standing_approval_seconds: int = 3600
+    # count, resource, at limit: drop_flagged. companion/decision_outcomes.py
+    companion_decision_outcomes_max: int = 128
     # rows, display, at limit: paginate. approvals.py
     approval_decisions_shown: int = 10
     # lines, display, at limit: paginate. tool_follow.py
@@ -79,6 +83,10 @@ class Limits:
     activity_row_chars: int = 512
     # cells, display, at limit: expand_row. terminal_layout.py
     transcript_width: int = 108
+    # milliseconds, display, at limit: omit_decoration. terminal_ground.py
+    terminal_ground_wait_ms: int = 300
+    # chars, display, at limit: omit_decoration. conversation.py
+    live_markdown_chars_max: int = 6000
     # rows, display, at limit: expand_row. conversation.py
     prompt_preview_rows: int = 12
     # cells, display, at limit: expand_row. terminal_layout.py
@@ -145,6 +153,16 @@ class Limits:
     source_snapshot_requests_max: int = 4
     # seconds, resource, at limit: typed_refusal. panel_server.py
     panel_forward_ready_seconds: int = 10
+    # chars, resource, at limit: typed_refusal. panel_card.py
+    panel_command_chars_max: int = 4096
+    # seconds, product, at limit: typed_refusal. panel_proposal.py
+    panel_proposal_seconds: int = 900
+    # rows, display, at limit: omit_decoration. outside_panel_content.py
+    outside_panel_rows_max: int = 64
+    # rows, display, at limit: omit_decoration. outside_panel_content.py
+    outside_panel_printed_rows_max: int = 24
+    # seconds, product, at limit: poll_interval. outside_panel_server.py
+    outside_panel_watch_seconds: int = 1
     # seconds, resource, at limit: typed_refusal. panel_server.py
     panel_forward_exit_seconds: int = 8
     # count, resource, at limit: typed_refusal. artifacts.py
@@ -207,8 +225,12 @@ class Limits:
     composer_thumbnail_rows_max: int = 8
     # rows, display, at limit: paginate. terminal_layout.py
     composer_rows_max: int = 6
+    # chars, display, at limit: omit_decoration. command_menu.py
+    command_word_search_min_chars: int = 3
+    # count, display, at limit: omit_decoration. command_menu.py
+    completion_recent_max: int = 3
     # rows, display, at limit: paginate. terminal_layout.py
-    completion_menu_rows_max: int = 6
+    completion_menu_rows_max: int = 10
     # cells, display, at limit: omit_decoration. terminal_layout.py
     footer_status_min_cells: int = 14
     # rows, display, at limit: expand_row. terminal_layout.py
@@ -461,12 +483,20 @@ class Limits:
     approval_probe_command_chars_max: int = 2048
     # chars, product, at limit: typed_refusal. command_launch.py
     command_stream_prefix_chars: int = 12
+    # count, resource, at limit: typed_refusal. bubblewrap.py
+    command_credential_scan_entries_max: int = 500000
+    # count, resource, at limit: typed_refusal. bubblewrap.py
+    command_credential_hidden_max: int = 2000
+    # seconds, resource, at limit: typed_refusal. bubblewrap.py
+    sandbox_trial_timeout_seconds: int = 10
     # count, resource, at limit: drop_flagged. command_supervisor.py
     command_inventory_entries_max: int = 4096
     # count, resource, at limit: drop_flagged. command_supervisor.py
     command_inventory_depth_max: int = 64
     # count, resource, at limit: drop_flagged. command_supervisor.py
     command_result_files_max: int = 32
+    # seconds, resource, at limit: poll_interval. command_supervisor.py
+    command_end_poll_seconds: float = 0.25
     # count, resource, at limit: poll_interval. scripts/rc_battery.py
     rc_battery_host_load5_max: float = 12.0
     # seconds, resource, at limit: poll_interval. scripts/rc_battery.py
@@ -577,6 +607,8 @@ class Limits:
     mcp_connect_timeout_seconds: int = 30
     # seconds, resource, at limit: typed_refusal. mcp_host/
     mcp_call_timeout_seconds: int = 60
+    # seconds, resource, at limit: typed_refusal. mcp_host/bundled.py
+    mcp_index_call_timeout_seconds: int = 120
     # seconds, resource, at limit: typed_refusal. mcp_host/
     mcp_auth_timeout_seconds: int = 300
     # seconds, resource, at limit: poll_interval. mcp_host/
@@ -663,14 +695,26 @@ class Limits:
     view_frame_ir_text_chars_max: int = 2048
     # bytes, resource, at limit: typed_refusal. synth_code_plugins/_sdk/backend_process.py
     backend_process_bytes_max: int = 262144
+    # seconds, resource, at limit: typed_refusal. step_services/sandbox.py
+    step_service_seconds: int = 10
+    # lines, resource, at limit: hide_stub. plugins_ui/package_review.py
+    plugin_review_diff_lines_max: int = 4000
+    # seconds, resource, at limit: typed_refusal. plugin_events/projections.py
+    plugin_event_page_seconds: int = 10
+    # seconds, resource, at limit: typed_refusal. plugin_authoring/author_test.py
+    plugin_author_test_seconds: int = 90
+    # seconds, resource, at limit: typed_refusal. step_services/sandbox.py
+    step_model_service_seconds: int = 60
     # seconds, resource, at limit: typed_refusal. hillclimb_ar_worker.py
     hillclimb_ar_worker_start_seconds: int = 15
     # seconds, resource, at limit: typed_refusal. hillclimb_ar_worker.py
     hillclimb_ar_worker_shutdown_seconds: int = 30
     # seconds, resource, at limit: poll_interval. hillclimb_ar_worker.py
     hillclimb_ar_worker_poll_seconds: float = 0.05
-    # seconds, resource, at limit: poll_interval. temper_glyph.py
+    # seconds, resource, at limit: poll_interval. synth_code_plugins/hillclimb/temper_glyph.py
     temper_glyph_follow_interval_seconds: float = 0.2
+    # bytes, resource, at limit: drop_flagged. synth_code_plugins/hillclimb/temper_snapshot.py
+    temper_board_bytes_max: int = 16384
     # chars, resource, at limit: typed_refusal. dspy_callback.py
     dspy_program_name_chars_max: int = 96
     # chars, display, at limit: omit_decoration. dspy_callback.py
@@ -835,6 +879,12 @@ class Limits:
     advisor_outbox_summary_chars: int = 240
     # rows, display, at limit: paginate. agent_state.py
     agent_timeline_preview_rows: int = 4
+    # count, resource, at limit: paginate. agent_totals.py
+    agent_totals_pages_per_read: int = 40
+    # rows, display, at limit: omit_decoration. companion/excerpt.py
+    excerpt_page_lines: int = 60
+    # chars, display, at limit: omit_decoration. companion/excerpt.py
+    excerpt_page_line_chars: int = 2000
     # rows, display, at limit: paginate. agent_state.py
     agent_history_rows: int = 12
     # count, display, at limit: omit_decoration. agent_state.py
@@ -849,9 +899,9 @@ class Limits:
     context_skill_bytes: int = 524288
     # bytes, resource, at limit: typed_refusal. context_transparency.py
     context_config_bytes: int = 524288
-    # bytes, resource, at limit: typed_refusal. interaction_preferences.py
+    # bytes, resource, at limit: typed_refusal. preference_files.py
     preference_store_bytes: int = 16777216
-    # chars, resource, at limit: typed_refusal. interaction_preferences.py
+    # chars, resource, at limit: typed_refusal. usefulness_study.py
     preference_reference_chars: int = 256
     # chars, resource, at limit: typed_refusal. interaction_preferences.py
     preference_reason_chars: int = 512
@@ -931,10 +981,54 @@ class Limits:
     rex_split_attempts: int = 2
     # count, resource, at limit: typed_refusal. rex_view.py
     rex_split_attempts_max: int = 3
-    # bytes, resource, at limit: typed_refusal. rex_workspace_recipes.py
-    rex_recipe_store_bytes: int = 8388608
-    # chars, resource, at limit: typed_refusal. rex_workspace_recipes.py
-    rex_recipe_shortcut_chars: int = 64
+    # bytes, resource, at limit: typed_refusal. rex_action_file.py
+    rex_action_file_bytes: int = 65536
+    # count, resource, at limit: typed_refusal. rex_action_file.py
+    rex_action_rows: int = 64
+    # count, resource, at limit: typed_refusal. rex_action_file.py
+    rex_action_steps: int = 16
+    # chars, resource, at limit: typed_refusal. rex_action_file.py
+    rex_action_title_chars: int = 128
+    # chars, resource, at limit: typed_refusal. rex_actions.py
+    rex_action_value_chars: int = 256
+    # count, resource, at limit: typed_refusal. rex_hooks.py
+    rex_hook_rows: int = 32
+    # count, product, at limit: typed_refusal. rex_hooks.py
+    rex_hook_runs_max: int = 30
+    # seconds, product, at limit: typed_refusal. rex_hooks.py
+    rex_hook_window_seconds_max: int = 3600
+    # count, product, at limit: typed_refusal. rex_hooks.py
+    rex_hook_total_max: int = 1000
+    # seconds, resource, at limit: typed_refusal. rex_hooks.py
+    rex_hook_timeout_seconds_max: int = 60
+    # count, resource, at limit: omit_decoration. rex_hook_watch.py
+    rex_hook_runs_kept: int = 50
+    # count, resource, at limit: omit_decoration. rex_hook_watch.py
+    rex_hook_backlog_events: int = 256
+    # count, resource, at limit: omit_decoration. rex_hook_watch.py
+    rex_hook_sessions_listed: int = 64
+    # bytes, resource, at limit: typed_refusal. rex_hook_watch.py
+    rex_hook_reply_bytes: int = 262144
+    # seconds, resource, at limit: poll_interval. rex_hook_watch.py
+    rex_hook_poll_seconds: float = 2.0
+    # bytes, resource, at limit: typed_refusal. rex_layouts.py
+    rex_layout_file_bytes: int = 65536
+    # seconds, resource, at limit: typed_refusal. companion/display.py
+    rex_panel_reconnect_seconds: float = 120.0
+    # seconds, resource, at limit: poll_interval. rex_block_host.py
+    rex_block_look_seconds: float = 0.25
+    # seconds, resource, at limit: poll_interval. rex_block_host.py
+    rex_block_viewers_seconds: float = 2.0
+    # seconds, resource, at limit: checkpoint. rex_block_host.py
+    rex_block_program_seconds: int = 31536000
+    # seconds, resource, at limit: typed_refusal. companion/display.py
+    rex_panel_claim_seconds: float = 60.0
+    # bytes, resource, at limit: typed_refusal. rex_layout_evidence.py
+    rex_layout_ref_bytes: int = 2048
+    # count, resource, at limit: typed_refusal. rex_layouts.py
+    rex_layout_panels: int = 12
+    # count, resource, at limit: typed_refusal. rex_layouts.py
+    rex_layouts: int = 64
     # count, resource, at limit: typed_refusal. surface_lua.py
     surface_lua_instructions: int = 100000
     # seconds, resource, at limit: typed_refusal. surface_lua.py
@@ -947,6 +1041,8 @@ class Limits:
     surface_lua_script_bytes: int = 262144
     # bytes, resource, at limit: typed_refusal. surface_lua.py
     surface_lua_output_bytes: int = 2097152
+    # bytes, resource, at limit: typed_refusal. lua_host.py
+    surface_lua_memory_bytes: int = 67108864
     # count, display, at limit: paginate. surface_lua.py
     surface_lua_traces: int = 256
     # bytes, resource, at limit: typed_refusal. surface_runtime.py
@@ -955,8 +1051,6 @@ class Limits:
     surface_lua_window_ms: int = 250
     # milliseconds, resource, at limit: typed_refusal. panel_screenshot.py
     panel_clock_skew_ms: int = 60000
-    # fraction, display, at limit: downscale. rex_workspace_recipes.py
-    rex_min_panel_fraction: float = 0.05
     # chars, display, at limit: expand_row. agent_state.py
     agent_wake_name_chars: int = 52
     # count, display, at limit: paginate. agent_state.py
@@ -983,8 +1077,40 @@ class Limits:
     surface_sqlite_seconds: float = 0.25
     # count, resource, at limit: typed_refusal. surface_lua.py
     surface_lua_buffer_floor: int = 128
+    # seconds, resource, at limit: typed_refusal. instruction_history.py
+    journal_read_wait_seconds: float = 0.2
+    # cells, display, at limit: expand_row. swift_panels.py
+    swift_panel_columns: int = 96
     # rows, resource, at limit: typed_refusal. swift_panels.py
     swift_panel_rows: int = 24
+    # bytes, product, at limit: typed_refusal. blocks.py
+    block_draft_bytes: int = 2000
+    # count, product, at limit: typed_refusal. block_columns.py
+    block_columns_max: int = 4
+    # count, product, at limit: typed_refusal. block_columns.py
+    block_column_states_max: int = 8
+    # bytes, product, at limit: typed_refusal. block_columns.py
+    block_cell_bytes: int = 160
+    # count, product, at limit: typed_refusal. block_columns.py
+    block_cell_number_max: float = 1000000000000000.0
+    # bytes, product, at limit: typed_refusal. block_columns.py
+    block_unit_bytes: int = 16
+    # bytes, resource, at limit: typed_refusal. block_memory.py
+    block_memory_bytes: int = 4096
+    # count, resource, at limit: typed_refusal. block_memory.py
+    block_memory_depth: int = 4
+    # count, resource, at limit: omit_decoration. blocks.py
+    block_answers_kept: int = 8
+    # count, resource, at limit: omit_decoration. terminal_blocks.py
+    block_keys_waiting: int = 8
+    # seconds, display, at limit: poll_interval. terminal_blocks.py
+    block_look_seconds: float = 1.0
+    # lines, display, at limit: omit_decoration. terminal_blocks.py
+    block_kept_lines: int = 2
+    # lines, display, at limit: omit_decoration. terminal_blocks.py
+    block_draft_lines: int = 3
+    # chars, display, at limit: omit_decoration. block_lua.py
+    block_script_detail_chars: int = 200
     # rows, display, at limit: paginate. terminal_events.py
     event_summary_rows: int = 5
     # rows, display, at limit: paginate. terminal_events.py
@@ -1023,8 +1149,6 @@ class Limits:
     owner_steer_snapshot_records: int = 180
     # chars, resource, at limit: omit_decoration. job_tray.py
     job_failure_reason_scan_chars: int = 512
-    # bytes, resource, at limit: typed_refusal. paused_measurement.py
-    paused_measurement_store_bytes_max: int = 8388608
     # milliseconds, resource, at limit: poll_interval. paused_measurement.py
     paused_measurement_panel_poll_ms: int = 500
     # count, resource, at limit: paginate. plugin_read_status.py
@@ -1045,6 +1169,726 @@ class Limits:
     waiting_on_names_chars_max: int = 48
     # cells, display, at limit: omit_decoration. tool_render.py
     tool_row_subject_cells_min: int = 8
+    # count, resource, at limit: typed_refusal. rerun.py
+    rerun_history_events: int = 2000
+    # bytes, resource, at limit: typed_refusal. advisor_sandbox.py
+    advisor_gate_header_bytes_max: int = 8192
+    # count, resource, at limit: typed_refusal. advisor_sandbox.py
+    advisor_gate_tunnels_max: int = 16
+    # seconds, resource, at limit: typed_refusal. advisor_sandbox.py
+    advisor_gate_idle_seconds: int = 900
+    # seconds, resource, at limit: typed_refusal. advisor_sandbox.py
+    advisor_gate_connect_seconds: int = 10
+    # seconds, resource, at limit: typed_refusal. advisor_sandbox.py
+    advisor_gate_stop_seconds: int = 5
+    # count, resource, at limit: drop_flagged. agent_incidents.py
+    agent_incident_wakes_max: int = 64
+    # bytes, resource, at limit: typed_refusal. blocks.py
+    block_label_bytes_max: int = 80
+    # seconds, resource, at limit: poll_interval. channels.py
+    alpha_access_shown_seconds: int = 15
+    # seconds, resource, at limit: omit_decoration. channels.py
+    alpha_access_wait_seconds: float = 1.5
+    # tokens, product, at limit: typed_refusal. codex_sub.py
+    codex_output_tokens_max: int = 32768
+    # chars, display, at limit: hide_stub. math_text.py
+    formula_chars_max: int = 2000
+    # count, display, at limit: hide_stub. math_text.py
+    formula_depth_max: int = 24
+    # bytes, resource, at limit: typed_refusal. model_discovery.py
+    model_discovery_request_bytes_max: int = 4096
+    # bytes, resource, at limit: typed_refusal. pdf_wheel.py
+    pdf_wheel_bytes_max: int = 1048576
+    # bytes, resource, at limit: typed_refusal. remote_jobs.py
+    remote_job_arguments_bytes_max: int = 65536
+    # count, resource, at limit: typed_refusal. remote_jobs.py
+    remote_run_seeds_max: int = 4096
+    # count, resource, at limit: typed_refusal. remote_jobs.py
+    remote_run_evaluations_max: int = 100000
+    # seconds, display, at limit: poll_interval. research_run_cli.py
+    research_follow_redraw_seconds: float = 0.5
+    # bytes, resource, at limit: typed_refusal. side_grant.py
+    side_grant_file_bytes_max: int = 16384
+    # chars, resource, at limit: typed_refusal. side_grant.py
+    side_grant_token_chars_max: int = 8192
+    # bytes, resource, at limit: omit_decoration. terminal_ground.py
+    terminal_ground_answer_bytes_max: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_target_count_max: int = 256
+    # seconds, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_grant_seconds_max: int = 86400
+    # chars, resource, at limit: paginate. notebook_access.py
+    notebook_access_text_max: int = 16000
+    # count, resource, at limit: paginate. notebook_access.py
+    notebook_access_results_max: int = 32
+    # count, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_pending_max: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_scratch_blocks_max: int = 256
+    # count, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_scratch_revisions_max: int = 256
+    # bytes, resource, at limit: typed_refusal. notebook_access.py
+    notebook_access_scratch_text_max: int = 262144
+    # bytes, resource, at limit: typed_refusal. notebook_agent_tools.py
+    notebook_agent_tools_result_bytes_max: int = 196608
+    # count, resource, at limit: typed_refusal. notebook_agent_tools.py
+    notebook_agent_tools_calls_max: int = 64
+    # chars, resource, at limit: hide_stub. notebook_agent_tools.py
+    notebook_agent_tools_request_text_max: int = 256
+    # count, resource, at limit: drop_flagged. notebook_attention.py
+    notebook_attention_max_recent_done: int = 12
+    # chars, display, at limit: hide_stub. notebook_attention.py
+    notebook_attention_max_title_chars: int = 120
+    # chars, resource, at limit: typed_refusal. notebook_bridge_security.py
+    notebook_bridge_security_max_origin_chars: int = 2048
+    # bytes, resource, at limit: typed_refusal. notebook_cell_failure.py
+    notebook_cell_failure_note_bytes_max: int = 262144
+    # chars, resource, at limit: omit_decoration. notebook_cell_failure.py
+    notebook_cell_failure_name_characters_max: int = 100
+    # chars, resource, at limit: typed_refusal. notebook_cell_outputs.py
+    notebook_cell_outputs_name_characters_max: int = 512
+    # lines, resource, at limit: typed_refusal. notebook_changes.py
+    notebook_changes_limit_lines: int = 12000
+    # count, resource, at limit: typed_refusal. notebook_community.py
+    notebook_community_stories: int = 40
+    # count, resource, at limit: typed_refusal. notebook_community.py
+    notebook_community_skipped: int = 256
+    # count, resource, at limit: typed_refusal. notebook_conjecture.py
+    notebook_conjecture_max_links: int = 12
+    # chars, resource, at limit: typed_refusal. notebook_conjecture.py
+    notebook_conjecture_max_notes: int = 32768
+    # count, resource, at limit: typed_refusal. notebook_connection.py
+    notebook_connection_targets_max: int = 256
+    # count, resource, at limit: typed_refusal. notebook_connection.py
+    notebook_connection_calls_max: int = 2048
+    # count, resource, at limit: drop_flagged. notebook_connection.py
+    notebook_connection_calls_shown: int = 32
+    # count, resource, at limit: drop_flagged. notebook_connection.py
+    notebook_connection_ended_shown: int = 32
+    # chars, resource, at limit: typed_refusal. notebook_connection.py
+    notebook_connection_id_max: int = 256
+    # chars, resource, at limit: typed_refusal. notebook_connection.py
+    notebook_connection_path_max: int = 4096
+    # chars, display, at limit: hide_stub. notebook_connection.py
+    notebook_connection_name_chars: int = 80
+    # count, resource, at limit: drop_flagged. notebook_context_assembly.py
+    notebook_context_assembly_max_linked_items: int = 16
+    # count, resource, at limit: drop_flagged. notebook_context_assembly.py
+    notebook_context_assembly_max_subtree_blocks: int = 64
+    # chars, display, at limit: hide_stub. notebook_context_assembly.py
+    notebook_context_assembly_excerpt_limit: int = 200
+    # count, resource, at limit: typed_refusal. notebook_craftax.py
+    notebook_craftax_max_rows: int = 2048
+    # bytes, resource, at limit: typed_refusal. notebook_craftax.py
+    notebook_craftax_max_file_bytes: int = 33554432
+    # count, resource, at limit: typed_refusal. notebook_evidence.py
+    notebook_evidence_max_entries: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_evidence.py
+    notebook_evidence_max_bytes: int = 16777216
+    # count, resource, at limit: typed_refusal. notebook_evidence.py
+    notebook_evidence_max_inputs: int = 64
+    # bytes, resource, at limit: typed_refusal. notebook_evidence_source.py
+    notebook_evidence_source_copied_bytes_max: int = 2097152
+    # count, resource, at limit: typed_refusal. notebook_experiment.py
+    notebook_experiment_max_rows: int = 2048
+    # count, resource, at limit: typed_refusal. notebook_experiment_compare.py
+    notebook_experiment_compare_max_runs: int = 16
+    # count, resource, at limit: typed_refusal. notebook_experiment_compare.py
+    notebook_experiment_compare_max_trials: int = 2048
+    # bytes, resource, at limit: typed_refusal. notebook_experiment_dag.py
+    notebook_experiment_dag_max_source_bytes: int = 262144
+    # count, resource, at limit: typed_refusal. notebook_experiment_dag.py
+    notebook_experiment_dag_max_ast_nodes: int = 20000
+    # count, resource, at limit: typed_refusal. notebook_experiment_dag.py
+    notebook_experiment_dag_max_cells: int = 128
+    # bytes, resource, at limit: typed_refusal. notebook_experiment_outputs.py
+    notebook_experiment_outputs_show_bytes_max: int = 8388608
+    # bytes, resource, at limit: typed_refusal. notebook_experiment_reactive.py
+    notebook_experiment_reactive_min_output_bytes: int = 1024
+    # bytes, resource, at limit: typed_refusal. notebook_experiment_reactive.py
+    notebook_experiment_reactive_max_output_bytes: int = 262144
+    # count, resource, at limit: typed_refusal. notebook_experiment_reactive.py
+    notebook_experiment_reactive_max_changed_names: int = 256
+    # bytes, resource, at limit: typed_refusal. notebook_experiment_widgets.py
+    notebook_experiment_widgets_max_widget_bytes: int = 16384
+    # count, resource, at limit: typed_refusal. notebook_experiment_widgets.py
+    notebook_experiment_widgets_max_enum_options: int = 64
+    # chars, resource, at limit: typed_refusal. notebook_experiment_widgets.py
+    notebook_experiment_widgets_max_str_len: int = 512
+    # count, resource, at limit: drop_flagged. notebook_files.py
+    notebook_files_max_files: int = 4096
+    # count, resource, at limit: drop_flagged. notebook_files.py
+    notebook_files_max_visits: int = 32768
+    # bytes, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_bytes_max: int = 4194304
+    # chars, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_title_max: int = 1024
+    # chars, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_text_max: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_list_max: int = 64
+    # rows, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_rows_max: int = 20000
+    # seconds, resource, at limit: typed_refusal. notebook_frozen_view.py
+    notebook_frozen_view_clock_slack_seconds: int = 300
+    # count, resource, at limit: typed_refusal. notebook_graph.py
+    notebook_graph_max_nodes: int = 2000
+    # count, resource, at limit: drop_flagged. notebook_graph.py
+    notebook_graph_max_edges: int = 12000
+    # count, resource, at limit: drop_flagged. notebook_graph.py
+    notebook_graph_max_scan_files: int = 256
+    # bytes, resource, at limit: drop_flagged. notebook_graph.py
+    notebook_graph_max_scan_bytes: int = 16777216
+    # count, resource, at limit: typed_refusal. notebook_graph.py
+    notebook_graph_max_hop_depth: int = 3
+    # count, resource, at limit: typed_refusal. notebook_graph_unlinked.py
+    notebook_graph_unlinked_limit_max: int = 200
+    # chars, display, at limit: hide_stub. notebook_graph_unlinked.py
+    notebook_graph_unlinked_snippet_max: int = 240
+    # count, display, at limit: drop_flagged. notebook_graph_unlinked.py
+    notebook_graph_unlinked_summary_item_cap: int = 50
+    # bytes, resource, at limit: typed_refusal. notebook_history.py
+    notebook_history_max_preview_bytes: int = 4194304
+    # bytes, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_default_max_selection_bytes: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_selection_bytes: int = 16384
+    # count, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_selection_blocks: int = 16
+    # count, resource, at limit: paginate. notebook_index_bridge.py
+    notebook_index_bridge_default_query_limit: int = 10
+    # count, resource, at limit: paginate. notebook_index_bridge.py
+    notebook_index_bridge_max_query_limit: int = 20
+    # count, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_collections: int = 8
+    # bytes, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_excerpt_bytes: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_title_bytes: int = 512
+    # bytes, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_uri_bytes: int = 2048
+    # count, resource, at limit: typed_refusal. notebook_index_bridge.py
+    notebook_index_bridge_max_pinned_citations: int = 2048
+    # count, resource, at limit: drop_flagged. notebook_inline_threads.py
+    notebook_inline_threads_max_turn_scan: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_ipynb.py
+    notebook_ipynb_ipynb_max_bytes: int = 8388608
+    # count, resource, at limit: typed_refusal. notebook_ipynb.py
+    notebook_ipynb_max_cells: int = 512
+    # count, resource, at limit: typed_refusal. notebook_ipynb.py
+    notebook_ipynb_max_outputs_per_cell: int = 64
+    # bytes, resource, at limit: typed_refusal. notebook_ipynb.py
+    notebook_ipynb_max_output_bytes_per_cell: int = 2097152
+    # bytes, resource, at limit: typed_refusal. notebook_ipynb.py
+    notebook_ipynb_max_block_meta_bytes: int = 60000
+    # count, resource, at limit: drop_flagged. notebook_jobs.py
+    notebook_jobs_limit: int = 256
+    # bytes, resource, at limit: typed_refusal. notebook_lean_project.py
+    notebook_lean_project_manifest_bytes_max: int = 4194304
+    # count, resource, at limit: typed_refusal. notebook_lean_project.py
+    notebook_lean_project_packages_max: int = 256
+    # count, resource, at limit: typed_refusal. notebook_lean_project.py
+    notebook_lean_project_compiled_files_max: int = 400000
+    # bytes, resource, at limit: typed_refusal. notebook_lean_toolchain.py
+    notebook_lean_toolchain_pin_bytes_max: int = 512
+    # bytes, resource, at limit: typed_refusal. notebook_lean_toolchain.py
+    notebook_lean_toolchain_settings_bytes_max: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_lean_worker.py
+    notebook_lean_worker_max_output: int = 262144
+    # count, resource, at limit: typed_refusal. notebook_links.py
+    notebook_links_limit: int = 200
+    # count, resource, at limit: drop_flagged. notebook_links.py
+    notebook_links_history_max: int = 256
+    # chars, display, at limit: hide_stub. notebook_links.py
+    notebook_links_excerpt_max: int = 240
+    # chars, display, at limit: hide_stub. notebook_links.py
+    notebook_links_parent_text_max: int = 180
+    # count, resource, at limit: drop_flagged. notebook_links.py
+    notebook_links_max_breadcrumb_depth: int = 64
+    # count, display, at limit: drop_flagged. notebook_links.py
+    notebook_links_max_breadcrumbs: int = 16
+    # count, display, at limit: omit_decoration. notebook_links.py
+    notebook_links_shown: int = 48
+    # count, display, at limit: hide_stub. notebook_links.py
+    notebook_links_reading_depth: int = 2
+    # seconds, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_default_probe_timeout_seconds: float = 1.5
+    # seconds, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_default_stream_timeout_seconds: float = 150.0
+    # seconds, resource, at limit: poll_interval. notebook_local_runtime.py
+    notebook_local_runtime_poll_interval_seconds: float = 0.05
+    # chars, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_url_chars: int = 1024
+    # bytes, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_request_bytes: int = 65536
+    # tokens, product, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_output_tokens_max: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_output_bytes: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_probe_bytes: int = 524288
+    # bytes, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_sse_line_bytes: int = 131072
+    # count, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_runtime_max_steers: int = 8
+    # seconds, resource, at limit: poll_interval. notebook_model.py
+    notebook_model_default_idle_ttl_seconds: float = 300.0
+    # seconds, resource, at limit: typed_refusal. notebook_model.py
+    notebook_model_min_idle_ttl_seconds: float = 0.5
+    # seconds, resource, at limit: typed_refusal. notebook_model.py
+    notebook_model_max_idle_ttl_seconds: float = 3600.0
+    # bytes, resource, at limit: typed_refusal. notebook_model.py
+    notebook_model_max_request_bytes: int = 65536
+    # tokens, product, at limit: typed_refusal. notebook_model.py
+    notebook_model_output_tokens_max: int = 512
+    # bytes, resource, at limit: typed_refusal. notebook_model.py
+    notebook_model_max_output_bytes: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_model.py
+    notebook_model_max_event_line_bytes: int = 131072
+    # seconds, resource, at limit: poll_interval. notebook_model.py
+    notebook_model_poll_interval_seconds: float = 0.05
+    # seconds, resource, at limit: typed_refusal. notebook_model_providers.py
+    notebook_model_providers_turn_timeout_seconds: float = 150.0
+    # count, resource, at limit: typed_refusal. notebook_outline.py
+    notebook_outline_max_depth: int = 64
+    # count, resource, at limit: typed_refusal. notebook_outline.py
+    notebook_outline_max_blocks: int = 65536
+    # count, resource, at limit: drop_flagged. notebook_outline.py
+    notebook_outline_max_history: int = 50
+    # count, resource, at limit: typed_refusal. notebook_outline_ops.py
+    notebook_outline_ops_max_autocomplete_limit: int = 50
+    # count, resource, at limit: typed_refusal. notebook_outline_ops.py
+    notebook_outline_ops_max_bulk_ids: int = 4096
+    # chars, display, at limit: hide_stub. notebook_outline_ops.py
+    notebook_outline_ops_excerpt_max: int = 180
+    # count, resource, at limit: typed_refusal. notebook_outline_ops.py
+    notebook_outline_ops_max_depth: int = 64
+    # count, resource, at limit: typed_refusal. notebook_outline_ops.py
+    notebook_outline_ops_max_blocks: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_outline_paste.py
+    notebook_outline_paste_max_paste_bytes: int = 262144
+    # count, resource, at limit: typed_refusal. notebook_outline_paste.py
+    notebook_outline_paste_max_paste_blocks: int = 500
+    # chars, resource, at limit: typed_refusal. notebook_outline_paste.py
+    notebook_outline_paste_max_block_text: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_outline_paste.py
+    notebook_outline_paste_max_depth: int = 64
+    # count, resource, at limit: typed_refusal. notebook_outline_paste.py
+    notebook_outline_paste_max_total_blocks: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_package.py
+    notebook_package_manifest_bytes_max: int = 1048576
+    # bytes, resource, at limit: typed_refusal. notebook_package.py
+    notebook_package_artifact_bytes_max: int = 67108864
+    # bytes, resource, at limit: typed_refusal. notebook_package.py
+    notebook_package_package_bytes_max: int = 268435456
+    # count, resource, at limit: typed_refusal. notebook_package.py
+    notebook_package_entries_max: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_package.py
+    notebook_package_path_depth_max: int = 16
+    # count, resource, at limit: typed_refusal. notebook_package_inspect.py
+    notebook_package_inspect_max_files: int = 2000
+    # bytes, resource, at limit: typed_refusal. notebook_package_inspect.py
+    notebook_package_inspect_max_bytes: int = 67108864
+    # bytes, resource, at limit: typed_refusal. notebook_package_inspect.py
+    notebook_package_inspect_max_manifest_bytes: int = 1048576
+    # count, resource, at limit: typed_refusal. notebook_package_inspect.py
+    notebook_package_inspect_max_depth: int = 16
+    # count, resource, at limit: typed_refusal. notebook_paper.py
+    notebook_paper_max_files: int = 256
+    # bytes, resource, at limit: typed_refusal. notebook_paper.py
+    notebook_paper_max_source: int = 2097152
+    # bytes, resource, at limit: typed_refusal. notebook_paper.py
+    notebook_paper_max_total: int = 67108864
+    # count, resource, at limit: typed_refusal. notebook_paper.py
+    notebook_paper_max_references: int = 8192
+    # count, resource, at limit: drop_flagged. notebook_paper_audit_inputs.py
+    notebook_paper_audit_max_lean_files: int = 128
+    # count, resource, at limit: drop_flagged. notebook_paper_audit_inputs.py
+    notebook_paper_audit_max_lean_depth: int = 32
+    # count, resource, at limit: drop_flagged. notebook_paper_bib.py
+    notebook_paper_bib_max_bib_entries: int = 8192
+    # bytes, resource, at limit: typed_refusal. notebook_paper_build.py
+    notebook_paper_build_limit: int = 8388608
+    # bytes, resource, at limit: typed_refusal. notebook_paper_build.py
+    notebook_paper_build_file_limit: int = 33554432
+    # count, resource, at limit: typed_refusal. notebook_paper_evidence.py
+    notebook_paper_evidence_max_ev_refs: int = 4096
+    # count, resource, at limit: drop_flagged. notebook_paper_log.py
+    notebook_paper_log_max_diagnostics: int = 200
+    # chars, display, at limit: hide_stub. notebook_paper_log.py
+    notebook_paper_log_max_message: int = 240
+    # bytes, resource, at limit: typed_refusal. notebook_paper_log.py
+    notebook_paper_log_max_map: int = 268435456
+    # lines, display, at limit: hide_stub. notebook_paper_trace.py
+    notebook_paper_trace_default_radius: int = 8
+    # lines, display, at limit: hide_stub. notebook_paper_trace.py
+    notebook_paper_trace_max_radius: int = 25
+    # count, resource, at limit: drop_flagged. notebook_paper_trace.py
+    notebook_paper_trace_max_lean_files: int = 128
+    # count, resource, at limit: drop_flagged. notebook_paper_trace.py
+    notebook_paper_trace_max_walk_entries: int = 5000
+    # bytes, resource, at limit: drop_flagged. notebook_paper_trace.py
+    notebook_paper_trace_max_lean_bytes: int = 2097152
+    # bytes, resource, at limit: typed_refusal. notebook_pdf.py
+    notebook_pdf_max_bytes: int = 16777216
+    # count, resource, at limit: typed_refusal. notebook_pdf.py
+    notebook_pdf_max_pages: int = 256
+    # count, resource, at limit: typed_refusal. notebook_policy.py
+    notebook_policy_input_count_max: int = 64
+    # bytes, resource, at limit: typed_refusal. notebook_policy.py
+    notebook_policy_input_bytes_max: int = 16777216
+    # bytes, resource, at limit: typed_refusal. notebook_policy.py
+    notebook_policy_total_input_bytes_max: int = 67108864
+    # seconds, resource, at limit: typed_refusal. notebook_policy.py
+    notebook_policy_timeout_seconds_max: int = 3600
+    # bytes, resource, at limit: typed_refusal. notebook_policy.py
+    notebook_policy_output_bytes_max: int = 67108864
+    # seconds, resource, at limit: poll_interval. notebook_policy_run.py
+    notebook_policy_run_poll_seconds: float = 0.05
+    # seconds, resource, at limit: poll_interval. notebook_policy_run.py
+    notebook_policy_run_usage_seconds: float = 0.5
+    # seconds, resource, at limit: typed_refusal. notebook_policy_run.py
+    notebook_policy_run_stack_margin_seconds: float = 0.25
+    # seconds, resource, at limit: typed_refusal. notebook_policy_run.py
+    notebook_policy_run_database_timeout_seconds: int = 2
+    # bytes, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_bytes: int = 16777216
+    # count, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_pages: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_blocks: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_references: int = 128
+    # chars, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_text: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_project.py
+    notebook_project_max_metadata_entries: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_python_env.py
+    notebook_python_env_metadata_bytes_max: int = 33554432
+    # count, resource, at limit: typed_refusal. notebook_python_env.py
+    notebook_python_env_entries_max: int = 1000000
+    # seconds, resource, at limit: typed_refusal. notebook_python_env.py
+    notebook_python_env_probe_seconds: int = 15
+    # bytes, resource, at limit: typed_refusal. notebook_repository.py
+    notebook_repository_max: int = 16777216
+    # bytes, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_text_bytes: int = 262144
+    # bytes, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_record_bytes: int = 16777216
+    # count, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_groups: int = 32
+    # count, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_edits: int = 32
+    # count, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_records: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_review.py
+    notebook_review_max_citations: int = 32
+    # bytes, resource, at limit: typed_refusal. notebook_roam.py
+    notebook_roam_max_source_bytes: int = 8388608
+    # count, resource, at limit: typed_refusal. notebook_roam.py
+    notebook_roam_max_pages: int = 4096
+    # count, resource, at limit: typed_refusal. notebook_roam.py
+    notebook_roam_max_blocks: int = 20000
+    # count, resource, at limit: typed_refusal. notebook_roam.py
+    notebook_roam_max_depth: int = 64
+    # chars, resource, at limit: typed_refusal. notebook_roam.py
+    notebook_roam_max_text: int = 65536
+    # count, resource, at limit: drop_flagged. notebook_roam.py
+    notebook_roam_max_report: int = 200
+    # bytes, resource, at limit: typed_refusal. notebook_run_locator.py
+    notebook_run_locator_bytes_max: int = 16384
+    # count, resource, at limit: typed_refusal. notebook_run_tools.py
+    notebook_run_tools_pending_max: int = 32
+    # chars, resource, at limit: drop_flagged. notebook_run_tools.py
+    notebook_run_tools_hit_chars: int = 1000
+    # chars, resource, at limit: hide_stub. notebook_run_tools.py
+    notebook_run_tools_asked_chars: int = 256
+    # bytes, resource, at limit: typed_refusal. notebook_runtime.py
+    notebook_runtime_toolchains_max_bytes: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_max_attachments: int = 16
+    # bytes, resource, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_max_attachment_bytes: int = 2097152
+    # bytes, resource, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_max_question_bytes: int = 8192
+    # seconds, product, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_default_max_wall_seconds: int = 3600
+    # count, product, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_default_max_branches: int = 4
+    # count, resource, at limit: typed_refusal. notebook_swarms_bridge.py
+    notebook_swarms_bridge_max_receipts: int = 512
+    # count, resource, at limit: typed_refusal. notebook_theory.py
+    notebook_theory_max_receipts: int = 128
+    # seconds, resource, at limit: typed_refusal. notebook_theory.py
+    notebook_theory_timeout_seconds_default: int = 30
+    # seconds, resource, at limit: typed_refusal. notebook_theory.py
+    notebook_theory_timeout_seconds_max: int = 1800
+    # count, resource, at limit: drop_flagged. notebook_theory_cascade.py
+    notebook_theory_cascade_max_tex_files: int = 64
+    # count, resource, at limit: drop_flagged. notebook_theory_graph.py
+    notebook_theory_graph_max_walk_depth: int = 32
+    # count, resource, at limit: drop_flagged. notebook_theory_graph.py
+    notebook_theory_graph_max_lean_files: int = 128
+    # bytes, resource, at limit: drop_flagged. notebook_theory_graph.py
+    notebook_theory_graph_max_file_bytes: int = 2097152
+    # bytes, resource, at limit: drop_flagged. notebook_theory_graph.py
+    notebook_theory_graph_max_total_bytes: int = 8388608
+    # count, resource, at limit: drop_flagged. notebook_theory_graph.py
+    notebook_theory_graph_max_walk_entries: int = 5000
+    # bytes, resource, at limit: typed_refusal. notebook_theory_source.py
+    notebook_theory_source_max_bytes: int = 2097152
+    # count, resource, at limit: typed_refusal. notebook_theory_source.py
+    notebook_theory_source_max_files: int = 32
+    # count, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_threads: int = 2048
+    # count, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_turns: int = 10000
+    # count, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_pause_receipts: int = 10000
+    # bytes, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_filter_bytes: int = 8192
+    # count, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_citations: int = 32
+    # count, resource, at limit: drop_flagged. notebook_threads.py
+    notebook_threads_max_branch_items: int = 64
+    # count, resource, at limit: typed_refusal. notebook_tool_scope.py
+    notebook_tool_scope_targets_max: int = 256
+    # count, resource, at limit: typed_refusal. notebook_view_freeze.py
+    notebook_view_freeze_views_max: int = 32
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_sources_max: int = 8
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_controls_max: int = 16
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_blocks_max: int = 24
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_actions_max: int = 8
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_filters_max: int = 8
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_options_max: int = 64
+    # count, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_limit_max: int = 2048
+    # chars, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_text_max: int = 8000
+    # chars, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_title_max: int = 240
+    # chars, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_label_max: int = 80
+    # bytes, resource, at limit: typed_refusal. notebook_views_codec.py
+    notebook_views_codec_view_bytes_max: int = 48000
+    # chars, resource, at limit: typed_refusal. notebook_views_document.py
+    notebook_views_document_metadata_max: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_views_state.py
+    notebook_views_state_selected_max: int = 256
+    # chars, resource, at limit: typed_refusal. notebook_views_state.py
+    notebook_views_state_text_max: int = 16000
+    # count, resource, at limit: drop_flagged. notebook_views_store.py
+    notebook_views_store_kept_max: int = 256
+    # count, resource, at limit: typed_refusal. notebook_views_store.py
+    notebook_views_store_records_max: int = 4096
+    # bytes, resource, at limit: typed_refusal. notebook_widget_runtime.py
+    notebook_widget_runtime_run_bytes_max: int = 262144
+    # rows, display, at limit: drop_flagged. notebook_widget_runtime.py
+    notebook_widget_runtime_rows_max: int = 256
+    # bytes, display, at limit: hide_stub. notebook_widget_runtime.py
+    notebook_widget_runtime_label_bytes: int = 80
+    # chars, display, at limit: hide_stub. notebook_widget_runtime.py
+    notebook_widget_runtime_value_chars: int = 160
+    # count, resource, at limit: typed_refusal. notebook_widgets_schema.py
+    notebook_widgets_schema_panels_max: int = 6
+    # bytes, resource, at limit: typed_refusal. notebook_widgets_schema.py
+    notebook_widgets_schema_script_bytes_max: int = 16384
+    # chars, resource, at limit: typed_refusal. notebook_widgets_schema.py
+    notebook_widgets_schema_metadata_max: int = 65536
+    # count, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_max_plan_steps: int = 50
+    # chars, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_max_step_title_chars: int = 256
+    # chars, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_max_step_id_chars: int = 128
+    # count, resource, at limit: drop_flagged. notebook_workspace_git.py
+    notebook_workspace_git_max_changed_files: int = 200
+    # bytes, resource, at limit: drop_flagged. notebook_workspace_git.py
+    notebook_workspace_git_max_output_bytes: int = 131072
+    # seconds, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_git_timeout_seconds: float = 5.0
+    # bytes, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_max_git_config_bytes: int = 65536
+    # bytes, resource, at limit: typed_refusal. notebook_workspace_git.py
+    notebook_workspace_git_max_git_pointer_bytes: int = 4096
+    # seconds, resource, at limit: typed_refusal. notebook_access.py
+    notebook_database_wait_seconds: int = 2
+    # seconds, resource, at limit: typed_refusal. notebook_lean_worker.py
+    notebook_child_stop_seconds: int = 2
+    # seconds, resource, at limit: typed_refusal. notebook_policy_run.py
+    notebook_run_stop_seconds: int = 1
+    # seconds, resource, at limit: typed_refusal. notebook_model_providers.py
+    notebook_provider_reader_stop_seconds: float = 1.0
+    # seconds, resource, at limit: typed_refusal. notebook_local_runtime.py
+    notebook_local_reader_stop_seconds: float = 0.5
+    # seconds, resource, at limit: typed_refusal. notebook_changes.py
+    notebook_git_object_seconds: int = 5
+    # seconds, resource, at limit: typed_refusal. notebook_paper_build.py
+    notebook_tool_version_seconds: int = 5
+    # count, resource, at limit: drop_flagged. notebook_agent.py
+    notebook_previous_turns: int = 3
+    # chars, display, at limit: hide_stub. notebook_navigation.py
+    notebook_title_chars: int = 120
+    # chars, display, at limit: hide_stub. notebook_navigation.py
+    notebook_excerpt_chars: int = 240
+    # chars, display, at limit: hide_stub. notebook_inline_threads.py
+    notebook_row_chars: int = 160
+    # chars, display, at limit: hide_stub. notebook_context_assembly.py
+    notebook_label_chars: int = 64
+    # chars, display, at limit: hide_stub. notebook_context_assembly.py
+    notebook_turn_label_chars: int = 56
+    # chars, display, at limit: hide_stub. notebook_tool_settings.py
+    notebook_tool_version_chars: int = 180
+    # chars, display, at limit: hide_stub. notebook_experiment.py
+    notebook_figure_caption_chars: int = 180
+    # count, resource, at limit: drop_flagged. notebook_graph.py
+    notebook_threads_read_max: int = 256
+    # chars, resource, at limit: hide_stub. notebook_agent_tools.py
+    notebook_agent_refusal_chars: int = 256
+    # count, resource, at limit: drop_flagged. notebook_community.py
+    notebook_community_terms_max: int = 96
+    # count, resource, at limit: typed_refusal. notebook_community.py
+    notebook_community_references_max: int = 32
+    # chars, resource, at limit: typed_refusal. notebook_community.py
+    notebook_community_term_chars_max: int = 48
+    # chars, display, at limit: hide_stub. notebook_community.py
+    notebook_community_caption_chars: int = 200
+    # chars, resource, at limit: typed_refusal. notebook_experiment.py
+    notebook_relative_path_chars_max: int = 1024
+    # count, display, at limit: omit_decoration. notebook_graph_unlinked.py
+    notebook_graph_hubs_shown: int = 10
+    # chars, resource, at limit: hide_stub. notebook_ipynb.py
+    notebook_ipynb_error_name_chars: int = 256
+    # chars, resource, at limit: hide_stub. notebook_ipynb.py
+    notebook_ipynb_error_text_chars: int = 2048
+    # lines, resource, at limit: drop_flagged. notebook_ipynb.py
+    notebook_ipynb_error_lines: int = 128
+    # chars, display, at limit: hide_stub. notebook_lean_screen.py
+    notebook_lean_name_chars: int = 40
+    # chars, resource, at limit: hide_stub. notebook_local_runtime.py
+    notebook_local_error_chars: int = 200
+    # chars, display, at limit: omit_decoration. notebook_model_providers.py
+    notebook_plan_name_chars_max: int = 32
+    # chars, display, at limit: hide_stub. notebook_package_inspect.py
+    notebook_package_leak_chars: int = 96
+    # bytes, resource, at limit: omit_decoration. notebook_paper.py
+    notebook_paper_engine_bytes: int = 4096
+    # chars, resource, at limit: hide_stub. notebook_paper_build.py
+    notebook_paper_tool_output_chars: int = 4096
+    # chars, resource, at limit: hide_stub. notebook_paper_log.py
+    notebook_paper_diagnostic_chars: int = 1024
+    # chars, resource, at limit: hide_stub. notebook_research_actions.py
+    notebook_research_selection_chars: int = 600
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_page_blocks: int = 16
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_question_values: int = 8
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_trials_shown: int = 4
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_items_named: int = 10
+    # chars, resource, at limit: hide_stub. notebook_research_actions.py
+    notebook_research_prompt_chars: int = 8192
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_assumptions_max: int = 16
+    # count, resource, at limit: drop_flagged. notebook_research_actions.py
+    notebook_research_sections_max: int = 12
+    # count, resource, at limit: drop_flagged. notebook_studio.py
+    notebook_studio_grants_read: int = 128
+    # count, resource, at limit: drop_flagged. notebook_studio.py
+    notebook_studio_evidence_read: int = 256
+    # count, resource, at limit: drop_flagged. notebook_studio.py
+    notebook_studio_files_read: int = 256
+    # count, resource, at limit: drop_flagged. notebook_studio.py
+    notebook_studio_resources_max: int = 1024
+    # chars, resource, at limit: typed_refusal. notebook_theory.py
+    notebook_action_id_chars_max: int = 128
+    # chars, display, at limit: hide_stub. notebook_view_freeze.py
+    notebook_view_name_chars: int = 80
+    # chars, display, at limit: hide_stub. notebook_workspace_git.py
+    notebook_branch_name_chars: int = 128
+    # chars, resource, at limit: typed_refusal. notebook_threads.py
+    notebook_threads_max_text: int = 65536
+    # chars, resource, at limit: typed_refusal. notebook_writeup.py
+    notebook_writeup_text_chars_max: int = 512
+    # count, resource, at limit: typed_refusal. notebook_writeup.py
+    notebook_writeup_items_max: int = 256
+    # count, resource, at limit: drop_flagged. notebook_writeup_numbers.py
+    notebook_writeup_facts_max: int = 200000
+    # count, resource, at limit: drop_flagged. notebook_writeup_numbers.py
+    notebook_writeup_json_depth_max: int = 32
+    # count, resource, at limit: drop_flagged. notebook_writeup_numbers.py
+    notebook_writeup_counted_rows_max: int = 4096
+    # count, resource, at limit: drop_flagged. notebook_writeup_numbers.py
+    notebook_writeup_counted_values_max: int = 64
+    # chars, resource, at limit: drop_flagged. notebook_writeup_numbers.py
+    notebook_writeup_level_text_chars: int = 200
+    # chars, resource, at limit: hide_stub. notebook_writeup_page.py
+    notebook_writeup_locator_chars: int = 4096
+    # count, resource, at limit: paginate. notebook_writeup_record.py
+    notebook_writeup_verified_at_once: int = 128
+    # count, resource, at limit: typed_refusal. notebook_writeup_review.py
+    notebook_writeup_review_findings_max: int = 8
+    # chars, resource, at limit: typed_refusal. notebook_writeup_review.py
+    notebook_writeup_review_reason_chars_max: int = 200
+    # bytes, resource, at limit: typed_refusal. notebook_writeup_review.py
+    notebook_writeup_review_reply_bytes_max: int = 2048
+    # bytes, resource, at limit: typed_refusal. notebook_writeup_review.py
+    notebook_writeup_review_stored_bytes_max: int = 65536
+    # count, resource, at limit: drop_flagged. notebook_writeup_review.py
+    notebook_writeup_review_values_per_file: int = 48
+    # seconds, resource, at limit: typed_refusal. writeup_advisor.py
+    writeup_advisor_wait_seconds: float = 45.0
+    # seconds, resource, at limit: poll_interval. writeup_advisor.py
+    writeup_advisor_poll_seconds: float = 0.2
+    # bytes, resource, at limit: typed_refusal. project_git.py
+    project_git_pointer_bytes_max: int = 4096
+    # bytes, resource, at limit: typed_refusal. project_git.py
+    project_git_settings_bytes_max: int = 1048576
+    # seconds, resource, at limit: typed_refusal. project_git.py
+    project_git_settings_seconds: float = 5.0
+    # chars, display, at limit: hide_stub. notebook_writeup_against.py
+    notebook_writeup_quoted_claim_chars: int = 160
+    # bytes, resource, at limit: typed_refusal. companion/loopback_socket.py
+    codex_message_bytes: int = 1048576
+    # bytes, resource, at limit: typed_refusal. companion/loopback_socket.py
+    codex_upgrade_bytes: int = 8192
+    # seconds, resource, at limit: typed_refusal. companion/codex_app_server.py
+    codex_answer_seconds: float = 12.0
+    # bytes, resource, at limit: typed_refusal. companion/codex_turns.py
+    codex_token_bytes: int = 4096
+    # seconds, resource, at limit: poll_interval. companion/codex_turns.py
+    codex_look_seconds: float = 5.0
+    # seconds, resource, at limit: poll_interval. companion/codex_turns.py
+    codex_retry_first_seconds: float = 1.0
+    # seconds, resource, at limit: poll_interval. companion/codex_turns.py
+    codex_retry_most_seconds: float = 60.0
+    # count, resource, at limit: typed_refusal. companion/codex_turns.py
+    codex_review_tries: int = 3
+    # rows, resource, at limit: paginate. companion/codex_app_server.py
+    codex_turn_item_rows: int = 100
+    # count, resource, at limit: drop_flagged. companion/codex_app_server.py
+    codex_turn_item_pages: int = 4
+    # count, resource, at limit: drop_flagged. companion/codex_turn_evidence.py
+    codex_turn_files: int = 64
+    # bytes, resource, at limit: drop_flagged. companion/codex_turn_evidence.py
+    codex_turn_file_bytes: int = 2097152
+    # bytes, resource, at limit: drop_flagged. companion/codex_turn_evidence.py
+    codex_turn_brief_bytes: int = 3072
+    # count, resource, at limit: drop_flagged. codex_turn_notes.py
+    codex_turn_reviews_kept: int = 32
+    # count, display, at limit: drop_flagged. codex_turn_notes.py
+    codex_turn_notes_shown: int = 4
+    # bytes, resource, at limit: typed_refusal. companion/codex_app_server.py
+    codex_identity_bytes: int = 128
+    # rows, resource, at limit: drop_flagged. companion/codex_turn_view.py
+    codex_turn_events_read: int = 200
 
 
 LIMITS: Final = Limits()

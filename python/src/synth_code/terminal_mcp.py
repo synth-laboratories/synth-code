@@ -27,6 +27,9 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
+from .limits import LIMITS
+from .project_file import ProjectFileRefused, read_text
+
 __all__ = [
     "ACTIONS",
     "DEFAULT_ROLES",
@@ -91,7 +94,7 @@ class McpRefused(ValueError):
 
     def __init__(self, code: str, stage: str, cause: str) -> None:
         self.code, self.stage, self.cause = code, stage, cause
-        super().__init__(f"{code} stage={stage}: {cause}")
+        super().__init__(cause)
 
 
 class Host(Protocol):
@@ -206,6 +209,22 @@ def _server_id(value: str) -> str:
     return value
 
 
+def _only_removes(server_id: str, before: str, after: str) -> bool:
+    """Whether `after` is `before` less one server's table, with every other setting as it was."""
+    try:
+        left, right = tomllib.loads(before), tomllib.loads(after)
+    except tomllib.TOMLDecodeError:
+        return False
+    del left["mcp"]["servers"][server_id]
+    for raw in (left, right):
+        # The table's own header also creates `mcp` and `mcp.servers` when no other server does.
+        if raw.get("mcp", {}).get("servers") == {}:
+            del raw["mcp"]["servers"]
+        if raw.get("mcp") == {}:
+            del raw["mcp"]
+    return left == right
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceGrants:
     """The workspace's `[mcp.servers.<id>]` tables, which the host enforces per run.
@@ -221,7 +240,10 @@ class WorkspaceGrants:
         return self.workspace / WORKSPACE_CONFIG
 
     def _text(self) -> str:
-        return self.path.read_text(encoding="utf-8") if self.path.is_file() else ""
+        try:
+            return read_text(self.workspace, WORKSPACE_CONFIG, limit=LIMITS.context_config_bytes) or ""
+        except ProjectFileRefused as error:
+            raise McpRefused("mcp_workspace_config_refused", "workspace", str(error)) from error
 
     def _servers(self, text: str) -> Mapping[str, Any]:
         try:
@@ -242,15 +264,34 @@ class WorkspaceGrants:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, self.path)
 
-    def enable(self, server_id: str, roles: tuple[str, ...] = DEFAULT_ROLES) -> bool:
-        """Grant `roles` the server in this workspace; False when it was already enabled."""
+    def addition(self, server_id: str, roles: tuple[str, ...] = DEFAULT_ROLES) -> str:
+        """The exact text `enable` would append; empty when the server is already enabled."""
         server_id = _server_id(server_id)
         text = self._text()
         if server_id in self._servers(text):
-            return False
+            return ""
         separator = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
         listed = ", ".join(f'"{role}"' for role in roles)
-        self._write(f"{text}{separator}[mcp.servers.{server_id}]\nroles = [{listed}]\n")
+        return f"{separator}[mcp.servers.{server_id}]\nroles = [{listed}]\n"
+
+    def enable(self, server_id: str, roles: tuple[str, ...] = DEFAULT_ROLES) -> bool:
+        """Grant `roles` the server in this workspace; False when it was already enabled."""
+        added = self.addition(server_id, roles)
+        if not added:
+            return False
+        self._write(self._text() + added)
+        return True
+
+    def withdraw(self, server_id: str, added: str) -> bool:
+        """Undo one `enable`, to the byte. A table edited since is dropped as `disable` drops it."""
+        server_id = _server_id(server_id)
+        text = self._text()
+        if server_id not in self._servers(text):
+            return False
+        before, found, after = text.partition(added)
+        if not found or not _only_removes(server_id, text, before + after):
+            return self.disable(server_id)
+        self._write(before + after)
         return True
 
     def disable(self, server_id: str) -> bool:
@@ -295,15 +336,22 @@ def rows(host: Host, grants: WorkspaceGrants) -> list[ServerRow]:
 
 @dataclass(slots=True)
 class McpPicker:
-    """The `/mcp` picker mode: rows read once on open, a selected row and a selected action."""
+    """The `/mcp` picker mode: the servers as last read, a selected row and a selected action."""
 
     servers: list[ServerRow]
     index: int = 0
     action: int = 0
+    approvals: str = ""  # `mcp_answers` in words: what connected programs may answer in this run
 
     def move(self, delta: int) -> None:
         if self.servers:
             self.index = (self.index + delta) % len(self.servers)
+
+    def show(self, servers: list[ServerRow]) -> None:
+        """Another client may have changed the servers: the same server stays selected."""
+        chosen = self.servers[self.index].id if self.servers else None
+        self.servers = servers
+        self.index = next((at for at, row in enumerate(servers) if row.id == chosen), 0)
 
     def turn(self, delta: int) -> None:
         self.action = (self.action + delta) % len(ACTIONS)
@@ -320,8 +368,9 @@ def _tools_label(tools: int | NotPinned) -> str:
 
 
 def picker_lines(picker: McpPicker) -> list[str]:
+    approvals = picker.approvals.splitlines()
     if not picker.servers:
-        return ["MCP · no servers", "  Add one with: synth-code mcp add linear", "Esc close"]
+        return ["MCP · no servers", "  Add one with: synth-code mcp add linear", *approvals, "Esc close"]
     lines = ["MCP servers"]
     for index, row in enumerate(picker.servers):
         marker = "›" if index == picker.index else " "
@@ -329,6 +378,7 @@ def picker_lines(picker: McpPicker) -> list[str]:
         lines.append(f"{marker} {row.id} · {row.auth} · {_tools_label(row.tools)} · {where}")
         if index == picker.index:
             lines.append(f"      {row.identity}")
+    lines += approvals
     lines.append("  ".join(f"[{a}]" if i == picker.action else str(a) for i, a in enumerate(ACTIONS)))
     lines.append(f"↑↓ server · ←→ action · Enter {picker.choice()} · Esc close")
     return lines
@@ -336,14 +386,10 @@ def picker_lines(picker: McpPicker) -> list[str]:
 
 def _suspended(step: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Run an interactive host step with curses suspended, as `/login` does."""
-    import curses
+    from .lent_terminal import lent_terminal
 
-    curses.def_prog_mode()
-    curses.endwin()
-    try:
+    with lent_terminal():
         return step()
-    finally:
-        curses.reset_prog_mode()
 
 
 def _tools_text(answer: Mapping[str, Any]) -> str:

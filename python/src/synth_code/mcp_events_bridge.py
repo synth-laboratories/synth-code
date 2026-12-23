@@ -78,6 +78,7 @@ from .mcp_host.sep3415 import (
     stream_subscription,
 )
 from .redact import redact as _secret_redact
+from .terminal_output import print_text
 
 __all__ = [
     "IGNORED_UNTRUSTED_POLICY_FIELDS",
@@ -1803,7 +1804,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(snapshot.to_dict(), indent=2, sort_keys=True))
         else:
-            print(_render_health_text(snapshot))
+            print_text(_render_health_text(snapshot))
         return 0
 
     if args.command == "match":
@@ -1814,7 +1815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.as_json:
                 print(json.dumps(err_payload, sort_keys=True))
             else:
-                print(f"error: {err.detail}", file=sys.stderr)
+                print_text(f"error: {err.detail}", file=sys.stderr)
             return 2
 
         if args.event_json is not None:
@@ -1825,14 +1826,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.as_json:
                     print(json.dumps({"ok": False, "code": "invalid_event_json", "detail": msg}, sort_keys=True))
                 else:
-                    print(f"error: {msg}", file=sys.stderr)
+                    print_text(f"error: {msg}", file=sys.stderr)
                 return 2
             if not isinstance(candidate, Mapping):
                 msg = "--event-json must decode to a JSON object"
                 if args.as_json:
                     print(json.dumps({"ok": False, "code": "invalid_event_json", "detail": msg}, sort_keys=True))
                 else:
-                    print(f"error: {msg}", file=sys.stderr)
+                    print_text(f"error: {msg}", file=sys.stderr)
                 return 2
             event_payload: dict[str, Any] = dict(candidate)
         else:
@@ -1841,7 +1842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.as_json:
                     print(json.dumps({"ok": False, "code": "missing_server", "detail": msg}, sort_keys=True))
                 else:
-                    print(f"error: {msg}", file=sys.stderr)
+                    print_text(f"error: {msg}", file=sys.stderr)
                 return 2
             event_payload = {
                 "server": args.server,
@@ -1865,7 +1866,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(result_payload, indent=2, sort_keys=True))
         else:
             verdict = "MATCH" if matched else "NO_MATCH"
-            print(f"{verdict}: {flt.canonical_selector}")
+            print_text(f"{verdict}: {flt.canonical_selector}")
         return 0
 
     parser.error(f"unknown command {args.command!r}")

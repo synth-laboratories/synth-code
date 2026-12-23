@@ -20,6 +20,7 @@ Architecture:
 
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 from collections import OrderedDict, deque
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, BinaryIO
 
+from ..labels import known_refusal, refusal_words
 from .bridge import refusal
 from .storage import canonical, decode
 
@@ -54,6 +56,8 @@ __all__ = [
     "parse_push_request",
     "try_negotiate_handshake",
 ]
+
+_LOG = logging.getLogger(__name__)
 
 BRIDGE_VERSION = 1
 BRIDGE_PROTOCOL_PUSH_V1 = "push.v1"
@@ -98,7 +102,7 @@ class BridgeProtocolError(ValueError):
 
     def __init__(self, code: str, message: str | None = None) -> None:
         self.code = code
-        self.message = message or code.replace("_", " ")
+        self.message = message or refusal_words(code)
         super().__init__(self.code)
 
 
@@ -278,7 +282,7 @@ def encode_error_frame(req_id: int | None, code: str, message: str | None = None
     return {
         "v": BRIDGE_VERSION,
         "id": req_id,
-        "error": {"code": code, "message": message or code.replace("_", " ")},
+        "error": {"code": code, "message": message or refusal_words(code)},
     }
 
 
@@ -607,15 +611,7 @@ class PushBridgeServer:
         after: int | None = None,
         through: int | None = None,
     ) -> bool:
-        cursor = self.outbound.last_durable_cursor
-        effective_after = cursor if after is None else after
-        effective_through = effective_after if through is None or through < effective_after else through
-        return self.outbound.enqueue_durable(
-            "plugins.changed",
-            after=effective_after,
-            through=effective_through,
-            changes=[dict(event_payload)],
-        )
+        return self._publish_whole("plugins.changed", event_payload, after, through)
 
     def publish_automations_changed(
         self,
@@ -624,15 +620,15 @@ class PushBridgeServer:
         after: int | None = None,
         through: int | None = None,
     ) -> bool:
-        cursor = self.outbound.last_durable_cursor
-        effective_after = cursor if after is None else after
-        effective_through = effective_after if through is None or through < effective_after else through
-        return self.outbound.enqueue_durable(
-            "automations.changed",
-            after=effective_after,
-            through=effective_through,
-            changes=[dict(event_payload)],
-        )
+        return self._publish_whole("automations.changed", event_payload, after, through)
+
+    def _publish_whole(
+        self, event: str, payload: Mapping[str, Any], after: int | None, through: int | None,
+    ) -> bool:
+        """Send the whole of a list; it moves the cursor only when the caller says so."""
+        start = self.outbound.last_durable_cursor if after is None else after
+        end = start if through is None or through < start else through
+        return self.outbound.enqueue_durable(event, after=start, through=end, changes=[dict(payload)])
 
     def trigger_resync(self, reason: str) -> None:
         self.outbound.trigger_resync(reason)
@@ -671,7 +667,7 @@ class PushBridgeServer:
                 request = parse_push_request(decoded, expected_attachment=self.attachment)
             except (BridgeProtocolError, ValueError, TypeError, KeyError) as error:
                 code = error.code if isinstance(error, BridgeProtocolError) else refusal(error)
-                msg = error.message if isinstance(error, BridgeProtocolError) else code.replace("_", " ")
+                msg = error.message if isinstance(error, BridgeProtocolError) else refusal_words(code)
                 self.outbound.enqueue_response(encode_error_frame(req_id, code, msg), priority=True)
                 continue
 
@@ -727,10 +723,13 @@ class PushBridgeServer:
                 result = self._handler(request.method, request.params)
             frame = encode_result_frame(request.id, result)
         except BridgeProtocolError as error:
-            frame = encode_error_frame(request.id, error.code, error.message)
+            frame = encode_error_frame(request.id, error.code, known_refusal(error.code) or error.message)
         except (KeyError, ValueError, TypeError, OSError, EOFError, RuntimeError) as error:
             code = refusal(error)
-            frame = encode_error_frame(request.id, code, code.replace("_", " "))
+            frame = encode_error_frame(request.id, code, refusal_words(code))
+        except Exception:  # noqa: BLE001 -- an unanswered request would hold its caller for good
+            _LOG.exception("bridge request failed: method=%s", request.method)
+            frame = encode_error_frame(request.id, "bridge_request_failed", refusal_words("bridge_request_failed"))
         finally:
             with self._state_lock:
                 self._in_flight = max(0, self._in_flight - 1)

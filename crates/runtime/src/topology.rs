@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::settlement_cause::Left;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,7 @@ pub(crate) enum NodeKind {
     Worker,
 }
 
+pub(crate) use crate::settlement_cause::SettlementCause;
 pub(crate) use engine_core::lifecycle::AgentStatus;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -54,49 +56,6 @@ enum NodeClass {
 const ACTIVE_NODES_MAX: usize = 16;
 const SNAPSHOT_GOAL_BYTES_MAX: usize = 512;
 const NODE_LOCATOR_BYTES_MAX: usize = 96;
-
-/// Typed terminal settlement cause projected from a node's linked `turn.finished` receipt so
-/// deadline expirations stay distinct from user cancellations while preserving `AgentStatus`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SettlementCause {
-    Completed,
-    Failed,
-    TimedOut,
-    Cancelled,
-    RunCancelled,
-    Replaced,
-    BudgetExceeded,
-    DaemonRestarted,
-    Unknown,
-}
-
-impl SettlementCause {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Completed => "Done",
-            Self::Failed => "Failed",
-            Self::TimedOut => "Timed out",
-            Self::Cancelled => "Cancelled",
-            Self::RunCancelled => "Run closed",
-            Self::Replaced => "Superseded",
-            Self::BudgetExceeded => "Budget exceeded",
-            Self::DaemonRestarted => "Restarted",
-            Self::Unknown => "Unknown",
-        }
-    }
-
-    const fn from_cancel_reason(reason: CancelReason) -> Self {
-        match reason {
-            CancelReason::Deadline => Self::TimedOut,
-            CancelReason::User => Self::Cancelled,
-            CancelReason::RunCancel => Self::RunCancelled,
-            CancelReason::Replaced => Self::Replaced,
-            CancelReason::Budget => Self::BudgetExceeded,
-            CancelReason::DaemonRestart => Self::DaemonRestarted,
-        }
-    }
-}
 
 #[derive(Serialize)]
 struct NodeStatusPayload<'a> {
@@ -607,7 +566,7 @@ pub(crate) fn turn_settled(
     turn: &str,
     seq: i64,
     outcome: AgentStatus,
-    final_text: Option<&str>,
+    left: Left<'_>,
 ) -> Result<()> {
     if !is_open(tx, run, role)? {
         return Ok(());
@@ -618,11 +577,10 @@ pub(crate) fn turn_settled(
         |row| row.get(0),
     )?;
     if delegated {
-        let raw = final_text.unwrap_or_default();
-        let text = crate::delegation::bounded(raw);
         let settlement = turn_settlement_cause(tx, run, Some(turn), Some(seq), outcome)?;
+        let text = crate::delegation::bounded(&left.closing(settlement));
         close_fact(tx, run, role, seq, Some(turn), outcome, &text)?;
-        crate::delegation::report_settled(tx, run, role, Some(turn), seq, outcome, settlement, raw)?;
+        crate::delegation::report_settled(tx, run, role, Some(turn), seq, settlement, left)?;
     } else {
         let status_after_turn = if outcome == AgentStatus::Shutdown {
             AgentStatus::Interrupted

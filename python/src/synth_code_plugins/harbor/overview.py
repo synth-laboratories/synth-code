@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from synth_code.cells import cell_width, fit_cells, sanitize_text, wrap_cells
 from synth_code.harbor_runtime_projection import runtime_progress
+from synth_code.labels import said_words
 from synth_code.views.model import Style
 
 from synth_code_plugins._sdk.research_overview import (
@@ -255,7 +256,7 @@ def _yield_cost(cost: dict, width: int, wide: bool):
 
 def _yield_ungraded(disposition: str, reason: object, width: int):
     base = "not graded · invalid policy" if disposition == "invalid_policy" else "not graded"
-    clean_reason = sanitize_text(str(reason)).strip() if reason else ""
+    clean_reason = sanitize_text(said_words(str(reason))).strip() if reason else ""
     single = f"Sealed  {base}: {clean_reason}" if clean_reason else f"Sealed  {base}"
     if cell_width(single) <= width:
         yield single, Style.WARNING, None
@@ -433,7 +434,7 @@ def layout(data: dict, ctx):
             else:
                 yield _fit_field("Harbor reward", _fmt_score((entry.get("outcome") or {}).get("reward")), width)
         else:
-            yield _fit_field("Harbor", str(data.get("status") or title), width)
+            yield _fit_field("Harbor", said_words(str(data.get("status") or title)), width)
         return
     prefix = "◇ Harbor  ·  " if wide else "◇ Harbor · "
     yield heading(prefix + fit_cells(sanitize_text(title), max(0, width - cell_width(prefix))))
@@ -441,11 +442,11 @@ def layout(data: dict, ctx):
     source_health = data.get("source_health")
     if isinstance(source_health, str) and source_health and source_health != "connected":
         age = _fmt_age(data.get("last_read_age_s"))
-        yield _fit_field("Health", f"{source_health} · last read {age}", width)
+        yield _fit_field("Health", f"{said_words(source_health)} · last read {age}", width)
 
     conflict = data.get("conflict")
     if isinstance(conflict, dict):
-        c_code = sanitize_text(str(conflict.get("code") or "conflict"))
+        c_code = sanitize_text(said_words(str(conflict.get("code") or "conflict")))
         c_cause = sanitize_text(str(conflict.get("cause") or ""))
         c_text = f"{c_code} · {c_cause}" if c_cause else c_code
         conflict_line = _fit_field("Conflict", c_text, width)
@@ -486,7 +487,7 @@ def layout(data: dict, ctx):
             else trial.get("reward")
         )
         reward_cell = " multi" if is_multi else f"{value(row_reward):>6}"
-        row_prefix = f"{reward_cell}   {trial['status']} · "
+        row_prefix = f"{reward_cell}   {said_words(trial['status'])} · "
         row_text = row_prefix + fit_cells(sanitize_text(str(display_id)), max(0, width - cell_width(row_prefix)))
         yield observation(trial, row_text, ctx.selected_key)
         if trial["id"] == ctx.selected_key:

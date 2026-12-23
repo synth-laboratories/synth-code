@@ -13,41 +13,27 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+from .fault_words import failed_line
 from .history import events
 from .limits import LIMITS
 from .rex_client_ops import (
-    DEFAULT_UNDOABLE_CLOSE_SECS,
-    close_block_undoable,
+    RexApiCaller as RexClientApiCaller,
+)
+from .rex_client_ops import (
     make_rex_idempotency_key,
     reverse_focus_history,
 )
-from .rex_client_ops import (
-    RexApiCaller as RexClientApiCaller,
-)
+from .rex_environment import Reach, rex_environment
 from .rex_layers import (
     Bounds,
-    LayerState,
-    MoveBlockResult,
-    RevisionResult,
     RexLayerClient,
     RexLayerError,
     RexTransportError,
-    SplitDirection,
-    SplitSide,
-    attach_detached_block,
-    detach_block,
     open_floating_layer,
-    set_floating_layer_state,
-)
-from .rex_layers import (
-    RexApiCaller as RexLayerApiCaller,
 )
 from .rex_panel_count import remember_panel
-from .rex_protocol import OSC7577_TOKEN_ENV, scrub_osc7577_env
 from .view_intent import ViewIntent
 
-IDEMPOTENT_SPLIT_MIN_API_REVISION = 37
-FLOATING_LAYERS_MIN_API_REVISION = 37
 IDEMPOTENCY_KEY_MAX_BYTES = LIMITS.rex_operation_key_bytes
 DEFAULT_SPLIT_RETRY_ATTEMPTS = LIMITS.rex_split_attempts
 _MAX_SPLIT_RETRY_ATTEMPTS = LIMITS.rex_split_attempts_max
@@ -95,29 +81,13 @@ class RexServerCapabilities:
 
 
 def supports_idempotent_split(capabilities: RexServerCapabilities | None) -> bool:
-    """Return True when the connected Rex server supports `session.new_split` `idempotency_key`."""
-    if capabilities is None:
-        return False
-    return bool(
-        capabilities.idempotent_split
-        or (
-            capabilities.api_revision is not None
-            and capabilities.api_revision >= IDEMPOTENT_SPLIT_MIN_API_REVISION
-        )
-    )
+    """Whether this server's schema takes an idempotency key on ``session.new_split``."""
+    return capabilities is not None and capabilities.idempotent_split
 
 
 def supports_floating_layers(capabilities: RexServerCapabilities | None) -> bool:
-    """Return True when the connected Rex server supports native floating layer APIs."""
-    if capabilities is None:
-        return False
-    return bool(
-        capabilities.floating_layers
-        or (
-            capabilities.api_revision is not None
-            and capabilities.api_revision >= FLOATING_LAYERS_MIN_API_REVISION
-        )
-    )
+    """Whether this server's schema offers native floating layers."""
+    return capabilities is not None and capabilities.floating_layers
 
 
 def _extract_api_revision(info: Mapping[str, Any]) -> int | None:
@@ -154,53 +124,13 @@ def capabilities_from_server_info(
     rex_version = raw_version if isinstance(raw_version, str) and raw_version else None
     api_revision = _extract_api_revision(info)
 
-    explicit_idempotent = False
-    explicit_floating = False
-    explicit_new_layer = False
-    explicit_float_block = False
-    explicit_detach_block = False
-
-    advertised = info.get("capabilities")
-    if isinstance(advertised, Mapping):
-        if advertised.get("idempotent_split") is True:
-            explicit_idempotent = True
-        split_cap = advertised.get("session.new_split")
-        if isinstance(split_cap, Mapping) and split_cap.get("idempotency_key") is True:
-            explicit_idempotent = True
-        if advertised.get("floating_layers") is True:
-            explicit_floating = True
-        if advertised.get("session.new_layer") is True:
-            explicit_new_layer = True
-        if advertised.get("session.float_block") is True:
-            explicit_float_block = True
-        if advertised.get("session.detach_block") is True:
-            explicit_detach_block = True
-    elif isinstance(advertised, (list, tuple, set, frozenset)):
-        cap_set = {item for item in advertised if isinstance(item, str)}
-        explicit_idempotent = "idempotent_split" in cap_set or "session.new_split.idempotency_key" in cap_set
-        explicit_floating = "floating_layers" in cap_set
-        explicit_new_layer = "session.new_layer" in cap_set
-        explicit_float_block = "session.float_block" in cap_set
-        explicit_detach_block = "session.detach_block" in cap_set
-
-    if isinstance(schema_methods, Mapping):
-        if _schema_has_property(schema_methods.get("session.new_split"), "idempotency_key"):
-            explicit_idempotent = True
-        if "session.new_layer" in schema_methods:
-            explicit_new_layer = True
-        if "session.float_block" in schema_methods:
-            explicit_float_block = True
-        if "session.detach_block" in schema_methods:
-            explicit_detach_block = True
-
-    rev_idempotent = api_revision is not None and api_revision >= IDEMPOTENT_SPLIT_MIN_API_REVISION
-    rev_floating = api_revision is not None and api_revision >= FLOATING_LAYERS_MIN_API_REVISION
-
-    idempotent_split = rev_idempotent or explicit_idempotent
-    new_layer = rev_floating or explicit_floating or explicit_new_layer
-    float_block = rev_floating or explicit_floating or explicit_float_block
-    detach_block = rev_floating or explicit_floating or explicit_detach_block
-    floating_layers = rev_floating or explicit_floating or (new_layer and float_block and detach_block)
+    # A revision number never decides: stable Rex 1.0.1 reports 31 and offers all of this.
+    methods = {} if schema_methods is None else schema_methods
+    idempotent_split = _schema_has_property(methods.get("session.new_split"), "idempotency_key")
+    new_layer = "session.new_layer" in methods
+    float_block = "session.float_block" in methods
+    detach_block = "session.detach_block" in methods
+    floating_layers = new_layer and float_block and detach_block
 
     return RexServerCapabilities(
         rex_version=rex_version,
@@ -216,12 +146,8 @@ def capabilities_from_server_info(
     )
 
 
-def _rex_probe_env(env: Mapping[str, str] | None = None, *, keep_server_env: bool = False) -> dict[str, str]:
-    scrubbed = scrub_osc7577_env(env)
-    scrubbed.pop("REX_BLOCK", None)
-    if not keep_server_env:
-        scrubbed.pop("REX_SERVER", None)
-    return scrubbed
+def _rex_probe_env(env: Mapping[str, str] | None, server: str | None) -> dict[str, str]:
+    return rex_environment(env, reach=Reach.of(server))
 
 
 def _parse_json_object(raw: str | bytes | None) -> dict[str, Any] | None:
@@ -234,6 +160,20 @@ def _parse_json_object(raw: str | bytes | None) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _schema_methods(run_cmd, base, env, timeout) -> Mapping[str, Any]:
+    """The methods in ``help.all``. A server too old to answer it offers none of the ones we ask for."""
+    try:
+        result = run_cmd([*base, "api", "call", "help.all", "{}"], env=env, capture_output=True, text=True,
+                         timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    document = _parse_json_object(result.stdout) if result.returncode == 0 else None
+    methods = document.get("methods") if document is not None else None
+    if not isinstance(methods, list):
+        return {}
+    return {m["name"]: m for m in methods if isinstance(m, dict) and isinstance(m.get("name"), str)}
+
+
 def detect_rex_server_capabilities(
     *,
     server: str | None = None,
@@ -244,7 +184,7 @@ def detect_rex_server_capabilities(
 ) -> RexServerCapabilities:
     """Probe the connected Rex server's API revision and capabilities without autostart."""
     probe_timeout = LIMITS.rex_view_cli_timeout_seconds if timeout is None else timeout
-    probe_env = _rex_probe_env(env, keep_server_env=server is None and env is not None)
+    probe_env = _rex_probe_env(env, server)
     run_cmd = subprocess.run if runner is None else runner
     base = [rex_bin, "--autostart=false"]
     if server is not None:
@@ -268,7 +208,9 @@ def detect_rex_server_capabilities(
         if result.returncode == 0:
             data = _parse_json_object(result.stdout)
             if data is not None:
-                return capabilities_from_server_info(data, endpoint=server)
+                return capabilities_from_server_info(
+                    data, endpoint=server, schema_methods=_schema_methods(run_cmd, base, probe_env, probe_timeout)
+                )
     return RexServerCapabilities(reachable=False, endpoint=server)
 
 
@@ -401,7 +343,7 @@ def reconcile_split_by_label(
     timeout: float | None = None,
     runner: Callable[..., Any] | None = None,
 ) -> str | None:
-    """Read-only custody reconciliation fallback for API < 37 splits after uncertain ack."""
+    """Read-only lookup of a split whose answer was lost, for a server that takes no repeat-safe key."""
     if not label:
         return None
     run_cmd = subprocess.run if runner is None else runner
@@ -412,7 +354,7 @@ def reconcile_split_by_label(
     try:
         result = run_cmd(
             cmd,
-            env=_rex_probe_env(env),
+            env=_rex_probe_env(env, server),
             capture_output=True,
             text=True,
             timeout=LIMITS.rex_view_cli_timeout_seconds if timeout is None else timeout,
@@ -464,13 +406,13 @@ def open_split(
     timeout: float | None = None,
     runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Open a Rex split, using idempotent `session.new_split` on API >= 37 and custody fallback below."""
+    """Open a Rex split, with a repeat-safe key where the server's own schema takes one."""
     if not session_id.startswith("session:") or not anchor_block.startswith("block:"):
         raise ValueError("Explicit Rex session and pane IDs are required")
     if type(max_attempts) is not int or not 1 <= max_attempts <= _MAX_SPLIT_RETRY_ATTEMPTS:
         raise ValueError(f"max_attempts must be between 1 and {_MAX_SPLIT_RETRY_ATTEMPTS}")
 
-    clean_env = _rex_probe_env(env)
+    clean_env = _rex_probe_env(env, server)
     call_timeout = LIMITS.rex_view_cli_timeout_seconds if timeout is None else timeout
     run_cmd = subprocess.run if runner is None else runner
     caps = (
@@ -552,7 +494,7 @@ def open_split(
             raise last_error
         raise RexJobRefused("rex_tool_outcome_in_doubt", stage)
 
-    # API < 37 (e.g. API 24): never pass `idempotency_key` and never resend split
+    # This server takes no key: never pass `idempotency_key` and never resend split
     # creation after an uncertain acknowledgement. Reconcile read-only if requested.
     legacy_argv = _build_legacy_split_argv(
         session_id,
@@ -648,7 +590,7 @@ def show(
                 "--",
                 *child_command,
             ],
-            env=scrub_osc7577_env(),
+            env=rex_environment(),
             text=True,
             timeout=LIMITS.rex_view_attach_timeout_seconds,
         )
@@ -662,153 +604,6 @@ def show(
         "anchor": block,
         "viewer": viewer,
     }
-
-
-def _build_panel_layer_client(
-    *,
-    server: str | None = None,
-    rex_bin: str = "rex",
-    caller: RexLayerApiCaller | None = None,
-    timeout: float | None = None,
-    env: Mapping[str, str] | None = None,
-) -> RexLayerClient:
-    call_timeout = (
-        float(LIMITS.rex_view_cli_timeout_seconds) if timeout is None else float(timeout)
-    )
-    if caller is not None:
-        return RexLayerClient(caller=caller, timeout_seconds=call_timeout)
-    clean_env = _rex_probe_env(env)
-    return RexLayerClient(
-        server=server,
-        rex_bin=rex_bin,
-        timeout_seconds=call_timeout,
-        environ=clean_env,
-    )
-
-
-def detach_panel(
-    session_id: str,
-    block_id: str,
-    *,
-    server: str | None = None,
-    rex_bin: str = "rex",
-    caller: RexLayerApiCaller | None = None,
-    check_capability: bool = True,
-    timeout: float | None = None,
-    env: Mapping[str, str] | None = None,
-) -> RevisionResult:
-    """Detach a placed Rex block into the background while keeping its process alive."""
-    layer_client = _build_panel_layer_client(
-        server=server,
-        rex_bin=rex_bin,
-        caller=caller,
-        timeout=timeout,
-        env=env,
-    )
-    return detach_block(
-        session_id,
-        block_id,
-        check_capability=check_capability,
-        client=layer_client,
-    )
-
-
-def reattach_panel(
-    session_id: str,
-    block_id: str,
-    anchor_id: str,
-    *,
-    direction: SplitDirection | str = SplitDirection.HORIZONTAL,
-    side: SplitSide | str = SplitSide.AFTER,
-    ratio: float | None = None,
-    server: str | None = None,
-    rex_bin: str = "rex",
-    caller: RexLayerApiCaller | None = None,
-    check_capability: bool = True,
-    timeout: float | None = None,
-    env: Mapping[str, str] | None = None,
-) -> MoveBlockResult:
-    """Reattach a detached Rex block beside ``anchor_id`` via ``session.move_block``."""
-    resolved_direction: SplitDirection | str = direction
-    resolved_side: SplitSide | str = side
-    if isinstance(direction, str) and direction in _SPLIT_DIRECTION_AXES:
-        resolved_direction, resolved_side = _SPLIT_DIRECTION_AXES[direction]
-    layer_client = _build_panel_layer_client(
-        server=server,
-        rex_bin=rex_bin,
-        caller=caller,
-        timeout=timeout,
-        env=env,
-    )
-    return attach_detached_block(
-        session_id,
-        block_id,
-        anchor_id,
-        direction=resolved_direction,
-        side=resolved_side,
-        ratio=ratio,
-        check_capability=check_capability,
-        client=layer_client,
-    )
-
-
-def minimize_panel(
-    session_id: str,
-    layer_id: str,
-    *,
-    server: str | None = None,
-    rex_bin: str = "rex",
-    caller: RexLayerApiCaller | None = None,
-    check_capability: bool = True,
-    timeout: float | None = None,
-    env: Mapping[str, str] | None = None,
-) -> RevisionResult:
-    """Minimize a Rex floating layer without killing its running process."""
-    layer_client = _build_panel_layer_client(
-        server=server,
-        rex_bin=rex_bin,
-        caller=caller,
-        timeout=timeout,
-        env=env,
-    )
-    return set_floating_layer_state(
-        session_id,
-        layer_id,
-        LayerState.MINIMIZED,
-        focus=False,
-        check_capability=check_capability,
-        client=layer_client,
-    )
-
-
-def restore_panel(
-    session_id: str,
-    layer_id: str,
-    *,
-    focus: bool = False,
-    server: str | None = None,
-    rex_bin: str = "rex",
-    caller: RexLayerApiCaller | None = None,
-    check_capability: bool = True,
-    timeout: float | None = None,
-    env: Mapping[str, str] | None = None,
-) -> RevisionResult:
-    """Restore a minimized Rex floating layer back to normal presentation."""
-    layer_client = _build_panel_layer_client(
-        server=server,
-        rex_bin=rex_bin,
-        caller=caller,
-        timeout=timeout,
-        env=env,
-    )
-    return set_floating_layer_state(
-        session_id,
-        layer_id,
-        LayerState.NORMAL,
-        focus=focus,
-        check_capability=check_capability,
-        client=layer_client,
-    )
 
 
 def return_to_previous_block(
@@ -837,32 +632,6 @@ def return_to_previous_block(
     )
 
 
-def close_panel_undoable(
-    session_id: str,
-    block_id: str | None = None,
-    *,
-    window_id: str | None = None,
-    undoable_for_secs: int = DEFAULT_UNDOABLE_CLOSE_SECS,
-    keep_last: bool = False,
-    server: str | None = None,
-    client: str | None = None,
-    caller: RexClientApiCaller | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    """Close a Rex block with an undo window via ``block.close(undoable_for_secs=...)``."""
-    return close_block_undoable(
-        session_id,
-        block_id,
-        window_id=window_id,
-        undoable_for_secs=undoable_for_secs,
-        keep_last=keep_last,
-        server=server,
-        client=client,
-        caller=caller,
-        timeout=timeout,
-    )
-
-
 def float_tool(
     client,
     sequence: int,
@@ -875,7 +644,7 @@ def float_tool(
     server: str | None = None,
     rex_bin: str = "rex",
 ) -> str:
-    """Open a read-only tool stream as a native API 37 floating layer or fallback split."""
+    """Open a read-only tool stream in a floating layer where the server offers them, else in a split."""
     from .rex_lua import _scope
 
     if client.viewer is not None:
@@ -885,13 +654,10 @@ def float_tool(
     session, block = _scope(anchor["session_id"], block)
     if anchor["block_id"] != block:
         raise RexJobRefused("rex_tool_anchor_mismatch", "float_tool")
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
-    }
+    environment = rex_environment()
     child_command = [
         sys.executable,
+        "-P",
         "-m",
         "synth_code.rex_view",
         str(client.state.resolve()),
@@ -1241,7 +1007,7 @@ class RexJobRefused(ValueError):
     """A typed refusal from the Rex research job custody boundary."""
 
     def __init__(self, code: str, stage: str, *, cause: str | None = None):
-        super().__init__(f"{stage}: {code}")
+        super().__init__(code)
         self.cause = cause
         self.code = code
         self.stage = stage
@@ -1434,7 +1200,10 @@ def _refusal_code(receipt: object, action: str) -> str:
 
 
 def _job_runner(runtime_path: str | Path, anchor_block: str | None):
-    environment = scrub_osc7577_env()
+    # The native runner starts `rex` itself, so it gets the same short list and the path of its viewer.
+    environment = rex_environment()
+    if (viewer := os.environ.get("SYNTH_CODE_CLI")) is not None:
+        environment["SYNTH_CODE_CLI"] = viewer
     if anchor_block is not None:
         environment["REX_BLOCK"] = anchor_block
 
@@ -1479,7 +1248,7 @@ def _follow_main() -> int:
         with Client(args.state, args.run, args.version) as client:
             follow_tool(client, args.sequence, sys.stdout)
     except (OSError, ValueError) as error:
-        parser.exit(1, f"Tool output unavailable: {error}\n")
+        parser.exit(1, failed_line("Tool output unavailable", error) + "\n")
     except KeyboardInterrupt:
         return 130
     return 0

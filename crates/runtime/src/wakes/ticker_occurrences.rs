@@ -5,6 +5,8 @@ use engine_core::lifecycle::Input;
 use crate::monitors::evaluate::{comparison_key, evidence_digest, supporting_cause_seq};
 use crate::monitors::facts::RevisionDelivery;
 use crate::monitors::model::{Condition, MeasurementState, ProducerDisposition, Source, SourceStatus};
+use crate::monitors::store::MonitorOccurrence;
+use crate::set_aside::{self, Row, RowKind};
 use crate::wakes::{MonitorPayload, Pass, revise_monitor_wake};
 
 use super::JournalSources;
@@ -20,105 +22,123 @@ pub(super) fn reconcile_occurrences(
     observed_at: u64,
     pass: &mut Pass,
 ) -> Result<()> {
-    let sources = JournalSources { tx, run, observed_at };
-    for occ in crate::monitors::store::list_active_occurrences(tx, run)? {
-        let Source::Hillclimb { run: target } = &occ.monitor.spec.source else {
-            continue;
-        };
-        let reading = sources.hillclimb_reading(target)?;
-        let mut obs = reading.observation;
-        if obs.check().is_err() || obs.status == SourceStatus::Unknown {
-            continue;
+    for id in crate::monitors::store::active_occurrence_ids(tx, run)? {
+        let mut own = Pass::default();
+        let row = Row::new(RowKind::MonitorOccurrence, run, &id);
+        let done = set_aside::guard(tx, row, observed_ms, || {
+            match crate::monitors::store::occurrence(tx, run, &id)? {
+                Some(occurrence) => reconcile(tx, run, &occurrence, observed_ms, observed_at, &mut own),
+                None => Ok(()),
+            }
+        })?;
+        if done.is_some() {
+            pass.absorb(own);
         }
-        if obs.measurement_state.get("held_out_ci") == Some(&MeasurementState::Invalid)
-            && occ.current_snapshot.fields.contains_key("held_out_ci_low")
-        {
-            continue;
-        }
-        let cause_seq = supporting_cause_seq(&occ.monitor.spec.condition, &obs).or(reading.cause_seq);
-        if let (Some(seq), Some(source_evidence)) = (cause_seq, obs.source_evidence.as_mut()) {
-            source_evidence.fact_seq = Some(seq);
-        }
-        let new_evidence_digest = evidence_digest(&obs);
-        if new_evidence_digest == occ.current_evidence_digest {
-            continue;
-        }
-        let new_comparison_key = comparison_key(&occ.monitor.spec.condition, &obs);
-        let is_failure_resolution = matches!(occ.monitor.spec.condition, Condition::Failed {})
-            && matches!(occ.current_disposition, Some(ProducerDisposition::InDoubt))
-            && matches!(obs.producer_disposition, Some(ProducerDisposition::Failed));
-        if !is_failure_resolution && new_comparison_key != occ.current_comparison_key {
-            continue;
-        }
-        let queued = crate::input_queue::is_queued(tx, run, &occ.active_input_id)?;
-        let (delivery, emit_wake, next_resolution_delivered) = if is_failure_resolution && queued {
-            (RevisionDelivery::QueuedSupersededByResolution, true, true)
-        } else if is_failure_resolution && !occ.resolution_delivered {
-            (RevisionDelivery::ResolutionNotice, true, true)
-        } else if queued {
-            (RevisionDelivery::QueuedRefreshed, true, occ.resolution_delivered)
-        } else {
-            (RevisionDelivery::AmendedAfterAdmission, false, occ.resolution_delivered)
-        };
-        let next_revision = occ.evidence_revision.saturating_add(1);
-        let revised_seq = crate::monitors::facts::record_evidence_revised(
-            tx,
-            run,
-            &occ,
-            next_revision,
-            &obs,
-            reading.evidence_ref.as_deref(),
-            cause_seq,
-            occ.current_disposition.as_ref(),
-            is_failure_resolution,
-            delivery,
-            observed_at,
-        )?;
-        let (active_wake_seq, active_input_id) = if emit_wake {
-            let payload = MonitorPayload {
-                monitor: occ.monitor.clone(),
-                snapshot: obs.clone(),
-                observed_at,
-                occurrence_id: Some(occ.occurrence_id.clone()),
-                monitor_fact_seq: Some(occ.initial_monitor_fact_seq),
-                revision_fact_seq: Some(revised_seq),
-                evidence_revision: Some(next_revision),
-                supersedes_wake_seq: queued.then_some(occ.active_wake_seq),
-                evidence_ref: reading.evidence_ref.clone(),
-                edit_cause_seq: None,
-                disposition_resolved: is_failure_resolution.then_some(true),
-            };
-            let (wake, new_input_id) = revise_monitor_wake(
-                tx,
-                run,
-                &occ.owner_role,
-                &occ.monitor_id,
-                &occ.active_input_id,
-                payload,
-                observed_ms,
-            )?;
-            let wake_seq = wake.seq;
-            pass.fired.push(wake);
-            (wake_seq, new_input_id)
-        } else {
-            (occ.active_wake_seq, occ.active_input_id.clone())
-        };
-        crate::monitors::store::update_occurrence_revision(
-            tx,
-            run,
-            &occ,
-            next_revision,
-            revised_seq,
-            active_wake_seq,
-            &active_input_id,
-            &new_evidence_digest,
-            &new_comparison_key,
-            &obs,
-            next_resolution_delivered,
-            observed_at,
-            is_failure_resolution,
-        )?;
     }
+    Ok(())
+}
+
+fn reconcile(
+    tx: &rusqlite::Transaction<'_>, run: &str, occ: &MonitorOccurrence, observed_ms: i64, observed_at: u64,
+    pass: &mut Pass,
+) -> Result<()> {
+    let sources = JournalSources { tx, run, observed_at };
+    let Source::Hillclimb { run: target } = &occ.monitor.spec.source else {
+        return Ok(());
+    };
+    let reading = sources.hillclimb_reading(target)?;
+    let mut obs = reading.observation;
+    if obs.check().is_err() || obs.status == SourceStatus::Unknown {
+        return Ok(());
+    }
+    if obs.measurement_state.get("held_out_ci") == Some(&MeasurementState::Invalid)
+        && occ.current_snapshot.fields.contains_key("held_out_ci_low")
+    {
+        return Ok(());
+    }
+    let cause_seq = supporting_cause_seq(&occ.monitor.spec.condition, &obs).or(reading.cause_seq);
+    if let (Some(seq), Some(source_evidence)) = (cause_seq, obs.source_evidence.as_mut()) {
+        source_evidence.fact_seq = Some(seq);
+    }
+    let new_evidence_digest = evidence_digest(&obs);
+    if new_evidence_digest == occ.current_evidence_digest {
+        return Ok(());
+    }
+    let new_comparison_key = comparison_key(&occ.monitor.spec.condition, &obs);
+    let is_failure_resolution = matches!(occ.monitor.spec.condition, Condition::Failed {})
+        && matches!(occ.current_disposition, Some(ProducerDisposition::InDoubt))
+        && matches!(obs.producer_disposition, Some(ProducerDisposition::Failed));
+    if !is_failure_resolution && new_comparison_key != occ.current_comparison_key {
+        return Ok(());
+    }
+    let queued = crate::input_queue::is_queued(tx, run, &occ.active_input_id)?;
+    let (delivery, emit_wake, next_resolution_delivered) = if is_failure_resolution && queued {
+        (RevisionDelivery::QueuedSupersededByResolution, true, true)
+    } else if is_failure_resolution && !occ.resolution_delivered {
+        (RevisionDelivery::ResolutionNotice, true, true)
+    } else if queued {
+        (RevisionDelivery::QueuedRefreshed, true, occ.resolution_delivered)
+    } else {
+        (RevisionDelivery::AmendedAfterAdmission, false, occ.resolution_delivered)
+    };
+    let next_revision = occ.evidence_revision.saturating_add(1);
+    let revised_seq = crate::monitors::facts::record_evidence_revised(
+        tx,
+        run,
+        occ,
+        next_revision,
+        &obs,
+        reading.evidence_ref.as_deref(),
+        cause_seq,
+        occ.current_disposition.as_ref(),
+        is_failure_resolution,
+        delivery,
+        observed_at,
+    )?;
+    let (active_wake_seq, active_input_id) = if emit_wake {
+        let payload = MonitorPayload {
+            monitor: occ.monitor.clone(),
+            snapshot: obs.clone(),
+            observed_at,
+            occurrence_id: Some(occ.occurrence_id.clone()),
+            monitor_fact_seq: Some(occ.initial_monitor_fact_seq),
+            revision_fact_seq: Some(revised_seq),
+            evidence_revision: Some(next_revision),
+            supersedes_wake_seq: queued.then_some(occ.active_wake_seq),
+            evidence_ref: reading.evidence_ref.clone(),
+            edit_cause_seq: None,
+            disposition_resolved: is_failure_resolution.then_some(true),
+        };
+        let (wake, new_input_id) = revise_monitor_wake(
+            tx,
+            run,
+            &occ.owner_role,
+            &occ.monitor_id,
+            &occ.active_input_id,
+            payload,
+            observed_ms,
+        )?;
+        let wake_seq = wake.seq;
+        pass.fired.push(wake);
+        (wake_seq, new_input_id)
+    } else {
+        (occ.active_wake_seq, occ.active_input_id.clone())
+    };
+    crate::monitors::store::update_occurrence_revision(
+        tx,
+        run,
+        occ,
+        next_revision,
+        revised_seq,
+        active_wake_seq,
+        &active_input_id,
+        &new_evidence_digest,
+        &new_comparison_key,
+        &obs,
+        next_resolution_delivered,
+        observed_at,
+        is_failure_resolution,
+    )?;
     Ok(())
 }
 

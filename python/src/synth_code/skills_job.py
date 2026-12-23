@@ -7,11 +7,13 @@ lands as a status row and never re-raises on the loop.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from .commands import Overlay, Skills, StatusRow
 from .edition import EditionUnavailable
+from .skills import OPERATOR_MARK
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
 
 __all__ = ["PENDING_ROW", "SkillsInFlight", "SkillsJob"]
@@ -36,9 +38,22 @@ class SkillRefused:
         return f"/skills · {self.error}"
 
 
+def skill_list(names: list[str]) -> str:
+    """The guides the agent reads, then those written for the person."""
+    owner = [name.removesuffix(OPERATOR_MARK).strip() for name in names if name.endswith(OPERATOR_MARK)]
+    agent = [name for name in names if not name.endswith(OPERATOR_MARK)]
+    groups = (("The agent uses", agent), ("For you", owner))
+    return "\n\n".join(
+        "\n".join([f"{head} · {len(rows)}", *(f"  {row}" for row in rows)]) for head, rows in groups if rows
+    ) or "No skills"
+
+
 def _run(operator: Callable[..., object], client, workspace, text: str, operation: str):
     try:
-        return str(operator(client, workspace, text, operation))
+        answer = str(operator(client, workspace, text, operation))
+        verb = [*text.split(), "list"][1]
+        # The operator answers a listing as JSON for scripts; the terminal shows it to a person.
+        return skill_list(json.loads(answer)) if verb in ("list", "search") else answer
     # RexRefusal and RexTimedOut are ValueErrors, like every skills refusal; the edition
     # gate is the one other typed refusal `skills.action` raises.
     except (ValueError, EditionUnavailable) as refusal:

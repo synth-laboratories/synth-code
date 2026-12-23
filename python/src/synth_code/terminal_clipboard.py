@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TextIO, TypeAlias
 
-from .side_quiet import is_quiet_side_message
+from .fault_words import failed_line, why
 from .history_wire import message_text
 from .limits import LIMITS
 from .row_provenance import copied_text, painted_text
+from .side_quiet import is_quiet_side_message
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker, WorkerBusy
 
 # Raw bytes one OSC 52 sequence may carry before terminals truncate it silently.
@@ -110,7 +111,7 @@ def read_reply(client, payload: dict) -> str | ReplyUnreadable:
     try:
         return message_text(client, payload)
     except ValueError as error:
-        return ReplyUnreadable(str(error))
+        return ReplyUnreadable(why(error) or "not readable")
 
 
 def pbcopy(data: bytes) -> None:
@@ -237,5 +238,5 @@ def osc52(data: bytes, label: str, stdout: TextIO) -> str:
         stdout.buffer.write(b"\x1b]52;c;" + base64.b64encode(data) + b"\x07")
         stdout.buffer.flush()
     except OSError as error:
-        return f"Clipboard unavailable · {error}"
+        return failed_line("Clipboard unavailable", error)
     return "Clipboard requested"

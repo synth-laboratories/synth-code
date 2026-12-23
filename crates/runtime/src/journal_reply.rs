@@ -55,6 +55,7 @@ command_reply! {
     Viewer(crate::stream::ViewerReceipt),
     OwnerView(crate::history_views::OwnerView),
     ApprovalsList(crate::history_views::ApprovalsList),
+    PanelStandings(crate::surface::panel_standing::PanelStandings),
     WakeAuthority(crate::history_authority::BuildWakeAuthority),
     SourceSnapshot(crate::surface::SourceSnapshotReply),
     SourceReceipt(crate::surface::SourceReceipt),

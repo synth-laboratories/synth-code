@@ -97,8 +97,7 @@ pub(crate) fn page(
     Ok(BlobPage { bytes, offset, hex })
 }
 
-/// Materialize one bounded text input for delivery. Length checks precede loading
-/// the body so a small declared size cannot cause an oversized allocation.
+/// Materialize one bounded text input for delivery.
 pub(crate) fn text(
     db: &Connection,
     run: &str,
@@ -106,6 +105,22 @@ pub(crate) fn text(
     declared_bytes: u64,
     max_bytes: u64,
 ) -> Result<String> {
+    String::from_utf8(body(db, run, digest, declared_bytes, max_bytes)?).map_err(|_| {
+        DomainRefusalCode::InvalidBlobEncoding
+            .required(Some(run), "blob_utf8")
+            .into()
+    })
+}
+
+/// One whole body. Length checks precede loading it, so a small declared size
+/// cannot cause an oversized allocation.
+pub(crate) fn body(
+    db: &Connection,
+    run: &str,
+    digest: &str,
+    declared_bytes: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
     ensure!(
         declared_bytes <= max_bytes,
         DomainRefusalCode::BlobTooLarge.limit(
@@ -133,12 +148,7 @@ pub(crate) fn text(
             declared_bytes
         )
     );
-    let body = body.context("linked_blob_body_missing")?;
-    String::from_utf8(body).map_err(|_| {
-        DomainRefusalCode::InvalidBlobEncoding
-            .required(Some(run), "blob_utf8")
-            .into()
-    })
+    body.context("linked_blob_body_missing")
 }
 
 #[cfg(test)]

@@ -88,6 +88,7 @@ impl StepTransport for Throttled {
                 retryable: true,
                 upstream_status: Some(429),
                 shoal_response_id: None,
+                said: None,
                 cause: "supplier throttled the step".to_owned(),
             },
             partial: None,

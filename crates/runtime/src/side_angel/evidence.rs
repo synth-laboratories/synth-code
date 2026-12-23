@@ -1,5 +1,6 @@
 //! A checkpoint can narrow the approved directories to a list of pinned files.
 //! Listing enumerates the authorized manifest, never siblings in the directory.
+use super::images::Shown;
 use super::*;
 use crate::tool_registry::{
     FunctionTool, StepContext, ToolDispatch, ToolRefusalCode, complete, refused,
@@ -11,11 +12,12 @@ use std::os::unix::fs::MetadataExt;
 
 const MAX_FILE: u64 = 2_097_152;
 const MAX_TEXT: usize = 16_384;
-pub(crate) const NAMES: [&str; 3] = ["advisor_list", "advisor_read", "advisor_count"];
+pub(super) const READ: &str = "advisor_read";
+pub(crate) const NAMES: [&str; 3] = ["advisor_list", READ, "advisor_count"];
 const SCHEMA: &str = r#"{"type":"object","properties":{"root":{"type":"integer","minimum":0,"maximum":7},"path":{"type":"string","maxLength":240}},"required":["root","path"],"additionalProperties":false}"#;
 const DESCRIPTIONS: [&str; 3] = [
     "List files approved for this checkpoint under one root. Use an empty relative path for all approved files.",
-    "Read approved UTF-8 text or a local color descriptor of PNG pixels at the exact checkpoint revision.",
+    "Read approved UTF-8 text, or view an approved PNG, at the exact checkpoint revision. The result says when an image was not viewed.",
     "Count bytes and verify the digest of one approved relative file at this checkpoint.",
 ];
 
@@ -122,28 +124,32 @@ impl Root {
     }
 }
 
+fn invalid(failed_check: &'static str) -> crate::fault::Refusal {
+    crate::domain_refusal::DomainRefusalCode::AdvisorEvidenceInvalid.required(None, failed_check)
+}
+
 pub(super) fn manifest(roots: &[Root], files: &[Pin], count: u32, tree: &str) -> Result<()> {
     ensure!(
         files.len() <= 64 && count as usize == files.len(),
-        "advisor_manifest_count"
+        invalid("manifest_count")
     );
     let mut previous = None;
     for pin in files {
-        valid_path(&pin.path)?;
+        valid_path(&pin.path).map_err(|error| error.context(invalid("manifest_path")))?;
         ensure!(
             pin.root < roots.len() && hex_digest(&pin.sha256),
-            "outside_root"
+            invalid("manifest_root")
         );
         let key = (pin.root, pin.path.as_str());
         ensure!(
             previous.is_none_or(|prior| prior < key),
-            "advisor_manifest_order"
+            invalid("manifest_order")
         );
         previous = Some(key);
     }
     ensure!(
         digest(&serde_json::to_vec(files)?) == tree,
-        "advisor_manifest_digest"
+        invalid("manifest_digest")
     );
     Ok(())
 }
@@ -174,21 +180,34 @@ pub(crate) fn offer(
     if a.binding.questions && effective.iter().any(|name| name == question::NAME) {
         tools.push(question::definition()?);
     }
-    for (name, description) in NAMES.into_iter().zip(DESCRIPTIONS) {
-        if effective.iter().any(|t| t == name) {
-            tools.push(FunctionTool {
-                kind: "function",
-                name,
-                description,
-                parameters: serde_json::from_str(SCHEMA)?,
-                strict: true,
-            });
-        }
-    }
+    tools.extend(definitions()?.into_iter().filter(|tool| effective.iter().any(|name| name == tool.name)));
     Ok(())
 }
 
-fn inspect(root: &Root, files: &[Pin], query: &Query, name: &str) -> Result<(Value, Value)> {
+pub(super) fn definitions() -> Result<Vec<FunctionTool>> {
+    NAMES.into_iter().zip(DESCRIPTIONS).map(|(name, description)| Ok(FunctionTool {
+        kind: "function",
+        name,
+        description,
+        parameters: serde_json::from_str(SCHEMA)?,
+        strict: true,
+    })).collect()
+}
+
+struct Inspected {
+    evidence: Value,
+    content: Value,
+    /// The PNG the model is shown.
+    attached: Option<Vec<u8>>,
+}
+
+fn inspect(
+    root: &Root,
+    files: &[Pin],
+    query: &Query,
+    name: &str,
+    shown: impl FnOnce(usize) -> Result<Shown>,
+) -> Result<Inspected> {
     if name == "advisor_list" {
         root.open()?;
         if !query.path.is_empty() {
@@ -202,10 +221,11 @@ fn inspect(root: &Root, files: &[Pin], query: &Query, name: &str) -> Result<(Val
             })
             .collect();
         let bytes = serde_json::to_vec(&visible)?;
-        return Ok((
-            json!({"kind":"manifest","sha256":digest(&bytes),"bytes":bytes.len()}),
-            json!(visible),
-        ));
+        return Ok(Inspected {
+            evidence: json!({"kind":"manifest","sha256":digest(&bytes),"bytes":bytes.len()}),
+            content: json!(visible),
+            attached: None,
+        });
     }
     valid_path(&query.path)?;
     let pin = files
@@ -214,18 +234,31 @@ fn inspect(root: &Root, files: &[Pin], query: &Query, name: &str) -> Result<(Val
         .context("file_not_granted")?;
     let bytes = root.bytes(pin)?;
     let mut evidence = json!({"kind":"file","sha256":pin.sha256,"bytes":bytes.len()});
-    let body = if name == "advisor_count" {
-        json!({"bytes":bytes.len()})
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let descriptor = super::pixels::describe(&bytes)?;
-        evidence["kind"] = json!("derived_png");
-        evidence["descriptor_sha256"] = json!(digest(&serde_json::to_vec(&descriptor)?));
-        descriptor
-    } else {
+    if name == "advisor_count" {
+        return Ok(Inspected {
+            evidence,
+            content: json!({"bytes":bytes.len()}),
+            attached: None,
+        });
+    }
+    if !bytes.starts_with(super::png::SIGNATURE) {
         ensure!(bytes.len() <= MAX_TEXT, "text_too_large");
-        json!(std::str::from_utf8(&bytes).context("unsupported_encoding")?)
-    };
-    Ok((evidence, body))
+        let content = json!(std::str::from_utf8(&bytes).context("unsupported_encoding")?);
+        return Ok(Inspected {
+            evidence,
+            content,
+            attached: None,
+        });
+    }
+    let (width, height) = super::png::size(&bytes)?;
+    let shown = shown(bytes.len())?;
+    evidence["kind"] = json!("png");
+    evidence["image"] = json!(shown);
+    Ok(Inspected {
+        evidence,
+        content: json!({"image":shown,"width":width,"height":height}),
+        attached: (shown == Shown::Attached).then_some(bytes),
+    })
 }
 
 pub(crate) fn dispatch_read(
@@ -279,9 +312,17 @@ pub(crate) fn dispatch_read(
         .roots
         .get(query.root)
         .context("outside_root")
-        .and_then(|root| inspect(root, &event.files, &query, name));
-    let (mut pin, body) = match result {
-        Ok(pair) => pair,
+        .and_then(|root| {
+            inspect(root, &event.files, &query, name, |bytes| {
+                super::images::decide(tx, step.run, step.turn, &a.binding, bytes)
+            })
+        });
+    let Inspected {
+        evidence: mut pin,
+        content,
+        attached,
+    } = match result {
+        Ok(inspected) => inspected,
         Err(error) => {
             let reason = error.to_string();
             let code = if reason.len() <= 48
@@ -315,12 +356,15 @@ pub(crate) fn dispatch_read(
         "reference":pin,"generation":a.generation}),
     )?;
     pin["seq"] = json!(seq);
+    if let Some(png) = attached {
+        crate::blobs::put(tx, step.run, &png)?;
+    }
     tx.execute(
         "INSERT INTO angel_reads VALUES(?,?,?,?)",
         params![step.run, step.turn, seq, pin.to_string()],
     )?;
     Ok(Some(complete(
-        &json!({"status":"read","reference":pin,"content":body}),
+        &json!({"status":"read","reference":pin,"content":content}),
     )?))
 }
 
@@ -379,7 +423,15 @@ pub(super) fn citation(
         .roots
         .get(query.root)
         .context("outside_root")?;
-    let (mut resolved, content) = inspect(root, &event.files, &query, name)?;
+    // What the Advisor was shown is history: use the recorded decision, not a new one.
+    let recorded = |_| {
+        serde_json::from_value(reference["image"].clone()).context("advisor_citation_invalid")
+    };
+    let Inspected {
+        evidence: mut resolved,
+        content,
+        ..
+    } = inspect(root, &event.files, &query, name, recorded)?;
     resolved["seq"] = json!(read_seq);
     resolved["tool"] = json!(name);
     resolved["root"] = json!(query.root);
@@ -387,4 +439,32 @@ pub(super) fn citation(
     resolved["revision"] = json!(event.revision);
     ensure!(resolved == reference, "advisor_citation_changed");
     Ok(json!({"message":message,"reference":reference,"content":content}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::side_angel::tests::{RUN, fixture};
+
+    /// The seeded roster grants the evidence tools, so only the missing binding withholds them.
+    #[test]
+    fn a_run_without_a_binding_gets_no_evidence_tool_and_keeps_its_own() -> Result<()> {
+        let (_journal, mut db, _) = fixture(240)?;
+        let tx = db.transaction()?;
+        crate::wakes::policy::seed(&tx, RUN)?;
+        let granted = crate::agent_tools::side_tools(&tx, RUN, "advisor")?;
+        for name in NAMES {
+            ensure!(
+                granted.iter().any(|tool| tool == name),
+                "{name}: {granted:?}"
+            );
+        }
+        let mut tools = vec![question::definition()?];
+        offer(&tx, RUN, "turn", "advisor", &mut tools)?;
+        assert_eq!(
+            tools.iter().map(|tool| tool.name).collect::<Vec<_>>(),
+            [question::NAME]
+        );
+        Ok(())
+    }
 }

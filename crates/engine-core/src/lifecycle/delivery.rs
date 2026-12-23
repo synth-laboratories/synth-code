@@ -45,6 +45,8 @@ pub enum InputChange {
     Withdraw,
     NotDeliver { reason: NonDelivery },
     Quarantine { fault: UpstreamRefusal },
+    /// The provider paused before the turn could answer: the input waits for a new turn.
+    Requeue,
 }
 
 impl Input {
@@ -72,6 +74,7 @@ impl Input {
             InputChange::Quarantine { fault } => {
                 ("quarantine", Self::Quarantined { fault: *fault })
             }
+            InputChange::Requeue => ("requeue", Self::Queued),
         };
         confirm_destination(EntityKind::Input, self.phase(), action, next, Self::phase)
     }
@@ -82,6 +85,10 @@ pub enum Effect {
     Proposed,
     Approved,
     Denied,
+    /// The owner answered Later: nothing changed, and it is no denial.
+    Deferred,
+    /// A newer proposal for the same target replaced it before any decision.
+    Superseded,
     Claimed {
         lease_until: Timestamp,
     },
@@ -105,6 +112,8 @@ pub enum EffectPhase {
     Proposed,
     Approved,
     Denied,
+    Deferred,
+    Superseded,
     Claimed,
     Dispatching,
     Succeeded,
@@ -118,6 +127,8 @@ impl EffectPhase {
             Self::Proposed => "proposed",
             Self::Approved => "approved",
             Self::Denied => "denied",
+            Self::Deferred => "deferred",
+            Self::Superseded => "superseded",
             Self::Claimed => "claimed",
             Self::Dispatching => "dispatching",
             Self::Succeeded => "succeeded",
@@ -132,6 +143,8 @@ impl EffectPhase {
 pub enum EffectChange {
     Approve,
     Deny,
+    Defer,
+    Supersede,
     Claim {
         at: Timestamp,
         lease_until: Timestamp,
@@ -177,6 +190,8 @@ impl Effect {
             Self::Proposed => EffectPhase::Proposed,
             Self::Approved => EffectPhase::Approved,
             Self::Denied => EffectPhase::Denied,
+            Self::Deferred => EffectPhase::Deferred,
+            Self::Superseded => EffectPhase::Superseded,
             Self::Claimed { .. } => EffectPhase::Claimed,
             Self::Dispatching { .. } => EffectPhase::Dispatching,
             Self::Succeeded { .. } => EffectPhase::Succeeded,
@@ -191,6 +206,8 @@ impl Effect {
         let next = match change {
             EffectChange::Approve => Self::Approved,
             EffectChange::Deny => Self::Denied,
+            EffectChange::Defer => Self::Deferred,
+            EffectChange::Supersede => Self::Superseded,
             EffectChange::Claim { at, lease_until } => new_lease(*at, *lease_until)?,
             EffectChange::Reclaim { at, lease_until } => {
                 let current = self.claimed_lease(action)?;
@@ -313,6 +330,8 @@ impl EffectChange {
         match self {
             Self::Approve => "approve",
             Self::Deny => "deny",
+            Self::Defer => "defer",
+            Self::Supersede => "supersede",
             Self::Claim { .. } => "claim",
             Self::Reclaim { .. } => "reclaim",
             Self::Dispatch { .. } => "dispatch",

@@ -1,0 +1,20 @@
+{
+  "id": "index-lite",
+  "name": "Index Lite",
+  "group": "Research",
+  "version": "0.0.7",
+  "command": "/index",
+  "cli": [
+    "synth-research",
+    "index"
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "args": [
+      "index",
+      "mcp"
+    ]
+  },
+  "requires": [],
+  "network": true
+}

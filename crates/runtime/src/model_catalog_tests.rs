@@ -169,3 +169,20 @@ fn protocol_command_deserializes_model_catalog_ops() -> Result<()> {
     assert!(matches!(cmd, crate::protocol::Command::ModelSelect(_)));
     Ok(())
 }
+
+/// What a provider accepts is not what this runtime does: Sol accepts replayed reasoning, and
+/// the step loop still carries none.
+#[test]
+fn no_route_offers_interleaved_reasoning_while_the_step_loop_carries_none() {
+    let Some(sol) = crate::model_routes::model("chatgpt-subscription", "gpt-6.2-sol") else {
+        panic!("a listed route");
+    };
+    assert_eq!(sol.reasoning_replay.state, SupportState::Supported);
+    for entry in bundled_documented_entries() {
+        assert_eq!(
+            default_route_affordances(&entry).interleaved_reasoning,
+            InterleavedReasoningSupport::Unsupported,
+            "{}", entry.identity.model_id,
+        );
+    }
+}

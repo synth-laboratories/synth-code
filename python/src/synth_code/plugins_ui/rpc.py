@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Mapping
+from contextlib import nullcontext
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from synth_code_plugins._sdk.backend_process import BackendRefused
+
+from ..credential_files import one_look_at_homes
 from ..marketplace import (
     CatalogFilter,
     ListingArtifactKind,
@@ -26,12 +30,13 @@ from ..plugin_registry_types import CapabilityKind, PluginNotFoundError, Registr
 from ..plugin_runtime.permissions import PermissionEnforcer
 from ..plugin_sdk.bundle_models import PackageError, TrustDecision
 from ..plugin_sdk.contracts import Capability, ClientSurface, SdkValidationError
-from ..plugin_sdk.packaging import PackageManager
 from .controller import PluginsUIController
 from .models import PluginMutationAction, PluginSourceFilter, PluginsUiError
+from .refusals import blocker_text
 
 __all__ = (
     "PLUGINS_RPC_ACTIONS",
+    "READING_ACTIONS",
     "author_lifecycle_for_local",
     "controller_for_local",
     "dispatch_plugins_rpc",
@@ -48,6 +53,7 @@ PLUGINS_RPC_ACTIONS: frozenset[str] = frozenset({
     "plugins-activity",
     "plugins-marketplace",
     "plugins-author",
+    "plugins-request-access",
 })
 
 _E = TypeVar("_E", bound=StrEnum)
@@ -80,7 +86,11 @@ def _workspace_root_for_local(local: Any) -> Path:
 
 
 def controller_for_local(local: Any) -> PluginsUIController:
-    """Return or initialize the shared `PluginsUIController` bound to `local`."""
+    """The page state of `local`'s one plugin platform, opened on first use."""
+    from ..channels import AccessBook
+    from ..channels_core import reader_for
+    from ..plugin_platform.platform import PluginPlatform
+
     existing = getattr(local, "plugins_ui_controller", None)
     if isinstance(existing, PluginsUIController):
         return existing
@@ -93,19 +103,18 @@ def controller_for_local(local: Any) -> PluginsUIController:
         )
 
     store_root = resolve_plugins_store_root(local)
-    pkg_mgr = PackageManager(store_root) if store_root is not None else None
+    if store_root is None:
+        raise PluginsUiError("plugin_store_unavailable", "open", "no workspace or runtime state folder")
     enforcer = getattr(local, "permission_enforcer", None)
     if enforcer is None:
         enforcer = PermissionEnforcer()
         local.permission_enforcer = enforcer
-    controller = PluginsUIController(
-        _context,
-        service_registry=getattr(local, "service_registry", None),
-        permission_enforcer=enforcer,
-        package_manager=pkg_mgr,
+    platform = PluginPlatform(
+        Path(local.workspace), _context, store_root=store_root, permissions=enforcer,
+        access=AccessBook(reader_for(getattr(local, "client", None))),
     )
-    local.plugins_ui_controller = controller
-    return controller
+    local.plugins_ui_controller = platform.controller
+    return platform.controller
 
 
 def marketplace_client_for_local(local: Any) -> MarketplaceClient:
@@ -114,18 +123,14 @@ def marketplace_client_for_local(local: Any) -> MarketplaceClient:
     if isinstance(existing, MarketplaceClient):
         return existing
     project_root = _workspace_root_for_local(local)
-    explicit_store = getattr(local, "marketplace_store_root", None)
-    store_root = (
-        Path(explicit_store)
-        if isinstance(explicit_store, (str, Path))
-        else resolve_plugins_store_root(local)
-    )
+    store_root = resolve_plugins_store_root(local)
+    if store_root is None:
+        raise PluginsUiError("plugin_store_unavailable", "open", "no workspace or runtime state folder")
     user_root = getattr(local, "user_plugins_root", None)
     client = MarketplaceClient(
         project_root,
         catalog=getattr(local, "marketplace_catalog", None),
         store_root=store_root,
-        cache_dir=project_root / ".synth" / "marketplace_cache",
         enabled=bool(getattr(local, "marketplace_enabled", True)),
         offline=bool(getattr(local, "marketplace_offline", False)),
         auto_discover_bundled=True,
@@ -161,7 +166,7 @@ def _opt_enum(raw: Any, enum_cls: type[_E]) -> _E | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise ValueError("invalid_arguments")
+        raise ValueError("invalid_arguments")  # noqa: TRY004 - the RPC maps a ValueError's code to its refusal
     try:
         return enum_cls(raw)
     except ValueError as exc:
@@ -196,7 +201,7 @@ def _opt_str(raw: Any) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise ValueError("invalid_arguments")
+        raise ValueError("invalid_arguments")  # noqa: TRY004 - the RPC maps a ValueError's code to its refusal
     cleaned = raw.strip()
     return cleaned or None
 
@@ -320,7 +325,7 @@ def _dispatch_marketplace_rpc(local: Any, arguments: Mapping[str, Any]) -> dict[
         if not preview.compatibility_valid:
             blocker_reason = "; ".join(preview.compatibility_reasons) or "compatibility_failed"
         elif missing_dep is not None:
-            blocker_reason = f"dependency_missing:{missing_dep}"
+            blocker_reason = blocker_text(f"dependency_missing:{missing_dep}", preview.listing.package_id)
         return {
             "operation": "install",
             "status": "preview",
@@ -444,12 +449,21 @@ def _dispatch_author_rpc(local: Any, arguments: Mapping[str, Any]) -> dict[str, 
     }
 
 
+# They read many files and change nothing, so one look at where credentials really are holds for the whole answer.
+READING_ACTIONS = frozenset({"plugins-list", "plugins-inspect", "plugins-permissions", "plugins-activity"})
+
+
 def dispatch_plugins_rpc(local: Any, action: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and execute one companion Plugins UI RPC action."""
+    with one_look_at_homes() if action in READING_ACTIONS else nullcontext():
+        return _dispatch(local, action, arguments)
+
+
+def _dispatch(local: Any, action: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     if action not in PLUGINS_RPC_ACTIONS:
         raise ValueError("unknown_plugins_rpc_action")
     if not isinstance(arguments, Mapping):
-        raise ValueError("invalid_arguments")
+        raise ValueError("invalid_arguments")  # noqa: TRY004 - the RPC maps a ValueError's code to its refusal
 
     try:
         if action == "plugins-marketplace":
@@ -466,6 +480,11 @@ def dispatch_plugins_rpc(local: Any, action: str, arguments: Mapping[str, Any]) 
             experimental = arguments.get("experimental")
             if experimental is not None and type(experimental) is not bool:
                 raise ValueError("invalid_arguments")
+            check_access = arguments.get("access", False)
+            if type(check_access) is not bool:
+                raise ValueError("invalid_arguments")
+            if check_access:
+                controller.access.refresh()
             raw_cap = arguments.get("capability")
             cap = CapabilityKind(str(raw_cap)) if raw_cap is not None else None
             snap = controller.list_plugins(
@@ -484,6 +503,13 @@ def dispatch_plugins_rpc(local: Any, action: str, arguments: Mapping[str, Any]) 
             if role is not None and (not isinstance(role, str) or not role):
                 raise ValueError("invalid_role")
             return controller.inspect_plugin(plugin_id, role=role).to_dict()
+
+        if action == "plugins-request-access":
+            plugin_id = arguments.get("plugin_id")
+            if not isinstance(plugin_id, str) or not plugin_id or set(arguments) != {"plugin_id"}:
+                raise ValueError("invalid_arguments")
+            controller.access.request(plugin_id)
+            return controller.inspect_plugin(plugin_id).to_dict()
 
         if action == "plugins-permissions":
             plugin_id = arguments.get("plugin_id")
@@ -525,7 +551,11 @@ def dispatch_plugins_rpc(local: Any, action: str, arguments: Mapping[str, Any]) 
                 plugin_id,
                 params=params,
             )
-            return preview.to_dict()
+            # The app draws the reason as it comes: the code stays beside its words.
+            shown = preview.to_dict() | {"blocker_code": preview.blocker_reason}
+            if preview.blocked:
+                shown["blocker_reason"] = blocker_text(preview.blocker_reason, preview.plugin_id)
+            return shown
 
         if action == "plugins-commit":
             preview_id = arguments.get("preview_id")
@@ -556,7 +586,7 @@ def dispatch_plugins_rpc(local: Any, action: str, arguments: Mapping[str, Any]) 
                 source_client=source_client,
             )
             return result.to_dict()
-    except (PluginsUiError, PluginNotFoundError) as exc:
+    except (PluginsUiError, PluginNotFoundError, BackendRefused) as exc:
         raise ValueError(exc.code) from exc
     except (MarketplaceError, AuthoringError, PackageError, SdkValidationError) as exc:
         raise ValueError(exc.code.value) from exc

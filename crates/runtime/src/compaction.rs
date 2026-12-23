@@ -30,6 +30,15 @@ pub(crate) fn prepare(
     Ok(None)
 }
 
+/// The last turn (its rowid) that `role`'s recap covers, or 0. The role's own context starts after it.
+pub(crate) fn covered_through(db: &Connection, run: &str, role: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COALESCE(MAX(turn_rowid),0) FROM role_compactions WHERE run=? AND role=?",
+        params![run, role],
+        |row| row.get(0),
+    )?)
+}
+
 /// The latest compaction recap for `role`, carried into a fresh thread's context.
 pub(crate) fn recap(db: &Connection, run: &str, role: &str) -> Result<Option<String>> {
     let latest = db

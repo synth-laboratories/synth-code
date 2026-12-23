@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,8 +9,8 @@ from urllib.parse import urlsplit
 from .limits import LIMITS
 from .native import installed_runtime
 from .research_jobs import Job
+from .rex_environment import rex_environment
 from .rex_lua import RexLuaRefused, _binding_path, _jobs, _read_binding, _select_trial
-from .rex_protocol import OSC7577_TOKEN_ENV, scrub_osc7577_env
 from .rex_view import _native_job_runner
 
 # Values enter this fixed script as JSON data.
@@ -119,11 +118,7 @@ def server(client, session, block):
             "--timeout=60s",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env={
-                key: value
-                for key, value in os.environ.items()
-                if key not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
-            },
+            env=rex_environment(),
         )
         try:
             raw, _ = await asyncio.wait_for(process.communicate(), 65)
@@ -167,7 +162,7 @@ def server(client, session, block):
                 job.directory,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                env=scrub_osc7577_env() | {"REX_BLOCK": block},
+                env=rex_environment() | {"REX_BLOCK": block},
                 limit=LIMITS.rex_tunnel_url_line_bytes_max,
             )
             try:

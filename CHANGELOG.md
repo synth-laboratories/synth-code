@@ -1,6 +1,80 @@
 # Changelog
 
-**Build** `0.0.6`
+**Build** `0.0.7`
+
+## 0.0.7 (2026-12-22)
+
+This release includes security fixes. We recommend that everyone on an earlier version updates.
+
+### Before you update
+
+- Run `synth-code update`, or run the install command again. If the update stops with `install_io_failed`, or 0.0.6 does not start on your computer, use the install command. Your sessions stay.
+- The installer now checks that the release was published by our repository, and that every dependency matches a fixed checksum. It downloads Python 3.14 if your computer has no suitable Python.
+- Plugin packages that you installed with 0.0.6 are off until you approve each of them once more.
+- `synth-code mcp add` needs `--write FOLDER` for a local server that may change files in that folder.
+- If you set `SYNTH_CODE_HOME`, packages from earlier versions stay in `~/.synth-code`. Install them again to use them in the new folder.
+- Automations saved by 0.0.6 are not carried over. Ask the agent to set them up again.
+- If you built the Mac app with 0.0.6, run `synth-code desktop update` after the update.
+
+### Mac app
+
+- There is no app to download in this release. On a Mac with Apple silicon, macOS 15 or later and Apple's Command Line Tools, `synth-code desktop install` builds the app on your computer. `synth-code desktop open` starts it.
+- Agents, notebook and a split view are in one window, with one list for everything that waits for you.
+- The model picker lists the GPT models of your ChatGPT subscription beside Synth's own, with a sign-in button when you are not connected. Signing in needs the Codex CLI on the Mac.
+- If you have a ChatGPT sign-in and no Synth account, new threads start on your ChatGPT subscription, side agents included, and use its allowance. This holds in the terminal too.
+- Usage and your account stand in the window in every view.
+- The app opens in the project, view and page where you left it. A message that you had not sent is still there; it is kept on this Mac only, and not at all with history switched off.
+- The floating pill shows the Manager's answer and tells you when the agent needs you. It tells the Manager which panel you used last.
+
+### Research notebook
+
+The notebook is part of the Mac app.
+
+- Write linked pages with `[[links]]`, block references, backlinks, a daily page, formulas and search. Your notes save as you type.
+- Add to chat, or Command-L, puts the chosen words or lines of a page into the open agent session. You can also drag them onto the message box.
+- A list pasted from a browser, Word or Google Docs keeps its levels.
+- Run Python cells and compare the runs. Keep a result as evidence for a claim.
+- Check a proof with your own Lean installation. A proof counts as checked only after Lean has compiled it and its axioms are verified. A proof with `sorry` never does.
+- Write a LaTeX paper with the PDF beside the source, and jump both ways. A failed build names the file and the line. You need TeX Live or MacTeX.
+- See the [notebook guide](docs/notebook.md).
+
+### Agents
+
+- The main agent and the Advisor see each other's answers. You can send one agent's answer to another.
+- Work that failed or was stopped stays visible. An answer that arrives too late is marked as stale.
+- If an answer was lost or cut off, press Enter in the terminal, or Send again in the app, to ask again. The agent is told what the failed attempt had done.
+- Approving a plugin pack installs it, or says why it cannot start.
+- `/resume` starts paused work again, and a message sent during a pause is answered afterwards.
+- A second edit of the same file in one turn works.
+- Building a paper asks for far fewer approvals.
+- An approval card for a command or an automation offers approval only after everything it will run was on the screen.
+
+### Automations
+
+- Ask the agent for a check, a schedule, a reaction to an event, or a list of steps. You approve a card that shows when it acts and every command it may run.
+- Automations run with the app and the terminal closed, while the computer is awake. After you restart or sign out of the computer, open Synth Code in that project once; until then its automations do not run. For each schedule you choose what happens to a missed time: run once, or skip.
+
+### Panels
+
+- Tables, bars and numbers come from the agent, a Lua script or a plugin. They show the same content in the terminal, in Rex and in the Mac app. Filters, sorting and your selection survive a restart.
+
+### Models
+
+- `/model` says whether the list was just fetched, kept from earlier or built in. Each model shows its price, or why you cannot use it and which command changes that.
+
+### Linux
+
+- Synth Code runs on x86-64 with glibc 2.39 or later. We tested Ubuntu 24.04 and Fedora 45. The installer refuses older systems, such as Ubuntu 22.04 and Debian 12, before it downloads Python or Synth Code.
+- Commands run inside Bubblewrap, which you install yourself. `synth-code readiness` shows whether it works.
+- The Mac app and its notebook, with cells, proofs and papers, are for macOS only.
+
+### Known faults
+
+- The Advisor sees the conversation, not the files of your project. Paste what it should check.
+- If a provider pauses because an allowance ran out, notices about finished jobs that arrive during the pause are not repeated afterwards. Ask the agent for the state of the job.
+- `/context details` shows some internal names.
+- A notebook page cannot be deleted yet.
+- Linux: with Homebrew's Python, plugins that run in their own process may not start. Use another Python.
 
 ## 0.0.6 (2026-12-18)
 
@@ -14,7 +88,7 @@
 ### First-class Temper automations
 
 - Added the `automations` drawer alongside subagents and side agents across Desktop and TUI.
-- Supports agent-authored Temper state machines, live stream panels, cron wakes, event triggers, and DAG/job orchestration.
+- Live stream panels update on their own. State machines, schedules, event triggers and DAGs can be saved and shown, but do not run on their own in 0.0.6.
 
 ### Unified plugin architecture and packs
 

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import curses
-import logging
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -23,14 +22,20 @@ from . import (
     terminal_ux,
 )
 from .agent_panels import agent_panels
-from .client import Client, Rejected
+from .approvals import DeliveryPhase
+from .arrival import Arrival
+from .automation_view import AutomationsView
+from .client import Client
+from .command_menu import Menu, Moment
 from .commands import (
     Action,
     AgentUi,
+    AskFiles,
     Cancel,
     Dock,
     Failed,
     Feedback,
+    FillDraft,
     FollowLink,
     Layout,
     Link,
@@ -47,8 +52,10 @@ from .commands import (
     Withdraw,
     WorkflowInspection,
 )
+from .companion_card import CompanionCard
 from .composer_delivery import ComposerDelivery, DraftRevision
 from .composer_failed import FailedAction, NoFailedInput, act_on_oldest, failed_hint
+from .conversation import side_agent_name
 from .edition import (
     EditionUnavailable,
     Feature,
@@ -57,6 +64,7 @@ from .edition import (
     require_feature,
     side_agents_available,
 )
+from .fault_words import failed_line, notice
 from .history_search import history_path
 from .image_input import is_slash_command
 from .image_preview import PreviewWorker
@@ -69,37 +77,40 @@ from .input_owner import (
     InputStack,
 )
 from .job_control import JobControlRefused, refusal_record, stop_job
-from .job_tray import refuse_outlived_stop
-from .job_tray import job_rows, project_tray
-from .live_turns import LiveTurns, SteeringDraft, SteerRefused, submit, wake_after
+from .job_tray import job_rows, project_tray, refuse_outlived_stop
+from .live_turns import NOT_STOPPED, LiveTurns, SteeringDraft, SteerRefused, submit, wake_after
 from .mention_completion import WorkspacePaths, mention_choices
-from .model_picker import ModelPicker, ServiceTierPicker
 from .notify import NotifyChange
 from .operator import operator
 from .panel_request import HillclimbMonitorStrip, panel_requests, visible_monitor
 from .paste_blob import DraftBlobs, PasteBuffer, pending_draft_status, upload_blob
 from .permission_mode import PermissionMode
+from .relaunch import reload_refusal
+from .research_lite import hillclimb_on
+from .rex_cli import hooks_beside
 from .rex_panel_count import RexPanelCount
 from .run_switch import RunSwitch
+from .session_status import SessionFacts
 from .skills_job import SkillsJob
-from .terminal_automations import ControlRefusal, automation_panel_names, control_error_code, control_refusal
+from .terminal_agent_keys import addressed, agent_key, message_refused, unsent_message
+from .terminal_automation_feed import AutomationFeed
+from .terminal_automation_keys import AutomationKeys
+from .terminal_automations import automation_panel_names
+from .terminal_blocks import Blocks, PanelNames, open_row
 from .terminal_clipboard import Clipboard, TranscriptSelection
 from .terminal_footer import Footer, FooterAccounting, accounting_enabled
+from .terminal_ground import Ground, ask_ground
 from .terminal_journal import JOURNAL_ERRORS, TerminalJournal
 from .terminal_manager import ManagerComposer
-from .terminal_modes import Accounts, Permissions, UiMode
+from .terminal_modes import Permissions, UiMode
+from .terminal_panel_script import waiting
 from .terminal_surfaces import TerminalExit, TerminalSurfaces
 from .terminal_viewport import TerminalViewport
 from .turn_phase import steering_target
 from .turn_status import TurnStatusKind, turn_status
-from .type_ahead import (
-    NoTypeAhead,
-    TypeAhead,
-    TypeAheadInFlight,
-    parse_position,
-    type_ahead_rows,
-)
+from .type_ahead import NoTypeAhead, TypeAhead, TypeAheadInFlight, parse_position, type_ahead_rows
 from .ui_worker import UiWorker
+from .unanswered import UnansweredView, ask_again
 from .view import (
     InputDecoder,
     InputEventKind,
@@ -125,62 +136,45 @@ _REVISION_KEYS = {
 }
 
 
-def _approval_notice(queue, turn, status):
-    """The timed footer already identifies a single pending decision for this turn."""
-    if (
-        status.kind is TurnStatusKind.AWAITING_APPROVAL
-        and queue.deciding is None
-        and len(queue.cards) == 1
-        and queue.focused.source_turn == turn
-        and queue.focused.phase == "proposed"
-        and queue.focused.fault is None
-    ):
+_WORKING = "Working…"
+_CLEARS_DRAFT = "Ctrl+C clears the draft"
+
+
+def _asked_notice(status, draft):
+    """What the foot of the screen says of a command. `Working…` is no notice: `_command_line` places it.
+    The key that clears the DRAFT goes with the draft."""
+    return "" if status == _WORKING or (status == _CLEARS_DRAFT and not draft) else status
+
+
+def _command_line(status, working):
+    """`Working…` stands where the line of work comes, above the composer, until a turn is WORKING and says it."""
+    return _WORKING if status == _WORKING and not working else ""
+
+
+def _working_agent(live, turn):
+    """The side agent that runs TURN; "" for Core, whose work the working line shows unnamed."""
+    role = live.active[turn]["role"] if turn in live.active else "core"
+    return "" if role == "core" else side_agent_name(role)
+
+
+def _approval_notice(queue, status):
+    """The card, the footer and the talk already say what waits or was decided: no further line for it."""
+    card = queue.focused
+    if queue.deciding is not None:
         return ""
+    if card is not None:
+        if card.fault is None and card.phase == DeliveryPhase.DISPATCHING.value:
+            return ""
+        if status.kind is TurnStatusKind.AWAITING_APPROVAL and card.asks_owner:
+            return ""
     return queue.status
-
-
-def _update_automation_drawer(panels, journal, projection, previous):
-    """Invalidate painted drawer content when its rows or details change."""
-    panels.set_automations(projection)
-    # Observation time advances even when every painted value is unchanged.
-    key = projection.rows, projection.details_by_id
-    if key != previous:
-        journal.live_revision += 1
-    return key
-
-
-def _dispatch_automation_control(controller, client, automation_id: str, action, refresh) -> ControlRefusal | None:
-    if controller is None:
-        return ControlRefusal(code="store_unavailable", text="Automations store unavailable")
-    from .companion.bridge_stream import BridgeProtocolError
-
-    owner_client = client if client.viewer is None else None
-    action_name = action.value if hasattr(action, "value") else str(action)
-    try:
-        controller.perform_action(
-            automation_id,
-            action_name,
-            owner_run=owner_client.run if owner_client is not None else None,
-            owner_client=owner_client,
-        )
-    except (BridgeProtocolError, OSError, Rejected) as error:
-        # Every refused owner control leaves a trace in the terminal's diagnostics log (qjd39: a
-        # client-side refusal reached no journal and named no code). The runtime journals its own
-        # refusals as `monitor.control.refused`.
-        refusal = control_refusal(action, error)
-        logging.getLogger(__name__).warning(
-            "owner control refused: action=%s automation=%s code=%s error=%s: %s",
-            action_name, automation_id, refusal.code, type(error).__name__, error,
-        )
-        return refusal
-    refresh()
-    return None
 
 
 def terminal(
     screen, client, saved, save, workspace=None, *,
     prompt=None, development=False, after_first_paint=None,
-    trial_environ: Mapping[str, str], rex_server: str | None = None,
+    trial_environ: Mapping[str, str], rex_server: str | None = None, attached: bool = False,
+    reload_program: str | None = None,
 ):
     inp = TerminalInput(sys.stdin.fileno())
     if client.viewer is None:
@@ -192,7 +186,8 @@ def terminal(
             return _terminal(
                 screen, client, saved, save, workspace, take_panel_request, inp, prompt,
                 terminal_layout.header_version(development=development), after_first_paint,
-                trial_environ=trial_environ, rex_server=rex_server,
+                trial_environ=trial_environ, rex_server=rex_server, attached=attached, ground=ask_ground(inp),
+                reload_program=reload_program, take_draft=take_panel_request.take_draft,
             )
     finally:
         client.terminal_policy = None
@@ -203,33 +198,38 @@ def _terminal(
     screen, client, saved, save, workspace, take_panel_request, inp, prompt,
     version_label, after_first_paint=None, *, clipboard_factory=Clipboard,
     trial_environ: Mapping[str, str] = terminal_commands.NO_TRIAL_INPUTS,
-    rex_server: str | None = None,
+    rex_server: str | None = None, attached: bool = False, ground: Ground = Ground.UNKNOWN,
+    reload_program: str | None = None, take_draft: Callable[[], str | None] = lambda: None,
 ):
-    from .companion.temper_follow import follow_owner_temper
-
     wake = inp.wake
-    with (
-        client.subscribe(wake=wake, with_history=True) as subscription,
-        follow_owner_temper(client, workspace, wake=wake),
-    ):
-        return _run_terminal(
-            screen, client, saved, save, workspace, take_panel_request, inp, prompt,
-            version_label, subscription, wake, after_first_paint,
-            clipboard_factory=clipboard_factory, trial_environ=trial_environ, rex_server=rex_server,
-        )
+    research_pane = terminal_research.ResearchPane(Path(workspace) if workspace else None, read_only=client.viewer is not None)
+    try:
+        with hooks_beside(client.viewer, rex_server), client.subscribe(wake=wake, with_history=True) as subscription:
+            return _run_terminal(
+                screen, client, saved, save, workspace, take_panel_request, inp, prompt,
+                version_label, subscription, wake, after_first_paint,
+                clipboard_factory=clipboard_factory, trial_environ=trial_environ, rex_server=rex_server,
+                attached=attached, ground=ground, research_pane=research_pane, reload_program=reload_program,
+                take_draft=take_draft,
+            )
+    finally:
+        research_pane.index_ask.leave()
 
 
 def _run_terminal(
     screen, client, saved, save, workspace, take_panel_request, inp, prompt,
     version_label, subscription, wake, after_first_paint=None, *,
     clipboard_factory=Clipboard, trial_environ: Mapping[str, str], rex_server: str | None = None,
+    attached: bool = False, ground: Ground, research_pane: terminal_research.ResearchPane,
+    reload_program: str | None = None, take_draft: Callable[[], str | None],
 ):
     def submit_waking(*args, **kwargs):
         return wake_after(submit(*args, **kwargs), wake)
 
     transcript_painted = False
-    footer_accounting = FooterAccounting()
-    rex_panels = RexPanelCount() if client.viewer is None else None
+    footer_accounting, bar_panels = FooterAccounting(), PanelNames()
+    # Rex is offered on macOS only, so a missing one is no news elsewhere.
+    rex_panels = RexPanelCount() if client.viewer is None and sys.platform == "darwin" else None
     preview_worker = PreviewWorker(submit_waking)
     deliveries = ComposerDelivery(saved.get("pending_inputs", []), submit_waking)
     manager = ManagerComposer(
@@ -256,11 +256,12 @@ def _run_terminal(
     input_history = InputHistory()
     live = LiveTurns()
     steering_operation = submitted_turn = None
+    unanswered_view = UnansweredView()
     seen_rows = terminal_layout.SeenRows()  # so `↓ N new` counts only rows never shown
     commands = saved.get("commands", [])
-    overlay_command = pending_command = ""
+    overlay_command = pending_command = pending_draft = pending_operation = ""
     trace = saved.get("trace", False)
-    styles = terminal_layout.palette()
+    styles = terminal_layout.palette(reported=ground)
     decoder = InputDecoder()
     approval_grace = ApprovalGrace(time.monotonic)
     exit_confirm = ExitConfirm(time.monotonic)
@@ -271,58 +272,48 @@ def _run_terminal(
     )
     panels = agent_panels(saved.get("seen_findings", {}), client.edition)
     terminal_research.register_research_keys()
-    research_pane = terminal_research.ResearchPane(Path(workspace) if workspace else None)
     journal = TerminalJournal(client, input_history, live, panels, subscription)
-    temper_controller = None
-    temper_error_types: tuple[type[BaseException], ...] = (OSError,)
-    last_automations_key = None
-    if workspace:
-        try:
-            from .companion.temper_bridge import (
-                TemperBridgeError,
-                TemperSessionController,
-                workspace_temper_store_path,
-            )
+    def show_automations(view: AutomationsView) -> None:
+        panels.set_automations(view)
+        # The drawer draws from live state, not from a journal event.
+        journal.live_revision += 1
 
-            temper_error_types = (TemperBridgeError, OSError)
-            temper_controller = TemperSessionController(
-                store_path=workspace_temper_store_path(Path(workspace))
-            )
-        except (ImportError, OSError, ValueError):
-            temper_controller = None
-
-    def refresh_automations() -> None:
-        nonlocal last_automations_key
-        if temper_controller is None:
-            return
-        try:
-            proj = temper_controller.projection()
-        except temper_error_types as error:
-            # The drawer keeps its last rows, but a store it cannot read refuses every control:
-            # say why in the diagnostics log (qjd39).
-            logging.getLogger(__name__).warning(
-                "automations store unreadable: code=%s error=%s: %s",
-                control_error_code(error), type(error).__name__, error,
-            )
-            return
-        last_automations_key = _update_automation_drawer(panels, journal, proj, last_automations_key)
-
-    refresh_automations()
+    automations = AutomationFeed(client, submit_waking, show_automations)
+    automation_keys = AutomationKeys()
+    automations.poll()
     # The run's subagents pack switch, from the active profile the runtime journals (SYN-6299).
     def pack() -> SubagentsPack:
         return SubagentsPack.of(journal.profile)
 
     surfaces = TerminalSurfaces(
         client, wake, workspace=Path(workspace) if workspace else None, worker=ui_jobs,
-        subagents_pack=pack, rex_server=rex_server,
+        subagents_pack=pack, rex_server=rex_server, automations=automations.snapshot,
     )
+    panel_names: dict[str, str] = {}
     hillclimb_monitors = HillclimbMonitorStrip()
     viewport = TerminalViewport(journal, commands, surfaces)
     workspace_paths = WorkspacePaths(Path(workspace) if workspace else None)
 
     def composer_choices(text):
         """Slash commands for ``/…``, workspace paths for a trailing ``@…`` (SYN-6455)."""
-        return slash.completions(text, client.edition, pack()) or mention_choices(text, workspace_paths)
+        offered = slash.offered(
+            text, client.edition, pack(), Path(workspace) if workspace else None, moments=moments(),
+            authored=[record["payload"].get("summary", "") for record in commands],
+        )
+        return offered if offered.choices else Menu(tuple(mention_choices(text, workspace_paths)))
+
+    def moments():
+        """What the session is in the middle of, for the top of the slash menu."""
+        holds = {
+            Moment.APPROVAL: surfaces.approval_pending,
+            Moment.WORKING: bool(live.active),
+            Moment.FAILED: bool(deliveries.failed),
+            Moment.PAUSED: bool(journal.paused_providers) and client.viewer is None,
+            Moment.QUEUED: bool(typed_ahead),
+            Moment.SUBAGENTS: bool(panels.subagent_summary()),
+            Moment.EMPTY: not journal.timeline,
+        }
+        return {moment for moment, now in holds.items() if now}
     selection = TranscriptSelection()
     status = saved.get("view_warning", "") or ux.warning
     offset = saved.get("offset", 0)
@@ -332,12 +323,14 @@ def _run_terminal(
     selected = saved.get("event", 0)
     detail_offset = saved.get("detail_offset", 0)
     overlay = ""
-    companion_monitor = None
+    card = CompanionCard()
     last_workflow_inspection = ""
     # `/context` rows docked above the composer; the transcript stays in view (`Dock`).
     dock: Dock | None = None
+    dock_scroll = context_panel.DockScroll()
     tool_overlay = False
     saved_operation = saved.get("operation")
+    arrival = Arrival.of(attached=attached, restored=bool(saved_operation))
     operation = saved_operation or uuid4().hex
     draft_steering = SteeringDraft.restore(saved.get("draft_steering"), operation) if draft else None
     # The undelivered input last put back into the draft; while the draft still holds its
@@ -346,7 +339,8 @@ def _run_terminal(
     pending = None
     pending_feedback = None
     feedback_attempt = None
-    active_mode: UiMode = None
+    # A project's panel script waits for the person's answer. Its folder is known only with a workspace.
+    active_mode: UiMode = None if client.viewer is not None or workspace is None else waiting(Path(workspace))
     completion_draft = None
     completion_index = 0
     dismissed = False
@@ -409,15 +403,15 @@ def _run_terminal(
 
     def apply_result(result):
         """Apply a registry command's typed result to the view; returns the status row."""
-        nonlocal overlay, selected, detail_offset, trace, follow, dock
-        if isinstance(result, Dock):
-            dock = result
+        nonlocal overlay, selected, detail_offset, trace, follow, dock, dock_scroll, active_mode
+        if isinstance(result, terminal_modes.Opened):
+            active_mode, overlay, selected = terminal_modes.open_mode(result, ui_jobs), "", 0
             return ""
-        nonlocal companion_monitor
+        if isinstance(result, Dock):
+            dock, dock_scroll = result, context_panel.DockScroll()
+            return ""
         if isinstance(result, Overlay):
-            if companion_monitor is not None:
-                companion_monitor.hide()
-            companion_monitor = getattr(result, "monitor", None)
+            card.show(result)
             overlay, selected, detail_offset = result.text, 0, 0
             return ""
         if isinstance(result, StatusRow):
@@ -432,6 +426,9 @@ def _run_terminal(
             elif panels.group == group:
                 panels.open(None)
             return ""
+        if isinstance(result, AskFiles):
+            panels.open(None)
+            return research_pane.ask(result)
         if isinstance(result, SelectEvent):
             if not 1 <= result.seq <= cursor:
                 raise ValueError(f"No event {result.seq} in this run (latest is {cursor})")
@@ -449,6 +446,15 @@ def _run_terminal(
             trace, follow, overlay, selected = False, True, "", 0
             panels.open(None)
         return status
+
+    def fill_draft(filled):
+        """Put a new request in the composer, under a new authored id. Only the next Enter sends it."""
+        nonlocal draft, caret, operation, restored_input, overlay, detail_offset, status
+        draft, caret, operation = filled.text, len(filled.text), uuid4().hex
+        restored_input = None
+        overlay, detail_offset, status = filled.overlay, 0, filled.status
+        input_history.reset()
+        store_view()
 
     glyph_preview = surfaces.glyph_preview
 
@@ -537,7 +543,7 @@ def _run_terminal(
         elif retry_shown and status == retry_shown:
             status = retry_shown = ""
         failed_seen = len(deliveries.failed)
-        if (cancel_status := live.drain_cancels()) is not None:
+        if (cancel_status := live.drain_cancels(status)) is not None:
             status = cancel_status
         if (copy_status := clipboard.drain()) is not None:
             status = copy_status
@@ -559,18 +565,23 @@ def _run_terminal(
             result_overlay, status = terminal_commands.command_result(client, pending, pending_command)
             if result_overlay is not None:
                 overlay, overlay_command, detail_offset = result_overlay, pending_command, 0
+            if (unsent := unsent_message(pending_draft, pending_operation, pending, live)) is not None:
+                status = unsent.status
+                if not draft:
+                    restored_input = unsent.draft
+                    draft, operation, caret = restored_input.text, restored_input.identity, len(restored_input.text)
             pending = None
-            pending_command = ""
+            pending_command = pending_draft = pending_operation = ""
         if pending_feedback is not None and pending_feedback.done():
             feedback = require_feature(Feature.FEEDBACK)
             try:
                 receipt = pending_feedback.result()
             except feedback.FeedbackError as error:
-                status = str(error)
+                status = notice(error)
                 if not error.uncertain:
                     feedback_attempt = None
             except Exception as error:  # noqa: BLE001 -- Keep the composer usable on a worker failure.
-                status = f"Feedback failed: {error}"
+                status = failed_line("Feedback not sent", error)
             else:
                 status = f"Feedback sent · {receipt['report_id']}"
                 feedback_attempt = None
@@ -588,6 +599,9 @@ def _run_terminal(
         if take_panel_request():
             research_pane.close()
             panels.open("side")
+        if (added := take_draft()) is not None:
+            # What the person wrote stays, and the added text starts its own line.
+            fill_draft(FillDraft(f"{draft}\n{added}" if draft else added, "Added to message", overlay))
         status, journal_status = journal.update(status, steering_operation, surfaces.observe)
         previous_manager_status = manager.status
         if manager.observe_profile(journal.profile_revision) and status == previous_manager_status:
@@ -597,9 +611,10 @@ def _run_terminal(
             store_view()
             if status in (previous_manager_status, "Manager draft retained"):
                 status = manager.status
-        if share_manager and manager.sync_draft(client.state):
+        if share_manager and manager.adopt_shared(client):
             store_view()
         journal.refresh_activity(submit_waking)
+        journal.refresh_totals(submit_waking)
         if deliveries.failed:
             receipts = (journal.cursor, len(journal.timeline), tuple(deliveries.failed))
             if receipts != checked_receipts:
@@ -615,10 +630,12 @@ def _run_terminal(
         surfaces.update()
         if surfaces.approval_pending and manager.yield_to_approval():
             store_view()
-        refresh_automations()
+        automations.poll(journal.cursor, journal.automation_cursor)
+        panels.drafting = bool(draft)
+        panels.asking_turn = asked.source_turn if (asked := surfaces.approvals.focused) is not None else None
+        status = automation_keys.standing(status, panels.automations)
         if (decided := surfaces.take_decision_message()) is not None:
-            # One-off successful approvals remain available in expanded tool history.
-            status = "" if approvals.is_one_off_approval_notice(decided) else decided
+            status = "" if isinstance(decided, approvals.DecisionInTalk) else decided
             decision_receipt = approvals.DecisionReceipt(
                 status, frozenset(card.effect for card in surfaces.approvals.cards),
                 max((event.sequence for event in journal.timeline), default=0),
@@ -632,14 +649,15 @@ def _run_terminal(
             if not surfaces.approval_pending:
                 research_pane.close()
                 panels.open("side")
-        hillclimb_on = bool(
-            (isinstance(journal.profile, Mapping) and "hillclimb" in (journal.profile.get("plugins") or ()))
-            or any(getattr(m, "pack", "") == "hillclimb" for m in getattr(surfaces.host.layout, "mounts", ()))
-        )
-        research_pane.set_hillclimb_enabled(hillclimb_on)
+        research_pane.set_hillclimb_enabled(hillclimb_on(journal.profile))
         if research_pane.poll(submit_waking, time.monotonic()):
             journal.live_revision += 1
         panel_open = panels.group is not None or research_pane.is_open
+        if panel_open and width < terminal_layout.SPLIT_WIDTH and surfaces.approvals.focused is not None:
+            # An open list and a waiting card do not both fit here, and only the card waits for the person.
+            research_pane.close()
+            panels.open(None)
+            panel_open = False
         shown_draft = manager.text if manager.active else draft
         shown_caret = manager.caret if manager.active else caret
         panes = terminal_layout.geometry(
@@ -681,42 +699,41 @@ def _run_terminal(
             shown_monitor = hillclimb_monitors.update(client, cursor, surfaces.host.layout.mounts)
         view = max(1, view - bool(shown_monitor))
         current_turn = live.current(submitted_turn)
+        # 03D: a side agent answering the owner is work too; steering and Stop still act on Core.
+        side_turn = live.answering_owner() if current_turn is None else None
+        working_turn = side_turn or current_turn
         typed_ahead = type_ahead.entries(
             deliveries, live.queued_inputs, current_turn, journal.timeline,
-            live.queued_steer_targets,
+            live.queued_steer_targets, paused=journal.core_paused,
         )
         typed_rows = type_ahead_rows(typed_ahead)
         view = max(1, view - len(typed_rows))
         docked = (
-            context_panel.fit_below_transcript(dock.render(content_width), view - context_panel.TRANSCRIPT_ROWS_MIN)
+            dock_scroll.paint(dock.render(content_width), view - context_panel.TRANSCRIPT_ROWS_MIN)
             if dock is not None else []
         )
         view = max(1, view - len(docked))
-        agent_binding, side_binding = journal.model_bindings({})
+        agent_binding = journal.model_bindings({})[0]
         side_models = journal.side_model_bindings()
         if completion_draft != draft:
             completion_draft, completion_index, dismissed = draft, 0, False
-        choices = (
+        offered = (
             composer_choices(draft)
             if not dismissed
             and not manager.active
             and active_mode is None
             and not panels.focused
             and not research_pane.focused
-            else []
+            else Menu()
         )
+        choices = offered.choices
         picker, active_mode, status = terminal_modes.rows(
-            active_mode, client, profile, content_width, finish_picker, status
+            active_mode, client, profile, content_width, finish_picker, status, height=view
         )
-        focused_card = surfaces.approvals.focused
-        active_approval = (
-            focused_card.effect
-            if focused_card is not None and not (overlay or shown or choices or picker or panes.side_only)
-            else None
-        )
+        carded = surfaces.carded(covered=bool(overlay or shown or choices or picker or panes.side_only))
         offset = viewport.update(
             panes, view, offset, follow=follow, trace=trace, side_models=side_models,
-            active_approval=active_approval,
+            carded=carded,
         )
         projected, side = viewport.projected, viewport.side_rows
         if draft or manager.active or shown or panel_open or active_mode is not None or (overlay and not tool_overlay):
@@ -744,15 +761,25 @@ def _run_terminal(
         if glyph_permitted and surfaces.host.focus is None and tray_selection is None and surfaces.group_focus is None:
             mounted_side = glyph_preview.decorate(mounted_side)
             mounted_inline = glyph_preview.decorate(mounted_inline)
+        turn_works = working_turn is not None and working_turn in live.active
+        command_line = _command_line(status, turn_works)
+        unanswered = unanswered_view.current(journal.cursor, journal.timeline)
+        if (
+            not (ui_clear and follow) or current_turn is not None or draft or typed_ahead or deliveries.failed
+            or pending is not None or client.viewer is not None or trace or panel_open or dock is not None
+            or stop_candidate is not None or tray_selection is not None or surfaces.group_focus is not None
+            or side_turn is not None or manager.has_state
+        ):
+            unanswered = None  # Enter belongs to something else, or the question is asked already.
         status_free = terminal_layout.status_row_free(
             shaded="user-turn" in styles,
-            working=current_turn is not None and current_turn in live.active,
+            working=turn_works or bool(command_line) or unanswered is not None,
             recipient=manager.active or manager.has_state or not follow,
             workflow=bool(shown_monitor),
             inline=bool(mounted_inline),
         )
-        view = max(1, view - len(mounted_inline)) + terminal_layout.IDLE_STATUS_ROWS * status_free
-        panels.offset = min(panels.offset, max(0, len(side) - view))
+        view = max(1, view - len(mounted_inline)) + terminal_layout.idle_status_rows(height) * status_free
+        panels.offset = terminal_layout.side_offset(side, panels.offset, panes.capacity, detail=panels.detail)
         end_offset = max(0, len(projected) - view)
         offset = terminal_layout.follow_window(len(projected), view, offset, follow=follow).offset
         if ui_clear and agent_ui != "off":
@@ -762,13 +789,7 @@ def _run_terminal(
         tool_selection_permitted = not (
             draft or shown or overlay or panel_open or active_mode is not None or surfaces.approval_pending
         )
-        if companion_monitor is not None:
-            if overlay == companion_monitor.text:
-                overlay = companion_monitor.render(content_width, view)
-                overlay_command = ""
-            else:
-                companion_monitor.hide()
-                companion_monitor = None
+        overlay, overlay_command = card.project(overlay, overlay_command, content_width, view, keys=not draft)
         visible = viewport.visible_transcript(
             overlay=overlay, shown=shown, overlay_command=overlay_command, detail_offset=detail_offset,
             offset=offset, capacity=view, width=content_width, panel_open=panel_open,
@@ -776,7 +797,7 @@ def _run_terminal(
         )
         body, visible_groups, visible_tools = visible.rows, visible.groups, visible.tools
         detail_offset = visible.detail_offset
-        mode = "Event detail · /back" if shown else "Journal · /back" if trace else ""
+        mode = "Event detail · /back" if shown else "Journal · /back" if trace else "" if draft else card.hint
         if glyph_preview.opened:
             body = glyph_preview.rows(view, content_width)
             visible_groups, visible_tools = {}, {}
@@ -801,18 +822,20 @@ def _run_terminal(
             # compose again at the new size instead.
             continue
         read_accounting = transcript_painted and accounting_enabled(
-            client.viewer, profile, journal_status,
+            client.viewer, profile, journal.connection, journal_status,
         )
         accounting = footer_accounting.update(submit_waking, time.monotonic(), read_accounting)
         local_panels = surfaces.panel_tray(submit_waking, frame_now)
         local_panel_labels = surfaces.measurement_panel_labels(local_panels)
         # Names stay once seen: a closed and reopened panel keeps its name, not its id (qha39).
-        panels.automations.panel_names = {
-            **panels.automations.panel_names, **automation_panel_names(local_panels, local_panel_labels)}
+        panel_names |= automation_panel_names(local_panels, local_panel_labels)
+        automations.name_panels(panel_names)
         footer = Footer.project(
             profile, journal.models, live.active.get(current_turn), workspace, accounting,
             status=turn_status(
-                live, current_turn, journal.timeline,
+                live, working_turn, journal.timeline,
+                actor=_working_agent(live, working_turn), stoppable=side_turn is None,
+                work=viewport.running_words(working_turn),
                 awaiting_approval=bool(waiting_label), applying_decision=applying_decision,
                 connection=journal.connection,
                 delivery_gaps=journal.delivery_gaps,
@@ -821,7 +844,7 @@ def _run_terminal(
             ),
             now=frame_now,
             rex_panels=rex_panels.update(client, submit_waking, time.monotonic()) if rex_panels else None,
-            panel_surfaces=local_panels,
+            panel_surfaces=bar_panels.unopened(local_panels, active_mode),
             panel_labels=local_panel_labels,
             mounted_panels=len(surfaces.host.mount_ids),
             hidden_panels=len(surfaces.frame.hidden) if surfaces.frame is not None else 0,
@@ -834,22 +857,22 @@ def _run_terminal(
             model_picker=getattr(client, "model_ui_picker", None),
             rate_limits=getattr(client, "rate_limit_tracker", None),
         )
-        if research_pane.is_open:
-            research_rows = research_pane.rows(panes.side_width)
-            research_pane.offset = min(research_pane.offset, max(0, len(research_rows) - view))
-        else:
-            research_rows = ()
+        client.session_facts = SessionFacts(
+            footer.model, footer.effort, footer.accounting.settled_micros, len(jobs),
+        )
+        research_rows = research_pane.rows(panes.side_width) if research_pane.is_open else ()
+        research_pane.offset = terminal_layout.side_offset(
+            research_rows, research_pane.offset, panes.capacity, detail=research_pane.reading)
         inline_visible = terminal_layout.draw(
             screen,
             styles,
             version_label=version_label,
-            reattached=bool(saved_operation),
+            arrival=arrival,
             agent_binding=agent_binding,
             active_core_model=live.core_model_label(),
-            side_binding=side_binding,
             status=(
-                _approval_notice(surfaces.approvals, current_turn, footer.status) or journal_status
-                or (manager.status if manager.active else status)
+                _approval_notice(surfaces.approvals, footer.status) or journal_status
+                or (manager.status if manager.active else _asked_notice(status, draft))
                 or surfaces.status or str(surfaces.approvals_unavailable or "") or failed_hint(deliveries)
             ),
             draft=shown_draft,
@@ -859,13 +882,14 @@ def _run_terminal(
             panes=panes,
             side=research_rows if research_pane.is_open else (side if panels.group else mounted_side),
             side_offset=research_pane.offset if research_pane.is_open else (panels.offset if panels.group else 0),
-            roster=panels.roster_rows(panes.side_width, side_models)
-            if panes.side_start is not None and not panel_open and ui_clear else (),
+            roster=panels.roster_rows(panes.side_width)
+            if panes.side_start is not None and not (panel_open or research_pane.is_open) and ui_clear else (),
             panel_title=research_pane.title(width=panes.side_width) if research_pane.is_open else (panels.title(width=panes.side_width) if panels.group else "Views"),
             mounted_inline=mounted_inline,
 
             panel_group="research" if research_pane.is_open else panels.group,
             subagents=panels.subagent_summary(),
+            subagents_attention=panels.subagents_attention(),
             summary=(
                 "" if journal.history_at is None
                 else terminal_layout.side_footer_summary(panels.side_summary(), client.edition, pack())
@@ -874,11 +898,13 @@ def _run_terminal(
             workflow=shown_monitor,
             recipient=(
                 manager.label if manager.active
-                else seen_rows.indicator(window, journal.cursor) or ("To Core" if manager.has_state else "")
+                else seen_rows.indicator(window, journal.cursor) or command_line or ("To Core" if manager.has_state else "")
+                or (unanswered.label if unanswered is not None else "")
             ),
             tray=tray, type_ahead=typed_rows, dock=docked, footer=footer,
             status_free=status_free,
             choices=choices,
+            headings=offered.headings,
             completion_index=completion_index,
             cache=frame_cache,
             force=force_redraw,
@@ -886,8 +912,7 @@ def _run_terminal(
             visible_tools=visible_tools,
             disclosure_row=disclosure_row,
         )
-        if companion_monitor is not None:
-            companion_monitor.flush(body if not panes.side_only and not picker else ())
+        card.flush(body if not panes.side_only and not picker else ())
         glyph_preview.observe_paint([
             *(mounted_side[:panes.capacity] if panes.side_start is not None and not panels.group else ()),
             *(mounted_inline if inline_visible else ()),
@@ -907,12 +932,14 @@ def _run_terminal(
         now = time.monotonic()
         deadlines = (
             decoder.timeout_ms(now), deliveries.timeout_ms(now),
-            1000 if companion_monitor is not None else None,
+            card.refresh_ms,
             footer_accounting.wait_ms(now, read_accounting),
             rex_panels.wait_ms(now) if rex_panels else None,
             research_pane.wait_ms(now),
             1000 if tray and any(job.started_at_ns is not None for job in jobs) else None,
-            surfaces.live_timeout_ms(now),
+            surfaces.live_timeout_ms(now), automations.timeout_ms(),
+            terminal_modes.wait_ms(active_mode),
+            1000 if viewport.side_clock is not None else None,
             footer.status.next_tick_ms(footer.now),
         )
         wait_ms = min((timeout for timeout in deadlines if timeout is not None), default=None)
@@ -921,6 +948,7 @@ def _run_terminal(
         command_count = len(commands)
         paste_at_start = paste_origin
         paste_aborted = False
+        decoder.script_keys = isinstance(active_mode, Blocks)
         decoded = [(InputEventKind.RESIZE, 0)] if did_resize else []
         if inp.buf:
             decoded.extend(decode_batch(inp, decoder, time.monotonic))
@@ -982,9 +1010,11 @@ def _run_terminal(
                     continue
                 step = -3 if kind is InputEventKind.WHEEL_UP else 3
                 if panes.side_start is not None and stroke >= panes.side_start:
-                    terminal_layout.move_panel(panels, side, view, step)
+                    terminal_layout.move_panel(panels, side, panes.capacity, step)
                 elif shown or overlay:
                     detail_offset = terminal_layout.scroll(detail_offset, visible.details, view, step)
+                elif dock is not None and dock_scroll.move(step):
+                    continue
                 else:
                     offset = terminal_layout.scroll(offset, projected, view, step)
                     follow = offset >= len(projected) - view
@@ -1029,7 +1059,7 @@ def _run_terminal(
                     try:
                         status = live.request_cancel(ui_jobs, client, "", current_turn)
                     except JOURNAL_ERRORS as error:
-                        status = f"Cancel turn {current_turn} · {error}"
+                        status = failed_line(NOT_STOPPED, error)
                 elif target is InputOwner.DRAFT:
                     draft, caret = "", 0
                     input_history.reset()
@@ -1052,7 +1082,7 @@ def _run_terminal(
                 # Esc closes the innermost owner and never detaches.
                 target = input_stack().escape()
                 if target is InputOwner.DRAFT:
-                    status = "Ctrl+C clears the draft"
+                    status = _CLEARS_DRAFT
                 elif target is InputOwner.COMPOSER:
                     status = "Ctrl+D or /exit detaches"
                 else:
@@ -1081,6 +1111,8 @@ def _run_terminal(
                     draft, caret, _ = apply_composer_edit(draft, caret, stroke)
                 continue
             if kind is not InputEventKind.KEY:
+                if kind is InputEventKind.CHORD and isinstance(active_mode, Blocks):
+                    active_mode.chord(stroke)
                 continue
             # Raw control characters share the editor's ASCII shortcuts. Unicode
             # text stays a string and cannot compare equal to a curses key code.
@@ -1096,7 +1128,7 @@ def _run_terminal(
                 try:
                     manager.open(client, manager_workspace, persistent=save is not discard_view)
                 except ValueError as error:
-                    status = str(error)
+                    status = notice(error)
                 else:
                     store_view()
                 continue
@@ -1112,11 +1144,8 @@ def _run_terminal(
                 continue
             if completion_draft != draft:
                 completion_draft, completion_index, dismissed = draft, 0, False
-                choices = (
-                    composer_choices(draft)
-                    if active_mode is None and not panels.focused
-                    else []
-                )
+                offered = composer_choices(draft) if active_mode is None and not panels.focused else Menu()
+                choices = offered.choices
             if curses.KEY_F6 == key and active_mode is None:
                 if selected and pending is None and client.viewer is None and feature_available(Feature.REVIEW_WORKFLOW):
                     from .workflow_explain import native_review_overlay
@@ -1130,18 +1159,13 @@ def _run_terminal(
                 force_redraw = True
                 continue
             if key == 18:
+                if refused := reload_refusal(reload_program):
+                    status = refused
+                    continue
                 store_view()
                 return TerminalExit.RELOAD
-            if isinstance(active_mode, (ModelPicker, ServiceTierPicker)):
-                active_mode, status = terminal_modes.model_key(active_mode, key, finish_picker, status)
-                continue
-            if isinstance(active_mode, terminal_modes.Mcp):
-                active_mode, status, replacement = terminal_modes.mcp_key(active_mode, key, finish_picker, status)
-                if replacement is not None:
-                    draft, caret = replacement, len(replacement)
-                continue
-            if isinstance(active_mode, Accounts):
-                active_mode, status, replacement = terminal_modes.account_key(
+            if active_mode is not None:
+                active_mode, status, replacement = terminal_modes.mode_key(
                     active_mode, key, client, profile, profile_revision, finish_picker, status, ui_jobs
                 )
                 if replacement is not None:
@@ -1160,9 +1184,19 @@ def _run_terminal(
                 continue
             if not draft and stroke in APPROVAL_KEYS and surfaces.approvals.cards:
                 continue
+            if (
+                dock is not None and not (overlay or shown or choices or panels.focused or research_pane.focused)
+                and dock_scroll.press(key)
+            ):
+                continue
             if (tool_selection_permitted and not tray_selection
                     and surfaces.select_tool(key, visible_tools, journal=journal)):
                 detail_offset = 0
+                if (panel := surfaces.tool_follow.opened_panel()) is not None:
+                    try:
+                        status = apply_result(open_row(panel, client))
+                    except (OSError, ValueError) as error:
+                        status = notice(error)
                 continue
             if (
                 not draft and key in ("y", "n") and inline_visible and agent_prompt is not None
@@ -1242,8 +1276,11 @@ def _run_terminal(
                 try:
                     status = slash.permissions(client, profile, profile_revision, mode)
                 except (ValueError, OSError) as error:
-                    status = str(error)
+                    status = notice(error)
                 continue
+            if draft and isinstance(key, str):
+                # A letter after other text belongs to the message, whatever panel is open.
+                panels.focused = research_pane.focused = False
             if research_pane.is_open and key == 9 and not choices:
                 research_pane.focused = not research_pane.focused
                 continue
@@ -1261,30 +1298,22 @@ def _run_terminal(
             if panels.group and key == 9 and not choices:
                 panels.focused = not panels.focused
                 continue
-            if (
-                panels.focused
-                and panels.group == "automations"
-                and not choices
-                and key in ("p", "r", "R", "x", "d", curses.KEY_DC)
-            ):
-                control_error: ControlRefusal | None = None
-
-                def _on_control(automation_id: str, action) -> None:
-                    nonlocal control_error
-                    control_error = _dispatch_automation_control(
-                        temper_controller, client, automation_id, action, refresh_automations,
-                    )
-
-                outcome = panels.handle_automation_key(key, on_control=_on_control)
-                if outcome is not None and outcome.handled:
-                    journal.live_revision += 1
-                    if control_error is not None:
-                        status = control_error.text
-                    elif not outcome.allowed and outcome.refusal_reason:
-                        status = outcome.refusal_reason
-                    elif outcome.allowed and outcome.notice:
-                        status = outcome.notice
-                    continue
+            pressed = None if choices else automation_keys.press(key, panels, automations.control)
+            if pressed is not None:
+                journal.live_revision += 1
+            elif not choices:
+                pressed = agent_key(key, panels, live, ui_jobs, client, draft=draft)
+            if pressed is not None:
+                status = pressed.status
+                if pressed.act is not None:
+                    if pending is None:
+                        pending = submit_waking(pressed.act)
+                    else:
+                        status = "Another action is still running"
+                if pressed.draft is not None:
+                    draft, caret = pressed.draft, len(pressed.draft)
+                    store_view()
+                continue
             if (
                 panels.focused
                 and panels.group == "side"
@@ -1320,7 +1349,7 @@ def _run_terminal(
                 continue
             if curses.KEY_F4 == key:
                 research_pane.close()
-                refresh_automations()
+                automations.refresh()
                 panels.open(None if panels.group == "automations" else "automations")
             elif key in (2, curses.KEY_F2, curses.KEY_F3) and side_agents_available(client.edition, pack()):
                 research_pane.close()
@@ -1334,14 +1363,14 @@ def _run_terminal(
                 and key in (curses.KEY_UP, curses.KEY_DOWN)
             ):
                 step = 1 if key == curses.KEY_DOWN else -1
-                terminal_layout.move_panel(panels, side, view, step)
+                terminal_layout.move_panel(panels, side, panes.capacity, step)
             elif panels.focused and not choices and key in (10, 13):
                 panels.enter()
                 if (agent := panels.playbook_agent()) is not None:
                     try:
                         panels.load_playbook(client.playbook(agent))
                     except (OSError, ValueError) as error:
-                        status = f"Playbook {agent}: {error}"
+                        status = failed_line(f"{side_agent_name(agent)} playbook not read", error)
                 store_view()
             elif (
                 panels.focused
@@ -1356,7 +1385,7 @@ def _run_terminal(
                 and panes.side_start is not None
             ):
                 direction = 1 if key == curses.KEY_NPAGE else -1
-                terminal_layout.move_panel(panels, side, view, direction * view)
+                terminal_layout.move_panel(panels, side, panes.capacity, direction * panes.capacity)
             elif key == 4:
                 surfaces.close_cleanly()
                 return None
@@ -1366,6 +1395,13 @@ def _run_terminal(
                 status = edited.status_line
                 if edited.editor_ran:
                     surfaces.refresh_resume()
+            elif key in (10, 13) and overlay and not draft and (acted := card.enter()) is not None:
+                if isinstance(acted, FillDraft):
+                    fill_draft(acted)
+                else:
+                    status = acted.text
+            elif overlay and not draft and (acted := card.press(key, ux.suspended)) is not None:
+                status = acted.text
             elif (shown or overlay) and key in (curses.KEY_DOWN, curses.KEY_UP):
                 step = 1 if key == curses.KEY_DOWN else -1
                 detail_offset = terminal_layout.scroll(detail_offset, visible.details, view, step)
@@ -1393,6 +1429,10 @@ def _run_terminal(
                 follow = offset >= len(projected) - view
             elif apply_composer_edit(draft, caret, key)[2]:
                 draft, caret, _ = apply_composer_edit(draft, caret, key)
+            elif key in (10, 13) and not draft and unanswered is not None and pending is None:
+                submitted_turn = unanswered.operation
+                pending = submit_waking(ask_again, client, unanswered)
+                pending_command, status, unanswered = "Send again", "Sending…", None
             elif key in (10, 13) and draft.strip():
                 original_draft = paste_at_start[0] if paste_at_start is not None else prior[0]
                 if restored_input is not None:
@@ -1425,8 +1465,8 @@ def _run_terminal(
                         submitted_turn = operation
                         status = ""
                     else:
-                        command = slash.resolve(draft, client.edition, pack())
-                        result = slash.dispatch(command, client)
+                        command = slash.resolve(draft, client.edition, pack(), Path(workspace) if workspace else None)
+                        result = addressed(slash.dispatch(command, client), live)
                         if isinstance(result, Feedback):
                             if pending_feedback is not None:
                                 status = "Feedback is already sending"
@@ -1455,6 +1495,9 @@ def _run_terminal(
                             agent_ui = result.policy.value
                         if result is Action.RELOAD or isinstance(result, AgentUi):
                             draft, caret = "", 0
+                            if refused := reload_refusal(reload_program):
+                                status = refused
+                                continue
                             store_view()
                             return TerminalExit.RELOAD
                         if isinstance(result, FollowLink) and shown:
@@ -1464,7 +1507,7 @@ def _run_terminal(
                                 else journal.research_link(shown, result.link.value)
                             )
                             detail_offset = 0
-                        elif isinstance(result, (Overlay, Dock, StatusRow, View, Layout, Panel, SelectEvent, NotifyChange)):
+                        elif isinstance(result, (Overlay, Dock, StatusRow, View, Layout, Panel, SelectEvent, NotifyChange, AskFiles)):
                             status = apply_result(result)
                         elif result is Action.PICKER:
                             active_mode, status, outcome = terminal_modes.open_picker(
@@ -1501,7 +1544,7 @@ def _run_terminal(
                                     submit_waking, client,
                                 ).status
                             except (NoTypeAhead, TypeAheadInFlight) as error:
-                                status = str(error)
+                                status = notice(error)
                             store_view()
                         elif isinstance(result, Failed):
                             acted = act_on_oldest(
@@ -1518,6 +1561,9 @@ def _run_terminal(
                                 store_view()
                                 continue
                             wake()
+                        elif isinstance(result, FillDraft):
+                            fill_draft(result)
+                            continue
                         elif isinstance(result, OpenRun):
                             status = run_switch.request(ui_jobs, client, Client, result)
                         elif isinstance(result, Skills):
@@ -1543,16 +1589,17 @@ def _run_terminal(
                             if pending is None:
                                 overlay, detail_offset = answer, 0
                             else:
-                                status = "Working…"
+                                status = _WORKING
                             if submits_turn:
                                 submitted_turn = operation
                 except (OSError, ValueError, KeyError, EditionUnavailable, NoFailedInput) as error:
-                    status = pending_draft_status(error)
+                    named = draft_steering is not None and live.is_open(draft_steering.turn)
+                    status = message_refused(error, open_turn=named) or pending_draft_status(error)
                     if isinstance(error, SteerRefused):
                         commands.append(error.record(journal.cursor))  # qra27: one lasting line
                     if slash.records_failed_outcome(draft):
                         remember_command()
-                        finish_picker({"outcome": str(error)})
+                        finish_picker({"outcome": notice(error)})
                     continue
                 if not slash_command:
                     ux.record_prompt(draft)
@@ -1564,6 +1611,7 @@ def _run_terminal(
                     overlay_command = slash.echo_command(draft)
                     if pending is not old_pending:
                         pending_command = slash.public_command(draft)
+                        pending_draft, pending_operation = draft, operation
                 draft = ""
                 input_history.reset()
                 operation = uuid4().hex

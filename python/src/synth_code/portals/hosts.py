@@ -9,6 +9,7 @@ import termios
 import tty
 from contextlib import closing, contextmanager
 
+from ..terminal_output import print_text, visible_text
 from . import Refusal
 from .stream import updates
 
@@ -115,9 +116,7 @@ def terminal(portal):
             )
             print(
                 "\033[2J\033[H"
-                + "\n".join(lines[offset : offset + height])
-                + "\n"
-                + footer,
+                + visible_text("\n".join(lines[offset : offset + height]) + "\n" + footer),
                 flush=True,
             )
             if packet:
@@ -178,7 +177,7 @@ def gallery(client, query, mount):
             pins = (
                 " · pinned " + ", ".join(map(str, item["pins"])) if item["pins"] else ""
             )
-            print(
+            print_text(
                 f"{i:>3}  {item['title']}  ·  {item['name']}  ·  r{item['revision']}{pins}"
             )
         if not sys.stdin.isatty():

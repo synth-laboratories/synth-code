@@ -39,7 +39,9 @@ _LEGACY_EVENT_ALIASES: Mapping[str, str] = {
     "index.observation.recorded": "index.observation",
 }
 NATIVE_TRIGGER_SOURCES = frozenset({"input.received", "pressure.correction", "tanha.constraint", "experiment.observation", "experiment.paired_grade", "hillclimb.candidate.evaluated", "swarms.result", "index.observation", "node.closed"})
-ALLOWED_EFFECT_KINDS = frozenset({"review_mount", "promotion_verdict", "glyph_open_seeds", "advisor_note", "confirmation_proposal"})
+# One catalogue action of ``rex_teach``. A person starts it; no event does.
+REX_ACTION = "rex_action"
+ALLOWED_EFFECT_KINDS = frozenset({REX_ACTION, "review_mount", "promotion_verdict", "glyph_open_seeds", "advisor_note", "confirmation_proposal"})
 DISALLOWED_EFFECT_KINDS = frozenset({"wake", "message", "panel", "shell", "exec", "file_write", "network", "job_launch", "swarm_dispatch", "git_push"})
 _MAX_STEPS, _MAX_RUNS_CAP, _MAX_EFFECTS_CAP, _MAX_NAME_CHARS = LIMITS.approval_preview_lines, LIMITS.artifact_comparison_events_max, LIMITS.approval_preview_lines, LIMITS.hillclimb_glyph_candidate_id_chars_max
 

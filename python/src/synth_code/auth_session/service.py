@@ -12,6 +12,7 @@ from .locking import AccountGenerationStore, AuthCoalescer, ClientNotificationBu
 from .oauth_flow import decide_interaction_mode
 from .profiles import (
     AuthProfile,
+    read_chatgpt_profile_choice,
     resolve_chatgpt_auth_path,
     resolve_profile,
     write_chatgpt_profile_choice,
@@ -34,7 +35,6 @@ from .schema import (
     NotificationEvent,
     ProviderSnapshot,
     ReasonCategory,
-    RetryAction,
     RevocationState,
     SignOutRequest,
     StatusRequest,
@@ -48,9 +48,11 @@ from .snapshots import (
     failed_event,
     synth_local_snapshot,
 )
-from .synth_ops import begin_synth, ensure_synth, sign_out_synth
+from .synth_ops import begin_synth, ensure_synth, sign_out_synth, signed_out_event
 
 __all__ = ["AuthSessionPorts", "AuthSessionService"]
+
+_CONNECTED = "Connected"
 
 
 class AuthSessionService:
@@ -235,7 +237,7 @@ class AuthSessionService:
             config_root=self._config_root,
             for_login=True,
         )
-        need_login = True
+        need_login, outcome = True, _CONNECTED
         if choice is ChatGPTProfileChoice.EXTERNAL_CODEX:
             try:
                 self._ports.read_codex_auth(auth_file)
@@ -256,7 +258,10 @@ class AuthSessionService:
                     inference_grant="cancelled",
                     cancelled=True,
                 )
-            self._ports.codex_login(codex_dir=auth_file.parent)
+            # Only a terminal can answer the CLI; the app waits on a private pipe that its output would break.
+            waits = {} if request.surface is not AuthSurface.DESKTOP else {
+                "cancelled": lambda: self._coalescer.is_cancelled(attempt.attempt_id)}
+            outcome = self._ports.codex_login(codex_dir=auth_file.parent, **waits)
 
         if self._coalescer.is_cancelled(attempt.attempt_id):
             return failed_event(
@@ -272,6 +277,8 @@ class AuthSessionService:
             )
 
         try:
+            if outcome != _CONNECTED:  # An older sign-in file may still lie there; it is not this one's result.
+                raise shoal.ShoalError("codex_auth_missing")
             codex_auth = self._ports.read_codex_auth(auth_file)
         except shoal.ShoalError as error:
             reason, action = classify_error(error.code)
@@ -285,8 +292,12 @@ class AuthSessionService:
                 generation=store.read(AuthProvider.CHATGPT).account_generation,
                 reason=reason,
                 action=action,
-                detail="ChatGPT sign-in did not produce a valid session.",
+                detail=outcome if outcome != _CONNECTED else "ChatGPT sign-in did not produce a valid session.",
             )
+        if login_choice is ChatGPTProfileChoice.SYNTH_PROFILE and not profile.isolated and (
+                read_chatgpt_profile_choice(config_root=self._config_root) is ChatGPTProfileChoice.EXTERNAL_CODEX):
+            # The new sign-in is the one to use. The saved choice would go on reading the old one.
+            write_chatgpt_profile_choice(login_choice, config_root=self._config_root)
 
         committed, _, updated = store.commit_under_lock(
             AuthProvider.CHATGPT,
@@ -388,6 +399,11 @@ class AuthSessionService:
             )
         return ensure_synth(profile, store, self._coalescer, self._ports, request)
 
+    def cancel_all(self) -> None:
+        """End each sign-in that still waits: nobody is left to finish it."""
+        for attempt_id in self._coalescer.waiting():
+            self._coalescer.cancel(attempt_id)
+
     def sign_out(self, request: SignOutRequest) -> FinalAuthEvent:
         """Provider-specific logout preserving threads, unrelated providers, and external Codex."""
         profile = self._profile(request.profile)
@@ -419,21 +435,11 @@ class AuthSessionService:
                 revocation_state=remote_state,
             )
         )
-        complete = remote_state in (RevocationState.CONFIRMED, RevocationState.NOT_APPLICABLE)
-        return FinalAuthEvent(
-            operation=AuthOperation.SIGN_OUT,
-            provider=AuthProvider.CHATGPT,
-            authenticated=False,
-            inference_grant="logged_out",
-            effective_model_eligibility=[],
-            funding=FundingKind.NONE,
-            reason_category=ReasonCategory.OK if complete else ReasonCategory.NETWORK_FAILURE,
-            retry_action=RetryAction.NONE if complete else RetryAction.RETRY_SIGN_OUT,
-            ready=False,
-            account_generation=updated.account_generation,
-            local_cleaned_up=local_cleaned,
-            remote_revocation=remote_state,
-            revocation_complete=complete,
+        return signed_out_event(
+            AuthProvider.CHATGPT,
+            generation=updated.account_generation,
+            remote=remote_state,
+            kept=None if local_cleaned else "credential_still_stored",
             detail="Signed out of ChatGPT; unrelated providers and external Codex sessions preserved.",
         )
 

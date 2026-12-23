@@ -4,7 +4,7 @@ Connects SEP-3415 multi-server event streams (`synth_code.mcp_host.sep3415`,
 `synth_code.mcp_events_bridge.MultiServerEventHub`, and `McpMilestoneBridge`) directly into:
 - Bounded local Rex session hooks (`synth_code.rex_event_hooks.RexEventHookEngine`, SUB-455), and
 - Optional native floating Rex cards (`synth_code.rex_glyph_floating.GlyphFloatingPanelController`,
-  SUB-249 / SUB-448) with automatic API < 37 plain-text fallback.
+  SUB-249 / SUB-448) with a plain-text fallback on a server without floating layers.
 
 Key guarantees:
 1. **Typed, Versioned & Redacted `RexEvent` Envelopes (`synth.mcp-rex-event.v1`)**:
@@ -1263,7 +1263,7 @@ class McpEventsRexDispatcher:
     def _build_viewer_command(self, card_file: Path) -> list[str]:
         if self._panel_command_factory is not None:
             return list(self._panel_command_factory(card_file))
-        return [sys.executable, "-u", "-c", _LIVE_CARD_VIEWER_SCRIPT, str(card_file)]
+        return [sys.executable, "-P", "-u", "-c", _LIVE_CARD_VIEWER_SCRIPT, str(card_file)]
 
     def _update_floating_panel(
         self,
@@ -1322,7 +1322,7 @@ class McpEventsRexDispatcher:
             )
         _atomic_write_private_text(card_file, card_text + "\n")
 
-        # Check capability before target.resolve so API < 37 servers skip native RPCs cleanly.
+        # Check capability before target.resolve so servers without layers skip native RPCs cleanly.
         native_supported = True
         if self._panel_handle is None:
             try:
@@ -1422,7 +1422,7 @@ class McpEventsRexDispatcher:
                 fallback_mode=FallbackMode.NATIVE.value,
             )
 
-        # API < 37 plain-text fallback mode: card_file already updated cleanly.
+        # Plain-text fallback mode: card_file already updated cleanly.
         self._panel_handle = replace(
             handle,
             evidence=evidence,

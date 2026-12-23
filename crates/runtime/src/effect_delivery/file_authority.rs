@@ -56,6 +56,20 @@ enum CountArgument {
     Bytes,
 }
 
+/// What an applied create or replace answers: the revision that the next edit names as `before`.
+/// It is the digest of the bytes this effect wrote, never of what the file holds afterwards, so an
+/// edit by somebody else in between is still a conflict.
+#[derive(Serialize)]
+pub(super) struct WriteReceipt {
+    sha256: String,
+}
+
+impl WriteReceipt {
+    pub fn of(body: &str) -> Self {
+        Self { sha256: crate::file_restore::sha256_hex(body) }
+    }
+}
+
 pub(super) enum Prepared {
     Count(CountReceipt),
     Write(StagedWrite),
@@ -102,6 +116,7 @@ pub(super) struct StagedWrite {
     names: ScratchNames,
     leaf: CString,
     publication: Publication,
+    receipt: WriteReceipt,
 }
 
 enum Publication {
@@ -120,7 +135,7 @@ impl StagedWrite {
         Ok(())
     }
 
-    pub fn publish(self) -> Result<(), ApplyFailure> {
+    pub fn publish(self) -> Result<WriteReceipt, ApplyFailure> {
         let witness = self.witness().map_err(ApplyFailure::Refused)?;
         let source = same_file(&self.directory, &self.names.witness, &witness)
             .context("verify_staged_inode")
@@ -177,7 +192,8 @@ impl StagedWrite {
         self.directory
             .sync_all()
             .context("sync_published_target")
-            .map_err(ApplyFailure::InDoubt)
+            .map_err(ApplyFailure::InDoubt)?;
+        Ok(self.receipt)
     }
 }
 
@@ -204,7 +220,7 @@ pub(super) fn prepare(
         | Action::WorkspaceCompare
         | Action::EnablePack
         | Action::ScriptLaunch => anyhow::bail!("research_effect_requires_research_authority"),
-        Action::AgentProfile | Action::MonitorProbe | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
+        Action::AgentProfile | Action::MonitorProbe | Action::Automation | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
         Action::PluginRead => anyhow::bail!("plugin_effect_requires_plugin_host"),
         Action::McpCall => anyhow::bail!("mcp_effect_requires_mcp_host"), // lane:mcpbridge
         // SYN-6712: delivered by the command launcher through the retained effect root.
@@ -250,6 +266,7 @@ pub(super) fn prepare(
         names,
         leaf,
         publication,
+        receipt: WriteReceipt::of(body),
     }))
 }
 

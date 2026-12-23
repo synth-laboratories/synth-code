@@ -9,6 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from ..versioning import HOST_RELEASE
 from .contracts import (
     Capability,
     ClientSurface,
@@ -67,6 +68,7 @@ class PackageErrorCode(StrEnum):
     ALREADY_INSTALLED = "already_installed"
     ROLLBACK_UNAVAILABLE = "rollback_unavailable"
     RECOVERY_FAILED = "recovery_failed"
+    STORE_INVALID = "store_invalid"
 
 
 class PackageError(ValueError):
@@ -122,7 +124,7 @@ class PackageProvenance:
     source_uri: str
     publisher: str
     built_at: str
-    builder_version: str = "synth-plugin-sdk/0.0.6"
+    builder_version: str = f"synth-plugin-sdk/{HOST_RELEASE}"
     git_commit: str | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -347,6 +349,8 @@ class InstalledPackageRecord:
     trust_decision: TrustDecision | None
     installed_at: str
     dependency_lock: tuple[LockedDependency, ...]
+    # The project's store names an approval that does not count here. Read, never written.
+    earlier_approval: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {

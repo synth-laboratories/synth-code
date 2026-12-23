@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from synth_code_plugins._sdk.backend_process import BackendRefused
+
 from ..labels import code_label
 from ..plugin_config import ConfigLayer
 from . import plain_words
@@ -14,7 +16,7 @@ from .models import BlastRadiusPreview, PluginMutationAction, PluginSourceFilter
 
 if TYPE_CHECKING:
     from .controller import PluginsUIController
-    from .tui_view import TuiPanelMode
+    from .tui_view import PluginsTuiPanel
 
 __all__ = (
     "SlashCommandResponse",
@@ -28,12 +30,16 @@ class SlashCommandResponse:
 
     command: str
     rendered: str
-    open_panel: bool = False
+    panel: PluginsTuiPanel | None = None
     mode: Any = "list"
     plugin_id: str | None = None
     preview: BlastRadiusPreview | None = None
     payload: Mapping[str, Any] | None = None
     error_code: str | None = None
+
+    @property
+    def open_panel(self) -> bool:
+        return self.panel is not None
 
 
 def _fit(text: str, width: int) -> str:
@@ -72,8 +78,8 @@ def _resolve_pending_preview(
     controller: PluginsUIController,
     token: str | None,
 ) -> BlastRadiusPreview:
-    with controller._lock:  # noqa: SLF001 -- atomic lookup over pending previews
-        previews = [preview for preview, _args in controller._pending_previews.values()]  # noqa: SLF001
+    # Two previews of one unchanged change carry one digest; the newer stands for both.
+    previews = tuple({preview.confirmation_digest: preview for preview in controller.pending_previews()}.values())
     if not previews:
         raise PluginsUiError("preview_not_found", "commit", "no pending plugin preview to commit")
     if token is None:
@@ -107,7 +113,7 @@ def handle_plugins_slash(
     keys_inspector: Callable[[bool], Mapping[str, Any]] | None = None,
 ) -> SlashCommandResponse:
     """Handle `/plugins`, `/experimental`, and `/keys` slash commands cleanly."""
-    from .tui_view import PluginsTuiPanel, TuiPanelMode
+    from .tui_view import PluginsTuiPanel, TuiPanelMode, outcome_word
 
     try:
         parts = shlex.split(command_text.strip())
@@ -125,18 +131,30 @@ def handle_plugins_slash(
         return SlashCommandResponse(
             command="keys",
             rendered="\n".join(_fit(line, width) for line in lines),
-            open_panel=False,
             mode=TuiPanelMode.LIST,
             payload=data,
         )
 
     if head == "experimental":
+        if len(rest) == 2 and rest[0].lower() == "request":
+            try:
+                access = controller.access.request(rest[1])
+            except BackendRefused as error:
+                raise PluginsUiError(error.code, error.stage, error.cause) from error
+            return SlashCommandResponse(
+                command="experimental",
+                rendered=_fit(f"{rest[1]} · {access.state.label}", width),
+                mode=TuiPanelMode.LIST,
+                plugin_id=rest[1],
+                payload=access.wire(),
+            )
+        controller.access.refresh()
         panel = PluginsTuiPanel(controller, client_id=client_id, experimental_only=True)
         if not rest:
             return SlashCommandResponse(
                 command="experimental",
                 rendered=panel.render(width=width).text(),
-                open_panel=True,
+                panel=panel,
                 mode=TuiPanelMode.LIST,
             )
         rest = list(rest)
@@ -145,6 +163,8 @@ def handle_plugins_slash(
     if head != "plugins":
         raise PluginsUiError("unsupported_command", "slash", f"unsupported command /{head}")
 
+    if not rest or rest[0] == "list":
+        controller.access.refresh()
     panel = PluginsTuiPanel(controller, client_id=client_id)
     if not rest or rest[0] == "list":
         if len(rest) >= 2:
@@ -152,42 +172,39 @@ def handle_plugins_slash(
         return SlashCommandResponse(
             command="plugins",
             rendered=panel.render(width=width).text(),
-            open_panel=True,
+            panel=panel,
             mode=TuiPanelMode.LIST,
         )
 
     sub = rest[0].lower()
     if sub == "filter" and len(rest) >= 2:
         panel.set_source_filter(_parse_source_filter(rest[1]))
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.LIST)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.LIST)
     if sub == "search" and len(rest) >= 2:
         panel.set_search_query(" ".join(rest[1:]))
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.LIST)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.LIST)
     if sub in ("inspect", "permissions", "activity") and len(rest) >= 2:
         pid = rest[1]
         panel.controller.update_client_state(client_id, focused_plugin_id=pid)
         panel.refresh()
         panel.mode = {"inspect": TuiPanelMode.INSPECT, "permissions": TuiPanelMode.PERMISSIONS, "activity": TuiPanelMode.ACTIVITY}[sub]
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, panel.mode, plugin_id=pid)
-    if sub in ("enable", "disable", "remove") and len(rest) >= 2:
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, panel.mode, plugin_id=pid)
+    if sub in ("enable", "disable", "remove", "undo") and len(rest) >= 2:
         pid = rest[1]
         preview = controller.preview_mutation(PluginMutationAction(sub), pid)
-        panel.pending_preview = preview
-        panel.mode = TuiPanelMode.CONFIRM
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
+        panel.ask(preview, confirming=True)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
     if sub in ("install", "upgrade") and len(rest) >= 2:
         source_path = rest[1]
         preview = controller.preview_mutation(PluginMutationAction.INSTALL_LOCAL, source_path, params={"source": source_path})
-        panel.pending_preview = preview
-        panel.mode = TuiPanelMode.CONFIRM
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.CONFIRM, plugin_id=preview.plugin_id, preview=preview)
+        panel.ask(preview, confirming=True)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.CONFIRM, plugin_id=preview.plugin_id, preview=preview)
     if sub == "revoke" and len(rest) >= 2:
         pid = rest[1]
         revoke_params = _parse_kv_pairs(rest[2:]) if len(rest) >= 3 else {}
         preview = controller.preview_mutation(PluginMutationAction.REVOKE_PERMISSION, pid, params=revoke_params)
-        panel.pending_preview = preview
-        panel.mode = TuiPanelMode.CONFIRM
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
+        panel.ask(preview, confirming=True)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
     if sub in ("decline", "cancel"):
         token = rest[1] if len(rest) >= 2 else None
         preview = _resolve_pending_preview(controller, token)
@@ -196,10 +213,11 @@ def handle_plugins_slash(
         verb = plain_words.action(preview.action, installed=preview.current_revision is not None)
         summary = f"Declined {verb} {preview.plugin_id} (r{declined['revision']})"
         rendered = "\n".join([_fit(summary, width), panel.render(width=width).text()])
+        panel.status_label = summary
         return SlashCommandResponse(
             "plugins",
             rendered,
-            True,
+            panel,
             TuiPanelMode.LIST,
             plugin_id=preview.plugin_id,
             payload=declined,
@@ -210,9 +228,8 @@ def handle_plugins_slash(
         preview = controller.preview_mutation(
             PluginMutationAction.CONFIGURE, pid, params={"layer": ConfigLayer.PROJECT.value, "settings": settings}
         )
-        panel.pending_preview = preview
-        panel.mode = TuiPanelMode.CONFIRM
-        return SlashCommandResponse("plugins", panel.render(width=width).text(), True, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
+        panel.ask(preview, confirming=True)
+        return SlashCommandResponse("plugins", panel.render(width=width).text(), panel, TuiPanelMode.CONFIRM, plugin_id=pid, preview=preview)
     if sub in ("confirm", "apply"):
         if sub == "confirm" and len(rest) < 2:
             raise PluginsUiError("confirmation_digest_required", "commit", "Usage: /plugins confirm <digest>")
@@ -225,12 +242,13 @@ def handle_plugins_slash(
             source_client=client_id,
         )
         panel.refresh()
-        summary = f"Committed {code_label(result.action.value).lower()} {result.plugin_id} · {result.status} (r{result.revision})"
+        summary = f"Committed {code_label(result.action.value).lower()} {result.plugin_id} · {outcome_word(result.status)} (r{result.revision})"
         rendered = "\n".join([_fit(summary, width), panel.render(width=width).text()])
+        panel.status_label = summary
         return SlashCommandResponse(
             "plugins",
             rendered,
-            True,
+            panel,
             TuiPanelMode.LIST,
             plugin_id=result.plugin_id,
             payload=result.to_dict(),

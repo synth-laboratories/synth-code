@@ -10,6 +10,16 @@ context = "context"
 renderer = "present"
 tool = "manage"
 
+[[observers]]  # release:autoresearch
+algorithm = "autoresearch"  # release:autoresearch
+module = "synth_code_plugins.hillclimb.temper_glyph"  # release:autoresearch
+options = ["--follow", "--mode", "ar-single"]  # release:autoresearch
+
+[[observers]]  # release:autoresearch
+algorithm = "autoresearch-swarms"  # release:autoresearch
+module = "synth_code_plugins.hillclimb.temper_glyph"  # release:autoresearch
+options = ["--follow", "--mode", "ar-swarm"]  # release:autoresearch
+
 [[sources]]
 id = "hillclimb"
 dialect = "hillclimb-state"

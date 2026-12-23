@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -40,11 +40,11 @@ from ..session_client import (
 from ..structured_approvals import ApprovalCoordinator, ApprovalPreview
 from .approvals_bridge import AcpApprovalBridge
 from .extensions import SubagentProjector, SynthExtensionHandler
+from .prompt_admission import Admission, find_delivered, submit_prompt
 from .protocol import (
     ACP_PROTOCOL_VERSION,
     SYNTH_ACP_AGENT_NAME,
     SYNTH_ACP_AGENT_TITLE,
-    SYNTH_ACP_AGENT_VERSION,
     AcpErrorCode,
     AcpMethod,
     AcpProtocolError,
@@ -60,15 +60,15 @@ from .runtime import (
     ConfigOption,
     ConfigOptionValue,
     HistoryPage,
-    LocalAcpRuntime,
     NotificationEmitter,
+    agent_version,
     validate_config_option_change,
 )
 from .translation import (
     derive_operation_id,
     emit_live_frame,
     extract_prompt_text,
-    outcome_kind_to_stop_reason,
+    ignored_mcp_servers,
     phase_to_stop_reason,
     project_turn_event,
     transcript_entry_to_update,
@@ -81,10 +81,19 @@ __all__ = [
     "ConfigOption",
     "ConfigOptionValue",
     "HistoryPage",
-    "LocalAcpRuntime",
 ]
 
 MAX_REPLAY_PAGES = 10_000
+
+
+@dataclass(slots=True)
+class _ForegroundPrompt:
+    """The one prompt this connection is waiting on."""
+
+    operation: str
+    turn_id: str | None = None
+    submitted: bool = False
+    cancel_asked: bool = False
 
 
 @dataclass(slots=True)
@@ -96,9 +105,8 @@ class _AttachedSession:
     reducer: SessionStateReducer
     input_tracker: InputTracker
     turn_controller: TurnController
-    active_prompt_operation: str | None = None
-    active_prompt_turn_id: str | None = None
-    prompt_stop_event: threading.Event = field(default_factory=threading.Event)
+    prompt_stop_event: threading.Event
+    prompt: _ForegroundPrompt | None = None
     detached: bool = False
 
 
@@ -178,7 +186,7 @@ class AcpSessionBridge:
             "agentInfo": {
                 "name": SYNTH_ACP_AGENT_NAME,
                 "title": SYNTH_ACP_AGENT_TITLE,
-                "version": SYNTH_ACP_AGENT_VERSION,
+                "version": agent_version(),
             },
             "agentCapabilities": agent_caps.to_dict(),
             "authMethods": [],
@@ -219,8 +227,12 @@ class AcpSessionBridge:
         attached = self._attach_run(created.identity, allow_reopen=False)
         return {
             "sessionId": attached.session_id,
-            "configOptions": self._serialize_config_options(created.identity.run_id),
-            "_meta": {"runId": created.identity.run_id, "cwd": str(cwd)},
+            "configOptions": self._serialize_config_options(created.identity),
+            "_meta": {
+                "runId": created.identity.run_id,
+                "cwd": str(cwd),
+                "ignoredMcpServers": ignored_mcp_servers(params),
+            },
         }
 
     def load_session(
@@ -242,7 +254,7 @@ class AcpSessionBridge:
         attached = self._attach_run(discovered.identity, allow_reopen=True)
         run_id = attached.identity.run_id
 
-        initial = self._runtime.fetch_history_page(run_id, at_cursor=None, before=None)
+        initial = self._runtime.fetch_history_page(attached.identity, at_cursor=None, before=None)
         attached.reducer.apply_snapshot(initial.history, initial.state)
         anchor_cursor = attached.reducer.history_cursor
         pages_fetched = 1
@@ -254,12 +266,12 @@ class AcpSessionBridge:
                     f"Transcript replay exceeded {MAX_REPLAY_PAGES} pages without reaching origin",
                 )
             older = self._runtime.fetch_history_page(
-                run_id, at_cursor=anchor_cursor, before=attached.reducer.history_before
+                attached.identity, at_cursor=anchor_cursor, before=attached.reducer.history_before
             )
             attached.reducer.apply_older_page(older.history, older.state)
             pages_fetched += 1
 
-        tail_events = tuple(self._runtime.fetch_events_after(run_id, after=attached.reducer.cursor))
+        tail_events = tuple(self._runtime.fetch_events_after(attached.identity, after=attached.reducer.cursor))
         if tail_events:
             max_seq = max(int(ev["seq"]) for ev in tail_events)
             attached.reducer.apply_changes(
@@ -291,7 +303,7 @@ class AcpSessionBridge:
                 emit_notification(AcpMethod.SESSION_UPDATE.value, upd)
 
         return {
-            "configOptions": self._serialize_config_options(run_id),
+            "configOptions": self._serialize_config_options(attached.identity),
             "_meta": {
                 "sessionId": attached.session_id,
                 "runId": run_id,
@@ -300,6 +312,7 @@ class AcpSessionBridge:
                 "pagesFetched": pages_fetched,
                 "fullReplay": True,
                 "subagentMode": caps.subagent_mode.value,
+                "ignoredMcpServers": ignored_mcp_servers(params),
             },
         }
 
@@ -312,7 +325,7 @@ class AcpSessionBridge:
         run_id = attached.identity.run_id
 
         if self._runtime.supports_full_replay:
-            initial = self._runtime.fetch_history_page(run_id, at_cursor=None, before=None)
+            initial = self._runtime.fetch_history_page(attached.identity, at_cursor=None, before=None)
             attached.reducer.apply_snapshot(initial.history, initial.state)
             attached.reducer.mark_caught_up()
 
@@ -321,12 +334,13 @@ class AcpSessionBridge:
             None,
         )
         return {
-            "configOptions": self._serialize_config_options(run_id),
+            "configOptions": self._serialize_config_options(attached.identity),
             "_meta": {
                 "sessionId": attached.session_id,
                 "runId": run_id,
                 "cursor": attached.reducer.cursor,
                 "activeTurnId": active_core,
+                "ignoredMcpServers": ignored_mcp_servers(params),
             },
         }
 
@@ -343,29 +357,29 @@ class AcpSessionBridge:
         attached = self._require_attached(session_id)
         text = extract_prompt_text(params.get("prompt"))
         operation_id, _ = derive_operation_id(session_id, params)
-        run_id = attached.identity.run_id
+        run = attached.identity
 
-        deduplicated, tracked_turn_id, terminal_stop = self._admit_or_reconcile_prompt(
-            attached, operation_id=operation_id, text=text
-        )
-        if terminal_stop is not None:
-            return {
-                "stopReason": terminal_stop.value,
-                "_meta": {"operation": operation_id, "turnId": tracked_turn_id, "deduplicated": deduplicated},
-            }
+        admission = find_delivered(self._runtime.delivery_transport(run), operation=operation_id, text=text)
+        if admission is not None and admission.stop is not None:
+            return self._prompt_result(operation_id, admission)
 
-        with self._lock:
-            attached.active_prompt_operation = operation_id
-            attached.active_prompt_turn_id = tracked_turn_id
-            attached.prompt_stop_event.clear()
-
+        prompt = self._begin_prompt(attached, operation_id)
         stop_reason: StopReason | None = None
-        turn_id = tracked_turn_id
         try:
+            if admission is None:
+                admission = submit_prompt(attached.input_tracker, operation=operation_id, text=text)
+                if admission.stop is not None:
+                    return self._prompt_result(operation_id, admission)
+            turn_id = admission.turn_id
+            with self._lock:
+                prompt.submitted, prompt.turn_id = True, turn_id
+                cancel_asked = prompt.cancel_asked
+            if cancel_asked:
+                self._runtime.cancel_prompt(run, operation_id)
             for item in self._runtime.stream_turn(
-                run_id,
+                run,
                 operation=operation_id,
-                turn_id=tracked_turn_id,
+                turn_id=turn_id,
                 stop_event=attached.prompt_stop_event,
             ):
                 if attached.detached or self._detached_connection:
@@ -402,13 +416,20 @@ class AcpSessionBridge:
                     if isinstance(preview, ApprovalPreview):
                         self._approvals.handle_proposal(
                             session_id=attached.session_id,
-                            run_id=run_id,
+                            run=run,
                             preview=preview,
+                            decided=item.get("decided"),
                             capabilities=caps,
-                            is_detached=attached.detached or self._detached_connection,
                             emit_notification=emit_notification,
                             request_client=request_client,
                         )
+                elif item_type == "decision":
+                    self._approvals.close_card(
+                        session_id=attached.session_id,
+                        effect_id=item["effect"],
+                        approved=item["approved"],
+                        emit_notification=emit_notification,
+                    )
                 elif item_type == "inter_agent_message":
                     updates = self._require_subagents().project_inter_agent_message(
                         root_session_id=attached.session_id,
@@ -433,15 +454,11 @@ class AcpSessionBridge:
                         f"Stream ended before foreground turn reached terminal outcome for {operation_id}",
                         data={"operation": operation_id, "turnId": turn_id},
                     )
-            return {
-                "stopReason": stop_reason.value,
-                "_meta": {"operation": operation_id, "turnId": turn_id, "deduplicated": deduplicated},
-            }
+            return self._prompt_result(operation_id, replace(admission, turn_id=turn_id, stop=stop_reason))
         finally:
             with self._lock:
-                if attached.active_prompt_operation == operation_id:
-                    attached.active_prompt_operation = None
-                    attached.active_prompt_turn_id = None
+                if attached.prompt is prompt:
+                    attached.prompt = None
 
     def cancel_session(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._require_initialized()
@@ -451,28 +468,35 @@ class AcpSessionBridge:
         if projector.is_child_session(session_id):
             child = projector.require_child_cancel_allowed(session_id)
             root = self._require_attached(child.root_session_id)
-            self._runtime.cancel_node(root.identity.run_id, child.node_id)
+            self._runtime.cancel_node(root.identity, child.node_id)
             projector.mark_child_state(child.child_session_id, "cancelled")
             return {"cancelled": True, "childSessionId": child.child_session_id, "nodeId": child.node_id}
 
         attached = self._require_attached(session_id)
-        run_id = attached.identity.run_id
+        run = attached.identity
         with self._lock:
-            fg_turn_id = attached.active_prompt_turn_id or next(
-                (t.turn_id for t in attached.reducer.active_turns.values() if t.role == "core"),
-                None,
-            )
+            prompt = attached.prompt
+            if prompt is not None:
+                prompt.cancel_asked = True  # A prompt not submitted yet is cancelled as soon as it is.
+                fg_turn_id = prompt.turn_id
+            else:
+                fg_turn_id = next(
+                    (t.turn_id for t in attached.reducer.active_turns.values() if t.role == "core"), None
+                )
         self._approvals.cancel_session_pending(attached.session_id)
 
         cancelled_turns: list[str] = []
         if fg_turn_id is not None:
-            self._runtime.control_transport(run_id).cancel_turn(turn_id=fg_turn_id)
+            self._runtime.control_transport(run).cancel_turn(turn_id=fg_turn_id)
+        elif prompt is not None and prompt.submitted:
+            fg_turn_id = self._runtime.cancel_prompt(run, prompt.operation)
+        if fg_turn_id is not None:
             cancelled_turns.append(fg_turn_id)
 
         # Cancel required descendants of the foreground turn ONLY — never unrelated background monitors!
         cancelled_nodes: list[str] = []
         for child in projector.active_descendants_for_turn(attached.session_id, fg_turn_id):
-            self._runtime.cancel_node(run_id, child.node_id)
+            self._runtime.cancel_node(run, child.node_id)
             projector.mark_child_state(child.child_session_id, "cancelled")
             cancelled_nodes.append(child.node_id)
 
@@ -493,13 +517,12 @@ class AcpSessionBridge:
         session_id = self._require_session_id(params)
         self._require_subagents().assert_not_child_mutation(session_id, AcpMethod.SESSION_SET_CONFIG_OPTION)
         attached = self._require_attached(session_id)
-        run_id = attached.identity.run_id
         config_id, value = validate_config_option_change(
-            tuple(self._runtime.get_config_options(run_id)),
+            tuple(self._runtime.get_config_options(attached.identity)),
             config_id=params.get("configId"),
             value=params.get("value"),
         )
-        updated = self._runtime.set_config_option(run_id, config_id=config_id, value=value)
+        updated = self._runtime.set_config_option(attached.identity, config_id=config_id, value=value)
         serialized = [opt.to_acp_dict() for opt in updated]
         emit_notification(
             AcpMethod.SESSION_UPDATE.value,
@@ -516,14 +539,14 @@ class AcpSessionBridge:
         ext = self._require_extensions()
         ext._require_negotiated(method, session_id)
         attached = self._require_attached(session_id)
-        run_id = attached.identity.run_id
-        project_root = str(attached.identity.workspace)
+        run = attached.identity
+        project_root = str(run.workspace)
 
         if method is AcpMethod.SYNTH_ROLES_LIST:
             return ext.handle_roles_list(
                 session_id=session_id,
                 project_root=project_root,
-                list_roles_fn=lambda: self._runtime.list_roles(run_id),
+                list_roles_fn=lambda: self._runtime.list_roles(run),
             )
         if method is AcpMethod.SYNTH_ROLES_SEND:
             meta = params.get("_meta") if isinstance(params.get("_meta"), Mapping) else {}
@@ -542,7 +565,7 @@ class AcpSessionBridge:
                 session_id=session_id,
                 project_root=project_root,
                 evidence_id=params.get("evidenceId"),
-                read_evidence_fn=lambda ev_id: self._runtime.read_evidence(run_id, ev_id),
+                read_evidence_fn=lambda ev_id: self._runtime.read_evidence(run, ev_id),
             )
         raise AcpProtocolError(AcpErrorCode.METHOD_NOT_FOUND, "unknown_extension", f"Unknown method {method.value}")
 
@@ -654,8 +677,8 @@ class AcpSessionBridge:
             raise AcpProtocolError(AcpErrorCode.INTERNAL_ERROR, exc.code, exc.detail) from exc
 
         reducer = SessionStateReducer(identity.run_id)
-        tracker = InputTracker(self._runtime.delivery_transport(identity.run_id))
-        controller = TurnController(reducer, manager, self._runtime.control_transport(identity.run_id))
+        tracker = InputTracker(self._runtime.delivery_transport(identity))
+        controller = TurnController(reducer, manager, self._runtime.control_transport(identity))
         attached = _AttachedSession(
             session_id=session_id,
             identity=identity,
@@ -664,74 +687,39 @@ class AcpSessionBridge:
             reducer=reducer,
             input_tracker=tracker,
             turn_controller=controller,
+            prompt_stop_event=threading.Event(),
         )
         with self._lock:
             self._sessions[session_id] = attached
         return attached
 
-    def _serialize_config_options(self, run_id: str) -> list[dict[str, Any]]:
-        return [opt.to_acp_dict() for opt in self._runtime.get_config_options(run_id)]
+    def _serialize_config_options(self, run: RunIdentity) -> list[dict[str, Any]]:
+        return [opt.to_acp_dict() for opt in self._runtime.get_config_options(run)]
 
-    def _admit_or_reconcile_prompt(
-        self,
-        attached: _AttachedSession,
-        *,
-        operation_id: str,
-        text: str,
-    ) -> tuple[bool, str | None, StopReason | None]:
-        transport = self._runtime.delivery_transport(attached.identity.run_id)
-        existing_remote = transport.get_input(0, operation=operation_id)
-        if isinstance(existing_remote, Mapping) and existing_remote.get("status") not in (None, "not_found"):
-            remote_text = existing_remote.get("text")
-            if isinstance(remote_text, str) and remote_text != text:
-                raise AcpProtocolError(
-                    AcpErrorCode.TURN_IN_FLIGHT_CONFLICT,
-                    "operation_payload_conflict",
-                    f"Operation {operation_id} is already bound to different prompt text",
-                    data={"operation": operation_id},
-                )
-            status = str(existing_remote.get("status") or existing_remote.get("state") or "queued")
-            turn_id = existing_remote.get("turn") if isinstance(existing_remote.get("turn"), str) else None
-            if status in {"answered", "quiet", "cancelled", "withdrawn", "refused", "not_delivered", "failed"}:
-                return True, turn_id, outcome_kind_to_stop_reason(status)
-            result_info = transport.get_input_result(0, operation=operation_id)
-            if isinstance(result_info, Mapping):
-                res = result_info.get("result")
-                if isinstance(res, Mapping) and isinstance(res.get("outcome"), str):
-                    return True, turn_id, outcome_kind_to_stop_reason(res["outcome"])
-            return True, turn_id, None
-
+    def _begin_prompt(self, attached: _AttachedSession, operation: str) -> _ForegroundPrompt:
         with self._lock:
-            if attached.active_prompt_operation is not None and attached.active_prompt_operation != operation_id:
+            active = attached.prompt
+            if active is not None and active.operation != operation:
                 raise AcpProtocolError(
                     AcpErrorCode.TURN_IN_FLIGHT_CONFLICT,
                     "foreground_turn_in_flight",
-                    f"Foreground prompt {attached.active_prompt_operation} is already active on {attached.session_id}",
-                    data={"activeOperation": attached.active_prompt_operation},
+                    f"Foreground prompt {active.operation} is already active on {attached.session_id}",
+                    data={"activeOperation": active.operation},
                 )
+            attached.prompt = _ForegroundPrompt(operation)
+            attached.prompt_stop_event.clear()
+            return attached.prompt
 
-        draft = AuthoredDraft(operation=operation_id, target="core", text=text)
-        try:
-            tracked = attached.input_tracker.submit(draft)
-        except OperationConflictError as exc:
-            raise AcpProtocolError(
-                AcpErrorCode.TURN_IN_FLIGHT_CONFLICT, exc.code, exc.detail, data=dict(exc.ids)
-            ) from exc
-        except DeliveryReconciliationError as exc:
-            outcome = attached.input_tracker.lookup_input(operation_id)
-            if outcome.found:
-                tracked = outcome.record
-                return True, tracked.turn_id, (
-                    phase_to_stop_reason(tracked.phase) if tracked.phase.is_terminal else None
-                )
-            if outcome.safe_to_retry:
-                tracked = attached.input_tracker.submit(draft)
-            else:
-                raise AcpProtocolError(
-                    AcpErrorCode.DELIVERY_IN_DOUBT, exc.code, exc.detail, data=dict(exc.ids)
-                ) from exc
-
-        return False, tracked.turn_id, (phase_to_stop_reason(tracked.phase) if tracked.phase.is_terminal else None)
+    @staticmethod
+    def _prompt_result(operation: str, admission: Admission) -> dict[str, Any]:
+        return {
+            "stopReason": admission.stop.value,
+            "_meta": {
+                "operation": operation,
+                "turnId": admission.turn_id,
+                "deduplicated": admission.deduplicated,
+            },
+        }
 
     def _send_role_message(
         self,
@@ -781,7 +769,8 @@ class AcpSessionBridge:
         )
         if turn_id != current_turn_id and turn_id is not None:
             with self._lock:
-                attached.active_prompt_turn_id = turn_id
+                if attached.prompt is not None:
+                    attached.prompt.turn_id = turn_id
         if stop_reason is not None:
             return turn_id, stop_reason
         tracked = attached.input_tracker.get(operation_id)

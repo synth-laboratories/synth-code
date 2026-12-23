@@ -1,0 +1,222 @@
+{
+ "schema": "synth.model-routes.v1",
+ "providers": [
+  {
+   "id": "inkling-2-mini",
+   "default_model": "inkling-2-mini",
+   "inputs": ["text"],
+   "efforts": {
+    "state": "unknown"
+   },
+   "models": [
+    {
+     "id": "inkling-2-mini",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     }
+    },
+    {
+     "id": "ember-1.1",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     }
+    }
+   ]
+  },
+  {
+   "id": "chatgpt-subscription",
+   "default_model": "gpt-6.2-sol",
+   "inputs": ["text", "image"],
+   "efforts": {
+    "state": "supported",
+    "levels": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "default": "medium"
+   },
+   "models": [
+    {
+     "id": "gpt-6.2-sol",
+     "cache_preserving_effort_change": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 call 9: configuration_update accepted, 2035 of 2048 input tokens cached."
+     },
+     "reasoning_replay": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 calls 3 and 4: encrypted reasoning returned and replayed, 1977 of 2038 input tokens cached. The step loop carries no reasoning items."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-6.3-astra",
+     "cache_preserving_effort_change": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 call 10: configuration_update accepted, 1949 of 1965 input tokens cached."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 call 8: the function call came back with async true. The step loop has no async delivery."
+     },
+     "persistent_reasoning": {
+      "state": "unknown",
+      "evidence": "codex-route-probe-20261221 call 7: this route refused the documented request with HTTP 400 and the cause was not kept."
+     }
+    },
+    {
+     "id": "gpt-6.1-terra",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-6-luna",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-5.4",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-5.3-codex",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-5.2-codex",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    },
+    {
+     "id": "gpt-5-mini",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    }
+   ]
+  }
+ ]
+}

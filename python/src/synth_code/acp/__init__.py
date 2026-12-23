@@ -27,7 +27,6 @@ from .protocol import (
     MAX_ACP_FRAME_BYTES,
     SYNTH_ACP_AGENT_NAME,
     SYNTH_ACP_AGENT_TITLE,
-    SYNTH_ACP_AGENT_VERSION,
     AcpErrorCode,
     AcpMethod,
     AcpProtocolError,
@@ -50,7 +49,6 @@ from .protocol import (
     parse_jsonrpc_line,
 )
 from .server import (
-    DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_MAX_WORKERS,
     AcpStdioServer,
     run_acp_stdio,
@@ -62,21 +60,20 @@ from .session_bridge import (
     ConfigOption,
     ConfigOptionValue,
     HistoryPage,
-    LocalAcpRuntime,
 )
+from .workspace_runtime import WORKSPACE_EXTENSIONS, WorkspaceAcpRuntime
 
 __all__ = [
     "ACP_EXTENSION_PACKAGE_ID",
     "ACP_EXTENSION_PACKAGE_REVISION",
     "ACP_PROTOCOL_VERSION",
-    "DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_MAX_WORKERS",
     "JSONRPC_VERSION",
     "MAX_ACP_FRAME_BYTES",
     "MAX_REPLAY_PAGES",
     "SYNTH_ACP_AGENT_NAME",
     "SYNTH_ACP_AGENT_TITLE",
-    "SYNTH_ACP_AGENT_VERSION",
+    "WORKSPACE_EXTENSIONS",
     "AcpApprovalBridge",
     "AcpErrorCode",
     "AcpMethod",
@@ -97,7 +94,6 @@ __all__ = [
     "JsonRpcNotification",
     "JsonRpcRequest",
     "JsonRpcResponse",
-    "LocalAcpRuntime",
     "NegotiatedExtensions",
     "PendingPermissionRecord",
     "PermissionAuthority",
@@ -106,6 +102,7 @@ __all__ = [
     "SubagentMode",
     "SubagentProjector",
     "SynthExtensionHandler",
+    "WorkspaceAcpRuntime",
     "encode_jsonrpc_error",
     "encode_jsonrpc_notification",
     "encode_jsonrpc_request",

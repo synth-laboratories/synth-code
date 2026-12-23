@@ -24,6 +24,7 @@ use super::{Condition, SignalSource, WakeState, latest_seq, register, rearm::CAD
 use crate::journal::append_explicit;
 use crate::profile_agents::{self, AgentEntry, Cadence, ToolCatalog, store};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
+use crate::set_aside::{self, Row, RowKind};
 
 /// The journaled fact marking a run's agents as armed. Once per run.
 pub(crate) const AGENT_WAKES_ARMED: &str = "agent_wakes.armed";
@@ -60,10 +61,7 @@ pub(super) fn allows_signal(
         let registered: Registered<'_> = serde_json::from_str(payload)?;
         if matches!(source, SignalSource::GlyphSourceRegistered) {
             // Ordinary command streams carry job lifecycle, not a new dashboard or review.
-            let command = registered.source.strip_prefix(crate::command_run::STREAM_PREFIX)
-                .is_some_and(|id| id.len() == engine_core::limits::COMMAND_STREAM_PREFIX_CHARS
-                    && id.bytes().all(|c| c.is_ascii_hexdigit()));
-            if command && matches!(role, "advisor" | "visualizer") && key.starts_with(SIGNAL_KEY_PREFIX) {
+            if crate::command_run::is_job_stream(&registered.source) && matches!(role, "advisor" | "visualizer") && key.starts_with(SIGNAL_KEY_PREFIX) {
                 return Ok(false);
             }
             return Ok(registered.source != crate::research_evaluation::STREAM);
@@ -87,28 +85,37 @@ pub(super) fn allows_signal(
 pub(crate) fn start_runs(tx: &Transaction<'_>, observed_ms: i64) -> Result<Vec<String>> {
     let mut statement = tx.prepare(
         "SELECT s.run FROM run_state s WHERE s.phase=?1
-         AND EXISTS(SELECT 1 FROM profiles p WHERE p.run=s.run)
-         AND (NOT EXISTS(SELECT 1 FROM events e WHERE e.run=s.run AND e.kind=?2)
-              OR (SELECT json_extract(v.change,'$.op')='configure' AND v.version >
-                         (SELECT max(json_extract(e.payload,'$.version')) FROM events e
-                          WHERE e.run=s.run AND e.kind=?2)
-                  FROM agent_profile_versions v WHERE v.run=s.run
-                  ORDER BY v.version DESC LIMIT 1))
-         ORDER BY s.run",
+         AND EXISTS(SELECT 1 FROM profiles p WHERE p.run=s.run) ORDER BY s.run",
     )?;
     let runs = statement
-        .query_map(params![RunLifecycle::Active.phase(), AGENT_WAKES_ARMED], |r| {
-            r.get::<_, String>(0)
-        })?
+        .query_map([RunLifecycle::Active.phase()], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut armed = Vec::new();
     for run in runs {
-        if let Armed::Journaled = start(tx, &run, observed_ms)? {
+        let row = Row::new(RowKind::AgentWakes, &run, &run);
+        let armed_now = set_aside::guard(tx, row, observed_ms, || {
+            if wants_arming(tx, &run)? { start(tx, &run, observed_ms) } else { Ok(Armed::Unchanged) }
+        })?;
+        if let Some(Armed::Journaled) = armed_now {
             armed.push(run);
         }
     }
     reconcile_removed_roles(tx, observed_ms)?;
     Ok(armed)
+}
+
+/// Whether `run` was never armed, or was configured again since.
+fn wants_arming(tx: &Transaction<'_>, run: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM events e WHERE e.run=?1 AND e.kind=?2)
+              OR coalesce((SELECT json_extract(v.change,'$.op')='configure' AND v.version >
+                         (SELECT max(json_extract(e.payload,'$.version')) FROM events e
+                          WHERE e.run=?1 AND e.kind=?2)
+                  FROM agent_profile_versions v WHERE v.run=?1
+                  ORDER BY v.version DESC LIMIT 1),0)",
+        params![run, AGENT_WAKES_ARMED],
+        |row| row.get(0),
+    )?)
 }
 
 /// Settle pending wakes and open deliveries for roles removed outside a `configure` op
@@ -127,15 +134,18 @@ fn reconcile_removed_roles(tx: &Transaction<'_>, observed_ms: i64) -> Result<()>
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for run in runs {
-        let Some(active) = store::active(tx, &run)? else {
-            continue;
-        };
-        let previous = previously_armed(tx, &run)?;
-        for gone in previous.iter().filter(|old| {
-            old.enabled && !active.agents.iter().any(|agent| agent.enabled && agent.name == old.name)
-        }) {
-            super::clear_role(tx, &run, &gone.name, observed_ms)?;
-        }
+        let row = Row::new(RowKind::RemovedAgents, &run, &run);
+        set_aside::guard(tx, row, observed_ms, || clear_removed(tx, &run, observed_ms))?;
+    }
+    Ok(())
+}
+
+fn clear_removed(tx: &Transaction<'_>, run: &str, observed_ms: i64) -> Result<()> {
+    let Some(active) = store::active(tx, run)? else { return Ok(()) };
+    for gone in previously_armed(tx, run)?.iter().filter(|old| {
+        old.enabled && !active.agents.iter().any(|agent| agent.enabled && agent.name == old.name)
+    }) {
+        super::clear_role(tx, run, &gone.name, observed_ms)?;
     }
     Ok(())
 }

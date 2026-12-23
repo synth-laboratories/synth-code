@@ -12,6 +12,23 @@ from .surfaces import display_line
 
 _SOURCE_COUNT_MAX = 64
 
+# Base inline packs always loaded directly in Edition.PUBLIC, plus release-scoped
+# cloud packs whose tagged lines are stripped by export_public.py when dropped.
+_PUBLIC_INLINE_PACKS: frozenset[str] = frozenset(
+    {
+        "jobs",
+        "core",
+        "dspy",
+        "gepa-ai",
+        "tracepress",
+    }
+)
+
+
+def runs_in_process(name: str) -> bool:
+    """Whether a bundled pack draws in the caller's process in every edition."""
+    return name in _PUBLIC_INLINE_PACKS
+
 
 class PackLoadError(RuntimeError):
     """A bundled pack entry point failed to import or declared a different pack id."""
@@ -46,7 +63,7 @@ def packs(
             isolated_econ = entry.name == "econ"
             if isolated_econ or (
                 BUILD_EDITION is Edition.PUBLIC
-                and entry.name not in {"jobs", "core", "dspy", "gepa-ai", "tracepress"}
+                and entry.name not in _PUBLIC_INLINE_PACKS
             ):
                 from .backend_environment import PUBLIC_PACKS
                 from .backend_process import BackendRefused

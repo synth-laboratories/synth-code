@@ -137,7 +137,9 @@ final class ConversationCard: NSView {
     guard !raw.isEmpty, raw.count <= 1024 else { return nil }
     var path = raw
     if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme.count > 1 {
-      if scheme == "http" || scheme == "https" { return url.host?.isEmpty == false ? url : nil }
+      if scheme == "http" || scheme == "https" {
+        return url.host?.isEmpty == false && url.user == nil && url.password == nil ? url : nil
+      }
       guard scheme == "file" else { return nil }
       path = url.path
     }
@@ -188,11 +190,15 @@ final class ConversationCard: NSView {
     return rows
   }
 
-  static func replyText(_ source: String, compact: Bool, workspace: String? = nil) -> NSAttributedString {
+  /// Agent text with its Markdown and formulas drawn. `formulas` is set when SOURCE holds its marks.
+  static func replyText(_ source: String, compact: Bool, workspace: String? = nil, formulas: FormulaText? = nil,
+                        ink: NSColor = WorkspaceType.body, formulaSize: CGFloat = 14) -> NSAttributedString {
+    let read = formulas ?? FormulaReader.shared.read(source)
+    let marked = formulas == nil ? read.lines(standing: \.display).joined(separator: "\n") : source
     let result = NSMutableAttributedString()
-    let size: CGFloat = compact ? 14 : 14.5
+    let size: CGFloat = 14
     let links = workspace != nil
-    for line in displayLines(source, links: links) {
+    for line in displayLines(marked, links: links) {
       if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
       let prefix = ["### ", "## ", "# "].first { line.hasPrefix($0) }
       let heading = prefix != nil
@@ -218,12 +224,15 @@ final class ConversationCard: NSView {
       }
       let font = NSFont.systemFont(ofSize: heading ? size + 2 : size, weight: heading ? .medium : WorkspaceType.readingWeight)
       func append(_ value: String, mono: Bool, strong: Bool, link: URL? = nil) {
-        let face = mono ? NSFont.monospacedSystemFont(ofSize: size - 1.5, weight: .regular)
+        let face = mono ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
           : strong ? NSFont.systemFont(ofSize: size, weight: .semibold) : font
         var attrs: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: style]
         if !mono { attrs[.kern] = 0.1 }
         if mono { attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.055) }
-        if let link { attrs[.link] = link }
+        if let link {
+          attrs[.link] = link
+          attrs.merge(ReplyEditor.link) { $1 }
+        }
         result.append(NSAttributedString(string: value, attributes: attrs))
       }
       // Parse links and code within emphasis. A bold span cannot start another bold span.
@@ -265,11 +274,12 @@ final class ConversationCard: NSView {
       }
       inline(body[...], bold: false)
     }
+    read.drawn(result, size: formulaSize, ink: ink)
     return result.length > 0 ? result : NSAttributedString(string: source)
   }
 
   static func response(_ text: String) -> NSAttributedString {
-    let body = NSMutableAttributedString(attributedString: replyText(text, compact: true))
+    let body = NSMutableAttributedString(attributedString: replyText(text, compact: true, ink: Ink.paper))
     body.addAttribute(.foregroundColor, value: Ink.paper, range: NSRange(location: 0, length: body.length))
     return body
   }
@@ -410,8 +420,8 @@ final class ConversationCard: NSView {
   }
 
   func size(width: CGFloat) -> CGFloat {
-    title.frame = NSRect(x: 6, y: 11, width: width - 54, height: 17)
-    close.frame = NSRect(x: width - 27, y: 9, width: 24, height: 22)
+    title.frame = NSRect(x: 4, y: 11, width: width - 52, height: 17)
+    close.frame = NSRect(x: width - 30, y: 7, width: 26, height: 26)
     let inner = width - (title.isHidden ? 44 : 18)
     let area = NSSize(width: inner, height: .greatestFiniteMagnitude)
     var height: CGFloat = 30
@@ -480,7 +490,7 @@ final class SessionProposal: NSView, NSTextFieldDelegate {
     detail.frame = NSRect(x: 16, y: 34, width: 400, height: 16)
     caption.frame = NSRect(x: 16, y: 98, width: 135, height: 16)
     for field in [detail, caption] {
-      field.font = .systemFont(ofSize: 11.5, weight: .medium)
+      field.font = .systemFont(ofSize: 11, weight: .medium)
       field.textColor = Ink.muted
     }
     goal.frame = NSRect(x: 24, y: 65, width: 384, height: 18)
@@ -644,6 +654,16 @@ struct ManagerWorker: Equatable {
   }
 
   var running: Bool { state == "working" || state == "queued" }
+  var urgency: AgentState.Urgency {
+    switch state {
+    case "working", "queued": return .running
+    case "failed", "interrupted": return .stopped
+    case "answered": return .finished
+    default: return .ready
+    }
+  }
+  /// An answer, or the lack of one, stays true while the session is away.
+  var settled: Bool { state == "answered" || state == "failed" }
   var activity: String { preview != nil ? "Writing" : state == "queued" ? "Queued" : status }
   var tint: NSColor {
     if running { return Ink.mint }
@@ -735,14 +755,14 @@ private final class SessionRow: NSButton {
     let y: CGFloat = subtitle.isEmpty ? 10 : 7
     let caption = NSMutableAttributedString(
       attributedString: line(name, .systemFont(ofSize: 13, weight: .semibold), Ink.paper))
-    caption.append(line("  ·  " + ManagerModel.inkling.name, .systemFont(ofSize: 11.5), Ink.muted))
-    let state = line(status, .systemFont(ofSize: 11.5, weight: .medium), tint)
+    caption.append(line("  ·  " + ManagerModel.inkling.name, .systemFont(ofSize: 11), Ink.muted))
+    let state = line(status, .systemFont(ofSize: 11, weight: .medium), tint)
     let edge = bounds.width - ceil(state.size().width) - 12
     caption.draw(in: NSRect(x: 11, y: y, width: max(0, edge - 31), height: 17))
     Ink.fill(NSBezierPath(ovalIn: NSRect(x: edge - 10, y: y + 6, width: 5, height: 5)), tint)
     state.draw(at: NSPoint(x: edge, y: y + 1))
     if !subtitle.isEmpty {
-      line(subtitle, .systemFont(ofSize: 12.5), Ink.lavender)
+      line(subtitle, .systemFont(ofSize: 12), Ink.lavender)
         .draw(in: NSRect(x: 11, y: 27, width: max(0, bounds.width - 23), height: 17))
     }
   }
@@ -889,6 +909,9 @@ final class SessionMonitor {
   private func drawContent(reset: Bool) {
     let width: CGFloat = 348
     let detail = agents.first { $0.number == selection }
+    let answer = FormulaReader.shared.read(detail.flatMap { $0.answer ?? $0.preview } ?? "")
+    guard FormulaPictures.shared.ready(answer.formulas, for: .manager, then: { [weak self] in self?.drawContent(reset: reset) })
+    else { return }
     if detail == nil { selection = nil }
     let expanded = detail != nil
     back.isHidden = !expanded

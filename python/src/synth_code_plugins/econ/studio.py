@@ -14,6 +14,7 @@ from uuid import uuid4
 from synth_code.client import Client, Rejected
 
 from .backend.synth_econ_project import EconError, encode, private_write
+from .journal_trace import recording
 from .projection import snapshot
 from .reader_server import serve
 
@@ -65,6 +66,12 @@ def changes_for(layout, source, stale=frozenset()):
         }
         for i, (view, slot) in enumerate(zip(VIEWS, SLOTS, strict=True))
     ]
+
+
+def check_slots(client):
+    """Refuse while another panel holds one of the studio's slots."""
+    layout = client.send("ui_manage", action="observe", args={})
+    changes_for(layout, "econ", stale_studio_mounts(client, layout))
 
 
 @contextmanager
@@ -124,16 +131,10 @@ def launch(
         raise EconError("Workspace must be outside the private project")
     source = "econ-" + uuid4().hex[:12]
     with (
+        recording(project, state, run),
         Client(state, run) as client,
         tempfile.TemporaryDirectory(prefix="econ-", dir=workspace) as tmp,
     ):
-        from synth_code.plugin_commands import run as plugin_command
-
-        status = plugin_command(client, workspace, plugin_action="status", pack="econ")
-        if not status["enabled"]:
-            raise EconError("Econ is disabled. Enable the pack in this run before opening studio.")
-        layout = client.send("ui_manage", action="observe", args={})
-        changes_for(layout, source, stale_studio_mounts(client, layout))
         if native:
             from .native import interactive
 

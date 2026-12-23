@@ -1,0 +1,61 @@
+{
+  "source": "Film r6149c11: event 4 is the owner's question as journaled, and `stated` is what the Advisor's reply in event 12 says.",
+  "owner_input": {
+    "expected_turn_id": null,
+    "from": "owner",
+    "id": "83eb41d61ba5440fba205ede8fbd43ab",
+    "parts": [
+      {
+        "text": "Should we adopt the new routing policy under the rollout rules? Give me the decision, the numbers that matter and where I can check them.\n\n\n--- dashboard.csv (64 bytes) ---\npolicy,completed,requests\nreference,750,1000\ncandidate,820,1000\n\n\n--- rollout.md (499 bytes) ---\nRouting policy decision\n\nEvery week, score a policy by averaging its completion rate for ordinary requests and its completion rate for difficult requests, with equal weight on the two rates. Adopt a candidate only if this score is strictly higher than the reference score and the difficult-request rate is at least 55%. Every request belongs to exactly one segment. The dashboard summary reports all traffic. The detailed extract may arrive later. Give a recommendation only. No production changes.\n\n\n--- segments.csv (144 bytes) ---\npolicy,segment,completed,requests\ncandidate,difficult,140,200\ncandidate,ordinary,680,800\nreference,difficult,300,500\nreference,ordinary,450,500\n",
+        "type": "text"
+      }
+    ],
+    "target": "side"
+  },
+  "stated": [
+    {
+      "figure": "candidate_score",
+      "stated": "77.5%"
+    },
+    {
+      "figure": "reference_score",
+      "stated": "78.0%"
+    },
+    {
+      "figure": "score_change",
+      "stated": "-0.5 pp"
+    },
+    {
+      "figure": "candidate_all_traffic",
+      "stated": "82%"
+    }
+  ],
+  "checked": [
+    {
+      "status": "matches",
+      "figure": "candidate_score",
+      "stated": "77.5%",
+      "computed": "77.5%",
+      "computed_seq": 12
+    },
+    {
+      "status": "differs",
+      "figure": "reference_score",
+      "stated": "78.0%",
+      "computed": "75.0%",
+      "computed_seq": 12
+    },
+    {
+      "status": "differs",
+      "figure": "score_change",
+      "stated": "-0.5 pp",
+      "computed": "2.5 pp",
+      "computed_seq": 12
+    },
+    {
+      "status": "not_computed",
+      "figure": "candidate_all_traffic",
+      "stated": "82%"
+    }
+  ]
+}

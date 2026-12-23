@@ -10,6 +10,7 @@ import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from .local_page import host_allowed
 from .rex_evidence import revision_lines
 
 __all__ = ("open_canvas", "score_canvas", "trial_scores")
@@ -80,6 +81,9 @@ def open_canvas(client, source, view, revision, trial=None):
             self.do_GET()
 
         def do_GET(self):
+            if not host_allowed(self.headers.get("Host")):
+                self.send_error(403)
+                return
             if not secrets.compare_digest(self.path.encode(), path.encode()):
                 self.send_error(404)
                 return

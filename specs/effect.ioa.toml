@@ -1,6 +1,6 @@
 [automaton]
 name = "effect"
-states = ["proposed", "approved", "denied", "claimed", "dispatching", "succeeded", "refused", "in_doubt"]
+states = ["proposed", "approved", "denied", "deferred", "superseded", "claimed", "dispatching", "succeeded", "refused", "in_doubt"]
 initial = "proposed"
 allow_indefinite_states = ["proposed", "approved", "claimed", "dispatching", "in_doubt"]
 
@@ -30,6 +30,18 @@ to = "approved"
 name = "deny"
 from = ["proposed", "approved", "claimed"]
 to = "denied"
+
+# The owner answered Later. Nothing changed and nothing was refused.
+[[action]]
+name = "defer"
+from = ["proposed"]
+to = "deferred"
+
+# A newer proposal for the same target replaced it. The owner decided nothing.
+[[action]]
+name = "supersede"
+from = ["proposed"]
+to = "superseded"
 
 [[action]]
 name = "claim"

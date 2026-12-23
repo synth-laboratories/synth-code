@@ -2,7 +2,7 @@
 
 Provides a zero-external-dependency, hardened Lua 5.x subprocess sandbox modeled on
 Rex Lua (`rex.action`, `rex.on`, `rex.match`) so packs and users can write one portable
-Lua script to orchestrate dynamic popup panels across Mac Pill, Rex API 37, and TUI:
+Lua script to orchestrate dynamic popup panels across Mac Pill, Rex, and TUI:
 
 - **Typed `synth` Lua surface API:**
   - `synth.surface.register(spec)`
@@ -15,12 +15,9 @@ Lua script to orchestrate dynamic popup panels across Mac Pill, Rex API 37, and 
   - `synth.match(rule_name, pred_spec)`
   - `synth.emit(event_name, payload)` / `synth.log(level, message)`
 - **Defense-in-depth Lua sandbox (`LuaSurfaceOrchestrator`):**
-  - Pre-validates syntax via `luac -p` when available.
-  - Executes inside an isolated `lua -E` subprocess with a scrubbed environment (no API
-    keys, no `OSC7577_TOKEN`, no `LUA_INIT`/`LUA_PATH`, minimal `PATH`) and empty
-    `0o700` working directory.
-  - Strips `io`, `os` (keeping only pure `os.clock` and `os.difftime`), `package`,
-    `require`, `dofile`, `loadfile`, `load`, `debug`, `collectgarbage`, and
+  - Executes in the bundled Lua host (`lua_host`), a process without file, network,
+    process or environment access that has no `io`, `package` or full `os` library.
+  - Strips `load`, `debug`, `collectgarbage`, and
     `string.dump`; locks string and `synth` metatables; caps `string.rep` output; and
     loads user code in text-only (`"t"`) mode to block arbitrary bytecode.
   - Installs a `debug.sethook` instruction-count fuel limit (`max_instructions`, default
@@ -52,10 +49,7 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
-import subprocess
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -64,7 +58,10 @@ from pathlib import Path
 from typing import Any, Final, Literal
 from uuid import uuid4
 
+from . import lua_host
+from .block_lua_api import BLOCK_LIBRARY, ScriptCode, block_contract
 from .limits import LIMITS
+from .lua_host import LuaHost, LuaHostRefused
 from .redact import redact as _redact_core_secrets
 from .rex_event_hooks import redact_mapping as _hook_redact_mapping
 from .rex_event_hooks import redact_text as _hook_redact_text
@@ -104,6 +101,7 @@ __all__ = [
     "SurfaceOpKind",
     "compute_script_sha256",
     "load_orchestration_sources",
+    "find_lua_host",
     "redact_surface_mapping",
     "redact_surface_text",
     "verify_lua_syntax",
@@ -480,18 +478,16 @@ def _coerce_str_tuple(value: Any) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class LuaSyntaxCheckResult:
-    """Result of pre-validating Lua script syntax via `luac -p`."""
+    """Result of parsing a Lua script without running it. `available` is false when there is no Lua host."""
 
     available: bool
     ok: bool
-    luac_path: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "available": self.available,
             "ok": self.ok,
-            "luac_path": self.luac_path,
             "error": redact_surface_text(self.error)[0] if self.error else None,
         }
 
@@ -929,7 +925,9 @@ def _read_regular_script_file(path: Path, *, origin: Literal["pack", "user", "pr
                 f"{origin} Lua script path {path.name!r} must not be a symlink",
                 code="unsafe_script_path",
             ) from exc
-        raise SurfaceLuaError(f"Failed to read {origin} Lua script {path.name!r}: {exc}") from exc
+        raise SurfaceLuaError(
+            f"Failed to read {origin} Lua script {path.name!r}: {exc}", code="script_unreadable"
+        ) from exc
     with os.fdopen(fd, "rb") as stream:
         raw = stream.read(MAX_SCRIPT_BYTES + 1)
     if len(raw) > MAX_SCRIPT_BYTES:
@@ -1114,89 +1112,32 @@ def load_orchestration_sources(
     )
 
 
-# ---------------------------------------------------------------- subprocess env & luac
-
-
-def _build_scrubbed_env() -> dict[str, str]:
-    """Minimal isolated environment with zero secrets, zero API keys, and zero Lua init vars."""
-    return {
-        "PATH": "/usr/bin:/bin",
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-
-
-def _find_binary(explicit: str | None, name: str) -> str | None:
-    if explicit:
-        return explicit
-    found = shutil.which(name)
-    if found:
-        return found
-    for candidate in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+# ---------------------------------------------------------------- syntax
 
 
 def verify_lua_syntax(
     script_text: str,
     *,
     source_name: str = "<script>",
-    luac_bin: str | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> LuaSyntaxCheckResult:
-    """Pre-validate Lua script syntax via `luac -p` when `luac` is installed."""
-    if not isinstance(script_text, str):
-        raise LuaSyntaxError("Lua script must be a string")
-    encoded = script_text.encode("utf-8")
-    if encoded.startswith(b"\x1bLua") or b"\x00" in encoded:
-        raise LuaSandboxError(
-            f"Lua script {source_name!r} must be UTF-8 text (binary bytecode is forbidden)",
-            code="bytecode_forbidden",
-        )
-    resolved_luac = _find_binary(luac_bin, "luac")
-    if not resolved_luac:
-        return LuaSyntaxCheckResult(available=False, ok=True, luac_path=None, error=None)
+    """Parse a script in the Lua host without running it."""
+    script = LuaScriptSource(name=source_name, source=script_text)
+    host = find_lua_host()
+    if host is None:
+        return LuaSyntaxCheckResult(available=False, ok=True)
+    LuaSurfaceOrchestrator(host=host, timeout_seconds=timeout_seconds)._run_lua_sandbox({
+        "mode": "syntax", "max_instructions": DEFAULT_MAX_INSTRUCTIONS,
+        "scripts": [{"name": script.name, "source": script.source}],
+    })
+    return LuaSyntaxCheckResult(available=True, ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="synth-lua-chk-") as tmp_dir:
-        os.chmod(tmp_dir, 0o700)
-        safe_fname = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(source_name).name or "script.lua")
-        if not safe_fname.endswith(".lua"):
-            safe_fname = f"{safe_fname}.lua"
-        script_path = Path(tmp_dir) / safe_fname
-        fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, encoded)
-        finally:
-            os.close(fd)
-        try:
-            proc = subprocess.run(
-                [resolved_luac, "-p", str(script_path)],
-                capture_output=True,
-                text=True,
-                cwd=tmp_dir,
-                env=_build_scrubbed_env(),
-                timeout=timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise LuaTimeoutError(
-                f"luac -p timed out while checking {source_name!r}",
-                details={"source": source_name},
-            ) from exc
-        except OSError as exc:
-            raise LuaSandboxError(
-                f"Failed to invoke luac -p for {source_name!r}: {exc}",
-                details={"source": source_name},
-            ) from exc
 
-    if proc.returncode != 0:
-        err_text, _ = redact_surface_text(proc.stderr.strip() or proc.stdout.strip() or "syntax error")
-        raise LuaSyntaxError(
-            f"luac -p rejected {source_name!r}: {err_text}",
-            details={"source": source_name, "returncode": proc.returncode},
-        )
-    return LuaSyntaxCheckResult(available=True, ok=True, luac_path=resolved_luac, error=None)
+def find_lua_host() -> LuaHost | None:
+    try:
+        return lua_host.find()
+    except LuaHostRefused as refused:
+        raise LuaSandboxError(refused.detail, code=refused.code.value) from refused
 
 
 # ---------------------------------------------------------------- policy enforcement
@@ -1458,11 +1399,11 @@ _LUA_SANDBOX_HARNESS: Final[str] = r"""
 -- Synth Code hardened Lua 5.x surface orchestration sandbox harness.
 -- Host captures required primitives as locals BEFORE stripping globals from _G.
 
-local host_io_stdin = io.stdin
-local host_io_stdout = io.stdout
-local host_os_clock = os.clock
-local host_os_difftime = os.difftime
+local host_read = synth_host.read
+local host_write = synth_host.write
+local host_os_clock = synth_host.clock
 local host_debug_sethook = debug.sethook
+local host_debug_getinfo = debug.getinfo
 local host_debug_getmetatable = debug.getmetatable
 local host_load = load
 local host_pcall = pcall
@@ -1490,14 +1431,8 @@ local host_table_pack = table.pack
 local host_table_unpack = table.unpack or unpack
 
 -- Strip every privileged library from the real global table immediately.
-io = nil
-os = nil
-package = nil
-require = nil
-dofile = nil
-loadfile = nil
+synth_host = nil
 load = nil
-loadstring = nil
 debug = nil
 collectgarbage = nil
 
@@ -1742,19 +1677,10 @@ do
 end
 
 local function write_response(resp)
-  local encoded = json.encode(resp)
-  if #encoded > 2097152 then
-    encoded = json.encode({
-      ok = false,
-      error_kind = "sandbox",
-      error = "Lua sandbox response exceeded output byte limit",
-    })
-  end
-  host_io_stdout:write(encoded)
-  host_io_stdout:flush()
+  host_write(json.encode(resp))
 end
 
-local raw_input = host_io_stdin:read("*a")
+local raw_input = host_read()
 local ok_req, req = host_pcall(json.decode, raw_input or "{}")
 if not ok_req or host_type(req) ~= "table" then
   write_response({ ok = false, error_kind = "sandbox", error = "invalid harness request JSON" })
@@ -1817,7 +1743,7 @@ local safe_math = shallow_copy(host_math, nil)
 local safe_utf8 = host_utf8 and shallow_copy(host_utf8, nil) or nil
 local safe_os = {
   clock = host_os_clock,
-  difftime = host_os_difftime,
+  difftime = function(later, earlier) return later - earlier end,
 }
 
 -- Deep clone helper for capturing Lua arguments into plain tables safely.
@@ -1857,10 +1783,23 @@ if fuel_limit < 100 then fuel_limit = 100 end
 local hook_step = host_math.min(1000, host_math.max(10, host_math.floor(fuel_limit / 20)))
 local instructions_used = 0
 local fuel_exceeded = false
+local active_source = "<script>"
+local fuel_line = nil
+
+-- The line of the running script, whichever library function it called.
+local function script_line()
+  for level = 2, 24 do
+    local info = host_debug_getinfo(level, "Sl")
+    if not info then return nil end
+    if info.source == "@" .. active_source and info.currentline > 0 then return info.currentline end
+  end
+  return nil
+end
 
 local function fuel_hook()
   instructions_used = instructions_used + hook_step
   if fuel_exceeded or instructions_used >= fuel_limit then
+    fuel_line = fuel_line or script_line()
     fuel_exceeded = true
     host_error(FUEL_SENTINEL, 0)
   end
@@ -1894,7 +1833,6 @@ end
 -- State captured across script registration and event/keybind dispatch.
 local mode = req.mode or "register"
 local record_ops = (mode == "register")
-local active_source = "<script>"
 local active_hook_id = nil
 local max_ops_cap = host_tonumber(req.max_ops_cap) or 256
 
@@ -1908,8 +1846,15 @@ local hooks = {}
 local hook_callbacks = {}
 local emitted_events = {}
 local logs = {}
+local block_library = nil
+
+-- A panel script has blocks and keys. Its other calls have no effect there, so they fail with their line.
+local function blocks_only(name)
+  if mode == "blocks" then block_library.refuse_surface(name) end
+end
 
 local function push_op(op_name, surface_id, scene_name, payload)
+  blocks_only("synth.surface")
   if not record_ops then
     return
   end
@@ -2028,6 +1973,7 @@ local scene_api = host_setmetatable({}, {
       name = name_or_spec
       spec = maybe_spec or {}
     end
+    blocks_only("synth.scene")
     if host_type(name) ~= "string" or name == "" then
       host_error("synth.scene requires a non-empty scene name", 0)
     end
@@ -2078,6 +2024,7 @@ local match_helpers = {
 local match_api = host_setmetatable({}, {
   __index = match_helpers,
   __call = function(_, rule_name, pred_spec)
+    blocks_only("synth.match")
     if host_type(rule_name) ~= "string" or rule_name == "" then
       host_error("synth.match requires a non-empty rule name", 0)
     end
@@ -2113,6 +2060,7 @@ local match_api = host_setmetatable({}, {
 })
 
 local function register_on(pattern_or_spec, opts_or_fn, maybe_fn)
+  blocks_only("synth.on")
   local pattern, opts, fn
   if host_type(pattern_or_spec) == "table" then
     pattern = pattern_or_spec.event or pattern_or_spec.pattern
@@ -2186,12 +2134,13 @@ local function register_keybind(keys, action_or_fn, opts)
     callback_index = cb_index,
     mode = opts.mode and host_tostring(opts.mode) or nil,
     description = opts.description and host_tostring(opts.description) or "",
-    source = active_source,
+    source = active_source, line = script_line(),
   }
   return keys
 end
 
 local function emit_event(event_name, payload)
+  blocks_only("synth.emit")
   if not record_ops then
     return false
   end
@@ -2221,7 +2170,39 @@ local function log_message(level, msg)
   end
 end
 
+-- One handler with its own fuel. A failure stays in the handler that caused it.
+local function run_unit(fn, arg)
+  instructions_used, fuel_exceeded, fuel_line = 0, false, nil
+  local line = nil
+  local ok, err = host_xpcall(fn, function(raised) line = script_line(); return raised end, arg)
+  local failure = nil
+  if fuel_exceeded then
+    failure = { kind = "fuel_exceeded", line = fuel_line, error = "Lua handler exceeded instruction fuel limit" }
+  elseif not ok then
+    failure = { kind = "runtime", line = line, error = host_tostring(err) }
+  end
+  instructions_used, fuel_exceeded, fuel_line = 0, false, nil
+  return failure
+end
+
+local function key_callback(keys)
+  for i = #keybinds, 1, -1 do
+    local bind = keybinds[i]
+    if host_string.lower(bind.keys) == keys and bind.callback_index then
+      return keybind_callbacks[bind.callback_index]
+    end
+  end
+  return nil
+end
+
+block_library = host_load(req.block_library, "=blocks", "t", {})()({
+  type = host_type, ipairs = host_ipairs, error = host_error, tostring = host_tostring, clone = clone_plain,
+  lock = lock_readonly, line = script_line, unit = run_unit, key_callback = key_callback,
+  source = function() return active_source end,
+}, req.block_contract)
+
 local synth_api = lock_readonly({
+  block = block_library.block,
   surface = lock_readonly(surface_api, "synth.surface"),
   scene = scene_api,
   on = register_on,
@@ -2273,10 +2254,18 @@ local function run_all()
     if not chunk then
       host_error("__SYNTH_LUA_SYNTAX__:" .. host_tostring(compile_err), 0)
     end
-    chunk()
+    if mode ~= "syntax" then chunk() end
   end
 
-  if mode == "dispatch" then
+  if mode == "blocks" then
+    local result = block_library.run(req.units, req.snapshots, req.max_calls)
+    result.keys = {}
+    for i = 1, #keybinds do
+      local bind = keybinds[i]
+      result.keys[i] = { keys = bind.keys, title = bind.description, line = bind.line, runs = bind.callback_index ~= nil }
+    end
+    return result
+  elseif mode == "dispatch" then
     record_ops = true
     local selected = req.selected_hooks or {}
     local ev_obj = req.event or {}
@@ -2346,7 +2335,8 @@ local function run_all()
   end
 end
 
-local ok_run, result = host_pcall(run_all)
+local failed_line = nil
+local ok_run, result = host_xpcall(run_all, function(raised) failed_line = script_line(); return raised end)
 host_debug_sethook()
 
 if not ok_run then
@@ -2356,14 +2346,15 @@ if not ok_run then
       ok = false,
       error_kind = "fuel_exceeded",
       error = "Lua script exceeded instruction fuel limit",
+      line = fuel_line,
       instructions_used = instructions_used,
       logs = logs,
     })
-  elseif host_string.sub(err_str, 1, 19) == "__SYNTH_LUA_SYNTAX__:" then
+  elseif host_string.sub(err_str, 1, 21) == "__SYNTH_LUA_SYNTAX__:" then
     write_response({
       ok = false,
       error_kind = "syntax",
-      error = host_string.sub(err_str, 20),
+      error = host_string.sub(err_str, 22),
       instructions_used = instructions_used,
       logs = logs,
     })
@@ -2380,6 +2371,8 @@ if not ok_run then
       ok = false,
       error_kind = "runtime",
       error = err_str,
+      code = block_library.code(err_str),
+      line = failed_line,
       instructions_used = instructions_used,
       logs = logs,
     })
@@ -2400,7 +2393,7 @@ class LuaSurfaceOrchestrator:
     """Sandboxed Lua 5.x runtime for cross-host dynamic surface orchestration.
 
     Executes pack, user, and explicitly approved project Lua scripts inside an isolated
-    `lua -E` subprocess with scrubbed env, stripped globals, instruction fuel limits,
+    Lua host process with stripped globals, instruction fuel limits,
     wall-clock timeout, orchestration-only authority refusal, cooldown/coalescing,
     recursion bounds, `dry_run` preview traces, and SEP-3415 MCP event bridging.
     """
@@ -2409,14 +2402,12 @@ class LuaSurfaceOrchestrator:
         self,
         scripts: Sequence[LuaScriptSource | Path | tuple[str, str] | str] = (),
         *,
-        lua_bin: str | None = None,
-        luac_bin: str | None = None,
+        host: LuaHost | None = None,
         max_instructions: int = DEFAULT_MAX_INSTRUCTIONS,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_ops_per_event: int = DEFAULT_MAX_OPS_PER_EVENT,
         max_depth: int = DEFAULT_MAX_DEPTH,
         default_coalesce_window_ms: int = DEFAULT_COALESCE_WINDOW_MS,
-        validate_syntax: bool = True,
     ) -> None:
         if isinstance(max_instructions, bool) or not isinstance(max_instructions, int) or max_instructions < 100:
             raise SurfaceLuaError("max_instructions must be an integer >= 100", code="invalid_config")
@@ -2440,14 +2431,12 @@ class LuaSurfaceOrchestrator:
                 "default_coalesce_window_ms must be a non-negative integer", code="invalid_config"
             )
 
-        self._lua_bin = lua_bin
-        self._luac_bin = luac_bin
+        self._host = host
         self.max_instructions = max_instructions
         self.timeout_seconds = float(timeout_seconds)
         self.max_ops_per_event = max_ops_per_event
         self.max_depth = max_depth
         self.default_coalesce_window_ms = default_coalesce_window_ms
-        self.validate_syntax = bool(validate_syntax)
 
         self._scripts: list[LuaScriptSource] = []
         self._scenes: dict[str, SceneDeclaration] = {}
@@ -2511,17 +2500,15 @@ class LuaSurfaceOrchestrator:
         """Return strictly redacted dispatch traces recorded so far."""
         return tuple(trace.to_dict() for trace in self._traces)
 
-    def _resolve_lua_bin(self) -> str:
-        resolved = _find_binary(self._lua_bin, "lua")
-        if not resolved:
-            raise LuaSandboxError(
-                "Lua 5.x interpreter (`lua`) not found on host",
-                code="lua_interpreter_missing",
-            )
-        return resolved
+    def _lua_host(self) -> LuaHost:
+        host = self._host if self._host is not None else find_lua_host()
+        if host is None:
+            raise LuaSandboxError("This build has no Lua host", code="lua_interpreter_missing")
+        return host
 
     def _run_lua_sandbox(self, request_payload: Mapping[str, Any]) -> dict[str, Any]:
-        lua_bin = self._resolve_lua_bin()
+        host = self._lua_host()
+        request_payload = {**request_payload, "block_library": BLOCK_LIBRARY, "block_contract": block_contract()}
         try:
             encoded_req = json.dumps(
                 request_payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False
@@ -2538,65 +2525,21 @@ class LuaSurfaceOrchestrator:
                 code="lua_input_limit_exceeded",
             )
 
-        with tempfile.TemporaryDirectory(prefix="synth-lua-run-") as tmp_dir:
-            os.chmod(tmp_dir, 0o700)
-            harness_path = Path(tmp_dir) / "_harness.lua"
-            fd = os.open(harness_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, _LUA_SANDBOX_HARNESS.encode("utf-8"))
-            finally:
-                os.close(fd)
-
-            try:
-                proc = subprocess.run(
-                    [lua_bin, "-E", str(harness_path)],
-                    input=encoded_req_bytes,
-                    capture_output=True,
-                    text=False,
-                    cwd=tmp_dir,
-                    env=_build_scrubbed_env(),
-                    timeout=self.timeout_seconds,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
+        try:
+            answer = lua_host.run(host, _LUA_SANDBOX_HARNESS, encoded_req_bytes, seconds=self.timeout_seconds)
+        except LuaHostRefused as refused:
+            detail = redact_surface_text(refused.detail)[0]
+            if refused.code is ScriptCode.TIMEOUT:
                 raise LuaTimeoutError(
-                    f"Lua sandbox subprocess exceeded {self.timeout_seconds:g}s wall-clock timeout",
+                    detail,
                     max_instructions=self.max_instructions,
                     details={"timeout_seconds": self.timeout_seconds},
-                ) from exc
-            except OSError as exc:
-                raise LuaSandboxError(
-                    f"Failed to launch sandboxed lua subprocess: {exc}",
-                    code="lua_launch_failed",
-                ) from exc
-
-        stdout_bytes = proc.stdout or b""
-        stderr_bytes = proc.stderr or b""
-        if len(stdout_bytes) > _MAX_OUTPUT_BYTES:
-            raise LuaSandboxError(
-                "Lua sandbox response exceeded output byte limit",
-                code="lua_output_limit_exceeded",
-            )
-
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-
-        if proc.returncode != 0 and not stdout_text.strip():
-            stderr_clean, _ = redact_surface_text(stderr_text.strip() or f"exit code {proc.returncode}")
-            raise LuaSandboxError(
-                f"Sandboxed lua process terminated abnormally: {stderr_clean}",
-                code="lua_process_failed",
-                details={"returncode": proc.returncode},
-            )
-
+                ) from refused
+            raise LuaSandboxError(detail, code=refused.code.value) from refused
         try:
-            response = json.loads(stdout_text)
-        except json.JSONDecodeError as exc:
-            stderr_clean, _ = redact_surface_text(stderr_text.strip())
-            raise LuaSandboxError(
-                f"Invalid JSON from Lua sandbox harness: {stderr_clean or exc}",
-                code="lua_protocol_error",
-            ) from exc
+            response = json.loads(answer)
+        except ValueError as exc:
+            raise LuaSandboxError(f"Invalid JSON from Lua sandbox harness: {exc}", code="lua_protocol_error") from exc
 
         if not isinstance(response, dict):
             raise LuaSandboxError("Malformed response from Lua sandbox harness", code="lua_protocol_error")
@@ -2605,11 +2548,13 @@ class LuaSurfaceOrchestrator:
             err_kind = str(response.get("error_kind") or "runtime")
             raw_err = str(response.get("error") or "Lua execution failed")
             used = response.get("instructions_used")
+            details = {"line": response["line"]} if "line" in response else None
             if err_kind == "fuel_exceeded":
                 raise LuaFuelExceededError(
                     f"Lua script exceeded fuel limit ({self.max_instructions} instructions)",
                     max_instructions=self.max_instructions,
                     instructions_used=int(used) if isinstance(used, int) else None,
+                    details=details,
                 )
             if err_kind == "syntax":
                 raise LuaSyntaxError(raw_err)
@@ -2621,9 +2566,16 @@ class LuaSurfaceOrchestrator:
                 )
             if err_kind == "sandbox":
                 raise LuaSandboxError(raw_err)
-            raise LuaRuntimeError(raw_err)
+            raise LuaRuntimeError(raw_err, code=response.get("code"), details=details)
 
         return response
+
+    def run_blocks(self, script: LuaScriptSource, request: Mapping[str, object]) -> dict[str, object]:
+        """Load one script, then run its panel handlers for each unit of `request` (`block_lua`)."""
+        return self._run_lua_sandbox({
+            "mode": "blocks", "max_instructions": self.max_instructions,
+            "scripts": [{"name": script.name, "source": script.source}], **request,
+        })
 
     def _parse_ops(self, raw_ops: Any) -> list[SurfaceOp]:
         if not isinstance(raw_ops, list):
@@ -2676,9 +2628,8 @@ class LuaSurfaceOrchestrator:
         *,
         name: str | None = None,
         origin: Literal["pack", "user", "project", "inline"] = "inline",
-        validate_syntax: bool | None = None,
     ) -> LuaOrchestrationPlan:
-        """Syntax-check, sandbox-execute, and register declarations from one Lua script."""
+        """Sandbox-execute and register declarations from one Lua script."""
         if isinstance(source, LuaScriptSource):
             script_src = source
         elif isinstance(source, Path):
@@ -2699,15 +2650,6 @@ class LuaSurfaceOrchestrator:
             )
         else:
             raise SurfaceLuaError(f"Unsupported Lua script type: {type(source).__name__}")
-
-        should_validate = self.validate_syntax if validate_syntax is None else bool(validate_syntax)
-        if should_validate:
-            verify_lua_syntax(
-                script_src.source,
-                source_name=script_src.name,
-                luac_bin=self._luac_bin,
-                timeout_seconds=self.timeout_seconds,
-            )
 
         candidate_scripts = [*self._scripts, script_src]
         response = self._run_lua_sandbox(

@@ -12,6 +12,7 @@ from time import monotonic
 
 from .client import Rejected
 from .core_eligibility import runtime_core_refusal
+from .fault_words import failed_line, why
 from .limits import LIMITS
 from .live_turns import submit_core_turn
 from .omission import clip_chars
@@ -301,7 +302,7 @@ class ComposerDelivery:
         reason = _PARKED_REASON[attempt]
         prefix = f"{EXHAUSTED_TEXT} · " if reason is FailureReason.RETRIES_EXHAUSTED else ""
         # A refusal may quote the sent text; the failed row shows paste labels, never raw tokens.
-        failure = clip_chars(readable_draft(f"Pending draft · {prefix}{error}"), FAILURE_TEXT_MAX)
+        failure = clip_chars(readable_draft(failed_line("Pending draft", prefix + why(error))), FAILURE_TEXT_MAX)
         self.waiting.popleft()
         self.retry_at = None
         self.failed.append(replace(entry, failure=failure, failure_reason=reason))

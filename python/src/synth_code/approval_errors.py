@@ -6,9 +6,13 @@ from collections.abc import Mapping
 from enum import Enum
 
 from .client import Rejected
+from .labels import is_code, known_refusal
 
 DELIVERY_UNCERTAIN_LEAD = "Approved · delivery uncertain"
 FRESH_PROPOSAL_RECOVERY = "fresh_proposal_required"
+ALREADY_DECIDED = "effect_already_decided"
+# The decision a settled effect holds, by the phase the runtime reports for it.
+_DECIDED = {"succeeded": "approved", "denied": "denied", "deferred": "put off"}
 RECONCILE_RECOVERY = "reconcile_operation"
 
 
@@ -19,6 +23,7 @@ class DecisionStage(Enum):
     APPROVE = "approve"
     EXECUTE = "execute"
     DENY = "deny"
+    LATER = "later"
 
 
 class DeliveryState(Enum):
@@ -72,6 +77,7 @@ class ApprovalFailed(RuntimeError):
                 DecisionStage.APPROVE: "Approve refused",
                 DecisionStage.EXECUTE: "Approved but not applied",
                 DecisionStage.DENY: "Deny refused",
+                DecisionStage.LATER: "Later refused",
             }[stage]
             if stage is DecisionStage.EXECUTE and code == "target_revision_conflict" and not retryable:
                 recovery = recovery or FRESH_PROPOSAL_RECOVERY
@@ -80,7 +86,10 @@ class ApprovalFailed(RuntimeError):
                 suffix = " · press a to retry the write"
             else:
                 suffix = ""
-        super().__init__(f"{lead} · {path} · {code} · {detail}{suffix}")
+        # The code is `self.code`: the line says it in words, then what the runtime met.
+        words = known_refusal(code)
+        parts = (lead, path, words, "" if is_code(detail) or detail == words else detail)
+        super().__init__(" · ".join(filter(None, parts)) + suffix)
         self.stage = stage
         self.code = code
         self.retryable = retryable
@@ -137,4 +146,18 @@ class ApprovalFailed(RuntimeError):
             operation_id=operation_id,
             cursor=cursor,
             recovery=recovery,
+        )
+
+
+def refuse_second_answer(stage: DecisionStage, path: str, *, effect: str, phase: str, cursor: int | None) -> None:
+    """Refuse an answer to an effect another answer already settled.
+
+    The runtime replays a settled effect's own result, so without this check a late answer from
+    a second surface reads as if it had decided.
+    """
+    decided = _DECIDED.get(phase)
+    if decided is not None:
+        raise ApprovalFailed(
+            stage, ALREADY_DECIDED, path, f"already {decided}", retryable=False, effect_id=effect, cursor=cursor,
+            delivery_state=DeliveryState.SUCCEEDED if phase == "succeeded" else DeliveryState.DENIED,
         )

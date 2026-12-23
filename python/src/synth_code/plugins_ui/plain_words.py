@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from ..plugin_registry_types import DependencyKind
 from .models import PluginMutationAction
 
 _ACTIONS: Mapping[PluginMutationAction, str] = {
@@ -20,19 +21,29 @@ _ACTIONS: Mapping[PluginMutationAction, str] = {
     PluginMutationAction.REVOKE_PERMISSION: "revoke access of",
     PluginMutationAction.DISABLE: "disable",
     PluginMutationAction.REMOVE: "remove",
+    PluginMutationAction.UNDO: "undo the update of",
+}
+
+_DONE: Mapping[PluginMutationAction, str] = {
+    PluginMutationAction.INSTALL_LOCAL: "Installed",
+    PluginMutationAction.ENABLE: "Enabled",
+    PluginMutationAction.CONFIGURE: "Settings changed",
+    PluginMutationAction.GRANT_PERMISSION: "Access granted",
+    PluginMutationAction.REVOKE_PERMISSION: "Access revoked",
+    PluginMutationAction.DISABLE: "Disabled",
+    PluginMutationAction.REMOVE: "Removed",
+    PluginMutationAction.UNDO: "Update undone",
 }
 
 _CAPABILITIES: Mapping[str, str] = {
     "workspace_read": "Read · workspace files",
     "workspace_write": "Write · workspace files",
     "network": "Network",
+    "harness_service": "Agent · prompt, tools, loop or model",
     "compute": "Compute",
 }
 
 _IMPACTS: Mapping[str, str] = {
-    "grant_review": "reviews access",
-    "widening_review": "reviews wider access",
-    "upgrade_review": "reviews update",
     "revoke_permission": "loses access",
     "revoke_access": "loses access",
     "lose_access": "loses access",
@@ -40,6 +51,13 @@ _IMPACTS: Mapping[str, str] = {
     "grant_permission": "gains access",
     "install": "installs",
     "config_updated": "settings change",
+}
+
+# What the person is asked to decide. It happens to no role, so none is named.
+_REVIEWS: Mapping[str, str] = {
+    "grant_review": "access needs your approval",
+    "widening_review": "wider access needs your approval",
+    "upgrade_review": "the update needs your approval",
 }
 
 _WORKSPACE_ACCESS: Mapping[str, str] = {
@@ -55,7 +73,16 @@ _CHANGE_LABELS: Mapping[str, str] = {
     "activate": "Turns on",
     "suspend": "Pauses",
     "-grant": "Removes",
-    "grant": "Grants",
+    "grant": "Allows",
+}
+
+# The actions a role may be allowed (`_mutations.preview`, `grant:<action>`).
+_GRANTS: Mapping[str, str] = {
+    "invoke": "Tools",
+    "read": "Read files",
+    "write": "Write files",
+    "network": "Network",
+    "subscribe": "Updates",
 }
 
 _SETTINGS: Mapping[str, str] = {
@@ -90,16 +117,39 @@ def action(value: PluginMutationAction, *, installed: bool = False) -> str:
     return _ACTIONS.get(value, words(value.value))
 
 
+def done(value: PluginMutationAction) -> str:
+    """The change as a state, for one that has happened."""
+    return _DONE[value]
+
+
+def grant(name: str) -> str:
+    if name.startswith("tool:"):
+        return f"Tool · {words(name.removeprefix('tool:'))}"
+    return _GRANTS.get(name, capability(name))
+
+
 def capability(name: str) -> str:
     return _CAPABILITIES.get(name, words(name).capitalize())
+
+
+def need(target: str, kind: DependencyKind) -> str:
+    """What a plugin needs. Another plugin keeps the name that the list gives it; a service has no other name than its code."""
+    return target if kind is DependencyKind.PACKAGE else words(target.replace("-", " ").replace(".", " ")).capitalize()
 
 
 # Impacts on the plugin's own access: the plugin, not the role it serves, gains or loses it.
 _ACCESS_IMPACTS = frozenset({"revoke_permission", "revoke_access", "lose_access", "gain_access", "grant_permission"})
 
 
+def review(impact: str) -> str | None:
+    """What the person still has to approve, or None when IMPACT happens to a role."""
+    return _REVIEWS.get(impact)
+
+
 def role_impact(role: str, impact: str, plugin: str) -> str:
     """`invoice-reconcile loses access` (qve43: `owner loses access` named the wrong party)."""
+    if asked := review(impact):
+        return asked
     subject = plugin if impact in _ACCESS_IMPACTS else role
     return f"{subject} {_IMPACTS.get(impact, words(impact))}"
 
@@ -107,7 +157,7 @@ def role_impact(role: str, impact: str, plugin: str) -> str:
 def access_change(change: str) -> tuple[str, str]:
     """(label, text) for one access-change code."""
     if change == "widening_review_required":
-        return "Review", "wider access needs your approval"
+        return "Review", _REVIEWS["widening_review"]
     if change == "local_plugin:project_scope":
         return "Scope", "this project"
     kind, _, rest = change.partition(":")
@@ -115,6 +165,8 @@ def access_change(change: str) -> tuple[str, str]:
         before, arrow, after = rest.partition("->")
         text = _WORKSPACE_ACCESS.get(before, words(before))
         return "Workspace", f"{text} → {_WORKSPACE_ACCESS.get(after, words(after))}" if arrow else text
+    if kind == "reads":
+        return "Reads", f"{rest} only"
     if kind == "network":
         return "Network", "on" if rest == "enabled" else words(rest)
     if kind == "compute":
@@ -122,9 +174,9 @@ def access_change(change: str) -> tuple[str, str]:
         return "Compute", f"{words(before)} → {words(after)}" if arrow else words(rest)
     if kind == "-grant":
         _grant_id, _, granted = rest.partition(":")
-        return "Removes", f"{words(granted) or 'granted'} access"
+        return "Removes", grant(granted) if granted else "Access"
     if kind == "grant":
-        return "Grants", f"{words(rest)} access"
+        return "Allows", grant(rest)
     if kind in _CHANGE_LABELS:
         return _CHANGE_LABELS[kind], capability(rest)
     return "Changes", words(change)

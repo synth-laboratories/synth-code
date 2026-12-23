@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 from .limits import LIMITS
 from .source_view import (
-    SELECTION_MARKER,
     _EVIDENCE_VIEW_ID,
+    SELECTION_MARKER,
     _has_evidence_view,
     _selected_index,
     apply_input,
@@ -96,7 +96,7 @@ class GlyphPreview:
             and entry.health in (Health.STALE, Health.IN_DOUBT)
             and all_lines
             and all_lines[0].key is None
-            and all_lines[0].text == health_badge(entry.health)
+            and all_lines[0].text == health_badge(entry.health, entry.shown)
         ):
             badge, body_lines = all_lines[0], all_lines[1:]
         occurrence = state.selected_occurrence if state.selected_key == target else 0
@@ -213,9 +213,9 @@ class GlyphPreview:
             for index, line in enumerate(frame.visible_lines)
         )]
         if show_actions:
-            actions = "Backspace List · Esc Composer" if self.state.inspecting else "Esc Composer"
+            actions = "Backspace list · Esc composer" if self.state.inspecting else "Esc composer"
             if self.state.inspecting is None and frame.selectable_keys:
-                actions = "↑↓ Select · Enter Inspect · " + actions
+                actions = "↑↓ select · Enter inspect · " + actions
             rows.append(("muted", fit_cells(actions, width)))
         return rows[:capacity]
 

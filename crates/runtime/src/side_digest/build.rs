@@ -389,6 +389,7 @@ fn bounded_field(raw: Option<&str>) -> Option<String> {
 /// Use settlement order to distinguish consecutive typed refusals from retries interrupted
 /// by a different call. Count across review checkpoints, then select streaks ending in the window.
 fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<Vec<Failure>> {
+    let refused = crate::output_status::OutputStatus::Refused.as_str();
     // Reuse both event sets across streaks and fallback lookups. Inlining them
     // can rescan the full run for each settled call while the journal is locked.
     let mut statement = db.prepare(
@@ -403,13 +404,12 @@ fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<V
              SELECT e.seq,c.effect_id AS effect,nullif(trim(c.name),'') AS tool,
                     CASE WHEN json_valid(c.output) THEN c.output END AS output
              FROM events e JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
-             JOIN turn_step_calls c ON c.run=e.run AND c.turn=m.turn
-                  AND c.step=json_extract(e.payload,'$.step')
+             JOIN turn_step_calls c ON c.run=e.run AND c.turn=m.turn AND c.step=json_extract(e.payload,'$.step')
                   AND c.call_id=json_extract(e.payload,'$.call_id')
              WHERE e.run=?1 AND e.kind=?3
          ), outcomes AS MATERIALIZED (
              SELECT s.seq,s.effect,s.tool,
-                    CASE WHEN json_extract(s.output,'$.status')='refused' THEN
+                    CASE WHEN json_extract(s.output,'$.status')=?7 THEN
                         coalesce(
                             CASE WHEN json_type(s.output,'$.refusal.code')='text'
                                  THEN nullif(json_extract(s.output,'$.refusal.code'),'') END,
@@ -450,7 +450,7 @@ fn refused_calls_and_effects(db: &Connection, run: &str, since: i64) -> Result<V
          ORDER BY 1 LIMIT ?6",
     )?;
     let raw = statement
-        .query_map(params![run, EFFECT_REFUSED, crate::turn_steps::TOOL_SETTLED, since, EFFECT_PROPOSED, limit()], |r| {
+        .query_map(params![run, EFFECT_REFUSED, crate::turn_steps::TOOL_SETTLED, since, EFFECT_PROPOSED, limit(), refused], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,

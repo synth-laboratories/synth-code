@@ -13,10 +13,12 @@ from synth_code_plugins._sdk.contracts import Activation
 
 from .edition import Edition
 from .plugin_config import ResolvedConfig
+from .plugin_test_report import PluginTestReport
 
 __all__ = [
     "DEVELOPMENT_ONLY_PACKS",
     "EXPERIMENTAL_PLUGINS",
+    "LOCAL_EXPERIMENTS",
     "OP_ACTIVITY",
     "OP_DISABLE",
     "OP_ENABLE",
@@ -61,7 +63,7 @@ OP_DISABLE = "plugins.disable"
 OP_PERMISSIONS = "plugins.permissions"
 OP_ACTIVITY = "plugins.activity"
 
-# Mirrors `src/edition.rs::PUBLIC_BUNDLED_PACKS` (13 packs; excludes dev-only `docker`).
+# Mirrors `src/edition.rs::PUBLIC_BUNDLED_PACKS` (16 packs; excludes dev-only `docker`).
 PUBLIC_BUNDLED_PACKS: frozenset[str] = frozenset(
     {
         "containers",
@@ -73,14 +75,16 @@ PUBLIC_BUNDLED_PACKS: frozenset[str] = frozenset(
         "harbor",
         "hillclimb",
         "jobs",
-        "pressure",
-        "subagents",
-        "tanha",
+        "pressure",  # release:memory
+        "subagents",  # release:subagents
+        "tanha",  # release:memory
         "tracepress",
     }
 )
 DEVELOPMENT_ONLY_PACKS: frozenset[str] = frozenset({"docker"})
 EXPERIMENTAL_PLUGINS: frozenset[str] = frozenset({"hillclimb", "local-index", "docker"})
+# What `/experimental` offers, and the plugin behind each. Docker is for development only.
+LOCAL_EXPERIMENTS: Mapping[str, str] = {"hillclimb-gepa": "hillclimb", "local-index": "local-index"}
 
 
 class PluginOrigin(StrEnum):
@@ -561,6 +565,8 @@ class PluginInspectResult:
     permissions: PluginPermissionsResult
     activity: PluginActivityResult
     agent_facing: bool
+    test_report: PluginTestReport | None = None
+    """`None` for a plugin that ships with the product: its tests are the product's."""
     operation: str = OP_INSPECT
 
     def to_dict(self, *, agent_facing: bool | None = None) -> dict[str, Any]:
@@ -570,6 +576,7 @@ class PluginInspectResult:
             "plugin": self.plugin.to_dict(agent_facing=strip),
             "permissions": self.permissions.to_dict(agent_facing=strip),
             "activity": self.activity.to_dict(agent_facing=strip),
+            "test_report": None if self.test_report is None else self.test_report.to_dict(),
         }
 
 

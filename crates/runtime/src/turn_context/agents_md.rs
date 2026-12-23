@@ -13,16 +13,18 @@
 //! **Cap.** A body over [`BODY_MAX_BYTES`] keeps its first bytes (cut at a UTF-8 boundary) and is
 //! recorded with state `truncated`; a whole body is `used`.
 //!
-//! **Read failures.** A file that exists but cannot be read (`agents_md_unreadable`) or is not
-//! UTF-8 (`agents_md_not_utf8`) is recorded with that code as its state and no body: the turn
-//! proceeds without it, and `/context` shows why.
-use std::io::Read;
+//! **Read failures.** The file is opened like every other project file ([`crate::project_file`]):
+//! it must be a regular file of the repository it stands in, and hold no credentials. One that is
+//! refused, cannot be read (`agents_md_unreadable`) or is not UTF-8 (`agents_md_not_utf8`) is
+//! recorded with that code as its state and no body: the turn proceeds without it, one
+//! `project_file.refused` fact tells the person, and `/context` shows why.
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::docs::{DocState, ReadFailure};
+use crate::project_file::{self, ProjectFileRefusal};
 
 /// Largest `AGENTS.md` body a turn carries, per file.
 pub(crate) const BODY_MAX_BYTES: usize = 32 * 1024;
@@ -45,7 +47,7 @@ pub(crate) enum AgentsRead {
     /// its first bytes.
     Body { body: String, truncated: bool },
     /// The file exists but is not carried into the turn.
-    Failed(ReadFailure),
+    Failed(ProjectFileRefusal),
 }
 
 /// One `agents_md` row an earlier core turn of the run recorded.
@@ -66,7 +68,7 @@ pub(crate) enum SessionAgents {
 }
 
 #[cfg(not(test))]
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
@@ -78,7 +80,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     TEST_HOME.with(|home| home.borrow().clone())
 }
 
@@ -102,25 +104,16 @@ fn owner_path(path: &Path) -> String {
     }
 }
 
-/// Read one `AGENTS.md`; `None` when `dir` has no such file. A directory named `AGENTS.md` is no
-/// instructions file; any other read failure is a recorded [`AgentsRead::Failed`], never a
-/// silent absence and never a failed turn.
+/// Read one `AGENTS.md`; `None` when `dir` has no such file. Any other outcome without a body is a
+/// recorded [`AgentsRead::Failed`], never a silent absence and never a failed turn.
 fn read_file(dir: &Path) -> Result<Option<AgentsFile>> {
     let file = dir.join(FILE_NAME);
     let found = |read| AgentsFile { path: file.display().to_string(), origin: owner_path(&file), read };
-    let metadata = match std::fs::metadata(&file) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(Some(found(AgentsRead::Failed(ReadFailure::Unreadable)))),
+    let mut bytes = match project_file::read_head(dir, Path::new(FILE_NAME), BODY_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(refusal) => return Ok(Some(found(AgentsRead::Failed(refusal)))),
     };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(&file).and_then(|handle| handle.take(BODY_MAX_BYTES as u64 + 1).read_to_end(&mut bytes));
-    if read.is_err() {
-        return Ok(Some(found(AgentsRead::Failed(ReadFailure::Unreadable))));
-    }
     let truncated = bytes.len() > BODY_MAX_BYTES;
     bytes.truncate(BODY_MAX_BYTES);
     let body = match String::from_utf8(bytes) {
@@ -132,7 +125,7 @@ fn read_file(dir: &Path) -> Result<Option<AgentsFile>> {
             bytes.truncate(valid);
             String::from_utf8(bytes).context("agents_md_utf8")?
         }
-        Err(_) => return Ok(Some(found(AgentsRead::Failed(ReadFailure::NotUtf8)))),
+        Err(_) => return Ok(Some(found(AgentsRead::Failed(ProjectFileRefusal::NotUtf8)))),
     };
     Ok(Some(found(AgentsRead::Body { body, truncated })))
 }
@@ -185,7 +178,7 @@ impl AgentsFile {
         match &self.read {
             AgentsRead::Body { truncated: true, .. } => DocState::Truncated,
             AgentsRead::Body { truncated: false, .. } => DocState::Used,
-            AgentsRead::Failed(failure) => DocState::Failed(*failure),
+            AgentsRead::Failed(refusal) => DocState::Failed(ReadFailure::ProjectFile(*refusal)),
         }
     }
 
@@ -194,6 +187,13 @@ impl AgentsFile {
         match &self.read {
             AgentsRead::Body { body, .. } => Some(body),
             AgentsRead::Failed(_) => None,
+        }
+    }
+
+    pub(crate) const fn refusal(&self) -> Option<ProjectFileRefusal> {
+        match &self.read {
+            AgentsRead::Failed(refusal) => Some(*refusal),
+            AgentsRead::Body { .. } => None,
         }
     }
 }

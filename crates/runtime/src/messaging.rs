@@ -78,8 +78,9 @@ struct ToolGrants {
     allow: Vec<String>,
 }
 
-/// The agent tools `class` may call. The workspace `synth-code.toml` wins when it names the
-/// class; otherwise the shipped grant applies; a class named nowhere may call none.
+/// The agent tools `class` may call. The person's `synth-code.toml` in the state folder wins
+/// when it names the class; otherwise the shipped grant applies; a class named nowhere may call
+/// none. The `synth-code.toml` of the opened repository is another file and is not read here.
 pub(crate) fn tool_grants(tx: &Transaction, class: &str) -> Result<Vec<String>> {
     if let Some(grants) = config(tx)?.temper.tools.remove(class) {
         return Ok(grants.allow);
@@ -340,7 +341,11 @@ fn deliver(
     lineage: Option<Origin<'_>>,
 ) -> Result<MessageReceipt> {
     let to = authorized(tx, run, from, m)?;
-    let payload = match lineage {
+    let asked = match (&lineage, turn) {
+        (Some(Origin::Forward(forward)), _) => crate::review_standing::author_turn(tx, run, forward.message_seq)?,
+        (_, turn) => turn.map(str::to_owned),
+    };
+    let mut payload = match lineage {
         None => json!({"from":from,"to":to,"summary":m.text,"mode":m.mode}),
         Some(Origin::Monitor(seq)) => {
             let previous = tx
@@ -367,6 +372,11 @@ fn deliver(
             payload
         }
     };
+    if let Some(asked) = asked
+        && let Some(newer) = crate::review_handoff::newer_result(tx, run, &asked)?
+    {
+        payload[crate::review_standing::NEWER_RESULT] = json!(newer);
+    }
     let msg = append_explicit(
         tx,
         run,
@@ -620,6 +630,10 @@ pub fn advice(tx: &Transaction, run: &str, seq: i64, text: &str) -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+#[path = "messaging_grants_tests.rs"]
+mod grants_tests;
 
 #[cfg(test)]
 mod policy_tests {

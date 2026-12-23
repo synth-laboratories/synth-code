@@ -41,6 +41,8 @@ pub(crate) const SCHEMA: &str =
 const STAGE: &str = "result";
 const JOB_SCHEMA: &str = "synth-code.script-job.v2";
 const JOB_BYTES_MAX: u64 = 1_048_576;
+/// The supervisor's receipt, written after the run's last row (python/synth_code/script_supervisor.py).
+pub(crate) const EXIT_RECORD: &str = "exit.json";
 const REDACTED: &[u8] = b"[redacted]";
 const TERMINAL: [&str; 4] = ["completed", "failed", "in_doubt", "cancelled"];
 /// Directory entries one reply visits under the output directory (files and directories).
@@ -90,11 +92,17 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 }
 
-pub(crate) fn read_head(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
+/// Never blocks on a pipe and never follows a link: the job may own the path.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     let file = open_nofollow(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    Ok(file)
+}
+
+pub(crate) fn read_head(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
     let mut data = Vec::new();
     file.take(maximum).read_to_end(&mut data)?;
     Ok(data)
@@ -441,7 +449,7 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, arguments: &str) -> Result<T
         Err(cause) => return Ok(unknown(&args.stream, cause)),
     };
     let secrets = secrets(&job);
-    let exit: Option<Value> = read_head(&root.join("exit.json"), JOB_BYTES_MAX)
+    let exit: Option<Value> = read_head(&root.join(EXIT_RECORD), JOB_BYTES_MAX)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let mut reply = json!({

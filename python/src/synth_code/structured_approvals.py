@@ -13,23 +13,38 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from enum import StrEnum
 from typing import Any
 
+from .approval_choices import (
+    APPROVING_CHOICES,
+    UNCERTAIN_PHASES,
+    ApprovalAudience,
+    ApprovalChoice,
+    ApprovalContractError,
+    DecisionKind,
+    SettlementOutcome,
+    compute_allowed_choices,
+)
 from .approval_errors import ApprovalFailed, DeliveryState
 from .approval_marks import visible
 from .approvals import (
+    _HILLCLIMB_LAUNCH,
+    LATER_VERDICT,
     OWNER,
     ApprovalCard,
     ApprovalScope,
     ApprovalStale,
-    _HILLCLIMB_LAUNCH,
     approve_with_receipt,
     decided_message,
     deny,
     effect_target_label,
+    put_off,
 )
+from .command_card import COMMAND_RUN, command_run_preview
 from .edition import Edition, auto_approve_available
+from .fault_words import failed_line
+from .labels import code_label, plain_sentence
+from .standing_approvals import Standing
 
 __all__ = [
     "DEFAULT_PAGE_LINES",
@@ -58,59 +73,6 @@ MAX_PREVIEW_LINES = 4000
 MAX_SETTLED_CACHE = 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SPEND_CAP_UNAVAILABLE = "Max charge unavailable"
-
-
-class DecisionKind(StrEnum):
-    """Distinct decision types with separate validation and standing-grant rules."""
-
-    EFFECT = "effect"
-    PROVIDER_REQUEST = "provider_request"
-    QUESTION = "question"
-    PAID_PROPOSAL = "paid_proposal"
-
-
-class ApprovalAudience(StrEnum):
-    """Who is viewing the decision. Only the local owner may authorize effects."""
-
-    OWNER = "owner"
-    SCOPED = "scoped"
-    VIEWER = "viewer"
-
-
-class ApprovalChoice(StrEnum):
-    """Structured native choices for effect, paid-proposal, and provider decisions."""
-
-    APPROVE = "approve"
-    DENY = "deny"
-    GRANT_TOOL = "grant_tool"
-    GRANT_ALL = "grant_all"
-
-
-class SettlementOutcome(StrEnum):
-    """Observed outcome of a settled or in-doubt decision."""
-
-    APPROVED = "approved"
-    DENIED = "denied"
-    ANSWERED = "answered"
-    DELIVERY_UNCERTAIN = "delivery_uncertain"
-
-
-_APPROVING_CHOICES = frozenset({
-    ApprovalChoice.APPROVE.value,
-    ApprovalChoice.GRANT_TOOL.value,
-    ApprovalChoice.GRANT_ALL.value,
-})
-_STANDING_GRANT_CHOICES = frozenset({ApprovalChoice.GRANT_TOOL.value, ApprovalChoice.GRANT_ALL.value})
-_UNCERTAIN_PHASES = frozenset({"dispatching", "in_doubt"})
-
-
-class ApprovalContractError(ValueError):
-    """Typed refusal for structured approval validation or settlement."""
-
-    def __init__(self, code: str, detail: str = "") -> None:
-        self.code = code
-        self.detail = detail
-        super().__init__(f"{code}: {detail}" if detail else code)
 
 
 def is_valid_sha256(value: object) -> bool:
@@ -240,7 +202,7 @@ def _prove_complete_review(
     spend_cap: str | None,
 ) -> bool:
     """Fail-closed proof that the full proposal identity and every page were shown cleanly."""
-    if fault is not None or phase in _UNCERTAIN_PHASES:
+    if fault is not None or phase in UNCERTAIN_PHASES:
         return False
     if not run_id or not effect_id or not is_valid_sha256(digest_sha256):
         return False
@@ -250,40 +212,7 @@ def _prove_complete_review(
         return False
     if set(reviewed_pages) != set(range(1, total_pages + 1)):
         return False
-    if decision_kind is DecisionKind.PAID_PROPOSAL and (not spend_cap or spend_cap == _SPEND_CAP_UNAVAILABLE):
-        return False
-    return True
-
-
-def compute_allowed_choices(
-    *,
-    decision_kind: DecisionKind,
-    audience: ApprovalAudience,
-    edition: Edition,
-    complete_review_proved: bool,
-    phase: str = "proposed",
-    question_choices: tuple[str, ...] = (),
-) -> tuple[str, ...]:
-    """Compute permitted actions strictly from authority, edition, phase, and review proof."""
-    if audience is not ApprovalAudience.OWNER or phase in _UNCERTAIN_PHASES:
-        return ()
-    if decision_kind is DecisionKind.QUESTION:
-        return tuple(c for c in question_choices if isinstance(c, str) and c) if complete_review_proved else ()
-
-    choices: list[str] = [ApprovalChoice.DENY.value]
-    if not complete_review_proved:
-        return tuple(choices)
-    choices.insert(0, ApprovalChoice.APPROVE.value)
-    # Public edition NEVER permits standing grants. Paid proposals, provider requests,
-    # and already-approved awaiting-apply effects never permit standing grants either.
-    if (
-        decision_kind is DecisionKind.EFFECT
-        and edition is Edition.BETA
-        and auto_approve_available(edition)
-        and phase == "proposed"
-    ):
-        choices.extend((ApprovalChoice.GRANT_TOOL.value, ApprovalChoice.GRANT_ALL.value))
-    return tuple(choices)
+    return not (decision_kind is DecisionKind.PAID_PROPOSAL and (not spend_cap or spend_cap == _SPEND_CAP_UNAVAILABLE))
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +239,8 @@ class ApprovalPreview:
     fault: str | None = None
     spend_cap: str | None = None
     question_choices: tuple[str, ...] = ()
+    standing: Standing = Standing.UNREPORTED
+    offers_later: bool = False
 
     def page(self, page_number: int) -> DiffPage:
         if type(page_number) is not int or page_number < 1 or page_number > len(self.diff_pages):
@@ -327,6 +258,7 @@ class ApprovalPreview:
         allowed = compute_allowed_choices(
             decision_kind=self.decision_kind, audience=self.audience, edition=self.edition,
             complete_review_proved=proved, phase=self.phase, question_choices=self.question_choices,
+            standing=self.standing, offers_later=self.offers_later,
         )
         return replace(self, reviewed_pages=merged, complete_review_proved=proved, allowed_choices=allowed)
 
@@ -336,13 +268,13 @@ class ApprovalPreview:
         header = [
             self.action_summary,
             f"Effect {self.effect_id} · Run {self.run_id} · SHA-256 {digest_label}",
-            f"Target: {self.target_path} · Kind: {self.decision_kind.value} · "
+            f"Target: {self.target_path} · Kind: {code_label(self.decision_kind.value)}",
             f"Pages {len(self.reviewed_pages)}/{self.total_pages}",
         ]
         if self.spend_cap:
             header.append(f"Spend cap: {self.spend_cap}")
         if self.fault:
-            header.append(f"Fault: {self.fault} (approve disabled)")
+            header.append(f"Not readable · {plain_sentence(self.fault) or 'approve disabled'}")
         reviewed_set = set(self.reviewed_pages)
         body_lines = [line for page in self.diff_pages if page.page in reviewed_set for line in page.lines]
         if not self.complete_review_proved:
@@ -370,6 +302,8 @@ class ApprovalPreview:
             "complete_review_proved": self.complete_review_proved,
             "allowed_choices": list(self.allowed_choices),
             "phase": self.phase,
+            "standing": self.standing.value,
+            "offers_later": self.offers_later,
         }
         for key, value in (
             ("source_tool", self.source_tool),
@@ -401,11 +335,13 @@ class ApprovalPreview:
             "target_path", "action_summary", "diff_pages", "total_pages", "reviewed_pages",
             "complete_review_proved", "allowed_choices",
         }
-        optional = {"phase", "source_tool", "source_turn", "fault", "spend_cap", "question_choices"}
+        optional = {"phase", "source_tool", "source_turn", "fault", "spend_cap", "question_choices", "standing", "offers_later"}
         if not isinstance(data, Mapping) or not required.issubset(data) or not set(data).issubset(required | optional):
             raise ApprovalContractError("approval_invalid_preview", "unexpected or missing preview fields")
         if not isinstance(data["complete_review_proved"], bool):
             raise ApprovalContractError("approval_invalid_preview", "complete_review_proved must be bool")
+        if not isinstance(offers_later := data.get("offers_later", False), bool):
+            raise ApprovalContractError("approval_invalid_preview", "offers_later must be bool")
 
         decision_kind = _parse_enum(DecisionKind, data["decision_kind"], "decision_kind")
         audience = _parse_enum(ApprovalAudience, data["audience"], "audience")
@@ -431,6 +367,7 @@ class ApprovalPreview:
         ) or not isinstance(raw_q, (list, tuple)) or not all(isinstance(c, str) for c in raw_q):
             raise ApprovalContractError("approval_invalid_preview", "invalid optional preview fields")
         question_choices = tuple(raw_q)
+        standing = _parse_enum(Standing, data.get("standing", Standing.UNREPORTED.value), "standing")
 
         proved = _prove_complete_review(
             decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
@@ -439,7 +376,8 @@ class ApprovalPreview:
         )
         allowed = compute_allowed_choices(
             decision_kind=decision_kind, audience=audience, edition=edition,
-            complete_review_proved=proved, phase=phase, question_choices=question_choices,
+            complete_review_proved=proved, phase=phase, question_choices=question_choices, standing=standing,
+            offers_later=offers_later,
         )
         return cls(
             decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
@@ -448,7 +386,8 @@ class ApprovalPreview:
             complete_review_proved=proved, allowed_choices=allowed,
             source_tool=data.get("source_tool") if isinstance(data.get("source_tool"), str) else None,
             source_turn=data.get("source_turn") if isinstance(data.get("source_turn"), str) else None,
-            phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices,
+            phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices, standing=standing,
+            offers_later=offers_later,
         )
 
 
@@ -556,6 +495,8 @@ def build_structured_preview(
     fault: str | None = None,
     spend_cap: str | None = None,
     question_choices: tuple[str, ...] = (),
+    standing: Standing = Standing.UNREPORTED,
+    offers_later: bool = False,
 ) -> ApprovalPreview:
     """Construct a typed `ApprovalPreview` with deterministic pagination and fail-closed proof."""
     diff_pages, _ = paginate_lines(lines, page_lines=page_lines, max_lines=max_lines)
@@ -568,14 +509,16 @@ def build_structured_preview(
     )
     allowed = compute_allowed_choices(
         decision_kind=decision_kind, audience=audience, edition=edition,
-        complete_review_proved=proved, phase=phase, question_choices=question_choices,
+        complete_review_proved=proved, phase=phase, question_choices=question_choices, standing=standing,
+        offers_later=offers_later,
     )
     return ApprovalPreview(
         decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
         audience=audience, edition=edition, scope=scope, target_path=target_path, action_summary=action_summary,
         diff_pages=diff_pages, total_pages=total_pages, reviewed_pages=normalized_reviewed,
         complete_review_proved=proved, allowed_choices=allowed, source_tool=source_tool, source_turn=source_turn,
-        phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices,
+        phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices, standing=standing,
+        offers_later=offers_later,
     )
 
 
@@ -589,15 +532,17 @@ def build_effect_preview(
     page_lines: int = DEFAULT_PAGE_LINES,
     max_lines: int = MAX_PREVIEW_LINES,
 ) -> ApprovalPreview:
-    """Convert an `ApprovalCard` from the daemon into a structured `ApprovalPreview`."""
+    """An `ApprovalCard` as a structured `ApprovalPreview`. A command reads as on the terminal's card, in words."""
     kind = DecisionKind.PAID_PROPOSAL if card.source_action == _HILLCLIMB_LAUNCH else DecisionKind.EFFECT
     target = effect_target_label(card.path) or card.path
+    command = command_run_preview(card.content) if card.source_action == COMMAND_RUN and card.fault is None else None
     return build_structured_preview(
         decision_kind=kind, run_id=run_id, effect_id=card.effect, digest_sha256=card.digest,
-        target_path=visible(target), action_summary=visible(card.summary), lines=card.body(),
+        target_path=visible(target), action_summary=visible(card.summary), lines=command or card.body(),
         edition=edition, audience=audience, scope=ApprovalScope.ONCE, reviewed_pages=reviewed_pages,
         page_lines=page_lines, max_lines=max_lines, source_tool=card.tool, source_turn=card.source_turn,
         phase=card.phase, fault=card.fault.value if card.fault is not None else None, spend_cap=card.spend_cap,
+        standing=card.standing, offers_later=card.offers_later,
     )
 
 
@@ -664,25 +609,31 @@ class ApprovalCoordinator:
         if preview.digest_sha256 != decision.digest_sha256:
             raise ApprovalContractError("approval_changed", "content digest changed since preview")
 
-        is_standing = decision.scope is not ApprovalScope.ONCE or decision.choice in _STANDING_GRANT_CHOICES
         if (decision.choice == ApprovalChoice.GRANT_TOOL.value and decision.scope is not ApprovalScope.TOOL) or (
             decision.choice == ApprovalChoice.GRANT_ALL.value and decision.scope is not ApprovalScope.ALL
-        ) or (decision.choice == ApprovalChoice.DENY.value and decision.scope is not ApprovalScope.ONCE):
+        ) or (decision.choice in (ApprovalChoice.DENY, ApprovalChoice.LATER) and decision.scope is not ApprovalScope.ONCE):
             raise ApprovalContractError("approval_invalid_decision", "choice and scope combination invalid")
-        if is_standing and (
-            preview.edition is Edition.PUBLIC
-            or decision.edition is Edition.PUBLIC
-            or not auto_approve_available(preview.edition)
-            or not auto_approve_available(decision.edition)
-            or preview.decision_kind is not DecisionKind.EFFECT
+        if decision.scope is ApprovalScope.TOOL and preview.standing is Standing.EDITION_EXCLUDED:
+            raise ApprovalContractError(
+                "approval_grant_unavailable", "standing approvals are not available in this edition"
+            )
+        if decision.scope is ApprovalScope.TOOL and preview.standing is not Standing.ALLOWED:
+            raise ApprovalContractError(
+                "standing_approval_refused", f"a standing approval cannot decide this card: {preview.standing.value}"
+            )
+        if decision.scope is ApprovalScope.ALL and not (
+            auto_approve_available(preview.edition) and auto_approve_available(decision.edition)
         ):
             raise ApprovalContractError(
-                "standing_grant_forbidden",
-                "standing grants are refused in public edition and for non-effect decisions",
+                "approval_grant_unavailable", "auto-approve is not available in the public edition"
+            )
+        if decision.scope is not ApprovalScope.ONCE and preview.decision_kind is not DecisionKind.EFFECT:
+            raise ApprovalContractError(
+                "standing_grant_forbidden", "a paid proposal or question is decided one at a time"
             )
 
         effective = preview.with_reviewed_pages(decision.reviewed_pages) if decision.reviewed_pages else preview
-        if (decision.choice in _APPROVING_CHOICES or decision.decision_kind is DecisionKind.QUESTION) and (
+        if (decision.choice in APPROVING_CHOICES or decision.decision_kind is DecisionKind.QUESTION) and (
             not effective.complete_review_proved
         ):
             raise ApprovalContractError(
@@ -717,7 +668,7 @@ class ApprovalCoordinator:
             event = (
                 executor(client, effective, decision)
                 if executor is not None
-                else _execute_native_effect(client, effective, decision)
+                else execute_native_effect(client, effective, decision)
             )
         except ApprovalStale as error:
             with self._lock:
@@ -752,23 +703,30 @@ class ApprovalCoordinator:
             for listener_id, callback in listeners:
                 try:
                     callback(event)
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - a listener's failure is kept, and the others still hear
                     with self._lock:
-                        self.listener_errors.append((listener_id, f"{type(error).__name__}: {error}"))
+                        self.listener_errors.append((listener_id, failed_line("Not told", error)))
                         if len(self.listener_errors) > 64:
                             self.listener_errors = self.listener_errors[-64:]
         return event
 
 
-def _execute_native_effect(client: Any, preview: ApprovalPreview, decision: ApprovalDecision) -> SettlementEvent:
-    """Execute a validated native effect/paid-proposal decision against the daemon."""
-    if decision.choice == ApprovalChoice.DENY.value:
-        status = deny(client, preview.effect_id, preview.digest_sha256)
+def execute_native_effect(client: Any, preview: ApprovalPreview, decision: ApprovalDecision) -> SettlementEvent:
+    """Execute a validated native effect/paid-proposal decision against the daemon. Only a choice that approves does so."""
+    choice = _parse_enum(ApprovalChoice, decision.choice, "choice")
+    if preview.decision_kind is DecisionKind.QUESTION or choice.value not in preview.allowed_choices:
+        raise ApprovalContractError("approval_choice_disallowed", f"choice {decision.choice!r} disallowed")
+    if choice not in APPROVING_CHOICES:
+        put_away, verdict, ended = {
+            ApprovalChoice.DENY: (deny, "Denied", SettlementOutcome.DENIED),
+            ApprovalChoice.LATER: (put_off, LATER_VERDICT, SettlementOutcome.DEFERRED),
+        }[choice]
+        status = put_away(client, preview.effect_id, preview.digest_sha256)
         return SettlementEvent(
             decision_kind=preview.decision_kind, run_id=preview.run_id, effect_id=preview.effect_id,
             digest_sha256=preview.digest_sha256, choice=decision.choice, scope=ApprovalScope.ONCE,
-            outcome=SettlementOutcome.DENIED, actor=OWNER, client_id=decision.client_id,
-            recorded=status == decided_message("Denied", preview.target_path), status=status,
+            outcome=ended, actor=OWNER, client_id=decision.client_id,
+            recorded=status == decided_message(verdict, preview.target_path), status=status,
         )
 
     outcome = approve_with_receipt(client, preview.effect_id, preview.digest_sha256, decision.scope)

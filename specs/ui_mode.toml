@@ -15,13 +15,33 @@ outcome = ""
 destination = "composer"
 outcome = ""
 
+[back_escape.panel_script]
+destination = "composer"
+outcome = ""
+
 [back_escape.accounts]
 destination = "composer"
 outcome = "Viewed accounts"
 
+[back_escape.usage]
+destination = "composer"
+outcome = "Viewed usage"
+
 [back_escape.mcp]
 destination = "composer"
 outcome = "Viewed MCP servers"
+
+[back_escape.blocks]
+destination = "composer"
+outcome = "Viewed blocks"
+
+[back_escape.plugins_list]
+destination = "composer"
+outcome = "Viewed plugins"
+
+[back_escape.plugins_page]
+destination = "plugins_list"
+outcome = ""
 
 [back_escape.model_agent]
 destination = "composer"
@@ -47,13 +67,33 @@ outcome = ""
 destination = "composer"
 outcome = ""
 
+[back_interrupt.panel_script]
+destination = "composer"
+outcome = ""
+
 [back_interrupt.accounts]
 destination = "composer"
 outcome = "Viewed accounts"
 
+[back_interrupt.usage]
+destination = "composer"
+outcome = "Viewed usage"
+
 [back_interrupt.mcp]
 destination = "composer"
 outcome = "Viewed MCP servers"
+
+[back_interrupt.blocks]
+destination = "composer"
+outcome = "Viewed blocks"
+
+[back_interrupt.plugins_list]
+destination = "composer"
+outcome = "Viewed plugins"
+
+[back_interrupt.plugins_page]
+destination = "composer"
+outcome = "Viewed plugins"
 
 [back_interrupt.model_agent]
 destination = "composer"
@@ -79,13 +119,16 @@ open_service_tier = ["composer", "service_tier"]
 open_permissions = ["composer", "permissions"]
 open_yolo = ["composer"]
 open_providers = ["composer", "accounts"]
+open_usage = ["composer", "usage"]
 open_mcp = ["composer", "mcp"]
+open_plugins = ["plugins_list", "plugins_page"]
+open_blocks = ["blocks"]
 
 # Confirm sends `configure` on the UI worker and stays open ("Applying…"); the refresh that
 # sees it settle closes the picker, or keeps it open on a typed "Not applied" row.
 [transitions.permissions]
 navigate = ["permissions"]
-confirm = ["permissions"]
+confirm = ["permissions", "panel_script"]
 ignored = ["permissions"]
 refresh = ["permissions", "composer"]
 
@@ -95,12 +138,43 @@ confirm = ["accounts", "composer"]
 ignored = ["accounts"]
 refresh = ["accounts", "composer"]
 
+# SUB-616: Enter reads the limits again on the UI worker; the panel closes only on Escape.
+[transitions.usage]
+navigate = ["usage"]
+confirm = ["usage"]
+ignored = ["usage"]
+
 # SYN-6466: `/mcp` reads local host state on open; Enter fills the draft with `/mcp ACTION ID`
 # and closes, or stays open with no servers to act on.
 [transitions.mcp]
 navigate = ["mcp"]
 confirm = ["composer"]
 ignored = ["mcp"]
+
+# A project's panel script: the arrows read it and choose, Enter answers.
+[transitions.panel_script]
+navigate = ["panel_script"]
+confirm = ["panel_script", "composer"]
+ignored = ["panel_script"]
+
+# SUB-1273: `/blocks` draws one block. Its script's Alt keys arrive as their own event, not as a mode key.
+[transitions.blocks]
+navigate = ["blocks"]
+confirm = ["blocks"]
+ignored = ["blocks"]
+
+# `/plugins` keeps every key while open. A page is one level in: details, access, activity,
+# search, or a change waiting for Enter. Leaving a waiting change by Escape or interrupt
+# declines it. After a change the outcome names the last one made.
+[transitions.plugins_list]
+navigate = ["plugins_list"]
+confirm = ["plugins_list", "plugins_page"]
+ignored = ["plugins_list", "plugins_page"]
+
+[transitions.plugins_page]
+navigate = ["plugins_page"]
+confirm = ["plugins_list", "plugins_page"]
+ignored = ["plugins_list", "plugins_page"]
 
 [transitions.model_agent]
 navigate = ["model_agent"]

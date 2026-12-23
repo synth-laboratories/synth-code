@@ -4,16 +4,45 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterable
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from uuid import uuid4
 
 from . import permission_mode
-from .client import Client, Rejected, bound_workspace, build_session_model_picker
+from .agent_labels import AGENT_NAMES
+from .client import Client, Rejected, bound_workspace
+from .command_menu import Menu, Moment, grouped_help, offer, worded
 from .commands import (
-    Action, AgentUi, AgentUiPolicy, Cancel, Command, CommandResult, Dock, Failed, Feedback,
-    FollowLink, Layout, Link, OpenRun, Operate, Overlay, Panel, PanelGroup, Research, RunOpening,
-    SelectEvent, Skills, StatusRow, Steer, View, Withdraw, WorkflowInspection,
+    Action,
+    AgentUi,
+    AgentUiPolicy,
+    AskFiles,
+    Cancel,
+    Command,
+    CommandResult,
+    Dock,
+    Failed,
+    Feedback,
+    FillDraft,
+    FollowLink,
+    Layout,
+    Link,
+    OpenRun,
+    Operate,
+    Overlay,
+    Panel,
+    PanelGroup,
+    Research,
+    RunOpening,
+    SelectEvent,
+    Skills,
+    StatusRow,
+    Steer,
+    View,
+    Withdraw,
+    WorkflowInspection,
 )
 from .commands import CommandSpec as _Spec
 from .composer_failed import FailedAction
@@ -23,22 +52,37 @@ from .edition import (
     EditionUnavailable,
     Feature,
     SubagentsPack,
-    command_available,
     require_feature,
 )
-from .history_wire import input_text, message_text
-from .labels import code_label
+from .history_wire import message_text, shown_input
+from .labels import code_label, refusal_words
 from .limits import LIMITS
 from .omission import clip_bytes
 from .permission_mode import PermissionMode
+from .unfinished_work import resume_work
 
 # A generated `/new` run id is `run-` plus this many hex digits of a uuid4: short enough to
 # type into `/resume`, wide enough (48 bits) that two runs in one store never collide.
 RUN_SUFFIX_HEX = 12
-from . import approvals, context_panel, history, subscriptions
-from .notify import notify_handler
+from . import (
+    approval_summary,
+    approvals,
+    context_panel,
+    context_summary,
+    history,
+    session_status,
+    subscriptions,
+)
+from .lite_plugins.discovery import command_offered
+from .lite_plugins.setup import off_line
 from .memory_command import memory_handler
+from .notify import notify_handler
 from .operator import format_preview
+from .plugin_packages import NOT_INSTALLED
+from .rerun import Installed, Rerun, changes, past_request
+from .side_panel import MANAGER_AGENT
+from .terminal_blocks import blocks_handler
+from .terminal_plugins import owner_session, plugins_handler
 
 __all__ = [
     "Command",
@@ -54,16 +98,20 @@ __all__ = [
     "study_result",
 ]
 
-def resolve(draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF) -> Command:
+def resolve(
+    draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
+) -> Command:
     """Resolve a slash spelling to its canonical command and argument text."""
     words = draft.split(maxsplit=1)
     if not words or not words[0].startswith("/"):
         raise ValueError("Expected a slash command")
     token = words[0][1:]
     spec = _LOOKUP.get(token)
-    if spec is None or not command_available(spec.name, edition, pack):
-        raise ValueError(f"Unknown command /{token}. See /help.")
+    if spec is None or not command_offered(spec.name, edition, pack, workspace):
+        raise ValueError((spec and off_line(spec.name, edition, pack, workspace)) or f"Unknown command /{token} · /help")
     rest = words[1].strip() if len(words) == 2 else ""
+    if (verb := rest.split(maxsplit=1)[:1]) and (part := dict(spec.verbs).get(verb[0])):
+        return resolve(f"/{part} {rest.removeprefix(verb[0])}", edition, pack)
     if rest and not spec.arguments:
         raise ValueError(f"Usage: {spec.usage(spec.name, edition)}")
     if spec.name == "event":
@@ -83,11 +131,8 @@ def composition_result(receipt: dict) -> str:
     ]
     return "\n".join(
         [
-            "Active composition",
-            f"Profile {receipt['profile'] or 'None'}",
-            f"Plugins {plugins or 'None'}",
-            "Capabilities",
-            *(capabilities or ["None"]),
+            f"Plugins       {plugins or '–'}",
+            f"Capabilities  {', '.join(capabilities) or '–'}",
         ]
     )
 
@@ -111,16 +156,9 @@ def study_result(receipt: dict) -> str:
 
 def public_role(role: str | None) -> str:
     """Label built-in roles without treating unclassified actors as subagents."""
-    return {
-        None: "Core",
-        "core": "Core",
-        "agent": "Core",
-        "side": "Side",
-        "side-agent": "Side",
-        "side_agent": "Side",
-        "owner": "You",
-        "manager": "Manager",
-    }.get(role, role)
+    if role is None:
+        return AGENT_NAMES["core"]
+    return AGENT_NAMES.get("side" if role in ("side-agent", "side_agent") else role, role)
 
 
 def permission_modes(edition: Edition) -> tuple[PermissionMode, ...]:
@@ -171,12 +209,14 @@ def _identifier(value: str) -> bool:
     return re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value) is not None
 
 
-def menu(prefix: str = "", edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF) -> tuple[str, ...]:
+def menu(
+    prefix: str = "", edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
+) -> tuple[str, ...]:
     """Return menu rows for the slash draft, including discoverable aliases."""
     token, *_ = prefix.split(maxsplit=1) or [""]
     matches = []
     for spec in _COMMANDS:
-        if not command_available(spec.name, edition, pack):
+        if not command_offered(spec.name, edition, pack, workspace):
             continue
         names = tuple(
             name for name in spec.spellings if name.startswith(token.removeprefix("/"))
@@ -187,18 +227,28 @@ def menu(prefix: str = "", edition: Edition = Edition.BETA, pack: SubagentsPack 
     return tuple(matches)
 
 
-def completions(draft, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF):
-    if not draft.startswith("/") or any(ch.isspace() for ch in draft):
-        return []
-    prefix = draft[1:]
-    choices = [
-        ("/" + name, spec)
-        for name, spec in _LOOKUP.items()
-        if name.startswith(prefix)
-        and (prefix or name == spec.name)
-        and command_available(spec.name, edition, pack)
-    ]
-    return sorted(choices, key=lambda choice: (choice[0] != draft, choice[0]))
+def offered(
+    draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
+    *, moments: Iterable[Moment] = (), authored: Iterable[str] = (),
+) -> Menu:
+    """The slash menu for DRAFT; AUTHORED are the commands entered in this session, oldest first."""
+    if not draft.startswith("/"):
+        return Menu()
+    exact = _LOOKUP.get(draft[1:])
+    if exact is not None and not command_offered(exact.name, edition, pack, workspace):
+        # Spelled in full but not in this build: Enter says so instead of filling in another command.
+        return Menu()
+    moments = tuple(moments)
+    specs = [worded(spec, moments) for spec in _COMMANDS if command_offered(spec.name, edition, pack, workspace)]
+    words = [line.split(maxsplit=1)[0].removeprefix("/") for line in authored if line.startswith("/")]
+    recent = [_LOOKUP[word].name for word in reversed(words) if word in _LOOKUP]
+    return offer(draft, specs, moments=moments, recent=recent)
+
+
+def completions(
+    draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
+):
+    return list(offered(draft, edition, pack, workspace).choices)
 
 
 def run_names(client: Client) -> tuple[str, ...]:
@@ -209,67 +259,13 @@ def run_names(client: Client) -> tuple[str, ...]:
 def resume_menu(client: Client) -> str:
     """Show which recorded runs can be opened through /resume."""
     rows = [f"{run} (current)" if run == client.run else run for run in run_names(client)]
-    return "\n".join(["Recorded runs", *(rows or ["No recorded runs"])])
+    return "\n".join(["Runs", *(rows or ["No earlier runs"])])
 
 
-def _context(client: Client) -> tuple[list[str], list[str], list[str]]:
-    return _context_rows(client.run, client.send("owner_view"))
-
-
-def _context_rows(run, view) -> tuple[list[str], list[str], list[str]]:
-    phase = view["phase"]
-    status = [
-        f"Run {run}",
-        f"Phase {code_label(phase) if isinstance(phase, str) and phase else 'Unknown'}",
-        f"Journal cursor {view['cursor']}",
-    ]
-    if (revision := view["profile_revision"]) is not None:
-        status.append(f"Profile {profile_revision_label(revision)}")
-        models = role_bindings(view["profile"])
-    else:
-        status.append("Profile unconfigured")
-        models = ["Agent · unconfigured", "Side agent · unconfigured"]
-    checkpoint = view["checkpoint"]
-    checkpoint_lines = (
-        [
-            f"Checkpoint {checkpoint['id']} · #{checkpoint['seq']} · through #{checkpoint['through']}",
-            checkpoint["summary"],
-        ]
-        if checkpoint is not None
-        else ["No checkpoint"]
-    )
-    status.extend(_context_usage_rows(view.get("context_usage")))
-    return status, models, checkpoint_lines
-
-
-_PROFILE_DIGEST = re.compile(r"[0-9a-f]{16,64}")
-
-
-def profile_revision_label(revision: object) -> str:
-    """A profile revision by name; a content digest is not a name, so it reads `Configured`."""
-    text = str(revision).strip()
-    if not text:
-        return "Unknown"
-    return "Configured" if _PROFILE_DIGEST.fullmatch(text) else text
-
-
-def _context_usage_rows(usage: dict | None) -> list[str]:
-    def number(value: int | None) -> str:
-        return f"{value:,}" if type(value) is int and value >= 0 else "Unknown"
-
-    usage = usage or {}
-    report = usage.get("last_report") or {}
-    total, cached = report.get("input_tokens"), report.get("cached_tokens")
-    uncached = total - cached if type(total) is int and type(cached) is int else None
-    return [
-        "Core context usage",
-        f"Latest reserved context · {reserved} bytes" if (reserved := number(usage.get('reserved_context_bytes'))) != "Unknown"
-        else "Latest reserved context · Unknown",
-        # The report's journal seq names nothing the owner knows (qya3 01B: `· #77`).
-        "Last provider usage · tokens",
-        f"Input {number(total)} · cached {number(cached)} · uncached {number(uncached)}",
-        f"Output {number(report.get('output_tokens'))} · reasoning {number(report.get('reasoning_tokens'))}",
-    ]
+def _role_bindings(view: dict) -> list[str]:
+    if view["profile_revision"] is None:
+        return ["Agent · not set up", "Side agent · not set up"]
+    return role_bindings(view["profile"])
 
 
 _NODE_LABELS = {"core": "Core", "side": "Side agent", "subagent": "Subagent"}
@@ -277,23 +273,14 @@ _NODE_LABELS = {"core": "Core", "side": "Side agent", "subagent": "Subagent"}
 
 def _agents(client: Client) -> str:
     view = client.send("owner_view")
-    _, bindings, _ = _context_rows(client.run, view)
     nodes = view["nodes"]
-    lines = list(bindings)
-    if all(node["class"] != "subagent" for node in nodes):
-        lines.append("Subagents · none")
+    lines = _role_bindings(view)
     for node in nodes:
-        identity, parent, phase, node_class = (
-            node["id"],
-            node["parent"],
-            node["state"],
-            node["class"],
-        )
-        label = _NODE_LABELS[node_class]
-        if node_class == "side":
-            lines.append(f"{label} {identity} · {phase}")
-        else:
-            lines.append(f"{label} {identity} · parent {public_role(parent)} · {phase}")
+        # Every subagent of Core says nothing about its parent; one of another agent names it.
+        parent = "" if node["class"] == "side" or node["parent"] == "core" else f"for {public_role(node['parent'])}"
+        lines.append(" · ".join(filter(None, (f"{_NODE_LABELS[node['class']]} {node['id']}", code_label(node["state"]), parent))))
+    if all(node["class"] != "subagent" for node in nodes):
+        lines.append("No subagents")
     return "\n".join(lines)
 
 
@@ -307,7 +294,7 @@ def _checkpoint_input(client: Client, operation: str) -> tuple[int, str]:
     for row in reversed(snapshot["transcript"]):
         if row["kind"] == "input":
             role = "owner"
-            text = input_text(row["parts"])
+            text = shown_input(row)
         elif row["kind"] == "message":
             role = row["role"]
             text = message_text(client, row)
@@ -387,7 +374,10 @@ def records_failed_outcome(draft: str) -> bool:
 
 # Subcommands whose text is private (`/memory remember TEXT`): it goes to the memory store only,
 # never to the echo row, the saved view, the draft, history, the journal or a log.
-_PRIVATE_SUBCOMMANDS: dict[str, frozenset[str]] = {"memory": frozenset({"remember"})}
+_PRIVATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "memory": frozenset({"remember"}),
+    "notebook": frozenset({"capture", "search", "open"}),
+}
 
 
 def private_command(draft: str) -> str | None:
@@ -428,6 +418,8 @@ def public_command(draft: str) -> str:
 def _login(command: Command, client: Client) -> StatusRow:
     if client.viewer is not None:
         raise ValueError("Login requires the owner terminal")
+    if command.rest not in ("", "status"):
+        client.rate_limit_tracker = None  # The figures may belong to the previous account.
     return StatusRow(subscriptions.synth_login(command.rest))
 
 
@@ -444,7 +436,13 @@ def _view(view: View):
 
 
 def _help(command: Command, client: Client) -> Overlay:
-    return Overlay("\n".join(menu(edition=client.edition, pack=command.pack)))
+    workspace = bound_workspace(client)
+    moments = (Moment.PAUSED,) if _pauses(client) else ()
+    rows = {
+        spec.name: f"{' · '.join(spec.usage(name, client.edition) for name in spec.spellings)}  {worded(spec, moments).help}"
+        for spec in _COMMANDS if command_offered(spec.name, client.edition, command.pack, workspace)
+    }
+    return Overlay(grouped_help(rows))
 
 
 def _portals(command: Command, client: Client) -> Overlay:
@@ -475,7 +473,7 @@ def _portals(command: Command, client: Client) -> Overlay:
         frame = portal.frame()
         ids = frame.get("ids") if isinstance(frame, Mapping) else None
         if not isinstance(ids, list):
-            raise ValueError("Malformed portal frame")
+            raise ValueError("Malformed portal frame")  # noqa: TRY004 - a malformed frame is a ValueError, as in the other refusals here
         if len(fields) == 2:
             if not fields[1].isascii() or not fields[1].isdigit() or len(fields[1]) > 2:
                 raise ValueError("Invalid page number")
@@ -489,38 +487,59 @@ def _portals(command: Command, client: Client) -> Overlay:
         raise ValueError("Attach to the running daemon to open portals") from exc
 
 
-def _status(_command: Command, client: Client) -> Overlay:
-    status, _, _ = _context(client)
-    return Overlay("\n".join(status))
+def _status(command: Command, client: Client) -> Dock | Overlay:
+    """`/status` docks where `/context` does; `--json` has the recorded values."""
+    if command.rest not in ("", "--json"):
+        raise ValueError("Usage: /status [--json]")
+    from .terminal_footer import (
+        limits_row,  # Lazy: the footer reads the picker, which reads this module.
+    )
+
+    view = client.send("owner_view")
+    profile = view["profile"] if view["profile_revision"] is not None else None
+    status = session_status.gather(
+        client.run, view, client.session_facts, bound_workspace(client),
+        limits_row(client.rate_limit_tracker, profile["core"] if profile else None), _installed_version(),
+    )
+    return Overlay(status.to_json()) if command.rest else Dock(partial(context_summary.render_status, status))
 
 
 def model_bindings(client: Client) -> str:
-    _, models, _ = _context(client)
-    return "\n".join(["Role bindings", *models])
+    return "\n".join(["Role bindings", *_role_bindings(client.send("owner_view"))])
 
 
 def _context_dock(command: Command, client: Client) -> Dock | Overlay:
-    """`/context` docks above the composer; `/context --json` shows the structured JSON overlay."""
-    if command.rest not in ("", "--json"):
-        raise ValueError("Usage: /context [--json]")
+    """`/context` docks above the composer; `details` lists every source and `--json` the recorded values."""
+    if command.rest not in ("", "details", "--json"):
+        raise ValueError("Usage: /context [details|--json]")
     view = client.send("owner_view")
     profile = view["profile"] if view["profile_revision"] is not None else None
     core_model = binding_detail(profile["core"]) if profile else "unconfigured"
-    model = context_panel.gather(client.run, view, bound_workspace(client), core_model)
+    model = context_panel.gather(client.run, view, bound_workspace(client), core_model, state=client.state)
     if command.rest == "--json":
         return Overlay(context_panel.to_json(model))
-    return Dock(partial(context_panel.render, model))
+    if command.rest == "details":
+        return Dock(partial(context_panel.render, model))
+    facts = client.session_facts or session_status.SessionFacts()
+    core = facts.model or (profile["core"] if profile else None)
+    return Dock(partial(context_summary.render_summary, model, session_status.fill_of(view, core)))
 
 
 def _agents_overlay(_command: Command, client: Client) -> Overlay:
     return Overlay(_agents(client))
 
 
-def _version(_command: Command, _client: Client) -> Overlay:
+def _installed_version() -> str | None:
     try:
-        return Overlay(f"Synth Code {version('synth-code')}")
-    except PackageNotFoundError as exc:
-        raise ValueError("Synth Code package metadata is unavailable") from exc
+        return version("synth-code")
+    except PackageNotFoundError:
+        return None
+
+
+def _version(_command: Command, _client: Client) -> Overlay:
+    if (installed := _installed_version()) is None:
+        raise ValueError("Synth Code package metadata is unavailable")
+    return Overlay(f"Synth Code {installed}")
 
 
 def _action(action: Action):
@@ -543,8 +562,21 @@ def _new_run(command: Command, client: Client) -> OpenRun:
     return OpenRun(RunOpening.NEW, command.rest or ("run-" + uuid4().hex[:RUN_SUFFIX_HEX]))
 
 
-def _resume(command: Command, client: Client) -> Overlay | OpenRun:
-    return OpenRun(RunOpening.RESUME, command.rest) if command.rest else Overlay(resume_menu(client))
+def _pauses(client: Client) -> list[str]:
+    """The paused providers that `/resume` lets go on; a viewer cannot."""
+    if client.viewer is not None:
+        return []
+    return [pause["provider"] for pause in client.send("owner_view").get("provider_pauses") or ()]
+
+
+def _resume(command: Command, client: Client) -> Overlay | OpenRun | StatusRow:
+    """`/resume RUN` opens a run. Without a run it goes on with this one where it is paused, else it lists the runs."""
+    if command.rest:
+        return OpenRun(RunOpening.RESUME, command.rest)
+    if pauses := _pauses(client):
+        resume_work(client, pauses)
+        return StatusRow("Resumed")
+    return Overlay(resume_menu(client))
 
 
 _AGENT_UI = "agent-ui "
@@ -560,6 +592,19 @@ def _layout(command: Command, _client: Client) -> Action | AgentUi | Layout:
     if command.rest == Action.RELOAD.value:
         return Action.RELOAD
     return Layout(command.rest)
+
+
+def _manager(command: Command, client: Client) -> Action | Overlay | OpenRun | Operate:
+    """Manager's chat, one of its sessions, or a message to it like `/ask manager MESSAGE`."""
+    if not command.rest:
+        return Action.MANAGER
+    words = command.rest.split()
+    if words != ["sessions"] and not (len(words) == 2 and words[0] == "open" and words[1].isdecimal()):
+        return Operate(f"ask {MANAGER_AGENT} {command.rest}")
+    from .companion import manager_sessions
+    from .companion.storage import Local
+
+    return manager_sessions.command(command.rest, Local(client, bound_workspace(client)), run_names(client))
 
 
 def _panel(command: Command, _client: Client) -> Panel:
@@ -590,58 +635,13 @@ def _mcp(command: Command, client: Client) -> Action | Overlay | StatusRow:
 
 def _companion(command: Command, client: Client) -> Overlay:
     require_feature(Feature.SIDE_AGENTS_MCP)
-    if client.viewer is not None or "side_angel_v1" not in client.capabilities:
-        raise ValueError("Owner session with Side Angel support required")
+    owner_session(client)
     from .companion import terminal as companion_terminal
     try:
         return companion_terminal.dispatch(command, client)
     except (KeyError, ValueError, OSError, TypeError) as error:
         from .companion.bridge import refusal
-        raise ValueError(refusal(error)) from error
-
-
-def _plugins(command: Command, client: Client) -> Overlay:
-    if client.viewer is not None or "side_angel_v1" not in client.capabilities:
-        raise ValueError("Owner session with Side Angel support required")
-    from pathlib import Path
-
-    from .plugin_registry_types import RegistryContext
-    from .plugin_runtime.permissions import PermissionEnforcer
-    from .plugin_sdk.packaging import PackageManager
-    from .plugins_ui import PluginsUIController
-    from .plugins_ui.models import PluginsUiError
-    from .plugins_ui.pending_reads import pending_plugin_reads
-    from .plugins_ui.slash_handler import handle_plugins_slash
-
-    controller = getattr(client, "plugins_ui_controller", None)
-    if not isinstance(controller, PluginsUIController):
-        workspace = bound_workspace(client)
-        raw_store = getattr(client, "plugins_store_root", None)
-        store_root = Path(raw_store) if isinstance(raw_store, (str, Path)) else (workspace / ".synth" / "plugins")
-        enforcer = getattr(client, "permission_enforcer", None)
-        if not isinstance(enforcer, PermissionEnforcer):
-            enforcer = PermissionEnforcer()
-        controller = PluginsUIController(
-            lambda: RegistryContext(workspace=workspace, client=client),
-            permission_enforcer=enforcer,
-            package_manager=PackageManager(store_root),
-            active_jobs_provider=partial(pending_plugin_reads, client),
-        )
-        for attr, value in (
-            ("plugins_ui_controller", controller),
-            ("plugins_store_root", store_root),
-            ("permission_enforcer", enforcer),
-        ):
-            try:
-                setattr(client, attr, value)
-            except (AttributeError, TypeError):
-                pass
-    command_text = f"/{command.name} {command.rest}".strip()
-    try:
-        response = handle_plugins_slash(controller, command_text, client_id="tui")
-    except PluginsUiError as error:
-        raise ValueError(error.detail) from error
-    return Overlay(response.rendered)
+        raise ValueError(refusal_words(refusal(error))) from error
 
 
 _MODEL_UI_SUBCOMMANDS = frozenset({
@@ -655,6 +655,7 @@ _MODEL_UI_SUBCOMMANDS = frozenset({
 
 
 def _model_ui_picker(client: Client, role: str | None = None):
+    """The session picker, showing the runtime's current model and effort for each role."""
     from .model_ui import TuiModelPicker, UnifiedModelPicker
 
     attached = getattr(client, "model_ui_picker", None)
@@ -668,6 +669,8 @@ def _model_ui_picker(client: Client, role: str | None = None):
         if callable(ensure):
             picker = ensure()
         else:
+            from .session_model_picker import build_session_model_picker
+
             picker = build_session_model_picker(client)
             try:
                 client.model_ui_picker = picker
@@ -679,32 +682,10 @@ def _model_ui_picker(client: Client, role: str | None = None):
     return tui
 
 
-def _sync_model_selection(client: Client, receipt, *, required: bool) -> None:
-    if receipt is None:
-        return
-    apply_hook = getattr(client, "apply_model_selection", None)
-    if callable(apply_hook):
-        apply_hook(receipt)
-        return
-    if not required:
-        return
-    on_select = getattr(client, "on_model_select", None)
-    if callable(on_select):
-        on_select(receipt)
-    send = getattr(client, "send", None)
-    if callable(send):
-        target_effort = (
-            receipt.pending_effort.value
-            if receipt.pending_effort is not None
-            else (receipt.effort.value if receipt.effort is not None else None)
-        )
-        send(
-            "set_model",
-            role=receipt.role,
-            provider=receipt.provider_id,
-            model=receipt.model_id,
-            effort=target_effort,
-        )
+def _sync_model_selection(client: Client, tui) -> str:
+    """Send the picker's selection to the runtime. Returns the effort text the runtime reports."""
+    client.apply_model_selection(tui.picker.receipt(tui.active_role))
+    return tui.picker.binding(tui.active_role).effort_display
 
 
 def _resolve_model_token(proj, token: str) -> tuple[str, str]:
@@ -763,8 +744,8 @@ def _model(command: Command, client: Client) -> Action | Overlay | StatusRow:
                 model_id=model_id,
                 effort=effort,
             )
-            _sync_model_selection(client, receipt, required=True)
-            return StatusRow(" · ".join(filter(None, (receipt.target_label, receipt.display_name, receipt.effort_display))))
+            effort_display = _sync_model_selection(client, tui)
+            return StatusRow(" · ".join(filter(None, (receipt.target_label, receipt.display_name, effort_display))))
         if sub == "effort":
             if len(args) not in (1, 2):
                 raise ValueError("Usage: /model effort [ROLE] EFFORT")
@@ -787,8 +768,8 @@ def _model(command: Command, client: Client) -> Action | Overlay | StatusRow:
                 effort=effort,
                 service_tier=binding.service_tier,
             )
-            _sync_model_selection(client, receipt, required=True)
-            return StatusRow(" · ".join(filter(None, (receipt.target_label, receipt.display_name, receipt.effort_display))))
+            effort_display = _sync_model_selection(client, tui)
+            return StatusRow(" · ".join(filter(None, (receipt.target_label, receipt.display_name, effort_display))))
         if sub == "pending":
             tui = _model_ui_picker(client, args[0] if args else None)
             proj = tui.picker.projection(tui.active_role)
@@ -803,7 +784,7 @@ def _model(command: Command, client: Client) -> Action | Overlay | StatusRow:
             res = tui.cancel_pending_effort()
             if not res.accepted:
                 raise ValueError(res.message or "No pending effort change to cancel")
-            _sync_model_selection(client, tui.picker.receipt(tui.active_role), required=False)
+            _sync_model_selection(client, tui)
             return StatusRow(res.message or "Pending effort canceled")
         if len(args) not in (1, 2):
             raise ValueError("Usage: /model revise-pending [ROLE] EFFORT")
@@ -812,8 +793,7 @@ def _model(command: Command, client: Client) -> Action | Overlay | StatusRow:
         res = tui.revise_pending_effort(effort)
         if not res.accepted:
             raise ValueError(res.message or f"Could not revise pending effort to {effort}")
-        _sync_model_selection(client, tui.picker.receipt(tui.active_role), required=False)
-        return StatusRow(res.message or f"Pending effort revised to {effort}")
+        return StatusRow(_sync_model_selection(client, tui))
     except PickerError as error:
         raise ValueError(error.detail) from error
 
@@ -847,9 +827,24 @@ def _link(link: Link):
     return handler
 
 
-def _research_lite(command: Command, client: Client) -> Overlay:
-    from . import research_lite
+def _notebook(command: Command, client: Client) -> Overlay:
+    notebook = require_feature(Feature.NOTEBOOK)
+    try:
+        return Overlay(notebook.run_slash(bound_workspace(client), client.run, command.rest))
+    except notebook.NavigationError as refused:
+        return Overlay(f"Notebook · {refusal_words(str(refused))}")
 
+
+def _research_lite(command: Command, client: Client) -> Overlay | AskFiles:
+    from . import research_ask, research_lite
+
+    operation, _, rest = command.rest.partition(" ")
+    if command.name == "research" and operation in ("enable", "disable", "update") and client.viewer is not None:
+        raise ValueError("Lite plugins require local owner scope")
+    if command.name == "index" and operation == "ask":
+        return research_ask.ask_command(rest)
+    if command.name == "index" and operation == "reader":
+        return Overlay(research_ask.reader_command(research_lite.ResearchLiteClient(bound_workspace(client)), rest))
     return Overlay(research_lite.dispatch_slash_command(command.name, command.rest, bound_workspace(client), owner=client))
 
 def _research(command: Command, client: Client) -> Research:
@@ -872,6 +867,34 @@ def _failed(command: Command, _client: Client) -> Failed:
     return Failed(FailedAction.parse(command.rest))
 
 
+def _rerun(command: Command, client: Client) -> FillDraft:
+    if client.viewer is not None:
+        raise ValueError("Rerun requires the owner terminal")
+    from . import plugin_registry
+
+    if len(command.rest.split()) > 1:
+        raise ValueError("Usage: /rerun [TURN]")
+    past = past_request(client, command.rest or None)
+    workspace, model = bound_workspace(client), client.send("owner_view")["profile"]["core"]
+    context = plugin_registry.RegistryContext(workspace=workspace, client=client)
+
+    def offered(name: str) -> bool:
+        if name == model:
+            return True
+        options = _model_ui_picker(client).picker.projection("core").options
+        return any(option.model_id == name and option.selectable for option in options)
+
+    def installed(package: str) -> Installed | None:
+        try:
+            plugin = plugin_registry.inspect_plugin(context, package).plugin
+        except plugin_registry.PluginNotFoundError:
+            return None
+        return Installed(plugin.enabled, plugin.identity.revision) if plugin.refusal_reason != NOT_INSTALLED else None
+
+    filled = Rerun(past.text, changes(past, workspace=workspace, model=model, offered=offered, installed=installed))
+    return FillDraft(filled.text, filled.status, filled.overlay)
+
+
 def _diff_overlay(command: Command, client: Client) -> Overlay:
     return Overlay(_diff(client, command.rest))
 
@@ -889,13 +912,13 @@ def _save_workflow(command: Command, client: Client) -> Overlay:
 
 
 def _approvals(command: Command, client: Client) -> Overlay:
-    arg = command.rest.strip()
-    if arg in {"stop", "clear"}:
-        return Overlay(approvals.clear_grants(client))
-    if arg:
+    words = command.rest.split()
+    if words and words[0] in {"stop", "clear"} and len(words) <= 2:
+        return Overlay(approvals.clear_grants(client, words[1] if len(words) == 2 else None))
+    if words:
         raise ValueError("Usage: /approvals [stop|clear]")
     listing = approvals.listing(client, history.events(client), include_effect_state=True)
-    return Overlay(approvals.format_listing(listing))
+    return Overlay(approval_summary.text(listing))
 
 
 def _settings_apply(command: Command, client: Client) -> Overlay:
@@ -903,102 +926,107 @@ def _settings_apply(command: Command, client: Client) -> Overlay:
 
 
 _COMMANDS = (
-    _Spec("help", "", "Show commands", ("commands", "?"), handler=_help),
-    _Spec("manager", "", "Open the Manager composer", handler=lambda _command, _client: Action.MANAGER),
-    _Spec("exit", "", "Detach from this run", ("quit", "detach"), destructive=True, handler=_action(Action.DETACH)),
-    _Spec("portals", "[NAME [PAGE]]", "Browse run portals", handler=_portals),
-    _Spec("status", "", "Show run phase and journal cursor", handler=_status),
-    _Spec("angel", "[ACTION [ARGS]]", "Inspect Side Angel or answer a decision", retain_draft=False, handler=_companion),
-    _Spec("keys", "[refresh]", "Inspect model, speech and plugin access", retain_draft=False, handler=_companion),
-    _Spec("plugins", "[ACTION PACK]", "Inspect standard integrations", retain_draft=False, handler=_plugins),
-    _Spec("research", "[enable|disable PLUGIN|experiments]", "Manage Lite Research plugins", handler=_research_lite),
-    _Spec("forge", "[list|create|revise|history|inspect|graph]", "Inspect Forge Lite records", handler=_research_lite),
-    _Spec("rhodes", "[list|submit|status|stream|cancel|export|replay]", "Inspect Rhodes Lite experiments", handler=_research_lite),
-    _Spec("index", "[list|add|remove|refresh|search|open|back]", "Search Index Lite evidence", handler=_research_lite),
-    _Spec("experimental", "[ACTION PACK]", "Inspect local experiments", retain_draft=False, handler=_companion),
-    _Spec("model", "[AGENT|side [MODEL [EFFORT]]]", "Choose a model for an agent or all side agents", handler=_model),
+    _Spec("help", "", "All commands", ("commands", "?"), handler=_help),
+    _Spec("manager", "[MESSAGE|sessions|open N]", "Message Manager or open its sessions", handler=_manager),
+    _Spec("exit", "", "Leave; the run goes on", ("quit", "detach"), destructive=True, handler=_action(Action.DETACH)),
+    _Spec("portals", "[NAME [PAGE]]", "Pages this run published", handler=_portals),
+    _Spec("status", "[--json]", "Model, context, cost and what is running", handler=_status),
+    _Spec("usage", "", "Limits of your connected subscriptions", handler=_action(Action.PICKER)),
+    _Spec("angel", "[ACTION [ARGS]]", "Open decisions and results of this session", retain_draft=False, handler=_companion),
+    _Spec("keys", "[refresh]", "Access to models, speech and plugins", retain_draft=False, handler=_companion),
+    _Spec("plugins", "[ACTION PACK]", "Plugins and their state", retain_draft=False, handler=plugins_handler),
+    _Spec("notebook", "search|open|capture", "Search, open or add to the research notebook", handler=_notebook),
+    _Spec("research", "[enable|disable PLUGIN|experiments]", "Research plugins and experiments", handler=_research_lite),
+    _Spec("forge", "[list|create|revise|history|inspect|graph]", "Forge records", handler=_research_lite),
+    _Spec("rhodes", "[list|submit|status|stream|cancel|export|replay]", "Rhodes experiments", handler=_research_lite),
+    _Spec("index", "[ask|reader|list|add|remove|refresh|search|open|back]", "Ask or search your files and sources", handler=_research_lite),
+    _Spec("experimental", "[ACTION PACK]", "Features still in trial", retain_draft=False, handler=_companion),
+    _Spec("model", "[AGENT|side [MODEL [EFFORT]]]", "Model for the agent, a subagent or the side agents", handler=_model),
     _Spec(
         "service-tier",
         "[AGENT] [standard|fast|ultrafast]",
-        "Choose a service tier for Core or an agent",
+        "Speed tier of an agent's model",
         handler=_action(Action.PICKER),
     ),
     _Spec(
         "permissions",
         "[manual|yolo]",
-        "Inspect or set workspace permissions",
+        "What the agent may do without asking",
         ("mode",),
         handler=_action(Action.PICKER),
     ),
-    _Spec("yolo", "", "Allow workspace writes for the core agent", handler=_action(Action.PICKER)),
-    _Spec("providers", "[set PROVIDER ROLE]", "Inspect accounts and assign providers", handler=_action(Action.PICKER)),
-    _Spec("login", "[status|synth|synth device|codex|mcp ID]", "Check or connect your Synth or Codex account", handler=_login),
+    _Spec("yolo", "", "Let the agent write without asking", handler=_action(Action.PICKER)),
+    _Spec("providers", "[set PROVIDER ROLE]", "Accounts and which agent uses them", handler=_action(Action.PICKER)),
+    _Spec("login", "[status|synth|synth device|codex|mcp ID]", "Sign in to Synth, Codex or an MCP server", handler=_login),
     _Spec("feedback", "MESSAGE", "Send feedback to Synth", retain_draft=False, handler=_feedback),
-    _Spec("layout", "[ACTION]", "Manage mounted views", handler=_layout),
+    _Spec("layout", "[ACTION]", "Layout of the views", handler=_layout),
     _Spec(
         "panels",
         "[list|show ID|hide ID|hide-all|scene NAME|screenshot [ID|--overview]|lua-check PATH]",
-        "Inspect and manage dynamic visual panels and scenes",
+        "Panels and saved scenes",
         handler=_panels,
     ),
-    _Spec("subagents", "[open|close]", "Inspect delegated agents", handler=_panel),
-    _Spec("sideagents", "[open|close]", "Show or hide side agents", ("side",), handler=_panel),
-    _Spec("mcp", "[login|tools|enable|disable|logout ID]", "Manage MCP servers for this workspace", handler=_mcp),
+    _Spec("blocks", "[ID]", "Open a block and its keys", retain_draft=False, handler=blocks_handler),
+    _Spec("subagents", "[open|close]", "Subagents and their results", handler=_panel),
+    _Spec("sideagents", "[open|close]", "Side agents: what they watch and found", ("side",), handler=_panel),
+    _Spec("mcp", "[login|tools|enable|disable|logout ID]", "MCP servers of this workspace", handler=_mcp),
     _Spec(
         "events",
         "[list|select|subscribe|poll|watch|unsubscribe …]",
-        "Inspect and manage SEP-3415 MCP event subscriptions",
+        "Events from MCP servers",
         handler=_events,
     ),
-    _Spec("sidebar", "", "Toggle the side-agent Temper inspector", handler=_view(View.SIDEBAR)),
-    _Spec("agents", "", "Show agents and delegated work", handler=_agents_overlay),
-    _Spec("context", "[--json]", "Show what the agents read: docs, skills, memory", handler=_context_dock),
-    _Spec("memory", "[units VALUE|undo|reset|recall on|off [--forget]|remember TEXT]", "Show or change this project's memory", handler=memory_handler),
-    _Spec("compact", "", "Checkpoint recent conversation excerpts", handler=_action(Action.COMPACT)),
-    _Spec("settings-apply", "[ROLE]", "Apply a queued model change now", handler=_settings_apply),
-    _Spec("version", "", "Show the installed Synth Code version", handler=_version),
-    _Spec("notify", "off|bell|osc9", "Alert when a turn finishes or an approval waits", handler=notify_handler),
-    _Spec("new", "[RUN]", "Open a new run", ("clear",), destructive=True, handler=_new_run),
-    _Spec("resume", "[RUN]", "List or open recorded runs", handler=_resume),
-    _Spec("trace", "", "Open the journal timeline", handler=_view(View.TRACE)),
-    _Spec("back", "", "Return to the conversation", handler=_view(View.BACK)),
+    _Spec("sidebar", "", "Show or hide the side column", handler=_view(View.SIDEBAR)),
+    _Spec("agents", "", "Every agent of this run", handler=_agents_overlay),
+    _Spec("context", "[details|--json]", "What fills the context, and what the agent reads", handler=_context_dock),
+    _Spec("memory", "[units VALUE|undo|reset|recall on|off [--forget]|remember TEXT]", "What this project remembers", handler=memory_handler),
+    _Spec("compact", "", "Shorten the context to a checkpoint", handler=_action(Action.COMPACT)),
+    _Spec("settings-apply", "[ROLE]", "Use a queued model change now", handler=_settings_apply),
+    _Spec("version", "", "Installed version", handler=_version),
+    _Spec("notify", "off|bell|osc9", "Alert when a turn ends or an approval waits", handler=notify_handler),
+    _Spec("new", "[RUN]", "Start a new run", ("clear",), destructive=True, handler=_new_run),
+    _Spec("resume", "[RUN]", "Open an earlier run", handler=_resume),
+    _Spec("trace", "", "Every recorded event of this run", handler=_view(View.TRACE)),
+    _Spec("back", "", "Back to the conversation", handler=_view(View.BACK)),
     _Spec("diff", "[EFFECT]", "Review a pending edit", handler=_diff_overlay),
-    _Spec("workflow", "why|preview-diff …", "Inspect workflow history or preview a revision", handler=_inspect_workflow),
+    _Spec("workflow", "why|preview-diff|save …", "A workflow's history, preview or saved copy", verbs=(("save", "save-workflow"),), handler=_inspect_workflow),
     _Spec(
         "save-workflow",
-        "FILE --name NAME --panel ID --episode ID --receipt SEQ --on KIND --field KEY --equals JSON",
+        "FILE --name NAME --panel ID --episode ID --receipt SEQ --on KIND --field KEY --equals JSON | --demonstrated --name NAME",
         "Save as workflow",
         handler=_save_workflow,
     ),
-    _Spec("event", "SEQ", "Inspect a journal event", handler=_event),
-    _Spec("command-log", "JOB [stdout|stderr] [OFFSET]", "Read command output", handler=_operate),
-    _Spec("cause", "", "Inspect the selected event’s cause", handler=_link(Link.CAUSE)),
-    _Spec("grade", "", "Inspect the selected panel’s grade", handler=_link(Link.GRADE)),
-    _Spec("constraint", "", "Inspect the selected panel’s constraint", handler=_link(Link.CONSTRAINT)),
-    _Spec("explain", "TURN [--seed SEED]", "Trace a turn or paired seed", handler=_research),
-    _Spec("recommend", "TURN", "Rank paired evidence and suggest an experiment", handler=_research),
-    _Spec("preference", "[MODE] [--note TEXT]", "Show or revise evidence order", handler=_research),
+    _Spec("event", "SEQ", "One recorded event", handler=_event),
+    _Spec("command-log", "JOB [stdout|stderr] [OFFSET]", "Output of a command", handler=_operate),
+    _Spec("cause", "", "What caused the selected event", handler=_link(Link.CAUSE)),
+    _Spec("grade", "", "Grade of the selected panel", handler=_link(Link.GRADE)),
+    _Spec("constraint", "", "Constraint of the selected panel", handler=_link(Link.CONSTRAINT)),
+    _Spec("explain", "TURN [--seed SEED]", "Why a turn or a paired seed came out as it did", handler=_research),
+    _Spec("recommend", "TURN", "Rank paired evidence and suggest the next experiment", handler=_research),
+    _Spec("preference", "[MODE] [--note TEXT]", "Order of the evidence", handler=_research),
     _Spec("choose", "TURN SEED REASON", "Record the next experiment", handler=_research),
-    _Spec("study", "SPEC STAGE [ROUND]", "Seed, propose, or grade a study", handler=_operate),
+    _Spec("study", "SPEC STAGE [ROUND]", "Seed, propose or grade a study", handler=_operate),
     _Spec("trial", "", "Compare public evidence", handler=_action(Action.TRIAL)),
-    _Spec("panel", "SEQ", "Open a decision panel", handler=_operate),
-    _Spec("ask", "agent|side-agent MESSAGE", "Ask a role", public_arguments="agent MESSAGE", handler=_operate),
-    _Spec("edit", "FILE REQUEST", "Propose a file edit", handler=_operate),
-    _Spec("create", "FILE REQUEST", "Propose a new file", handler=_operate),
-    _Spec("review", "EFFECT", "Inspect an edit receipt", handler=_operate),
-    _Spec("approve", "[EFFECT] [DIGEST]", "Approve and apply a matching edit", handler=_operate),
-    _Spec("deny", "[EFFECT] [DIGEST]", "Deny a matching edit", handler=_operate),
-    _Spec("approvals", "[stop]", "List pending approvals; stop stops session auto-approval", handler=_approvals),
-    _Spec("steer", "[TURN] MESSAGE", "Steer the current turn", handler=_steer),
-    _Spec("cancel", "[TURN]", "Cancel the current turn", handler=_cancel),
-    _Spec("failed", "retry|edit|discard", "Retry, edit or discard the oldest failed input", handler=_failed),
-    _Spec("withdraw", "[N]", "Withdraw a typed-ahead prompt before it is sent", handler=_withdraw),
-    _Spec("checkpoint", "SEQ SUMMARY", "Record a context checkpoint", handler=_operate),
-    _Spec("composition", "", "Show active capabilities", handler=_operate),
-    _Spec("skills", "[ACTION [NAME]]", "List or configure skills", handler=_skills),
+    _Spec("panel", "SEQ", "A decision panel", handler=_operate),
+    _Spec("ask", "agent|side-agent MESSAGE", "Message one agent", public_arguments="agent MESSAGE", handler=_operate),
+    _Spec("edit", "FILE REQUEST", "Ask for an edit to a file", handler=_operate),
+    _Spec("create", "FILE REQUEST", "Ask for a new file", handler=_operate),
+    _Spec("review", "EFFECT", "Receipt of an edit", handler=_operate),
+    _Spec("approve", "[EFFECT] [DIGEST]", "Approve and apply an edit", handler=_operate),
+    _Spec("deny", "[EFFECT] [DIGEST]", "Deny an edit", handler=_operate),
+    _Spec("later", "[EFFECT] [DIGEST]", "Leave an offered pack off for now", handler=_operate),
+    _Spec("approvals", "[approve|deny|stop]", "Approvals that wait for an answer", verbs=(("approve", "approve"), ("deny", "deny")), handler=_approvals),
+    _Spec("steer", "[TURN] MESSAGE", "Add to the turn that is running", handler=_steer),
+    _Spec("cancel", "[TURN]", "Stop the turn that is running", handler=_cancel),
+    _Spec("failed", "retry|edit|discard", "A message that was not delivered", handler=_failed),
+    _Spec("rerun", "[TURN]", "An earlier request again, with what changed since", handler=_rerun),
+    _Spec("withdraw", "[N]", "Take back a queued message", handler=_withdraw),
+    _Spec("checkpoint", "SEQ SUMMARY", "Record a checkpoint", handler=_operate),
+    _Spec("composition", "", "Plugins and capabilities of this run", handler=_operate),
+    _Spec("skills", "[ACTION [NAME]]", "Skills and which are on", handler=_skills),
     _Spec("note", "KIND SCOPE ID REVISION TEXT", "Revise a document", handler=_operate),
     _Spec("profile", "FILE", "Load a profile", handler=_operate),
-    _Spec("publish", "NOTEBOOK SEQ", "Publish a notebook at a journal cursor", handler=_operate),
+    _Spec("publish", "NOTEBOOK SEQ", "Publish a notebook", handler=_operate),
     _Spec("pin", "NOTEBOOK PANEL CURSOR TRIAL [SHA256]", "Pin a panel with its trial receipt", handler=_operate),
 )
 _LOOKUP = {name: spec for spec in _COMMANDS for name in spec.spellings}

@@ -6,6 +6,9 @@ use engine_core::limits::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// What a journal source counts: the facts of its kind.
+pub(crate) const JOURNAL_COUNT: &str = "events";
+
 /// What a monitor watches. `Probe` runs a read-only command and needs user approval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -27,6 +30,14 @@ impl Source {
     /// Sources that can only be read by polling; only these (and `stale`) may use `interval`.
     fn polled(&self) -> bool {
         matches!(self, Self::Probe { .. } | Self::File { .. })
+    }
+
+    /// Sources whose readings carry the producer's own ending, which `outcome` compares.
+    fn reports_outcome(&self) -> bool {
+        match self {
+            Self::Job { .. } | Self::Hillclimb { .. } => true,
+            Self::Panel { .. } | Self::Glyph { .. } | Self::Journal { .. } | Self::File { .. } | Self::Probe { .. } => false,
+        }
     }
 
     fn name(&self) -> &str {
@@ -281,6 +292,11 @@ pub(crate) enum SpecInvalid {
     NumberNotFinite,
     RateRangeInverted,
     SnapshotHasNoHeartbeat,
+    /// This source never says how its producer ended, so an `outcome` could never match. A stream
+    /// and a probe report `finished` and `failed`.
+    OutcomeNotReported,
+    /// A journal source counts one thing, so a `count` of any other kind could never match.
+    JournalCountUnknown { counted: &'static str },
     /// Workspace file glob is absolute, traverses `..`, or contains invalid characters.
     FileGlobInvalid { cause: String },
 }
@@ -315,6 +331,14 @@ impl MonitorSpec {
         }
         if self.expects_heartbeat_from_snapshot() {
             return Err(SpecInvalid::SnapshotHasNoHeartbeat);
+        }
+        if matches!(self.condition, Condition::Outcome { .. }) && !self.source.reports_outcome() {
+            return Err(SpecInvalid::OutcomeNotReported);
+        }
+        if let (Source::Journal { .. }, Condition::Count { kind, .. }) = (&self.source, &self.condition)
+            && kind != JOURNAL_COUNT
+        {
+            return Err(SpecInvalid::JournalCountUnknown { counted: JOURNAL_COUNT });
         }
         if let Source::File { glob } = &self.source
             && let Err(cause) = super::file_observer::validate_file_glob(glob)
@@ -455,7 +479,7 @@ impl ProbeObservationError {
                 detail.exit_code = *exit_code;
                 detail.signal = *signal;
                 detail.stderr_tail = stderr_tail.clone();
-                if stderr_tail.iter().any(|line| is_write_denial(line)) {
+                if stderr_tail.iter().any(|line| crate::system_refusal::is_reported(line)) {
                     detail.hint = Some(PROBE_COMMAND_RUN_HINT);
                 }
             }
@@ -546,13 +570,6 @@ fn bound_refusal_cause(cause: String) -> String {
 
 /// Hint on a probe that timed out or tried to write: probes only observe (SYN-6711).
 pub(crate) const PROBE_COMMAND_RUN_HINT: &str = "probes only observe (read-only, offline, short time limit); run builds, benchmarks and anything that writes with command_run";
-
-/// Sandbox write denials as the OS reports them (Seatbelt: EPERM; bwrap read-only bind: EROFS).
-fn is_write_denial(line: &str) -> bool {
-    ["Operation not permitted", "Read-only file system", "Permission denied"]
-        .iter()
-        .any(|needle| line.contains(needle))
-}
 
 /// Why an observation cannot be evaluated (the per-evaluation bound).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

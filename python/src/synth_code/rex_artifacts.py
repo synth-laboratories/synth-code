@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .limits import LIMITS
-from .rex_protocol import OSC7577_TOKEN_ENV
+from .rex_environment import rex_environment
 from .rex_view import RexJobRefused
 
 
@@ -27,11 +27,7 @@ def pull(job, session, artifact, destination):
     if not digest or not source.is_absolute():
         raise RexJobRefused("rex_artifact_digest_missing", "pull")
     destination = destination.absolute()
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"REX_SERVER", "REX_BLOCK", OSC7577_TOKEN_ENV}
-    }
+    env = rex_environment()
     try:
         with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
             staged = Path(directory) / "download"

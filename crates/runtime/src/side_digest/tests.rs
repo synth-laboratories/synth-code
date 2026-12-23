@@ -104,7 +104,7 @@ fn record_refused_workspace_evaluate(
     };
     let receipt = raw(&format!(r#"{{"turn":"resp_{step}"}}"#))?;
     record_answered(tx, &key, &receipt, &[], std::slice::from_ref(&call))?;
-    record_workspace_tools_started(tx, &key, "core", reservation, std::slice::from_ref(&call))?;
+    record_workspace_tools_started(tx, &key, "inkling-2-mini", "core", reservation, std::slice::from_ref(&call))?;
     record_awaiting_approval(tx, &key, call_id, effect_id)?;
     let refusal = json!({
         "code": "workspace_evaluator_refused",
@@ -220,7 +220,7 @@ fn completed_workspace_evaluate_is_named_in_manager_digest() -> Result<()> {
     let calls = std::slice::from_ref(&call);
     record_requested(&tx, &key, journal.reservation, &raw(r#"{"step":0,"input":[]}"#)?)?;
     record_answered(&tx, &key, &raw(r#"{"turn":"resp_0"}"#)?, &[], calls)?;
-    record_workspace_tools_started(&tx, &key, "core", journal.reservation, calls)?;
+    record_workspace_tools_started(&tx, &key, "inkling-2-mini", "core", journal.reservation, calls)?;
     record_awaiting_approval(&tx, &key, &call.call_id, "eff-eval-complete")?;
     record_call_settled(&tx, &key, &call.call_id, r#"{"status":"complete"}"#)?;
     close_step(&tx, &key)?;

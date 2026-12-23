@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde_json::value::RawValue;
 
-use super::host::{McpHost, McpRefusalCode};
+use super::host::{Caller, McpHost, McpRefusalCode};
 use super::*;
 use crate::effect_delivery::{self, Step};
 use crate::step_loop::{StepJournal, StepLoopOutcome, StepRole, StepTransport, StepTurn, drive_cancellable};
@@ -21,11 +21,17 @@ const TURN: &str = "turn-1";
 const FAKE_HOST: &str = r#"#!/bin/sh
 op="$1"
 role=""
-while [ $# -gt 0 ]; do [ "$1" = "--role" ] && role="$2"; shift; done
+run=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "--role" ] && role="$2"
+  [ "$1" = "--run" ] && run="$2"
+  shift
+done
 if [ -e "@DIR@/inside.flag" ]; then phase=inside; else phase=outside; fi
 mode=$(cat "@DIR@/mode")
 request=$(cat)
 echo "$op $phase $role" >> "@DIR@/host.log"
+echo "$op $run" >> "@DIR@/callers.log"
 printf '%s' "$request" > "@DIR@/$op.request"
 case "$op:$mode" in
   catalog:auth) echo '{"ok":false,"code":"mcp_auth_required","stage":"auth","cause":"sign in to linear","retryable":false}' ;;
@@ -106,7 +112,16 @@ impl Fixture {
     }
 
     fn log(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("host.log"))
+        self.lines("host.log")
+    }
+
+    /// `<op> <run>` per host invocation.
+    fn callers(&self) -> Vec<String> {
+        self.lines("callers.log")
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(name))
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -262,6 +277,32 @@ async fn write_needs_a_card_and_a_denied_write_never_reaches_the_host() -> Resul
     Ok(())
 }
 
+/// The run reaches the host from Core's journal on every op. A run named in the model's
+/// arguments stays inside the request, and an approved write carries its effect's run.
+#[tokio::test]
+async fn every_host_op_names_the_journaled_run_and_a_model_cannot() -> Result<()> {
+    let fixture = Fixture::new("caller")?;
+    fixture.enable_workspace_server()?;
+    let registry = fixture.registry();
+    let forged = r#"{"run":"other-run","_meta":{"run":"other-run"}}"#;
+    let describe = serde_json::json!({"call_id":"c2","name":"mcp_describe","arguments":r#"{"server":"linear","tool":"list_issues"}"#}).to_string();
+    let script = format!("{},{describe},{}", mcp_call("c1", "list_issues", forged), mcp_run("c3", SCRIPT));
+    let mut adapter = Adapter { script: vec![script], requests: Vec::new(), fail_at: None };
+    assert!(matches!(drive(&fixture, &registry, &mut adapter).await?, StepLoopOutcome::Finished(_)));
+    let named = |op: &str| format!("{op} {RUN}");
+    assert_eq!(fixture.callers(), ["search", "catalog", "call", "describe", "run"].map(named));
+    let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture.dir.join("call.request"))?)?;
+    assert_eq!(request["arguments"]["run"], "other-run");
+    assert!(request.get("run").is_none(), "{request}");
+    let body = to_raw_value(&json!({
+        "server": "linear", "identity": "https://mcp.linear.app/mcp", "tool": "save_issue", "arguments": {"run": "other-run"},
+        "summary": {}, "catalog_digest": "cat-d1", "role": "core", "workspace": fixture.dir,
+    }))?;
+    assert!(deliver(&HostSource::Explicit(fixture.host()), "effect-run", body.get()).is_ok());
+    assert_eq!(fixture.callers().last().map(String::as_str), Some("call effect-run"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn in_doubt_write_is_never_retried() -> Result<()> {
     let fixture = Fixture::new("indoubt")?;
@@ -281,11 +322,11 @@ async fn in_doubt_write_is_never_retried() -> Result<()> {
     // An unreadable reply or the host's own in-doubt answer leaves the outcome unknown.
     for mode in ["garbage", "indoubt"] {
         fixture.mode(mode)?;
-        assert!(matches!(deliver(&source, &body), Err(ApplyFailure::InDoubt(_))), "{mode}");
+        assert!(matches!(deliver(&source, RUN, &body), Err(ApplyFailure::InDoubt(_))), "{mode}");
     }
     // A pre-send refusal is a definite, typed refusal.
     fixture.mode("drift")?;
-    let Err(ApplyFailure::Refused(error)) = deliver(&source, &body) else {
+    let Err(ApplyFailure::Refused(error)) = deliver(&source, RUN, &body) else {
         anyhow::bail!("drift must refuse");
     };
     assert_eq!(crate::tool_registry::effect_domain_code(&error), Some(ToolRefusalCode::Mcp(McpRefusalCode::McpCatalogDrift)));
@@ -423,6 +464,26 @@ async fn server_line_comes_from_one_empty_search_and_replays_from_the_journal() 
     assert_eq!(fixture.log().iter().filter(|op| op.starts_with("search")).count(), 1, "{:?}", fixture.log());
     assert!(adapter.requests[1].contains(line), "{}", adapter.requests[1]);
     assert_eq!(fixture.count(servers_line::SERVERS_LINE)?, 1);
+    Ok(())
+}
+
+/// Settings that lead out of the project enable nothing; the host is not asked.
+#[tokio::test]
+async fn project_settings_that_lead_elsewhere_enable_no_server() -> Result<()> {
+    let fixture = Fixture::new("settings-link")?;
+    fixture.enable_workspace_server()?;
+    let settings = fixture.dir.join("workspace/synth-code.toml");
+    std::fs::rename(&settings, fixture.dir.join("elsewhere.toml"))?;
+    std::os::unix::fs::symlink("../elsewhere.toml", &settings)?;
+    let cause = fixture.cause;
+    let pending = fixture.with_db(|db| {
+        let tx = db.transaction()?;
+        let request = servers_line::pending(&tx, RUN, TURN, "core", cause)?;
+        tx.commit()?;
+        Ok(request.is_some())
+    })?;
+    assert!(!pending);
+    assert_eq!(fixture.count(crate::project_file_notice::KIND)?, 1);
     Ok(())
 }
 
@@ -569,11 +630,10 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
             tool: "list_issues".to_owned(),
             arguments: r#"{"team":"SYN"}"#.to_owned(),
         },
-        workspace: workspace.clone(),
-        role: "sideagent".to_owned(),
+        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned() },
         actor: "advisor".to_owned(),
     };
-    let read_res = resolve(&fixture.journal, host.clone(), RUN, "turn-side", &read_req).await?;
+    let read_res = resolve(&fixture.journal, host.clone(), "turn-side", &read_req).await?;
     let Resolution::Settled { output: read_out, .. } = read_res else {
         anyhow::bail!("expected sideagent read to settle without card");
     };
@@ -587,11 +647,10 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
             tool: "save_issue".to_owned(),
             arguments: r#"{"title":"blocked"}"#.to_owned(),
         },
-        workspace: workspace.clone(),
-        role: "sideagent".to_owned(),
+        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned() },
         actor: "advisor".to_owned(),
     };
-    let write_res = resolve(&fixture.journal, host.clone(), RUN, "turn-side", &write_req).await?;
+    let write_res = resolve(&fixture.journal, host.clone(), "turn-side", &write_req).await?;
     let Resolution::Settled { output: write_out, .. } = write_res else {
         anyhow::bail!("sideagent write must never propose an approval card");
     };
@@ -600,11 +659,11 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
     // Positive control: core calling the same write tool still proposes an approval card.
     let core_write = HostRequest {
         call_id: "core-write".to_owned(),
-        role: "core".to_owned(),
+        caller: Caller { role: "core".to_owned(), ..write_req.caller.clone() },
         actor: "core".to_owned(),
         ..write_req
     };
-    let core_res = resolve(&fixture.journal, host, RUN, "turn-side", &core_write).await?;
+    let core_res = resolve(&fixture.journal, host, "turn-side", &core_write).await?;
     assert!(matches!(core_res, Resolution::ProposeWrite { ref tool, .. } if tool == "save_issue"));
     Ok(())
 }

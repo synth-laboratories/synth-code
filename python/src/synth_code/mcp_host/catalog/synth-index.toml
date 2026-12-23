@@ -1,0 +1,12 @@
+# The hosted Index tools of the synth-index pack (SUB-316, SUB-322). Off until a workspace enables them.
+id = "synth-index"
+title = "Synth Index"
+url = "bundled:synth-index"
+transport = "stdio"
+scopes = "index:read index:search"
+always_show = ["index_prices", "index_search", "index_read_source"]
+
+[policy]
+# Free reads. Every other tool costs money or stops work, so it gets an approval card.
+read_names = ["index_prices", "index_search_status", "index_search_result"]
+write_names = ["index_search", "index_read_source", "index_deep_start", "index_cancel"]

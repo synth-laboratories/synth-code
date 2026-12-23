@@ -76,6 +76,7 @@ const fn entry(name: &'static str, pack: &'static str, path: &'static str, body:
 const SHIPPED: &[Guide] = &[
     entry("containers", "containers", "synth_code_plugins/containers/SKILL.md", guide!("containers/SKILL.md")),
     entry("core", "core", "synth_code_plugins/core/SKILL.md", guide!("core/SKILL.md")),
+    entry("choose-integration", "core", "synth_code_plugins/core/skills/choose-integration/SKILL.md", guide!("core/skills/choose-integration/SKILL.md")),
     entry("glyph", "glyph", "synth_code_plugins/glyph/SKILL.md", guide!("glyph/SKILL.md")),
     entry("glyph-emit", "glyph", "synth_code_plugins/glyph/skills/glyph-emit/SKILL.md", guide!("glyph/skills/glyph-emit/SKILL.md")),
     entry("glyph-sources", "glyph", "synth_code_plugins/glyph/skills/glyph-sources/SKILL.md", guide!("glyph/skills/glyph-sources/SKILL.md")),
@@ -113,7 +114,10 @@ const SHIPPED: &[Guide] = &[
 #[cfg(not(feature = "public-edition"))]
 #[rustfmt::skip]
 const BETA_ONLY: &[Guide] = &[
+    entry("cloud-swarms", "cloud-swarms", "synth_code_plugins/cloud_swarms/SKILL.md", guide!("cloud_swarms/SKILL.md")),
     entry("docker", "docker", "synth_code_plugins/docker/SKILL.md", guide!("docker/SKILL.md")),
+    entry("remote-compute", "remote-compute", "synth_code_plugins/remote_compute/SKILL.md", guide!("remote_compute/SKILL.md")),
+    entry("synth-index", "synth-index", "synth_code_plugins/synth_index/SKILL.md", guide!("synth_index/SKILL.md")),
 ];
 #[cfg(feature = "public-edition")]
 const BETA_ONLY: &[Guide] = &[];
@@ -184,6 +188,11 @@ impl Guide {
         list.split(',').map(|name| name.trim().trim_matches('"')).filter(|name| !name.is_empty()).collect()
     }
 
+    /// The frontmatter `offer:` of a pack's own guide: the words and the work that call for the pack.
+    fn offer(&self) -> Option<&'static str> {
+        self.field("offer").filter(|_| self.name == self.pack)
+    }
+
     /// The frontmatter `description:`, else the first prose line (headings and blank lines
     /// skipped), on one line and at most [`DESCRIPTION_CHARS_MAX`] characters.
     pub(crate) fn description(&self) -> String {
@@ -203,13 +212,21 @@ impl Guide {
 }
 
 /// The compact guide index a core turn carries: one line per agent guide and how to read one.
-/// Operator guides are never listed: core has no tool to follow them.
-pub(crate) fn index() -> String {
+/// Operator guides are never listed: core has no tool to follow them. It ends with what calls for
+/// each of the `off` packs, so core offers the pack before it looks for the pack's commands.
+pub(crate) fn index(off: &[&str]) -> String {
     let mut text = String::from(
         "Agent guides, one per line as `name (bytes, pack): description`. Call read_guide with a name for the full text before using that pack.\n",
     );
     for guide in agent_guides() {
         text.push_str(&format!("- {} ({} B, {}): {}\n", guide.name, guide.bytes(), guide.pack, guide.description()));
+    }
+    let mut offers = catalog().filter(|guide| off.contains(&guide.pack)).filter_map(|guide| Some((guide.pack, guide.offer()?))).peekable();
+    if offers.peek().is_some() {
+        text.push_str("Packs that are off. If the request names or needs one, call enable_pack for it first, before any search.\n");
+    }
+    for (pack, offer) in offers {
+        text.push_str(&format!("- {pack}: {offer}\n"));
     }
     text
 }
@@ -320,7 +337,7 @@ mod tests {
 
     #[test]
     fn index_lists_every_agent_guide_once_and_no_operator_guide() {
-        let index = index();
+        let index = index(&[]);
         for guide in catalog() {
             let listed = index.matches(&format!("- {} (", guide.name)).count();
             let expected = usize::from(guide.audience() == Some(Audience::Agent));
@@ -328,6 +345,26 @@ mod tests {
         }
         assert!(index.contains("read_guide"));
         assert!(agent_guides().count() < catalog().count(), "operator guides exist and stay out of the index");
+    }
+
+    #[test]
+    fn index_says_what_calls_for_each_pack_that_is_off() {
+        let known = index(&["econ", "glyph"]);
+        let Some((guides, offers)) = known.split_once("Packs that are off.") else { panic!("no offers follow the guides: {known}") };
+        assert_eq!(guides, index(&[]), "nothing is offered while every pack is on");
+        assert!(offers.contains("enable_pack") && offers.contains("\n- econ: synth-econ; "));
+        assert_eq!(offers.lines().count(), 2, "a pack that is on by default has no offer: {offers}");
+    }
+
+    /// Every pack core can switch on, and that starts off, says what calls for it in one short line.
+    #[test]
+    fn every_pack_that_starts_off_declares_its_offer() {
+        for pack in crate::pack_activation::offered_packs() {
+            let offer = find(pack).and_then(Guide::offer);
+            let starts_off = crate::pack_activation::default_activation(pack) == crate::pack_activation::PackActivation::Explicit;
+            assert_eq!(offer.is_some(), starts_off, "{pack}");
+            assert!(offer.is_none_or(|text| text.chars().count() <= 90), "{pack}");
+        }
     }
 
     #[test]

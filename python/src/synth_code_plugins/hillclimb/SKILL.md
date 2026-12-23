@@ -2,17 +2,18 @@
 name: synth-hillclimb-status
 description: Follow optimizer outcomes and target-specific evidence.
 audience: operator
+offer: hillclimb; a policy to improve against its own evaluation, under a USD cap
 ---
 
 Use the Glyph run panel for progress, measured spend, frontier, lineage, and paired comparisons. The legacy Canvas remains available for retained sources. An idle Glyph board does not settle a run by itself.
 
 Use the operator panel to inspect recorded projects, reports, meters, and provider availability. Meter units remain separate. Receipt totals and estimates retain their source labels. Live AR projects, report acknowledgements, and budget forecasts depend on Hillclimb v0.3.0 and its operator records.
 
-The locked local backend pins Hillclimb 0.3.0. A launch requires a `synth.run.request.v2` TOML file in private backend state (or top-level in the workspace matching `request_sha256`), its SHA-256, and native paid-spend approval with an explicit USD cap. The approved USD cap overrides the request file value. Launch and resume require native paid-spend approval; pause, cancel, and reply require a committed mutation approval.
+The locked local backend pins Hillclimb 0.3.2. A launch requires a `synth.run.request.v2` TOML file in private backend state (or top-level in the workspace matching `request_sha256`), its SHA-256, and native paid-spend approval with an explicit USD cap. The approved USD cap overrides the request file value. Launch and resume require native paid-spend approval; pause, cancel, and reply require a committed mutation approval.
 
 - For GEPA, set `execution_override.algorithm = "gepa"` and let the optimizer select the topology; for staging Craftax runs, set `shoal = "staging"` inside `[affordances.target.tasks.native_craftax]` (never as a top-level key).
-- For experimental Temper Swarms on Hillclimb 0.3.0, call `hillclimb_launch` with `algorithm = "ar-swarm"` and set `execution_override.algorithm = "autoresearch-swarms"` in the request. Let Hillclimb select its pinned topology. Use a Harbor target with a canonical absolute workspace path inside the active Synth Code workspace (containing `tests/test.sh`), and set `limits.wall_time_seconds_max` within the one-hour grant (`<= 3540` seconds). Hillclimb 0.3.0 runs the Temper CLI in the foreground, so approval dispatch stays attached through settlement while Glyph follows the reserved run.
-- Live `ar-single` on Hillclimb 0.3.0 stays refused before spend (`hillclimb_ar_launch_unavailable`); use the qualified Craftax AR companion release below. Later operator releases must be re-locked and qualified before availability changes.
+- For experimental Temper Swarms on Hillclimb 0.3.2, call `hillclimb_launch` with `algorithm = "ar-swarm"` and set `execution_override.algorithm = "autoresearch-swarms"` in the request. Let Hillclimb select its pinned topology. Use a Harbor target with a canonical absolute workspace path inside the active Synth Code workspace (containing `tests/test.sh`), and set `limits.wall_time_seconds_max` within the one-hour grant (`<= 3540` seconds). Hillclimb 0.3.2 runs the Temper CLI in the foreground, so approval dispatch stays attached through settlement while Glyph follows the reserved run.
+- Live `ar-single` on Hillclimb 0.3.2 stays refused before spend (`hillclimb_ar_launch_unavailable`); use the qualified Craftax AR companion release below. Later operator releases must be re-locked and qualified before availability changes.
 
 Use the Canvas to inspect measured cost and score. Use the Craftax viewport
 for local state and the HealthBench scatter for independent policy comparisons.

@@ -10,6 +10,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TypeVar, cast
 
+from ..limits import LIMITS
+from ..project_file import ProjectFileRefused, read_text
 from .contracts import (
     MAX_DECLARATIONS,
     MAX_MANIFEST_BYTES,
@@ -35,6 +37,7 @@ from .contracts import (
     SdkErrorCode,
     SdkValidationError,
     ServiceContract,
+    ServiceRequirementContract,
     SettingsSchemaSpec,
     SkillContract,
     ToolContract,
@@ -255,6 +258,20 @@ class _StrictReader:
             ),
             scope=self.non_empty_str(tbl["scope"], f"{field}.scope") if "scope" in tbl else "project",
             optional=self.boolean(tbl["optional"], f"{field}.optional") if "optional" in tbl else False,
+        )
+
+    def parse_requirement(self, value: object, field: str) -> ServiceRequirementContract:
+        tbl = self.table(
+            value, field, ("interface", "version_range"), ("scope", "optional", "provider")
+        )
+        version_range = self.non_empty_str(tbl["version_range"], f"{field}.version_range")
+        validate_version_range(version_range, plugin_id=self.plugin_id, field=f"{field}.version_range")
+        return ServiceRequirementContract(
+            interface=self.identifier(tbl["interface"], f"{field}.interface"),
+            version_range=version_range,
+            scope=self.non_empty_str(tbl["scope"], f"{field}.scope") if "scope" in tbl else "project",
+            optional=self.boolean(tbl["optional"], f"{field}.optional") if "optional" in tbl else False,
+            provider=self.identifier(tbl["provider"], f"{field}.provider") if "provider" in tbl else None,
         )
 
     def parse_agent(self, value: object, field: str) -> AgentRoleContract:
@@ -612,6 +629,7 @@ def parse_plugin_manifest(
             "dependencies",
             "settings",
             "services",
+            "requires",
             "agents",
             "tools",
             "skills",
@@ -717,6 +735,7 @@ def parse_plugin_manifest(
         grants=grants,
         settings=settings,
         services=reader.array(root.get("services", []), "services", reader.parse_service),
+        requires=reader.array(root.get("requires", []), "requires", reader.parse_requirement),
         agents=reader.array(root.get("agents", []), "agents", reader.parse_agent),
         tools=reader.array(root.get("tools", []), "tools", reader.parse_tool),
         skills=reader.array(root.get("skills", []), "skills", reader.parse_skill),
@@ -756,9 +775,21 @@ def load_plugin_manifest(
                     f"views/{view_file.name}",
                     "view file cannot be a symlink",
                 )
-            views_toml[f"views/{view_file.name}"] = view_file.read_text(encoding="utf-8")
+            views_toml[f"views/{view_file.name}"] = _package_text(plugin_dir, f"views/{view_file.name}")
     return parse_plugin_manifest(
-        manifest_path.read_text(encoding="utf-8"),
+        _package_text(plugin_dir, "plugin.toml"),
         views_toml=views_toml,
         enforce_current_api=enforce_current_api,
     )
+
+
+def _package_text(plugin_dir: Path, name: str) -> str:
+    try:
+        text = read_text(plugin_dir, name, limit=LIMITS.context_config_bytes)
+    except ProjectFileRefused as error:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_dir.name, name, error.code.words
+        ) from error
+    if text is None:
+        raise SdkValidationError(SdkErrorCode.MANIFEST_INVALID, plugin_dir.name, name, "file is gone")
+    return text

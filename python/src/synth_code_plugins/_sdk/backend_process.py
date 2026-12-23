@@ -14,7 +14,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from synth_code import bubblewrap
 from synth_code.limits import LIMITS
+from synth_code.process_group import signal_group
+from synth_code.seatbelt import HOMEBREW_LIBRARIES
 
 from .contracts import Permission
 
@@ -205,6 +208,7 @@ def _command(
             "(allow file-read-metadata)",
             '(allow file-write-data (literal "/dev/null"))',
             "(allow signal (target self))",
+            HOMEBREW_LIBRARIES,
         ]
         for path in reads:
             rules.append(f"(allow file-read* (subpath {json.dumps(str(path))}))")
@@ -213,6 +217,10 @@ def _command(
         rules.append(
             f"(allow process-exec (literal {json.dumps(str(python.resolve()))}))"
         )
+        # Homebrew's and python.org's Python is a framework: its `python` starts this program of the same install.
+        framework = python.resolve().parent.parent / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+        if framework.is_file():
+            rules.append(f"(allow process-exec (literal {json.dumps(str(framework.resolve()))}))")
         # Every pack may serve and reach Unix sockets in its own state directory only
         # (a detached daemon's control socket); never any other path.
         own = json.dumps(str(state_real))
@@ -276,10 +284,14 @@ def _command(
             str(int(spawn)),
             str(int(network)),
         ]
-    if sys.platform != "linux" or not Path("/usr/bin/bwrap").is_file():
+    if sys.platform != "linux":
         raise BackendRefused("plugin_sandbox_unavailable", "launch", "unsupported_host")
+    try:
+        bwrap = bubblewrap.require()
+    except bubblewrap.SandboxRefused as error:
+        raise BackendRefused("plugin_sandbox_unavailable", "launch", str(error)) from error
     command = [
-        "/usr/bin/bwrap",
+        bwrap,
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
@@ -488,10 +500,7 @@ def _exchange(command, environment, private, input_file, timeout, *, raw=False):
     except subprocess.TimeoutExpired as error:
         raise BackendRefused("plugin_backend_timeout", "exit", "deadline") from error
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_group(child.pid, signal.SIGKILL)
         child.wait()
         child.stdout.close()
     try:

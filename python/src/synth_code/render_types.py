@@ -7,13 +7,21 @@ from typing import NamedTuple
 
 from rich.style import Style
 
-__all__ = ["DisplayRole", "NodePhase", "PanelState", "Row", "Span"]
+__all__ = ["Attention", "DisplayRole", "NodePhase", "PanelState", "Row", "Span"]
 
 
 class Span(NamedTuple):
     text: str
     style: Style | None = None
     control: None = None
+
+
+class Attention(StrEnum):
+    """What a count asks of the person, by the style that says it: a decision, a look, or nothing."""
+
+    NEEDS_YOU = "approval-actions"
+    ACTIVE = "side"
+    QUIET = "muted"
 
 
 class DisplayRole(StrEnum):

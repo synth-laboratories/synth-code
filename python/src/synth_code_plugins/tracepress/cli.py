@@ -12,6 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TextIO
 
+from synth_code.terminal_output import print_text
+
 from .analyzer import analyze_traces, compare_traces
 from .contracts import (
     DEFAULT_LIMITS,
@@ -198,9 +200,9 @@ def _run_analyze(args: argparse.Namespace, stdout: TextIO) -> int:
     if args.snapshot_out:
         _write_snapshot(Path(args.snapshot_out), _inspection_snapshot(report, scope, step_window))
     if args.format == "text":
-        stdout.write(render_report_text(report, glyph_active=not args.glyph_inactive))
+        print_text(render_report_text(report, glyph_active=not args.glyph_inactive), end="", file=stdout)
         if step_window is not None:
-            stdout.write(f"\nStep {step_window.target_ref.uri()}\n{step_window.target_record['preview']}\n")
+            print_text(f"\nStep {step_window.target_ref.uri()}\n{step_window.target_record['preview']}", file=stdout)
     elif args.format == "glyph":
         _dump_json(stdout, build_glyph_payload(
             report, glyph_active=not args.glyph_inactive, step_window=step_window,
@@ -235,7 +237,7 @@ def _run_open_step(args: argparse.Namespace, stdout: TextIO) -> int:
         for row in rows:
             sref = row["step_ref"]
             mark = "▸" if sref["step_index"] == window.target_ref.step_index else " "
-            stdout.write(f"{mark} step={sref['step_index']} L{sref['line_number']}@{sref['byte_offset']} {row['preview']}\n")
+            print_text(f"{mark} step={sref['step_index']} L{sref['line_number']}@{sref['byte_offset']} {row['preview']}", file=stdout)
     else:
         _dump_json(stdout, window.to_dict())
     return 0
@@ -245,13 +247,13 @@ def _run_compare(args: argparse.Namespace, stdout: TextIO) -> int:
     diff = compare_traces(args.failed, args.healthy, root_dir=Path(args.root))
     if args.format == "text":
         if not diff.diverged:
-            stdout.write(f"No divergence: {diff.failed_path} vs {diff.healthy_path}\n")
+            print_text(f"No divergence: {diff.failed_path} vs {diff.healthy_path}", file=stdout)
         else:
-            stdout.write(f"Diverged at step {diff.earliest_step_index}: {diff.reason}\n")
+            print_text(f"Diverged at step {diff.earliest_step_index}: {diff.reason}", file=stdout)
             if diff.failed_ref:
-                stdout.write(f"  failed : {diff.failed_ref.uri()} · {diff.failed_summary}\n")
+                print_text(f"  failed : {diff.failed_ref.uri()} · {diff.failed_summary}", file=stdout)
             if diff.healthy_ref:
-                stdout.write(f"  healthy: {diff.healthy_ref.uri()} · {diff.healthy_summary}\n")
+                print_text(f"  healthy: {diff.healthy_ref.uri()} · {diff.healthy_summary}", file=stdout)
     else:
         _dump_json(stdout, diff.to_dict())
     return 0

@@ -1248,8 +1248,6 @@ def _enforce_trust_policy(
             TrustState.PROVISIONAL_UNDERSTANDING,
         }:
             return ()
-        if current_trust is requested_trust:
-            return ()
         if (
             requested_trust is TrustState.COMPILED_ONLY
             and current_trust not in _PRIVILEGED_TRUST_STATES
@@ -1465,6 +1463,17 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _open_lock(path: Path, *, write: bool) -> int:
+    """A reader changes no file, so it also works where the store may only be read."""
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not write:
+        with contextlib.suppress(FileNotFoundError):
+            return os.open(path, os.O_RDONLY | os.O_NONBLOCK | flags)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | flags, 0o600)
+    os.fchmod(descriptor, 0o600)
+    return descriptor
+
+
 class SurfaceGraphStore:
     """Durable, ``0o600`` atomic store for the unified daemon ``SurfaceGraph``.
 
@@ -1496,14 +1505,8 @@ class SurfaceGraphStore:
         with self._thread_lock:
             parent = _validate_parent_dir(self.path.parent, create=True)
             lock_path = parent / self._lock_path.name
-            flags = (
-                os.O_RDWR
-                | os.O_CREAT
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
             try:
-                lock_fd = os.open(lock_path, flags, 0o600)
+                lock_fd = _open_lock(lock_path, write=write)
             except OSError as error:
                 if error.errno == errno.ELOOP:
                     raise SurfaceStorageError(
@@ -1513,7 +1516,6 @@ class SurfaceGraphStore:
                     "lock_failed", "storage", f"Unable to open lock file: {error}"
                 ) from error
             try:
-                os.fchmod(lock_fd, 0o600)
                 mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
                 fcntl.flock(lock_fd, mode)
                 try:

@@ -359,6 +359,7 @@ rmdir "$base/lease"
 
 /// The adapter's frame for a Gateway `dependency_unavailable` at `call_admission` (live
 /// ee561e02: slow Gateway Postgres ran out its admission budget). Nothing was dispatched.
+const ANSWER_LOST: &str = r#"{"version":2,"kind":"fault","fault":{"code":"answer_lost","stage":"provider","retryable":false,"upstream_status":null,"cause":"worker_execution_uncertain","shoal_response_id":"resp_1"}}"#;
 const GATEWAY_ADMISSION_REFUSED: &str = r#"{"version":2,"kind":"fault","fault":{"code":"provider_unavailable","stage":"admission","retryable":true,"upstream_status":503,"cause":"dependency_unavailable at call_admission"}}"#;
 
 /// An adapter that answers the Gateway admission refusal for its first `refusals` runs
@@ -478,6 +479,18 @@ async fn other_faults_are_not_resent_and_side_admission_retries_are_bounded() ->
     transport.set_role(StepRole::Core);
     anyhow::ensure!(transport.send(&request()?, KEY).await.is_err());
     anyhow::ensure!(attempts(&fixture)? == 1);
+
+    // The service may have answered and charged for it: only the owner asks again.
+    for role in [StepRole::Core, StepRole::Side] {
+        let body = format!("base=$(dirname \"$0\")\necho x >> \"$base/attempts\"\n{}", echo(ANSWER_LOST));
+        let lost = Fixture::new(&format!("answer-lost-{role:?}"), &body)?;
+        let mut transport = lost.transport(|_: StepEvent| Ok(())).with_admission_backoff(Duration::from_millis(10));
+        transport.set_role(role);
+        let error = transport.send(&request()?, KEY).await.err().context("a lost answer was accepted")?;
+        let fault = typed(&error).context("untyped")?.engine_fault("inkling", crate::fault::Stage::Adapter, Default::default());
+        anyhow::ensure!(fault.label == "The model service lost the answer", "{fault:?}");
+        anyhow::ensure!(!fault.detail.retryable && attempts(&lost)? == 1, "{fault:?}");
+    }
 
     let side_recovers = Fixture::new("gateway-admission-side-recovers", &admission_refusing(1))?;
     let mut transport = side_recovers

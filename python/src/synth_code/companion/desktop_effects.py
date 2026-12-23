@@ -12,11 +12,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from ..approvals import effect_target_label, local_clock
+from ..approvals import local_clock
+from ..effect_words import ACTION_WORDS, EffectAction, effect_action
 
 _TRACK_LIMIT = 256
-# Runtime temp filenames for non-file proposals: `<action>-<hex>.json`.
-_SYNTHETIC = re.compile(r"^([a-z]+(?:-[a-z]+)*)-[0-9a-f]{16,64}\.json$")
+# A runtime file name for a proposal that is not a file. An action only a newer runtime knows has one too.
+_SYNTHETIC = re.compile(r"[a-z]+(?:-[a-z]+)*-[0-9a-f]{16,64}\.json")
 
 
 class Access(Enum):
@@ -41,22 +42,23 @@ class EffectLabel:
         return {"action_label": self.action, "target_label": self.target, "access_label": self.access.value}
 
 
-_ACTIONS: Mapping[str, tuple[str, Access]] = {
-    "plugin_read": ("Read", Access.READ),
-    "plugin_install": ("Install", Access.SETTINGS),
-    "install_plugin": ("Install", Access.SETTINGS),
-    "enable_pack": ("Install", Access.SETTINGS),
-    "glyph_mount": ("Mount", Access.SETTINGS),
-    "agent_profile": ("Change", Access.SETTINGS),
-    "command_run": ("Run", Access.RUN),
-    "script_launch": ("Run", Access.RUN),
-    "monitor_probe": ("Run", Access.RUN),
-    "workspace_evaluate": ("Evaluate", Access.RUN),
-    "workspace_compare": ("Compare", Access.RUN),
-    "hillclimb_launch": ("Launch", Access.SPEND),
-    "mcp_call": ("Call", Access.WRITE),
-    "delete": ("Delete", Access.WRITE),
-    "file_delete": ("Delete", Access.WRITE),
+# What each action that is not a file change may touch; its words are `effect_words.ACTION_WORDS`.
+_ACCESS: Mapping[EffectAction, Access] = {
+    EffectAction.PLUGIN_READ: Access.READ,
+    EffectAction.READ_EXTERNAL: Access.READ,
+    EffectAction.COUNT_BYTES: Access.READ,
+    EffectAction.ENABLE_PACK: Access.SETTINGS,
+    EffectAction.GLYPH_MOUNT: Access.SETTINGS,
+    EffectAction.AGENT_PROFILE: Access.SETTINGS,
+    EffectAction.COMMAND_RUN: Access.RUN,
+    EffectAction.SCRIPT_LAUNCH: Access.RUN,
+    EffectAction.MONITOR_PROBE: Access.RUN,
+    EffectAction.AUTOMATION: Access.RUN,
+    EffectAction.WORKSPACE_EVALUATE: Access.RUN,
+    EffectAction.WORKSPACE_COMPARE: Access.RUN,
+    EffectAction.HILLCLIMB_LAUNCH: Access.SPEND,
+    EffectAction.MCP_CALL: Access.WRITE,
+    EffectAction.MEMORY_ADOPT: Access.WRITE,
 }
 
 
@@ -75,16 +77,16 @@ def effect_label(action: str | None, target: str | None, *, exists: bool | None 
                  context: tuple[str, ...] = ()) -> EffectLabel:
     """Name what an effect does to what. `exists` picks Create or Replace for a file."""
     raw = target or ""
-    synthetic = _SYNTHETIC.match(raw)
-    key = action or (synthetic.group(1).replace("-", "_") if synthetic else None)
-    if key == "plugin_read":
+    synthetic = _SYNTHETIC.fullmatch(raw)
+    key = effect_action(action, raw)
+    if key is EffectAction.PLUGIN_READ:
         return EffectLabel("Read", _plugin_target(context), Access.READ)
-    if key in _ACTIONS:
-        verb, access = _ACTIONS[key]
-        # A runtime temp filename names no target; the verb already says what runs.
-        return EffectLabel(verb, "" if synthetic else effect_target_label(raw) or raw, access)
+    if key in _ACCESS:
+        words = ACTION_WORDS[key]
+        # A runtime temp filename names no target: the action's own word does.
+        return EffectLabel(words.verb, words.thing if synthetic else raw, _ACCESS[key])
     if synthetic:
-        return EffectLabel(synthetic.group(1).replace("-", " ").capitalize(), "", Access.WRITE)
+        return EffectLabel("Change", "", Access.WRITE)
     verb = "Create" if exists is False else "Replace" if exists else "Edit"
     return EffectLabel(verb, raw, Access.WRITE)
 
@@ -134,7 +136,7 @@ def decision_row(kind: str, data: Mapping, verdict, labels: EffectLabels,
 
     The owner's own decision names no one; a policy decision says `by <policy>`.
     """
-    if kind in {"effect.approved", "effect.denied", "effect.superseded"}:
+    if kind in {"effect.approved", "effect.denied", "effect.deferred", "effect.superseded"}:
         label = labels.label(verdict.effect, verdict.path, context)
         by = verdict.by() if hasattr(verdict, "by") else ""
         when = local_clock(getattr(verdict, "at", None))

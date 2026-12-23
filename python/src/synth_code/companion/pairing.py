@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from .. import session
-from ..side_agents_mcp import _agent
+from ..review_agents import review_agent
 from .storage import Closed, Local, digest, key
 
 Id = Annotated[str, Field(min_length=1, max_length=192, pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -126,7 +126,7 @@ class Event(Closed):
 
 
 def profile(agreement: Agreement) -> dict:
-    advisor = _agent("advisor")
+    advisor = review_agent("advisor")
     advisor["tools"] = ["notify_user", *(READ_TOOLS if agreement.roots else ())]
     if agreement.questions:
         advisor["tools"].append("advisor_ask_owner")
@@ -201,10 +201,29 @@ def bind(local: Local, agreement: Agreement, confirmation: str) -> dict:
             raise ValueError("binding_identity_changed")
         if local.boundary != snapshot["boundary"]:
             raise ValueError("workspace_changed")
+        keep_roots(local, snapshot)
         pairing.update(confirmation=confirmation, generation=receipt["generation"], boundary=snapshot["boundary"],
                        thread=agreement.thread, host_session=agreement.host_session,
                        run=client.run, revoked=False)
         return receipt
+
+
+def _roots_name(run: str) -> str:
+    return "roots-" + key(run)
+
+
+def keep_roots(local: Local, snapshot: dict) -> None:
+    """Keep the confirmed folders beside the pairing: the runtime reads that file whole and bounds it at 8 KiB."""
+    with local.edit(_roots_name(local.client.run)) as granted:
+        granted.update(confirmation=snapshot["confirmation"], roots=[pin["path"] for pin in snapshot["binding"]["roots"]])
+
+
+def granted_roots(local: Local) -> tuple[Path, ...] | None:
+    """The folders of the confirmed agreement. None: this pairing was made before they were kept."""
+    granted = local.get(_roots_name(local.client.run))
+    if granted.get("confirmation") != local.get(local.binding_name).get("confirmation"):
+        return None
+    return tuple(Path(path) for path in granted["roots"])
 
 
 def host(local: Local, context) -> dict:

@@ -16,11 +16,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    domain_refusal::DomainRefusalCode as Code,
     fault::FaultCode,
     journal::append_explicit,
     journal_reply::CommandReply,
     input_queue::TurnEnd,
     step_receipt::StepReceipt,
+    turn_actor::JobPhase,
     turn_settlement::{SteeringPhase, steering},
     turn_steps::{Answered, Requested, StepKey},
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
@@ -49,7 +51,7 @@ pub(crate) fn refuse(
     message: &str,
 ) -> Result<CommandReply> {
     let queue_steer = operation.starts_with(QUEUE_STEER_PREFIX);
-    let requeued = if queue_steer { None } else { Some(requeue(db, run, turn, operation, message)?) };
+    let requeued = if queue_steer { None } else { requeue(db, run, turn, operation, message)? };
     let tx = db.transaction()?;
     let reservation: i64 =
         tx.query_row("SELECT seq FROM jobs WHERE run=? AND id=?", params![run, turn], |row| row.get(0))?;
@@ -80,9 +82,13 @@ pub(crate) fn refuse(
 }
 
 /// Submit a steering-table message as a queued input for the turn's node.
-/// The id is derived from (turn, operation), so a retried refusal dedupes.
-fn requeue(db: &mut Connection, run: &str, turn: &str, operation: &str, message: &str) -> Result<String> {
+/// The id is derived from (turn, operation), so a retried refusal dedupes. `None` for a delegated
+/// subagent: its node closes with this turn, so no later turn exists to read the message.
+fn requeue(db: &mut Connection, run: &str, turn: &str, operation: &str, message: &str) -> Result<Option<String>> {
     let target: String = db.query_row("SELECT role FROM turns WHERE run=? AND id=?", params![run, turn], |row| row.get(0))?;
+    if crate::delegation::is_delegated(db, run, &target)? {
+        return Ok(None);
+    }
     let digest = Sha256::digest(format!("{turn}/{operation}").as_bytes());
     let id = format!("steer-refused-{}", &format!("{digest:x}")[..32]);
     crate::input_queue::submit(
@@ -96,14 +102,18 @@ fn requeue(db: &mut Connection, run: &str, turn: &str, operation: &str, message:
             cause_seq: None,
         },
     )?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 
 /// A new public capability. Never map it to the legacy live/threaded steer flag.
 pub(crate) const CAPABILITY: &str = "next_provider_step";
 
-pub(crate) const SCHEMA: &str = "
+/// Install the steering table. SQLite cannot bind parameters in DDL, so the index renders the
+/// typed phases.
+pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<()> {
+    let unresolved = unresolved_phases_sql();
+    Ok(tx.execute_batch(&format!("
 CREATE TABLE IF NOT EXISTS step_owner_steering(
     run TEXT NOT NULL,
     turn TEXT NOT NULL,
@@ -118,29 +128,95 @@ CREATE INDEX IF NOT EXISTS step_owner_steering_recent
     ON events(run,seq DESC) WHERE kind='input.received'
     AND json_extract(payload,'$.owner_steering')='next_provider_step';
 CREATE INDEX IF NOT EXISTS step_owner_steering_pending
-    ON steering(run,seq DESC) WHERE phase IN ('step_pending','step_claimed');";
+    ON steering(run,seq DESC) WHERE phase IN ({unresolved});"))?)
+}
 
-pub(crate) fn supported(role: &str, provider: &str) -> bool {
-    crate::edition::EDITION == crate::edition::Edition::Public
-        && role == "core"
-        && matches!(provider, "inkling-2-mini" | "chatgpt-subscription")
+/// Rendered, not bound: SQLite uses the partial index above only for the same constants.
+fn unresolved_phases_sql() -> String {
+    format!("'{}','{}'", SteeringPhase::StepPending.as_str(), SteeringPhase::StepClaimed.as_str())
+}
+
+/// Who a turn's owner messages reach.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reader {
+    Core,
+    /// A node `delegate_subagents` opened, at any depth. Its only turn is the one that runs.
+    Subagent,
+    /// A side agent or an owner-spawned node: an owner input becomes its next turn.
+    NextTurn,
+}
+
+impl Reader {
+    pub(crate) fn of(db: &Connection, run: &str, role: &str) -> Result<Self> {
+        Ok(if role == "core" {
+            Self::Core
+        } else if crate::delegation::is_delegated(db, run, role)? {
+            Self::Subagent
+        } else {
+            Self::NextTurn
+        })
+    }
+}
+
+pub(crate) fn supported(reader: Reader, provider: &str) -> bool {
+    let reads_steps = match reader {
+        Reader::Core => crate::edition::EDITION == crate::edition::Edition::Public,
+        Reader::Subagent => true,
+        Reader::NextTurn => false,
+    };
+    reads_steps && matches!(provider, "inkling-2-mini" | "chatgpt-subscription")
+}
+
+/// The live turn an owner message is bound to.
+pub(crate) struct Target {
+    pub(crate) reservation: i64,
+    pub(crate) role: String,
+    /// The turn reads the message at its next step; otherwise its adapter is offered it live.
+    pub(crate) next_step: bool,
+}
+
+/// Resolve the turn an owner message names, or refuse with what stands in the way.
+pub(crate) fn target(tx: &Transaction<'_>, run: &str, turn: &str) -> Result<Target> {
+    let no_active_turn = || {
+        Code::ActiveProviderTurnRequired.required(Some(run), "active_turn_exists").with_turn(turn)
+    };
+    let (reservation, role, phase): (i64, String, String) = tx
+        .query_row(
+            "SELECT j.seq,t.role,j.phase FROM jobs j JOIN turns t USING(run,id) WHERE j.run=? AND j.id=?",
+            params![run, turn],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(no_active_turn)?;
+    let next_step = admits(tx, run, turn, reservation)?;
+    if !next_step {
+        let phase = JobPhase::from_storage(&phase)?;
+        crate::delegation::refuse_finished(tx, run, &role, turn, phase)?;
+        ensure!(phase == JobPhase::Running, no_active_turn());
+        crate::delegation::refuse_owner_input(tx, run, &role, turn)?;
+    }
+    Ok(Target { reservation, role, next_step })
 }
 
 /// Authorize from the exact live reservation, never from a request or its display label.
+/// A turn parked on an approval still owes a step, so it takes a message too.
 pub(crate) fn admits(tx: &Transaction<'_>, run: &str, turn: &str, reservation: i64)
     -> Result<bool> {
     let scope = tx.query_row(
         "SELECT j.provider,t.role,json_extract(e.payload,'$.provider') FROM jobs j JOIN turns t USING(run,id)
          JOIN events e ON e.run=j.run AND e.seq=j.seq
-         WHERE j.run=?1 AND j.id=?2 AND j.seq=?3 AND j.phase='running'
+         WHERE j.run=?1 AND j.id=?2 AND j.seq=?3 AND j.phase IN (?5,?6)
            AND e.kind='turn.reserved' AND json_extract(e.payload,'$.id')=j.id
            AND json_extract(e.payload,'$.capabilities.owner_steering')=?4",
-        params![run, turn, reservation, CAPABILITY],
+        params![
+            run, turn, reservation, CAPABILITY,
+            JobPhase::Running.as_str(), JobPhase::AwaitingApproval.as_str(),
+        ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
     ).optional()?;
     let Some((provider, role, reserved_provider)) = scope else { return Ok(false) };
     ensure!(
-        provider == reserved_provider && supported(&role, &provider),
+        provider == reserved_provider && supported(Reader::of(tx, run, &role)?, &provider),
         "owner_step_steering_reservation_changed"
     );
     Ok(true)
@@ -154,9 +230,9 @@ pub(crate) fn prepare(tx: &Transaction<'_>, key: &StepKey<'_>, reservation: i64,
            LEFT JOIN jobs j ON j.run=a.run AND j.id=a.turn
            WHERE a.run=?1 AND a.turn=?2 AND a.step<=?3
              AND (a.reservation<>?4 OR j.seq IS NULL OR j.seq<>?4
-                  OR j.provider<>?5 OR j.phase<>'running')
+                  OR j.provider<>?5 OR j.phase<>?6)
          )",
-        params![key.run, key.turn, key.step, reservation, provider],
+        params![key.run, key.turn, key.step, reservation, provider, JobPhase::Running.as_str()],
         |row| row.get(0),
     )?;
     ensure!(!stale, "owner_step_steering_reservation_changed");
@@ -320,7 +396,8 @@ pub(crate) struct Status {
 pub(crate) fn snapshot(db: &Connection, run: &str) -> Result<Vec<Status>> {
     const RECENT_MAX: i64 = 64;
     const UNRESOLVED_MAX: i64 = 64;
-    let mut query = db.prepare(
+    let unresolved = unresolved_phases_sql();
+    let mut query = db.prepare(&format!(
         "WITH recent(turn,operation,seq) AS (
            SELECT json_extract(payload,'$.expected_turn_id'),json_extract(payload,'$.operation'),seq
            FROM events WHERE run=?1 AND kind='input.received'
@@ -328,13 +405,13 @@ pub(crate) fn snapshot(db: &Connection, run: &str) -> Result<Vec<Status>> {
            ORDER BY seq DESC LIMIT ?2
          ), unresolved(turn,operation,seq) AS (
            SELECT id,operation,seq FROM steering WHERE run=?1
-             AND phase IN ('step_pending','step_claimed')
+             AND phase IN ({unresolved})
            ORDER BY seq DESC LIMIT ?3
          ), candidates AS (SELECT * FROM recent UNION SELECT * FROM unresolved)
          SELECT c.turn,c.operation,s.phase FROM candidates c
          JOIN steering s ON s.run=?1 AND s.id=c.turn AND s.operation=c.operation AND s.seq=c.seq
          ORDER BY c.seq DESC",
-    )?;
+    ))?;
     let rows = query.query_map(params![run, RECENT_MAX, UNRESOLVED_MAX], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;

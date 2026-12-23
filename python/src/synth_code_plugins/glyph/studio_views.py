@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
+from synth_code.labels import said_words
 from synth_code.views import Style, StyledLine
 
 from .eval_schemas import (
@@ -164,7 +165,7 @@ class StudioUnavailable:
 
     def to_plain_lines(self, width: int = 80) -> tuple[str, ...]:
         cap = max(1, width)
-        line = f"unavailable ({self.reason}) | {self.kind}"
+        line = f"Unavailable · {said_words(self.reason)} · {said_words(self.kind)}"
         return (line[:cap],)
 
 

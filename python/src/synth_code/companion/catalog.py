@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
@@ -17,6 +18,7 @@ from ..plugin_registry import (
     ReadinessState,
     RegistryContext,
 )
+from ..plugin_registry_types import LOCAL_EXPERIMENTS
 from .storage import Closed, Local, digest, key
 
 
@@ -33,12 +35,19 @@ def _index_digest() -> str:
     return digest(path.read_bytes())
 
 
-def preview_index(local: Local, request: IndexSource) -> dict:
+def readable(workspace: Path, request: IndexSource) -> dict:
+    """The file REQUEST names, after one search of it proved that the index can read it."""
     from synth_code_plugins.hillclimb import local_index
 
+    scope = local_index.source(workspace, request.kind, request.path, request.producer)
+    local_index.LocalIndex(workspace, lambda: scope | {"generation": "preview"}).search("a", limit=1)
+    return scope
+
+
+def preview_index(local: Local, request: IndexSource) -> dict:
     if "owner" not in request.roles or len(set(request.roles)) != len(request.roles):
         raise ValueError("invalid_index_roles")
-    scope = local_index.source(local.workspace, request.kind, request.path, request.producer)
+    scope = readable(local.workspace, request)
     rights = scope | {"roles": sorted(request.roles), "digest": _index_digest(),
                       "operations": ["search", "open"], "network": False, "writes": False}
     return rights | {"confirmation": key(rights)}
@@ -243,8 +252,17 @@ def catalog(
         edition=edition,
         actor_role="codex" if agent else "owner",
     )
-    listed = plugin_registry.list_plugins(ctx, experimental=experimental, agent_facing=agent)
-    items = [_record_to_integration(record, agent=agent) for record in listed.plugins]
+    return project_catalog(ctx, experimental, agent=agent)
+
+
+def project_catalog(ctx: RegistryContext, experimental: bool | None = None, *, agent: bool = False) -> dict:
+    """The one list behind `/plugins`, `/experimental` and `synth-code experimental`."""
+    listed = plugin_registry.list_plugins(ctx, agent_facing=agent)
+    offered = frozenset(LOCAL_EXPERIMENTS.values())
+    items = [
+        _record_to_integration(record, agent=agent) for record in listed.plugins
+        if experimental is None or (record.id in offered) is experimental
+    ]
     return {"schema": 1, "edition": listed.edition.value, "integrations": items}
 
 

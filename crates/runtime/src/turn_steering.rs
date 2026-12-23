@@ -183,7 +183,7 @@ fn claim_with_phase(
                AND json_extract(e.payload,'$.from')='owner'
                AND json_extract(e.payload,'$.expected_turn_id')=s.id
                AND json_extract(e.payload,'$.operation')=s.operation
-               AND json_extract(e.payload,'$.target')='core'
+               AND json_extract(e.payload,'$.target')=(SELECT t.role FROM turns t WHERE t.run=s.run AND t.id=s.id)
                AND json_extract(e.payload,'$.parts[0].text')=s.message
                AND EXISTS(SELECT 1 FROM fact_metadata m WHERE m.run=e.run AND m.seq=e.seq
                  AND json_extract(m.actor,'$.kind')='owner')))

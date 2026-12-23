@@ -7,14 +7,24 @@ through these labels; ids and revisions stay in journal facts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import assert_never
 
-from .interaction_preferences import EffectivePreference, PreferenceLayer
+from .interaction_preferences import EffectivePreference
+from .preference_receipts import (
+    Disagreement,
+    KeptBecause,
+    MigratedSetting,
+    SettingSource,
+)
+from .preference_vocabulary import PreferenceKey, PreferenceLayer, layer_scope
 
 __all__ = [
     "MEMORY_CHANGE_KINDS",
     "PREFERENCE_LABELS",
     "SOURCE_LABELS",
+    "disagreement_row",
     "memory_change_text",
+    "memory_key_word",
     "preference_label",
     "source_label",
     "value_label",
@@ -30,16 +40,18 @@ PREFERENCE_LABELS: dict[str, str] = {
     "timing": "Timing",
 }
 
+# Each label names the scope: this interaction, the project or a default.
 SOURCE_LABELS: dict[PreferenceLayer, str] = {
-    PreferenceLayer.ACCESSIBILITY_PIN: "accessibility pin",
-    PreferenceLayer.HUMAN_PIN: "your pin",
-    PreferenceLayer.EXPLICIT_CORRECTION: "your correction",
+    PreferenceLayer.ACCESSIBILITY_PIN: "project accessibility pin",
+    PreferenceLayer.HUMAN_PIN: "project pin",
+    PreferenceLayer.INTERACTION: "this interaction",
+    PreferenceLayer.EXPLICIT_CORRECTION: "project correction",
     PreferenceLayer.PROJECT_SETTING: "project setting",
     PreferenceLayer.USER_DEFAULT: "your default",
-    PreferenceLayer.ADAPTED_SUGGESTION: "suggested",
-    PreferenceLayer.SYSTEM_DEFAULT: "project default",
-    PreferenceLayer.UNDO: "undone",
-    PreferenceLayer.RESET: "reset",
+    PreferenceLayer.ADAPTED_SUGGESTION: "project suggestion",
+    PreferenceLayer.SYSTEM_DEFAULT: "built-in default",
+    PreferenceLayer.UNDO: "built-in default · undone",
+    PreferenceLayer.RESET: "built-in default · reset",
 }
 
 
@@ -63,6 +75,39 @@ MEMORY_CHANGE_KINDS = frozenset({
     "memory.recall_entry_added",
 })
 _SHORT_KEYS = {"reporting_units": "units"}
+
+
+def memory_key_word(key: PreferenceKey) -> str:
+    """The word `/memory` takes for a key."""
+    return _SHORT_KEYS.get(key.value, key.value)
+
+
+_KEPT_BECAUSE: dict[KeptBecause, str] = {
+    KeptBecause.NEWER: "newer",
+    KeptBecause.NARROWER_SCOPE: "narrower scope",
+    KeptBecause.HIGHER_LAYER: "pinned",
+    KeptBecause.RECORDED_TIME: "has a time",
+    KeptBecause.FIRST_MOVED: "moved first",
+}
+
+
+def _origin(setting: MigratedSetting) -> str:
+    match setting.source:
+        case SettingSource.COMPANION_PROJECT | SettingSource.COMPANION_DEFAULTS | SettingSource.COMPANION_INTERACTION:
+            return f"app {layer_scope(setting.layer).value}"
+        case SettingSource.MEMORY_STORE | SettingSource.CURRENT_STORE:
+            return f"memory {layer_scope(setting.layer).value}"
+        case _:
+            assert_never(setting.source)
+
+
+def disagreement_row(item: Disagreement) -> str:
+    """`Length · concise kept from memory project (has a time) · detailed set aside from app project`."""
+    return (
+        f"{preference_label(item.kept.key)} · {value_label(item.kept.value.value)} kept from {_origin(item.kept)} "
+        f"({_KEPT_BECAUSE[item.because]}) · {value_label(item.set_aside.value.value)} set aside from "
+        f"{_origin(item.set_aside)}"
+    )
 
 
 def _entries(count: int) -> str:
@@ -111,7 +156,10 @@ def memory_command_echo(kind: str, body: Mapping[str, object]) -> str | None:
     kind = kind.removeprefix("memory.")
     if kind == "preference_revised":
         value = body.get("value")
-        return f"/memory units {value}" if body.get("key") == "reporting_units" and isinstance(value, str) else None
+        key = body.get("key")
+        if not isinstance(key, str) or key not in PREFERENCE_LABELS or not isinstance(value, str):
+            return None
+        return f"/memory {_SHORT_KEYS.get(key, key)} {value}"
     if kind == "preference_undone":
         action = body.get("action")
         return f"/memory {action}" if action in ("undo", "reset") else None

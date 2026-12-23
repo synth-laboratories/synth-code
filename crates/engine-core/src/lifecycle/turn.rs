@@ -13,6 +13,8 @@ pub enum CancelReason {
     Budget,
     Deadline,
     DaemonRestart,
+    /// The owner revoked a plugin whose read the turn was waiting for.
+    PluginRevoked,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
