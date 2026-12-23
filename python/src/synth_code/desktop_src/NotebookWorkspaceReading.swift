@@ -56,7 +56,12 @@ final class NotebookBlockTextView: NSTextView {
   }
   override func deleteForward(_ sender: Any?) { if !deleteToken(before: false) { super.deleteForward(sender) } }
 
+  /// The text that comes in is not typed.
+  private(set) var pastes = false
+
   override func paste(_ sender: Any?) {
+    pastes = true
+    defer { pastes = false }
     let pasteboard = pasteboardProvider()
     if onPaste?(pasteboard) == true { return }
     if pasteboard === NSPasteboard.general {

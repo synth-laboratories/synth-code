@@ -298,6 +298,7 @@ extension NotebookWorkspace {
         self.appendOrCommit()
       }
     }
+    if block != nil { cell.dot.onPull = { [weak self] in self?.table.mouseDown(with: $0) } }
     cell.foldRequest = { [weak self] in
       guard let self, let block, !self.busy else { return }
       self.afterSave {

@@ -66,6 +66,25 @@ final class NotebookTaskButton: NSButton {
   }
 }
 
+/// The mark before a line. A click zooms the line, and a pull drags it: the table follows the mouse from where it went down.
+@MainActor
+final class NotebookLineMark: NSButton {
+  private static let slack: CGFloat = 4
+  var onPull: ((NSEvent) -> Void)?
+
+  override func mouseDown(with event: NSEvent) {
+    guard isEnabled, let onPull, let window else { return super.mouseDown(with: event) }
+    let start = event.locationInWindow
+    while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+      if next.type == .leftMouseUp { return performClick(nil) }
+      let place = next.locationInWindow
+      guard hypot(place.x - start.x, place.y - start.y) >= Self.slack else { continue }
+      NSApp.postEvent(next, atStart: true)
+      return onPull(event)
+    }
+  }
+}
+
 @MainActor
 final class NotebookCanvasRow: NSTableCellView {
   /// What the count of references takes from the width of the text.
@@ -76,7 +95,7 @@ final class NotebookCanvasRow: NSTableCellView {
   var tickRequest: (() -> Void)?
   var countRequest: (() -> Void)?
   private let selectionHighlight = NSView()
-  private lazy var dot = control("", selector: #selector(zoom))
+  private(set) lazy var dot = control("", selector: #selector(zoom), as: NotebookLineMark.self)
   private lazy var fold = control("", selector: #selector(toggle))
   private lazy var chip = control("", selector: #selector(visit))
   private let content = NSTextField(wrappingLabelWithString: "")
@@ -103,8 +122,10 @@ final class NotebookCanvasRow: NSTableCellView {
 
   var renderedAttributedText: NSAttributedString { content.attributedStringValue }
 
-  private func control(_ title: String, selector: Selector) -> NSButton {
-    let button = NSButton(title: title, target: self, action: selector)
+  private func control(_ title: String, selector: Selector) -> NSButton { control(title, selector: selector, as: NSButton.self) }
+
+  private func control<Kind: NSButton>(_ title: String, selector: Selector, as kind: Kind.Type) -> Kind {
+    let button = kind.init(title: title, target: self, action: selector)
     button.isBordered = false
     button.bezelStyle = .accessoryBarAction
     button.alignment = .left

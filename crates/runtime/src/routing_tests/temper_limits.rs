@@ -4,7 +4,7 @@ use super::{initialize, request, reserve_provider_turn};
 use crate::domain_refusal::DomainRefusalCode as Code;
 use crate::node_actor::{MailboxMessage, NodeActor};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, ToolRegistry, ToolSurface};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rusqlite::Connection;
 use serde_json::json;
 use std::path::PathBuf;
@@ -165,7 +165,7 @@ fn workspace_mailbox_limits_change_queueing_and_delivery() -> Result<()> {
     )?;
     queue(&mut journal.db, 1001)?;
     queue(&mut journal.db, 1002)?;
-    let full = queue(&mut journal.db, 1003).err().expect("the third message was queued");
+    let full = queue(&mut journal.db, 1003).err().context("the third message was queued")?;
     assert_eq!(
         mailbox_refusal(&full),
         Some((crate::fault::RefusalCode::Domain(Code::AgentMailboxFull), "queued_messages_lt"))
@@ -188,7 +188,7 @@ fn workspace_waiting_wakes_per_node_changes_the_wake_limit() -> Result<()> {
         journal.db.query_row("SELECT seq FROM jobs WHERE run=? AND id='core-turn'", [RUN], |row| row.get(0))?;
     wake(&mut journal.db, cause)?;
     // Refused on the count, before the second wake's cause is read.
-    let full = wake(&mut journal.db, cause + 1).err().expect("the second wake was held");
+    let full = wake(&mut journal.db, cause + 1).err().context("the second wake was not held")?;
     assert_eq!(
         mailbox_refusal(&full),
         Some((crate::fault::RefusalCode::Domain(Code::AgentMailboxFull), "waiting_wakes_lt"))

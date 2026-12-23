@@ -153,6 +153,7 @@ REFUSAL_WORDS: Mapping[str, str] = MappingProxyType({
     "plugin_unavailable": "extension unavailable",
     "plugin_backend_absent": "program not in this install",
     "plugin_uv_missing": "cannot find uv",
+    "plugin_installing": "installing",
     "plugin_not_bundled": "not in this build",
     "registration_absent": "not set up",
     "awaiting_environment": "not installed",

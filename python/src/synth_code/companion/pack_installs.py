@@ -1,7 +1,8 @@
 """Installs the packs that approvals in the app switched on, beside the bridge's requests.
 
 An approval is answered as soon as the runtime applied it. The install runs in a program of its own, once for each
-effect, and ends with the bridge. An install that was cut off is finished by the next start of the bridge.
+effect, and ends with the bridge. An install that was cut off is finished by the next start of the bridge. `Try again`
+in the list of plugins starts one more, also beside its request.
 """
 
 from __future__ import annotations
@@ -14,11 +15,15 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Protocol
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, TypeAlias
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
 from ..client import Rejected
+from ..default_pack_seals import bootstrap_again
 from ..plugin_commands import (
     ApprovedPack,
     PackInstall,
@@ -29,18 +34,30 @@ from ..plugin_commands import (
 )
 from ..process_group import signal_group
 
-__all__ = ("ChildInstaller", "Installer", "PackInstalls")
+__all__ = ("INSTALLING", "ChildInstaller", "Installer", "PackInstalls", "StartPack")
 
 _LOG = logging.getLogger(__name__)
+INSTALLING = "plugin_installing"
 _AT_ONCE = 3
 _INSTALL_SECONDS = 240.0  # The build itself has 110 s; another session may hold the same pack for as long before.
 _END_SECONDS = 5.0  # The time an ended install has to remove its half-built environment.
 _READ_ERRORS = (Rejected, OSError, KeyError, ValueError, TypeError)
 
 
+@dataclass(frozen=True, slots=True)
+class StartPack:
+    """PACK, which is on from the start of the runtime in STATE. One file there holds the receipts of all such packs."""
+
+    pack: str
+    state: Path
+
+
+Wanted: TypeAlias = ApprovedPack | StartPack
+
+
 class Installer(Protocol):
-    def install(self, approved: ApprovedPack) -> PackInstall:
-        """Install APPROVED; it returns early once `close` was called."""
+    def install(self, wanted: Wanted) -> PackInstall:
+        """Install WANTED; it returns early once `close` was called."""
 
     def close(self) -> None:
         """End every install that runs, and start no other."""
@@ -56,27 +73,27 @@ class ChildInstaller:
         self._children: set[subprocess.Popen[bytes]] = set()
         self._closed = False
 
-    def install(self, approved: ApprovedPack) -> PackInstall:
+    def install(self, wanted: Wanted) -> PackInstall:
         with self._lock:
             if self._closed:
-                return _refused(approved, "Closed")
+                return _refused(wanted, "Closed")
             try:
                 child = subprocess.Popen(
-                    [*self._command, approved.pack, approved.digest], stdin=subprocess.DEVNULL,
+                    [*self._command, *_arguments(wanted)], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError as error:
-                return _refused(approved, type(error).__name__)
+                return _refused(wanted, type(error).__name__)
             self._children.add(child)
         try:
             said, _ = child.communicate(timeout=self._seconds)
         except subprocess.TimeoutExpired as error:
             _end(child)
             child.communicate()
-            return _refused(approved, type(error).__name__)
+            return _refused(wanted, type(error).__name__)
         finally:
             with self._lock:
                 self._children.discard(child)
-        return _read(approved, said)
+        return _read(wanted, said)
 
     def close(self) -> None:
         with self._lock:
@@ -95,20 +112,31 @@ def _end(child: subprocess.Popen[bytes]) -> None:
         child.wait()
 
 
-def _refused(approved: ApprovedPack, cause: str) -> PackInstall:
-    return PackInstall(approved.pack, refused=BackendRefused("plugin_backend_unavailable", "build", cause))
+def _arguments(wanted: Wanted) -> tuple[str, ...]:
+    match wanted:
+        case ApprovedPack(pack, digest):
+            return "approved", pack, digest
+        case StartPack(pack, state):
+            return "start", pack, str(state)
 
 
-def _read(approved: ApprovedPack, said: bytes) -> PackInstall:
+def _refused(wanted: Wanted, cause: str) -> PackInstall:
+    return PackInstall(wanted.pack, refused=BackendRefused("plugin_backend_unavailable", "build", cause))
+
+
+def _read(wanted: Wanted, said: bytes) -> PackInstall:
     try:
         answer = json.loads(said)
         if answer["environment"] is not None:
-            return PackInstall(approved.pack, answer["environment"])
+            return PackInstall(wanted.pack, answer["environment"])
         refused = answer["refused"]
-        return PackInstall(approved.pack, refused=BackendRefused(
+        return PackInstall(wanted.pack, refused=BackendRefused(
             refused["code"], refused["stage"], refused["cause"], refused.get("detail"), refused.get("next_action")))
     except (ValueError, KeyError, TypeError) as error:
-        return _refused(approved, type(error).__name__)
+        return _refused(wanted, type(error).__name__)
+
+
+_NOT_ASKED = PackInstall("")
 
 
 class PackInstalls:
@@ -120,6 +148,10 @@ class PackInstalls:
         self._client, self._installer, self._changed, self._unfinished = client, installer, changed, unfinished
         self._lock = threading.Lock()
         self._effects: dict[str, tuple[ApprovedPack, PackInstall | None]] = {}
+        # Held for each install that writes the one file of receipts.
+        self._receipts = threading.Lock()
+        # What became of each pack that a person asked for again. None: it is being installed.
+        self._again: dict[str, PackInstall | None] = {}
         self._pool = ThreadPoolExecutor(max_workers=_AT_ONCE, thread_name_prefix="pack-install")
         self._closed = False
 
@@ -127,6 +159,22 @@ class PackInstalls:
         """Start the install that the applied EFFECT asks for. The approval does not wait for it."""
         if (approved := approved_pack(client, effect)) is not None:
             self._start(effect, approved)
+
+    def again(self, wanted: Wanted, ended: Callable[[], None]) -> None:
+        """Install WANTED once more. The request that asks does not wait; ENDED runs when it is known how it went."""
+        with self._lock:
+            if self._closed or self._again.get(wanted.pack, _NOT_ASKED) is None:
+                return
+            self._again[wanted.pack] = None
+            self._pool.submit(self._install_again, wanted, ended)
+
+    def waits_for(self, pack: str) -> str | None:
+        """The code of what PACK waits for since a person asked for it again; None when nobody did, or it is installed."""
+        with self._lock:
+            asked = self._again.get(pack, _NOT_ASKED)
+        if asked is None:
+            return INSTALLING
+        return None if asked.refused is None else asked.refused.code
 
     def resume(self) -> None:
         """Finish, in the background, the installs that an earlier bridge left."""
@@ -159,12 +207,28 @@ class PackInstalls:
             self._effects[effect] = (approved, None)
             self._pool.submit(self._install, effect, approved)
 
-    def _install(self, effect: str, approved: ApprovedPack) -> None:
+    def _installed(self, wanted: Wanted) -> PackInstall:
         try:
-            ended = self._installer.install(approved)
+            with self._receipts if isinstance(wanted, StartPack) else nullcontext():
+                return self._installer.install(wanted)
         except Exception as error:  # noqa: BLE001 -- the row must not say `Installing` for good
-            _LOG.exception("pack not installed: pack=%s", approved.pack)
-            ended = _refused(approved, type(error).__name__)
+            _LOG.exception("pack not installed: pack=%s", wanted.pack)
+            return _refused(wanted, type(error).__name__)
+
+    def _install_again(self, wanted: Wanted, ended: Callable[[], None]) -> None:
+        done = self._installed(wanted)
+        with self._lock:
+            if self._closed:
+                return
+            self._again[wanted.pack] = done
+        try:
+            ended()
+        except Exception:  # noqa: BLE001 -- nobody waits for this thread; the list is read again when it is opened
+            _LOG.exception("end of the install not told: pack=%s", wanted.pack)
+        self._changed()
+
+    def _install(self, effect: str, approved: ApprovedPack) -> None:
+        ended = self._installed(approved)
         with self._lock:
             if self._closed:
                 return
@@ -187,9 +251,26 @@ def _stop(_signal: int, _frame: object) -> None:
     raise SystemExit(1)  # The build ends its own program and removes what it had written.
 
 
-def main(pack: str, digest: str) -> None:
+def _install_start_pack(wanted: StartPack) -> PackInstall:
+    """Write the receipt of WANTED again, as the start of the runtime does, and say what became of it."""
+    pack = wanted.pack
+    try:
+        receipt = bootstrap_again(wanted.state, pack)
+    except BackendRefused as refusal:
+        return PackInstall(pack, refused=refusal)
+    except OSError as error:
+        return _refused(wanted, type(error).__name__)
+    if receipt is None:
+        return PackInstall(pack, refused=BackendRefused("plugin_disabled", "build", "switched_off"))
+    if receipt["status"] == "sealed":
+        return PackInstall(pack, receipt["digest"])
+    return PackInstall(pack, refused=BackendRefused(
+        receipt["code"], receipt["stage"], receipt["cause"], receipt.get("detail")))
+
+
+def main(kind: str, pack: str, where: str) -> None:
     signal.signal(signal.SIGTERM, _stop)
-    done = install_pack(ApprovedPack(pack, digest))
+    done = install_pack(ApprovedPack(pack, where)) if kind == "approved" else _install_start_pack(StartPack(pack, Path(where)))
     refused = None if done.refused is None else done.refused.payload()
     print(json.dumps({"environment": done.environment, "refused": refused}))
 

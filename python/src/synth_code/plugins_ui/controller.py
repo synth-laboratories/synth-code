@@ -24,6 +24,7 @@ from ..plugin_registry_types import (
     PluginNotFoundError,
     PluginOrigin,
     PluginRecord,
+    ReadinessState,
     RegistryContext,
 )
 from ..plugin_runtime.core_tools import core_access
@@ -32,7 +33,7 @@ from ..plugin_runtime.services import ServiceLifecycleState, ServiceRegistry
 from ..plugin_sdk.approvals import EARLIER_APPROVAL_WORDS
 from ..plugin_sdk.bundle_models import TrustDecision
 from ..plugin_sdk.packaging import PackageManager, PrivateRegistry
-from ._mutations import build_blast_radius_preview, execute_plugin_mutation
+from ._mutations import build_blast_radius_preview, execute_plugin_mutation, installs_of
 from ._package_undo import undo_version
 from ._projections import (
     build_list_item,
@@ -277,6 +278,11 @@ class PluginsUIController:
                 blocked = self.services.blocked(plugin_id)
                 if blocked is not None:
                     by_id[plugin_id] = block_record(rec, blocked)
+
+        if (installs := installs_of(ctx)) is not None:
+            for plugin_id, rec in by_id.items():
+                if rec.readiness is ReadinessState.AWAITING_ENVIRONMENT and (code := installs.waits_for(plugin_id)):
+                    by_id[plugin_id] = replace(rec, refusal_reason=code)
 
         return tuple(by_id[pid] for pid in sorted(by_id)), ctx, listed.edition.value
 
@@ -633,6 +639,12 @@ class PluginsUIController:
                 receipt=MappingProxyType(receipt),
                 event=event,
             )
+
+    def install_ended(self, plugin_id: str) -> None:
+        """Tell the clients what became of an install that ran beside its request."""
+        with self._lock:
+            self._told = None
+            self._tell_locked(plugin_id, PluginMutationAction.ENABLE, self.list_plugins(), OTHER_PROCESS)
 
     def look_again(self) -> bool:
         """Tell the clients what another process changed since they were last told. True if anything."""

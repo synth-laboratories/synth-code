@@ -551,10 +551,11 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private func wireAuthCoordinator() {
     authCoordinator.onSnapshotsChanged = { [weak self] _ in
       guard let self else { return }
+      if self.authCoordinator.snapshots.values.contains(where: \.authenticated) { self.usageReader.accountless = false }
       self.syncAuthIndicators()
       self.renderUsage()
       let synth = self.authCoordinator.snapshot(for: .synth)
-      if synth.authenticated, let identity = synth.identityLabel, !identity.isEmpty { self.onIdentity(identity) }
+      if synth.authenticated, let id = synth.accountID ?? synth.identityLabel, !id.isEmpty { self.onIdentity(id, synth.identityLabel) }
       self.onAuthStateChanged?()
     }
     authCoordinator.onChallengeChanged = { [weak self] challenge in
@@ -681,10 +682,9 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   // MARK: - SUB-1143: Unified Option A Host Hooks
   private var unifiedHosted = false
-  private var accountlessOfflineMode = false
   private var activeNotebookWorkspace: String?
   var isUnifiedHosted: Bool { unifiedHosted }
-  var isAccountlessOffline: Bool { accountlessOfflineMode }
+  var isAccountlessOffline: Bool { usageReader.accountless }
   var onDelegateResearchSurface: ((String) -> Void)?
   var onPendingStateChanged: (() -> Void)?
   var onUnifiedToggleSidebar: (() -> Void)?
@@ -722,10 +722,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
     arrange()
   }
 
-  func setAccountlessOffline(_ offline: Bool) {
-    accountlessOfflineMode = offline
-    usageReader.offline = offline
-  }
+  func setAccountlessOffline(_ offline: Bool) { usageReader.accountless = offline }
 
   func setActiveNotebookWorkspace(_ path: String?) {
     activeNotebookWorkspace = path
@@ -1746,7 +1743,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
   private var managerDraft = ""
   private var sharedManagerDrafts = PerSession<(revision: String, text: String)>()
   var onDraftsChange: () -> Void = {}
-  var onIdentity: (String) -> Void = { _ in }
+  var onIdentity: (_ id: String, _ name: String?) -> Void = { _, _ in }
   private var codingDraft = ""
   private var coreThread: Bool { current?.run.hasPrefix("code-") == true }
   private lazy var plus = Button("Add and select role") { [weak self] in self?.openAddMenu() }
@@ -2436,8 +2433,8 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
       return
     }
     usageHoverSuppressedUntilExit = false
-    if !usagePanel.isShown { presentUsage() }
-    else { populateUsage() }
+    if usageReader.document == nil, !usageReader.reading { refreshUsage(force: true) }
+    if !usagePanel.isShown { presentUsage() } else { populateUsage() }
   }
 
   @objc private func dismissUsage() {
@@ -3092,7 +3089,7 @@ final class Desktop: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
   func present() {
     defer { isPlaced = false }
-    if !usageReader.blocked {
+    if !usageReader.blocked, !usageReader.accountless {
       refreshUsage()
       if authCoordinator.transport != nil {
         Task { @MainActor [weak self] in await self?.authCoordinator.refreshStatus() }

@@ -3,7 +3,6 @@
 use super::*;
 use crate::monitors::model::{ObservationRefused, ProbeObservationError, SourceStatus};
 use crate::monitors::store::{Approval, ProbeApprovalPin};
-use std::fs::Permissions;
 use std::os::unix::fs::symlink;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -380,11 +379,9 @@ printf '%s' '{{"status":"running","fields":{{"queue":7}}}}'
 #[test]
 fn direct_executable_workspace_script_runs_sandboxed_and_pins_digest() {
     let tw = TempWorkspace::new("direct-exec");
-    let script = tw.write(
-        "probes/check.sh",
-        "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":1}}'\n",
-    );
-    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(tw.workspace.join("probes")).unwrap();
+    let text = "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":1}}'\n";
+    crate::test_program::write_program(&tw.workspace.join("probes/check.sh"), text).unwrap();
     let cmd = "./probes/check.sh";
     let pin = approved_pin(cmd, &tw.workspace);
     let reading = run_probe(

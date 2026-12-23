@@ -25,7 +25,8 @@ final class UsageReader {
 
   var environment: [String: String] = ProcessInfo.processInfo.environment
   var arguments: [String] = CommandLine.arguments
-  var offline = false
+  /// A start that knows no signed-in account asks for nothing by itself. What a person asks for is still read.
+  var accountless = false
   var onChange: () -> Void = {}
 
   private(set) var epoch: UInt64 = 1
@@ -43,7 +44,7 @@ final class UsageReader {
   }
 
   var blocked: Bool {
-    offline || environment["SYNTH_CODE_OFFLINE"] == "1" || arguments.contains("--offline")
+    environment["SYNTH_CODE_OFFLINE"] == "1" || arguments.contains("--offline")
   }
 
   /// The account home of an attached Codex CLI, whose sign-in is not this app's own.
@@ -67,7 +68,7 @@ final class UsageReader {
   }
 
   func refresh(core: String?, force: Bool, client: () throws -> URL?) {
-    guard !blocked, process == nil, force || isDue else { return }
+    guard !blocked, process == nil, force || (!accountless && isDue) else { return }
     checked = Date()
     guard let cli = try? client() else {
       fault = .noClient

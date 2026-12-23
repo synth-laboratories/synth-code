@@ -520,8 +520,10 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     table.reloadData()
     restoreSelection()
     updating = false
+    // Going to Split closes the inspector where there is little room. The person had opened it again.
+    let inspected = state.inspectorVisible ?? false
     setMode(state.mode)
-    setInspectorVisible(state.inspectorVisible ?? false)
+    setInspectorVisible(inspected)
     refreshControls()
     notifySelection()
   }

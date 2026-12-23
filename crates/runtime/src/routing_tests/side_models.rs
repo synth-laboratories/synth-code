@@ -21,7 +21,6 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -399,8 +398,7 @@ async fn missing_side_route_credential_settles_the_side_turn_as_signed_out() -> 
                 "upstream_status": null, "cause": format!("missing credential ({login})")
             }
         });
-        std::fs::write(&script, format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{frame}'\n"))?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{frame}'\n"))?;
 
         let (journal, _writer) = crate::Journal::start(db, &dir.0, CommitHints::default())?;
         let live = LiveRetries::default();
@@ -528,8 +526,7 @@ printf '%s\n' '{{"version":2,"kind":"step.receipt","provider":"inkling-2-mini","
         counter = counter.display(),
         marker = marker.display(),
     );
-    std::fs::write(&script, body)?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    crate::test_program::write_program(&script, &body)?;
 
     let credential = format!("{}:inkling-2-mini", script.to_string_lossy());
     let sibling = STEP_CREDENTIALS

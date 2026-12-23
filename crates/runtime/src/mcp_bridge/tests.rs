@@ -73,9 +73,7 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&dir)?;
         let script = dir.join("fake-host");
-        std::fs::write(&script, FAKE_HOST.replace("@DIR@", dir.to_str().unwrap_or_default()))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &FAKE_HOST.replace("@DIR@", dir.to_str().unwrap_or_default()))?;
         std::fs::write(dir.join("mode"), "ok")?;
         let mut db = crate::journal::open(&dir)?;
         let tx = db.transaction()?;

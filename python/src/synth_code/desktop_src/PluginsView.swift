@@ -230,7 +230,7 @@ final class PluginsViewController: NSViewController, NSTableViewDataSource, NSTa
   func applyPluginsChanged(_ event: Object) {
     if let snap = event["snapshot"] as? Object { applySnapshot(snap) }
     if let rev = event["revision"] as? Int { revision = rev }
-    say(PluginLifecycle.line(action: str(event, "action"), plugin: str(event, "plugin_id")))
+    say(PluginLifecycle.line(changed: event, in: allEntries))
     if let focused = selectedPluginID { onInspect?(focused) }
   }
   func applyDetail(_ payload: Object) {

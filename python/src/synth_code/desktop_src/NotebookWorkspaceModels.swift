@@ -34,6 +34,8 @@ struct NotebookSentChange: Codable {
   let text: String?
   /// The line that a joined one goes into.
   let into: String?
+  /// The words of a captured note.
+  var note: String? = nil
 }
 
 /// What the store says of a change whose answer was lost.

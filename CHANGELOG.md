@@ -1,6 +1,6 @@
 # Changelog
 
-**Build** `0.0.8.dev1`
+**Build** `0.0.8.dev2`
 
 ## 0.0.8 (in development)
 
@@ -11,6 +11,22 @@
 ### Mac app
 
 - The message box shows its own focus, without a square frame inside it.
+- Refresh reads the usage also before the first session.
+- Unsent text is kept by the account's own id. Two accounts with one name no longer share it.
+- "Try again" for a plugin is answered at once. The row says "installing" and then how it ended.
+
+### Notebook
+
+- A line can be dragged by the mark before it.
+- `/template` typed in one go, alone in its line, opens the list.
+- Capture writes a note once, also when the answer to the first attempt was lost.
+- The inspector in Split is open again after a restart if it was open before.
+- Disconnect says when the notebook of another session cannot be read, and keeps the connection for that session.
+- An agent works from the notebook lines that were sent to it and does not look for them in the folder.
+
+### Terminal
+
+- The footer names the account that pays, also before its limits were read.
 
 ## 0.0.7 (2026-12-22)
 

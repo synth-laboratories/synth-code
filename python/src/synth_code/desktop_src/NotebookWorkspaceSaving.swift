@@ -192,7 +192,7 @@ extension NotebookWorkspace {
 
   /// An agent wrote to the project in between. The page is read, and the person's change is made on it, once.
   func sendAgain(after action: String, _ change: @escaping () -> Void) -> Bool {
-    guard saving.again == nil, ["append", "edit", "split", "join"].contains(action) else { return false }
+    guard saving.again == nil, ["append", "edit", "split", "join", "capture"].contains(action) else { return false }
     saving.again = saving.redo ?? onPageAsRead(action, change)
     reload()
     return true
@@ -206,7 +206,7 @@ extension NotebookWorkspace {
     let writes = ["edit", "split", "join"].contains(action)
     return { [weak self] in
       guard let self else { return }
-      if action == "append" || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
+      if ["append", "capture"].contains(action) || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
       self.remake(action, line: line, above: above, atStart: caret == 0, atEnd: caret == (text as NSString).length)
     }
   }
@@ -245,9 +245,12 @@ extension NotebookWorkspace {
   func asksFirst(before action: String, _ change: @escaping () -> Void) -> Bool {
     guard state.sent != nil else { return false }
     let again = onPageAsRead(action, change)
+    let tried = action == "capture" && state.captureDraft != nil && state.captureDraft == state.sent?.note
     saving.again = { [weak self] in
       self?.saving.again = nil
       self?.state.sent = nil
+      // The same note is not made twice. Its text is gone from here when the store has it.
+      if tried, self?.state.captureDraft == nil { return }
       again()
     }
     reload()
@@ -277,7 +280,7 @@ extension NotebookWorkspace {
     }
     if let revision = outcome.revision { recordStep(sent.action, from: outcome.before, to: revision, on: page, next: state.pageID) }
     (saving.failure, saving.unmade) = (nil, nil)
-    if sent.action == "capture" { state.captureDraft = nil }
+    if sent.action == "capture", sent.note == nil || sent.note == state.captureDraft { state.captureDraft = nil }
     if sent.action == "question-details" { state.questionDraft = nil }
     guard let text = sent.text else { return }
     // Words written after it stay a draft against what was sent.

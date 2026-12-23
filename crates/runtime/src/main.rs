@@ -126,6 +126,8 @@ mod system_refusal;
 mod temper_config;
 mod tool_registry;
 #[cfg(test)]
+mod test_program;
+#[cfg(test)]
 mod tool_arguments_depth_tests;
 mod settlement_cause;
 mod topology;
